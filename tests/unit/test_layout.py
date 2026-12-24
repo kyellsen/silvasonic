@@ -642,7 +642,8 @@ class TestR3GptEncodeParseWrite:
         with pytest.raises(table.TableParseError, match="protective"):
             table.parse_gpt(disk, sector_size=512)
 
-        # Now write valid GPT, then corrupt one byte in both entry arrays -> CRC mismatch.
+        # Clear the DOS MBR before writing a valid GPT, then corrupt one byte in both entry arrays.
+        table.clear_table(disk, sector_size=512)
         layout = table.compute_layout(disk_bytes, 512)
         identifiers = table.generate_gpt_identifiers()
         table.write_gpt(disk, layout, identifiers)

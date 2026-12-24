@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from silvasonic_layout.table import SECTOR_SIZE, InvalidLayoutError
+from silvasonic_layout.table import GIB, MIB, SECTOR_SIZE, InvalidLayoutError
 
 #: Volume labels for the four station filesystems.
 BOOTSEL_LABEL: str = "BOOTSEL"
@@ -16,8 +16,9 @@ BOOT_LABEL: str = "BOOT"
 ROOT_LABEL: str = "root"
 DATA_LABEL: str = "data"
 
-#: Default FAT size in bits for ``bootsel`` and ``boot`` partitions.
+#: Default FAT size in bits and sectors/cluster for 512 MiB ``bootsel`` (130,811 clusters).
 FAT_BITS_DEFAULT: int = 32
+BOOTSEL_SECTORS_PER_CLUSTER: int = 8
 
 #: Default ext4 parameters for ``data`` and ``root`` (ADR-0057 §2.4, N-5).
 EXT4_TYPE: str = "ext4"
@@ -28,7 +29,31 @@ DATA_BYTES_PER_INODE: int = 64 * 1024
 DATA_ROOT_OWNER: str = "0:0"
 
 _VALID_FAT_BITS: frozenset[int] = frozenset({12, 16, 32})
+_VALID_FAT_SECTORS_PER_CLUSTER: frozenset[int] = frozenset({1, 2, 4, 8, 16, 32, 64, 128})
 _VALID_EXT4_BLOCK_SIZES: frozenset[int] = frozenset({1024, 2048, 4096})
+
+
+def _fat32_sectors_per_cluster(size_bytes: int, sector_size: int = SECTOR_SIZE) -> int:
+    """Choose a FAT32 cluster size (in sectors) from *size_bytes*, never from the whole disk.
+
+    Without ``-s``, ``mkfs.vfat --offset`` derives the cluster size from the size of the
+    enclosing disk (picking 64 sectors/cluster on 64 GB..1 TB media), which yields only
+    16,378 clusters on a 512 MiB ``bootsel`` partition — below the FAT32 specification
+    minimum of 65,525 clusters.
+    """
+    if isinstance(sector_size, bool) or sector_size != SECTOR_SIZE:
+        raise InvalidLayoutError(
+            f"unsupported sector_size {sector_size!r}: only 512-byte sectors are supported"
+        )
+    if size_bytes <= 260 * MIB:
+        return 1
+    if size_bytes <= 8 * GIB:
+        return BOOTSEL_SECTORS_PER_CLUSTER
+    if size_bytes <= 16 * GIB:
+        return 16
+    if size_bytes <= 32 * GIB:
+        return 32
+    return 64
 
 
 def _validate_fat_label(label: str) -> None:
@@ -41,11 +66,17 @@ def mkfs_vfat_args(
     *,
     label: str,
     fat_bits: int = FAT_BITS_DEFAULT,
+    sectors_per_cluster: int | None = None,
     offset_bytes: int | None = None,
     size_bytes: int | None = None,
     sector_size: int = SECTOR_SIZE,
 ) -> tuple[str, ...]:
-    """Build ``mkfs.vfat`` arguments for a FAT image file or offset inside a disk."""
+    """Build ``mkfs.vfat`` arguments for a FAT image file or offset inside a disk.
+
+    When formatting FAT32 at a byte offset, derives ``-s <sectors_per_cluster>``
+    from *size_bytes* unless *sectors_per_cluster* is given explicitly, so
+    ``mkfs.vfat`` never sizes clusters from the enclosing whole-disk size.
+    """
     _validate_fat_label(label)
     if isinstance(fat_bits, bool) or fat_bits not in _VALID_FAT_BITS:
         raise InvalidLayoutError(f"unsupported FAT size: {fat_bits!r} (expected 12, 16, or 32)")
@@ -54,8 +85,12 @@ def mkfs_vfat_args(
             f"unsupported sector_size {sector_size!r}: only 512-byte sectors are supported"
         )
 
-    args: list[str] = ["mkfs.vfat", "-F", str(fat_bits), "-n", label]
+    if size_bytes is not None and (
+        isinstance(size_bytes, bool) or size_bytes <= 0 or size_bytes % 1024 != 0
+    ):
+        raise InvalidLayoutError(f"size_bytes ({size_bytes!r}) must be a positive multiple of 1024")
 
+    effective_spc = sectors_per_cluster
     if offset_bytes is not None:
         if isinstance(offset_bytes, bool) or offset_bytes < 0 or offset_bytes % sector_size != 0:
             raise InvalidLayoutError(
@@ -66,15 +101,25 @@ def mkfs_vfat_args(
                 "size_bytes is required when offset_bytes is set so mkfs.vfat stays "
                 "inside the partition"
             )
+        if effective_spc is None and fat_bits == 32:
+            effective_spc = _fat32_sectors_per_cluster(size_bytes, sector_size)
+
+    args: list[str] = ["mkfs.vfat", "-F", str(fat_bits), "-n", label]
+
+    if effective_spc is not None:
+        if isinstance(effective_spc, bool) or effective_spc not in _VALID_FAT_SECTORS_PER_CLUSTER:
+            raise InvalidLayoutError(
+                f"unsupported sectors_per_cluster: {effective_spc!r} "
+                f"(expected power of two in 1..128)"
+            )
+        args.extend(["-s", str(effective_spc)])
+
+    if offset_bytes is not None:
         args.extend(["--offset", str(offset_bytes // sector_size)])
 
     args.append(str(target))
 
     if size_bytes is not None:
-        if isinstance(size_bytes, bool) or size_bytes <= 0 or size_bytes % 1024 != 0:
-            raise InvalidLayoutError(
-                f"size_bytes ({size_bytes!r}) must be a positive multiple of 1024"
-            )
         args.append(str(size_bytes // 1024))
 
     return tuple(args)
@@ -85,13 +130,21 @@ def bootsel_mkfs_args(
     *,
     offset_bytes: int | None = None,
     size_bytes: int | None = None,
+    sectors_per_cluster: int | None = None,
     sector_size: int = SECTOR_SIZE,
 ) -> tuple[str, ...]:
     """Build ``mkfs.vfat`` arguments for the ``bootsel`` partition (FAT32, label ``BOOTSEL``)."""
+    effective_spc = sectors_per_cluster
+    if effective_spc is None:
+        if size_bytes is not None:
+            effective_spc = _fat32_sectors_per_cluster(size_bytes, sector_size)
+        else:
+            effective_spc = BOOTSEL_SECTORS_PER_CLUSTER
     return mkfs_vfat_args(
         target,
         label=BOOTSEL_LABEL,
         fat_bits=FAT_BITS_DEFAULT,
+        sectors_per_cluster=effective_spc,
         offset_bytes=offset_bytes,
         size_bytes=size_bytes,
         sector_size=sector_size,

@@ -188,8 +188,11 @@ def _normalize_data_rel(raw: str, *, context: str) -> str:
         return ""
     if stripped.startswith("/"):
         raise PersistenceError(f"{context}: data_rel must be relative, got {raw!r}")
-    posix = PurePosixPath(stripped)
-    if any(part in ("", ".", "..") for part in posix.parts):
+    trimmed = stripped.rstrip("/")
+    if not trimmed or any(part in ("", ".", "..") for part in trimmed.split("/")):
+        raise PersistenceError(f"{context}: unsafe path component in data_rel {raw!r}")
+    posix = PurePosixPath(trimmed)
+    if not posix.parts or any(part in ("", ".", "..") for part in posix.parts):
         raise PersistenceError(f"{context}: unsafe path component in data_rel {raw!r}")
     return posix.as_posix()
 
@@ -198,25 +201,25 @@ def load_persistence_table(path: Path = DEFAULT_PERSISTENCE_TSV) -> tuple[Persis
     """Load and validate ``deploy/image/persistence.tsv``."""
     if not path.is_file():
         raise PersistenceError(f"persistence table not found: {path}")
-    raw_lines = [
-        line
-        for line in path.read_text(encoding="utf-8").splitlines()
+    numbered_lines: list[tuple[int, str]] = [
+        (line_no, line)
+        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
         if line.strip() and not line.lstrip().startswith("#")
     ]
-    if not raw_lines:
+    if not numbered_lines:
         raise PersistenceError(f"persistence table {path} is empty")
 
-    reader = csv.DictReader(raw_lines, delimiter="\t")
-    if reader.fieldnames is None or not REQUIRED_COLUMNS.issubset(set(reader.fieldnames)):
-        raise PersistenceError(
-            f"persistence table {path} missing required columns: {reader.fieldnames!r}"
-        )
+    header_line_no, header_line = numbered_lines[0]
+    fieldnames = next(csv.reader([header_line], delimiter="\t"))
+    if not REQUIRED_COLUMNS.issubset(set(fieldnames)):
+        raise PersistenceError(f"{path}:{header_line_no}: missing required columns: {fieldnames!r}")
 
     rows: list[PersistenceRow] = []
-    for row_num, raw in enumerate(reader, start=2):
+    for line_no, raw_line in numbered_lines[1:]:
+        raw = next(csv.DictReader([header_line, raw_line], delimiter="\t"))
         adr_item = (raw["adr_item"] or "").strip()
         kind = (raw["kind"] or "").strip()
-        context = f"{path}:{row_num} ({adr_item or 'unnamed'})"
+        context = f"{path}:{line_no} ({adr_item or 'unnamed'})"
         if not adr_item:
             raise PersistenceError(f"{context}: empty adr_item")
         if kind not in VALID_PERSISTENCE_KINDS:
@@ -278,14 +281,20 @@ def stage_data_tree(
         "": DirectorySpec("", "root", "root", root_uid, root_gid, 0o755),
     }
     explicit_dirs: set[str] = set()
+    file_paths: dict[str, str] = {}
     seen_bind_targets: set[str] = set()
     decisions: list[RowDecision] = []
 
-    def _ensure_intermediate(rel_path: str) -> None:
+    def _ensure_intermediate(rel_path: str, *, context: str) -> None:
         parts = PurePosixPath(rel_path).parts
         cur = ""
         for part in parts:
             cur = f"{cur}/{part}" if cur else part
+            if cur in file_paths:
+                raise PersistenceError(
+                    f"{context}: path {rel_path!r} conflicts with file entry "
+                    f"{cur!r} ({file_paths[cur]})"
+                )
             dirs.setdefault(cur, DirectorySpec(cur, "root", "root", root_uid, root_gid, 0o755))
 
     def _register_dir(
@@ -298,9 +307,14 @@ def stage_data_tree(
     ) -> None:
         if rel_path in explicit_dirs:
             raise PersistenceError(f"{context}: duplicate directory entry {rel_path!r}")
+        if rel_path in file_paths:
+            raise PersistenceError(
+                f"{context}: directory {rel_path!r} conflicts with file entry "
+                f"{file_paths[rel_path]}"
+            )
         parent = PurePosixPath(rel_path).parent.as_posix()
         if parent and parent != ".":
-            _ensure_intermediate(parent)
+            _ensure_intermediate(parent, context=context)
         uid = accounts.resolve_uid(owner, context=context)
         gid = accounts.resolve_gid(group, context=context)
         dirs[rel_path] = DirectorySpec(rel_path, owner, group, uid, gid, mode)
@@ -334,17 +348,29 @@ def stage_data_tree(
         if row.kind in _FILE_KINDS:
             if not rel:
                 raise PersistenceError(f"{context}: {row.kind!r} row requires data_rel")
+            if row.mode is None:
+                raise PersistenceError(f"{context}: {row.kind!r} row requires octal mode")
             if row.kind == "seeded" and not row.target_path.startswith("/"):
                 raise PersistenceError(
                     f"{context}: seeded row requires an absolute target_path, "
                     f"got {row.target_path!r}"
+                )
+            if rel in file_paths:
+                raise PersistenceError(
+                    f"{context}: duplicate file entry {rel!r} (already declared by "
+                    f"{file_paths[rel]})"
+                )
+            if rel in dirs:
+                raise PersistenceError(
+                    f"{context}: file {rel!r} conflicts with existing directory entry"
                 )
             # Validate declared owner/group exist even though the file itself is written later.
             accounts.resolve_uid(row.owner, context=context)
             accounts.resolve_gid(row.group, context=context)
             parent = PurePosixPath(rel).parent.as_posix()
             if parent and parent != ".":
-                _ensure_intermediate(parent)
+                _ensure_intermediate(parent, context=context)
+            file_paths[rel] = context
             decisions.append(RowDecision(row.adr_item, row.kind, rel, "file_parent"))
             continue
 

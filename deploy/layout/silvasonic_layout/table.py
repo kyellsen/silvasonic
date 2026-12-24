@@ -7,6 +7,7 @@ ADR-0057 §2.2 and §2.4). Standard library only; no CLI.
 from __future__ import annotations
 
 import fcntl
+import itertools
 import os
 import stat
 import struct
@@ -79,6 +80,15 @@ GPT_WRITE_ORDER: tuple[str, ...] = (
     "primary_entries",
     "primary_header",
     "protective_mbr",
+)
+
+#: Exact write order for clearing an existing table (sector 0 strictly first).
+GPT_CLEAR_ORDER: tuple[str, ...] = (
+    "clear_sector0",
+    "clear_primary_header",
+    "clear_primary_entries",
+    "clear_backup_entries",
+    "clear_backup_header",
 )
 
 #: Linux ioctl number for ``BLKGETSIZE64`` (read block device size in bytes).
@@ -599,9 +609,15 @@ def _parse_gpt_header(
 
 
 def _parse_gpt_entries(
-    raw_entries: bytes, num_entries: int, entry_size: int, expected_crc: int
+    raw_entries: bytes,
+    num_entries: int,
+    entry_size: int,
+    expected_crc: int,
+    *,
+    first_usable: int,
+    last_usable: int,
 ) -> tuple[ParsedPartition, ...]:
-    """Validate CRC32 and unpack non-empty GPT partition entries."""
+    """Validate CRC32, usable-range bounds, and non-overlap of GPT partition entries."""
     if num_entries <= 0 or entry_size < GPT_ENTRY_SIZE:
         raise TableParseError(f"invalid GPT entry geometry: count={num_entries}, size={entry_size}")
     total_len = num_entries * entry_size
@@ -630,6 +646,11 @@ def _parse_gpt_entries(
             raise TableParseError(f"GPT partition {idx + 1} has invalid UTF-16LE label") from exc
         if end_lba < start_lba:
             raise TableParseError(f"GPT partition {idx + 1} has end_lba < start_lba")
+        if start_lba < first_usable or end_lba > last_usable:
+            raise TableParseError(
+                f"GPT partition {idx + 1} ({start_lba}..{end_lba}) lies outside "
+                f"usable range [{first_usable}, {last_usable}]"
+            )
         partitions.append(
             ParsedPartition(
                 number=idx + 1,
@@ -641,6 +662,14 @@ def _parse_gpt_entries(
                 attributes=attrs,
             )
         )
+
+    by_start = sorted(partitions, key=lambda part: (part.start_lba, part.number))
+    for prev, curr in itertools.pairwise(by_start):
+        if prev.last_lba >= curr.start_lba:
+            raise TableParseError(
+                f"GPT partitions {prev.number} ({prev.start_lba}..{prev.last_lba}) and "
+                f"{curr.number} ({curr.start_lba}..{curr.last_lba}) overlap"
+            )
     return tuple(partitions)
 
 
@@ -650,7 +679,8 @@ def parse_gpt(disk_path: Path, *, sector_size: int = SECTOR_SIZE) -> ParsedGpt:
     Requires a valid protective MBR at sector 0; validates the primary GPT at
     LBA 1 and falls back to the backup GPT at ``total_sectors - 1`` if the
     primary copy is damaged. Raises ``TableParseError`` if sector 0 is not a
-    protective MBR or neither GPT copy is valid.
+    protective MBR, if neither GPT copy is valid, or if any partition lies
+    outside the usable LBA range or overlaps another partition.
     """
     _validate_sector_size(sector_size)
     disk_size = _get_disk_size_bytes(disk_path)
@@ -684,9 +714,26 @@ def parse_gpt(disk_path: Path, *, sector_size: int = SECTOR_SIZE) -> ParsedGpt:
                     entries_crc,
                 ) = _parse_gpt_header(raw_hdr, expected_my_lba=header_lba)
                 entries_len = num_entries * entry_size
+                ent_sectors = (entries_len + sector_size - 1) // sector_size
+                if (
+                    first_usable < 2 + ent_sectors
+                    or last_usable > total_sectors - 2 - ent_sectors
+                    or first_usable > last_usable
+                ):
+                    raise TableParseError(
+                        f"GPT usable range [{first_usable}, {last_usable}] is invalid "
+                        f"for disk of {total_sectors} sectors"
+                    )
                 fh.seek(entries_lba * sector_size)
                 raw_entries = fh.read(entries_len)
-                parts = _parse_gpt_entries(raw_entries, num_entries, entry_size, entries_crc)
+                parts = _parse_gpt_entries(
+                    raw_entries,
+                    num_entries,
+                    entry_size,
+                    entries_crc,
+                    first_usable=first_usable,
+                    last_usable=last_usable,
+                )
                 return ParsedGpt(
                     sector_size=sector_size,
                     total_sectors=total_sectors,
@@ -716,6 +763,55 @@ def _emit(hook: WriteHook | None, point: str) -> None:
         hook(point)
 
 
+def clear_table(
+    disk_path: Path,
+    *,
+    sector_size: int = SECTOR_SIZE,
+    hook: WriteHook | None = None,
+) -> None:
+    """Zero sector 0 and both GPT areas on *disk_path*, clearing sector 0 first.
+
+    Clearing order (ADR-0057 §2.4 step 1):
+    1. Sector 0 (LBA 0) — clears MBR/protective MBR immediately so no table is
+       recognized after this write.
+    2. Primary GPT header (LBA 1)
+    3. Primary GPT partition entry array (LBA 2..33)
+    4. Backup GPT partition entry array
+    5. Backup GPT header (``total_sectors - 1``)
+
+    Every write is bracketed by ``before_<step>`` and ``after_<step>`` hook
+    calls. Touches zero bytes outside sector 0 and the primary/backup GPT areas.
+    """
+    _validate_sector_size(sector_size)
+    disk_size = _get_disk_size_bytes(disk_path)
+    total_sectors = disk_size // sector_size
+    if total_sectors < 68:
+        raise InvalidLayoutError(f"disk too small to clear GPT areas ({total_sectors} sectors)")
+
+    ent_sectors = entry_array_sectors(sector_size)
+    backup_header_lba = total_sectors - 1
+    backup_entries_lba = backup_header_lba - ent_sectors
+
+    zero_sector = b"\x00" * sector_size
+    zero_entries = b"\x00" * (ent_sectors * sector_size)
+    steps: tuple[tuple[str, int, bytes], ...] = (
+        ("clear_sector0", 0, zero_sector),
+        ("clear_primary_header", 1 * sector_size, zero_sector),
+        ("clear_primary_entries", 2 * sector_size, zero_entries),
+        ("clear_backup_entries", backup_entries_lba * sector_size, zero_entries),
+        ("clear_backup_header", backup_header_lba * sector_size, zero_sector),
+    )
+
+    fd = os.open(str(disk_path), os.O_RDWR)
+    try:
+        for name, offset, payload in steps:
+            _emit(hook, f"before_{name}")
+            _pwrite_sync(fd, offset, payload)
+            _emit(hook, f"after_{name}")
+    finally:
+        os.close(fd)
+
+
 def write_gpt(
     disk_path: Path,
     layout: DiskLayout,
@@ -723,7 +819,12 @@ def write_gpt(
     *,
     hook: WriteHook | None = None,
 ) -> None:
-    """Write a GPT to *disk_path* with sector 0 strictly last and a hook around every write.
+    """Write a GPT to a cleared *disk_path* with sector 0 strictly last behind a hook.
+
+    Precondition: sector 0 must be all zeros (call ``clear_table()`` first on
+    any disk that may carry an existing MBR or GPT). Refuses a non-blank sector
+    0 with ``InvalidLayoutError`` before writing a single byte so an old
+    protective MBR or DOS table can never expose a half-written table.
 
     Write order (ADR-0057 §2.4 step 6, ADR-0044 §5.6):
     1. Backup GPT partition entry array
@@ -732,8 +833,9 @@ def write_gpt(
     4. Primary GPT header (LBA 1)
     5. Protective MBR (LBA 0) — the deciding sector.
 
-    Stopping before step 5 leaves a blank disk without a recognizable partition
-    table. Touches zero bytes outside sector 0 and the primary/backup GPT areas.
+    Stopping at any hook point before step 5 leaves no partition table
+    recognizable by ``parse_gpt`` or ``sfdisk``. Touches zero bytes outside
+    sector 0 and the primary/backup GPT areas.
     """
     _validate_sector_size(layout.sector_size)
     disk_size = _get_disk_size_bytes(disk_path)
@@ -755,6 +857,12 @@ def write_gpt(
 
     fd = os.open(str(disk_path), os.O_RDWR)
     try:
+        sector0 = os.pread(fd, sector_size, 0)
+        if len(sector0) != sector_size or any(sector0):
+            raise InvalidLayoutError(
+                "sector 0 is not blank; call clear_table() before write_gpt() so an "
+                "interrupted write cannot expose a pre-existing or partial table"
+            )
         for name, offset, payload in steps:
             _emit(hook, f"before_{name}")
             _pwrite_sync(fd, offset, payload)
