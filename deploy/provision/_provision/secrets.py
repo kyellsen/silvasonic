@@ -313,14 +313,11 @@ class SecretResolver:
             if isinstance(raw_pass, str):
                 self.redactor.register(raw_pass)
             if not isinstance(raw_user, str):
-                raise SecretResolutionError(
-                    f"gateway_login {ref!r}: missing string 'user' field"
-                )
+                raise SecretResolutionError(f"gateway_login {ref!r}: missing string 'user' field")
             user = _validate_gateway_user(raw_user)
             if raw_hash is not None and raw_pass is not None:
                 raise SecretResolutionError(
-                    f"gateway_login {ref!r}: specify either 'password_hash' or 'password', "
-                    "not both"
+                    f"gateway_login {ref!r}: specify either 'password_hash' or 'password', not both"
                 )
             if isinstance(raw_hash, str):
                 cleaned_hash = raw_hash.strip()

@@ -285,9 +285,7 @@ def _value_looks_like_secret(value: Any) -> bool:
     if isinstance(value, list):
         return any(_value_looks_like_secret(item) for item in value)
     if isinstance(value, dict):
-        return any(
-            _is_secret_key(str(k)) or _value_looks_like_secret(v) for k, v in value.items()
-        )
+        return any(_is_secret_key(str(k)) or _value_looks_like_secret(v) for k, v in value.items())
     return False
 
 
@@ -297,12 +295,7 @@ def _has_control_or_format_chars(text: str) -> bool:
 
 def derive_host_from_name(name: str) -> str | None:
     """Derive default hostname ``silvasonic-<ascii-slug>`` (at most 63 chars) from *name*."""
-    folded = (
-        unicodedata.normalize("NFKD", name)
-        .encode("ascii", "ignore")
-        .decode("ascii")
-        .lower()
-    )
+    folded = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii").lower()
     slug = re.sub(r"[^a-z0-9]+", "-", folded).strip("-")
     if not slug:
         return None
@@ -320,7 +313,9 @@ def _validate_https_url(
     issues: list[ValidationIssue],
 ) -> str | None:
     if not isinstance(raw, str):
-        issues.append(ValidationIssue(line, field, "invalid_type", "must be an https:// URL string"))
+        issues.append(
+            ValidationIssue(line, field, "invalid_type", "must be an https:// URL string")
+        )
         return None
     cleaned = raw.strip()
     if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
@@ -345,9 +340,7 @@ def _validate_https_url(
         )
         return None
     if parts.scheme != "https" or not parts.hostname:
-        issues.append(
-            ValidationIssue(line, field, "invalid_value", "must be a valid https:// URL")
-        )
+        issues.append(ValidationIssue(line, field, "invalid_value", "must be a valid https:// URL"))
         return None
     return cleaned.rstrip("/")
 
@@ -596,16 +589,22 @@ def _check_table_keys(
                 issues.append(
                     ValidationIssue(key_line, field, "unknown_key", f"unknown key {key!r}")
                 )
-        elif key not in {"gateway_login", "wifi", "fleet_url", "update_url", "ssh_keys", "station_env"}:
-            if _value_looks_like_secret(value):
-                issues.append(
-                    ValidationIssue(
-                        key_line,
-                        field,
-                        "secret_in_batch",
-                        "value looks like a secret; batch files must not carry secrets",
-                    )
+        elif key not in {
+            "gateway_login",
+            "wifi",
+            "fleet_url",
+            "update_url",
+            "ssh_keys",
+            "station_env",
+        } and _value_looks_like_secret(value):
+            issues.append(
+                ValidationIssue(
+                    key_line,
+                    field,
+                    "secret_in_batch",
+                    "value looks like a secret; batch files must not carry secrets",
                 )
+            )
 
 
 def _extract_toml_error_line(exc: tomllib.TOMLDecodeError) -> int:
@@ -814,9 +813,7 @@ def _validate_shared_fields(
         ln = line_map.get(f"{prefix}.network_helper", table_line)
         if not isinstance(raw_nh, bool):
             issues.append(
-                ValidationIssue(
-                    ln, f"{prefix}.network_helper", "invalid_type", "must be a boolean"
-                )
+                ValidationIssue(ln, f"{prefix}.network_helper", "invalid_type", "must be a boolean")
             )
         else:
             out["network_helper"] = raw_nh
@@ -892,7 +889,9 @@ def parse_and_validate_batch(
     batch_line = line_map.get("batch", 1)
     if not isinstance(raw_batch, dict):
         issues.append(
-            ValidationIssue(batch_line, "batch", "missing_section", "missing required [batch] table")
+            ValidationIssue(
+                batch_line, "batch", "missing_section", "missing required [batch] table"
+            )
         )
     else:
         _check_table_keys(
@@ -927,9 +926,7 @@ def parse_and_validate_batch(
             )
         else:
             cand = Path(raw_bundle.strip())
-            resolved_bundle = (
-                cand.resolve() if cand.is_absolute() else (base_dir / cand).resolve()
-            )
+            resolved_bundle = cand.resolve() if cand.is_absolute() else (base_dir / cand).resolve()
             if not resolved_bundle.exists() or not resolved_bundle.is_file():
                 issues.append(
                     ValidationIssue(
@@ -1056,7 +1053,9 @@ def parse_and_validate_batch(
             st_line = line_map.get(prefix, stations_line)
             if not isinstance(raw_station, dict):
                 issues.append(
-                    ValidationIssue(st_line, prefix, "invalid_type", "station entry must be a table")
+                    ValidationIssue(
+                        st_line, prefix, "invalid_type", "station entry must be a table"
+                    )
                 )
                 continue
 
@@ -1234,8 +1233,7 @@ def parse_and_validate_batch(
 
             gw_login: str | None = merged.get("gateway_login")
             gw_present = "gateway_login" in raw_station or (
-                isinstance(raw_doc.get("defaults"), dict)
-                and "gateway_login" in raw_doc["defaults"]
+                isinstance(raw_doc.get("defaults"), dict) and "gateway_login" in raw_doc["defaults"]
             )
             if gw_login is None and not gw_present:
                 issues.append(

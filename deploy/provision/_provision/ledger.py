@@ -1,4 +1,4 @@
-"""Append-only provisioning ledger with flock locking, fsync, and torn-line detection (ADR-0057 §2.3-§2.4).
+"""Append-only ledger with flock locking, fsync, and torn-line detection (ADR-0057 §2.3-§2.4).
 
 One JSON object per line in ``<batch>.ledger.jsonl`` beside the batch file.
 Every write holds an exclusive ``fcntl.flock`` lock, verifies the file has no
@@ -51,6 +51,7 @@ def _parse_event_kind(raw: Any) -> LedgerEventKind:
     if raw == "retired":
         return "retired"
     raise ValueError(f"invalid ledger event kind: {raw!r}")
+
 
 #: Short public prefix of a fleet token (never a full token).
 _TOKEN_PREFIX_RE: re.Pattern[str] = re.compile(r"^sft_[A-Za-z0-9]{4,12}$")
@@ -394,9 +395,7 @@ def _read_ledger_unlocked(ledger_path: Path) -> list[LedgerEvent]:
             ) from exc
         if not isinstance(parsed, dict):
             err_cls = TornLedgerError if is_last else LedgerCorruptionError
-            raise err_cls(
-                ledger_path, line_number=line_no, reason="JSON value must be an object"
-            )
+            raise err_cls(ledger_path, line_number=line_no, reason="JSON value must be an object")
         try:
             events.append(LedgerEvent.from_dict(parsed))
         except ValueError as exc:

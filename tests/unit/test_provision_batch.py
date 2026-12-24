@@ -1,4 +1,4 @@
-"""Unit tests for ``deploy/provision/provision.py check <batch>`` (ADR-0057 §2.3, §2.5, §2.9, R1)."""
+"""Unit tests for ``deploy/provision/provision.py check`` (ADR-0057 §2.3, §2.5, §2.9, R1)."""
 
 from __future__ import annotations
 
@@ -45,11 +45,7 @@ def _minimal_valid_batch_toml(
     stations_block = (
         stations
         if stations is not None
-        else (
-            '[[stations]]\n'
-            'name = "Meadow North"\n'
-            'gateway_login = "bench-gw"\n'
-        )
+        else ('[[stations]]\nname = "Meadow North"\ngateway_login = "bench-gw"\n')
     )
     defaults_block = f"[defaults]\n{defaults}\n" if defaults else ""
     return (
@@ -133,7 +129,8 @@ name = "Meadow North"
         bundle.write_bytes(b"x")
         batch_file = _write_batch(
             tmp_path / "batch.toml",
-            f'[batch]\nid = "Bad_ID!"\nbundle = "{bundle}"\n\n[[stations]]\nname = "A"\ngateway_login = "gw"\n',
+            f'[batch]\nid = "Bad_ID!"\nbundle = "{bundle}"\n\n'
+            '[[stations]]\nname = "A"\ngateway_login = "gw"\n',
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "batch.id" and i.line == 2 for i in issues)
@@ -143,7 +140,8 @@ name = "Meadow North"
 
         batch_file = _write_batch(
             tmp_path / "batch.toml",
-            '[batch]\nid = "b1"\nbundle = "does-not-exist.tar"\n\n[[stations]]\nname = "A"\ngateway_login = "gw"\n',
+            '[batch]\nid = "b1"\nbundle = "does-not-exist.tar"\n\n'
+            '[[stations]]\nname = "A"\ngateway_login = "gw"\n',
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "batch.bundle" and i.line == 3 for i in issues)
@@ -167,17 +165,23 @@ name = "Meadow North"
         bundle.write_bytes(b"x")
         batch_file = _write_batch(
             tmp_path / "batch.toml",
-            f'[batch]\nid = "b1"\nbundle = "{bundle}"\nfleet_url = "http://fleet.example.invalid"\n\n[[stations]]\nname = "A"\ngateway_login = "gw"\n',
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n'
+            'fleet_url = "http://fleet.example.invalid"\n\n'
+            '[[stations]]\nname = "A"\ngateway_login = "gw"\n',
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "batch.fleet_url" and i.line == 4 for i in issues)
 
         batch_cred = _write_batch(
             tmp_path / "batch_cred.toml",
-            f'[batch]\nid = "b1"\nbundle = "{bundle}"\nfleet_url = "https://user:secret@fleet.example.invalid"\n\n[[stations]]\nname = "A"\ngateway_login = "gw"\n',
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n'
+            'fleet_url = "https://user:secret@fleet.example.invalid"\n\n'
+            '[[stations]]\nname = "A"\ngateway_login = "gw"\n',
         )
         _, issues_cred = batch.parse_and_validate_batch(batch_cred)
-        assert any(i.field == "batch.fleet_url" and i.code == "secret_in_batch" for i in issues_cred)
+        assert any(
+            i.field == "batch.fleet_url" and i.code == "secret_in_batch" for i in issues_cred
+        )
 
     def test_invalid_group_refused(self, tmp_path: Path) -> None:
         from _provision import batch
@@ -186,7 +190,8 @@ name = "Meadow North"
         bundle.write_bytes(b"x")
         batch_file = _write_batch(
             tmp_path / "batch.toml",
-            f'[batch]\nid = "b1"\nbundle = "{bundle}"\ngroup = "Upper_Bad"\n\n[[stations]]\nname = "A"\ngateway_login = "gw"\n',
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\ngroup = "Upper_Bad"\n\n'
+            '[[stations]]\nname = "A"\ngateway_login = "gw"\n',
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "batch.group" and i.line == 4 for i in issues)
@@ -198,7 +203,8 @@ name = "Meadow North"
         bundle.write_bytes(b"x")
         batch_file = _write_batch(
             tmp_path / "batch.toml",
-            f'[batch]\nid = "b1"\nbundle = "{bundle}"\nupdate_channel = "nightly"\n\n[[stations]]\nname = "A"\ngateway_login = "gw"\n',
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\nupdate_channel = "nightly"\n\n'
+            '[[stations]]\nname = "A"\ngateway_login = "gw"\n',
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "batch.update_channel" and i.line == 4 for i in issues)
@@ -236,7 +242,9 @@ gateway_login = "gw"
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "stations[0].name" for i in issues)
         assert any(i.field == "stations[1].name" for i in issues)
-        assert any(i.field == "stations[3].name" and "duplicate" in i.message.lower() for i in issues)
+        assert any(
+            i.field == "stations[3].name" and "duplicate" in i.message.lower() for i in issues
+        )
 
     def test_station_host_validation_and_uniqueness(self, tmp_path: Path) -> None:
         from _provision import batch
@@ -268,7 +276,9 @@ gateway_login = "gw"
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "stations[0].host" for i in issues)
-        assert any(i.field == "stations[2].host" and "duplicate" in i.message.lower() for i in issues)
+        assert any(
+            i.field == "stations[2].host" and "duplicate" in i.message.lower() for i in issues
+        )
 
     def test_location_bounds_and_pairing(self, tmp_path: Path) -> None:
         from _provision import batch
@@ -303,7 +313,11 @@ gateway_login = "gw"
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "stations[0].latitude" for i in issues)
         assert any(i.field == "stations[1].longitude" for i in issues)
-        assert any("longitude" in i.field or "location" in i.field for i in issues if "stations[2]" in i.field)
+        assert any(
+            "longitude" in i.field or "location" in i.field
+            for i in issues
+            if "stations[2]" in i.field
+        )
 
     def test_invalid_timezone_refused(self, tmp_path: Path) -> None:
         from _provision import batch
@@ -312,7 +326,8 @@ gateway_login = "gw"
         bundle.write_bytes(b"x")
         batch_file = _write_batch(
             tmp_path / "batch.toml",
-            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n\n[[stations]]\nname = "A"\ntimezone = "Mars/Olympus"\ngateway_login = "gw"\n',
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n\n'
+            '[[stations]]\nname = "A"\ntimezone = "Mars/Olympus"\ngateway_login = "gw"\n',
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "stations[0].timezone" and i.line == 7 for i in issues)
@@ -324,7 +339,8 @@ gateway_login = "gw"
         bundle.write_bytes(b"x")
         batch_file = _write_batch(
             tmp_path / "batch.toml",
-            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n\n[[stations]]\nname = "A"\nlanguage = "de"\ngateway_login = "gw"\n',
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n\n'
+            '[[stations]]\nname = "A"\nlanguage = "de"\ngateway_login = "gw"\n',
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "stations[0].language" and i.line == 7 for i in issues)
@@ -408,7 +424,9 @@ gateway_login = "gw"
         bundle = tmp_path / "b.tar"
         bundle.write_bytes(b"x")
         priv = tmp_path / "id_ed25519"
-        priv.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE\n-----END OPENSSH PRIVATE KEY-----\n")
+        priv.write_text(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nFAKE\n-----END OPENSSH PRIVATE KEY-----\n"
+        )
         batch_file = _write_batch(
             tmp_path / "batch.toml",
             f"""
@@ -423,8 +441,12 @@ ssh_keys = ["missing.pub", "{priv.name}"]
 """,
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
-        assert any(i.field == "stations[0].ssh_keys" and "missing" in i.message.lower() for i in issues)
-        assert any(i.field == "stations[0].ssh_keys" and i.code == "secret_in_batch" for i in issues)
+        assert any(
+            i.field == "stations[0].ssh_keys" and "missing" in i.message.lower() for i in issues
+        )
+        assert any(
+            i.field == "stations[0].ssh_keys" and i.code == "secret_in_batch" for i in issues
+        )
 
     def test_unknown_keys_and_secret_like_keys_and_values_refused_all_at_once(
         self, tmp_path: Path
@@ -456,13 +478,34 @@ bogus_key = true
         )
         _, issues = batch.parse_and_validate_batch(batch_file)
         # All errors reported in one pass, each carrying its exact line number.
-        assert any(i.field == "batch.extra_unknown" and i.code == "unknown_key" and i.line == 4 for i in issues)
-        assert any(i.field == "batch.fleet_token" and i.code == "secret_in_batch" and i.line == 5 for i in issues)
-        assert any(i.field == "defaults.unknown_default" and i.code == "unknown_key" and i.line == 8 for i in issues)
-        assert any(i.field == "defaults.wifi_password" and i.code == "secret_in_batch" and i.line == 9 for i in issues)
-        assert any(i.field == "stations[0].gateway_login" and i.code == "secret_in_batch" and i.line == 13 for i in issues)
-        assert any(i.field == "stations[0].wifi" and i.code == "secret_in_batch" and i.line == 14 for i in issues)
-        assert any(i.field == "stations[0].bogus_key" and i.code == "unknown_key" and i.line == 16 for i in issues)
+        assert any(
+            i.field == "batch.extra_unknown" and i.code == "unknown_key" and i.line == 4
+            for i in issues
+        )
+        assert any(
+            i.field == "batch.fleet_token" and i.code == "secret_in_batch" and i.line == 5
+            for i in issues
+        )
+        assert any(
+            i.field == "defaults.unknown_default" and i.code == "unknown_key" and i.line == 8
+            for i in issues
+        )
+        assert any(
+            i.field == "defaults.wifi_password" and i.code == "secret_in_batch" and i.line == 9
+            for i in issues
+        )
+        assert any(
+            i.field == "stations[0].gateway_login" and i.code == "secret_in_batch" and i.line == 13
+            for i in issues
+        )
+        assert any(
+            i.field == "stations[0].wifi" and i.code == "secret_in_batch" and i.line == 14
+            for i in issues
+        )
+        assert any(
+            i.field == "stations[0].bogus_key" and i.code == "unknown_key" and i.line == 16
+            for i in issues
+        )
         assert len(issues) >= 7
 
 
@@ -472,8 +515,8 @@ class TestCheckCliAndBundleModels:
     def test_check_verifies_bundle_fetches_models_from_empty_cache_and_passes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from _provision import bundle_cache
         import model_assets
+        from _provision import bundle_cache
 
         built = build_test_slot_bundle(tmp_path / "bundle_build")
         pubkey = write_test_ssh_pubkey(tmp_path / "op.pub")
@@ -486,7 +529,7 @@ class TestCheckCliAndBundleModels:
                 defaults=(
                     'timezone = "Europe/Berlin"\n'
                     'microphone_profile = "generic_usb"\n'
-                    'microphones_expected = 2\n'
+                    "microphones_expected = 2\n"
                     f'ssh_keys = ["{pubkey}"]\n'
                 ),
             ),

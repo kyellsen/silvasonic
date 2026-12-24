@@ -152,9 +152,7 @@ def build_test_slot_bundle(
                 "path": item["path"],
                 "sha256": item["sha256"],
                 **(
-                    {"size_bytes": item["size_bytes"]}
-                    if item.get("size_bytes") is not None
-                    else {}
+                    {"size_bytes": item["size_bytes"]} if item.get("size_bytes") is not None else {}
                 ),
             }
             for item in release_models
@@ -171,7 +169,7 @@ def build_test_slot_bundle(
     (rootfs / "etc" / "machine-id").write_text("", encoding="utf-8")
 
     (rel_dir / "share" / "config" / "defaults.yml").write_text(
-        f"station:\n  name: \"Silvasonic MVP\"\nrecording:\n  auto_enrollment: true\n"
+        f'station:\n  name: "Silvasonic MVP"\nrecording:\n  auto_enrollment: true\n'
         f"  max_microphones: {max_microphones}\n",
         encoding="utf-8",
     )
@@ -291,10 +289,7 @@ def build_test_slot_bundle(
 def write_test_ssh_pubkey(path: Path, comment: str = "operator@example.invalid") -> Path:
     """Write a syntactically valid OpenSSH ed25519 public key file (not a real key)."""
     # 32-byte key blob inside standard OpenSSH ed25519 wire format (valid base64).
-    key_blob = (
-        "AAAAC3NzaC1lZDI1NTE5AAAAI"
-        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    )
+    key_blob = "AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"ssh-ed25519 {key_blob} {comment}\n", encoding="utf-8")
     return path

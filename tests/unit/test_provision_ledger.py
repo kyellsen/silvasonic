@@ -252,7 +252,9 @@ class TestLedgerConcurrentClaim:
 
         lp = tmp_path / "concurrent.ledger.jsonl"
         station_count = 16
-        candidates = [(f"Station-{i:02d}", f"silvasonic-station-{i:02d}") for i in range(station_count)]
+        candidates = [
+            (f"Station-{i:02d}", f"silvasonic-station-{i:02d}") for i in range(station_count)
+        ]
         candidates_json = json.dumps(candidates)
         ready_dir = tmp_path / "ready"
         ready_dir.mkdir()

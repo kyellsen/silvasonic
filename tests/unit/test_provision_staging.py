@@ -1,4 +1,4 @@
-"""Unit and property tests for in-memory station staging, guards, R5, and R6 (ADR-0057 §2.5, §2.8, §2.9)."""
+"""Unit and property tests for station staging, guards, R5, and R6 (ADR-0057 §2.5, §2.8, §2.9)."""
 
 from __future__ import annotations
 
@@ -85,9 +85,7 @@ def _make_batch_spec(
         if with_station_env
         else ""
     )
-    stations_toml = "\n".join(
-        f'[[stations]]\nname = "{nm}"\n' for nm in names
-    )
+    stations_toml = "\n".join(f'[[stations]]\nname = "{nm}"\n' for nm in names)
     batch_file = tmp_path / "batch.toml"
     batch_file.write_text(
         f"""
@@ -205,7 +203,9 @@ class TestStagedTreeAndManifest:
             assert sid_text == staged.station_id
             assert manifest_map["identity/station-id"].mode == 0o644
 
-            enc_raw = (data / "identity" / "credentials" / "encryption-key").read_text("ascii").strip()
+            enc_raw = (
+                (data / "identity" / "credentials" / "encryption-key").read_text("ascii").strip()
+            )
             assert len(base64.urlsafe_b64decode(enc_raw)) == 32
             assert manifest_map["identity/credentials"].mode == 0o700
             assert manifest_map["identity/credentials/encryption-key"].mode == 0o600
@@ -225,8 +225,14 @@ class TestStagedTreeAndManifest:
 
             fleet_env = (data / "identity" / "fleet.env").read_text(encoding="utf-8")
             assert "SILVASONIC_FLEET_URL=https://fleet.example.invalid" in fleet_env
-            assert (data / "identity" / "credentials" / "fleet-token").read_text("ascii").strip() == fleet_token
-            assert (manifest_map["identity/fleet.env"].uid, manifest_map["identity/fleet.env"].gid, manifest_map["identity/fleet.env"].mode) == (0, 450, 0o640)
+            assert (data / "identity" / "credentials" / "fleet-token").read_text(
+                "ascii"
+            ).strip() == fleet_token
+            assert (
+                manifest_map["identity/fleet.env"].uid,
+                manifest_map["identity/fleet.env"].gid,
+                manifest_map["identity/fleet.env"].mode,
+            ) == (0, 450, 0o640)
             assert manifest_map["identity/credentials/fleet-token"].mode == 0o600
 
             update_env = (data / "identity" / "update.env").read_text(encoding="utf-8")
@@ -240,7 +246,11 @@ class TestStagedTreeAndManifest:
             assert manifest_map["identity/network-helper.enabled"].mode == 0o644
             st_env_text = (data / "identity" / "station.env").read_text(encoding="utf-8")
             assert "SILVASONIC_API_WRITES_ENABLED=true" in st_env_text
-            assert (manifest_map["identity/station.env"].uid, manifest_map["identity/station.env"].gid, manifest_map["identity/station.env"].mode) == (0, 450, 0o640)
+            assert (
+                manifest_map["identity/station.env"].uid,
+                manifest_map["identity/station.env"].gid,
+                manifest_map["identity/station.env"].mode,
+            ) == (0, 450, 0o640)
 
             # 5. host/ files and dirs
             mid = (data / "host" / "machine-id").read_text("ascii")
@@ -260,7 +270,11 @@ class TestStagedTreeAndManifest:
             assert manifest_map["host/ssh/authorized_keys/station"].mode == 0o644
 
             assert (data / "host" / "home" / "station").is_dir()
-            assert (manifest_map["host/home/station"].uid, manifest_map["host/home/station"].gid, manifest_map["host/home/station"].mode) == (1000, 1000, 0o750)
+            assert (
+                manifest_map["host/home/station"].uid,
+                manifest_map["host/home/station"].gid,
+                manifest_map["host/home/station"].mode,
+            ) == (1000, 1000, 0o750)
 
             assert (data / "host" / "hostname").read_text("utf-8") == "silvasonic-meadow-north\n"
             assert manifest_map["host/hostname"].mode == 0o644
@@ -270,7 +284,10 @@ class TestStagedTreeAndManifest:
             nm_text = nm_files[0].read_text("utf-8")
             assert "ssid=BenchNet" in nm_text
             assert "psk=TestWifiPassphrase123" in nm_text
-            assert manifest_map[f"host/NetworkManager/system-connections/{nm_files[0].name}"].mode == 0o600
+            assert (
+                manifest_map[f"host/NetworkManager/system-connections/{nm_files[0].name}"].mode
+                == 0o600
+            )
 
             assert (data / "host" / "wifi-country").read_text("ascii") == "DE\n"
             assert manifest_map["host/wifi-country"].mode == 0o644
@@ -291,7 +308,11 @@ class TestStagedTreeAndManifest:
             clock_file = data / "host" / "timesync" / "clock"
             assert clock_file.is_file()
             assert clock_file.stat().st_mtime >= t_before - 2.0
-            assert (manifest_map["host/timesync/clock"].uid, manifest_map["host/timesync/clock"].gid, manifest_map["host/timesync/clock"].mode) == (452, 452, 0o644)
+            assert (
+                manifest_map["host/timesync/clock"].uid,
+                manifest_map["host/timesync/clock"].gid,
+                manifest_map["host/timesync/clock"].mode,
+            ) == (452, 452, 0o644)
 
             # host/timezone MUST NOT be written (ADR-0057 §2.5)
             assert not (data / "host" / "timezone").exists()
@@ -395,9 +416,7 @@ class TestStagedTreeAndManifest:
             assert list((data / "host" / "NetworkManager" / "system-connections").iterdir()) == []
             assert (data / "host" / "ssh" / "authorized_keys" / "station").read_bytes() == b""
 
-    def test_refuses_disk_backed_staging_base_and_cleans_on_exception(
-        self, tmp_path: Path
-    ) -> None:
+    def test_refuses_disk_backed_staging_base_and_cleans_on_exception(self, tmp_path: Path) -> None:
         from _provision import secrets as prov_secrets
         from _provision import staging
 
@@ -407,28 +426,32 @@ class TestStagedTreeAndManifest:
 
         # Disk-backed path (tmp_path under btrfs/ext4) must be refused.
         if not staging.is_in_memory_path(tmp_path):
-            with pytest.raises(staging.StagingError, match="in-memory|tmpfs"):
-                with staging.stage_station(
+            with (
+                pytest.raises(staging.StagingError, match=r"in-memory|tmpfs"),
+                staging.stage_station(
                     spec,
                     spec.stations[0],
                     prepared=prepared,
                     gateway_login=gw,
                     staging_base=tmp_path,
-                ):
-                    pass
+                ),
+            ):
+                pass
 
         # Exception inside context removes the in-memory staged directory.
         captured_root: Path | None = None
-        with pytest.raises(RuntimeError, match="boom"):
-            with staging.stage_station(
+        with (
+            pytest.raises(RuntimeError, match="boom"),
+            staging.stage_station(
                 spec,
                 spec.stations[0],
                 prepared=prepared,
                 gateway_login=gw,
-            ) as staged:
-                captured_root = staged.root_dir
-                assert captured_root.is_dir()
-                raise RuntimeError("boom")
+            ) as staged,
+        ):
+            captured_root = staged.root_dir
+            assert captured_root.is_dir()
+            raise RuntimeError("boom")
         assert captured_root is not None
         assert not captured_root.exists()
 
@@ -448,7 +471,7 @@ prepared = bundle_cache.prepare_bundle_and_models(
     keyring_path=Path({str(built.keyring_path)!r}),
     cache_dir=Path({str(cache_dir)!r}),
 )
-bf = Path({str(tmp_path / 'sig_batch.toml')!r})
+bf = Path({str(tmp_path / "sig_batch.toml")!r})
 bf.write_text(
     '[batch]\\nid = "sig"\\nbundle = "{built.bundle_path}"\\n\\n'
     '[[stations]]\\nname = "SigOne"\\ngateway_login = "gw"\\n',
@@ -584,10 +607,12 @@ class TestAbp4GuardsAndImports:
         assert call["allow_unprivileged"] is True
 
     def test_provision_modules_are_stdlib_plus_repo_imports_only(self) -> None:
-        allowed_roots = (
-            set(sys.stdlib_module_names)
-            | {"_provision", "silvasonic_layout", "silvasonic_slot", "model_assets"}
-        )
+        allowed_roots = set(sys.stdlib_module_names) | {
+            "_provision",
+            "silvasonic_layout",
+            "silvasonic_slot",
+            "model_assets",
+        }
         for py_file in sorted(PROVISION_DIR.rglob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
@@ -601,7 +626,7 @@ class TestAbp4GuardsAndImports:
 
 
 class TestDeviceUniquenessProperty:
-    """R5 property test: two stations share no device-unique value; re-staging keeps station-id only."""
+    """R5 property: two stations share no device-unique value; re-staging keeps id only."""
 
     def test_two_stations_share_no_device_values_and_restage_rotates_all_except_id(
         self, tmp_path: Path
@@ -620,20 +645,26 @@ class TestDeviceUniquenessProperty:
             assert uuid_match is not None
             return {
                 "station_id": (data / "identity" / "station-id").read_text("ascii").strip(),
-                "encryption_key": (
-                    data / "identity" / "credentials" / "encryption-key"
-                ).read_text("ascii").strip(),
-                "fleet_token": (
-                    data / "identity" / "credentials" / "fleet-token"
-                ).read_text("ascii").strip(),
+                "encryption_key": (data / "identity" / "credentials" / "encryption-key")
+                .read_text("ascii")
+                .strip(),
+                "fleet_token": (data / "identity" / "credentials" / "fleet-token")
+                .read_text("ascii")
+                .strip(),
                 "machine_id": (data / "host" / "machine-id").read_text("ascii").strip(),
                 "hostname": (data / "host" / "hostname").read_text("utf-8").strip(),
                 "seed_yml": (data / "identity" / "station-seed.yml").read_text("utf-8"),
                 "nm_uuid": uuid_match.group(1).strip(),
-                "ssh_ed25519_priv": (data / "host" / "ssh" / "ssh_host_ed25519_key").read_text("utf-8"),
-                "ssh_ed25519_pub": (data / "host" / "ssh" / "ssh_host_ed25519_key.pub").read_text("utf-8"),
+                "ssh_ed25519_priv": (data / "host" / "ssh" / "ssh_host_ed25519_key").read_text(
+                    "utf-8"
+                ),
+                "ssh_ed25519_pub": (data / "host" / "ssh" / "ssh_host_ed25519_key.pub").read_text(
+                    "utf-8"
+                ),
                 "ssh_ecdsa_priv": (data / "host" / "ssh" / "ssh_host_ecdsa_key").read_text("utf-8"),
-                "ssh_ecdsa_pub": (data / "host" / "ssh" / "ssh_host_ecdsa_key.pub").read_text("utf-8"),
+                "ssh_ecdsa_pub": (data / "host" / "ssh" / "ssh_host_ecdsa_key.pub").read_text(
+                    "utf-8"
+                ),
                 "ssh_rsa_priv": (data / "host" / "ssh" / "ssh_host_rsa_key").read_text("utf-8"),
                 "ssh_rsa_pub": (data / "host" / "ssh" / "ssh_host_rsa_key.pub").read_text("utf-8"),
                 "ssh_fps": dict(staged.ssh_host_key_fingerprints),
@@ -729,7 +760,9 @@ class TestProvisioningDocR6:
         assert "provision.py check" in text
 
         # Linked from docs/deployment/README.md and docs/index.md.
-        assert "provisioning.md" in (REPO_ROOT / "docs" / "deployment" / "README.md").read_text("utf-8")
+        assert "provisioning.md" in (REPO_ROOT / "docs" / "deployment" / "README.md").read_text(
+            "utf-8"
+        )
         assert "deployment/provisioning.md" in (REPO_ROOT / "docs" / "index.md").read_text("utf-8")
 
         # Extract the first ```toml block and validate it with our batch validator.
@@ -737,7 +770,7 @@ class TestProvisioningDocR6:
         assert match is not None, "provisioning.md must contain a ```toml example batch"
         toml_block = match.group(1)
 
-        # Materialize the placeholder relative files referenced by the example batch inside tmp_path.
+        # Materialize the placeholder files referenced by the example batch inside tmp_path.
         for rel_file in re.findall(r'bundle\s*=\s*"([^"]+)"', toml_block):
             p = tmp_path / rel_file
             p.parent.mkdir(parents=True, exist_ok=True)

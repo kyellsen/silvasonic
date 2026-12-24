@@ -1,4 +1,4 @@
-"""Bundle verification, image unpack cache, ``debugfs`` inspection, and model fetch (ADR-0057 §2.4-§2.5).
+"""Bundle verification, image cache, ``debugfs`` inspection, and model fetch (ADR-0057 §2.4-§2.5).
 
 Verifies the slot bundle with ``silvasonic_slot.bundle``, enforces platform
 ``rpi5-arm64`` and at least 180 days of signing certificate validity, unpacks
@@ -193,8 +193,18 @@ def _unpack_bundle_images(
     """Unpack ``boot.img`` and ``root.img`` into cache atomically, verifying SHA-256."""
     bundle_cache_dir.mkdir(parents=True, exist_ok=True)
     targets = (
-        ("boot.img.zst", bundle_cache_dir / "boot.img", manifest.boot_size_bytes, manifest.boot_sha256),
-        ("root.img.zst", bundle_cache_dir / "root.img", manifest.root_size_bytes, manifest.root_sha256),
+        (
+            "boot.img.zst",
+            bundle_cache_dir / "boot.img",
+            manifest.boot_size_bytes,
+            manifest.boot_sha256,
+        ),
+        (
+            "root.img.zst",
+            bundle_cache_dir / "root.img",
+            manifest.root_size_bytes,
+            manifest.root_sha256,
+        ),
     )
 
     with tarfile.open(bundle_path, "r:") as tf:
@@ -208,7 +218,9 @@ def _unpack_bundle_images(
             if src_fh is None:
                 raise BundleCheckError(f"cannot read {member_name} from {bundle_path}")
 
-            tmp_path = bundle_cache_dir / f".{dest_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+            tmp_path = (
+                bundle_cache_dir / f".{dest_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+            )
             digest = hashlib.sha256()
             written = 0
             try:

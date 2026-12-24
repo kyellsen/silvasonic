@@ -1,4 +1,4 @@
-"""In-memory ``0700`` staged tree and pure-data ownership manifest for one station (ADR-0057 §2.5, §2.8, §2.9).
+"""In-memory ``0700`` staged tree and ownership manifest for one station (ADR-0057 §2.5, §2.8).
 
 Builds every item of ADR-0057 §2.5 whose maker is ``writer`` inside a ``0700``
 directory on an in-memory filesystem (``tmpfs``/``ramfs``, defaulting to
@@ -261,7 +261,7 @@ def verify_staged_identity_dir(
     data_dir: Path,
     identity_dir: Path,
 ) -> None:
-    """Enforce chief_1 L2 precondition: staged tree exists, is ours, and is ``0700`` before abp4 runs.
+    """Enforce chief_1 L2: staged tree exists, is ours, and is ``0700`` before abp4 runs.
 
     ``abp4``'s identity writers silently create a missing ``--identity-dir`` and
     all its ancestors. Calling this check before every identity writer ensures
@@ -375,7 +375,7 @@ def _generate_ssh_host_keys(
     *,
     redactor: SecretRedactor,
 ) -> dict[str, str]:
-    """Generate ed25519, ecdsa, and rsa host key pairs with ``ssh-keygen`` and return fingerprints."""
+    """Generate ed25519, ecdsa, and rsa host key pairs with ``ssh-keygen`` and fingerprints."""
     ssh_keygen = shutil.which("ssh-keygen")
     if ssh_keygen is None:
         raise StagingError("ssh-keygen is required to generate SSH host keys")
@@ -505,7 +505,7 @@ def _stage_gateway_env(
     payload = (
         f"SILVASONIC_GATEWAY_USER={validated_user}\n"
         f"SILVASONIC_GATEWAY_PASSWORD_HASH={cleaned_hash}\n"
-    ).encode("utf-8")
+    ).encode()
     install_mod._atomic_write_identity_bytes(
         identity_dir / "gateway.env",
         payload,
@@ -674,7 +674,9 @@ def stage_station(
                 provisioned_at=now_iso,
                 updated_at=now_iso,
             )
-            provisioned.write_provisioned_mark_durable(data_dir / "update" / "provisioned.json", mark)
+            provisioned.write_provisioned_mark_durable(
+                data_dir / "update" / "provisioned.json", mark
+            )
             _reg_file(
                 "update/provisioned.json",
                 owner="root",
@@ -690,7 +692,9 @@ def stage_station(
         # 5. identity/* via imported abp4 commands (with chief_1 L1 & L2 guards)
         install_mod = load_abp4_install_module()
         identity_dir = data_dir / "identity"
-        target_station_id = existing_station_id if existing_station_id is not None else generate_uuid7()
+        target_station_id = (
+            existing_station_id if existing_station_id is not None else generate_uuid7()
+        )
 
         verify_staged_identity_dir(staging_root, data_dir, identity_dir)
         id_result: dict[str, Any] = install_mod.init_identity(
@@ -830,9 +834,9 @@ def stage_station(
 
         # identity/station.env (optional, only if batch sets operator keys)
         if station.station_env:
-            st_env_payload = (
-                "\n".join(f"{k}={v}" for k, v in station.station_env) + "\n"
-            ).encode("utf-8")
+            st_env_payload = ("\n".join(f"{k}={v}" for k, v in station.station_env) + "\n").encode(
+                "utf-8"
+            )
             _write_staged_file(identity_dir / "station.env", st_env_payload, mode=0o640)
             _reg_file(
                 "identity/station.env",
@@ -905,7 +909,7 @@ def stage_station(
         # 9. host/hostname
         _write_staged_file(
             data_dir / "host" / "hostname",
-            f"{station.host}\n".encode("utf-8"),
+            f"{station.host}\n".encode(),
             mode=0o644,
         )
         _reg_file(

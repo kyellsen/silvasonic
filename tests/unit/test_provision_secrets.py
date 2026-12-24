@@ -194,11 +194,157 @@ wifi_country = "DE"
         for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
             assert secret not in proc.stdout
             assert secret not in proc.stderr
-        # No file outside the input batch_file may contain any canary secret or carry it in its name.
+        # No file outside batch_file may contain any canary secret or carry it in its name.
         for p in tmp_path.rglob("*"):
             for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
                 assert secret not in p.name
             if p.is_file() and p != batch_file:
                 text = p.read_text(encoding="utf-8", errors="replace")
                 for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
+                    assert secret not in text
+
+    def test_end_to_end_check_ledger_and_staging_leak_sweep(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Exercise check, ledger, and staging with canary secrets and sweep every output."""
+        from _provision import batch, bundle_cache, ledger, staging
+        from _provision import secrets as prov_secrets
+
+        from tests.unit._provision_fixtures import build_test_slot_bundle
+
+        built = build_test_slot_bundle(tmp_path / "b")
+        cache_dir = tmp_path / "cache"
+        models_dir = cache_dir / "models"
+        for rel_path, blob in built.model_blobs.items():
+            dst = models_dir / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        batch_file = tmp_path / "sweep.toml"
+        batch_file.write_text(
+            f"""
+[batch]
+id = "sweep-batch"
+bundle = "{built.bundle_path}"
+bundle_sha256 = "{built.bundle_sha256}"
+fleet_url = "https://fleet.example.invalid"
+
+[[stations]]
+name = "Sweep Station"
+wifi = "bench-wifi"
+wifi_country = "DE"
+gateway_login = "bench-gw"
+""",
+            encoding="utf-8",
+        )
+
+        # 1. Run CLI check
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_DIR / "provision.py"),
+                "check",
+                str(batch_file),
+                "--keyring",
+                str(built.keyring_path),
+                "--cache-dir",
+                str(cache_dir),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+        # 2. Resolve secrets via helper, claim in ledger, stage in memory, write written event
+        record = tmp_path / "helper_env.json"
+        helper = _make_secret_helper(tmp_path / "helper.py", record_file=record)
+        redactor = prov_secrets.SecretRedactor()
+        redactor.register(CANARY_FLEET_TOKEN)
+        resolver = prov_secrets.SecretResolver(command=[str(helper)], redactor=redactor)
+        gw = resolver.resolve_gateway_login("bench-gw")
+        wifi = resolver.resolve_wifi("bench-wifi")
+
+        spec, issues = batch.parse_and_validate_batch(batch_file)
+        assert not issues and spec is not None
+        prepared = bundle_cache.prepare_bundle_and_models(
+            built.bundle_path,
+            expected_sha256=built.bundle_sha256,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            redactor=redactor,
+        )
+
+        lp = ledger.ledger_path_for_batch(batch_file)
+        started = ledger.claim_next_station(
+            lp,
+            batch_id=spec.batch_id,
+            candidates=[(spec.stations[0].name, spec.stations[0].host)],
+            bundle_release=prepared.bundle_manifest.release,
+            bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+            redactor=redactor,
+        )
+        assert started is not None
+
+        enc_key_canary = ""
+        ssh_priv_canary = ""
+        with staging.stage_station(
+            spec,
+            spec.stations[0],
+            prepared=prepared,
+            gateway_login=gw,
+            wifi=wifi,
+            fleet_token=CANARY_FLEET_TOKEN,
+            existing_station_id=started.station_id,
+            redactor=redactor,
+        ) as staged:
+            enc_key_canary = (
+                (staged.data_dir / "identity" / "credentials" / "encryption-key")
+                .read_text("ascii")
+                .strip()
+            )
+            ssh_priv_canary = (
+                (staged.data_dir / "host" / "ssh" / "ssh_host_ed25519_key")
+                .read_text("utf-8")
+                .strip()
+            )
+            manifest_text = json.dumps(staged.manifest.to_dict())
+            written = ledger.LedgerEvent(
+                event="written",
+                batch_id=spec.batch_id,
+                station_id=staged.station_id,
+                name=spec.stations[0].name,
+                host=spec.stations[0].host,
+                bundle_release=prepared.bundle_manifest.release,
+                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                token_prefix="sft_CANA",
+                ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+            )
+            ledger.append_event(lp, written, redactor=redactor)
+
+        captured_io = capsys.readouterr()
+        all_canaries = (
+            CANARY_GW_HASH,
+            CANARY_WIFI_PSK,
+            CANARY_FLEET_TOKEN,
+            enc_key_canary,
+            ssh_priv_canary,
+        )
+        for secret in all_canaries:
+            assert secret
+            assert secret not in proc.stdout
+            assert secret not in proc.stderr
+            assert secret not in captured_io.out
+            assert secret not in captured_io.err
+            assert secret not in manifest_text
+            assert secret not in lp.read_text("utf-8")
+
+        # Sweep every file and filename created under tmp_path (excluding our test helper script).
+        for p in tmp_path.rglob("*"):
+            for secret in all_canaries:
+                assert secret not in p.name
+            if p.is_file() and p != helper:
+                text = p.read_text(encoding="utf-8", errors="replace")
+                for secret in all_canaries:
                     assert secret not in text
