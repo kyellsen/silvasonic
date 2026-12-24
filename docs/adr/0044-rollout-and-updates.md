@@ -500,6 +500,7 @@ Not decided here. Each has its options, a recommendation and what the recommenda
     * *Recommended: (a).* *Cost:* the dates of §5.8 hang on a person's days as well as on the builders'. (b) costs nothing if nothing fails, and days without recording if step 3 or step 5 does.
 2. **Where the first signing key lives.**
     * *Options:* (a) a key made on the owner's workstation and kept in the owner's password store, with a self-signed certificate valid for two years; each bundle is signed there by hand. (b) The offline root CA of §2.4 now, on a medium kept offline, with a first intermediate. (c) The key as a secret of the CI, so that a build signs its own bundle.
+    * **Decided: (a)** (owner, 2026-12-24). The public certificate is `deploy/image/keyring/slot-keyring.pem`; the private key is in no repository.
     * *Recommended: (a).* *Cost:* one key to guard, and a station that trusts it until an update brings the root CA's keyring. (b) costs a day of careful work before 31 December and a written procedure. (c) puts the key on a host that is always online, which §2.4 excludes for the root.
 3. **The bootloader's own watchdog.**
     * *Options:* (a) leave `BOOT_WATCHDOG_TIMEOUT` unset in this step. (b) Set it on today's system before the conversion, with one reboot. (c) Set it once a second board has shown the value.
