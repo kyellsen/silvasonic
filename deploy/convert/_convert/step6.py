@@ -37,7 +37,9 @@ from _convert.common import (
     emit_kill_point,
     fingerprint_from_table,
     fsync_directory,
+    invalidate_steps_after,
     require_copies_verified,
+    require_no_later_step_proven,
     require_step_proven,
     sha256_file,
     under_root,
@@ -243,6 +245,8 @@ def run_step6_format(
     root: Path = Path("/"),
     boot_source_dir: Path | None = None,
     boot_a_mount_dir: Path | None = None,
+    dt_root: Path | None = None,
+    slot_lib_dir: Path | None = None,
     sys_block_dir: Path = Path("/sys/block"),
     mkfs_vfat_bin: str = "mkfs.vfat",
     apply: bool = False,
@@ -253,7 +257,34 @@ def run_step6_format(
     state = store.load()
     require_copies_verified(state)
     require_step_proven(state, 5)
+    require_no_later_step_proven(state, 6)
     table, _ = _verify_gpt_and_fingerprint(disk_path, state)
+
+    # H2: never format boot-a when autoboot.txt already commits it or when booted from p3/p4.
+    autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
+    with _open_bootsel_dir(
+        bootsel_part_path=boot_part_path,
+        bootsel_mount_dir=boot_source_dir,
+        writable=False,
+    ) as check_p1_dir:
+        ab_state = autoboot_mod.inspect_autoboot_file(check_p1_dir / "autoboot.txt")
+        if ab_state != "missing":
+            raise PreconditionError(
+                f"refusing to format boot-a while autoboot.txt exists on partition 1 "
+                f"(state={ab_state!r}); roll back step 6 first if re-formatting"
+            )
+
+    dt_available = dt_root is not None or (
+        (Path("/proc/device-tree/chosen/bootloader/partition").is_file())
+        or (Path("/run/silvasonic-dt/chosen/bootloader/partition").is_file())
+    )
+    if dt_available:
+        booted_part, _is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
+        if booted_part in (3, 4):
+            raise PreconditionError(
+                f"refusing to format boot-a while running from partition {booted_part}; "
+                "partition 3 (boot-a) is already booted"
+            )
 
     verify_kernel_partitions_match_table(disk_path, table, sys_block_dir=sys_block_dir)
 
@@ -648,5 +679,6 @@ def run_step6_rollback(
         "status": "rolled_back",
         "rolled_back_at": utc_now_iso(),
     }
+    invalidate_steps_after(state, 6)
     store.save(state, hook=hook)
     return {"status": "rolled_back", "autoboot_removed": removed}

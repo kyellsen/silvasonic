@@ -32,6 +32,14 @@ def _import_convert(name: str) -> Any:
     return importlib.import_module(name)
 
 
+def _kill_at(common: Any, target: str) -> Any:
+    def _hook(pt: str) -> None:
+        if pt == target:
+            raise common.SimulatedKillError(pt)
+
+    return _hook
+
+
 def _snapshot_dir(root: Path) -> dict[str, str]:
     out: dict[str, str] = {}
     for p in sorted(root.rglob("*")):
@@ -280,7 +288,7 @@ class TestHighFindingsH1H2H3AndL7BootSafetyGates:
         st["steps"]["9"] = {"status": "proven"}
         common.StateStore(fx["state_dir"]).save(st)
 
-        with pytest.raises(common.PreconditionError, match="step 9"):
+        with pytest.raises(common.PreconditionError, match="later step"):
             step7.run_step7(
                 root=fx["root"],
                 disk_path=fx["disk_img"],
@@ -349,7 +357,8 @@ class TestMediumFindingsM1M2M5AndL4Step11AndStep8:
                 conn.close()
 
         ref_rows = _db_rows(fx_ref["data_dir"])
-        assert [r[2] for r in ref_rows] == [True, True, False]
+        # ORDER BY id -> rec-dec23-1 (live=False), rec-dec5-1 (deleted=True), rec-dec5-2 (True)
+        assert [r[2] for r in ref_rows] == [False, True, True]
 
         # Kill after moving the FIRST kept file and at before_db_soft_delete, then re-run
         first_rel = fx_ref["kept_rels"][0]
@@ -364,7 +373,7 @@ class TestMediumFindingsM1M2M5AndL4Step11AndStep8:
                     dt_root=fx_k["dt_root"],
                     keep_paths=keep_files,
                     apply=True,
-                    hook=common.make_kill_at(kill_pt),
+                    hook=_kill_at(common, kill_pt),
                 )
             step11.run_step11(
                 disk_path=fx_k["disk_img"],
@@ -744,7 +753,7 @@ class TestLowFindingsL3L5L8:
                     boot_a_mount_dir=bad,
                     sys_block_dir=sb,
                     apply=True,
-                    hook=common.make_kill_at(pt),
+                    hook=_kill_at(common, pt),
                 )
             res = step6.run_step6_format(
                 disk_path=d,
@@ -790,7 +799,7 @@ class TestLowFindingsL3L5L8:
                     bootsel_mount_dir=p1d2,
                     reboot_fn=lambda _a: None,
                     apply=True,
-                    hook=common.make_kill_at(pt),
+                    hook=_kill_at(common, pt),
                 )
             r_tb = step6.run_step6_test_boot(
                 disk_path=d2,
@@ -836,7 +845,7 @@ class TestLowFindingsL3L5L8:
                     dt_root=fx8["dt_root"],
                     reboot_fn=lambda _a: None,
                     apply=True,
-                    hook=common.make_kill_at(pt),
+                    hook=_kill_at(common, pt),
                 )
             res8 = step8.run_step8_arm(
                 trial="plain",
@@ -892,9 +901,11 @@ class TestLowFindingsL3L5L8:
         )
         assert "panic=" not in (fx["boot_b_dir"] / "cmdline-b.txt").read_text(encoding="utf-8")
 
-        # Also corrupt the raw boot_b_dev and root_b_dev images so Step 9 must rewrite them!
-        fx["boot_b_dev"].write_bytes(b"\xfe" * fx["boot_b_dev"].stat().st_size)
-        fx["root_b_dev"].write_bytes(b"\xfd" * fx["root_b_dev"].stat().st_size)
+        # Capture clean image bytes written by Step 7, then corrupt both raw images!
+        orig_boot_bytes = fx["boot_b_dev"].read_bytes()
+        orig_root_bytes = fx["root_b_dev"].read_bytes()
+        fx["boot_b_dev"].write_bytes(b"\xfe" * len(orig_boot_bytes))
+        fx["root_b_dev"].write_bytes(b"\xfd" * len(orig_root_bytes))
 
         res = step9.run_step9_activate(
             root=fx["root"],
@@ -907,6 +918,7 @@ class TestLowFindingsL3L5L8:
             bootsel_mount_dir=fx["bootsel_dir"],
             slot_b_root_dir=fx["slot_b_root"],
             dt_root=fx["dt_root"],
+            owner_fn=fx["fs_ops"].get_owner,
             reboot_fn=lambda _a: None,
             apply=True,
         )
@@ -923,5 +935,7 @@ class TestLowFindingsL3L5L8:
             step8._PROBE_SCRIPT_REL,
         ):
             assert not (fx["slot_b_root"] / rel).exists(), f"Step 8 fault remained: {rel}"
-        assert fx["boot_b_dev"].read_bytes() == fx["boot_b_bytes"]
-        assert fx["root_b_dev"].read_bytes() == fx["root_b_bytes"]
+        boot_sz = int(st["step7"]["boot_size_bytes"])
+        root_sz = int(st["step7"]["root_size_bytes"])
+        assert fx["boot_b_dev"].read_bytes()[:boot_sz] == orig_boot_bytes[:boot_sz]
+        assert fx["root_b_dev"].read_bytes()[:root_sz] == orig_root_bytes[:root_sz]

@@ -28,6 +28,7 @@ from _convert.common import (
     emit_kill_point,
     fingerprint_from_table,
     fsync_directory,
+    invalidate_steps_after,
     require_copies_verified,
     require_step_proven,
     sha256_file,
@@ -378,5 +379,6 @@ def run_step10_rollback(
         "status": "rolled_back",
         "rolled_back_at": utc_now_iso(),
     }
+    invalidate_steps_after(state, 10)
     store.save(state, hook=hook)
     return {"status": "rolled_back", "autoboot_removed": removed}

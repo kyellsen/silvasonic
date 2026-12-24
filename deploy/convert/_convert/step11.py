@@ -44,7 +44,9 @@ from _convert.common import (
     emit_kill_point,
     fingerprint_from_table,
     fsync_directory,
+    invalidate_steps_after,
     require_copies_verified,
+    require_no_later_step_proven,
     require_step_proven,
     utc_now_iso,
     verify_disk_fingerprint,
@@ -181,7 +183,12 @@ def _run_db_recording_update(
         "                [req['now_us'], *ids],\n"
         "            )\n"
         "            conn.commit()\n"
-        "        print(json.dumps(ids))\n"
+        "        all_rows = conn.execute(\n"
+        "            f\"SELECT id FROM recordings WHERE deletion_reason = 'retention' \"\n"
+        "            f'AND (raw_path IN ({ph}) OR processed_path IN ({ph})) ORDER BY id',\n"
+        "            [*rels, *rels],\n"
+        "        ).fetchall()\n"
+        "        print(json.dumps([str(r[0]) for r in all_rows]))\n"
         "    else:\n"
         "        ids = list(req['recording_ids'])\n"
         "        if ids:\n"
@@ -243,7 +250,12 @@ def _run_db_recording_update(
                     [now_us, *ids],
                 )
                 conn.commit()
-            return ids
+            all_rows = conn.execute(
+                f"SELECT id FROM recordings WHERE deletion_reason = 'retention' "
+                f"AND (raw_path IN ({ph}) OR processed_path IN ({ph})) ORDER BY id",
+                [*rels, *rels],
+            ).fetchall()
+            return [str(r[0]) for r in all_rows]
 
         ids = list(recording_ids)
         if ids:
@@ -270,37 +282,76 @@ def _run_db_recording_update(
         conn.close()
 
 
-def _collect_kept_rel_files(recorder_root: Path, keep_paths: Sequence[Path]) -> list[str]:
-    """Resolve ``--keep`` paths relative to *recorder_root* into sorted relative file paths."""
+def _collect_kept_rel_files(
+    recorder_root: Path,
+    keep_paths: Sequence[Path],
+    *,
+    kept_root: Path | None = None,
+) -> list[str]:
+    """Resolve ``--keep`` paths relative to *recorder_root* (or *kept_root* on resume, M1/M5)."""
     rec_resolved = recorder_root.resolve()
+    kept_resolved = kept_root.resolve() if kept_root is not None else None
     rels: set[str] = set()
     for kp in keep_paths:
-        # Accept paths relative to recorder_root or under /var/lib/silvasonic/recorder/
         kp_str = str(kp)
         if kp_str.startswith("/var/lib/silvasonic/recorder/"):
-            cand = recorder_root / kp_str.removeprefix("/var/lib/silvasonic/recorder/")
+            rel_hint = Path(kp_str.removeprefix("/var/lib/silvasonic/recorder/"))
+            cand = recorder_root / rel_hint
         elif kp.is_absolute():
             cand = kp
+            try:
+                rel_hint = cand.resolve().relative_to(rec_resolved)
+            except ValueError as exc:
+                raise PreconditionError(
+                    f"--keep path {kp} resolves outside recorder directory {rec_resolved}"
+                ) from exc
         else:
+            rel_hint = kp
             cand = recorder_root / kp
-        if not cand.exists():
-            continue
-        cand_res = cand.resolve()
-        if not cand_res.is_relative_to(rec_resolved):
+
+        matched_here: set[str] = set()
+        if cand.exists():
+            cand_res = cand.resolve()
+            if not cand_res.is_relative_to(rec_resolved):
+                raise PreconditionError(
+                    f"--keep path {kp} resolves outside recorder directory {rec_resolved}"
+                )
+            if cand_res.is_file():
+                matched_here.add(cand_res.relative_to(rec_resolved).as_posix())
+            elif cand_res.is_dir():
+                for dirpath, dirnames, filenames in os.walk(cand_res):
+                    dirnames.sort()
+                    filenames.sort()
+                    cur = Path(dirpath)
+                    for name in filenames:
+                        p = cur / name
+                        if p.is_file() and not p.is_symlink():
+                            matched_here.add(p.relative_to(rec_resolved).as_posix())
+
+        # On resume after a kill, already-moved files live under kept_root (M1).
+        if kept_resolved is not None and kept_resolved.is_dir():
+            kept_cand = kept_resolved / rel_hint
+            if kept_cand.exists():
+                kept_cand_res = kept_cand.resolve()
+                if kept_cand_res.is_relative_to(kept_resolved):
+                    if kept_cand_res.is_file():
+                        matched_here.add(kept_cand_res.relative_to(kept_resolved).as_posix())
+                    elif kept_cand_res.is_dir():
+                        for dirpath, dirnames, filenames in os.walk(kept_cand_res):
+                            dirnames.sort()
+                            filenames.sort()
+                            cur = Path(dirpath)
+                            for name in filenames:
+                                p = cur / name
+                                if p.is_file() and not p.is_symlink():
+                                    matched_here.add(p.relative_to(kept_resolved).as_posix())
+
+        if not matched_here:
             raise PreconditionError(
-                f"--keep path {kp} resolves outside recorder directory {rec_resolved}"
+                f"--keep path {kp} does not match any file under {rec_resolved}"
+                + (f" or {kept_resolved}" if kept_resolved is not None else "")
             )
-        if cand_res.is_file():
-            rels.add(cand_res.relative_to(rec_resolved).as_posix())
-        elif cand_res.is_dir():
-            for dirpath, dirnames, filenames in os.walk(cand_res):
-                dirnames.sort()
-                filenames.sort()
-                cur = Path(dirpath)
-                for name in filenames:
-                    p = cur / name
-                    if p.is_file() and not p.is_symlink():
-                        rels.add(p.relative_to(rec_resolved).as_posix())
+        rels.update(matched_here)
     return sorted(rels)
 
 
@@ -343,6 +394,74 @@ def _open_bootsel(
         yield mnt
 
 
+def _verify_autoboot_and_confirmed_slot(
+    *,
+    data_dir: Path,
+    boot_part_path: Path | None,
+    bootsel_mount_dir: Path | None,
+    dt_root: Path | None,
+    slot_lib_dir: Path | None,
+) -> str:
+    """Refuse Step 11 unless ``autoboot.txt`` points to the confirmed running image slot (H1)."""
+    autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
+    state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
+
+    slot_st = state_mod.read_state(data_dir / "update" / "state.json")
+    if (
+        slot_st is None
+        or slot_st.pending_trial is not None
+        or slot_st.confirmed_slot not in ("a", "b")
+    ):
+        raise PreconditionError(
+            "refusing step 11: data/update/state.json does not record a confirmed A/B slot "
+            "without a pending trial"
+        )
+    confirmed_slot = slot_st.confirmed_slot
+    slot_rec = slot_st.slots[confirmed_slot]
+    if slot_rec.kind != "image" or slot_rec.status != "confirmed":
+        raise PreconditionError(
+            f"refusing step 11: confirmed slot {confirmed_slot!r} is not a confirmed image slot "
+            f"(kind={slot_rec.kind!r}, status={slot_rec.status!r})"
+        )
+
+    with _open_bootsel(
+        boot_part_path=boot_part_path, bootsel_mount_dir=bootsel_mount_dir, writable=False
+    ) as p1_dir:
+        ab_state = autoboot_mod.inspect_autoboot_file(p1_dir / "autoboot.txt")
+    expected_ab = f"valid_{confirmed_slot}"
+    if ab_state != expected_ab:
+        raise PreconditionError(
+            f"refusing step 11: partition 1 autoboot.txt state is {ab_state!r}, expected "
+            f"{expected_ab!r} matching confirmed slot {confirmed_slot!r} "
+            "(would leave disk unbootable)"
+        )
+
+    dt_available = dt_root is not None or (
+        Path("/proc/device-tree/chosen/bootloader/partition").is_file()
+        or Path("/run/silvasonic-dt/chosen/bootloader/partition").is_file()
+    )
+    if dt_available:
+        booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
+        expected_part = 3 if confirmed_slot == "a" else 4
+        if booted_part != expected_part or is_trial:
+            raise PreconditionError(
+                f"refusing step 11: booted device tree reports partition={booted_part} "
+                f"tryboot={is_trial}, expected confirmed slot {confirmed_slot!r} "
+                f"(partition={expected_part}, tryboot=False)"
+            )
+    return confirmed_slot
+
+
+def _exempt_top_entries(data_dir: Path, state_dir: Path) -> set[str]:
+    """Return top-level names under *data_dir* that Step 11 must never move (LF11, L4)."""
+    exempt = set(_AB_DATA_TOP_ENTRIES)
+    data_res = data_dir.resolve()
+    state_res = state_dir.resolve()
+    if state_res != data_res and state_res.is_relative_to(data_res):
+        exempt.add(state_res.relative_to(data_res).parts[0])
+    return exempt
+
+
 def run_step11(
     *,
     disk_path: Path,
@@ -350,6 +469,8 @@ def run_step11(
     data_dir: Path = Path("/data"),
     boot_part_path: Path | None = None,
     bootsel_mount_dir: Path | None = None,
+    dt_root: Path | None = None,
+    slot_lib_dir: Path | None = None,
     keep_paths: Sequence[Path] = (),
     apply: bool = False,
     hook: KillHook | None = None,
@@ -359,7 +480,15 @@ def run_step11(
     state = store.load()
     require_copies_verified(state)
     require_step_proven(state, 10)
+    require_no_later_step_proven(state, 11)
     _verify_gpt(disk_path, state)
+    _verify_autoboot_and_confirmed_slot(
+        data_dir=data_dir,
+        boot_part_path=boot_part_path,
+        bootsel_mount_dir=bootsel_mount_dir,
+        dt_root=dt_root,
+        slot_lib_dir=slot_lib_dir,
+    )
 
     silv_link = data_dir / "silvasonic"
     ident_link = data_dir / "identity"
@@ -368,27 +497,35 @@ def run_step11(
     if not (ident_link.exists() or ident_link.is_symlink()):
         raise PreconditionError(f"missing {ident_link}; cannot retire today's system")
 
-    # Determine kept recordings (supports resume if some already moved to kept/)
+    # Determine kept recordings (supports resume if some already moved to kept/; refuses unknown)
+    kept_dir = data_dir / "kept"
     recorder_dir = (data_dir / "silvasonic").resolve() / "recorder"
-    kept_rels = _collect_kept_rel_files(recorder_dir, keep_paths)
+    kept_rels = _collect_kept_rel_files(recorder_dir, keep_paths, kept_root=kept_dir)
     excluded_id_files = list(
         dict.fromkeys(
             [
                 *(state.get("step7", {}).get("unreferenced_identity_files") or []),
+                "stage2-migration",
                 "cutover-state.json",
             ]
         )
     )
+    ident_resolved = ident_link.resolve()
+    excluded_present = [
+        rel
+        for rel in excluded_id_files
+        if (ident_resolved / rel).exists() or (ident_resolved / rel).is_symlink()
+    ]
 
-    old_top_entries = sorted(
-        p.name for p in data_dir.iterdir() if p.name not in _AB_DATA_TOP_ENTRIES
-    )
+    exempt_top = _exempt_top_entries(data_dir, state_dir)
+    old_top_entries = sorted(p.name for p in data_dir.iterdir() if p.name not in exempt_top)
 
+    excl_display = ", ".join(excluded_present) if excluded_present else "none"
     plan = [
         f"Step 11 plan (retire today's system by atomic renames only) on {data_dir}:",
         "  1. renameat2(RENAME_EXCHANGE): var/lib/silvasonic <-> silvasonic + fsync parents",
         "  2. renameat2(RENAME_EXCHANGE): etc/silvasonic <-> identity + fsync parents",
-        f"  3. Move excluded identity files ({len(excluded_id_files)} candidate(s)) into "
+        f"  3. Move excluded identity files ({len(excluded_present)}: {excl_display}) into "
         f"legacy-root/{_EXCLUDED_IDENTITY_SUBDIR}/",
         f"  4. Move old root entries ({len(old_top_entries)}: {', '.join(old_top_entries[:8])}) "
         "into legacy-root/ by rename",
@@ -405,6 +542,7 @@ def run_step11(
             "status": "dry_run",
             "plan": plan,
             "old_top_entries": old_top_entries,
+            "excluded_identity_files": excluded_present,
             "kept_recordings_count": len(kept_rels),
         }
 
@@ -441,19 +579,19 @@ def run_step11(
     excl_base = legacy_root / _EXCLUDED_IDENTITY_SUBDIR
     for rel in excluded_id_files:
         src = data_dir / "identity" / rel
+        dst = excl_base / rel
         if src.exists() or src.is_symlink():
-            dst = excl_base / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             emit_kill_point(hook, f"step11.before_move_excluded:{rel}")
             os.rename(src, dst)
             fsync_directory(src.parent)
             fsync_directory(dst.parent)
             emit_kill_point(hook, f"step11.after_move_excluded:{rel}")
-            if rel not in moved_excluded:
-                moved_excluded.append(rel)
+        if (dst.exists() or dst.is_symlink()) and rel not in moved_excluded:
+            moved_excluded.append(rel)
 
     # 4. Move the rest of the old root tree on data into legacy-root/ by rename
-    for name in sorted(p.name for p in data_dir.iterdir() if p.name not in _AB_DATA_TOP_ENTRIES):
+    for name in sorted(p.name for p in data_dir.iterdir() if p.name not in exempt_top):
         src = data_dir / name
         dst = legacy_root / name
         if dst.exists() or dst.is_symlink():
@@ -467,11 +605,13 @@ def run_step11(
         emit_kill_point(hook, f"step11.after_move_old:{name}")
         if name not in moved_old_top:
             moved_old_top.append(name)
+    # Reconstruct entries already moved to legacy-root/ before an earlier kill (M1).
+    for entry in sorted(legacy_root.iterdir(), key=lambda p: p.name):
+        if entry.name != _EXCLUDED_IDENTITY_SUBDIR and entry.name not in moved_old_top:
+            moved_old_top.append(entry.name)
 
     # 5. Move kept recordings into kept/ by rename and soft-delete live DB rows (like Janitor)
-    kept_dir = data_dir / "kept"
     recorder_dir_post = data_dir / "silvasonic" / "recorder"
-    newly_moved_kept: list[str] = []
     for rel in kept_rels:
         src = recorder_dir_post / rel
         dst = kept_dir / rel
@@ -483,11 +623,10 @@ def run_step11(
             fsync_directory(dst.parent)
             _prune_empty_dirs(src.parent, stop_at=recorder_dir_post)
             emit_kill_point(hook, f"step11.after_move_kept:{rel}")
-            if rel not in moved_kept:
-                moved_kept.append(rel)
-            newly_moved_kept.append(rel)
+        if dst.is_file() and rel not in moved_kept:
+            moved_kept.append(rel)
 
-    all_kept_for_db = sorted(set(moved_kept) | set(newly_moved_kept))
+    all_kept_for_db = sorted(set(moved_kept) | set(kept_rels))
     if all_kept_for_db:
         db_path = data_dir / "silvasonic" / "database" / "silvasonic.db"
         emit_kill_point(hook, "step11.before_db_soft_delete")
@@ -519,15 +658,18 @@ def run_step11(
             emit_kill_point(hook, f"step11.after_move_boot:{entry.name}")
             if entry.name not in moved_boot_entries:
                 moved_boot_entries.append(entry.name)
+        for entry in sorted(legacy_boot.iterdir(), key=lambda p: p.name):
+            if entry.name not in moved_boot_entries:
+                moved_boot_entries.append(entry.name)
 
     completed_iso = utc_now_iso()
     state["step11"] = {
         "completed_at": completed_iso,
-        "moved_excluded_identity": moved_excluded,
-        "moved_old_top_entries": moved_old_top,
-        "moved_kept_recordings": moved_kept,
-        "soft_deleted_recording_ids": soft_deleted_ids,
-        "moved_boot_entries": moved_boot_entries,
+        "moved_excluded_identity": sorted(moved_excluded),
+        "moved_old_top_entries": sorted(moved_old_top),
+        "moved_kept_recordings": sorted(moved_kept),
+        "soft_deleted_recording_ids": sorted(soft_deleted_ids),
+        "moved_boot_entries": sorted(moved_boot_entries),
         "kept_db_policy": (
             "soft_delete_retention (matches Janitor: deleted_at=utc_epoch_us, "
             "deletion_reason='retention' so live rows only point to existing workspace files)"
@@ -696,5 +838,6 @@ def run_step11_rollback(
         "status": "rolled_back",
         "rolled_back_at": utc_now_iso(),
     }
+    invalidate_steps_after(state, 11)
     store.save(state, hook=hook)
     return {"status": "rolled_back"}

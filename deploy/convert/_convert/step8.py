@@ -17,6 +17,7 @@ to run ``accept_station.py`` while signed in to slot B as ``station``.
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import json
 import os
 import re
@@ -39,6 +40,7 @@ from _convert.common import (
     fingerprint_from_table,
     fsync_directory,
     require_copies_verified,
+    require_no_later_step_proven,
     require_step_proven,
     under_root,
     utc_now_iso,
@@ -468,6 +470,7 @@ def run_step8_arm(
     store = StateStore(state_dir)
     state = store.load()
     _verify_step8_preconditions(disk_path, state)
+    require_no_later_step_proven(state, 8)
     _check_trial_order(state, trial)
 
     booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
@@ -615,12 +618,20 @@ def run_step8_arm(
     slot_state.last_updated_at = state_mod.utc_now_iso()
     state_mod.write_state_durable(root / "update" / "state.json", slot_state)
 
+    # Remove any stale acceptance verdict from an earlier held attempt before arming (M2).
+    if trial == "held":
+        (root / "update" / "held-trial-acceptance.json").unlink(missing_ok=True)
+
+    # Record current audit log length so record() only accepts entries written AFTER arming (M2).
+    armed_audit_count = len(state_mod.read_audit_log(root / "update" / "update-log.jsonl"))
+
     # Record armed trial metadata in conversion state BEFORE rebooting
     trials_map[trial] = {
         "status": "armed",
         "trial_id": trial_id,
         "armed_at": utc_now_iso(),
         "armed_wall_s": armed_wall,
+        "armed_audit_count": armed_audit_count,
         **fault_meta,
     }
     step8_state["trials"] = trials_map
@@ -861,6 +872,27 @@ def run_step8_record(
                 probe_doc = parsed
 
     audit_entries = state_mod.read_audit_log(root / "update" / "update-log.jsonl")
+    armed_audit_count = armed_rec.get("armed_audit_count")
+    if isinstance(armed_audit_count, int) and armed_audit_count >= 0:
+        new_audit_entries = audit_entries[armed_audit_count:]
+    else:
+        new_audit_entries = audit_entries
+
+    def _parse_iso_ts(raw: Any) -> dt.datetime | None:
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        txt = raw.strip()
+        if txt.endswith(("Z", "z")):
+            txt = txt[:-1] + "+00:00"
+        try:
+            parsed_dt = dt.datetime.fromisoformat(txt)
+        except ValueError:
+            return None
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=dt.UTC)
+        return parsed_dt.astimezone(dt.UTC)
+
+    armed_at_dt = _parse_iso_ts(armed_rec.get("armed_at"))
     slot_st = state_mod.read_state(root / "update" / "state.json")
     trial_id = str(armed_rec["trial_id"])
 
@@ -878,6 +910,11 @@ def run_step8_record(
         failures.append(f"recording is not back on today's system: {rec_detail}")
 
     if trial == "control":
+        if back_wall <= armed_wall:
+            failures.append(
+                f"no reboot occurred after arming control trial "
+                f"(boot_time={back_wall} <= armed_wall_s={armed_wall})"
+            )
         if probe_doc.get("trial_id") == trial_id:
             failures.append("plain reboot entered the trial slot unexpectedly")
         reason_summary = "plain reboot stayed on partition 3 without entering trial"
@@ -894,12 +931,14 @@ def run_step8_record(
             failures.append(f"slot B cmdline unexpected: {cmdline!r}")
         matching_fail = [
             e
-            for e in audit_entries
+            for e in new_audit_entries
             if e.get("result") == "confirm_failed"
             and "recorder" in str(e.get("reason", "")).lower()
         ]
         if not matching_fail:
-            failures.append("update-log.jsonl lacks expected confirm_failed (recorder) entry")
+            failures.append(
+                "update-log.jsonl lacks fresh confirm_failed (recorder) entry since arming"
+            )
         else:
             reason_summary = str(matching_fail[-1].get("reason", "confirm_failed"))
 
@@ -917,11 +956,17 @@ def run_step8_record(
             )
         else:
             acc = json.loads(acc_path.read_text(encoding="utf-8"))
+            acc_dt = _parse_iso_ts(acc.get("checked_at"))
             if acc.get("ok") is not True:
                 failures.append(f"accept_station.py did not pass in held trial: {acc}")
-        dl_entries = [e for e in audit_entries if e.get("result") == "deadline_timeout"]
+            elif armed_at_dt is not None and (acc_dt is None or acc_dt < armed_at_dt):
+                failures.append(
+                    f"held trial acceptance record is stale (checked_at={acc.get('checked_at')!r} "
+                    f"< armed_at={armed_rec.get('armed_at')!r})"
+                )
+        dl_entries = [e for e in new_audit_entries if e.get("result") == "deadline_timeout"]
         if not dl_entries:
-            failures.append("update-log.jsonl lacks expected deadline_timeout entry")
+            failures.append("update-log.jsonl lacks fresh deadline_timeout entry since arming")
         else:
             reason_summary = str(dl_entries[-1].get("reason", "deadline_timeout"))
 
@@ -935,7 +980,9 @@ def run_step8_record(
         cmdline = str(probe_doc.get("cmdline", ""))
         if "panic=" not in cmdline:
             failures.append(f"slot B cmdline missing panic= token: {cmdline!r}")
-        if any(e.get("result") == "confirmed" and e.get("to_slot") == "b" for e in audit_entries):
+        if any(
+            e.get("result") == "confirmed" and e.get("to_slot") == "b" for e in new_audit_entries
+        ):
             failures.append("slot B was unexpectedly confirmed during panic trial")
         reason_summary = "panic trial ended via panic=10 reboot back to partition 3"
 

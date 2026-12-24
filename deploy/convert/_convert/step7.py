@@ -47,7 +47,9 @@ from _convert.common import (
     fingerprint_from_table,
     fsync_directory,
     get_disk_size_bytes,
+    invalidate_steps_after,
     require_copies_verified,
+    require_no_later_step_proven,
     require_step_proven,
     sha256_file,
     under_root,
@@ -300,6 +302,8 @@ def _copy_dir_tree_with_owner(
     dir_mode: int,
     chown_fn: ChownFn,
     file_mode_override: int | None = None,
+    hook: KillHook | None = None,
+    hook_prefix: str | None = None,
 ) -> int:
     """Copy regular files and subdirectories from *src_dir* into *dst_dir* with image UID/GID."""
     dst_dir.mkdir(parents=True, exist_ok=True)
@@ -329,7 +333,8 @@ def _copy_dir_tree_with_owner(
                 if file_mode_override is not None
                 else stat.S_IMODE(src.lstat().st_mode)
             )
-            atomic_write_bytes(dst, src.read_bytes(), mode=src_mode)
+            prefix = f"{hook_prefix}:{name}" if hook_prefix else None
+            atomic_write_bytes(dst, src.read_bytes(), mode=src_mode, hook=hook, hook_prefix=prefix)
             chown_fn(dst, uid, gid)
             copied += 1
     return copied
@@ -970,6 +975,7 @@ def _stage_conversion_tool_beside_state(
     *,
     slot_lib_dir: Path | None,
     persistence_path: Path,
+    hook: KillHook | None = None,
 ) -> None:
     """Copy self-contained ``convert.py``, ``_convert/``, ``slot/``, ``persistence.tsv`` (LF12).
 
@@ -982,6 +988,7 @@ def _stage_conversion_tool_beside_state(
     src_resolved = src_convert_dir.resolve()
     dst_resolved = state_dir.resolve()
 
+    emit_kill_point(hook, "step7.before_stage_tool")
     if src_resolved != dst_resolved:
         shutil.copy2(src_convert_dir / "convert.py", state_dir / "convert.py")
         os.chmod(state_dir / "convert.py", 0o755)
@@ -1019,6 +1026,8 @@ def _stage_conversion_tool_beside_state(
     dst_tsv = state_dir / "persistence.tsv"
     if persistence_path.resolve() != dst_tsv.resolve():
         shutil.copy2(persistence_path, dst_tsv)
+    fsync_directory(state_dir)
+    emit_kill_point(hook, "step7.after_stage_tool")
 
 
 def run_step7(
@@ -1049,6 +1058,7 @@ def run_step7(
     state = store.load()
     require_copies_verified(state)
     require_step_proven(state, 6)
+    require_no_later_step_proven(state, 7)
 
     rec_fp = state.get("disk_fingerprint", {})
     sector_size = int(rec_fp.get("sector_size", 512))
@@ -1265,6 +1275,8 @@ def run_step7(
                     dir_mode=mode,
                     chown_fn=chown_fn,
                     file_mode_override=0o600,
+                    hook=hook,
+                    hook_prefix="step7.nm_conn",
                 )
             elif rel == "host/NetworkManager/state":
                 _copy_dir_tree_with_owner(
@@ -1274,6 +1286,8 @@ def run_step7(
                     gid=gid,
                     dir_mode=mode,
                     chown_fn=chown_fn,
+                    hook=hook,
+                    hook_prefix="step7.nm_state",
                 )
             elif rel == "host/rfkill":
                 _copy_dir_tree_with_owner(
@@ -1283,6 +1297,8 @@ def run_step7(
                     gid=gid,
                     dir_mode=mode,
                     chown_fn=chown_fn,
+                    hook=hook,
+                    hook_prefix="step7.rfkill",
                 )
             elif rel == "host/wifi-country":
                 cc = _read_wifi_country(root)
@@ -1302,7 +1318,13 @@ def run_step7(
                             continue
                         kmode = 0o644 if key_file.name.endswith(".pub") else 0o600
                         kdst = dst / key_file.name
-                        atomic_write_bytes(kdst, key_file.read_bytes(), mode=kmode)
+                        atomic_write_bytes(
+                            kdst,
+                            key_file.read_bytes(),
+                            mode=kmode,
+                            hook=hook,
+                            hook_prefix=f"step7.ssh:{key_file.name}",
+                        )
                         chown_fn(kdst, uid, gid)
             elif rel == "host/ssh/authorized_keys":
                 dst.mkdir(parents=True, exist_ok=True)
@@ -1343,7 +1365,9 @@ def run_step7(
                 chown_fn(dst, uid, gid)
             elif rel == "host/timezone":
                 tz = _read_timezone(root)
-                atomic_write_bytes(dst, f"{tz}\n".encode(), mode=mode)
+                atomic_write_bytes(
+                    dst, f"{tz}\n".encode(), mode=mode, hook=hook, hook_prefix="step7.timezone"
+                )
                 chown_fn(dst, uid, gid)
             elif rel == "host/machine-id":
                 atomic_write_bytes(
@@ -1362,6 +1386,8 @@ def run_step7(
                     gid=gid,
                     dir_mode=mode,
                     chown_fn=chown_fn,
+                    hook=hook,
+                    hook_prefix="step7.journal",
                 )
             elif rel == "host/timesync":
                 _copy_dir_tree_with_owner(
@@ -1371,6 +1397,8 @@ def run_step7(
                     gid=gid,
                     dir_mode=mode,
                     chown_fn=chown_fn,
+                    hook=hook,
+                    hook_prefix="step7.timesync",
                 )
             elif rel == "host/caddy":
                 _copy_dir_tree_with_owner(
@@ -1380,6 +1408,8 @@ def run_step7(
                     gid=gid,
                     dir_mode=mode,
                     chown_fn=chown_fn,
+                    hook=hook,
+                    hook_prefix="step7.caddy",
                 )
             else:
                 raise PreconditionError(f"unhandled persistence.tsv data_rel: {rel!r}")
@@ -1463,6 +1493,7 @@ def run_step7(
         state_dir,
         slot_lib_dir=slot_lib_dir,
         persistence_path=tsv_path,
+        hook=hook,
     )
 
     state["step7"] = {
@@ -1567,5 +1598,6 @@ def run_step7_rollback(
         "status": "rolled_back",
         "rolled_back_at": utc_now_iso(),
     }
+    invalidate_steps_after(state, 7)
     store.save(state, hook=hook)
     return {"status": "rolled_back"}

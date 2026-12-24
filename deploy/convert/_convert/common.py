@@ -273,14 +273,48 @@ class StateStore:
 
 
 def require_step_proven(state: dict[str, Any], step_num: int) -> None:
-    """Raise PreconditionError unless *step_num* is recorded as ``proven``."""
+    """Raise PreconditionError unless every prerequisite step ``0..step_num`` is ``proven``."""
     steps = state.get("steps", {})
-    entry = steps.get(str(step_num))
-    if not isinstance(entry, dict) or entry.get("status") != "proven":
-        actual = entry.get("status") if isinstance(entry, dict) else "not run"
-        raise PreconditionError(
-            f"prerequisite step {step_num} is not proven (current status: {actual})"
-        )
+    for req in range(step_num + 1):
+        entry = steps.get(str(req))
+        if not isinstance(entry, dict) or entry.get("status") != "proven":
+            actual = entry.get("status") if isinstance(entry, dict) else "not run"
+            raise PreconditionError(
+                f"prerequisite step {req} is not proven (current status: {actual})"
+            )
+
+
+def require_no_later_step_proven(state: dict[str, Any], step_num: int) -> None:
+    """Raise PreconditionError if any step strictly after *step_num* is currently ``proven``."""
+    steps = state.get("steps", {})
+    for later in sorted(spec.number for spec in STEP_REGISTRY):
+        if later <= step_num:
+            continue
+        entry = steps.get(str(later))
+        if isinstance(entry, dict) and entry.get("status") == "proven":
+            raise PreconditionError(
+                f"refusing to run step {step_num}: later step {later} is already proven "
+                "(roll back later steps first)"
+            )
+
+
+def invalidate_steps_after(state: dict[str, Any], step_num: int) -> list[int]:
+    """Mark every step ``k > step_num`` that was proven/in-progress as ``invalidated``."""
+    steps = state.setdefault("steps", {})
+    invalidated: list[int] = []
+    now = utc_now_iso()
+    for later in sorted(spec.number for spec in STEP_REGISTRY):
+        if later <= step_num:
+            continue
+        entry = steps.get(str(later))
+        if isinstance(entry, dict) and entry.get("status") in ("proven", "in_progress"):
+            steps[str(later)] = {
+                "status": "invalidated",
+                "invalidated_by_rollback_of": step_num,
+                "invalidated_at": now,
+            }
+            invalidated.append(later)
+    return invalidated
 
 
 def require_copies_verified(state: dict[str, Any]) -> None:

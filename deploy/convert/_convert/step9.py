@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from _convert import gpt, memroot, slot_bridge, step7, step8
+from _convert import gpt, memroot, slot_bridge, step6, step7, step8
 from _convert.common import (
     KillHook,
     PreconditionError,
@@ -32,7 +32,9 @@ from _convert.common import (
     emit_kill_point,
     fingerprint_from_table,
     get_disk_size_bytes,
+    invalidate_steps_after,
     require_copies_verified,
+    require_no_later_step_proven,
     require_step_proven,
     under_root,
     utc_now_iso,
@@ -40,6 +42,7 @@ from _convert.common import (
 )
 
 DEFAULT_ROOT_B_MOUNT = Path("/run/silvasonic-convert/mnt-root-b")
+DEFAULT_BOOT_A_MOUNT = Path("/run/silvasonic-convert/mnt-boot-a")
 DEFAULT_BOOTSEL_MOUNT = Path("/run/silvasonic-convert/mnt-bootsel")
 
 
@@ -81,6 +84,7 @@ def run_step9_activate(
     state = store.load()
     require_copies_verified(state)
     require_step_proven(state, 8)
+    require_no_later_step_proven(state, 9)
     _verify_gpt(disk_path, state)
 
     booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
@@ -175,6 +179,11 @@ def run_step9_activate(
             yield mnt
 
     with _open_root_b() as mounted_root_b:
+        # Ensure no Step 8 trial artifacts exist in slot B (fresh image already has none;
+        # also covers synthetic slot_b_root_dir fixtures in tests, L8).
+        step8._clean_slot_b_trial_artifacts(
+            mounted_root_b, created_dirs=list((state.get("step8") or {}).get("created_dirs") or [])
+        )
         step7._write_machine_id_to_slot_root(mounted_root_b, machine_id_val, hook=hook)
         findings = step7.verify_slot_b_ready(
             root=root,
@@ -293,6 +302,7 @@ def run_step9_confirm(
     state = store.load()
     require_copies_verified(state)
     require_step_proven(state, 8)
+    require_no_later_step_proven(state, 9)
     _verify_gpt(disk_path, state)
 
     booted_part, _is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
@@ -364,6 +374,8 @@ def run_step9_rollback(
     data_dir: Path = Path("/data"),
     boot_part_path: Path | None = None,
     bootsel_mount_dir: Path | None = None,
+    boot_a_part_path: Path | None = None,
+    boot_a_mount_dir: Path | None = None,
     slot_lib_dir: Path | None = None,
     reboot_fn: Callable[[str], None] | None = None,
     trigger_reboot: bool = True,
@@ -379,9 +391,52 @@ def run_step9_rollback(
         raise PreconditionError(
             "cannot roll back to today's system after step 11 retired it; run step11-rollback first"
         )
+    if state.get("steps", {}).get("10", {}).get("status") == "proven":
+        raise PreconditionError(
+            "step 10 already updated slot A; slot A is no longer today's system — "
+            "use `step10-rollback` to delete autoboot.txt and boot partition 1 instead"
+        )
 
     autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
     state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
+
+    # H3: refuse unless switcher state still records slot A as kind=legacy, status=confirmed.
+    slot_st = state_mod.read_state(data_dir / "update" / "state.json")
+    if (
+        slot_st is None
+        or slot_st.slots["a"].kind != "legacy"
+        or slot_st.slots["a"].status != "confirmed"
+    ):
+        a_kind = slot_st.slots["a"].kind if slot_st is not None else "missing"
+        a_status = slot_st.slots["a"].status if slot_st is not None else "missing"
+        raise PreconditionError(
+            f"refusing step9-rollback: slot A is not today's confirmed legacy slot "
+            f"(kind={a_kind!r}, status={a_status!r}; step 10 may be writing or have overwritten "
+            "slot A). Use `step10-rollback` to boot partition 1 (today's system) instead."
+        )
+
+    # H3: verify boot-a files still match the SHA-256 hashes Step 6 recorded.
+    expected_boot_files = (state.get("step6") or {}).get("boot_files")
+    if isinstance(expected_boot_files, dict) and expected_boot_files:
+        if boot_a_mount_dir is not None:
+            actual_hashes = step6._collect_tree_hashes(boot_a_mount_dir)
+            if actual_hashes != expected_boot_files:
+                raise PreconditionError(
+                    "refusing step9-rollback: boot-a files no longer match step 6 legacy boot "
+                    "hashes (slot A was modified); use `step10-rollback` to boot partition 1"
+                )
+        else:
+            dev_a = boot_a_part_path or Path("/dev/disk/by-partlabel/boot-a")
+            if boot_a_part_path is not None or (bootsel_mount_dir is None and dev_a.exists()):
+                with slot_bridge.mount_partition(
+                    dev_a, fstype="vfat", mountpoint=DEFAULT_BOOT_A_MOUNT, writable=False
+                ) as mnt_a:
+                    actual_hashes = step6._collect_tree_hashes(mnt_a)
+                if actual_hashes != expected_boot_files:
+                    raise PreconditionError(
+                        "refusing step9-rollback: boot-a files no longer match step 6 legacy boot "
+                        "hashes (slot A was modified); use `step10-rollback` to boot partition 1"
+                    )
 
     plan = [
         "Step 9 way back plan (return to today's system in slot A):",
@@ -435,6 +490,7 @@ def run_step9_rollback(
         "status": "rolled_back",
         "rolled_back_at": utc_now_iso(),
     }
+    invalidate_steps_after(state, 9)
     store.save(state, hook=hook)
 
     if trigger_reboot:

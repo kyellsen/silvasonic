@@ -371,8 +371,12 @@ def mount_partition(
             f"failed to mount {device} ({fstype}, {opts}) at {mountpoint}: "
             f"{(proc.stderr or proc.stdout).strip()}"
         )
+    body_exc: BaseException | None = None
     try:
         yield mountpoint
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
         uproc = subprocess.run(
             [umount_bin, str(mountpoint)],
@@ -383,7 +387,17 @@ def mount_partition(
         if uproc.returncode != 0:
             # Best-effort sync before retry once
             os.sync()
-            subprocess.run([umount_bin, str(mountpoint)], capture_output=True, check=False)
+            retry = subprocess.run(
+                [umount_bin, str(mountpoint)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if retry.returncode != 0 and body_exc is None:
+                err_txt = (retry.stderr or retry.stdout or uproc.stderr or uproc.stdout).strip()
+                raise PreconditionError(
+                    f"failed to unmount busy mountpoint {mountpoint} ({device}): {err_txt}"
+                )
 
 
 def parse_passwd_map(passwd_path: Path) -> dict[str, tuple[int, int, str]]:
