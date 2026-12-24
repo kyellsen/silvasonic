@@ -743,18 +743,10 @@ def _vm_gateway_info_from_netns(
     return int(doc["status"]), str(doc["body"])
 
 
-def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
+def _provision_p4_vm_network_station(
     station_vm: StationVm, vm_bundles: VmBundleSet
-) -> None:
-    """ADR-0056 P4 (R6): LAN alone, Wi-Fi alone, and 10-min Wi-Fi outage without watchdog.
-
-    Uses a virtual Ethernet link (``veth`` + ``lanns``) and a simulated 802.11
-    radio pair (``mac80211_hwsim`` + ``hostapd`` + ``dnsmasq`` in ``apns``)
-    managed by Debian 13's NetworkManager with ``silvasonic-wifi-watchdog``
-    absent. Fails naming the exact case if NetworkManager does not recover
-    within ``WIFI_RECOVERY_BOUND_S`` (120 s) after ``WIFI_OUTAGE_DURATION_S``
-    (600 s).
-    """
+) -> tuple[str, str]:
+    """Install a fresh P4 station on ``station_vm`` with watchdog absent and NM enabled."""
     tar_a = station_vm.stage_tarball(vm_bundles.box_bundles.release_a.tarball_path)
     cache = station_vm.stage_models_cache(vm_bundles.box_bundles.models_cache)
 
@@ -780,9 +772,95 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
     assert wd_active.stdout.strip() != "active", wd_active.stdout
     station_vm.exec(["test", "!", "-e", "/usr/local/sbin/silvasonic-wifi-watchdog.py"], check=True)
 
-    # Enable NetworkManager inside the VM for the network cases (without disturbing QEMU SSH eth0).
-    station_vm.exec(["systemctl", "start", "NetworkManager.service"], check=True)
+    station_vm.exec(["systemctl", "enable", "--now", "NetworkManager.service"], check=True)
     station_vm.wait_for_unit("NetworkManager.service", state="active", timeout=30.0)
+    return gw_user, gw_pw
+
+
+_P4_HWSIM_AP_SETUP_SH = """#!/bin/sh
+set -eu
+modprobe mac80211_hwsim radios=2
+ip netns del apns 2>/dev/null || true
+ip netns add apns
+PHY_AP=$(iw dev | awk '/^phy#1/{print $1; exit}' | tr -d '#')
+iw phy "$PHY_AP" set netns name apns
+AP_IF=$(ip netns exec apns iw dev | awk '/Interface/{print $2; exit}')
+STA_IF=$(iw dev | awk '/Interface/{print $2; exit}')
+printf '%s\\n' "$AP_IF" > /run/vm-ap-if
+printf '%s\\n' "$STA_IF" > /run/vm-sta-if
+ip netns exec apns ip addr add 192.0.2.1/24 dev "$AP_IF"
+ip netns exec apns ip link set "$AP_IF" up
+cat > /run/vm-hostapd.conf <<EOF
+interface=${AP_IF}
+driver=nl80211
+ssid=SilvasonicVmTestAP
+hw_mode=g
+channel=6
+wpa=2
+wpa_passphrase=SilvasonicVmWifiPass123
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOF
+ip netns exec apns hostapd -B -P /run/vm-hostapd.pid /run/vm-hostapd.conf
+ip netns exec apns dnsmasq --interface="$AP_IF" --bind-interfaces \
+  --dhcp-range=192.0.2.50,192.0.2.100,12h --pid-file=/run/vm-dnsmasq.pid
+"""
+
+
+def _read_vm_sta_ip(station_vm: StationVm) -> str:
+    res = station_vm.exec(
+        [
+            "sh",
+            "-c",
+            "STA_IF=$(cat /run/vm-sta-if); "
+            "ip -4 -o addr show dev \"$STA_IF\" | awk '{print $4}' | cut -d/ -f1 | head -n1",
+        ],
+        check=False,
+    )
+    return res.stdout.strip()
+
+
+def _wait_for_vm_wifi_gateway(
+    station_vm: StationVm,
+    *,
+    gw_user: str,
+    gw_pw: str,
+    timeout_s: float,
+    phase_label: str,
+) -> str:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        cur_ip = _read_vm_sta_ip(station_vm)
+        if cur_ip.startswith("192.0.2."):
+            st_rec, _ = _vm_gateway_info_from_netns(
+                station_vm, netns="apns", target_ip=cur_ip, user=gw_user, password=gw_pw
+            )
+            if st_rec == 200:
+                return cur_ip
+        time.sleep(2.0)
+    raise AssertionError(
+        f"Wi-Fi did not connect and answer through Gateway within {timeout_s:.0f}s "
+        f"in {phase_label} without the watchdog"
+    )
+
+
+@pytest.mark.timeout(600)
+def test_case_p4_network_lan_alone_and_wifi_boot_without_watchdog(
+    station_vm: StationVm, vm_bundles: VmBundleSet
+) -> None:
+    """ADR-0056 P4 (R6, Review-2 L1): LAN alone and full boot on Wi-Fi alone without watchdog.
+
+    Phase 1 checks Gateway reachability on a virtual Ethernet link (``veth`` +
+    ``lanns``), then removes the LAN profile and interface. Phase 2 saves a
+    default-retry NetworkManager Wi-Fi profile, installs a persistent test boot
+    unit for the simulated 802.11 AP (``mac80211_hwsim`` + ``hostapd`` +
+    ``dnsmasq`` in ``apns``), reboots the VM, and verifies NetworkManager
+    autoconnects on Wi-Fi at boot and answers through the Gateway.
+    """
+    gw_user, gw_pw = _provision_p4_vm_network_station(station_vm, vm_bundles)
+
+    # Confirm silvasonic-wifi-watchdog stays absent.
+    station_vm.exec(["test", "!", "-e", "/usr/local/sbin/silvasonic-wifi-watchdog.py"], check=True)
 
     # 1. LAN alone: virtual Ethernet link between station root netns and peer netns `lanns`.
     station_vm.exec(
@@ -807,7 +885,7 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
     )
     assert lan_status == 200, f"LAN-alone Gateway probe failed: {lan_status} {lan_body}"
 
-    # Tear down LAN before testing Wi-Fi alone.
+    # Tear down LAN completely so Wi-Fi is the sole station data link across reboot.
     station_vm.exec(
         [
             "sh",
@@ -820,36 +898,103 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
         check=True,
     )
 
-    # 2. Wi-Fi alone: simulated 802.11 radios via mac80211_hwsim + hostapd + dnsmasq in `apns`.
+    # 2. Save default-retry Wi-Fi profile and persist the simulated AP across reboot.
     station_vm.exec(
         [
             "sh",
             "-eu",
             "-c",
-            "modprobe mac80211_hwsim radios=2\n"
-            "ip netns add apns\n"
-            "PHY_AP=$(iw dev | awk '/^phy#1/{print $1; exit}' | tr -d '#')\n"
-            'iw phy "$PHY_AP" set netns name apns\n'
-            "AP_IF=$(ip netns exec apns iw dev | awk '/Interface/{print $2; exit}')\n"
-            "STA_IF=$(iw dev | awk '/Interface/{print $2; exit}')\n"
-            "printf '%s\\n' \"$AP_IF\" > /run/vm-ap-if\n"
-            "printf '%s\\n' \"$STA_IF\" > /run/vm-sta-if\n"
-            'ip netns exec apns ip addr add 192.0.2.1/24 dev "$AP_IF"\n'
-            'ip netns exec apns ip link set "$AP_IF" up\n'
-            "cat > /run/vm-hostapd.conf <<EOF\n"
-            "interface=${AP_IF}\n"
-            "driver=nl80211\n"
-            "ssid=SilvasonicVmTestAP\n"
-            "hw_mode=g\n"
-            "channel=6\n"
-            "wpa=2\n"
-            "wpa_passphrase=SilvasonicVmWifiPass123\n"
-            "wpa_key_mgmt=WPA-PSK\n"
-            "rsn_pairwise=CCMP\n"
-            "EOF\n"
-            "ip netns exec apns hostapd -B -P /run/vm-hostapd.pid /run/vm-hostapd.conf\n"
-            'ip netns exec apns dnsmasq --interface="$AP_IF" --bind-interfaces '
-            "--dhcp-range=192.0.2.50,192.0.2.100,12h --pid-file=/run/vm-dnsmasq.pid\n"
+            "cat > /usr/local/sbin/p4-hwsim-ap-setup.sh && "
+            "chmod 0755 /usr/local/sbin/p4-hwsim-ap-setup.sh",
+        ],
+        input_text=_P4_HWSIM_AP_SETUP_SH,
+        check=True,
+    )
+    ap_unit = (
+        "[Unit]\n"
+        "Description=P4 VM simulated Wi-Fi AP (mac80211_hwsim + hostapd)\n"
+        "DefaultDependencies=no\n"
+        "Before=NetworkManager.service\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        "ExecStart=/usr/local/sbin/p4-hwsim-ap-setup.sh\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    station_vm.exec(
+        ["sh", "-eu", "-c", "cat > /etc/systemd/system/p4-hwsim-ap.service"],
+        input_text=ap_unit,
+        check=True,
+    )
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "systemctl daemon-reload\n"
+            "systemctl enable --now p4-hwsim-ap.service\n"
+            "STA_IF=$(cat /run/vm-sta-if)\n"
+            'nmcli device set "$STA_IF" managed yes\n'
+            "nmcli connection add type wifi con-name vm-wifi "
+            "ssid SilvasonicVmTestAP wifi-sec.key-mgmt wpa-psk "
+            "wifi-sec.psk SilvasonicVmWifiPass123 connection.autoconnect yes\n",
+        ],
+        check=True,
+    )
+
+    # Reboot the station cleanly and verify Wi-Fi autoconnects at boot without manual `nmcli up`.
+    station_vm.reboot(boot_timeout=180.0)
+    station_vm.wait_for_unit("NetworkManager.service", state="active", timeout=60.0)
+    station_vm.wait_for_unit("caddy.service", state="active", timeout=60.0)
+    station_vm.exec(
+        ["sh", "-c", "! nmcli -t -f NAME connection show | grep -qx vm-lan"], check=True
+    )
+
+    _wait_for_vm_wifi_gateway(
+        station_vm,
+        gw_user=gw_user,
+        gw_pw=gw_pw,
+        timeout_s=float(WIFI_RECOVERY_BOUND_S),
+        phase_label="phase 2 (boot autoconnect on Wi-Fi alone)",
+    )
+
+
+@pytest.mark.timeout(1500)
+def test_case_p4_network_wifi_ten_minute_outage_and_wrong_psk_without_watchdog(
+    station_vm: StationVm, vm_bundles: VmBundleSet
+) -> None:
+    """ADR-0056 P4 (R6, H1, L1): 10-min AP outage + wrong-PSK handshake recovery without watchdog.
+
+    Uses a default-retry NetworkManager Wi-Fi profile (no fitted retry override)
+    with ``silvasonic-wifi-watchdog`` absent. Fails naming the exact phase if
+    NetworkManager does not reconnect and answer through the Gateway within
+    ``WIFI_RECOVERY_BOUND_S`` (120 s) after ``WIFI_OUTAGE_DURATION_S`` (600 s)
+    AP absence or ``WIFI_WRONG_PSK_DURATION_S`` (90 s) failed 4-way handshakes.
+    """
+    gw_user, gw_pw = _provision_p4_vm_network_station(station_vm, vm_bundles)
+
+    # Confirm silvasonic-wifi-watchdog stays absent.
+    station_vm.exec(["test", "!", "-e", "/usr/local/sbin/silvasonic-wifi-watchdog.py"], check=True)
+
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "cat > /usr/local/sbin/p4-hwsim-ap-setup.sh && "
+            "chmod 0755 /usr/local/sbin/p4-hwsim-ap-setup.sh",
+        ],
+        input_text=_P4_HWSIM_AP_SETUP_SH,
+        check=True,
+    )
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "/usr/local/sbin/p4-hwsim-ap-setup.sh\n"
+            "STA_IF=$(cat /run/vm-sta-if)\n"
             'nmcli device set "$STA_IF" managed yes\n'
             'nmcli connection add type wifi ifname "$STA_IF" con-name vm-wifi '
             "ssid SilvasonicVmTestAP wifi-sec.key-mgmt wpa-psk "
@@ -858,32 +1003,13 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
         ],
         check=True,
     )
-
-    def _read_sta_ip() -> str:
-        res = station_vm.exec(
-            [
-                "sh",
-                "-c",
-                "STA_IF=$(cat /run/vm-sta-if); "
-                "ip -4 -o addr show dev \"$STA_IF\" | awk '{print $4}' | cut -d/ -f1 | head -n1",
-            ],
-            check=False,
-        )
-        return res.stdout.strip()
-
-    sta_ip = ""
-    deadline = time.monotonic() + 60.0
-    while time.monotonic() < deadline:
-        sta_ip = _read_sta_ip()
-        if sta_ip.startswith("192.0.2."):
-            break
-        time.sleep(1.0)
-    assert sta_ip.startswith("192.0.2."), f"Wi-Fi station never obtained DHCP IP: {sta_ip!r}"
-
-    wifi_status, wifi_body = _vm_gateway_info_from_netns(
-        station_vm, netns="apns", target_ip=sta_ip, user=gw_user, password=gw_pw
+    _wait_for_vm_wifi_gateway(
+        station_vm,
+        gw_user=gw_user,
+        gw_pw=gw_pw,
+        timeout_s=60.0,
+        phase_label="initial Wi-Fi bring-up",
     )
-    assert wifi_status == 200, f"Wi-Fi-alone Gateway probe failed: {wifi_status} {wifi_body}"
 
     def _read_sta_nm_state() -> str:
         res = station_vm.exec(
@@ -898,23 +1024,6 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
         )
         return res.stdout.strip()
 
-    def _wait_for_wifi_gateway_recovery(phase_label: str) -> None:
-        t_start = time.monotonic()
-        rec_deadline = t_start + WIFI_RECOVERY_BOUND_S
-        while time.monotonic() < rec_deadline:
-            cur_ip = _read_sta_ip()
-            if cur_ip.startswith("192.0.2."):
-                st_rec, _ = _vm_gateway_info_from_netns(
-                    station_vm, netns="apns", target_ip=cur_ip, user=gw_user, password=gw_pw
-                )
-                if st_rec == 200:
-                    return
-            time.sleep(2.0)
-        raise AssertionError(
-            f"Wi-Fi did not recover and answer through Gateway within {WIFI_RECOVERY_BOUND_S}s "
-            f"in {phase_label} without the watchdog"
-        )
-
     # 3a. Wi-Fi outage for WIFI_OUTAGE_DURATION_S (10 min > 3 min watchdog threshold) + recovery.
     station_vm.exec(
         ["sh", "-eu", "-c", "kill $(cat /run/vm-hostapd.pid) && rm -f /run/vm-hostapd.pid"],
@@ -922,13 +1031,11 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
     )
     time.sleep(WIFI_OUTAGE_DURATION_S)
 
-    # Confirm Wi-Fi link actually dropped (non-empty nmcli state and not connected).
     down_state = _read_sta_nm_state()
     assert down_state and down_state != "connected", (
         f"expected non-empty disconnected Wi-Fi state during outage, got {down_state!r}"
     )
 
-    # Bring AP back with the real passphrase and measure recovery without the watchdog.
     station_vm.exec(
         [
             "ip",
@@ -943,7 +1050,13 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
         ],
         check=True,
     )
-    _wait_for_wifi_gateway_recovery(f"phase 3a ({WIFI_OUTAGE_DURATION_S}s AP absence)")
+    _wait_for_vm_wifi_gateway(
+        station_vm,
+        gw_user=gw_user,
+        gw_pw=gw_pw,
+        timeout_s=float(WIFI_RECOVERY_BOUND_S),
+        phase_label=f"phase 3a ({WIFI_OUTAGE_DURATION_S}s AP absence)",
+    )
 
     # 3b. Failed-handshake phase (Review-1 H1): AP serves a wrong passphrase long enough to
     # exhaust NetworkManager's default retry budget, then returns with the real passphrase.
@@ -977,6 +1090,10 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
         ],
         check=True,
     )
-    _wait_for_wifi_gateway_recovery(
-        f"phase 3b ({WIFI_WRONG_PSK_DURATION_S}s wrong-passphrase handshake failures)"
+    _wait_for_vm_wifi_gateway(
+        station_vm,
+        gw_user=gw_user,
+        gw_pw=gw_pw,
+        timeout_s=float(WIFI_RECOVERY_BOUND_S),
+        phase_label=f"phase 3b ({WIFI_WRONG_PSK_DURATION_S}s wrong-passphrase handshake failures)",
     )

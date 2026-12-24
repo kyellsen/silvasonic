@@ -482,7 +482,7 @@ class TestVmSuiteWiring:
             "test_case_p4_network_wifi_ten_minute_outage_and_wrong_psk_without_watchdog"
         ]
         assert any("timeout" in ast.unparse(d) for d in outage_node.decorator_list)
-        assert "mac80211_hwsim" in outage_fn
+        assert "mac80211_hwsim" in src and "_P4_HWSIM_AP_SETUP_SH" in outage_fn
         assert "hostapd" in outage_fn
         assert "WIFI_OUTAGE_DURATION_S" in outage_fn
         assert "WIFI_RECOVERY_BOUND_S" in outage_fn
