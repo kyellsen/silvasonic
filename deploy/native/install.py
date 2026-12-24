@@ -224,18 +224,6 @@ _FLEET_TOKEN_REL = f"{_CREDENTIALS_DIR_REL}/fleet-token"
 _NETWORK_HELPER_MARKER_REL = "etc/silvasonic/network-helper.enabled"
 _LEGACY_NH_WANTS_DIR_REL = "etc/systemd/system/silvasonic.target.wants"
 _LEGACY_NH_LINK_REL = f"{_LEGACY_NH_WANTS_DIR_REL}/silvasonic-network-helper.service"
-_WIFI_WATCHDOG_ASIDE_DIR_REL = f"{_INSTALL_STATE_DIR_REL}/wifi-watchdog-aside"
-_WIFI_WATCHDOG_ASIDE_MANIFEST_REL = f"{_WIFI_WATCHDOG_ASIDE_DIR_REL}/manifest.json"
-_WIFI_WATCHDOG_HOST_FILES: tuple[str, ...] = (
-    "usr/local/sbin/silvasonic-wifi-watchdog.py",
-    "etc/systemd/system/silvasonic-wifi-watchdog.service",
-    "etc/systemd/system/silvasonic-wifi-watchdog.timer",
-)
-_WIFI_WATCHDOG_TIMER_UNIT = "silvasonic-wifi-watchdog.timer"
-_WIFI_WATCHDOG_SERVICE_UNIT = "silvasonic-wifi-watchdog.service"
-_WIFI_WATCHDOG_TIMER_LINK_REL = (
-    "etc/systemd/system/timers.target.wants/silvasonic-wifi-watchdog.timer"
-)
 _SYSUSERS_DIR_REL = "etc/sysusers.d"
 _RELEASES_REL = "opt/silvasonic/releases"
 _CURRENT_REL = "opt/silvasonic/current"
@@ -4738,175 +4726,6 @@ def _restore_legacy_network_helper_link(
     return True
 
 
-def _set_aside_wifi_watchdog(
-    root: Path,
-    *,
-    dry_run: bool,
-    actions: list[str] | None,
-) -> bool:
-    """Set aside the retired Wi-Fi watchdog files and disable its timer (ADR-0056 P4 / R6)."""
-    found_files: list[tuple[str, bytes, int, int, int]] = []
-    for rel in _WIFI_WATCHDOG_HOST_FILES:
-        dest = root / rel
-        try:
-            fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        except OSError as _exc:
-            continue
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                os.close(fd)
-                continue
-        except OSError as _exc:
-            os.close(fd)
-            continue
-        try:
-            with os.fdopen(fd, "rb") as fh:
-                raw = fh.read()
-        except OSError as _exc:
-            continue
-        found_files.append((rel, raw, st.st_mode & 0o777, st.st_uid, st.st_gid))
-
-    timer_link = root / _WIFI_WATCHDOG_TIMER_LINK_REL
-    timer_link_present = timer_link.is_symlink()
-    if not found_files and not timer_link_present:
-        return False
-
-    if actions is not None:
-        actions.append(f"disable and stop {_WIFI_WATCHDOG_TIMER_UNIT}")
-        for rel, _, _, _, _ in found_files:
-            actions.append(f"set aside retired watchdog file {root / rel}")
-    if dry_run:
-        return True
-
-    # Write backups and commit manifest.json BEFORE disabling or removing anything on the host
-    # so a kill before manifest commit leaves host state untouched and a retry after commit
-    # preserves prior timer_enabled and backed-up files (Review-2 L3).
-    aside_dir = root / _WIFI_WATCHDOG_ASIDE_DIR_REL
-    manifest_path = root / _WIFI_WATCHDOG_ASIDE_MANIFEST_REL
-    prior_timer_enabled = False
-    manifest_files: dict[str, dict[str, Any]] = {}
-    if manifest_path.is_file() and not manifest_path.is_symlink():
-        try:
-            prior_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(prior_doc, dict):
-                prior_timer_enabled = bool(prior_doc.get("timer_enabled", False))
-                raw_files = prior_doc.get("files")
-                if isinstance(raw_files, dict):
-                    for k, v in raw_files.items():
-                        if isinstance(k, str) and isinstance(v, dict):
-                            manifest_files[k] = dict(v)
-        except (OSError, json.JSONDecodeError) as _exc:
-            pass
-
-    _ensure_install_state_dir(root)
-    _ensure_dir_mode(aside_dir, mode=0o700, root=root)
-    for rel, raw, mode, uid, gid in found_files:
-        backup_rel = (
-            f"{_WIFI_WATCHDOG_ASIDE_DIR_REL}/{hashlib.sha256(rel.encode('utf-8')).hexdigest()}"
-        )
-        _write_preserved_bytes_strict(root / backup_rel, raw, mode=mode, uid=uid, gid=gid)
-        manifest_files[rel] = {
-            "backup": backup_rel,
-            "mode": mode,
-            "uid": uid,
-            "gid": gid,
-        }
-
-    manifest_obj = {
-        "timer_enabled": bool(timer_link_present or prior_timer_enabled),
-        "files": manifest_files,
-    }
-    _atomic_write_bytes(
-        manifest_path,
-        (json.dumps(manifest_obj, indent=2) + "\n").encode("utf-8"),
-        mode=0o600,
-        uid=0,
-        gid=0,
-        root=root,
-    )
-
-    _run_tool(["systemctl", "disable", "--now", _WIFI_WATCHDOG_TIMER_UNIT], check=False)
-    _run_tool(["systemctl", "stop", _WIFI_WATCHDOG_SERVICE_UNIT], check=False)
-    if timer_link.is_symlink():
-        with contextlib.suppress(OSError):
-            timer_link.unlink()
-            _fsync_dir(timer_link.parent)
-
-    for rel, _, _, _, _ in found_files:
-        target = root / rel
-        with contextlib.suppress(OSError):
-            target.unlink()
-            _fsync_dir(target.parent)
-
-    _run_tool(["systemctl", "daemon-reload"], check=False)
-    return True
-
-
-def _restore_wifi_watchdog(
-    root: Path,
-    *,
-    dry_run: bool,
-    actions: list[str] | None,
-) -> bool:
-    """Restore set-aside Wi-Fi watchdog files and re-enable its timer on rollback (R6)."""
-    manifest_path = root / _WIFI_WATCHDOG_ASIDE_MANIFEST_REL
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        return False
-    try:
-        doc = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as _exc:
-        return False
-    if not isinstance(doc, dict):
-        return False
-    files_map = doc.get("files")
-    if not isinstance(files_map, dict) or not files_map:
-        return False
-
-    timer_enabled = bool(doc.get("timer_enabled", True))
-    if actions is not None:
-        for rel in sorted(files_map):
-            actions.append(f"restore retired watchdog file {root / rel}")
-        if timer_enabled:
-            actions.append(f"enable and start {_WIFI_WATCHDOG_TIMER_UNIT}")
-    if dry_run:
-        return True
-
-    restored_entries: list[dict[str, Any]] = []
-    for rel in sorted(files_map):
-        entry = files_map[rel]
-        if not isinstance(rel, str) or not _is_safe_relpath(rel) or not isinstance(entry, dict):
-            continue
-        if _restore_preserved_host_file(
-            root, rel, entry, dry_run=False, actions=None, unlink_backup=False
-        ):
-            restored_entries.append(entry)
-
-    if not restored_entries:
-        return False
-
-    _run_tool(["systemctl", "daemon-reload"], check=False)
-    if timer_enabled:
-        _run_tool(["systemctl", "enable", "--now", _WIFI_WATCHDOG_TIMER_UNIT], check=False)
-        timer_link = root / _WIFI_WATCHDOG_TIMER_LINK_REL
-        timer_target = "/etc/systemd/system/silvasonic-wifi-watchdog.timer"
-        if not timer_link.is_symlink():
-            _atomic_symlink(timer_link, timer_target, root=root)
-
-    for entry in restored_entries:
-        _unlink_preserved_backup(root, entry, dry_run=False)
-    with contextlib.suppress(OSError):
-        manifest_path.unlink()
-        _fsync_dir(manifest_path.parent)
-    aside_dir = root / _WIFI_WATCHDOG_ASIDE_DIR_REL
-    if aside_dir.is_dir() and not aside_dir.is_symlink():
-        with contextlib.suppress(OSError):
-            if not any(aside_dir.iterdir()):
-                aside_dir.rmdir()
-                _fsync_dir(aside_dir.parent)
-    return True
-
-
 def _render_dropin(env: StationEnv, owner: OwnerInfo) -> bytes | None:
     """Render the Recorder unit drop-in on deviating hosts; ``None`` on standard hosts."""
     if not _is_deviating_host(env, owner):
@@ -9030,7 +8849,6 @@ def _execute_rollback(
     # put the legacy enablement link back and remove the marker so that disabling
     # the helper on the older release stays off on the next update.
     network_helper_link_restored = False
-    wifi_watchdog_restored = False
     if prev_is_stage2 and not _release_uses_network_helper_marker(prev_dir):
         nh_marker = root / _NETWORK_HELPER_MARKER_REL
         if nh_marker.is_file() and not nh_marker.is_symlink():
@@ -9042,8 +8860,6 @@ def _execute_rollback(
             if not dry_run:
                 nh_marker.unlink()
                 _fsync_dir(nh_marker.parent)
-    if not _release_uses_network_helper_marker(prev_dir):
-        wifi_watchdog_restored = _restore_wifi_watchdog(root, dry_run=dry_run, actions=actions)
 
     # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1, R7).
     # Record any verification failure without skipping steps (c) DB recovery and (d) Stage 2 (M1).
@@ -9331,14 +9147,11 @@ def _execute_rollback(
             or restarted
             or stage2_services_started
             or network_helper_link_restored
-            or wifi_watchdog_restored
         ),
         "restarted_units": restarted,
     }
     if network_helper_link_restored:
         res_rb["network_helper_link_restored"] = True
-    if wifi_watchdog_restored:
-        res_rb["wifi_watchdog_restored"] = True
     if needs_db_check or db_changed or db_hold_active or prev_is_stage2 or managed_has_target:
         res_rb["database_rollback"] = db_rollback
         if hold_cleared:
@@ -10474,15 +10287,11 @@ def _cmd_install_unlocked(
                 )
             pruned_set_aside_conv: list[str] = []
             nh_link_migrated_conv = False
-            wifi_watchdog_set_aside_conv = False
             if not dry_run:
                 _clear_switch_record(root)
                 if is_stage2:
                     if _release_uses_network_helper_marker(release_dir):
                         nh_link_migrated_conv = _remove_legacy_network_helper_link(
-                            root, dry_run=False, actions=actions
-                        )
-                        wifi_watchdog_set_aside_conv = _set_aside_wifi_watchdog(
                             root, dry_run=False, actions=actions
                         )
                     db_path_conv = under_root(root, env.data_root) / "database" / "silvasonic.db"
@@ -10513,8 +10322,6 @@ def _cmd_install_unlocked(
                     res["pruned_set_aside"] = pruned_set_aside_conv
                 if nh_link_migrated_conv:
                     res["network_helper_link_migrated"] = True
-                if wifi_watchdog_set_aside_conv:
-                    res["wifi_watchdog_set_aside"] = True
                 if warnings:
                     res["warnings"] = warnings
                 if started_stage2_conv:
@@ -10524,15 +10331,11 @@ def _cmd_install_unlocked(
             return res
         pruned_set_aside_cur: list[str] = []
         nh_link_migrated_cur = False
-        wifi_watchdog_set_aside_cur = False
         if not dry_run:
             _clear_switch_record(root)
             if is_stage2:
                 if _release_uses_network_helper_marker(release_dir):
                     nh_link_migrated_cur = _remove_legacy_network_helper_link(
-                        root, dry_run=False, actions=actions
-                    )
-                    wifi_watchdog_set_aside_cur = _set_aside_wifi_watchdog(
                         root, dry_run=False, actions=actions
                     )
                 db_path_cur = under_root(root, env.data_root) / "database" / "silvasonic.db"
@@ -10551,11 +10354,7 @@ def _cmd_install_unlocked(
             "dry_run": dry_run,
             "release_id": release_id,
             "changed": (
-                host_changed
-                or models_changed
-                or bool(started_stage2_conv)
-                or nh_link_migrated_cur
-                or wifi_watchdog_set_aside_cur
+                host_changed or models_changed or bool(started_stage2_conv) or nh_link_migrated_cur
             ),
             "already_current": True,
             "restarted_units": [],
@@ -10569,8 +10368,6 @@ def _cmd_install_unlocked(
                 res_cur["pruned_set_aside"] = pruned_set_aside_cur
             if nh_link_migrated_cur:
                 res_cur["network_helper_link_migrated"] = True
-            if wifi_watchdog_set_aside_cur:
-                res_cur["wifi_watchdog_set_aside"] = True
             if warnings:
                 res_cur["warnings"] = warnings
             if started_stage2_conv:
@@ -11044,13 +10841,9 @@ def _cmd_install_unlocked(
     _clear_switch_record(root)
     pruned_set_aside_live: list[str] = []
     nh_link_migrated_live = False
-    wifi_watchdog_set_aside_live = False
     if is_stage2:
         if target_uses_nh_marker:
             nh_link_migrated_live = _remove_legacy_network_helper_link(
-                root, dry_run=False, actions=actions
-            )
-            wifi_watchdog_set_aside_live = _set_aside_wifi_watchdog(
                 root, dry_run=False, actions=actions
             )
         db_path_live = under_root(root, env.data_root) / "database" / "silvasonic.db"
@@ -11084,8 +10877,6 @@ def _cmd_install_unlocked(
             final_res["pruned_set_aside"] = pruned_set_aside_live
         if nh_link_migrated_live:
             final_res["network_helper_link_migrated"] = True
-        if wifi_watchdog_set_aside_live:
-            final_res["wifi_watchdog_set_aside"] = True
         final_res["skip_models"] = skip_models
         if started_stage2_live:
             final_res["started_stage2_units"] = started_stage2_live

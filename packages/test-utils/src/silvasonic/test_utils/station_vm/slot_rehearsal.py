@@ -143,6 +143,7 @@ CASE1_REQUIRED_ENABLED_UNITS: dict[str, str] = {
     "systemd-timesyncd.service": "sysinit.target.wants",
     "silvasonic-hostname.service": "sysinit.target.wants",
     "silvasonic-wifi-country.service": "multi-user.target.wants",
+    "silvasonic-wifi-watchdog.timer": "timers.target.wants",
     "silvasonic-slot-guard.service": "multi-user.target.wants",
     "silvasonic-slot-confirm.service": "multi-user.target.wants",
     "silvasonic-slot-deadline.timer": "timers.target.wants",

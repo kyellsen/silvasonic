@@ -94,8 +94,9 @@ def _make_clean_fabricated_root(tmp_path: Path, *, arch: str = "arm64") -> Path:
 
     entries = build_image.load_persistence_table(_DEPLOY_IMAGE / "persistence.tsv")
 
-    # Apply static overlay trees.
+    # Apply static overlay trees and Wi-Fi watchdog.
     build_image.apply_overlay_trees(root, _ROOT)
+    build_image.install_wifi_watchdog(root, _ROOT)
 
     # Write derived fstab and mount dependency drop-ins.
     (root / "etc" / "fstab").write_text(build_image.render_fstab(entries), encoding="utf-8")
