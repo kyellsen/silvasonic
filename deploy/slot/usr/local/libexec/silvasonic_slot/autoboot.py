@@ -10,10 +10,14 @@ table and directory structure never change.
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
+import mmap
 import os
 import secrets
 import stat
 import struct
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -32,6 +36,67 @@ assert len(AUTOBOOT_CONTENT_A) == len(AUTOBOOT_CONTENT_B) <= 512
 AUTOBOOT_BYTE_LEN = len(AUTOBOOT_CONTENT_A)
 
 _FAT_TARGET_SHORT_NAME = b"AUTOBOOTTXT"
+#: Linux block-device ioctl flushing and invalidating the buffer/page cache.
+_BLKFLSBUF = 0x1261
+#: Page-aligned unit used for ``O_DIRECT`` reads past the kernel page cache.
+_DIRECT_ALIGN = 4096
+
+
+def _drop_page_cache(fd: int) -> None:
+    """Drop cached pages for ``fd`` (``BLKFLSBUF`` for block devices, ``POSIX_FADV_DONTNEED``)."""
+    with contextlib.suppress(OSError):
+        st = os.fstat(fd)
+        if stat.S_ISBLK(st.st_mode):
+            fcntl.ioctl(fd, _BLKFLSBUF)
+        else:
+            fadvise = getattr(os, "posix_fadvise", None)
+            dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+            if fadvise is not None and dontneed is not None:
+                fadvise(fd, 0, 0, dontneed)
+
+
+def _open_for_uncached_read(path: Path, *, extra_flags: int = 0) -> tuple[int, bool]:
+    """Open ``path`` bypassing the page cache (``O_DIRECT``, falling back to cache drop)."""
+    o_direct = getattr(os, "O_DIRECT", 0)
+    base_flags = os.O_RDONLY | extra_flags | os.O_CLOEXEC
+    if o_direct:
+        try:
+            fd = os.open(path, base_flags | o_direct)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+                raise
+        else:
+            _drop_page_cache(fd)
+            return fd, True
+    fd = os.open(path, base_flags)
+    _drop_page_cache(fd)
+    return fd, False
+
+
+def _pread_direct(fd: int, length: int, offset: int) -> bytes:
+    """Read ``length`` bytes at ``offset`` using a page-aligned ``O_DIRECT`` ``mmap`` buffer."""
+    if length <= 0:
+        return b""
+    aligned_start = (offset // _DIRECT_ALIGN) * _DIRECT_ALIGN
+    delta = offset - aligned_start
+    aligned_len = ((delta + length + _DIRECT_ALIGN - 1) // _DIRECT_ALIGN) * _DIRECT_ALIGN
+    buf = mmap.mmap(-1, aligned_len)
+    try:
+        total = 0
+        while total < aligned_len:
+            view = memoryview(buf)[total:]
+            try:
+                n = os.preadv(fd, [view], aligned_start + total)
+            finally:
+                view.release()
+            if n <= 0:
+                break
+            total += n
+        if total <= delta:
+            return b""
+        return bytes(buf[delta : min(total, delta + length)])
+    finally:
+        buf.close()
 
 
 class AutobootError(RuntimeError):
@@ -61,10 +126,14 @@ def parse_autoboot_bytes(raw: bytes) -> SlotId | None:
     return None
 
 
-def inspect_autoboot_file(path: Path) -> AutobootState:
+def inspect_autoboot_file(path: Path, *, bypass_page_cache: bool = False) -> AutobootState:
     """Read ``path`` without modifying it and classify its state."""
+    direct = False
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        if bypass_page_cache:
+            fd, direct = _open_for_uncached_read(path, extra_flags=os.O_NOFOLLOW)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         return "missing"
     except OSError:
@@ -73,7 +142,7 @@ def inspect_autoboot_file(path: Path) -> AutobootState:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 1024:
             return "garbage"
-        raw = os.read(fd, 1025)
+        raw = _pread_direct(fd, st.st_size, 0) if direct else os.read(fd, 1025)
     except OSError:
         return "garbage"
     finally:
@@ -161,9 +230,13 @@ def repair_autoboot_file(path: Path, confirmed_slot: SlotId) -> None:
                 tmp_path.unlink(missing_ok=True)
 
 
-def _locate_fat_autoboot_offset(fd: int) -> int:
+def _locate_fat_autoboot_offset(
+    fd: int,
+    *,
+    pread: Callable[[int, int, int], bytes] = os.pread,
+) -> int:
     """Return the exact byte offset of ``AUTOBOOT.TXT``'s 64-byte data inside a FAT image."""
-    bpb = os.pread(fd, 512, 0)
+    bpb = pread(fd, 512, 0)
     if len(bpb) != 512 or bpb[510:512] != b"\x55\xaa":
         raise AutobootError("image does not start with a valid FAT boot sector")
 
@@ -213,7 +286,7 @@ def _locate_fat_autoboot_offset(fd: int) -> int:
     if root_entry_count > 0:
         # FAT12 / FAT16 fixed root directory
         root_off = (reserved_sectors + num_fats * fat_size) * bytes_per_sector
-        root_bytes = os.pread(fd, root_dir_sectors * bytes_per_sector, root_off)
+        root_bytes = pread(fd, root_dir_sectors * bytes_per_sector, root_off)
         found = _scan_dir_block(root_bytes)
     else:
         # FAT32 root directory cluster chain
@@ -221,11 +294,11 @@ def _locate_fat_autoboot_offset(fd: int) -> int:
         visited: set[int] = set()
         while 2 <= cluster < 0x0FFFFFF8 and cluster not in visited:
             visited.add(cluster)
-            block = os.pread(fd, cluster_bytes, _cluster_offset(cluster))
+            block = pread(fd, cluster_bytes, _cluster_offset(cluster))
             found = _scan_dir_block(block)
             if found is not None:
                 break
-            fat_entry_bytes = os.pread(fd, 4, fat_start + cluster * 4)
+            fat_entry_bytes = pread(fd, 4, fat_start + cluster * 4)
             if len(fat_entry_bytes) != 4:
                 break
             cluster = struct.unpack("<I", fat_entry_bytes)[0] & 0x0FFFFFFF
@@ -244,22 +317,31 @@ def _locate_fat_autoboot_offset(fd: int) -> int:
     return data_offset
 
 
-def inspect_autoboot_fat_image(image_path: Path) -> AutobootState:
+def inspect_autoboot_fat_image(
+    image_path: Path, *, bypass_page_cache: bool = False
+) -> AutobootState:
     """Read ``AUTOBOOT.TXT`` directly from an unmounted FAT image/device without mounting."""
+    direct = False
     try:
-        fd = os.open(image_path, os.O_RDONLY | os.O_CLOEXEC)
+        if bypass_page_cache:
+            fd, direct = _open_for_uncached_read(image_path)
+        else:
+            fd = os.open(image_path, os.O_RDONLY | os.O_CLOEXEC)
     except OSError as exc:
         raise AutobootError(f"cannot open FAT image {image_path}: {exc}") from exc
+    pread_fn = _pread_direct if direct else os.pread
     try:
         try:
-            offset = _locate_fat_autoboot_offset(fd)
+            offset = _locate_fat_autoboot_offset(fd, pread=pread_fn)
         except AutobootError as exc:
             if "not found in FAT root directory" in str(exc):
                 return "missing"
             if "size is" in str(exc):
                 return "garbage"
             raise
-        raw = os.pread(fd, AUTOBOOT_BYTE_LEN, offset)
+        raw = pread_fn(fd, AUTOBOOT_BYTE_LEN, offset)
+    except OSError as exc:
+        raise AutobootError(f"cannot read FAT image {image_path}: {exc}") from exc
     finally:
         os.close(fd)
     parsed = parse_autoboot_bytes(raw)

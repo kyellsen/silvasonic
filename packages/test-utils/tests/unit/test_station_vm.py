@@ -1576,6 +1576,11 @@ class TestReview3Findings:
             ["systemctl", "start", USB_MIC_UNIT],
         ]
 
+    def test_r12_usb_mic_unit_is_not_named_silvasonic(self) -> None:
+        """AB3b R12: virtual USB mic unit must not match silvasonic-* (product tools stop those)."""
+        assert not USB_MIC_UNIT.startswith("silvasonic-"), USB_MIC_UNIT
+        assert USB_MIC_UNIT.endswith(".service"), USB_MIC_UNIT
+
     def test_vm_audio_verify_verifies_384khz_flac_automatically(self, tmp_path: Path) -> None:
         """H1: vm_audio_verify.py reads sample rate from FLAC and verifies 384 kHz 4000 Hz tone."""
         flac_bin = shutil.which("flac")

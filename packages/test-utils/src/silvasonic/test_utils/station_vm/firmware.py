@@ -3,8 +3,8 @@
 Before every start of a firmware-booted VM, this module reads the disk image
 directly without root:
 1. Parses the MBR or GPT partition table via :mod:`disk_io`.
-2. Reads ``autoboot.txt`` (capped at 512 bytes) from the first readable FAT
-   partition, evaluating ``[all]``, ``[tryboot]``, and ``[none]`` filters.
+2. Reads ``autoboot.txt`` (capped at 512 bytes) from partition 1 only,
+   evaluating ``[all]``, ``[tryboot]``, and ``[none]`` filters.
 3. Falls back to a partition walk across ascending partition numbers when
    ``autoboot.txt`` is missing, unreadable, corrupt, truncated, or sets
    ``boot_partition=0``, booting the first FAT partition that holds a kernel.
@@ -306,12 +306,21 @@ def _find_default_kernel(fs: FatFilesystem) -> str | None:
 
 
 def _partition_has_bootable_kernel(
-    fs: FatFilesystem, *, boot_partition: int, tryboot: bool
+    fs: FatFilesystem,
+    *,
+    boot_partition: int,
+    tryboot: bool,
+    tryboot_a_b: bool = False,
 ) -> bool:
-    if fs.file_exists("config.txt"):
+    cfg_filename = (
+        "tryboot.txt"
+        if (tryboot and not tryboot_a_b and fs.file_exists("tryboot.txt"))
+        else "config.txt"
+    )
+    if fs.file_exists(cfg_filename):
         try:
             cfg = parse_config_txt(
-                fs.read_file("config.txt"), boot_partition=boot_partition, tryboot=tryboot
+                fs.read_file(cfg_filename), boot_partition=boot_partition, tryboot=tryboot
             )
         except FatError, BootloaderError:
             return False
@@ -448,17 +457,26 @@ def _walk_bootable_partitions(
     *,
     tryboot: bool,
     disk_path: Path,
+    tryboot_a_b: bool = False,
+    walk_preferred_partition: int | None = None,
 ) -> BootPlan:
+    ordered = list(fat_partitions)
+    if walk_preferred_partition is not None:
+        preferred = [p for p in ordered if p[0].index == walk_preferred_partition]
+        if preferred:
+            ordered = preferred + [p for p in ordered if p[0].index != walk_preferred_partition]
     reasons: list[str] = []
-    for entry, fs in fat_partitions:
-        if not _partition_has_bootable_kernel(fs, boot_partition=entry.index, tryboot=tryboot):
+    for entry, fs in ordered:
+        if not _partition_has_bootable_kernel(
+            fs, boot_partition=entry.index, tryboot=tryboot, tryboot_a_b=tryboot_a_b
+        ):
             continue
         try:
             return _load_boot_plan_from_partition(
                 fs,
                 entry,
                 tryboot=tryboot,
-                tryboot_a_b=True,
+                tryboot_a_b=tryboot_a_b,
                 selection_source="partition_walk",
             )
         except BootloaderError as exc:
@@ -479,6 +497,7 @@ def resolve_boot_plan(
     tryboot: bool = False,
     explicit_partition: int | None = None,
     on_invalid_partition: OnInvalidBootPartition = "halt",
+    walk_preferred_partition: int | None = None,
 ) -> BootPlan:
     """Read ``disk_path`` directly and resolve the boot plan or a ``halt`` outcome (R1, L2)."""
     if on_invalid_partition not in ("halt", "walk"):
@@ -510,6 +529,16 @@ def resolve_boot_plan(
 
         fat_by_index = {entry.index: (entry, fs) for entry, fs in fat_partitions}
 
+        # Read autoboot.txt from partition 1 only (Pi 5 firmware rule, R11).
+        part1 = fat_by_index.get(1)
+        autoboot_cfg: AutobootConfig | None = None
+        if part1 is not None and part1[1].file_exists("autoboot.txt"):
+            try:
+                ab_raw = part1[1].read_file("autoboot.txt")
+                autoboot_cfg = parse_autoboot_txt(ab_raw, tryboot=tryboot)
+            except FatError, BootloaderError:
+                autoboot_cfg = None
+
         # Case 1: explicit one-shot partition override (e.g. `reboot 3`, ADR-0044 A-28).
         if explicit_partition is not None:
             chosen = fat_by_index.get(explicit_partition)
@@ -528,7 +557,11 @@ def resolve_boot_plan(
                 reason = f"explicit boot partition {explicit_partition} not found or not FAT"
             if on_invalid_partition == "walk":
                 return _walk_bootable_partitions(
-                    fat_partitions, tryboot=tryboot, disk_path=disk_path
+                    fat_partitions,
+                    tryboot=tryboot,
+                    disk_path=disk_path,
+                    tryboot_a_b=bool(autoboot_cfg.tryboot_a_b) if autoboot_cfg else False,
+                    walk_preferred_partition=walk_preferred_partition,
                 )
             return _halt_boot_plan(
                 partition_index=explicit_partition,
@@ -538,15 +571,7 @@ def resolve_boot_plan(
                 reason=reason,
             )
 
-        # Case 2: try reading autoboot.txt from the first readable FAT partition.
-        _first_entry, first_fs = fat_partitions[0]
-        autoboot_cfg: AutobootConfig | None = None
-        if first_fs.file_exists("autoboot.txt"):
-            try:
-                ab_raw = first_fs.read_file("autoboot.txt")
-                autoboot_cfg = parse_autoboot_txt(ab_raw, tryboot=tryboot)
-            except FatError, BootloaderError:
-                autoboot_cfg = None
+        # Case 2: autoboot.txt from partition 1 (already parsed above).
 
         if autoboot_cfg is not None and autoboot_cfg.boot_partition >= 1:
             chosen = fat_by_index.get(autoboot_cfg.boot_partition)
@@ -568,7 +593,11 @@ def resolve_boot_plan(
                 )
             if on_invalid_partition == "walk":
                 return _walk_bootable_partitions(
-                    fat_partitions, tryboot=tryboot, disk_path=disk_path
+                    fat_partitions,
+                    tryboot=tryboot,
+                    disk_path=disk_path,
+                    tryboot_a_b=autoboot_cfg.tryboot_a_b,
+                    walk_preferred_partition=walk_preferred_partition,
                 )
             return _halt_boot_plan(
                 partition_index=autoboot_cfg.boot_partition,
@@ -579,7 +608,15 @@ def resolve_boot_plan(
             )
 
         # Case 3: missing, unreadable, garbage, truncated, or boot_partition=0 -> partition walk.
-        return _walk_bootable_partitions(fat_partitions, tryboot=tryboot, disk_path=disk_path)
+        # Without a valid autoboot.txt (or with tryboot_a_b=0), trial boots read tryboot.txt.
+        walk_tryboot_a_b = autoboot_cfg.tryboot_a_b if autoboot_cfg is not None else False
+        return _walk_bootable_partitions(
+            fat_partitions,
+            tryboot=tryboot,
+            disk_path=disk_path,
+            tryboot_a_b=walk_tryboot_a_b,
+            walk_preferred_partition=walk_preferred_partition,
+        )
 
 
 # ── R2: Trial state machine & host-side bootctl Unix socket server ────────────
@@ -588,7 +625,12 @@ def resolve_boot_plan(
 class FirmwareStateMachine:
     """Volatile one-shot ``tryboot`` state machine matching Pi 5 PM_RSTS rules (R2)."""
 
-    def __init__(self, *, on_invalid_partition: OnInvalidBootPartition = "halt") -> None:
+    def __init__(
+        self,
+        *,
+        on_invalid_partition: OnInvalidBootPartition = "halt",
+        walk_preferred_partition: int | None = None,
+    ) -> None:
         """Start in plain ``[all]`` boot state."""
         if on_invalid_partition not in ("halt", "walk"):
             raise ValueError(
@@ -596,6 +638,7 @@ class FirmwareStateMachine:
                 "expected 'halt' or 'walk'"
             )
         self.on_invalid_partition: OnInvalidBootPartition = on_invalid_partition
+        self.walk_preferred_partition: int | None = walk_preferred_partition
         self._next_tryboot: bool = False
         self._next_partition: int | None = None
 
@@ -614,6 +657,7 @@ class FirmwareStateMachine:
         disk_path: Path,
         *,
         on_invalid_partition: OnInvalidBootPartition | None = None,
+        walk_preferred_partition: int | None = None,
     ) -> BootPlan:
         """Consume the volatile trial flag (clearing it before launch) and resolve ``BootPlan``."""
         tryboot = self._next_tryboot
@@ -627,6 +671,11 @@ class FirmwareStateMachine:
             explicit_partition=explicit_partition,
             on_invalid_partition=(
                 self.on_invalid_partition if on_invalid_partition is None else on_invalid_partition
+            ),
+            walk_preferred_partition=(
+                self.walk_preferred_partition
+                if walk_preferred_partition is None
+                else walk_preferred_partition
             ),
         )
 

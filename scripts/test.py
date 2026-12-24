@@ -15,6 +15,7 @@ Usage:
     python3 scripts/test.py e2e           # Playwright browser tests
     python3 scripts/test.py box           # station-in-a-box (Debian 13 + systemd)
     python3 scripts/test.py vm            # station VM (Debian 13 under QEMU)
+    python3 scripts/test.py vm-slots      # real-image A/B slot rehearsal (parallel, KVM)
     python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)
 """
 
@@ -26,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, MutableMapping
 from pathlib import Path
 
@@ -39,7 +41,7 @@ from common import (
     print_header,
     print_success,
 )
-from memory_cap import end_process_group, run_capped
+from memory_cap import end_process_group, memory_max, run_capped
 from rust_gate import run_rust_tests
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
@@ -107,19 +109,24 @@ def _pytest(
     cmd: list[str],
     *,
     extra_env: Mapping[str, str] | None = None,
+    memory_limit: str | None = None,
 ) -> int:
     """Run pytest with the given command and return the exit code."""
     configure_podman_env()
     configure_blas_env()
     configure_test_tmpdir()
     print_header(f"Running tests: {marker}")
-    if extra_env:
+    merged_env = {**os.environ, **extra_env} if extra_env else None
+    if memory_limit is not None:
         result = run_capped(
             cmd,
             stage=marker,
             cwd=PROJECT_ROOT,
-            env={**os.environ, **extra_env},
+            env=merged_env,
+            memory_limit=memory_limit,
         )
+    elif merged_env is not None:
+        result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT, env=merged_env)
     else:
         result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
     if result.returncode == 0:
@@ -332,6 +339,7 @@ def cmd_vm() -> list[str]:
         "--no-sync",
         "pytest",
         *tier_dirs("vm"),
+        "--ignore=tests/vm/test_slot_rehearsal.py",
         "-m",
         "vm",
         "-p",
@@ -346,6 +354,82 @@ def cmd_vm() -> list[str]:
     ]
     if VM_WORKERS > 1:
         cmd.extend(["-n", str(VM_WORKERS)])
+    return cmd
+
+
+#: Default systemd MemoryMax for ``vm-slots`` (4 x 2 GiB guests + QEMU/worker headroom, LV2).
+VM_SLOTS_DEFAULT_MEMORY_MAX = "12G"
+
+
+def _parse_memory_limit_mib(raw: str) -> int | None:
+    """Parse a systemd MemoryMax string (e.g. ``8G``, ``12G``, ``4096M``) into MiB."""
+    token = raw.strip()
+    if not token or token.lower() == "infinity":
+        return None
+    suffix = token[-1:].upper()
+    multipliers = {"K": 1 / 1024, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}
+    try:
+        if suffix in multipliers:
+            return int(float(token[:-1].strip()) * multipliers[suffix])
+        return int(float(token) / (1024 * 1024))
+    except ValueError:
+        return None
+
+
+def _vm_slot_workers() -> int:
+    """Compute parallel workers for slot rehearsal (2 GiB/guest, <=4 guests, bounded by cap)."""
+    raw = os.environ.get("SILVASONIC_VM_SLOT_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, min(4, int(raw)))
+        except ValueError:
+            return 1
+    avail_kib = 4 * 1024 * 1024
+    try:
+        vals: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                vals[parts[0].rstrip(":")] = int(parts[1])
+        avail_kib = vals.get("MemAvailable") or vals.get("MemTotal") or avail_kib
+    except OSError:
+        pass
+    usable_mib = max(0, (avail_kib // 1024) - 2048)
+    by_host = usable_mib // 2048
+
+    cap_str = memory_max(default=VM_SLOTS_DEFAULT_MEMORY_MAX)
+    cap_mib = _parse_memory_limit_mib(cap_str)
+    if cap_mib is not None:
+        # Budget 2048 MiB guest + 512 MiB QEMU/xdist overhead per guest + 1536 MiB controller.
+        by_cap = max(1, (cap_mib - 1536) // 2560)
+        return max(1, min(4, by_host, by_cap))
+    return max(1, min(4, by_host))
+
+
+def cmd_vm_slots() -> list[str]:
+    """Build pytest command for real-image A/B slot rehearsal (offline, parallel <= 4)."""
+    workers = _vm_slot_workers()
+    cmd = [
+        "uv",
+        "run",
+        "--offline",
+        "--no-sync",
+        "pytest",
+        "tests/vm/test_slot_rehearsal.py",
+        "-m",
+        "vm",
+        "-p",
+        "no:cov",
+        "--override-ini",
+        'addopts="--import-mode=importlib"',
+        "--override-ini",
+        "timeout=600",
+        "--durations=10",
+        "--tb=short",
+        "-v",
+    ]
+    if workers > 1:
+        cmd.extend(["-n", str(workers)])
     return cmd
 
 
@@ -734,6 +818,29 @@ def run_vm() -> int:
     return _pytest("VM", cmd_vm())
 
 
+def run_vm_slots() -> int:
+    """Run real-image A/B slot rehearsal offline against images from ``just build-vm-slots``."""
+    raw_budget = os.environ.get("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "600").strip()
+    try:
+        max_total_s = float(raw_budget) if raw_budget else 600.0
+    except ValueError:
+        max_total_s = 600.0
+    start = time.monotonic()
+    rc = _pytest(
+        "VM-Slots",
+        cmd_vm_slots(),
+        memory_limit=memory_max(default=VM_SLOTS_DEFAULT_MEMORY_MAX),
+    )
+    elapsed = time.monotonic() - start
+    if rc == 0 and max_total_s > 0 and elapsed > max_total_s:
+        print_error(
+            f"VM-Slots took {elapsed:.1f}s, exceeding the R9 wall-clock budget of "
+            f"{max_total_s:.0f}s (set SILVASONIC_VM_SLOT_MAX_TOTAL_S=0 to disable for TCG)."
+        )
+        return 1
+    return rc
+
+
 def run_rust() -> int:
     """Run Rust workspace tests (``cargo test``). Returns exit code."""
     print_header("Running tests: Rust")
@@ -822,6 +929,7 @@ SUITES: dict[str, Callable[[], int]] = {
     "e2e": run_e2e,
     "box": run_box,
     "vm": run_vm,
+    "vm-slots": run_vm_slots,
     "test": run_test,
     "all": run_all,
     "cov-all": run_cov_all,
@@ -856,7 +964,7 @@ def main() -> None:
     # Box and VM tests run inside isolated Debian 13 guests and must not trigger
     # scripts/setup.py implicitly (D5: avoids printing generated .env credentials
     # or creating ~/workspaces inside a fresh clone).
-    if suite not in ("box", "vm"):
+    if suite not in ("box", "vm", "vm-slots"):
         ensure_initialized()
     configure_podman_env()
     configure_blas_env()

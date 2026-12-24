@@ -442,6 +442,7 @@ class FirmwareStationVm:
         watchdog_enabled: bool = True,
         watchdog_open_timeout_s: float | None = None,
         on_invalid_partition: OnInvalidBootPartition = "halt",
+        walk_preferred_partition: int | None = None,
         state_machine: FirmwareStateMachine | None = None,
     ) -> None:
         """Create a firmware-booted VM handle (not yet started)."""
@@ -467,7 +468,10 @@ class FirmwareStationVm:
         self.state_machine = (
             state_machine
             if state_machine is not None
-            else FirmwareStateMachine(on_invalid_partition=on_invalid_partition)
+            else FirmwareStateMachine(
+                on_invalid_partition=on_invalid_partition,
+                walk_preferred_partition=walk_preferred_partition,
+            )
         )
         self.on_invalid_partition: OnInvalidBootPartition = self.state_machine.on_invalid_partition
 

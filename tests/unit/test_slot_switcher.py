@@ -3232,3 +3232,123 @@ class TestConfirmationAndTable2Failures:
         import silvasonic.core.database.schema as core_schema
 
         assert build_release.read_min_schema_version(ROOT) == core_schema.SCHEMA_VERSION
+
+    def test_r13_f5_guard_silent_readonly_repair_logs_and_does_not_reboot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R13 (F5): a silent no-op repair (read-only card) must not reboot in a loop."""
+        # Case A: partition walk booted slot B while slot A is confirmed and autoboot is garbage.
+        h = _make_harness(tmp_path / "f5-walk")
+        h.boot_backend.autoboot_path.write_bytes(b"corrupted-garbage")
+        h.boot_backend.partition_walk_slot = "b"
+        booted = h.boot_backend.simulate_boot()
+        assert booted.slot == "b" and booted.is_trial is False
+
+        # Fake backend whose repair_autoboot succeeds silently without changing autoboot.txt.
+        monkeypatch.setattr(h.boot_backend, "repair_autoboot", lambda _slot: None)
+        sw = h.make_switcher()
+        res = sw.guard()
+
+        assert res["action"] == "autoboot_repair_failed"
+        assert res["reboot"] is False
+        assert h.boot_backend.reboot_events == []
+        entries = sw.log()
+        assert any(
+            e["result"] == "autoboot_repair_failed" and "read-back" in e["reason"] for e in entries
+        ), entries
+
+        # Case B: missing autoboot.txt on confirmed slot A with silent no-op repair.
+        h2 = _make_harness(tmp_path / "f5-same")
+        h2.boot_backend.autoboot_path.unlink()
+        h2.boot_backend.partition_walk_slot = "a"
+        booted2 = h2.boot_backend.simulate_boot()
+        assert booted2.slot == "a" and booted2.is_trial is False
+
+        monkeypatch.setattr(h2.boot_backend, "repair_autoboot", lambda _slot: None)
+        sw2 = h2.make_switcher()
+        res2 = sw2.guard()
+
+        assert res2["action"] == "autoboot_repair_failed"
+        assert res2["reboot"] is False
+        assert h2.boot_backend.reboot_events == []
+        assert any(
+            e["result"] == "autoboot_repair_failed" and "read-back" in e["reason"]
+            for e in sw2.log()
+        )
+
+    def test_r13_l2_eio_during_guard_uncached_readback_logs_and_does_not_reboot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: EIO during Pi5FirmwareBootBackend uncached read-back must not crash guard()."""
+        import errno
+        import struct
+
+        import silvasonic_slot.autoboot as ab_mod
+        import silvasonic_slot.boot as boot_mod
+
+        h = _make_harness(tmp_path / "f5-eio")
+        # Build a real FAT32 bootsel image with corrupted autoboot.txt.
+        fat_img = tmp_path / "bootsel.fat32"
+        fat_img.write_bytes(b"\x00" * (40 * 1024 * 1024))
+        subprocess.run(
+            ["mkfs.vfat", "-F", "32", "-n", "BOOTSEL", str(fat_img)],
+            check=True,
+            capture_output=True,
+        )
+        bad_txt = tmp_path / "bad.txt"
+        bad_txt.write_bytes(b"corrupted-garbage")
+        subprocess.run(
+            ["mcopy", "-o", "-i", str(fat_img), str(bad_txt), "::/autoboot.txt"],
+            check=True,
+            capture_output=True,
+        )
+
+        # Device-tree says partition 4 (slot B), not trial (walk landed on B while A is confirmed).
+        dt_root = tmp_path / "dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 4))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+
+        reboots: list[list[str]] = []
+
+        def _fake_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            reboots.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        backend = boot_mod.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=fat_img,
+            mountpoint=tmp_path / "mnt-bootsel",
+            runner=_fake_runner,
+            manage_mounts=True,
+        )
+
+        orig_pread_direct = ab_mod._pread_direct
+        orig_pread = ab_mod.os.pread
+        fail_eio = {"active": False}
+
+        def _maybe_eio_direct(fd: int, length: int, offset: int) -> bytes:
+            if fail_eio["active"]:
+                raise OSError(errno.EIO, "Input/output error")
+            return orig_pread_direct(fd, length, offset)
+
+        def _maybe_eio_pread(fd: int, length: int, offset: int) -> bytes:
+            if fail_eio["active"]:
+                raise OSError(errno.EIO, "Input/output error")
+            return orig_pread(fd, length, offset)
+
+        def _arm_eio_on_repair(_slot: str) -> None:
+            fail_eio["active"] = True
+
+        monkeypatch.setattr(backend, "repair_autoboot", _arm_eio_on_repair)
+        monkeypatch.setattr(ab_mod, "_pread_direct", _maybe_eio_direct)
+        monkeypatch.setattr(ab_mod.os, "pread", _maybe_eio_pread)
+
+        monkeypatch.setattr(h, "boot_backend", backend)
+        sw = h.make_switcher()
+        res = sw.guard()
+        assert res["action"] == "autoboot_repair_failed"
+        assert res["reboot"] is False
+        assert reboots == []
+        assert any(e["result"] == "autoboot_repair_failed" for e in sw.log())

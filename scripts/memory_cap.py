@@ -64,9 +64,9 @@ SYSTEMCTL_TIMEOUT_S = 30
 _SIGNALLED = {137, -9, 143, -15}
 
 
-def memory_max() -> str:
+def memory_max(*, default: str = DEFAULT_MEMORY_MAX) -> str:
     """The memory cap of one stage, as systemd reads it (``8G``, ``infinity``)."""
-    return os.environ.get(MEMORY_MAX_VAR, "").strip() or DEFAULT_MEMORY_MAX
+    return os.environ.get(MEMORY_MAX_VAR, "").strip() or default
 
 
 def runtime_max_s() -> int:
@@ -154,8 +154,9 @@ def unit_name(stage: str, pid: int | None = None) -> str:
     return f"silvasonic-test-{os.getpid() if pid is None else pid}-{slug}"
 
 
-def scope_prefix(unit: str) -> list[str]:
+def scope_prefix(unit: str, *, memory_limit: str | None = None) -> list[str]:
     """The ``systemd-run`` arguments that put a command into its capped scope."""
+    effective_mem = memory_limit or memory_max()
     return [
         "systemd-run",
         "--user",
@@ -165,7 +166,7 @@ def scope_prefix(unit: str) -> list[str]:
         # then _end_scope resets it.
         f"--unit={unit}",
         "-p",
-        f"MemoryMax={memory_max()}",
+        f"MemoryMax={effective_mem}",
         "-p",
         "MemorySwapMax=0",
         "-p",
@@ -322,11 +323,18 @@ def _end_scope(unit: str) -> None:
             )
 
 
-def _report(stage: str, returncode: int, reason: str) -> None:
+def _report(
+    stage: str,
+    returncode: int,
+    reason: str,
+    *,
+    memory_limit: str | None = None,
+) -> None:
     """Say why a stage was ended, if a cap or a signal ended it."""
+    effective_mem = memory_limit or memory_max()
     if reason == "oom-kill":
         print(
-            f"\033[91m❌ {stage} hit the memory cap ({MEMORY_MAX_VAR}={memory_max()}): "
+            f"\033[91m❌ {stage} hit the memory cap ({MEMORY_MAX_VAR}={effective_mem}): "
             "the kernel killed a process and systemd stopped the stage.\033[0m"
         )
     elif reason == "timeout":
@@ -344,6 +352,7 @@ def run_capped(
     stage: str,
     cwd: Path,
     env: Mapping[str, str] | None = None,
+    memory_limit: str | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``cmd`` for ``stage``, capped where possible, and end all it started.
 
@@ -352,13 +361,14 @@ def run_capped(
         stage: A label such as ``Unit Tests``; it names the scope.
         cwd: The working directory.
         env: Optional environment mapping for the child process.
+        memory_limit: Optional systemd ``MemoryMax`` override for this stage.
 
     Returns:
         The completed process; its return code is the command's.
     """
     capped = cap_available()
     unit = unit_name(stage)
-    argv = [*scope_prefix(unit), *cmd] if capped else cmd
+    argv = [*scope_prefix(unit, memory_limit=memory_limit), *cmd] if capped else cmd
 
     reason = ""
     with _signals_held() as gate:
@@ -397,5 +407,5 @@ def run_capped(
         # A signal held during the cleanup ends the script now.
         gate.release()
 
-    _report(stage, returncode, reason)
+    _report(stage, returncode, reason, memory_limit=memory_limit)
     return subprocess.CompletedProcess(argv, returncode)

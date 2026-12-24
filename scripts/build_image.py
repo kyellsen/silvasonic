@@ -366,11 +366,37 @@ _PASSIVE_SYSTEMD_WANTS: frozenset[str] = frozenset(
     }
 )
 
-#: Helper scripts installed into ``/usr/local/sbin`` that must carry executable bits (L3).
+#: Helper scripts installed into ``/usr/local/sbin`` that must carry executable bits (L3, AB3b R2).
 _REQUIRED_EXECUTABLE_HELPERS: tuple[str, ...] = (
     "usr/local/sbin/silvasonic-set-hostname",
     "usr/local/sbin/silvasonic-set-wifi-country",
     "usr/local/sbin/silvasonic-wifi-watchdog.py",
+    "usr/local/sbin/silvasonic-slot",
+)
+
+#: Slot switcher units installed from ``deploy/slot`` and checked statically (AB3b R2).
+REQUIRED_SLOT_UNITS: tuple[str, ...] = (
+    "silvasonic-slot-guard.service",
+    "silvasonic-slot-confirm.service",
+    "silvasonic-slot-deadline.timer",
+    "silvasonic-slot-deadline.service",
+    "silvasonic-slot-outer-deadline.timer",
+    "silvasonic-slot-outer-deadline.service",
+)
+
+#: Slot switcher enablement symlinks checked statically in ``etc/systemd/system`` (AB3b R2).
+REQUIRED_SLOT_ENABLED_UNITS: dict[str, str] = {
+    "silvasonic-slot-guard.service": "multi-user.target.wants",
+    "silvasonic-slot-confirm.service": "multi-user.target.wants",
+    "silvasonic-slot-deadline.timer": "timers.target.wants",
+    "silvasonic-slot-outer-deadline.timer": "sysinit.target.wants",
+}
+
+#: Slot switcher library entrypoints that must ship alongside ``silvasonic-slot`` (AB3b R2).
+_REQUIRED_SLOT_LIB_FILES: tuple[str, ...] = (
+    "usr/local/libexec/silvasonic_slot/__init__.py",
+    "usr/local/libexec/silvasonic_slot/cli.py",
+    "usr/local/libexec/silvasonic_slot/switcher.py",
 )
 
 _VALID_PERSISTENCE_KINDS: frozenset[str] = frozenset(
@@ -2464,13 +2490,44 @@ def check_root_static(
         ):
             findings.append(f"broken enablement link for {unit} -> {target}")
 
-    # 7b. Helper scripts installed in /usr/local/sbin must be executable (L3).
+    # 7b. Helper scripts installed in /usr/local/sbin must be executable (L3, AB3b R2).
     for helper_rel in _REQUIRED_EXECUTABLE_HELPERS:
         helper_path = root / helper_rel
         if not helper_path.is_file():
             findings.append(f"missing helper script /{helper_rel}")
         elif (helper_path.stat().st_mode & 0o111) != 0o111:
             findings.append(f"helper script /{helper_rel} is not executable")
+
+    # 7c. Slot switcher library, units, and enablement links from deploy/slot (AB3b R2).
+    for lib_rel in _REQUIRED_SLOT_LIB_FILES:
+        if not (root / lib_rel).is_file():
+            findings.append(f"missing slot switcher library file /{lib_rel}")
+
+    for unit in REQUIRED_SLOT_UNITS:
+        if _find_unit_target_in_root(root, unit) is None:
+            findings.append(f"missing or masked slot switcher unit {unit}")
+
+    resolved_root = root.resolve()
+    for unit, wants_dir_name in sorted(REQUIRED_SLOT_ENABLED_UNITS.items()):
+        link = sys_dir / wants_dir_name / unit
+        if not link.is_symlink():
+            findings.append(
+                f"missing slot switcher enablement link /etc/systemd/system/{wants_dir_name}/{unit}"
+            )
+            continue
+        raw_target = os.readlink(link)
+        if raw_target == "/dev/null":
+            findings.append(f"slot switcher enablement link for {unit} is masked")
+            continue
+        if raw_target.startswith("/"):
+            target_in_root = root / raw_target.lstrip("/")
+        else:
+            target_in_root = Path(os.path.normpath(str(link.parent / raw_target)))
+        if (
+            not target_in_root.resolve().is_relative_to(resolved_root)
+            or not target_in_root.is_file()
+        ):
+            findings.append(f"broken slot switcher enablement link for {unit} -> {raw_target}")
 
     # 8. fstab and mount drop-ins present and valid.
     fstab_path = root / "etc" / "fstab"

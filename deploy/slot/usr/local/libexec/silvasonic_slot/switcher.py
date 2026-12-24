@@ -21,11 +21,11 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from .autoboot import SlotId, other_slot
+from .autoboot import AutobootState, SlotId, other_slot
 from .boot import (
     SLOT_BOOT_PARTLABEL,
     SLOT_ROOT_PARTLABEL,
@@ -1345,12 +1345,25 @@ class SlotSwitcher:
             )
         )
 
-        # Repair missing/garbage autoboot.txt if requested; if repair fails, re-evaluate with
-        # repair_possible=False so we change nothing and do NOT reboot!
+        # Repair missing/garbage autoboot.txt if requested, then read it back past the page cache
+        # (F5) so a silently read-only medium never causes a reboot loop. If repair or read-back
+        # fails, re-evaluate with repair_possible=False so we log it and do NOT reboot.
         if decision.repair_autoboot is not None:
+            expected_state: AutobootState = (
+                "valid_a" if decision.repair_autoboot == "a" else "valid_b"
+            )
+            readback_mismatch: AutobootState | None = None
+            repair_ok = False
             try:
                 self._boot.repair_autoboot(decision.repair_autoboot)
+                verified_state = self._boot.inspect_autoboot_uncached()
+                if verified_state == expected_state:
+                    repair_ok = True
+                else:
+                    readback_mismatch = verified_state
             except BootBackendError:
+                repair_ok = False
+            if not repair_ok:
                 decision = decide_guard(
                     GuardInput(
                         booted_slot=booted.slot,
@@ -1364,6 +1377,15 @@ class SlotSwitcher:
                         topology_ok=topo_ok,
                     )
                 )
+                if readback_mismatch is not None:
+                    decision = replace(
+                        decision,
+                        reason=(
+                            f"repaired autoboot.txt did not persist on uncached read-back "
+                            f"(read {readback_mismatch!r}, expected {expected_state!r}); "
+                            f"staying on booted slot {booted.slot} without reboot"
+                        ),
+                    )
 
         now = self._now_utc()
         now_iso = utc_now_iso(now)

@@ -26,7 +26,8 @@ VIRTUAL_USB_SOUND_DRIVER: str = "vhci_hcd+uac1"
 REQUIRED_USB_MIC_MODULES: tuple[str, ...] = ("vhci_hcd", "snd_usb_audio")
 
 #: Systemd unit of the virtual microphone; the device exists while it runs.
-USB_MIC_UNIT: str = "silvasonic-vm-mic.service"
+#: Not named ``silvasonic-*`` because product tools stop matching station units (ADR-0044, R12).
+USB_MIC_UNIT: str = "vm-usb-mic.service"
 
 #: Default known sine frequency (Hz) of the virtual microphone.
 #: 4000 Hz sits cleanly above ultramic_384_evo's 1000 Hz highpass and divides

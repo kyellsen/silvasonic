@@ -477,6 +477,158 @@ class TestBootBackend:
         assert calls == [["reboot", "0 tryboot"]]
         assert autoboot_file.read_bytes() == pkg.autoboot.autoboot_content_for_slot("a")
 
+    def test_r13_f5_uncached_autoboot_readback_bypasses_page_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R13 (F5): Pi5FirmwareBootBackend.inspect_autoboot_uncached bypasses page cache."""
+        import errno
+
+        pkg = _load_slot_pkg()
+        content_a = pkg.autoboot.autoboot_content_for_slot("a")
+        content_b = pkg.autoboot.autoboot_content_for_slot("b")
+        fat_img = _make_fat32_image_with_autoboot(tmp_path, content_a)
+
+        dt_root = tmp_path / "dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 3))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+
+        backend = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=fat_img,
+            mountpoint=tmp_path / "unused-mnt",
+            manage_mounts=True,
+        )
+
+        # Instrument os.open, _drop_page_cache, and _pread_direct so a silent cached-read
+        # regression fails this test (L5).
+        open_flags: list[int] = []
+        drop_calls: list[int] = []
+        direct_reads: list[tuple[int, int]] = []
+        real_open = os.open
+        real_drop = pkg.autoboot._drop_page_cache
+        real_pread_direct = pkg.autoboot._pread_direct
+
+        def _spy_open(path: str | bytes | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
+            open_flags.append(flags)
+            return real_open(path, flags, mode)
+
+        def _spy_drop(fd: int) -> None:
+            drop_calls.append(fd)
+            real_drop(fd)
+
+        def _spy_pread_direct(fd: int, length: int, offset: int) -> bytes:
+            direct_reads.append((length, offset))
+            return real_pread_direct(fd, length, offset)
+
+        monkeypatch.setattr(pkg.autoboot.os, "open", _spy_open)
+        monkeypatch.setattr(pkg.autoboot, "_drop_page_cache", _spy_drop)
+        monkeypatch.setattr(pkg.autoboot, "_pread_direct", _spy_pread_direct)
+
+        assert backend.inspect_autoboot_uncached() == "valid_a"
+        o_direct = getattr(os, "O_DIRECT", 0)
+        if o_direct:
+            assert any(f & o_direct for f in open_flags), f"expected O_DIRECT open: {open_flags}"
+        assert len(drop_calls) >= 1, "expected _drop_page_cache call on uncached read"
+        if direct_reads:
+            assert all(length > 0 for length, _off in direct_reads)
+
+        # Verify fallback when O_DIRECT returns EINVAL: must still call _drop_page_cache
+        # (POSIX_FADV_DONTNEED on regular files) and read accurately.
+        fadvise_calls: list[int] = []
+        real_fadvise = getattr(os, "posix_fadvise", None)
+        if real_fadvise is not None:
+
+            def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+                fadvise_calls.append(advice)
+                real_fadvise(fd, offset, length, advice)
+
+            monkeypatch.setattr(pkg.autoboot.os, "posix_fadvise", _spy_fadvise)
+
+        def _einval_on_direct(
+            path: str | bytes | os.PathLike[str], flags: int, mode: int = 0o777
+        ) -> int:
+            if o_direct and (flags & o_direct):
+                raise OSError(errno.EINVAL, "O_DIRECT unsupported")
+            return real_open(path, flags, mode)
+
+        monkeypatch.setattr(pkg.autoboot.os, "open", _einval_on_direct)
+        drop_before = len(drop_calls)
+        assert pkg.autoboot.inspect_autoboot_fat_image(fat_img, bypass_page_cache=True) == "valid_a"
+        assert len(drop_calls) == drop_before + 1
+        if real_fadvise is not None:
+            assert os.POSIX_FADV_DONTNEED in fadvise_calls
+
+        monkeypatch.undo()
+
+        pkg.autoboot.write_autoboot_fat_image_in_place(fat_img, "b")
+        assert backend.inspect_autoboot_uncached() == "valid_b"
+
+        # Corrupt AUTOBOOT.TXT -> uncached read-back sees garbage.
+        bad_file = tmp_path / "bad.txt"
+        bad_file.write_bytes(b"X" * 64)
+        subprocess.run(
+            ["mcopy", "-o", "-i", str(fat_img), str(bad_file), "::/autoboot.txt"],
+            check=True,
+            capture_output=True,
+        )
+        assert backend.inspect_autoboot_uncached() == "garbage"
+
+        # Delete AUTOBOOT.TXT -> uncached read-back sees missing.
+        subprocess.run(
+            ["mdel", "-i", str(fat_img), "::/autoboot.txt"],
+            check=True,
+            capture_output=True,
+        )
+        assert backend.inspect_autoboot_uncached() == "missing"
+
+        # Non-managed mountpoint fallback also supports bypass_page_cache=True.
+        mnt = tmp_path / "mnt"
+        mnt.mkdir()
+        (mnt / "autoboot.txt").write_bytes(content_b)
+        backend_file = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=fat_img,
+            mountpoint=mnt,
+            manage_mounts=False,
+        )
+        assert backend_file.inspect_autoboot_uncached() == "valid_b"
+
+    def test_r13_l2_eio_during_uncached_fat_readback_raises_boot_backend_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: EIO during uncached FAT read-back must raise AutobootError/BootBackendError."""
+        import errno
+
+        pkg = _load_slot_pkg()
+        fat_img = _make_fat32_image_with_autoboot(
+            tmp_path, pkg.autoboot.autoboot_content_for_slot("a")
+        )
+        dt_root = tmp_path / "dt"
+        dt_boot = dt_root / "chosen" / "bootloader"
+        dt_boot.mkdir(parents=True)
+        (dt_boot / "partition").write_bytes(struct.pack(">I", 3))
+        (dt_boot / "tryboot").write_bytes(struct.pack(">I", 0))
+
+        backend = pkg.boot.Pi5FirmwareBootBackend(
+            device_tree_root=dt_root,
+            bootsel_device=fat_img,
+            mountpoint=tmp_path / "unused-mnt",
+            manage_mounts=True,
+        )
+
+        def _raise_eio(*_args: object, **_kwargs: object) -> bytes:
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr(pkg.autoboot, "_pread_direct", _raise_eio)
+        monkeypatch.setattr(pkg.autoboot.os, "pread", _raise_eio)
+
+        with pytest.raises(pkg.autoboot.AutobootError):
+            pkg.autoboot.inspect_autoboot_fat_image(fat_img, bypass_page_cache=True)
+
+        assert backend.inspect_autoboot_uncached() == "garbage"
+
 
 @pytest.mark.unit
 class TestGuardDecisionTable:
