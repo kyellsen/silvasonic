@@ -28,6 +28,8 @@ from silvasonic.test_utils.station_vm import (
     copy_sparse_file,
     install_virtual_usb_mic,
     list_rehearsal_steps_6_to_11,
+    list_rehearsal_steps_6_to_12,
+    stage_convert_and_bundle_in_guest,
 )
 
 pytestmark = pytest.mark.vm
@@ -113,7 +115,10 @@ def test_convert_steps_6_to_11_with_virtual_usb_mic_and_station_login(
             disk_path=disk_path,
             platform=vm_artifacts.arch,
         )
-        for spec in list_rehearsal_steps_6_to_11():
+        # LF1: stage the current conversion tool & bundle once BEFORE the first seeded fault.
+        stage_convert_and_bundle_in_guest(ctx)
+        _ = list_rehearsal_steps_6_to_11
+        for spec in list_rehearsal_steps_6_to_12():
             fault_res = spec.run_fault(ctx)
             assert fault_res.passed is True, (
                 f"Step {spec.step} seeded fault {spec.fault_name} not caught: {fault_res}"

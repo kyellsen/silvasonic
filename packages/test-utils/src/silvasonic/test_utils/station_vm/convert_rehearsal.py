@@ -1,17 +1,19 @@
-"""Callable VM rehearsal rig functions for A/B conversion Steps 6 to 11 (R12, R14, R15).
+"""Callable VM rehearsal rig functions for A/B conversion Steps 6 to 12 (R12, R14, R15).
 
 Drives a live :class:`FirmwareStationVm` against the real A/B slot image bundle,
 the real ``silvasonic-slot`` switcher, the virtual USB microphone unit
 (``vm-usb-mic.service``, R15), and the real operator login transition
 (``silvasonic`` on today's system -> ``station`` on the A/B image, R14).
 
-Every step 6..11 exposes both its positive rehearsal function and its seeded
-fault function via :func:`list_rehearsal_steps_6_to_11`.
+Every step 6..12 exposes both its positive rehearsal function and its seeded
+fault function via :func:`list_rehearsal_steps_6_to_12` (and
+:func:`list_rehearsal_steps_6_to_11` for Steps 6..11).
 """
 
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import shlex
 import subprocess
@@ -30,13 +32,13 @@ from silvasonic.test_utils.station_vm.errors import VM_ASSETS_DIR
 from silvasonic.test_utils.station_vm.firmware_vm import FirmwareStationVm
 from silvasonic.test_utils.station_vm.vm import VmCommandResult, build_ssh_cmd
 
-#: Guest paths where the rehearsal stages conversion tools and bundles.
+#: Guest paths where the rehearsal stages conversion tools and bundles (LF3, LF11, LF12).
 GUEST_CONVERT_DIR = "/root/convert"
 GUEST_SLOT_DIR = "/root/slot"
-GUEST_PERSISTENCE_TSV = "/root/persistence.tsv"
+GUEST_PERSISTENCE_TSV = f"{GUEST_CONVERT_DIR}/persistence.tsv"
 GUEST_CONVERT_PY = f"{GUEST_CONVERT_DIR}/convert.py"
-GUEST_HOST_STATE_DIR = "/var/lib/silvasonic-convert"
-GUEST_DATA_STATE_DIR = "/data/var/lib/silvasonic-convert"
+GUEST_HOST_STATE_DIR = "/silvasonic-convert"
+GUEST_DATA_STATE_DIR = "/data/silvasonic-convert"
 GUEST_DISK = "/dev/vda"
 GUEST_BOOT_PART = "/dev/vda1"
 GUEST_ROOT_PART = "/dev/vda2"
@@ -64,7 +66,7 @@ class SupportsGuestExec(Protocol):
 
 @dataclasses.dataclass
 class RehearsalContext:
-    """Shared state passed to each callable Step 6..11 VM rehearsal function."""
+    """Shared state passed to each callable Step 6..12 VM rehearsal function."""
 
     vm: FirmwareStationVm
     ssh_key: Path
@@ -76,12 +78,14 @@ class RehearsalContext:
     guest_bundle_path: str = "/var/tmp/slot-b.bundle.tar"
     guest_keyring_path: str = "/var/tmp/slot-keyring.pem"
     keep_paths: tuple[str, ...] = ()
+    kept_probe_rel: str | None = None
+    kept_probe_sha256: str | None = None
     platform: str = "x86_64"
 
 
 @dataclasses.dataclass(frozen=True)
 class RehearsalStepResult:
-    """Outcome of one Step 6..11 rehearsal or fault check."""
+    """Outcome of one Step 6..12 rehearsal or fault check."""
 
     step: int
     name: str
@@ -92,7 +96,7 @@ class RehearsalStepResult:
 
 @dataclasses.dataclass(frozen=True)
 class RehearsalStepSpec:
-    """One callable Step 6..11 VM rehearsal and its seeded fault."""
+    """One callable Step 6..12 VM rehearsal and its seeded fault."""
 
     step: int
     name: str
@@ -219,13 +223,14 @@ def assert_recorder_finished_flac(
     data_root: str = "/var/lib/silvasonic",
     max_age_s: int = 30,
 ) -> dict[str, Any]:
-    """Verify Recorder is active and finished a non-empty FLAC under expected UID:GID (R15)."""
+    """Verify Recorder is active and finished a non-empty ``.flac`` (never ``.part.flac``, LF2)."""
     cmd = [
         "sh",
         "-c",
         (
             "systemctl list-units --all --no-legend --plain 'silvasonic-recorder@*' | tr -s ' '; "
-            f"find {shlex.quote(data_root)}/recorder -type f -name '*.flac' -size +0c "
+            f"find {shlex.quote(data_root)}/recorder -type f -name '*.flac' "
+            "! -name '*.part.flac' -size +0c "
             f"-newermt '-{int(max_age_s)} seconds' -printf 'FLAC %U:%G %s %f\\n' | sort | tail -n 5"
         ),
     ]
@@ -233,11 +238,15 @@ def assert_recorder_finished_flac(
     if res.returncode != 0:
         raise AssertionError(f"recorder verification command failed: {res.stderr.strip()!r}")
 
-    flac_lines = [line.strip() for line in res.stdout.splitlines() if line.startswith("FLAC ")]
+    flac_lines = [
+        line.strip()
+        for line in res.stdout.splitlines()
+        if line.startswith("FLAC ") and not line.strip().endswith(".part.flac")
+    ]
     if not flac_lines:
         raise AssertionError(
-            f"no finished FLAC file found within last {max_age_s}s under {data_root}/recorder "
-            f"(output={res.stdout!r})"
+            f"no finished .flac file (excluding *.part.flac) found within last {max_age_s}s "
+            f"under {data_root}/recorder (output={res.stdout!r})"
         )
     latest = flac_lines[-1].split()
     owner = latest[1]
@@ -258,14 +267,14 @@ def stage_convert_and_bundle_in_guest(ctx: RehearsalContext) -> None:
     ctx.vm.exec(["rm", "-rf", GUEST_CONVERT_DIR, GUEST_SLOT_DIR], check=True)
     ctx.vm.copy_in(ctx.repo_root / "deploy" / "convert", GUEST_CONVERT_DIR, recursive=True)
     ctx.vm.copy_in(ctx.repo_root / "deploy" / "slot", GUEST_SLOT_DIR, recursive=True)
+    # Place persistence.tsv right inside GUEST_CONVERT_DIR so step7 finds it without flags (LF3).
     ctx.vm.copy_in(
         ctx.repo_root / "deploy" / "image" / "persistence.tsv",
         GUEST_PERSISTENCE_TSV,
     )
     ctx.vm.copy_in(ctx.slot_bundle, ctx.guest_bundle_path)
     ctx.vm.copy_in(ctx.slot_keyring, ctx.guest_keyring_path)
-    # Also mirror convert.py + slot libexec under /var/lib/silvasonic-convert so it is accessible
-    # from /data/var/lib/silvasonic-convert after booting into the read-only A/B image slot.
+    # Mirror convert.py + slot libexec + persistence.tsv under /silvasonic-convert (LF11, LF12).
     ctx.vm.exec(
         [
             "sh",
@@ -293,6 +302,10 @@ def _convert_cmd(
         cmd.extend(["--boot-part", GUEST_BOOT_PART])
     cmd.extend(args)
     return cmd
+
+
+def _combined_err(res: Any) -> str:
+    return f"{res.stderr or ''}\n{res.stdout or ''}".lower()
 
 
 class FirmwareVmHarness:
@@ -354,7 +367,6 @@ def _wait_reboot_and_start(vm: FirmwareStationVm, *, timeout_s: float = 240.0) -
 
 def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
     """R2, R12, R15: Format boot-a, one-shot boot p3, prove DT, write autoboot.txt, confirm."""
-    stage_convert_and_bundle_in_guest(ctx)
     before_snap = ctx.work_dir / "before_step6.raw"
     ctx.vm.shutdown()
     copy_sparse_file(ctx.disk_path, before_snap)
@@ -402,7 +414,6 @@ def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
         timeout=60.0,
     )
     flac = assert_recorder_finished_flac(ctx.vm, expected_uid=450, expected_gid=450)
-    # Verify partition 1 only changed in autoboot/FAT metadata (disk diff recorded)
     ctx.vm.shutdown()
     diff = diff_disk_sectors(before_snap, ctx.disk_path)
     ctx.vm.start(boot_timeout=240.0, wait_systemd=True)
@@ -416,13 +427,20 @@ def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def fault_step6(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 6: calling autoboot phase while booted on p1 must be refused."""
+    """Seeded fault for Step 6: calling autoboot phase before p3 proof must refuse (LF4)."""
     res = ctx.vm.exec(
         _convert_cmd("--apply", "step6", "--phase", "autoboot", include_boot=True),
         check=False,
         timeout=60.0,
     )
-    caught = res.returncode == 3
+    msg = _combined_err(res)
+    caught = res.returncode == 3 and (
+        "partition 3" in msg
+        or "boot-a" in msg
+        or "format" in msg
+        or "device tree" in msg
+        or "test-boot" in msg
+    )
     return RehearsalStepResult(
         6,
         "step6_fault_no_dt_p3",
@@ -433,6 +451,7 @@ def fault_step6(ctx: RehearsalContext) -> RehearsalStepResult:
 
 def rehearse_step7(ctx: RehearsalContext) -> RehearsalStepResult:
     """R3, R4, R13, R14, R15: Stage signed slot B bundle while recording and verify readiness."""
+    # Intentionally omit --persistence-tsv to verify auto-discovery beside convert.py (LF3).
     res = ctx.vm.exec(
         _convert_cmd(
             "--apply",
@@ -447,8 +466,6 @@ def rehearse_step7(ctx: RehearsalContext) -> RehearsalStepResult:
             GUEST_BOOT_B_PART,
             "--root-b-part",
             GUEST_ROOT_B_PART,
-            "--persistence-tsv",
-            GUEST_PERSISTENCE_TSV,
         ),
         check=True,
         timeout=600.0,
@@ -473,7 +490,7 @@ def rehearse_step7(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def fault_step7(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 7: foreign signing keyring must refuse before writing slot B."""
+    """Seeded fault for Step 7: foreign signing keyring must refuse with signature error (LF4)."""
     bad_key = "/var/tmp/bad-keyring.pem"
     ctx.vm.exec(
         [
@@ -514,7 +531,10 @@ def fault_step7(ctx: RehearsalContext) -> RehearsalStepResult:
         check=False,
         timeout=120.0,
     )
-    caught = res.returncode == 3
+    msg = _combined_err(res)
+    caught = res.returncode == 3 and (
+        "certificate_untrusted" in msg or "signature" in msg or "untrusted" in msg
+    )
     return RehearsalStepResult(
         7,
         "step7_fault_foreign_sig",
@@ -525,6 +545,7 @@ def fault_step7(ctx: RehearsalContext) -> RehearsalStepResult:
 
 def rehearse_step8(ctx: RehearsalContext) -> RehearsalStepResult:
     """R5, R14, R15: Control + ordered trials (plain, held with station SSH, panic, no-root)."""
+    host_tool = f"{GUEST_HOST_STATE_DIR}/convert.py"
     for trial in ("control", "plain", "held", "panic", "no-root"):
         ctx.vm.exec(
             _convert_cmd(
@@ -538,12 +559,12 @@ def rehearse_step8(ctx: RehearsalContext) -> RehearsalStepResult:
                 GUEST_BOOT_B_PART,
                 "--root-b-part",
                 GUEST_ROOT_B_PART,
+                tool_path=host_tool,
             ),
             check=False,
             timeout=120.0,
         )
         if trial == "held":
-            # Trial boots slot B -> sign in as `station` (UID 1000) via SSH + sudo convert.py (R14)!
             plan_held = _wait_reboot_and_start(ctx.vm)
             if (plan_held.partition_index, plan_held.tryboot) != (4, True):
                 return RehearsalStepResult(
@@ -567,21 +588,39 @@ def rehearse_step8(ctx: RehearsalContext) -> RehearsalStepResult:
                 return RehearsalStepResult(
                     8, "step8", False, f"held check as station failed: {chk.stderr}"
                 )
-            # Wait for deadline timer to reboot back to slot A
             _wait_reboot_and_start(ctx.vm, timeout_s=720.0)
+        elif trial == "control":
+            plan_ctrl = _wait_reboot_and_start(ctx.vm, timeout_s=360.0)
+            if (plan_ctrl.partition_index, plan_ctrl.tryboot) != (3, False):
+                return RehearsalStepResult(
+                    8, "step8", False, f"control expected (3, False), got {plan_ctrl}"
+                )
         else:
-            # Trial reboots and returns to slot A (control stays on p3; others fall back)
-            _wait_reboot_and_start(ctx.vm, timeout_s=360.0)
-            if trial != "control":
-                # After tryboot failure exit, FirmwareStationVm starts slot A on next boot
-                plan_now = ctx.vm.read_guest_boot_state()
-                if plan_now.partition != 3:
-                    _wait_reboot_and_start(ctx.vm, timeout_s=360.0)
+            # LF6: plain, panic, and no-root boot slot B and leave by themselves (no SSH wait!)
+            ctx.vm.wait_for_exit(timeout=360.0)
+            plan_trial = ctx.vm.start(wait_ssh=False, wait_systemd=False)
+            if (plan_trial.partition_index, plan_trial.tryboot) != (4, True):
+                return RehearsalStepResult(
+                    8, "step8", False, f"{trial} expected (4, True), got {plan_trial}"
+                )
+            plan_back = _wait_reboot_and_start(ctx.vm, timeout_s=720.0)
+            if (plan_back.partition_index, plan_back.tryboot) != (3, False):
+                return RehearsalStepResult(
+                    8, "step8", False, f"{trial} return expected (3, False), got {plan_back}"
+                )
 
         ctx.vm.exec(
-            _convert_cmd("--apply", "step8", "--trial", trial, "--phase", "record"),
+            _convert_cmd(
+                "--apply",
+                "step8",
+                "--trial",
+                trial,
+                "--phase",
+                "record",
+                tool_path=host_tool,
+            ),
             check=True,
-            timeout=120.0,
+            timeout=180.0,
         )
     flac = assert_recorder_finished_flac(ctx.vm, expected_uid=450, expected_gid=450)
     return RehearsalStepResult(
@@ -594,7 +633,7 @@ def rehearse_step8(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def fault_step8(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 8: arming held before plain is recorded must be refused."""
+    """Seeded fault for Step 8: arming held before plain is recorded must refuse (LF4)."""
     res = ctx.vm.exec(
         _convert_cmd(
             "--apply",
@@ -607,11 +646,13 @@ def fault_step8(ctx: RehearsalContext) -> RehearsalStepResult:
             GUEST_BOOT_B_PART,
             "--root-b-part",
             GUEST_ROOT_B_PART,
+            tool_path=f"{GUEST_HOST_STATE_DIR}/convert.py",
         ),
         check=False,
         timeout=60.0,
     )
-    caught = res.returncode == 3
+    msg = _combined_err(res)
+    caught = res.returncode == 3 and "plain" in msg and ("prerequisite" in msg or "order" in msg)
     return RehearsalStepResult(
         8,
         "step8_fault_out_of_order",
@@ -622,6 +663,7 @@ def fault_step8(ctx: RehearsalContext) -> RehearsalStepResult:
 
 def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
     """R6, R13, R14, R15: Clean rewrite of slot B, activate, confirm as station, test rollback."""
+    host_tool = f"{GUEST_HOST_STATE_DIR}/convert.py"
     ctx.vm.exec(
         _convert_cmd(
             "--apply",
@@ -638,6 +680,7 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
             GUEST_BOOT_B_PART,
             "--root-b-part",
             GUEST_ROOT_B_PART,
+            tool_path=host_tool,
         ),
         check=False,
         timeout=600.0,
@@ -646,7 +689,6 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
     if plan_b.partition_index != 4:
         return RehearsalStepResult(9, "step9", False, f"expected slot B (4), got {plan_b}")
 
-    # Sign in as `station` (UID 1000) and run `sudo convert.py step9 --phase confirm` (R14)
     assert_operator_session_and_sudo(ctx.vm, user="station", expected_uid=1000, ssh_key=ctx.ssh_key)
     conf = exec_as_operator(
         ctx.vm,
@@ -667,7 +709,6 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         ctx.vm, expected_uid=450, expected_gid=450, data_root="/data/silvasonic"
     )
 
-    # Exercise one-command way back from slot B as `station` (R6, R14), then re-commit slot B
     exec_as_operator(
         ctx.vm,
         user="station",
@@ -684,7 +725,7 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
         return RehearsalStepResult(
             9, "step9", False, f"step9-rollback expected slot A (3), got {plan_back}"
         )
-    # Re-activate and confirm slot B so Step 10 runs from confirmed slot B
+
     ctx.vm.exec(
         _convert_cmd(
             "--apply",
@@ -701,6 +742,7 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
             GUEST_BOOT_B_PART,
             "--root-b-part",
             GUEST_ROOT_B_PART,
+            tool_path=host_tool,
         ),
         check=False,
         timeout=600.0,
@@ -727,7 +769,7 @@ def rehearse_step9(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def fault_step9(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 9: missing signed bundle refuses before touching slot B."""
+    """Seeded fault for Step 9: missing signed bundle refuses with bundle-missing error (LF4)."""
     res = ctx.vm.exec(
         _convert_cmd(
             "--apply",
@@ -742,11 +784,17 @@ def fault_step9(ctx: RehearsalContext) -> RehearsalStepResult:
             GUEST_BOOT_B_PART,
             "--root-b-part",
             GUEST_ROOT_B_PART,
+            tool_path=f"{GUEST_HOST_STATE_DIR}/convert.py",
         ),
         check=False,
         timeout=60.0,
     )
-    caught = res.returncode != 0
+    msg = _combined_err(res)
+    caught = (
+        res.returncode != 0
+        and "persistence.tsv" not in msg
+        and ("nonexistent-bundle" in msg or "bundle" in msg or "no such file" in msg)
+    )
     return RehearsalStepResult(
         9,
         "step9_fault_missing_bundle",
@@ -756,25 +804,87 @@ def fault_step9(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def rehearse_step10(ctx: RehearsalContext) -> RehearsalStepResult:
-    """R7, R15: Pre-check on slot B, real switcher update into slot A, post-check p1 fallback."""
-    for cmd_str in (
-        f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
-        f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} "
-        f"--boot-part {GUEST_BOOT_PART} --apply step10 --phase pre --data-dir /data",
-        f"sudo silvasonic-slot stage {ctx.guest_bundle_path}",
-        "sudo silvasonic-slot activate",
-    ):
-        res = exec_as_operator(
-            ctx.vm, user="station", ssh_key=ctx.ssh_key, command=cmd_str, timeout=600.0
+    """R7, R15: Pre-check on slot B, real switcher update into slot A, post-check (LF9, LF10)."""
+    # LF10: stage bundle & keyring under /data/ (old /var/tmp does not exist inside slot B).
+    stage_dir = f"{GUEST_DATA_STATE_DIR}/step10-in"
+    bundle_in = f"{stage_dir}/update.slot.tar"
+    keyring_in = f"{stage_dir}/keyring.pem"
+    ctx.vm.exec(["mkdir", "-p", stage_dir], check=True)
+    ctx.vm.copy_in(ctx.slot_bundle, bundle_in)
+    ctx.vm.copy_in(ctx.slot_keyring, keyring_in)
+
+    pre = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=(
+            f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
+            f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} "
+            f"--boot-part {GUEST_BOOT_PART} --apply step10 --phase pre --data-dir /data"
+        ),
+        timeout=120.0,
+    )
+    if pre.returncode != 0:
+        return RehearsalStepResult(10, "step10", False, f"step10 pre failed: {pre.stderr}")
+
+    # LF9 & LF10: global options BEFORE subcommand, `install` (not `stage`), VM DT root set.
+    slot_base = (
+        "sudo env SILVASONIC_SLOT_DT_ROOT=/run/silvasonic-dt silvasonic-slot "
+        f"--json --keyring {keyring_in} --platform {ctx.platform}"
+    )
+    inst = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=f"{slot_base} install {bundle_in}",
+        timeout=600.0,
+    )
+    if inst.returncode != 0:
+        return RehearsalStepResult(
+            10,
+            "step10",
+            False,
+            f"silvasonic-slot install failed (rc={inst.returncode}): {inst.stderr}",
         )
-        if "activate" not in cmd_str and res.returncode != 0:
-            return RehearsalStepResult(10, "step10", False, f"{cmd_str} failed: {res.stderr}")
+
+    act = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=f"{slot_base} activate",
+        timeout=180.0,
+    )
+    # LF10: only rc==0 or rc==255 (SSH connection closed by reboot) is acceptable!
+    if act.returncode not in (0, 255):
+        return RehearsalStepResult(
+            10,
+            "step10",
+            False,
+            f"silvasonic-slot activate failed (rc={act.returncode}): {act.stderr or act.stdout}",
+        )
 
     plan_a = _wait_reboot_and_start(ctx.vm)
     if plan_a.partition_index != 3:
         return RehearsalStepResult(10, "step10", False, f"expected slot A (3), got {plan_a}")
-    assert_operator_session_and_sudo(ctx.vm, user="station", expected_uid=1000, ssh_key=ctx.ssh_key)
 
+    # LF10: wait until slot A is confirmed in /data/update/state.json before --phase post.
+    deadline = time.monotonic() + 400.0
+    confirmed_a = False
+    while time.monotonic() < deadline:
+        seen = ctx.vm.exec(["cat", "/data/update/state.json"], check=False, timeout=20.0)
+        if seen.returncode == 0 and seen.stdout.strip():
+            try:
+                doc = json.loads(seen.stdout)
+                if doc.get("confirmed_slot") == "a" and doc.get("pending_trial") is None:
+                    confirmed_a = True
+                    break
+            except json.JSONDecodeError:
+                pass
+        time.sleep(5.0)
+    if not confirmed_a:
+        return RehearsalStepResult(10, "step10", False, "slot A did not confirm within 400s")
+
+    assert_operator_session_and_sudo(ctx.vm, user="station", expected_uid=1000, ssh_key=ctx.ssh_key)
     post = exec_as_operator(
         ctx.vm,
         user="station",
@@ -801,7 +911,7 @@ def rehearse_step10(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def fault_step10(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 10: step10 post with missing step9 proof is refused."""
+    """Seeded fault for Step 10: step10 post without state refuses with state/step error (LF4)."""
     res = exec_as_operator(
         ctx.vm,
         user="station",
@@ -813,7 +923,12 @@ def fault_step10(ctx: RehearsalContext) -> RehearsalStepResult:
         ),
         timeout=60.0,
     )
-    caught = res.returncode == 3
+    msg = _combined_err(res)
+    caught = (
+        res.returncode == 3
+        and "persistence.tsv" not in msg
+        and ("state" in msg or "step 9" in msg or "step 0" in msg or "proven" in msg)
+    )
     return RehearsalStepResult(
         10,
         "step10_fault_missing_state",
@@ -822,24 +937,156 @@ def fault_step10(ctx: RehearsalContext) -> RehearsalStepResult:
     )
 
 
+def _pick_real_recording_to_keep(ctx: RehearsalContext) -> tuple[str, str]:
+    """Select one finished ``.flac`` under ``/data/silvasonic/recorder`` -> ``(rel, sha256)``."""
+    if ctx.keep_paths:
+        rel = ctx.keep_paths[0]
+        res = ctx.vm.exec(
+            ["sha256sum", f"/data/silvasonic/recorder/{rel}"],
+            check=True,
+            timeout=30.0,
+        )
+        return rel, res.stdout.strip().split()[0]
+
+    pick = ctx.vm.exec(
+        [
+            "sh",
+            "-c",
+            (
+                "cd /data/silvasonic/recorder && "
+                "f=$(find . -type f -name '*.flac' ! -name '*.part.flac' -size +0c "
+                "| sort | head -n 1) && "
+                'test -n "$f" && rel=${f#./} && '
+                "sum=$(sha256sum \"$rel\" | awk '{print $1}') && "
+                'printf \'%s %s\\n\' "$rel" "$sum"'
+            ),
+        ],
+        check=True,
+        timeout=30.0,
+    )
+    rel, sha = pick.stdout.strip().split()
+    return rel, sha
+
+
+def _query_recording_row_state(
+    ctx: RehearsalContext, rel_path: str
+) -> tuple[int | None, str | None]:
+    """Query ``(deleted_at, deletion_reason)`` for *rel_path* from the live station SQLite DB."""
+    py = (
+        "import json, sqlite3, sys\n"
+        "conn = sqlite3.connect('/data/silvasonic/database/silvasonic.db')\n"
+        "row = conn.execute("
+        "'SELECT deleted_at, deletion_reason FROM recordings WHERE raw_path = ?', "
+        "(sys.argv[1],)).fetchone()\n"
+        "print(json.dumps(list(row) if row else None))\n"
+    )
+    res = ctx.vm.exec(["python3", "-I", "-B", "-c", py, rel_path], check=True, timeout=30.0)
+    val = json.loads(res.stdout.strip() or "null")
+    if val is None:
+        return None, None
+    return (int(val[0]) if val[0] is not None else None), (
+        str(val[1]) if val[1] is not None else None
+    )
+
+
 def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
-    """R8, R15: Atomic renameat2(RENAME_EXCHANGE), rollback, re-apply, recorder stays alive."""
-    keep_flags = " ".join(f"--keep {shlex.quote(p)}" for p in ctx.keep_paths)
+    """R8, R15, LF13, LF14: Atomic swap with ``--keep``, rollback, re-apply, reboot, and verify."""
+    keep_rel, keep_sha = _pick_real_recording_to_keep(ctx)
+    ctx.kept_probe_rel = keep_rel
+    ctx.kept_probe_sha256 = keep_sha
+    all_keeps = tuple(dict.fromkeys([*ctx.keep_paths, keep_rel]))
+    keep_flags = " ".join(f"--keep {shlex.quote(p)}" for p in all_keeps)
     base = (
         f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
         f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} "
         f"--boot-part {GUEST_BOOT_PART} --apply"
     )
-    for sub in (
-        f"step11 --data-dir /data {keep_flags}".strip(),
-        "step11-rollback --data-dir /data",
-        f"step11 --data-dir /data {keep_flags}".strip(),
-    ):
-        res = exec_as_operator(
-            ctx.vm, user="station", ssh_key=ctx.ssh_key, command=f"{base} {sub}", timeout=180.0
+
+    # 1. Forward step11 with --keep -> file in /data/kept/, SHA unchanged, DB row soft-deleted
+    r_fwd = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=f"{base} step11 --data-dir /data {keep_flags}",
+        timeout=180.0,
+    )
+    if r_fwd.returncode != 0:
+        return RehearsalStepResult(11, "step11", False, f"step11 failed: {r_fwd.stderr}")
+    kept_sum = ctx.vm.exec(["sha256sum", f"/data/kept/{keep_rel}"], check=True).stdout.split()[0]
+    if kept_sum != keep_sha:
+        return RehearsalStepResult(
+            11, "step11", False, "kept recording SHA-256 mismatch after step11"
         )
-        if res.returncode != 0:
-            return RehearsalStepResult(11, "step11", False, f"{sub} failed: {res.stderr}")
+    del_at, del_reason = _query_recording_row_state(ctx, keep_rel)
+    if del_at is None or del_reason != "retention":
+        return RehearsalStepResult(
+            11,
+            "step11",
+            False,
+            f"expected soft-deleted DB row for kept file, got {(del_at, del_reason)}",
+        )
+
+    # 2. Rollback -> file back in recorder, DB row live again (LF14)
+    r_rb = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=f"{base} step11-rollback --data-dir /data",
+        timeout=180.0,
+    )
+    if r_rb.returncode != 0:
+        return RehearsalStepResult(11, "step11", False, f"step11-rollback failed: {r_rb.stderr}")
+    rb_del_at, rb_del_reason = _query_recording_row_state(ctx, keep_rel)
+    if rb_del_at is not None or rb_del_reason is not None:
+        return RehearsalStepResult(
+            11,
+            "step11",
+            False,
+            f"expected live DB row after rollback, got {(rb_del_at, rb_del_reason)}",
+        )
+
+    # 3. Re-apply step11 with --keep, then REBOOT and verify real dirs + clean units (LF13)
+    r_fwd2 = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=f"{base} step11 --data-dir /data {keep_flags}",
+        timeout=180.0,
+    )
+    if r_fwd2.returncode != 0:
+        return RehearsalStepResult(11, "step11", False, f"step11 re-apply failed: {r_fwd2.stderr}")
+
+    ctx.vm.exec(["systemctl", "reboot"], check=False, timeout=30.0)
+    _wait_reboot_and_start(ctx.vm, timeout_s=240.0)
+
+    # LF13: verify /data/silvasonic & /data/identity are real dirs (no symlinks) and no failed units
+    chk_dirs = ctx.vm.exec(
+        [
+            "sh",
+            "-c",
+            "test -d /data/silvasonic && test ! -L /data/silvasonic && "
+            "test -d /data/identity && test ! -L /data/identity && "
+            "test -d /var/lib/silvasonic/database && test -d /etc/silvasonic/credentials && "
+            'test -z "$(systemctl --failed --no-legend)"',
+        ],
+        check=False,
+        timeout=30.0,
+    )
+    if chk_dirs.returncode != 0:
+        return RehearsalStepResult(
+            11,
+            "step11",
+            False,
+            f"post-step11 reboot check failed: {chk_dirs.stderr or chk_dirs.stdout}",
+        )
+
+    kept_sum_after = ctx.vm.exec(
+        ["sha256sum", f"/data/kept/{keep_rel}"], check=True
+    ).stdout.split()[0]
+    if kept_sum_after != keep_sha:
+        return RehearsalStepResult(
+            11, "step11", False, "kept recording changed after step11 reboot"
+        )
 
     flac = assert_recorder_finished_flac(
         ctx.vm, expected_uid=450, expected_gid=450, data_root="/data/silvasonic"
@@ -848,13 +1095,13 @@ def rehearse_step11(ctx: RehearsalContext) -> RehearsalStepResult:
         11,
         "step11",
         True,
-        "step 11 atomic swap, rollback, and re-apply succeeded with recorder writing FLACs",
-        metrics={"flac": flac},
+        "step 11 atomic swap, --keep + DB policy, rollback, re-apply, and reboot succeeded",
+        metrics={"flac": flac, "kept_rel": keep_rel},
     )
 
 
 def fault_step11(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 11: step11 refused when step10 is not proven."""
+    """Seeded fault for Step 11: step11 without state refuses with state/step error (LF4)."""
     res = exec_as_operator(
         ctx.vm,
         user="station",
@@ -866,7 +1113,12 @@ def fault_step11(ctx: RehearsalContext) -> RehearsalStepResult:
         ),
         timeout=60.0,
     )
-    caught = res.returncode == 3
+    msg = _combined_err(res)
+    caught = (
+        res.returncode == 3
+        and "persistence.tsv" not in msg
+        and ("state" in msg or "step 10" in msg or "step 0" in msg or "proven" in msg)
+    )
     return RehearsalStepResult(
         11,
         "step11_fault_precondition",
@@ -875,7 +1127,132 @@ def fault_step11(ctx: RehearsalContext) -> RehearsalStepResult:
     )
 
 
-_REHEARSAL_STEPS_6_TO_11: tuple[RehearsalStepSpec, ...] = (
+def fault_step12(ctx: RehearsalContext) -> RehearsalStepResult:
+    """Seeded fault for Step 12: running step12 within 7 days of step11 must refuse (LF4, LF13)."""
+    res = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=(
+            f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
+            f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART} "
+            "--apply step12 --data-dir /data"
+        ),
+        timeout=60.0,
+    )
+    msg = _combined_err(res)
+    caught = res.returncode == 3 and ("younger" in msg or "days" in msg or "wait" in msg)
+    return RehearsalStepResult(
+        12,
+        "step12_fault_too_young",
+        caught,
+        f"step12 within 7 days rc={res.returncode} err={res.stderr.strip()!r}",
+    )
+
+
+def rehearse_step12(ctx: RehearsalContext) -> RehearsalStepResult:
+    """R9, LF13, LF14: Backdate step11 age, verify wrong confirm, delete, reboot, check kept."""
+    base = (
+        f"sudo python3 -I -B {GUEST_DATA_STATE_DIR}/convert.py "
+        f"--state-dir {GUEST_DATA_STATE_DIR} --disk {GUEST_DISK} --boot-part {GUEST_BOOT_PART}"
+    )
+
+    # Backdate step 11 completed_at by 8 days so the 7-day soak gate is satisfied (LF13)
+    backdate_py = (
+        "import datetime as dt, json\n"
+        "from pathlib import Path\n"
+        f"p = Path('{GUEST_DATA_STATE_DIR}/state.json')\n"
+        "doc = json.loads(p.read_text(encoding='utf-8'))\n"
+        "old = (dt.datetime.now(dt.UTC) - dt.timedelta(days=8)).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
+        "doc['steps']['11']['completed_at'] = old\n"
+        "p.write_text(json.dumps(doc, indent=2, sort_keys=True) + '\\n', encoding='utf-8')\n"
+    )
+    ctx.vm.exec(["python3", "-I", "-B", "-c", backdate_py], check=True, timeout=30.0)
+
+    # 1. Wrong confirmation string MUST be refused
+    wrong = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=f"{base} --apply step12 --data-dir /data --confirm-delete 'DELETE wrong'",
+        timeout=60.0,
+    )
+    if wrong.returncode != 3 or "confirm" not in _combined_err(wrong):
+        return RehearsalStepResult(
+            12,
+            "step12",
+            False,
+            f"step12 with wrong confirmation string not refused: "
+            f"rc={wrong.returncode} {wrong.stderr}",
+        )
+
+    # 2. Preview to get exact confirmation string
+    prev = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=f"{base} --json step12 --data-dir /data",
+        timeout=60.0,
+    )
+    if prev.returncode != 0:
+        return RehearsalStepResult(12, "step12", False, f"step12 preview failed: {prev.stderr}")
+    m_json = prev.stdout[prev.stdout.rfind("{") :]
+    confirm_str = str(json.loads(m_json)["required_confirmation"])
+
+    # 3. Apply deletion with exact confirmation string
+    done = exec_as_operator(
+        ctx.vm,
+        user="station",
+        ssh_key=ctx.ssh_key,
+        command=(
+            f"{base} --apply step12 --data-dir /data --confirm-delete {shlex.quote(confirm_str)}"
+        ),
+        timeout=180.0,
+    )
+    if done.returncode != 0:
+        return RehearsalStepResult(12, "step12", False, f"step12 apply failed: {done.stderr}")
+
+    # 4. Reboot and verify clean boot, legacy-root gone, kept/ unchanged, Recorder active (LF13)
+    ctx.vm.exec(["systemctl", "reboot"], check=False, timeout=30.0)
+    _wait_reboot_and_start(ctx.vm, timeout_s=240.0)
+
+    chk = ctx.vm.exec(
+        [
+            "sh",
+            "-c",
+            f"test ! -e /data/legacy-root && test -f {GUEST_DATA_STATE_DIR}/state.json && "
+            'test -z "$(systemctl --failed --no-legend)"',
+        ],
+        check=False,
+        timeout=30.0,
+    )
+    if chk.returncode != 0:
+        return RehearsalStepResult(
+            12, "step12", False, f"post-step12 reboot check failed: {chk.stderr or chk.stdout}"
+        )
+
+    if ctx.kept_probe_rel and ctx.kept_probe_sha256:
+        after_sha = ctx.vm.exec(
+            ["sha256sum", f"/data/kept/{ctx.kept_probe_rel}"], check=True
+        ).stdout.split()[0]
+        if after_sha != ctx.kept_probe_sha256:
+            return RehearsalStepResult(
+                12, "step12", False, "kept recording bytes changed or disappeared after step 12!"
+            )
+
+    flac = assert_recorder_finished_flac(
+        ctx.vm, expected_uid=450, expected_gid=450, data_root="/data/silvasonic"
+    )
+    return RehearsalStepResult(
+        12,
+        "step12",
+        True,
+        "step 12 guards, deletion, reboot, kept/ integrity, and recorder verification succeeded",
+        metrics={"flac": flac, "kept_rel": ctx.kept_probe_rel},
+    )
+
+
+_REHEARSAL_STEPS_6_TO_12: tuple[RehearsalStepSpec, ...] = (
     RehearsalStepSpec(
         6, "step6_boot_a_and_autoboot", "step6_fault_no_dt_p3", rehearse_step6, fault_step6
     ),
@@ -902,12 +1279,24 @@ _REHEARSAL_STEPS_6_TO_11: tuple[RehearsalStepSpec, ...] = (
         rehearse_step11,
         fault_step11,
     ),
+    RehearsalStepSpec(
+        12,
+        "step12_remove_legacy_after_soak",
+        "step12_fault_too_young",
+        rehearse_step12,
+        fault_step12,
+    ),
 )
 
 
 def list_rehearsal_steps_6_to_11() -> tuple[RehearsalStepSpec, ...]:
     """Return the callable VM rehearsal functions and seeded faults for Steps 6 to 11 (R12)."""
-    return _REHEARSAL_STEPS_6_TO_11
+    return _REHEARSAL_STEPS_6_TO_12[:6]
+
+
+def list_rehearsal_steps_6_to_12() -> tuple[RehearsalStepSpec, ...]:
+    """Return the callable VM rehearsal functions and seeded faults for Steps 6 to 12 (LF13)."""
+    return _REHEARSAL_STEPS_6_TO_12
 
 
 def extract_verify_receipt(stdout: str) -> str | None:

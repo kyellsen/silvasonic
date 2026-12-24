@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+
 from tests.unit.test_convert_step7 import (
     PERSISTENCE_TSV,
     _make_station_and_slot_b_fixture,
@@ -79,7 +80,11 @@ class TestLiveFindingLF5RecordingWait:
         def _check_rec() -> tuple[bool, str]:
             reads[0] += 1
             if reads[0] < 3:
-                return False, "Recorder usb0 not recording after reboot: recorder_no_segment_after_switch (segments_promoted=0)"
+                return (
+                    False,
+                    "Recorder usb0 not recording after reboot: "
+                    "recorder_no_segment_after_switch (segments_promoted=0)",
+                )
             return True, "1 recorder(s) recording (segments_promoted=1)"
 
         def _sleep(sec: float) -> None:
@@ -228,11 +233,7 @@ class TestLiveFindingLF7SlotBImageUntouched:
                 == before_files["etc/systemd/system/silvasonic-recorder@.service"]
             )
             if trial == "plain":
-                dropin = (
-                    systemd_dir
-                    / "silvasonic-recorder@.service.d"
-                    / "99-step8-fault.conf"
-                )
+                dropin = systemd_dir / "silvasonic-recorder@.service.d" / "99-step8-fault.conf"
                 assert dropin.is_file()
                 assert "ConditionPathExists=" in dropin.read_text(encoding="utf-8")
 
@@ -286,7 +287,10 @@ class TestLiveFindingLF8AcceptFailureSummary:
         }
         fake_accept = tmp_path / "accept_fail.py"
         fake_accept.write_text(
-            f"#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({payload!r}, indent=2))\nsys.exit(1)\n",
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"print(json.dumps({payload!r}, indent=2))\n"
+            "sys.exit(1)\n",
             encoding="utf-8",
         )
         fake_accept.chmod(0o755)
@@ -306,7 +310,7 @@ class TestLiveFindingLF8AcceptFailureSummary:
 
 
 class TestLiveFindingsLF11AndLF12StateAndSelfContainedTool:
-    """LF11 & LF12: State dir is /silvasonic-convert, survives step 11 & 12, tool staged by step 7."""
+    """LF11 & LF12: State dir is /silvasonic-convert, survives steps 11 & 12, staged by step 7."""
 
     def test_lf11_default_state_dir_and_survives_step11_and_step12_with_same_cli(
         self, tmp_path: Path
@@ -316,7 +320,7 @@ class TestLiveFindingsLF11AndLF12StateAndSelfContainedTool:
         step11 = _import_convert("_convert.step11")
         step12 = _import_convert("_convert.step12")
 
-        assert common.DEFAULT_STATE_DIR == Path("/silvasonic-convert")
+        assert Path("/silvasonic-convert") == common.DEFAULT_STATE_DIR
 
         # Zero occurrences of /var/lib/silvasonic-convert in deploy/convert/ or runbook
         for py in CONVERT_DIR.rglob("*.py"):
@@ -346,7 +350,14 @@ class TestLiveFindingsLF11AndLF12StateAndSelfContainedTool:
 
         # status, step12 preview, and step11-rollback all work with the EXACT SAME state_dir!
         rc_st = convert.main(
-            ["--allow-non-root", "--state-dir", str(real_state_dir), "--disk", str(fx["disk_img"]), "status"]
+            [
+                "--allow-non-root",
+                "--state-dir",
+                str(real_state_dir),
+                "--disk",
+                str(fx["disk_img"]),
+                "status",
+            ]
         )
         assert rc_st == 0
 
@@ -400,9 +411,7 @@ class TestLiveFindingsLF11AndLF12StateAndSelfContainedTool:
         staged_convert = fx["state_dir"] / "convert.py"
         assert staged_convert.is_file()
         assert (fx["state_dir"] / "_convert" / "step8.py").is_file()
-        assert (
-            fx["state_dir"] / "slot/usr/local/libexec/silvasonic_slot/switcher.py"
-        ).is_file()
+        assert (fx["state_dir"] / "slot/usr/local/libexec/silvasonic_slot/switcher.py").is_file()
         assert (fx["state_dir"] / "persistence.tsv").is_file()
 
         # Run staged convert.py from an EMPTY directory (no git checkout!)
@@ -469,7 +478,9 @@ class TestLiveFindingsLF9LF12LF3RunbookParsers:
                     convert_parser.parse_args(tokens[idx + 1 :])
                     parsed_convert += 1
 
-        assert parsed_slot >= 2, f"expected >=2 silvasonic-slot commands in runbook, got {parsed_slot}"
+        assert parsed_slot >= 2, (
+            f"expected >=2 silvasonic-slot commands in runbook, got {parsed_slot}"
+        )
         assert parsed_convert >= 35
 
         # LF12: From Step 8 onwards, NO relative deploy/convert/convert.py; use absolute staged path
@@ -537,9 +548,8 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
         assert convert_rehearsal.GUEST_DATA_STATE_DIR == "/data/silvasonic-convert"
 
         # LF3: persistence.tsv is staged beside convert.py where step7 finds it without flags
-        assert convert_rehearsal.GUEST_PERSISTENCE_TSV == (
-            f"{convert_rehearsal.GUEST_CONVERT_DIR}/persistence.tsv"
-        )
+        expected_tsv = f"{convert_rehearsal.GUEST_CONVERT_DIR}/persistence.tsv"
+        assert expected_tsv == convert_rehearsal.GUEST_PERSISTENCE_TSV
 
         # LF13: list_rehearsal_steps_6_to_12 covers Steps 6..12
         specs = list_rehearsal_steps_6_to_12()
@@ -643,7 +653,11 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
             def exec_as_user(self, user: str, command: str, *, timeout: float = 120.0) -> Any:
                 _ = timeout
                 if "whoami" in command:
-                    return type("_R", (), {"returncode": 0, "stdout": f"{user}\n1000\nSUDO_OK\n", "stderr": ""})()
+                    return type(
+                        "_R",
+                        (),
+                        {"returncode": 0, "stdout": f"{user}\n1000\nSUDO_OK\n", "stderr": ""},
+                    )()
                 return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
 
             def wait_for_exit(self, *, timeout: float = 120.0) -> Any:
@@ -671,7 +685,9 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
         res8 = convert_rehearsal.rehearse_step8(ctx8)
         assert res8.passed is True, res8.detail
         nonblocking = [
-            c for c in vm8.start_calls if c.get("wait_ssh") is False and c.get("wait_systemd") is False
+            c
+            for c in vm8.start_calls
+            if c.get("wait_ssh") is False and c.get("wait_systemd") is False
         ]
         # Exactly 3 non-blocking trial boots: plain, panic, no-root (LF6)!
         assert len(nonblocking) == 3
@@ -696,7 +712,9 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
                 _ = (user, timeout)
                 self.cmds.append(command)
                 if "silvasonic-slot" in command and " activate" in command:
-                    return type("_R", (), {"returncode": 3, "stdout": "", "stderr": "boot_hash_missing"})()
+                    return type(
+                        "_R", (), {"returncode": 3, "stdout": "", "stderr": "boot_hash_missing"}
+                    )()
                 return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
 
         vm10 = _Step10FailActivateVm()
@@ -715,3 +733,148 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
         assert any("silvasonic-slot" in c and " install " in c for c in vm10.cmds)
         assert any("SILVASONIC_SLOT_DT_ROOT=/run/silvasonic-dt" in c for c in vm10.cmds)
 
+    def test_lf4_lf13_lf14_positive_fault_reasons_and_step11_step12_rehearsal_with_keep_and_reboot(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.test_utils.station_vm import (
+            RehearsalContext,
+            convert_rehearsal,
+            list_rehearsal_steps_6_to_12,
+        )
+
+        # 1. Verify EVERY fault_step6..12 passes when the VM returns its exact expected error (LF4)
+        expected_errs = {
+            6: "ERROR: expected partition 3 in device tree",
+            7: "ERROR: certificate_untrusted: signature verification failed",
+            8: "ERROR: prerequisite trial 'plain' has status 'not run'",
+            9: "ERROR: bundle /var/tmp/nonexistent-bundle.tar not found",
+            10: "ERROR: step 9 is not proven in state.json",
+            11: "ERROR: step 10 is not proven in state.json",
+            12: "ERROR: step 11 is younger than 7 days",
+        }
+
+        class _ExpectedFaultVm:
+            ssh_port = 22222
+
+            def __init__(self, expected_err: str) -> None:
+                self._err = expected_err
+
+            def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> Any:
+                _ = (check, timeout)
+                if cmd and cmd[0] == "openssl":
+                    return type("_R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+                return type("_R", (), {"returncode": 3, "stdout": "", "stderr": self._err})()
+
+            def exec_as_user(self, user: str, command: str, *, timeout: float = 120.0) -> Any:
+                _ = (user, command, timeout)
+                return type("_R", (), {"returncode": 3, "stdout": "", "stderr": self._err})()
+
+        for spec in list_rehearsal_steps_6_to_12():
+            ctx_f = RehearsalContext(
+                vm=cast(Any, _ExpectedFaultVm(expected_errs[spec.step])),
+                ssh_key=tmp_path / "k",
+                repo_root=REPO_ROOT,
+                slot_bundle=tmp_path / "b.tar",
+                slot_keyring=tmp_path / "k.pem",
+                work_dir=tmp_path,
+                disk_path=tmp_path / "d.raw",
+            )
+            fres = spec.run_fault(ctx_f)
+            assert fres.passed is True, f"Step {spec.step} expected fault did not match: {fres}"
+
+        # 2. Exercise rehearse_step11 (with --keep + DB check + rollback + reboot) & rehearse_step12
+        class _Step11And12Vm:
+            ssh_port = 22222
+
+            def __init__(self) -> None:
+                self.reboots = 0
+                self.row_deleted = False
+                self.user_cmds: list[str] = []
+
+            def exec(self, cmd: list[str], *, check: bool = False, timeout: float = 60.0) -> Any:
+                _ = (check, timeout)
+                joined = " ".join(cmd)
+                if "systemctl reboot" in joined:
+                    self.reboots += 1
+                    return type("_R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+                if "cd /data/silvasonic/recorder" in joined:
+                    return type(
+                        "_R",
+                        (),
+                        {
+                            "returncode": 0,
+                            "stdout": "mic1/data/raw/2026-12-05/seg01.flac " + ("a" * 64) + "\n",
+                            "stderr": "",
+                        },
+                    )()
+                if cmd and cmd[0] == "sha256sum":
+                    return type(
+                        "_R", (), {"returncode": 0, "stdout": ("a" * 64) + "  f\n", "stderr": ""}
+                    )()
+                if "SELECT deleted_at, deletion_reason" in joined:
+                    val = [1734000000000000, "retention"] if self.row_deleted else [None, None]
+                    return type(
+                        "_R", (), {"returncode": 0, "stdout": json.dumps(val) + "\n", "stderr": ""}
+                    )()
+                if "find" in joined and "*.flac" in joined:
+                    return type(
+                        "_R",
+                        (),
+                        {
+                            "returncode": 0,
+                            "stdout": "FLAC 450:450 9999 2026-12-23T10-00-00Z_00000003.flac\n",
+                            "stderr": "",
+                        },
+                    )()
+                return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+
+            def exec_as_user(self, user: str, command: str, *, timeout: float = 120.0) -> Any:
+                _ = (user, timeout)
+                self.user_cmds.append(command)
+                if "step11-rollback" in command:
+                    self.row_deleted = False
+                    return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+                if " step11 " in command:
+                    self.row_deleted = True
+                    return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+                if "DELETE wrong" in command:
+                    return type(
+                        "_R",
+                        (),
+                        {"returncode": 3, "stdout": "", "stderr": "ERROR: confirmation mismatch"},
+                    )()
+                if "--json step12" in command:
+                    confirm_str = (
+                        "DELETE /data/legacy-root (10 bytes) AND /boot/legacy-boot (5 bytes)"
+                    )
+                    out = json.dumps({"required_confirmation": confirm_str})
+                    return type("_R", (), {"returncode": 0, "stdout": out + "\n", "stderr": ""})()
+                return type("_R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+
+            def wait_for_exit(self, *, timeout: float = 120.0) -> None:
+                _ = timeout
+
+            def start(self, **kwargs: Any) -> Any:
+                _ = kwargs
+                return type("_P", (), {"partition_index": 3, "tryboot": False})()
+
+        vm11_12 = _Step11And12Vm()
+        ctx = RehearsalContext(
+            vm=cast(Any, vm11_12),
+            ssh_key=tmp_path / "k",
+            repo_root=REPO_ROOT,
+            slot_bundle=tmp_path / "b.tar",
+            slot_keyring=tmp_path / "k.pem",
+            work_dir=tmp_path,
+            disk_path=tmp_path / "d.raw",
+        )
+        res11 = convert_rehearsal.rehearse_step11(ctx)
+        assert res11.passed is True, res11.detail
+        assert vm11_12.reboots == 1  # LF13: rebooted after step 11!
+        assert any("--keep mic1/data/raw/2026-12-05/seg01.flac" in c for c in vm11_12.user_cmds)
+
+        res12 = convert_rehearsal.rehearse_step12(ctx)
+        assert res12.passed is True, res12.detail
+        assert vm11_12.reboots == 2  # LF13: rebooted after step 12 too!
+        assert any("DELETE wrong" in c for c in vm11_12.user_cmds)
+        assert any("DELETE /data/legacy-root" in c for c in vm11_12.user_cmds)

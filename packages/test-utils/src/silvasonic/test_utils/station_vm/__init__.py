@@ -43,6 +43,7 @@ from silvasonic.test_utils.station_vm.convert_rehearsal import (
     exec_as_operator,
     install_virtual_usb_mic,
     list_rehearsal_steps_6_to_11,
+    list_rehearsal_steps_6_to_12,
     stage_convert_and_bundle_in_guest,
 )
 from silvasonic.test_utils.station_vm.disk_io import (
@@ -295,6 +296,7 @@ __all__ = [
     "is_fat_partition",
     "list_fat_dir",
     "list_rehearsal_steps_6_to_11",
+    "list_rehearsal_steps_6_to_12",
     "load_baseline",
     "load_cloud_image_pins",
     "make_short_socket_dir",
