@@ -6487,6 +6487,7 @@
 </li>
 <li><strong>Where the first signing key lives.</strong><ul>
 <li><em>Options:</em> (a) a key made on the owner's workstation and kept in the owner's password store, with a self-signed certificate valid for two years; each bundle is signed there by hand. (b) The offline root CA of §2.4 now, on a medium kept offline, with a first intermediate. (c) The key as a secret of the CI, so that a build signs its own bundle.</li>
+<li><strong>Decided: (a)</strong> (owner, 2026-12-24). The public certificate is <code>deploy/image/keyring/slot-keyring.pem</code>; the private key is in no repository.</li>
 <li><em>Recommended: (a).</em> <em>Cost:</em> one key to guard, and a station that trusts it until an update brings the root CA's keyring. (b) costs a day of careful work before 31 December and a written procedure. (c) puts the key on a host that is always online, which §2.4 excludes for the root.</li>
 </ul>
 </li>
