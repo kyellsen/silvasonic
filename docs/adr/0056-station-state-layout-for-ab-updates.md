@@ -352,6 +352,8 @@ Seven packages, built one after the other: each touches `deploy/native/**`, so n
 
 P1 and P2 close the defect that exists today and come first. P3 and P4 come before the second station is provisioned. P7 is last because a path collision needs an upstream model to be re-released under its old name.
 
+*Amended 2026-12-24 ([ADR-0057](0057-provisioning-new-stations.md), proposed):* P4's commands set the identity of a station that runs. A new Raspberry Pi 5 station gets the same files before its first boot: the tool of ADR-0057 writes them into the identity directory of the `data` partition, in the formats P4 defines, and does not call the installer. Two things are added to what P4 gives a fresh station: `station-seed.yml` in the identity directory, from which the seeder takes name, location, time zone and language when it inserts a missing section, and `update.env`, which no unit reads yet. P4's change of the seeder, which takes the identifier from `station-id`, comes before that tool.
+
 ### 6.2 The bar for building, and the rollout to the test station
 
 **Every proof must be able to fail.** With each proof of its row a package hands over the defect that proof was seen to catch: the test red against the code before the change, or against a seeded fault (the fault hook of P1, a kill at a named step, a line taken out). A proof nobody saw fail does not count.
