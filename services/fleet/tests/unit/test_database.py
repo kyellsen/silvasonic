@@ -14,6 +14,7 @@ import textwrap
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from silvasonic.core.database import schema as station
@@ -427,8 +428,8 @@ class TestPreMigrationBackup:
         assert _fleet_backups(path) == []
 
 
-def _seed_v3_database(path: Path) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
-    """Create a filled v3 fleet DB on disk; return station, bound token, unbound token, alert."""
+def _seed_v3_database(path: Path) -> dict[str, Any]:
+    """Create a filled v3 fleet DB on disk with distinct timestamps and full row data."""
     shipped = migrations()
     assert len(shipped) >= 3
     station_id = uuid.UUID("0193a000-0000-7000-8000-000000000001")
@@ -436,71 +437,131 @@ def _seed_v3_database(path: Path) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid
     unbound_id = uuid.UUID("0193a000-0000-7000-8000-000000000009")
     sample_id = uuid.UUID("0193a000-0000-7000-8000-000000000003")
     alert_id = uuid.UUID("0193a000-0000-7000-8000-000000000004")
-    t0_us = 1_798_785_002_000_000
+    first_us = 1_798_785_002_000_000
+    last_us = first_us + 120_000_000
+    sent_us = last_us - 250_000
+    report_json = '{"station":{"id":"0193a000-0000-7000-8000-000000000001"},"dropped_count":3}'
+    station_row = (
+        station_id.hex,
+        "Garten Nord",
+        first_us,
+        last_us,
+        sent_us,
+        0.25,
+        "degraded",
+        report_json,
+    )
+    bound_token_row = (
+        token_id.hex,
+        "Garten Nord",
+        "a" * 64,
+        "sft_abcd",
+        station_id.hex,
+        first_us,
+        last_us,
+    )
+    unbound_token_row = (
+        unbound_id.hex,
+        "Unbound",
+        "b" * 64,
+        "sft_efgh",
+        None,
+        first_us,
+        None,
+    )
+    sample_row = (
+        station_id.hex,
+        sample_id.hex,
+        last_us,
+        sent_us,
+        "degraded",
+        0.25,
+        3,
+        2,
+        2,
+        1,
+        3600,
+        31.0,
+        9.0,
+        "idle",
+        4,
+        "0.10.0",
+    )
+    daily_row = (station_id.hex, first_us, 42, 7)
+    alert_row = (
+        alert_id.hex,
+        station_id.hex,
+        "station.silent",
+        "critical",
+        None,
+        None,
+        '{"last_report_at":"2027-01-01T06:32:02Z"}',
+        last_us,
+        None,
+        last_us,
+        None,
+        None,
+        None,
+        0,
+    )
 
     with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
         conn.execute("PRAGMA journal_mode = WAL").fetchall()
         ensure_schema(conn, shipped[:3])
         assert _version(conn) == 3
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute(
-            "INSERT INTO stations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (station_id.hex, "Garten Nord", t0_us, t0_us, t0_us, 0.25, "ok", '{"station":{}}'),
-        )
-        conn.execute(
-            "INSERT INTO station_tokens VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (token_id.hex, "Garten Nord", "a" * 64, "sft_abcd", station_id.hex, t0_us, t0_us),
-        )
-        conn.execute(
-            "INSERT INTO station_tokens VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (unbound_id.hex, "Unbound", "b" * 64, "sft_efgh", None, t0_us, None),
-        )
+        conn.execute("INSERT INTO stations VALUES (?, ?, ?, ?, ?, ?, ?, ?)", station_row)
+        conn.execute("INSERT INTO station_tokens VALUES (?, ?, ?, ?, ?, ?, ?)", bound_token_row)
+        conn.execute("INSERT INTO station_tokens VALUES (?, ?, ?, ?, ?, ?, ?)", unbound_token_row)
         conn.execute(
             "INSERT INTO report_samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                station_id.hex,
-                sample_id.hex,
-                t0_us,
-                t0_us,
-                "ok",
-                0.25,
-                0,
-                2,
-                2,
-                1,
-                3600,
-                31.0,
-                9.0,
-                "idle",
-                4,
-                "0.10.0",
-            ),
+            sample_row,
         )
-        conn.execute(
-            "INSERT INTO daily_counts VALUES (?, ?, ?, ?)",
-            (station_id.hex, t0_us, 42, 7),
-        )
+        conn.execute("INSERT INTO daily_counts VALUES (?, ?, ?, ?)", daily_row)
         conn.execute(
             "INSERT INTO alerts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                alert_id.hex,
-                station_id.hex,
-                "station.silent",
-                "critical",
-                None,
-                None,
-                '{"last_report_at":"2027-01-01T06:30:02Z"}',
-                t0_us,
-                None,
-                t0_us,
-                None,
-                None,
-                None,
-                0,
-            ),
+            alert_row,
         )
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    return station_id, token_id, unbound_id, alert_id
+    return {
+        "station_id": station_id,
+        "token_id": token_id,
+        "unbound_id": unbound_id,
+        "alert_id": alert_id,
+        "station_row": station_row,
+        "token_rows": [bound_token_row, unbound_token_row],
+        "sample_row": sample_row,
+        "daily_row": daily_row,
+        "alert_row": alert_row,
+    }
+
+
+def _assert_v4_preserved_v3_rows(conn: sqlite3.Connection, seeded: dict[str, Any]) -> None:
+    """Assert every column of every seeded v3 row survived the v4 table rebuild."""
+    stations = conn.execute(
+        "SELECT id, name, first_report_at, last_report_at, last_sent_at, "
+        "clock_offset_s, report_state, report, lifecycle, group_name, prepared_at, "
+        "registered_name, board_serial, previous_board_serial, board_serial_changed_at, "
+        "duplicate_seen_at FROM stations"
+    ).fetchall()
+    assert stations == [
+        (*seeded["station_row"], "reporting", None, None, None, None, None, None, None)
+    ]
+
+    tokens = conn.execute(
+        "SELECT id, name, token_hash, token_prefix, station_id, created_at, last_used_at "
+        "FROM station_tokens ORDER BY name"
+    ).fetchall()
+    assert tokens == seeded["token_rows"]
+
+    samples = conn.execute("SELECT * FROM report_samples").fetchall()
+    assert samples == [seeded["sample_row"]]
+
+    daily = conn.execute("SELECT * FROM daily_counts").fetchall()
+    assert daily == [seeded["daily_row"]]
+
+    alerts = conn.execute("SELECT * FROM alerts").fetchall()
+    assert alerts == [(*seeded["alert_row"], 0)]
 
 
 @pytest.mark.unit
@@ -512,7 +573,7 @@ class TestStationLifecycleMigration:
     ) -> None:
         """Filled v3 DB upgrades to v4 with 8 new columns, nullable report cols, intact FKs."""
         path = tmp_path / "fleet.db"
-        station_id, token_id, unbound_id, alert_id = _seed_v3_database(path)
+        seeded = _seed_v3_database(path)
 
         shipped = migrations()
         assert len(shipped) >= 4
@@ -550,33 +611,7 @@ class TestStationLifecycleMigration:
             for col, spec in expected_new.items():
                 assert table_info.get(col) == spec, f"column {col}: {table_info.get(col)} != {spec}"
 
-            row = conn.execute(
-                "SELECT id, name, lifecycle, group_name, prepared_at, registered_name, "
-                "board_serial, previous_board_serial, board_serial_changed_at, duplicate_seen_at "
-                "FROM stations"
-            ).fetchall()
-            assert row == [
-                (
-                    station_id.hex,
-                    "Garten Nord",
-                    "reporting",
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            ]
-
-            tokens = conn.execute(
-                "SELECT id, station_id FROM station_tokens ORDER BY name"
-            ).fetchall()
-            assert tokens == [(token_id.hex, station_id.hex), (unbound_id.hex, None)]
-            assert conn.execute("SELECT count(*) FROM report_samples").fetchone()[0] == 1
-            assert conn.execute("SELECT count(*) FROM daily_counts").fetchone()[0] == 1
-            assert conn.execute("SELECT id FROM alerts").fetchall() == [(alert_id.hex,)]
+            _assert_v4_preserved_v3_rows(conn, seeded)
 
             # A prepared station without report columns can now be inserted under FK checks.
             conn.execute("PRAGMA foreign_keys = ON")
@@ -589,12 +624,39 @@ class TestStationLifecycleMigration:
             )
             assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
+    def test_corrupted_rebuild_dropping_report_columns_is_caught(self, tmp_path: Path) -> None:
+        """Seeded-fault proof: a 0004 rebuild that zeroes report columns fails verification."""
+        path = tmp_path / "fleet.db"
+        seeded = _seed_v3_database(path)
+        shipped = migrations()
+        broken_sql = shipped[3].sql.replace(
+            "    first_report_at,\n"
+            "    last_report_at,\n"
+            "    last_sent_at,\n"
+            "    clock_offset_s,\n"
+            "    report_state,\n"
+            "    report,\n"
+            "    'reporting'",
+            "    0, 0, 0, 0.0, 'error', '{}', 'reporting'",
+        )
+        assert broken_sql != shipped[3].sql
+        broken = (*shipped[:3], Migration(number=4, name="broken", sql=broken_sql))
+
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            ensure_schema(conn, broken)
+            with pytest.raises(AssertionError):
+                _assert_v4_preserved_v3_rows(conn, seeded)
+
     def test_kill_in_the_middle_of_migration_leaves_old_database_usable(
         self, tmp_path: Path
     ) -> None:
         """SIGKILL midway through rebuilding ``stations`` rolls back cleanly to v3."""
         path = tmp_path / "fleet.db"
-        station_id, token_id, unbound_id, alert_id = _seed_v3_database(path)
+        seeded = _seed_v3_database(path)
+        station_id = seeded["station_id"]
+        token_id = seeded["token_id"]
+        unbound_id = seeded["unbound_id"]
+        alert_id = seeded["alert_id"]
 
         shipped = migrations()
         assert len(shipped) >= 4

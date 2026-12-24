@@ -90,6 +90,26 @@ class TestStationRegistration:
         contract.assert_conforms(again)
         assert again.json() == first.json()
 
+    async def test_same_content_again_on_unreported_delivered_station_returns_200(
+        self, client: httpx.AsyncClient, contract: Contract
+    ) -> None:
+        """Idempotent PUT on an unreported delivered station returns 200 and keeps delivered."""
+        station_id = new_station_id()
+        assert (
+            await _register(client, station_id, "Delivered Pending", group="north")
+        ).status_code == 201
+        delivered = await client.patch(f"{STATIONS}/{station_id}", json={"lifecycle": "delivered"})
+        assert delivered.status_code == 200
+
+        again = await _register(client, station_id, "Delivered Pending", group="north")
+        assert again.status_code == 200, again.text
+        contract.assert_conforms(again)
+        assert again.json()["lifecycle"] == "delivered"
+
+        other_name = await _register(client, station_id, "Different Name", group="north")
+        assert other_name.status_code == 409
+        contract.assert_conforms(other_name)
+
     async def test_identifier_that_has_reported_returns_409(
         self,
         client: httpx.AsyncClient,

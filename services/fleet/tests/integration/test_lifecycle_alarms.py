@@ -218,6 +218,180 @@ class TestLifecycleAlarms:
         assert alert["params"]["resolution"] == "retired"
         assert outbox.take() == []
 
+    async def test_bench_alert_is_not_pushed_after_field_report_with_null_alerts(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Review finding 2a: alerts: null in the field must never push an old bench alert."""
+        station_id, secret = await _prepare_with_token(client, "Bench Null Alerts")
+        bench = build_report(
+            example,
+            clock(),
+            station_id=station_id,
+            name="Bench Null Alerts",
+            alerts=[_critical_storage_alert(station_id, iso(clock()))],
+        )
+        assert (await client.post(REPORTS, json=bench, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        clock.advance(minutes=10)
+        assert (
+            await client.patch(f"{STATIONS}/{station_id}", json={"lifecycle": "delivered"})
+        ).status_code == 200
+        clock.advance(hours=2)
+
+        # First field report has alerts=None -> enters reporting; bench alert stays unsent.
+        no_alerts = build_report(
+            example, clock(), station_id=station_id, name="Bench Null Alerts", alerts=None
+        )
+        assert (
+            await client.post(REPORTS, json=no_alerts, headers=bearer(secret))
+        ).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # Healthy report starts hold, then alerts=None clears absent_since: still never sent.
+        clock.advance(minutes=1)
+        healthy = build_report(
+            example, clock(), station_id=station_id, name="Bench Null Alerts", alerts=[]
+        )
+        assert (await client.post(REPORTS, json=healthy, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        clock.advance(minutes=1)
+        no_alerts_again = build_report(
+            example, clock(), station_id=station_id, name="Bench Null Alerts", alerts=None
+        )
+        assert (
+            await client.post(REPORTS, json=no_alerts_again, headers=bearer(secret))
+        ).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+    async def test_bench_alert_is_not_pushed_when_send_round_reads_before_judge_pass(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Review finding 2b: send_due between report commit and judge_once sends nothing."""
+        station_id, secret = await _prepare_with_token(client, "Bench Race")
+        bench = build_report(
+            example,
+            clock(),
+            station_id=station_id,
+            name="Bench Race",
+            alerts=[_critical_storage_alert(station_id, iso(clock()))],
+        )
+        assert (await client.post(REPORTS, json=bench, headers=bearer(secret))).status_code == 204
+        await watch.run_once()
+        assert outbox.take() == []
+
+        clock.advance(minutes=10)
+        assert (
+            await client.patch(f"{STATIONS}/{station_id}", json={"lifecycle": "delivered"})
+        ).status_code == 200
+        clock.advance(hours=2)
+
+        # Report commits lifecycle='reporting', and a send round runs before judge_once().
+        healthy = build_report(
+            example, clock(), station_id=station_id, name="Bench Race", alerts=[]
+        )
+        assert (await client.post(REPORTS, json=healthy, headers=bearer(secret))).status_code == 204
+        await watch.send_due()
+        assert outbox.take() == []
+
+    async def test_retiring_sent_alert_marks_suppress_push_leaving_pending_resolve_index(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """Review finding 5b: retired station's resolved alert leaves the pending-resolve queue."""
+        station = await fleet.add("Retire Index")
+        clock.advance(minutes=15)
+        await watch.run_once()
+        assert len(outbox.take()) == 1
+
+        assert (
+            await client.patch(f"{STATIONS}/{station.id}", json={"lifecycle": "retired"})
+        ).status_code == 200
+        await watch.run_once()
+        assert outbox.take() == []
+
+        async with sessions() as session:
+            [alert] = (
+                (
+                    await session.execute(
+                        select(models.Alert).where(
+                            models.Alert.station_id == uuid.UUID(station.id)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert alert.resolved_at is not None
+        assert alert.suppress_push is True
+
+    async def test_budget_held_alert_on_reporting_station_still_pushes_when_budget_frees_in_hold(
+        self,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+    ) -> None:
+        """Review finding 6: ADR-0047 budget-held alert on a reporting station pushes during hold."""
+        station = await fleet.add("Budget Field")
+
+        # Exhaust default per-code push budget (4/hour) with 4 distinct resolved episodes:
+        # raises at T+1m, T+13m, T+25m, T+37m; all resolved by T+48m.
+        for i in range(4):
+            clock.advance(minutes=1)
+            code_alert = _critical_storage_alert(f"{station.id}-{i}", iso(clock()))
+            await fleet.report(station, alerts=[code_alert])
+            await watch.run_once()
+            assert len(outbox.take()) == 1
+
+            clock.advance(minutes=1)
+            await fleet.report(station, alerts=[])
+            await watch.run_once()
+            clock.advance(minutes=10)
+            await fleet.report(station, alerts=[])
+            await watch.run_once()
+            assert len(outbox.take()) == 1
+
+        # 5th occurrence at T+54m is held by push budget (4 raises still within the last hour).
+        clock.advance(minutes=6)
+        fifth = _critical_storage_alert(f"{station.id}-fifth", iso(clock()))
+        await fleet.report(station, alerts=[fifth])
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # Condition clears at T+55m -> enters 10-minute resolve hold (absent_since set).
+        clock.advance(minutes=1)
+        await fleet.report(station, alerts=[])
+        await watch.run_once()
+        assert outbox.take() == []
+
+        # At T+62m (7m into the 10m hold; 61m after raise #1), budget frees while still active.
+        clock.advance(minutes=7)
+        await watch.run_once()
+        messages = outbox.take()
+        assert len(messages) == 1
+        assert messages[0].urgent is True
+
 
 @pytest.mark.integration
 class TestStationDuplicate:
@@ -487,3 +661,86 @@ class TestStationDuplicate:
         await watch.run_once()
         assert (await client.get(ALERTS)).json()["items"] == []
         assert outbox.take() == []
+
+    async def test_duplicate_resolve_message_names_last_flip_not_first(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        watch: Watch,
+        outbox: Outbox,
+        example: dict[str, Any],
+    ) -> None:
+        """Review finding 3: resolve message names the last flip, not the first."""
+        station = await fleet.add("Long Flip")
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-A"
+            ),
+            headers=bearer(station.secret),
+        )
+        clock.advance(minutes=1)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-B"
+            ),
+            headers=bearer(station.secret),
+        )
+        clock.advance(minutes=1)
+        first_flip = clock()
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-A"
+            ),
+            headers=bearer(station.secret),
+        )
+        await watch.run_once()
+        assert len(outbox.take()) == 1
+
+        # Continue flipping every 10 minutes for an hour.
+        last_flip = first_flip
+        for serial in ("SER-B", "SER-A", "SER-B", "SER-A", "SER-B", "SER-A"):
+            clock.advance(minutes=10)
+            last_flip = clock()
+            await client.post(
+                REPORTS,
+                json=_with_serial(
+                    build_report(example, clock(), station_id=station.id, name=station.name), serial
+                ),
+                headers=bearer(station.secret),
+            )
+            await watch.run_once()
+        assert outbox.take() == []
+        assert last_flip > first_flip
+
+        # Only SER-A reports for 25 minutes -> resolves.
+        clock.advance(minutes=12)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-A"
+            ),
+            headers=bearer(station.secret),
+        )
+        await watch.run_once()
+        clock.advance(minutes=13)
+        await client.post(
+            REPORTS,
+            json=_with_serial(
+                build_report(example, clock(), station_id=station.id, name=station.name), "SER-A"
+            ),
+            headers=bearer(station.secret),
+        )
+        await watch.run_once()
+
+        [resolved] = (await client.get(ALERTS)).json()["items"]
+        assert resolved["state"] == "resolved"
+        assert resolved["params"]["duplicate_seen_at"] == iso(last_flip)
+        [msg] = outbox.take()
+        assert msg.urgent is False
+        assert last_flip.strftime("%Y-%m-%d %H:%M UTC") in msg.body
+        assert first_flip.strftime("%Y-%m-%d %H:%M UTC") not in msg.body
