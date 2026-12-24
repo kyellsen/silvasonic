@@ -60,10 +60,9 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     prepared: bundle_cache.PreparedBundle | None = None
     bundle_error: str | None = None
 
-    # Attempt bundle verification whenever the batch file points to an existing bundle path,
-    # even if other fields had errors, so release-aware checks can report everything together.
-    candidate_bundle: Path | None = spec.bundle_path if spec is not None else None
-    candidate_sha: str | None = spec.bundle_sha256 if spec is not None else None
+    # Always attempt bundle verification whenever [batch].bundle points to an existing file,
+    # even if other fields had errors, so release-aware checks report all errors in one run (F5).
+    candidate_bundle, candidate_sha = batch.extract_bundle_reference(batch_path)
     if candidate_bundle is not None:
         try:
             prepared = bundle_cache.prepare_bundle_and_models(

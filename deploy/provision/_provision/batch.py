@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import available_timezones
 
-from _provision.secrets import BCRYPT_INLINE_RE, SECRET_REF_RE
+from _provision import load_abp4_install_module
+from _provision.secrets import BCRYPT_INLINE_RE, SECRET_REF_RE, SecretRedactor
 
 #: Default update mirror URL from ADR-0044 §2.4 and ADR-0057 §2.8.
 DEFAULT_UPDATE_URL: str = "https://updates.silvasonic.de"
@@ -120,6 +121,9 @@ _STATION_KEYS: frozenset[str] = _DEFAULTS_KEYS | frozenset({"name", "host"})
 _VALID_TIMEZONES: frozenset[str] = frozenset(available_timezones())
 
 
+_INLINE_REDACTOR = SecretRedactor()
+
+
 @dataclass(frozen=True)
 class ValidationIssue:
     """One validation finding in a batch file with its source line number."""
@@ -128,6 +132,12 @@ class ValidationIssue:
     field: str
     code: str
     message: str
+
+    def __post_init__(self) -> None:
+        """Scrub any inline secret pattern from ``message`` for CLI and library callers (F13)."""
+        scrubbed = _INLINE_REDACTOR.redact(self.message)
+        if scrubbed != self.message:
+            object.__setattr__(self, "message", scrubbed)
 
     def format_line(self, batch_path: Path) -> str:
         """Render a single-line diagnostic ``<path>:<line>: [<code] <field>: <message>``."""
@@ -207,6 +217,36 @@ def _strip_toml_comment(line: str) -> str:
     return line
 
 
+def _bracket_delta_outside_strings(line: str) -> int:
+    """Count ``[`` minus ``]`` in *line*, ignoring brackets inside TOML quoted strings."""
+    in_single = False
+    in_double = False
+    escaped = False
+    delta = 0
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "[":
+                delta += 1
+            elif ch == "]":
+                delta -= 1
+    return delta
+
+
 def _scan_toml_lines(text: str) -> dict[str, int]:
     """Map dotted field paths (including ``stations[i].<key>``) to 1-based line numbers."""
     line_map: dict[str, int] = {}
@@ -226,7 +266,7 @@ def _scan_toml_lines(text: str) -> dict[str, int]:
             continue
 
         if bracket_depth > 0:
-            bracket_depth += code.count("[") - code.count("]")
+            bracket_depth += _bracket_delta_outside_strings(code)
             if bracket_depth < 0:
                 bracket_depth = 0
             continue
@@ -264,7 +304,7 @@ def _scan_toml_lines(text: str) -> dict[str, int]:
             elif rhs_s.startswith("'''") and rhs_s.count("'''") == 1:
                 in_multiline = "'''"
             else:
-                delta = rhs_s.count("[") - rhs_s.count("]")
+                delta = _bracket_delta_outside_strings(rhs_s)
                 if delta > 0:
                     bracket_depth = delta
 
@@ -339,10 +379,13 @@ def _validate_https_url(
             )
         )
         return None
-    if parts.scheme != "https" or not parts.hostname:
+    install_mod = load_abp4_install_module()
+    try:
+        validated: str = install_mod._validate_fleet_url(cleaned, allow_http=False)
+    except install_mod.InstallerError:
         issues.append(ValidationIssue(line, field, "invalid_value", "must be a valid https:// URL"))
         return None
-    return cleaned.rstrip("/")
+    return validated
 
 
 def _validate_secret_ref_field(
@@ -829,6 +872,30 @@ def _validate_shared_fields(
         )
 
     return out
+
+
+def extract_bundle_reference(batch_path: Path) -> tuple[Path | None, str | None]:
+    """Return ``(resolved_bundle_path, optional_valid_sha256)`` even if other fields have errors."""
+    if not batch_path.exists() or not batch_path.is_file():
+        return None, None
+    try:
+        raw_doc = tomllib.loads(batch_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None, None
+    raw_batch = raw_doc.get("batch")
+    if not isinstance(raw_batch, dict):
+        return None, None
+    raw_bundle = raw_batch.get("bundle")
+    bundle_path: Path | None = None
+    if isinstance(raw_bundle, str) and raw_bundle.strip():
+        cand = Path(raw_bundle.strip())
+        base_dir = batch_path.resolve().parent
+        resolved = cand.resolve() if cand.is_absolute() else (base_dir / cand).resolve()
+        if resolved.exists() and resolved.is_file():
+            bundle_path = resolved
+    raw_sha = raw_batch.get("bundle_sha256")
+    sha = raw_sha if isinstance(raw_sha, str) and _SHA256_RE.fullmatch(raw_sha) else None
+    return bundle_path, sha
 
 
 def parse_and_validate_batch(
