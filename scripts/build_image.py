@@ -3023,7 +3023,17 @@ def bootstrap_root_from_debs(
     policy_rc.parent.mkdir(parents=True, exist_ok=True)
     policy_rc.write_text("#!/bin/sh\nexit 101\n", encoding="utf-8")
     policy_rc.chmod(0o755)
-    dpkg_env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    # Without /proc `ischroot` cannot tell, and raspi-firmware's scripts then demand a mounted
+    # /boot/firmware. This is a chroot: say so for as long as maintainer scripts run.
+    ischroot = root / "usr" / "local" / "sbin" / "ischroot"
+    ischroot.parent.mkdir(parents=True, exist_ok=True)
+    ischroot.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ischroot.chmod(0o755)
+    dpkg_env = {
+        **os.environ,
+        "DEBIAN_FRONTEND": "noninteractive",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    }
     try:
         runner(
             [
@@ -3047,8 +3057,8 @@ def bootstrap_root_from_debs(
         if (root / "usr" / "bin" / "systemd-hwdb").is_file():
             runner(["chroot", str(root), "systemd-hwdb", "update"], check=True)
     finally:
-        if policy_rc.exists():
-            policy_rc.unlink()
+        policy_rc.unlink(missing_ok=True)
+        ischroot.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
