@@ -38,12 +38,12 @@ rsync -a --mkpath deploy/slot/ <station>:silvasonic/deploy/slot/
 rsync -a --mkpath deploy/image/persistence.tsv <station>:silvasonic/deploy/convert/persistence.tsv
 ```
 
-Then inspect the station read-only:
+Then inspect the station read-only (passing repeatable `--keep` for any recordings of 5 December or external top-level archive directories such as `/old-disk-20261205`):
 
 ```bash
 sudo python3 deploy/convert/convert.py \
   --disk <disk> --boot-part <boot-part> --root-part <root-part> \
-  step0
+  step0 --keep <path-to-5-december-recordings>
 ```
 
 Read the printed plan, then write the Step 0 report and state under `/silvasonic-convert/`:
@@ -51,12 +51,13 @@ Read the printed plan, then write the Step 0 report and state under `/silvasonic
 ```bash
 sudo python3 deploy/convert/convert.py \
   --disk <disk> --boot-part <boot-part> --root-part <root-part> \
-  --apply step0
+  --apply step0 --keep <path-to-5-december-recordings>
 ```
 
 **What must be seen before moving on:**
 
 - Exit code `0` (no hard blockers). If Step 0 exits with code `4` (`HARD BLOCKERS FOUND`), stop immediately and resolve the named blocker (`uid_450_taken`, `ext4_unshrinkable_feature`, `memory_too_small`, `unrewritable_mbr_reference`, `wifi_interface_name_change`, or `unsupported_logical_sector_size` for non-512-byte 4Kn disks).
+- Review any printed non-Debian top-level entries on the root filesystem (`unknown_top_level_entries` in `step0_report.json`): Step 11 will refuse to proceed unless each one is either named with `--keep /<name>` or removed beforehand.
 - Note `fsck_ro_elapsed_s` in `/silvasonic-convert/step0_report.json`. Multiply the VM rehearsal's Step 3 shrink time by `(station fsck_ro_elapsed_s / vm fsck_ro_elapsed_s)` to set your **3x silence threshold** before Step 3 (ADR-0044 §5.6).
 - Review `crontabs`, `changed_package_files`, `services` (`rpi-connect`, `silvasonic-network-helper`), and `kernel_watchdog` in the report.
 
@@ -516,6 +517,8 @@ From Step 8 onwards, invoke the staged tool at `/silvasonic-convert/convert.py` 
 ### 0. Control: plain reboot stays on Slot A
 
 ```bash
+sudo python3 /silvasonic-convert/convert.py --disk <disk> \
+  step8 --trial control --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial control --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 # After station returns to today's system:
@@ -538,6 +541,8 @@ sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
 ### 2. Trial `held` (confirmation held -> sign in as `station`, run `accept_station.py`, let deadline return to Slot A)
 
 ```bash
+sudo python3 /silvasonic-convert/convert.py --disk <disk> \
+  step8 --trial held --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial held --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 ```
@@ -560,6 +565,8 @@ sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
 ### 3. Trial `panic` (kernel panic in Slot B -> `panic=10` resets to Slot A)
 
 ```bash
+sudo python3 /silvasonic-convert/convert.py --disk <disk> \
+  step8 --trial panic --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial panic --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 # After station returns to today's system:
@@ -570,6 +577,8 @@ sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
 ### 4. Trial `no-root` (missing root without `panic=` -> hardware watchdog resets to Slot A)
 
 ```bash
+sudo python3 /silvasonic-convert/convert.py --disk <disk> \
+  step8 --trial no-root --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial no-root --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 # After hardware watchdog resets station back to today's system (takes ~watchdog.open_timeout):
@@ -658,10 +667,10 @@ sudo python3 /data/silvasonic-convert/convert.py \
 
 ### 2. Run the switcher's own update into Slot A
 
-Use the switcher installed in the image (`silvasonic-slot`) to install and activate the release bundle into slot A (pass global options such as `--keyring` or `--platform` before the subcommand when overriding defaults):
+Use the switcher installed in the image (`silvasonic-slot`) to install and activate the release bundle into slot A. Place `<bundle-file>` under `/data/` (for example `/data/update/<bundle-file>`) because the legacy system's `/var/tmp` and old home directory are not mounted at those paths inside slot B. Pass global options such as `--keyring` or `--platform` before the subcommand when overriding defaults:
 
 ```bash
-sudo silvasonic-slot install <bundle-file>
+sudo silvasonic-slot install /data/update/<bundle-file>
 sudo silvasonic-slot activate
 ```
 
