@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         "label: gpt\n"
         "unit: sectors\n"
         f'start=2048,    size={512 * 2048},  type={_BASIC_DATA_GUID}, name="bootsel"\n'
-        f'               size={256 * 2048},  type={_LINUX_FS_GUID},   name="data"\n'
+        f'               size={256 * 2048},  type={_BASIC_DATA_GUID}, name="data"\n'
         f'               size={512 * 2048},  type={_BASIC_DATA_GUID}, name="boot-a"\n'
         f'               size={512 * 2048},  type={_BASIC_DATA_GUID}, name="boot-b"\n'
         f'               size={2560 * 2048}, type={_LINUX_FS_GUID},   name="root-a"\n'

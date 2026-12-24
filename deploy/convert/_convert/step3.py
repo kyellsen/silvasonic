@@ -28,6 +28,7 @@ from _convert.common import (
     emit_kill_point,
     fingerprint_from_table,
     require_copies_verified,
+    require_no_later_step_active_or_proven,
     require_step_proven,
     under_root,
     utc_now_iso,
@@ -243,15 +244,32 @@ def run_step3_prepare(
     verify_disk_for_shrink(state, live_fp, layout.new_fs_blocks)
 
     thin_res: dict[str, Any] | None = None
+    recordings_dir = under_root(root, f"{data_root_rel}/recorder")
+    effective_keeps, used_recorded_keeps = common.merge_and_enforce_recorded_keeps(
+        state,
+        keep_paths,
+        root_dir=root,
+        recorder_dir=recordings_dir,
+    )
+    if used_recorded_keeps:
+        print(
+            f"Using {len(effective_keeps.recording_entries) + len(effective_keeps.external_dirs)} "
+            "recorded --keep entry/entries from step 0 state."
+        )
+    if effective_keeps.external_dirs:
+        for ext_d in effective_keeps.external_dirs:
+            print(
+                f"Kept external directory (never thinned, counted as used): "
+                f"{ext_d['abs_path']} ({ext_d['file_count']} file(s), {ext_d['total_bytes']} bytes)"
+            )
     if not skip_thinning:
-        recordings_dir = under_root(root, f"{data_root_rel}/recorder")
         db_path = under_root(root, f"{data_root_rel}/database/silvasonic.db")
         thin_res = thinning.run_thinning(
             root_part_path=root_part_path,
             recordings_dir=recordings_dir,
             db_path=db_path,
             new_block_count=layout.new_fs_blocks,
-            keep_paths=keep_paths,
+            keep_paths=effective_keeps.all_resolved_paths,
             root=root,
             janitor_python=janitor_python,
             max_tail_bytes=max_tail_bytes,
@@ -706,10 +724,7 @@ def run_step3_rollback(
     """Optional way back for Step 3: grow ext4 back to fill partition 2 (ADR-0044 §5.6)."""
     store = StateStore(state_dir)
     state = store.load()
-    if state.get("steps", {}).get("5", {}).get("status") == "proven":
-        raise PreconditionError(
-            "cannot grow ext4 back over partition 3..6 while GPT is active; roll back step 5 first"
-        )
+    require_no_later_step_active_or_proven(state, 3, action="roll back step 3")
 
     # Always inspect the LIVE disk partition table & fingerprint (never trust state alone, M3/M4)
     fp = state.get("disk_fingerprint")
