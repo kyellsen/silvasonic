@@ -325,7 +325,9 @@ def build_uv_sync_command(
     if offline:
         cmd.append("--offline")
     for package in STATION_PACKAGES:
-        cmd.extend(["--package", package])
+        # uv keys a path package's cached wheel by its pyproject.toml alone: without the
+        # rebuild a warm cache puts yesterday's modules into today's release.
+        cmd.extend(["--package", package, "--reinstall-package", package])
 
     env = {
         key: val
