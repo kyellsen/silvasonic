@@ -16,6 +16,7 @@ Covers brief requirements:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import grp
 import importlib.util
@@ -574,6 +575,17 @@ class TestR8OfflineMountedTree:
     """R8: every R1 command works offline without systemctl or workstation NSS lookup."""
 
     @staticmethod
+    @contextlib.contextmanager
+    def _forbid_subprocesses(monkeypatch: pytest.MonkeyPatch) -> Any:
+        def _no_subproc(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("subprocess execution is forbidden in offline writers (R8, L5)")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "run", _no_subproc)
+            mp.setattr(subprocess, "Popen", _no_subproc)
+            yield
+
+    @staticmethod
     def _forbid_workstation_accounts_and_tools(inst: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         def _boom(*_args: Any, **_kwargs: Any) -> Any:
             raise AssertionError("workstation account lookup is forbidden in offline mode (R8)")
@@ -607,7 +619,8 @@ class TestR8OfflineMountedTree:
         # 1. Mounted data partition (<data>/identity) via direct importable writer.
         data_identity = tmp_path / "mnt-data" / "identity"
         explicit_id = "01941234-abcd-7ef0-8000-1234567890ab"
-        res = inst.init_identity(data_identity, station_id=explicit_id)
+        with self._forbid_subprocesses(monkeypatch):
+            res = inst.init_identity(data_identity, station_id=explicit_id)
         assert res["station_id"] == explicit_id
         assert (data_identity / "station-id").read_text(encoding="utf-8") == f"{explicit_id}\n"
         assert (data_identity / "credentials" / "encryption-key").is_file()
@@ -665,7 +678,10 @@ class TestR8OfflineMountedTree:
         monkeypatch.setattr(os, "chown", lambda _p, u, g: owners_seen.append((u, g)))
 
         data_identity = tmp_path / "mnt-data" / "identity"
-        res = inst.set_gateway_login(data_identity, password="MountedPassword-1!", user="station")
+        with self._forbid_subprocesses(monkeypatch):
+            res = inst.set_gateway_login(
+                data_identity, password="MountedPassword-1!", user="station"
+            )
         assert res["ok"] is True
         gw = data_identity / "gateway.env"
         assert (gw.stat().st_mode & 0o777) == 0o600
@@ -723,11 +739,12 @@ class TestR8OfflineMountedTree:
         monkeypatch.setattr(os, "replace", _cap_replace)
 
         data_identity = tmp_path / "mnt-data" / "identity"
-        res = inst.set_fleet(
-            data_identity,
-            url="https://fleet.example.invalid",
-            token="sft_offline_fleet_token_1234",
-        )
+        with self._forbid_subprocesses(monkeypatch):
+            res = inst.set_fleet(
+                data_identity,
+                url="https://fleet.example.invalid",
+                token="sft_offline_fleet_token_1234",
+            )
         assert res["ok"] is True
         assert file_owners[str(data_identity / "credentials" / "fleet-token")] == (0, 0)
         assert file_owners[str(data_identity / "fleet.env")] == (0, 450)
@@ -763,12 +780,14 @@ class TestR8OfflineMountedTree:
         monkeypatch.setattr(os, "chown", lambda _p, u, g: owners_seen.append((u, g)))
 
         data_identity = tmp_path / "mnt-data" / "identity"
-        res_on = inst.set_network_helper(data_identity, enabled=True)
+        with self._forbid_subprocesses(monkeypatch):
+            res_on = inst.set_network_helper(data_identity, enabled=True)
         assert res_on["enabled"] is True
         assert (data_identity / "network-helper.enabled").stat().st_mode & 0o777 == 0o644
         assert (0, 0) in owners_seen
 
-        res_off = inst.set_network_helper(data_identity, enabled=False)
+        with self._forbid_subprocesses(monkeypatch):
+            res_off = inst.set_network_helper(data_identity, enabled=False)
         assert res_off["enabled"] is False
         assert not (data_identity / "network-helper.enabled").exists()
 
