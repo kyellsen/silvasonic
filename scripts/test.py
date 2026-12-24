@@ -41,7 +41,7 @@ from common import (
     print_header,
     print_success,
 )
-from memory_cap import end_process_group, run_capped
+from memory_cap import end_process_group, memory_max, run_capped
 from rust_gate import run_rust_tests
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
@@ -109,19 +109,24 @@ def _pytest(
     cmd: list[str],
     *,
     extra_env: Mapping[str, str] | None = None,
+    memory_limit: str | None = None,
 ) -> int:
     """Run pytest with the given command and return the exit code."""
     configure_podman_env()
     configure_blas_env()
     configure_test_tmpdir()
     print_header(f"Running tests: {marker}")
-    if extra_env:
+    merged_env = {**os.environ, **extra_env} if extra_env else None
+    if memory_limit is not None:
         result = run_capped(
             cmd,
             stage=marker,
             cwd=PROJECT_ROOT,
-            env={**os.environ, **extra_env},
+            env=merged_env,
+            memory_limit=memory_limit,
         )
+    elif merged_env is not None:
+        result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT, env=merged_env)
     else:
         result = run_capped(cmd, stage=marker, cwd=PROJECT_ROOT)
     if result.returncode == 0:
@@ -352,8 +357,27 @@ def cmd_vm() -> list[str]:
     return cmd
 
 
+#: Default systemd MemoryMax for ``vm-slots`` (4 x 2 GiB guests + QEMU/worker headroom, LV2).
+VM_SLOTS_DEFAULT_MEMORY_MAX = "12G"
+
+
+def _parse_memory_limit_mib(raw: str) -> int | None:
+    """Parse a systemd MemoryMax string (e.g. ``8G``, ``12G``, ``4096M``) into MiB."""
+    token = raw.strip()
+    if not token or token.lower() == "infinity":
+        return None
+    suffix = token[-1:].upper()
+    multipliers = {"K": 1 / 1024, "M": 1.0, "G": 1024.0, "T": 1024.0 * 1024.0}
+    try:
+        if suffix in multipliers:
+            return int(float(token[:-1].strip()) * multipliers[suffix])
+        return int(float(token) / (1024 * 1024))
+    except ValueError:
+        return None
+
+
 def _vm_slot_workers() -> int:
-    """Compute parallel workers for slot rehearsal (2 GiB/guest, at most 4 guests, R9)."""
+    """Compute parallel workers for slot rehearsal (2 GiB/guest, <=4 guests, bounded by cap)."""
     raw = os.environ.get("SILVASONIC_VM_SLOT_WORKERS", "").strip()
     if raw:
         try:
@@ -371,7 +395,15 @@ def _vm_slot_workers() -> int:
     except OSError:
         pass
     usable_mib = max(0, (avail_kib // 1024) - 2048)
-    return max(1, min(4, usable_mib // 2048))
+    by_host = usable_mib // 2048
+
+    cap_str = memory_max(default=VM_SLOTS_DEFAULT_MEMORY_MAX)
+    cap_mib = _parse_memory_limit_mib(cap_str)
+    if cap_mib is not None:
+        # Budget 2048 MiB guest + 512 MiB QEMU/xdist overhead per guest + 1536 MiB controller.
+        by_cap = max(1, (cap_mib - 1536) // 2560)
+        return max(1, min(4, by_host, by_cap))
+    return max(1, min(4, by_host))
 
 
 def cmd_vm_slots() -> list[str]:
@@ -794,7 +826,11 @@ def run_vm_slots() -> int:
     except ValueError:
         max_total_s = 600.0
     start = time.monotonic()
-    rc = _pytest("VM-Slots", cmd_vm_slots())
+    rc = _pytest(
+        "VM-Slots",
+        cmd_vm_slots(),
+        memory_limit=memory_max(default=VM_SLOTS_DEFAULT_MEMORY_MAX),
+    )
     elapsed = time.monotonic() - start
     if rc == 0 and max_total_s > 0 and elapsed > max_total_s:
         print_error(

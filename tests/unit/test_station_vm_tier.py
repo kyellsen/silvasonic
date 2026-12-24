@@ -409,7 +409,7 @@ class TestVmSuiteWiring:
         """L4 (R9): run_vm_slots fails when total wall time exceeds the 600s KVM budget."""
         ticks = iter([100.0, 701.0])
         monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks))
-        monkeypatch.setattr(test_runner, "_pytest", lambda _label, _cmd: 0)
+        monkeypatch.setattr(test_runner, "_pytest", lambda _label, _cmd, **_kw: 0)
         monkeypatch.delenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", raising=False)
         assert test_runner.run_vm_slots() != 0
 
