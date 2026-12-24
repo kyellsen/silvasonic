@@ -3832,6 +3832,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_9_6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.6
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../development/milestones/milestone_0_10_0/" class="md-nav__link">
         
   
@@ -5006,7 +5034,7 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <h2 id="2-mkdocs-integration-wrappers">2. MkDocs Integration Wrappers<a class="headerlink" href="#2-mkdocs-integration-wrappers" title="Permanent link">&para;</a></h2>
 <p>We use MkDocs for our documentation site. Since MkDocs cannot natively render markdown files originating outside the <code>docs/</code> folder, we use Jinja <strong>include wrappers</strong> (e.g., `# Silvasonic — Roadmap</p>
 <blockquote>
-<p><strong>Status:</strong> v0.9.5 — Clock Correction ✅ · in progress: v0.10.0 — Station API</p>
+<p><strong>Status:</strong> v0.9.6 — Slot Groundwork ✅ · in progress: v0.10.0 — Station API</p>
 </blockquote>
 <hr />
 <h2 id="milestone-roadmap">Milestone Roadmap<a class="headerlink" href="#milestone-roadmap" title="Permanent link">&para;</a></h2>
@@ -5112,6 +5140,11 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <tr>
 <td><strong>v0.9.5</strong></td>
 <td>Clock Correction — recordings made before the clock was synchronised get their start time corrected by the measured offset, the fleet agent reports the detection days of a station that changed its model, the state layout for A/B updates decided (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0056-station-state-layout-for-ab-updates.md">ADR-0056</a>), schema version 7</td>
+<td>✅ Done</td>
+</tr>
+<tr>
+<td><strong>v0.9.6</strong></td>
+<td>Slot Groundwork — what a station needs before it can run on A/B slots: migration journal and database recovery at boot, the installer's records outside <code>/opt</code>, the station's user, directories and mounts declared to systemd (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0056-station-state-layout-for-ab-updates.md">ADR-0056</a>); the slot image, the switcher and the conversion up to the partition table (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044 §5</a>), not yet run on a station; the container mode of the Controller and the database viewer removed, no schema change</td>
 <td>✅ Current</td>
 </tr>
 <tr>
@@ -5504,6 +5537,7 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_3.md">Milestone v0.9.3</a></strong> — Review and Groups (interim release: detection review, groups in Discover, fleet alerts, sign-in core)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_4.md">Milestone v0.9.4</a></strong> — Native Recorder (interim release: Rust Recorder as a native unit, native release path, sign-in routes, app and Fleet Console follow-ups, environmental data model)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_5.md">Milestone v0.9.5</a></strong> — Clock Correction (patch release: start times before clock synchronisation, the fleet agent's detection days)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_6.md">Milestone v0.9.6</a></strong> — Slot Groundwork (what a station needs before A/B slots, container mode removed)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_10_0.md">Milestone v0.10.0</a></strong> — Station API (contract, authentication, three extensible roles)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_11_0.md">Milestone v0.11.0</a></strong> — Web-Interface (Svelte single-page app)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md">Milestone Fleet Stage 1</a></strong> — Status reports, fleet server on a small VM (<code>fleet.silvasonic.de</code>), Console over tailnet (ADR-0047)</li>
