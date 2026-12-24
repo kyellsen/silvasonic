@@ -30,6 +30,8 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("POST", "/reports"),
         ("GET", "/stations"),
         ("GET", "/stations/{station_id}"),
+        ("PUT", "/stations/{station_id}"),
+        ("PATCH", "/stations/{station_id}"),
         ("DELETE", "/stations/{station_id}"),
         ("GET", "/stations/{station_id}/stats/detections/timeline"),
         ("GET", "/alerts"),
@@ -40,12 +42,7 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
 )
 
 #: ``x-maturity: core`` operations the server does not implement yet.
-CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset(
-    {
-        ("PUT", "/stations/{station_id}"),
-        ("PATCH", "/stations/{station_id}"),
-    }
-)
+CORE_NOT_IMPLEMENTED: frozenset[Operation] = frozenset()
 
 #: ``x-maturity: planned`` operations: each answers ``404 module_unavailable``.
 PLANNED: frozenset[Operation] = frozenset(

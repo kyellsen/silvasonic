@@ -25,6 +25,8 @@ from ._support import PREFIX, Contract, FakeClock, Fleet, Outbox, bearer, build_
 READ_AND_ADMINISTER = [
     ("GET", "/stations"),
     ("GET", "/stations/{station}"),
+    ("PUT", "/stations/{station}"),
+    ("PATCH", "/stations/{station}"),
     ("DELETE", "/stations/{station}"),
     ("GET", "/stations/{station}/stats/detections/timeline"),
     ("GET", "/stations/{station}/reports"),
@@ -59,7 +61,13 @@ class TestThePublicListener:
         station = await fleet.add("Garten Nord")
         tokens = (await client.get(PREFIX + "/station-tokens")).json()["items"]
         url = PREFIX + path.format(station=station.id, token=tokens[0]["id"])
-        body = {"name": "Garten Süd"} if method == "POST" else None
+        body: dict[str, Any] | None = None
+        if method == "POST":
+            body = {"name": "Garten Süd"}
+        elif method == "PUT":
+            body = {"name": "Garten Süd", "group": "north"}
+        elif method == "PATCH":
+            body = {"lifecycle": "retired"}
 
         response = await public.request(method, url, json=body)
 
