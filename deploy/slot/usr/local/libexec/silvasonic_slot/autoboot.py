@@ -340,6 +340,8 @@ def inspect_autoboot_fat_image(
                 return "garbage"
             raise
         raw = pread_fn(fd, AUTOBOOT_BYTE_LEN, offset)
+    except OSError as exc:
+        raise AutobootError(f"cannot read FAT image {image_path}: {exc}") from exc
     finally:
         os.close(fd)
     parsed = parse_autoboot_bytes(raw)

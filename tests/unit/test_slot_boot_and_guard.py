@@ -627,8 +627,7 @@ class TestBootBackend:
         with pytest.raises(pkg.autoboot.AutobootError):
             pkg.autoboot.inspect_autoboot_fat_image(fat_img, bypass_page_cache=True)
 
-        with pytest.raises(pkg.boot.BootBackendError):
-            backend.inspect_autoboot_uncached()
+        assert backend.inspect_autoboot_uncached() == "garbage"
 
 
 @pytest.mark.unit
