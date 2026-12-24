@@ -428,7 +428,7 @@ class TestPreMigrationBackup:
 
 
 def _seed_v3_database(path: Path) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
-    """Create a filled v3 fleet database on disk; return ``(station_id, token_id, unbound_id, alert_id)``."""
+    """Create a filled v3 fleet DB on disk; return station, bound token, unbound token, alert."""
     shipped = migrations()
     assert len(shipped) >= 3
     station_id = uuid.UUID("0193a000-0000-7000-8000-000000000001")
@@ -510,7 +510,7 @@ class TestStationLifecycleMigration:
     def test_upgrade_from_v3_rebuilds_stations_without_losing_rows_or_token_references(
         self, tmp_path: Path
     ) -> None:
-        """Filled v3 database upgrades to v4 with 8 new columns, nullable report cols, intact FKs."""
+        """Filled v3 DB upgrades to v4 with 8 new columns, nullable report cols, intact FKs."""
         path = tmp_path / "fleet.db"
         station_id, token_id, unbound_id, alert_id = _seed_v3_database(path)
 
@@ -556,7 +556,18 @@ class TestStationLifecycleMigration:
                 "FROM stations"
             ).fetchall()
             assert row == [
-                (station_id.hex, "Garten Nord", "reporting", None, None, None, None, None, None, None)
+                (
+                    station_id.hex,
+                    "Garten Nord",
+                    "reporting",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
             ]
 
             tokens = conn.execute(
@@ -567,11 +578,12 @@ class TestStationLifecycleMigration:
             assert conn.execute("SELECT count(*) FROM daily_counts").fetchone()[0] == 1
             assert conn.execute("SELECT id FROM alerts").fetchall() == [(alert_id.hex,)]
 
-            # A prepared station without report columns can now be inserted, and FK enforcement works.
+            # A prepared station without report columns can now be inserted under FK checks.
             conn.execute("PRAGMA foreign_keys = ON")
             prepared_id = uuid.UUID("0193a000-0000-7000-8000-000000000099")
             conn.execute(
-                "INSERT INTO stations (id, name, lifecycle, group_name, prepared_at, registered_name) "
+                "INSERT INTO stations "
+                "(id, name, lifecycle, group_name, prepared_at, registered_name) "
                 "VALUES (?, ?, 'prepared', 'north', 1798785002000000, ?)",
                 (prepared_id.hex, "Bench One", "Bench One"),
             )
