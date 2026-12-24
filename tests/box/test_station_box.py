@@ -52,6 +52,7 @@ _STATION_DB = "/var/lib/silvasonic/database/silvasonic.db"
 _BOX_HOOK_PATH = "/run/box-hooks:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 LEGACY_PRE_P2_TAG = "v0.9.5"
 LEGACY_PRE_P3_COMMIT = "156a7291010b6090fb6b9cfc8bbd3ab18d0bafa1"
+LEGACY_PRE_P4_COMMIT = "a2bcc9dac792c11140a5e995f9f81ec62f3e7853"
 
 
 def _bootstrap_release_a(box: StationBox, bundles: BoxBundles) -> tuple[str, str]:
@@ -1609,8 +1610,32 @@ def _gateway_http_request(
     user: str | None = None,
     password: str | None = None,
     json_body: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Perform an HTTP request against Caddy on loopback without exposing secrets in argv."""
+    status, body, _headers = _gateway_http_request_with_headers(
+        box,
+        method=method,
+        path=path,
+        user=user,
+        password=password,
+        json_body=json_body,
+        extra_headers=extra_headers,
+    )
+    return status, body
+
+
+def _gateway_http_request_with_headers(
+    box: StationBox,
+    *,
+    method: str,
+    path: str,
+    user: str | None = None,
+    password: str | None = None,
+    json_body: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+) -> tuple[int, str, dict[str, str]]:
+    """Perform an HTTP request against Caddy and return ``(status, body, lower_headers)``."""
     py = (
         "import base64, json, sys, urllib.error, urllib.request\n"
         "payload = json.loads(sys.stdin.read())\n"
@@ -1620,6 +1645,8 @@ def _gateway_http_request(
         "if payload.get('user') is not None:\n"
         "    raw = f\"{payload['user']}:{payload['password']}\".encode('utf-8')\n"
         "    req.add_header('Authorization', 'Basic ' + base64.b64encode(raw).decode('ascii'))\n"
+        "for hk, hv in (payload.get('headers') or {}).items():\n"
+        "    req.add_header(hk, hv)\n"
         "if payload.get('body') is not None:\n"
         "    req.add_header('Content-Type', 'application/json')\n"
         "    req.add_header('X-Silvasonic-Csrf', '1')\n"
@@ -1628,10 +1655,14 @@ def _gateway_http_request(
         "    data = None\n"
         "try:\n"
         "    with urllib.request.urlopen(req, data=data, timeout=10) as resp:\n"
-        "        print(json.dumps({'status': resp.status, 'body': resp.read().decode('utf-8')}))\n"
+        "        hdrs = {k.lower(): v for k, v in resp.headers.items()}\n"
+        "        print(json.dumps({\n"
+        "            'status': resp.status, 'body': resp.read().decode('utf-8'), 'headers': hdrs\n"
+        "        }))\n"
         "except urllib.error.HTTPError as exc:\n"
         "    body = exc.read().decode('utf-8', 'replace')\n"
-        "    print(json.dumps({'status': exc.code, 'body': body}))\n"
+        "    hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}\n"
+        "    print(json.dumps({'status': exc.code, 'body': body, 'headers': hdrs}))\n"
     )
     res = box.exec(
         ["python3", "-I", "-B", "-c", py],
@@ -1642,12 +1673,38 @@ def _gateway_http_request(
                 "user": user,
                 "password": password,
                 "body": json_body,
+                "headers": extra_headers or {},
             }
         ),
         check=True,
     )
     parsed = json.loads(res.stdout.strip())
-    return int(parsed["status"]), str(parsed["body"])
+    return int(parsed["status"]), str(parsed["body"]), dict(parsed.get("headers", {}))
+
+
+def _gateway_patch_station(
+    box: StationBox,
+    *,
+    user: str,
+    password: str,
+    name: str,
+) -> tuple[int, str]:
+    """Fetch current ``ETag`` via ``GET /api/v1/station`` and send ``PATCH /api/v1/station``."""
+    st_get, body_get, hdrs = _gateway_http_request_with_headers(
+        box, method="GET", path="/api/v1/station", user=user, password=password
+    )
+    assert st_get == 200, (st_get, body_get)
+    etag = hdrs.get("etag")
+    assert etag, f"GET /api/v1/station missing ETag header: {hdrs}"
+    return _gateway_http_request(
+        box,
+        method="PATCH",
+        path="/api/v1/station",
+        user=user,
+        password=password,
+        json_body={"name": name},
+        extra_headers={"If-Match": etag},
+    )
 
 
 def test_case_p4_fresh_station_from_bundle_alone(
@@ -1702,13 +1759,8 @@ def test_case_p4_fresh_station_from_bundle_alone(
     assert info_doc.get("writes_enabled") is False, info_doc
     assert _read_db_state(station_box)["station_id"] == station_id
 
-    st_patch, body_patch = _gateway_http_request(
-        station_box,
-        method="PATCH",
-        path="/api/v1/station",
-        user=gw_user,
-        password=gw_pw,
-        json_body={"name": "Fresh Renamed"},
+    st_patch, body_patch = _gateway_patch_station(
+        station_box, user=gw_user, password=gw_pw, name="Fresh Renamed"
     )
     assert st_patch == 403 and "writes_disabled" in body_patch, (st_patch, body_patch)
 
@@ -1755,13 +1807,8 @@ def test_case_p4_fresh_station_from_bundle_alone(
     )
     station_box.exec(["systemctl", "restart", "silvasonic-api.service"], check=True)
     station_box.wait_for_unit("silvasonic-api.service", state="active", timeout=30.0)
-    st_patch_ok, body_patch_ok = _gateway_http_request(
-        station_box,
-        method="PATCH",
-        path="/api/v1/station",
-        user=gw_user,
-        password=gw_pw,
-        json_body={"name": "Operator Enabled"},
+    st_patch_ok, body_patch_ok = _gateway_patch_station(
+        station_box, user=gw_user, password=gw_pw, name="Operator Enabled"
     )
     assert st_patch_ok == 200, (st_patch_ok, body_patch_ok)
     _assert_accepted(station_box)
@@ -1799,31 +1846,17 @@ def test_case_p4_fresh_station_from_bundle_alone(
 
 
 def _repack_pre_p4_bundle(box_bundles: BoxBundles, tmp_path: Path, name: str) -> tuple[Path, str]:
-    """Repack release_a with pre-P4 network-helper enablement (outside Wants=, with [Install])."""
-    target_src = (
-        REPO_ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic.target"
-    ).read_text(encoding="utf-8")
-    pre_target = target_src.replace(" silvasonic-network-helper.service", "")
-    helper_src = (
-        REPO_ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic-network-helper.service"
-    ).read_text(encoding="utf-8")
-    pre_helper = (
-        helper_src.replace(
-            "ConditionPathExists=/etc/silvasonic/network-helper.enabled\n", ""
-        ).rstrip()
-        + "\n\n[Install]\nWantedBy=silvasonic.target\n"
-    )
+    """Repack ``release_a`` with the real pre-P4 ``deploy/native/`` tree from git (Review-1 M2)."""
+    pre_p4_files = _git_show_native_tree(LEGACY_PRE_P4_COMMIT)
+    assert "ConditionPathExists=/etc/silvasonic/network-helper.enabled" not in pre_p4_files[
+        "deploy/native/stage2/systemd/silvasonic-network-helper.service"
+    ].decode("utf-8")
     commit_pre = derive_second_commit(box_bundles.release_b.commit)
     tb = repack_bundle(
         box_bundles.release_a.tarball_path,
         tmp_path / name,
         new_commit=commit_pre,
-        modified_files={
-            "deploy/native/stage2/systemd/silvasonic.target": pre_target.encode("utf-8"),
-            "deploy/native/stage2/systemd/silvasonic-network-helper.service": pre_helper.encode(
-                "utf-8"
-            ),
-        },
+        modified_files=pre_p4_files,
     )
     return tb, read_bundle_info(tb).release_id
 
@@ -1831,12 +1864,11 @@ def _repack_pre_p4_bundle(box_bundles: BoxBundles, tmp_path: Path, name: str) ->
 def test_case_p4_upgrade_across_move_rollback_and_second_update(
     station_box: StationBox, box_bundles: BoxBundles, tmp_path: Path
 ) -> None:
-    """ADR-0056 P4 (R4, R5, R7): upgrade across helper move, 4-key env, rollback, 2nd update."""
+    """ADR-0056 P4 (R4, R5, R7, M2): real pre-P4 predecessor, 4-key env, writes stay on, rb."""
     station_box.prepare_empty_station_root()
     cache = station_box.stage_models_cache(box_bundles.models_cache)
     pre_tb, pre_id = _repack_pre_p4_bundle(box_bundles, tmp_path, "pre-p4-move")
     tar_pre = station_box.stage_tarball(pre_tb, refresh_scripts=True)
-    tar_p4 = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=False)
 
     four_key_env = (
         "SILVASONIC_DATA_ROOT=/var/lib/silvasonic\n"
@@ -1850,7 +1882,7 @@ def test_case_p4_upgrade_across_move_rollback_and_second_update(
         "/etc/silvasonic/station.env", four_key_env, mode=0o640, owner="root:silvasonic"
     )
 
-    # 1. Install pre-P4 release and enable network-helper via its legacy [Install] link.
+    # 1. Install real pre-P4 release with its own installer and enable network-helper legacy link.
     rc1, doc1, res1 = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_pre]
     )
@@ -1867,7 +1899,8 @@ def test_case_p4_upgrade_across_move_rollback_and_second_update(
     station_box.exec(["test", "-L", legacy_link], check=True)
     station_box.exec(["test", "!", "-e", marker], check=True)
 
-    # 2. Upgrade across the move to P4: 4 keys kept, station-id adopted, link moved to marker.
+    # 2. Upgrade across the move to P4: 4 keys kept, writes stay on, station-id adopted, link moved.
+    tar_p4 = station_box.stage_tarball(box_bundles.release_b.tarball_path, refresh_scripts=True)
     rc2, doc2, res2 = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_p4]
     )
@@ -1881,13 +1914,20 @@ def test_case_p4_upgrade_across_move_rollback_and_second_update(
     station_box.exec(["test", "-f", marker], check=True)
     station_box.exec(["test", "!", "-L", legacy_link], check=True)
     station_box.wait_for_unit("silvasonic-network-helper.service", state="active", timeout=30.0)
+    # Prove domain writes stayed on via an authenticated PATCH /api/v1/station (ADR-0056 §6.1, M2).
+    st_patch, body_patch = _gateway_patch_station(
+        station_box, user="admin", password="box-test-password", name="Upgraded With Writes On"
+    )
+    assert st_patch == 200, (st_patch, body_patch)
     _assert_accepted(station_box)
 
-    # 3. Roll back to pre-P4: legacy link is put back, helper stays active, acceptance passes.
+    # 3. Roll back to real pre-P4: legacy link is put back, marker removed, real pre-P4
+    # accept_station.py passes on /opt/silvasonic/current.
     rb_rc, rb_doc, rb_res = station_box.run_installer(["rollback"])
     assert rb_rc == 0 and rb_doc.get("ok") is True, f"{rb_res.stdout}\n{rb_res.stderr}"
     assert rb_doc.get("current") == pre_id
     station_box.exec(["test", "-L", legacy_link], check=True)
+    station_box.exec(["test", "!", "-e", marker], check=True)
     station_box.wait_for_unit("silvasonic-network-helper.service", state="active", timeout=30.0)
     assert station_box.exec(["cat", "/etc/silvasonic/station.env"], check=True).stdout == (
         four_key_env
@@ -1940,7 +1980,7 @@ def test_case_p4_failed_verification_rollback_keeps_helper_enabled(
             "deploy/native/stage2/systemd/silvasonic-api.service": broken_api.encode("utf-8")
         },
     )
-    tar_bad = station_box.stage_tarball(bad_tb, refresh_scripts=False)
+    tar_bad = station_box.stage_tarball(bad_tb, refresh_scripts=True)
 
     rc2, doc2, _ = station_box.run_installer(
         ["install", "--offline-models", "--models-cache", cache, tar_bad]

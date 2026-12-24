@@ -765,8 +765,18 @@ class TestStationBoxWorkflowAndDocs:
             "",
         )
         assert "_git_show_native_tree(LEGACY_PRE_P4_COMMIT)" in helper_fn
-        assert "/api/v1/station" in move and "PATCH" in move
-        assert "If-Match" in src
+        patch_fn = next(
+            (
+                ast.unparse(node)
+                for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_gateway_patch_station"
+            ),
+            "",
+        )
+        assert "/api/v1/station" in patch_fn and "PATCH" in patch_fn and "If-Match" in patch_fn
+        assert "_gateway_patch_station" in move
+        wf = (_ROOT / ".github" / "workflows" / "station-box.yml").read_text(encoding="utf-8")
+        assert "a2bcc9dac792c11140a5e995f9f81ec62f3e7853" in wf
 
         fail_rb = funcs.get("test_case_p4_failed_verification_rollback_keeps_helper_enabled")
         assert fail_rb is not None, "missing P4 failed-verification rollback box case"

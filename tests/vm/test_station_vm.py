@@ -706,6 +706,9 @@ def test_case_d_recorder_boot_to_recording_ten_boot_baseline(
 #: ADR-0056 §6.1 P4: Wi-Fi AP stays down for ten minutes (> 3-minute watchdog window).
 WIFI_OUTAGE_DURATION_S: int = 600
 
+#: Review-1 H1: duration AP serves a wrong passphrase to exhaust NM's default retry budget.
+WIFI_WRONG_PSK_DURATION_S: int = 90
+
 #: Stated upper bound for NetworkManager Wi-Fi reconnection after the AP returns (ADR-0056 P4).
 WIFI_RECOVERY_BOUND_S: int = 120
 
@@ -850,8 +853,7 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
             'nmcli device set "$STA_IF" managed yes\n'
             'nmcli connection add type wifi ifname "$STA_IF" con-name vm-wifi '
             "ssid SilvasonicVmTestAP wifi-sec.key-mgmt wpa-psk "
-            "wifi-sec.psk SilvasonicVmWifiPass123 connection.autoconnect yes "
-            "connection.autoconnect-retries 0\n"
+            "wifi-sec.psk SilvasonicVmWifiPass123 connection.autoconnect yes\n"
             "nmcli connection up vm-wifi\n",
         ],
         check=True,
@@ -883,28 +885,50 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
     )
     assert wifi_status == 200, f"Wi-Fi-alone Gateway probe failed: {wifi_status} {wifi_body}"
 
-    # 3. Wi-Fi outage for WIFI_OUTAGE_DURATION_S (10 min > 3 min watchdog threshold) + recovery.
+    def _read_sta_nm_state() -> str:
+        res = station_vm.exec(
+            [
+                "sh",
+                "-c",
+                "STA_IF=$(cat /run/vm-sta-if); "
+                'nmcli -t -f DEVICE,STATE device | awk -F: -v dev="$STA_IF" '
+                "'$1 == dev {print $2; exit}'",
+            ],
+            check=False,
+        )
+        return res.stdout.strip()
+
+    def _wait_for_wifi_gateway_recovery(phase_label: str) -> None:
+        t_start = time.monotonic()
+        rec_deadline = t_start + WIFI_RECOVERY_BOUND_S
+        while time.monotonic() < rec_deadline:
+            cur_ip = _read_sta_ip()
+            if cur_ip.startswith("192.0.2."):
+                st_rec, _ = _vm_gateway_info_from_netns(
+                    station_vm, netns="apns", target_ip=cur_ip, user=gw_user, password=gw_pw
+                )
+                if st_rec == 200:
+                    return
+            time.sleep(2.0)
+        raise AssertionError(
+            f"Wi-Fi did not recover and answer through Gateway within {WIFI_RECOVERY_BOUND_S}s "
+            f"in {phase_label} without the watchdog"
+        )
+
+    # 3a. Wi-Fi outage for WIFI_OUTAGE_DURATION_S (10 min > 3 min watchdog threshold) + recovery.
     station_vm.exec(
         ["sh", "-eu", "-c", "kill $(cat /run/vm-hostapd.pid) && rm -f /run/vm-hostapd.pid"],
         check=True,
     )
     time.sleep(WIFI_OUTAGE_DURATION_S)
 
-    # Confirm Wi-Fi link dropped during the outage before bringing the AP back.
-    down_state = station_vm.exec(
-        [
-            "sh",
-            "-c",
-            'STA_IF=$(cat /run/vm-sta-if); nmcli -t -f DEVICE,STATE device | grep "^${STA_IF}:"',
-        ],
-        check=False,
-    ).stdout.strip()
-    assert "connected" not in down_state.split(":")[-1:] or "disconnected" in down_state, (
-        f"expected Wi-Fi disconnected during outage, got {down_state!r}"
+    # Confirm Wi-Fi link actually dropped (non-empty nmcli state and not connected).
+    down_state = _read_sta_nm_state()
+    assert down_state and down_state != "connected", (
+        f"expected non-empty disconnected Wi-Fi state during outage, got {down_state!r}"
     )
 
-    # Bring AP back and measure recovery without the watchdog.
-    t_ap_back = time.monotonic()
+    # Bring AP back with the real passphrase and measure recovery without the watchdog.
     station_vm.exec(
         [
             "ip",
@@ -919,21 +943,40 @@ def test_case_p4_network_lan_wifi_and_ten_minute_outage_without_watchdog(
         ],
         check=True,
     )
+    _wait_for_wifi_gateway_recovery(f"phase 3a ({WIFI_OUTAGE_DURATION_S}s AP absence)")
 
-    recovered = False
-    rec_deadline = t_ap_back + WIFI_RECOVERY_BOUND_S
-    while time.monotonic() < rec_deadline:
-        cur_ip = _read_sta_ip()
-        if cur_ip.startswith("192.0.2."):
-            st_rec, _ = _vm_gateway_info_from_netns(
-                station_vm, netns="apns", target_ip=cur_ip, user=gw_user, password=gw_pw
-            )
-            if st_rec == 200:
-                recovered = True
-                break
-        time.sleep(2.0)
+    # 3b. Failed-handshake phase (Review-1 H1): AP serves a wrong passphrase long enough to
+    # exhaust NetworkManager's default retry budget, then returns with the real passphrase.
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "kill $(cat /run/vm-hostapd.pid) && rm -f /run/vm-hostapd.pid\n"
+            "sed 's/wpa_passphrase=SilvasonicVmWifiPass123/"
+            "wpa_passphrase=WrongPassphraseForRetryBudget999/' "
+            "/run/vm-hostapd.conf > /run/vm-hostapd-wrong.conf\n"
+            "ip netns exec apns hostapd -B -P /run/vm-hostapd.pid /run/vm-hostapd-wrong.conf\n",
+        ],
+        check=True,
+    )
+    time.sleep(WIFI_WRONG_PSK_DURATION_S)
 
-    assert recovered, (
-        f"Wi-Fi did not recover and answer through Gateway within {WIFI_RECOVERY_BOUND_S}s "
-        f"after a {WIFI_OUTAGE_DURATION_S}s outage without the watchdog"
+    wrong_psk_state = _read_sta_nm_state()
+    assert wrong_psk_state and wrong_psk_state != "connected", (
+        f"expected disconnected Wi-Fi state during wrong-passphrase phase, got {wrong_psk_state!r}"
+    )
+
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "kill $(cat /run/vm-hostapd.pid) && rm -f /run/vm-hostapd.pid\n"
+            "ip netns exec apns hostapd -B -P /run/vm-hostapd.pid /run/vm-hostapd.conf\n",
+        ],
+        check=True,
+    )
+    _wait_for_wifi_gateway_recovery(
+        f"phase 3b ({WIFI_WRONG_PSK_DURATION_S}s wrong-passphrase handshake failures)"
     )

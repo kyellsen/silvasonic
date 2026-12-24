@@ -1280,11 +1280,11 @@ def test_case_p4_shared_identity_and_delayed_etc_bind(
     station_id_a = vm.exec(["cat", "/etc/silvasonic/station-id"], check=True).stdout.strip()
     assert station_id_a
 
-    def _probe_gateway_info() -> dict[str, Any]:
+    def _probe_gateway_json(path: str) -> dict[str, Any]:
         py = (
             "import base64, json, sys, urllib.request\n"
             "cfg = json.loads(sys.stdin.read())\n"
-            "req = urllib.request.Request('http://127.0.0.1:80/api/v1/info')\n"
+            "req = urllib.request.Request('http://127.0.0.1:80' + cfg['path'])\n"
             "raw = f\"{cfg['user']}:{cfg['password']}\".encode('utf-8')\n"
             "req.add_header('Authorization', 'Basic ' + base64.b64encode(raw).decode('ascii'))\n"
             "with urllib.request.urlopen(req, timeout=10) as resp:\n"
@@ -1292,15 +1292,17 @@ def test_case_p4_shared_identity_and_delayed_etc_bind(
         )
         out = vm.exec(
             ["python3", "-I", "-B", "-c", py],
-            input_text=json.dumps({"user": gw_user, "password": gw_pw}),
+            input_text=json.dumps({"user": gw_user, "password": gw_pw, "path": path}),
             check=True,
         ).stdout.strip()
         parsed: dict[str, Any] = json.loads(out)
         return parsed
 
     vm.exec(["systemctl", "restart", "silvasonic.target", "caddy.service"], check=True)
-    info_a = _probe_gateway_info()
+    info_a = _probe_gateway_json("/api/v1/info")
     assert info_a.get("writes_enabled") is True, info_a
+    station_a = _probe_gateway_json("/api/v1/station")
+    assert station_a.get("id") == station_id_a, station_a
 
     # Install same-schema Slot B bundle; guest arms tryboot and resets into Slot B.
     _install_and_activate_bundle(vm, slot_rehearsal.bundle_b_same)
@@ -1332,10 +1334,12 @@ def test_case_p4_shared_identity_and_delayed_etc_bind(
     assert (plan_b.partition_index, plan_b.tryboot) == (4, True)
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
 
-    # Same Gateway login and same station-id on Slot B; every identity-dependent unit is active.
+    # Same Gateway login and same station-id reported by the API on Slot B; every unit is active.
     assert vm.exec(["cat", "/etc/silvasonic/station-id"], check=True).stdout.strip() == station_id_a
-    info_b = _probe_gateway_info()
+    info_b = _probe_gateway_json("/api/v1/info")
     assert info_b.get("writes_enabled") is True, info_b
+    station_b = _probe_gateway_json("/api/v1/station")
+    assert station_b.get("id") == station_id_a, station_b
 
     for unit in (
         "caddy.service",
