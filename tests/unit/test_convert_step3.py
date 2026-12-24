@@ -1271,7 +1271,7 @@ class TestProofKeptOnTheDisk:
     ) -> None:
         _, _, _, _, step3, _ = _import_modules()
         disk_root = tmp_path / "todays-root"
-        state_dir = disk_root / "var/lib/silvasonic-convert"
+        state_dir = disk_root / "silvasonic-convert"
         state_dir.mkdir(parents=True)
         # A stand-in for mount: the mount point becomes the station's root.
         _make_fake_bin(tmp_path / "mount", f'rmdir "$4" && ln -s {disk_root} "$4"')

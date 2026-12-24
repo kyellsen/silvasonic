@@ -965,6 +965,62 @@ def verify_slot_b_ready(
     return findings
 
 
+def _stage_conversion_tool_beside_state(
+    state_dir: Path,
+    *,
+    slot_lib_dir: Path | None,
+    persistence_path: Path,
+) -> None:
+    """Copy a self-contained ``convert.py`` + ``_convert/`` + ``slot/`` + ``persistence.tsv`` into *state_dir* (LF12).
+
+    In an A/B image slot there is no git checkout; staging the conversion tool beside
+    ``state.json`` at ``/silvasonic-convert`` (seen as ``/data/silvasonic-convert`` from a
+    slot) lets every command from Step 8 onwards run from one stable absolute path.
+    """
+    state_dir.mkdir(parents=True, exist_ok=True)
+    src_convert_dir = Path(__file__).resolve().parents[1]
+    src_resolved = src_convert_dir.resolve()
+    dst_resolved = state_dir.resolve()
+
+    if src_resolved != dst_resolved:
+        shutil.copy2(src_convert_dir / "convert.py", state_dir / "convert.py")
+        os.chmod(state_dir / "convert.py", 0o755)
+        dst_pkg = state_dir / "_convert"
+        if dst_pkg.exists():
+            shutil.rmtree(dst_pkg)
+        shutil.copytree(
+            src_convert_dir / "_convert",
+            dst_pkg,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+
+    # Copy silvasonic_slot library (and CLI binary if present) under state_dir/slot/
+    lib_dir = slot_bridge.find_slot_lib_dir(slot_lib_dir)
+    src_slot_pkg = (lib_dir / "silvasonic_slot").resolve()
+    dst_slot_lib = state_dir / "slot" / "usr" / "local" / "libexec"
+    dst_slot_pkg = dst_slot_lib / "silvasonic_slot"
+    if src_slot_pkg != dst_slot_pkg.resolve():
+        dst_slot_lib.mkdir(parents=True, exist_ok=True)
+        if dst_slot_pkg.exists():
+            shutil.rmtree(dst_slot_pkg)
+        shutil.copytree(
+            src_slot_pkg,
+            dst_slot_pkg,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+    slot_bin = slot_bridge.find_slot_bin()
+    if slot_bin is not None:
+        dst_bin = state_dir / "slot" / "usr" / "local" / "sbin" / "silvasonic-slot"
+        if slot_bin.resolve() != dst_bin.resolve():
+            dst_bin.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(slot_bin, dst_bin)
+            os.chmod(dst_bin, 0o755)
+
+    dst_tsv = state_dir / "persistence.tsv"
+    if persistence_path.resolve() != dst_tsv.resolve():
+        shutil.copy2(persistence_path, dst_tsv)
+
+
 def run_step7(
     *,
     root: Path,
@@ -1401,6 +1457,13 @@ def run_step7(
             "slot B pre-activation verification failed with "
             f"{len(findings)} finding(s): " + "; ".join(f.message for f in findings)
         )
+
+    # 7. Stage self-contained conversion tool beside state.json so slots need no checkout (LF12)
+    _stage_conversion_tool_beside_state(
+        state_dir,
+        slot_lib_dir=slot_lib_dir,
+        persistence_path=tsv_path,
+    )
 
     state["step7"] = {
         "bundle_name": manifest.bundle_name,

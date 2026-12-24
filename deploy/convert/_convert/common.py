@@ -24,7 +24,7 @@ EXIT_BLOCKED = 4
 EXIT_FINGERPRINT_MISMATCH = 5
 
 #: Default directory for conversion state and reports (outside converted root trees).
-DEFAULT_STATE_DIR = Path("/var/lib/silvasonic-convert")
+DEFAULT_STATE_DIR = Path("/silvasonic-convert")
 
 #: Fixed station user/group ID mandated by ADR-0056 §2.6 and ADR-0044 §5.3.
 TARGET_STATION_UID = 450

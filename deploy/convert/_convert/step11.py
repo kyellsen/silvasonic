@@ -66,6 +66,7 @@ _AB_DATA_TOP_ENTRIES: frozenset[str] = frozenset(
         "update",
         "kept",
         "legacy-root",
+        "silvasonic-convert",
         "lost+found",
     }
 )

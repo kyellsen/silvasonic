@@ -194,8 +194,11 @@ class TestStep8FirmwareTrialsR5:
         )
         assert r_pa["status"] == "armed"
         assert arm_reboots == ["0 tryboot"]
-        rec_mask = fx["slot_b_root"] / "etc/systemd/system/silvasonic-recorder@.service"
-        assert rec_mask.is_symlink() and os.readlink(rec_mask) == "/dev/null"
+        rec_mask = (
+            fx["slot_b_root"]
+            / "etc/systemd/system/silvasonic-recorder@.service.d/99-step8-fault.conf"
+        )
+        assert rec_mask.is_file() and "ConditionPathExists=" in rec_mask.read_text(encoding="utf-8")
 
         # Simulate slot B booting, writing probe + confirm_failed log, returning to p3
         trial_id_plain = r_pa["trial_id"]

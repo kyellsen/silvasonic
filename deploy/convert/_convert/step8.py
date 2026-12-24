@@ -24,7 +24,7 @@ import secrets
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -54,8 +54,13 @@ DEFAULT_ROOT_B_MOUNT = Path("/run/silvasonic-convert/mnt-root-b")
 DEFAULT_BOOTSEL_MOUNT = Path("/run/silvasonic-convert/mnt-bootsel")
 DEFAULT_ACCEPT_SCRIPT = Path("/opt/silvasonic/current/deploy/native/accept_station.py")
 
+#: Default wait budget for the first finished recording segment after reboot (LF5).
+DEFAULT_RECORDING_WAIT_TIMEOUT_S = 120.0
+DEFAULT_RECORDING_POLL_INTERVAL_S = 3.0
+
 #: Names of trial-only files injected into slot B (wiped between trials and by Step 9).
-_RECORDER_MASK_REL = "etc/systemd/system/silvasonic-recorder@.service"
+#: None of these paths exists in the image; trials never modify or remove image files (LF7).
+_RECORDER_FAULT_DROPIN_REL = "etc/systemd/system/silvasonic-recorder@.service.d/99-step8-fault.conf"
 _HOLD_DROPIN_REL = "etc/systemd/system/silvasonic-slot-confirm.service.d/99-convert-hold.conf"
 _HOLD_MARKER_REL = "etc/silvasonic-convert-hold-confirm"
 _PANIC_UNIT_REL = "etc/systemd/system/silvasonic-convert-trial-panic.service"
@@ -105,10 +110,29 @@ def _check_trial_order(state: dict[str, Any], trial: str) -> None:
             )
 
 
-def _clean_slot_b_trial_artifacts(slot_b_root: Path) -> None:
-    """Remove all Step 8 fault/probe artifacts from *slot_b_root* before injecting a new trial."""
+def _mkdir_tracked(slot_b_root: Path, dir_path: Path, created_dirs: list[str] | None) -> None:
+    """Create *dir_path* and record any newly created directories relative to *slot_b_root*."""
+    missing: list[Path] = []
+    cur = dir_path
+    while not cur.exists() and cur != slot_b_root and slot_b_root in cur.parents:
+        missing.append(cur)
+        cur = cur.parent
+    dir_path.mkdir(parents=True, exist_ok=True)
+    if created_dirs is not None:
+        for d in reversed(missing):
+            rel = d.relative_to(slot_b_root).as_posix()
+            if rel not in created_dirs:
+                created_dirs.append(rel)
+
+
+def _clean_slot_b_trial_artifacts(
+    slot_b_root: Path,
+    *,
+    created_dirs: Sequence[str] | None = None,
+) -> None:
+    """Remove all Step 8 fault/probe artifacts from *slot_b_root* without touching image files (LF7)."""
     for rel in (
-        _RECORDER_MASK_REL,
+        _RECORDER_FAULT_DROPIN_REL,
         _HOLD_DROPIN_REL,
         _HOLD_MARKER_REL,
         _PANIC_UNIT_REL,
@@ -120,15 +144,21 @@ def _clean_slot_b_trial_artifacts(slot_b_root: Path) -> None:
         p = slot_b_root / rel
         if p.is_symlink() or p.is_file():
             p.unlink()
-    dropin_dir = (slot_b_root / _HOLD_DROPIN_REL).parent
-    if dropin_dir.is_dir():
-        with contextlib.suppress(OSError):
-            dropin_dir.rmdir()
+    # Only remove directories that Step 8 itself created (never an image directory, LF7).
+    if created_dirs:
+        for rel in sorted(set(created_dirs), key=lambda s: s.count("/"), reverse=True):
+            d = slot_b_root / rel
+            if d.is_dir() and not d.is_symlink():
+                with contextlib.suppress(OSError):
+                    d.rmdir()
 
 
-def _install_trial_probe(slot_b_root: Path, *, trial_id: str) -> None:
+def _install_trial_probe(
+    slot_b_root: Path, *, trial_id: str, created_dirs: list[str] | None = None
+) -> None:
     """Install a small trial-only oneshot in *slot_b_root* recording DT partition and cmdline."""
     script_path = slot_b_root / _PROBE_SCRIPT_REL
+    _mkdir_tracked(slot_b_root, script_path.parent, created_dirs)
     script_body = (
         "#!/usr/bin/env python3\n"
         "import json, os, struct, time\n"
@@ -152,6 +182,7 @@ def _install_trial_probe(slot_b_root: Path, *, trial_id: str) -> None:
     atomic_write_bytes(script_path, script_body.encode("utf-8"), mode=0o755)
 
     unit_path = slot_b_root / _PROBE_UNIT_REL
+    _mkdir_tracked(slot_b_root, unit_path.parent, created_dirs)
     unit_body = (
         "[Unit]\n"
         "Description=Silvasonic Conversion Step 8 Trial Probe\n"
@@ -168,7 +199,7 @@ def _install_trial_probe(slot_b_root: Path, *, trial_id: str) -> None:
     )
     atomic_write_bytes(unit_path, unit_body.encode("utf-8"), mode=0o644)
     wants = slot_b_root / _PROBE_WANTS_REL
-    wants.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_tracked(slot_b_root, wants.parent, created_dirs)
     if wants.is_symlink() or wants.exists():
         wants.unlink()
     os.symlink(f"/{_PROBE_UNIT_REL}", wants)
@@ -181,25 +212,39 @@ def _inject_fault_into_slot_b(
     slot_b_root: Path,
     boot_b_dir: Path | None,
     hook: KillHook | None,
+    created_dirs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Write *trial*'s exact fault into slot B's root and/or boot partition copy."""
-    _clean_slot_b_trial_artifacts(slot_b_root)
+    _clean_slot_b_trial_artifacts(slot_b_root, created_dirs=created_dirs)
+    if created_dirs is not None:
+        created_dirs.clear()
     meta: dict[str, Any] = {}
 
     if trial == "plain":
-        _install_trial_probe(slot_b_root, trial_id=trial_id)
-        mask_path = slot_b_root / _RECORDER_MASK_REL
-        mask_path.parent.mkdir(parents=True, exist_ok=True)
+        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
+        dropin_path = slot_b_root / _RECORDER_FAULT_DROPIN_REL
+        _mkdir_tracked(slot_b_root, dropin_path.parent, created_dirs)
         emit_kill_point(hook, "step8.plain.before_mask_recorder")
-        os.symlink("/dev/null", mask_path)
-        fsync_directory(mask_path.parent)
+        atomic_write_bytes(
+            dropin_path,
+            (
+                "# Step 8 plain trial: prevent Recorder from starting without modifying image unit.\n"
+                "[Unit]\n"
+                "ConditionPathExists=/nonexistent/step8-plain\n"
+            ).encode("utf-8"),
+            mode=0o644,
+        )
         emit_kill_point(hook, "step8.plain.after_mask_recorder")
-        meta["fault"] = "silvasonic-recorder@.service masked to /dev/null"
+        meta["fault"] = (
+            f"silvasonic-recorder@.service disabled via drop-in /{_RECORDER_FAULT_DROPIN_REL}"
+        )
 
     elif trial == "held":
-        _install_trial_probe(slot_b_root, trial_id=trial_id)
+        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
         marker = slot_b_root / _HOLD_MARKER_REL
         dropin = slot_b_root / _HOLD_DROPIN_REL
+        _mkdir_tracked(slot_b_root, marker.parent, created_dirs)
+        _mkdir_tracked(slot_b_root, dropin.parent, created_dirs)
         emit_kill_point(hook, "step8.held.before_hold_marker")
         atomic_write_bytes(marker, b"Hold confirmation for step 8 held trial.\n", mode=0o644)
         atomic_write_bytes(
@@ -215,8 +260,9 @@ def _inject_fault_into_slot_b(
         meta["fault"] = f"confirmation withheld via /{_HOLD_MARKER_REL}"
 
     elif trial == "panic":
-        _install_trial_probe(slot_b_root, trial_id=trial_id)
+        _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
         panic_unit = slot_b_root / _PANIC_UNIT_REL
+        _mkdir_tracked(slot_b_root, panic_unit.parent, created_dirs)
         panic_body = (
             "[Unit]\n"
             "Description=Silvasonic Conversion Step 8 Panic Trial\n"
@@ -240,7 +286,7 @@ def _inject_fault_into_slot_b(
         emit_kill_point(hook, "step8.panic.before_unit")
         atomic_write_bytes(panic_unit, panic_body.encode("utf-8"), mode=0o644)
         wants = slot_b_root / _PANIC_WANTS_REL
-        wants.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_tracked(slot_b_root, wants.parent, created_dirs)
         os.symlink(f"/{_PANIC_UNIT_REL}", wants)
         fsync_directory(wants.parent)
         emit_kill_point(hook, "step8.panic.after_unit")
@@ -454,8 +500,9 @@ def run_step8_arm(
                     "host keys are accepted without warning",
                     "      2. Verify Wi-Fi profile, country (`iw reg get`), "
                     "and read-only root (`findmnt /`)",
-                    "      3. Run: sudo python3 deploy/convert/convert.py --apply step8 "
-                    "--trial held --phase check",
+                    "      3. Run: sudo python3 /data/silvasonic-convert/convert.py "
+                    "--state-dir /data/silvasonic-convert --apply step8 "
+                    "--trial held --phase check --data-dir /data",
                     "         (runs accept_station.py with its resource check and saves result)",
                     "      4. Wait for the 600 s deadline timer to reboot back to today's system",
                 ]
@@ -540,6 +587,7 @@ def run_step8_arm(
         ) as mnt:
             yield mnt
 
+    prev_created_dirs = list(step8_state.get("created_dirs") or [])
     with _open_root_b() as rb_dir, _open_boot_b() as bb_dir:
         fault_meta = _inject_fault_into_slot_b(
             trial=trial,
@@ -547,7 +595,9 @@ def run_step8_arm(
             slot_b_root=rb_dir,
             boot_b_dir=bb_dir,
             hook=hook,
+            created_dirs=prev_created_dirs,
         )
+    step8_state["created_dirs"] = prev_created_dirs
 
     # Refresh slot B's recorded boot_sha256 ONLY for no-root (where we intentionally edited boot-b)
     # so the switcher's own activate() verifies the exact modified boot-b bytes before arming.
@@ -600,6 +650,59 @@ def run_step8_arm(
         "trial_id": trial_id,
         **fault_meta,
     }
+
+
+def _format_accept_failure(parsed: dict[str, Any], stdout: str, stderr: str) -> str:
+    """Summarize failed checks and issues from ``accept_station.py`` JSON output (LF8)."""
+    parts: list[str] = []
+    if isinstance(parsed.get("error"), str) and parsed["error"].strip():
+        parts.append(f"error={parsed['error'].strip()}")
+    checks = parsed.get("checks")
+    if isinstance(checks, list):
+        for chk in checks:
+            if not isinstance(chk, dict) or chk.get("ok") is True:
+                continue
+            name = str(chk.get("name", "unknown"))
+            raw_issues = chk.get("issues")
+            if isinstance(raw_issues, list) and raw_issues:
+                joined = "; ".join(str(x) for x in raw_issues)
+                parts.append(f"{name}: {joined}")
+            else:
+                parts.append(f"{name}: ok={chk.get('ok')!r}")
+    if parts:
+        return " | ".join(parts)
+    fallback = (stderr or stdout).strip()
+    return fallback[-500:] if len(fallback) > 500 else fallback
+
+
+def _wait_for_recording_back(
+    check_fn: Callable[[], tuple[bool, str]],
+    *,
+    timeout_s: float = DEFAULT_RECORDING_WAIT_TIMEOUT_S,
+    poll_interval_s: float = DEFAULT_RECORDING_POLL_INTERVAL_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> tuple[bool, str]:
+    """Poll *check_fn* up to *timeout_s* until a finished recording segment appears (LF5)."""
+    started = monotonic_fn()
+    deadline = started + max(0.0, timeout_s)
+    attempt = 0
+    while True:
+        attempt += 1
+        ok, detail = check_fn()
+        if ok:
+            return True, detail
+        now = monotonic_fn()
+        remaining = deadline - now
+        if remaining <= 0:
+            return False, detail
+        waited = round(now - started, 1)
+        print(
+            f"Waiting for first finished recording segment "
+            f"({waited}s / {round(timeout_s, 1)}s, attempt {attempt}): {detail}",
+            flush=True,
+        )
+        sleep_fn(min(poll_interval_s, remaining))
 
 
 def run_step8_held_check(
@@ -660,9 +763,9 @@ def run_step8_held_check(
         mode=0o600,
     )
     if not ok:
+        summary = _format_accept_failure(parsed, proc.stdout, proc.stderr)
         raise ConvertError(
-            f"accept_station.py failed inside held trial (rc={proc.returncode}): "
-            f"{(proc.stderr or proc.stdout).strip()[:500]}"
+            f"accept_station.py failed inside held trial (rc={proc.returncode}): {summary}"
         )
     return record
 
@@ -689,6 +792,10 @@ def run_step8_record(
     slot_lib_dir: Path | None = None,
     boot_back_wall_s: float | None = None,
     check_recording_fn: Callable[[], tuple[bool, str]] | None = None,
+    recording_wait_timeout_s: float = DEFAULT_RECORDING_WAIT_TIMEOUT_S,
+    recording_poll_interval_s: float = DEFAULT_RECORDING_POLL_INTERVAL_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
     apply: bool = False,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
@@ -708,10 +815,18 @@ def run_step8_record(
         )
 
     booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
-    back_wall = (
-        boot_back_wall_s if boot_back_wall_s is not None else _estimate_boot_back_wall_s(root)
-    )
+    # Preserve original system return time across re-records after transient recording waits (LF5)
+    if (
+        armed_rec.get("transient_recording_wait") is True
+        and isinstance(armed_rec.get("first_back_wall_s"), (int, float))
+    ):
+        back_wall = float(armed_rec["first_back_wall_s"])
+    else:
+        back_wall = (
+            boot_back_wall_s if boot_back_wall_s is not None else _estimate_boot_back_wall_s(root)
+        )
     armed_wall = float(armed_rec.get("armed_wall_s", back_wall))
+    # Elapsed time strictly measures return of the system, NOT the recording wait (LF5).
     elapsed_s = round(max(0.0, back_wall - armed_wall), 2)
 
     autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
@@ -723,12 +838,20 @@ def run_step8_record(
     else:
         ab_st = autoboot_mod.inspect_autoboot_file(Path("/boot/firmware/autoboot.txt"))
 
-    if check_recording_fn is not None:
-        rec_ok, rec_detail = check_recording_fn()
-    else:
-        rec_ok, rec_detail = _check_recording_back_live(
+    def _poll_rec() -> tuple[bool, str]:
+        if check_recording_fn is not None:
+            return check_recording_fn()
+        return _check_recording_back_live(
             root=root, boot_back_wall_s=back_wall, slot_lib_dir=slot_lib_dir
         )
+
+    rec_ok, rec_detail = _wait_for_recording_back(
+        _poll_rec,
+        timeout_s=recording_wait_timeout_s,
+        poll_interval_s=recording_poll_interval_s,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+    )
 
     probe_path = root / "update" / "last-trial-probe.json"
     probe_doc: dict[str, Any] = {}
@@ -861,9 +984,16 @@ def run_step8_record(
             "recording_back": rec_ok,
         }
 
+    only_recording_failed = (
+        not rec_ok
+        and len(failures) == 1
+        and failures[0].startswith("recording is not back")
+    )
     trials_map[trial] = {
         **armed_rec,
         "status": trial_status,
+        "first_back_wall_s": back_wall,
+        "transient_recording_wait": only_recording_failed,
         "booted_partition": booted_part,
         "is_trial": is_trial,
         "elapsed_s": elapsed_s,
