@@ -1209,3 +1209,289 @@ class TestReview1LowFindingsL1ToL4:
         assert rc4 == 0, out4
         assert not marker.exists()
         assert not legacy_link.is_symlink()
+
+
+@pytest.mark.unit
+class TestReview2FindingsM1M2L2:
+    """Review-2 M1 (workstation root/non-root), M2 (--root CLI/gid), L2 (--identity-dir DB)."""
+
+    def test_m1_workstation_offline_identity_command_succeeds_as_root_from_user_checkout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        inst = _load_install()
+        # Running as root directly from a non-root-owned developer checkout must succeed
+        # for offline --identity-dir / --root identity commands (README workstation workflow).
+        assert os.lstat(inst.__file__).st_uid != 0
+        fchown_calls: list[tuple[int, int]] = []
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "fchown", lambda _fd, u, g: fchown_calls.append((u, g)))
+        monkeypatch.setattr(os, "chown", lambda _p, u, g: fchown_calls.append((u, g)))
+
+        data_identity = tmp_path / "mnt-data" / "identity"
+        rc = inst.main(["init-identity", "--identity-dir", str(data_identity)])
+        out = json.loads(capsys.readouterr().out)
+        assert rc == 0, out
+        assert out.get("ok") is True
+        assert out.get("ownership_applied") is True
+        assert (0, 0) in fchown_calls
+
+        # Live root '/' still refuses a non-root-owned install.py script!
+        rc_live = inst.main(["init-identity"])
+        out_live = json.loads(capsys.readouterr().out)
+        assert rc_live == 3, out_live
+        assert "writable by non-root" in out_live.get("error", "")
+
+    def test_m1_non_root_identity_commands_refuse_without_allow_unprivileged(
+        self, tmp_path: Path
+    ) -> None:
+        assert os.geteuid() != 0
+        id_dir = tmp_path / "unpriv-identity"
+
+        for argv, stdin_text in (
+            (["init-identity", "--identity-dir", str(id_dir)], None),
+            (
+                ["set-gateway-login", "--identity-dir", str(id_dir), "--password-stdin"],
+                "UnprivRefusedPass-1!\n",
+            ),
+            (
+                [
+                    "set-fleet",
+                    "--identity-dir",
+                    str(id_dir),
+                    "--url",
+                    "https://fleet.example.invalid",
+                    "--token-stdin",
+                ],
+                "sft_UnprivRefusedToken1234\n",
+            ),
+            (["set-network-helper", "on", "--identity-dir", str(id_dir)], None),
+        ):
+            rc, doc, _, _ = _run_cli(argv, stdin_text=stdin_text)
+            assert rc == 3, (argv, doc)
+            assert doc.get("ok") is False
+            assert "sudo" in doc.get("error", "").lower() or "root" in doc.get("error", "").lower()
+        assert not id_dir.exists()
+
+        # With --allow-unprivileged, writes proceed and explicitly report ownership_applied=False.
+        rc_ok, doc_ok, _, _ = _run_cli(
+            [
+                "set-fleet",
+                "--identity-dir",
+                str(id_dir),
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+                "--allow-unprivileged",
+            ],
+            stdin_text="sft_UnprivAllowedToken1234\n",
+        )
+        assert rc_ok == 0, doc_ok
+        assert doc_ok.get("ownership_applied") is False
+        assert doc_ok.get("warnings")
+
+    def test_m2_all_four_commands_run_cli_on_root_tree_with_empty_path(
+        self, tmp_path: Path
+    ) -> None:
+        mounted_root = tmp_path / "mnt-root"
+        mounted_root.mkdir()
+        explicit_id = "01941234-abcd-7ef0-8000-abcdef123456"
+
+        rc1, doc1, _, _ = _run_cli(
+            [
+                "--root",
+                str(mounted_root),
+                "init-identity",
+                "--station-id",
+                explicit_id,
+                "--allow-unprivileged",
+            ],
+            env={"PATH": ""},
+        )
+        assert rc1 == 0, doc1
+        assert (mounted_root / "etc" / "silvasonic" / "station-id").is_file()
+
+        rc2, doc2, _, _ = _run_cli(
+            [
+                "--root",
+                str(mounted_root),
+                "set-gateway-login",
+                "--user",
+                "admin",
+                "--password-stdin",
+                "--allow-unprivileged",
+            ],
+            stdin_text="RootEmptyPathPw-1!\n",
+            env={"PATH": ""},
+        )
+        assert rc2 == 0, doc2
+        assert doc2.get("service_restarted") is False
+        assert (mounted_root / "etc" / "silvasonic" / "gateway.env").is_file()
+
+        rc3, doc3, _, _ = _run_cli(
+            [
+                "--root",
+                str(mounted_root),
+                "set-fleet",
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+                "--allow-unprivileged",
+            ],
+            stdin_text="sft_RootEmptyPathToken1234\n",
+            env={"PATH": ""},
+        )
+        assert rc3 == 0, doc3
+        assert doc3.get("service_restarted") is False
+        assert (mounted_root / "etc" / "silvasonic" / "fleet.env").is_file()
+
+        rc4, doc4, _, _ = _run_cli(
+            [
+                "--root",
+                str(mounted_root),
+                "set-network-helper",
+                "on",
+                "--allow-unprivileged",
+            ],
+            env={"PATH": ""},
+        )
+        assert rc4 == 0, doc4
+        assert doc4.get("service_action") is None
+        assert (mounted_root / "etc" / "silvasonic" / "network-helper.enabled").is_file()
+
+    def test_m2_cmd_set_fleet_resolves_group_from_sysusers_and_root_etc_group_without_nss(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        inst = _load_install()
+        TestR8OfflineMountedTree._forbid_workstation_accounts_and_tools(inst, monkeypatch)
+
+        fd_to_path: dict[int, str] = {}
+        file_owners: dict[str, tuple[int, int]] = {}
+        real_open = os.open
+        real_replace = os.replace
+
+        def _cap_open(path: Any, flags: int, mode: int = 0o777, *args: Any, **kwargs: Any) -> int:
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            fd_to_path[fd] = os.fspath(path)
+            return fd
+
+        def _cap_fchown(fd: int, uid: int, gid: int) -> None:
+            if fd in fd_to_path:
+                file_owners[fd_to_path[fd]] = (uid, gid)
+
+        def _cap_replace(src: Any, dst: Any) -> None:
+            s, d = os.fspath(src), os.fspath(dst)
+            if s in file_owners:
+                file_owners[d] = file_owners.pop(s)
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "open", _cap_open)
+        monkeypatch.setattr(os, "fchown", _cap_fchown)
+        monkeypatch.setattr(os, "chown", lambda _p, _u, _g: None)
+        monkeypatch.setattr(os, "replace", _cap_replace)
+        monkeypatch.setattr(
+            inst,
+            "_read_secret_from_stdin_or_prompt",
+            lambda **_kw: "sft_CmdSetFleetGidTest1234",
+        )
+        parser = inst.build_parser()
+
+        with TestR8OfflineMountedTree._forbid_subprocesses(monkeypatch):
+            # (i) --identity-dir -> fixed 450 from sysusers/silvasonic.conf
+            id_dir = tmp_path / "data-part" / "identity"
+            args_id = parser.parse_args(
+                [
+                    "set-fleet",
+                    "--identity-dir",
+                    str(id_dir),
+                    "--url",
+                    "https://fleet.example.invalid",
+                    "--token-stdin",
+                ]
+            )
+            res_id = inst.cmd_set_fleet(args_id)
+            assert res_id["ok"] is True
+            assert file_owners[str(id_dir / "fleet.env")] == (0, 450)
+            assert file_owners[str(id_dir / "credentials" / "fleet-token")] == (0, 0)
+
+            # (ii) --root without etc/group -> fixed 450 from sysusers/silvasonic.conf
+            root_no_grp = tmp_path / "root-no-group"
+            root_no_grp.mkdir()
+            args_no_grp = parser.parse_args(
+                [
+                    "--root",
+                    str(root_no_grp),
+                    "set-fleet",
+                    "--url",
+                    "https://fleet.example.invalid",
+                    "--token-stdin",
+                ]
+            )
+            res_ng = inst.cmd_set_fleet(args_no_grp)
+            assert res_ng["ok"] is True
+            assert file_owners[str(root_no_grp / "etc" / "silvasonic" / "fleet.env")] == (0, 450)
+
+            # (iii) --root with etc/group defining silvasonic GID 987 -> uses 987 without host NSS
+            root_custom = tmp_path / "root-custom-group"
+            (root_custom / "etc").mkdir(parents=True)
+            (root_custom / "etc" / "group").write_text(
+                "root:x:0:\nsilvasonic:x:987:\n", encoding="utf-8"
+            )
+            args_custom = parser.parse_args(
+                [
+                    "--root",
+                    str(root_custom),
+                    "set-fleet",
+                    "--url",
+                    "https://fleet.example.invalid",
+                    "--token-stdin",
+                ]
+            )
+            res_c = inst.cmd_set_fleet(args_custom)
+            assert res_c["ok"] is True
+            assert file_owners[str(root_custom / "etc" / "silvasonic" / "fleet.env")] == (0, 987)
+
+    def test_l2_init_identity_with_identity_dir_adopts_sibling_and_explicit_database(
+        self, tmp_path: Path
+    ) -> None:
+        # (i) Mounted data partition with <data>/identity beside <data>/silvasonic/database/
+        data_mnt = tmp_path / "mnt-data"
+        db_dir = data_mnt / "silvasonic" / "database"
+        db_dir.mkdir(parents=True)
+        expected_id = "01947777-1111-7222-8333-abcdef012345"
+        con = sqlite3.connect(db_dir / "silvasonic.db")
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+        con.execute(
+            "INSERT INTO settings(section, value) VALUES (?, ?)",
+            ("station", json.dumps({"id": expected_id})),
+        )
+        con.commit()
+        con.close()
+
+        rc1, doc1, _, _ = _run_cli(
+            [
+                "init-identity",
+                "--identity-dir",
+                str(data_mnt / "identity"),
+                "--allow-unprivileged",
+            ]
+        )
+        assert rc1 == 0, doc1
+        assert doc1["station_id_source"] == "database"
+        assert doc1["station_id"] == expected_id
+
+        # (ii) Explicit --database path works with any --identity-dir layout.
+        other_id_dir = tmp_path / "custom-identity"
+        rc2, doc2, _, _ = _run_cli(
+            [
+                "init-identity",
+                "--identity-dir",
+                str(other_id_dir),
+                "--database",
+                str(db_dir / "silvasonic.db"),
+                "--allow-unprivileged",
+            ]
+        )
+        assert rc2 == 0, doc2
+        assert doc2["station_id_source"] == "database"
+        assert doc2["station_id"] == expected_id
