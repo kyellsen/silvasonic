@@ -460,14 +460,26 @@ def run_step6_test_boot(
     return {"status": "test_boot_armed", "reboot_arg": "3"}
 
 
+def _read_kernel_boot_id(root: Path = Path("/")) -> str | None:
+    """Return the running kernel's ``boot_id`` UUID (changes on every reboot, M1)."""
+    p = under_root(root, "/proc/sys/kernel/random/boot_id")
+    if p.is_file():
+        val = p.read_text(encoding="utf-8", errors="replace").strip()
+        if val:
+            return val
+    return None
+
+
 def run_step6_autoboot(
     *,
     disk_path: Path,
     state_dir: Path,
+    root: Path = Path("/"),
     boot_part_path: Path | None = None,
     bootsel_mount_dir: Path | None = None,
     dt_root: Path | None = None,
     slot_lib_dir: Path | None = None,
+    boot_id: str | None = None,
     apply: bool = False,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
@@ -537,10 +549,13 @@ def run_step6_autoboot(
         if after_other != before_other:
             raise ConvertError("unexpected modification to other files on partition 1")
 
+    written_boot_id = boot_id if boot_id is not None else _read_kernel_boot_id(root)
     step6_state = dict(step6_state)
     step6_state["phase"] = "autoboot_written"
     step6_state["partition3_test_boot_proven"] = True
     step6_state["autoboot_written_at"] = utc_now_iso()
+    if written_boot_id is not None:
+        step6_state["autoboot_written_boot_id"] = written_boot_id
     state["step6"] = step6_state
     state["steps"]["6"] = {
         "status": "in_progress",
@@ -559,10 +574,12 @@ def run_step6_confirm(
     *,
     disk_path: Path,
     state_dir: Path,
+    root: Path = Path("/"),
     boot_part_path: Path | None = None,
     bootsel_mount_dir: Path | None = None,
     dt_root: Path | None = None,
     slot_lib_dir: Path | None = None,
+    boot_id: str | None = None,
     apply: bool = False,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
@@ -581,6 +598,21 @@ def run_step6_confirm(
         raise PreconditionError(
             "autoboot.txt has not been written yet; run `step6 --phase autoboot --apply` first"
         )
+
+    # M1: verify a plain reboot actually occurred since autoboot.txt was written.
+    written_boot_id = step6_state.get("autoboot_written_boot_id")
+    cur_boot_id = boot_id if boot_id is not None else _read_kernel_boot_id(root)
+    if isinstance(written_boot_id, str) and written_boot_id:
+        if cur_boot_id is None:
+            raise PreconditionError(
+                "cannot read /proc/sys/kernel/random/boot_id to prove a plain reboot occurred "
+                "after writing autoboot.txt"
+            )
+        if cur_boot_id == written_boot_id:
+            raise PreconditionError(
+                "step 6 confirm requires a plain reboot after writing autoboot.txt "
+                f"(kernel boot_id {cur_boot_id!r} has not changed since --phase autoboot)"
+            )
 
     booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
     if booted_part != 3 or is_trial:
@@ -630,6 +662,7 @@ def run_step6_rollback(
     *,
     disk_path: Path,
     state_dir: Path,
+    data_dir: Path | None = None,
     boot_part_path: Path | None = None,
     bootsel_mount_dir: Path | None = None,
     apply: bool = False,
@@ -640,11 +673,36 @@ def run_step6_rollback(
     state = store.load()
     _verify_gpt_and_fingerprint(disk_path, state)
 
-    if state.get("steps", {}).get("11", {}).get("status") == "proven":
+    step11_status = state.get("steps", {}).get("11", {}).get("status")
+    if step11_status in ("in_progress", "proven"):
         raise PreconditionError(
-            "cannot roll back step 6 after step 11 retired today's system; "
-            "run step11-rollback first"
+            f"cannot roll back step 6 while step 11 is {step11_status}; run step11-rollback first"
         )
+
+    # M2: also verify on disk that today's data/identity paths were not exchanged by step 11
+    # and that partition 1 still holds today's boot files (never leave an unbootable p1!).
+    check_root = (
+        data_dir if data_dir is not None else (Path("/") if bootsel_mount_dir is None else None)
+    )
+    if check_root is not None:
+        for legacy_rel in ("var/lib/silvasonic", "etc/silvasonic"):
+            lp = check_root / legacy_rel
+            if lp.is_symlink():
+                raise PreconditionError(
+                    f"refusing step6-rollback: {lp} is a symlink (step 11 exchange already ran); "
+                    "run step11-rollback first"
+                )
+    with _open_bootsel_dir(
+        bootsel_part_path=boot_part_path,
+        bootsel_mount_dir=bootsel_mount_dir,
+        writable=False,
+    ) as check_p1_dir:
+        for required_boot in ("cmdline.txt", "config.txt"):
+            if not (check_p1_dir / required_boot).is_file():
+                raise PreconditionError(
+                    f"refusing step6-rollback: partition 1 is missing {required_boot} "
+                    "(step 11 may have moved boot files to legacy-boot/); run step11-rollback first"
+                )
 
     plan = [
         "Step 6 rollback plan:",

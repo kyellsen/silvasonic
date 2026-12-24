@@ -335,11 +335,19 @@ def run_step10_rollback(
     state = store.load()
     _verify_gpt(disk_path, state)
 
-    if state.get("steps", {}).get("11", {}).get("status") == "proven":
+    step11_st = state.get("steps", {}).get("11", {}).get("status")
+    if step11_st in ("in_progress", "proven"):
         raise PreconditionError(
-            "cannot return directly to today's system after step 11 retired it; "
+            f"cannot return directly to today's system while step 11 is {step11_st}; "
             "run step11-rollback first"
         )
+    if data_dir is not None:
+        for legacy_rel in ("var/lib/silvasonic", "etc/silvasonic"):
+            if (data_dir / legacy_rel).is_symlink():
+                raise PreconditionError(
+                    f"refusing step10-rollback: {data_dir / legacy_rel} is a symlink "
+                    "(step 11 exchange already ran); run step11-rollback first"
+                )
 
     with _open_bootsel(
         boot_part_path=boot_part_path, bootsel_mount_dir=bootsel_mount_dir, writable=False

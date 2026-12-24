@@ -530,6 +530,7 @@ def run_step8_arm(
 
     if trial == "control":
         autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
+        state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
         if bootsel_mount_dir is not None:
             ab_st = autoboot_mod.inspect_autoboot_file(bootsel_mount_dir / "autoboot.txt")
         elif boot_part_path is not None:
@@ -539,11 +540,16 @@ def run_step8_arm(
         if ab_st != "valid_a":
             raise PreconditionError(f"expected autoboot.txt == valid_a, got {ab_st!r}")
 
+        # L4: remove any stale trial probe and record audit log length before plain reboot.
+        (root / "update" / "last-trial-probe.json").unlink(missing_ok=True)
+        armed_audit_count = len(state_mod.read_audit_log(root / "update" / "update-log.jsonl"))
+
         trials_map[trial] = {
             "status": "armed",
             "trial_id": trial_id,
             "armed_at": utc_now_iso(),
             "armed_wall_s": armed_wall,
+            "armed_audit_count": armed_audit_count,
         }
         step8_state["trials"] = trials_map
         state["step8"] = step8_state
@@ -618,7 +624,8 @@ def run_step8_arm(
     slot_state.last_updated_at = state_mod.utc_now_iso()
     state_mod.write_state_durable(root / "update" / "state.json", slot_state)
 
-    # Remove any stale acceptance verdict from an earlier held attempt before arming (M2).
+    # Remove any stale probe / acceptance verdict from an earlier trial before arming (M2, L4).
+    (root / "update" / "last-trial-probe.json").unlink(missing_ok=True)
     if trial == "held":
         (root / "update" / "held-trial-acceptance.json").unlink(missing_ok=True)
 
@@ -915,7 +922,7 @@ def run_step8_record(
                 f"no reboot occurred after arming control trial "
                 f"(boot_time={back_wall} <= armed_wall_s={armed_wall})"
             )
-        if probe_doc.get("trial_id") == trial_id:
+        if probe_path.is_file() or any(e.get("to_slot") == "b" for e in new_audit_entries):
             failures.append("plain reboot entered the trial slot unexpectedly")
         reason_summary = "plain reboot stayed on partition 3 without entering trial"
 
@@ -988,7 +995,7 @@ def run_step8_record(
 
     elif trial == "no-root":
         open_timeout_s = int(armed_rec.get("open_timeout_s", 120))
-        if probe_doc.get("trial_id") == trial_id:
+        if probe_path.is_file() or any(e.get("to_slot") == "b" for e in new_audit_entries):
             failures.append("no-root trial unexpectedly reached user space")
         if (
             slot_st is not None

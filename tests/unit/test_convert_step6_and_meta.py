@@ -302,12 +302,13 @@ class TestStep6RegistrationAndKernelCheck:
         }
         assert p1_after_snapshot == p1_before_snapshot
 
-        # Plain reboot confirm: DT partition 3 + valid_a -> step 6 proven
+        # Plain reboot confirm: DT partition 3 + valid_a + new kernel boot_id -> step 6 proven
         res_cfm = step6.run_step6_confirm(
             disk_path=disk_img,
             state_dir=state_dir,
             bootsel_mount_dir=boot_src_dir,
             dt_root=dt_root,
+            boot_id="boot-after-plain-reboot",
             apply=True,
         )
         assert res_cfm["status"] == "proven"
@@ -378,6 +379,7 @@ class TestStep6RegistrationAndKernelCheck:
             state_dir=state_dir,
             bootsel_mount_dir=boot_src_dir,
             dt_root=dt_root,
+            boot_id="boot-after-plain-reboot",
             apply=True,
         )
         rb_points: list[str] = []
@@ -480,6 +482,7 @@ class TestStep6RegistrationAndKernelCheck:
                 state_dir=sdir,
                 bootsel_mount_dir=bsrc,
                 dt_root=dt,
+                boot_id="boot-after-plain-reboot",
                 apply=True,
             )
 

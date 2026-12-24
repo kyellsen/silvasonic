@@ -387,10 +387,18 @@ def run_step9_rollback(
     state = store.load()
     _verify_gpt(disk_path, state)
 
-    if state.get("steps", {}).get("11", {}).get("status") == "proven":
+    step11_st = state.get("steps", {}).get("11", {}).get("status")
+    if step11_st in ("in_progress", "proven"):
         raise PreconditionError(
-            "cannot roll back to today's system after step 11 retired it; run step11-rollback first"
+            f"cannot roll back to today's system while step 11 is {step11_st}; "
+            "run step11-rollback first"
         )
+    for legacy_rel in ("var/lib/silvasonic", "etc/silvasonic"):
+        if (data_dir / legacy_rel).is_symlink():
+            raise PreconditionError(
+                f"refusing step9-rollback: {data_dir / legacy_rel} is a symlink "
+                "(step 11 exchange already ran); run step11-rollback first"
+            )
     if state.get("steps", {}).get("10", {}).get("status") == "proven":
         raise PreconditionError(
             "step 10 already updated slot A; slot A is no longer today's system — "

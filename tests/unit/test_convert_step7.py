@@ -761,11 +761,21 @@ class TestPreActivationVerificationR4:
         assert any(f.code == "ssh_host_key_mode" and f.missing and f.action for f in f5)
         assert any(f.code == "ssh_login_key_mode" and f.missing and f.action for f in f5)
 
-    @pytest.mark.parametrize("slice_idx", [0, 1, 2, 3])
+    @pytest.mark.parametrize("slice_idx", [0, 1, 2, 3, 4, 5, 6, 7])
     def test_r17_step7_forward_kill_sweep_converges(self, tmp_path: Path, slice_idx: int) -> None:
         """R17: Cutting off step 7 at EVERY forward write point and re-running converges."""
         common = _import_convert("_convert.common")
         step7 = _import_convert("_convert.step7")
+
+        def _snap_tree(base: Path) -> dict[str, tuple[str, bytes | str]]:
+            out: dict[str, tuple[str, bytes | str]] = {}
+            for p in sorted(base.rglob("*")):
+                rel = p.relative_to(base).as_posix()
+                if p.is_symlink():
+                    out[rel] = ("symlink", os.readlink(p))
+                elif p.is_file():
+                    out[rel] = ("file", p.read_bytes())
+            return out
 
         fx0 = _make_station_and_slot_b_fixture(tmp_path / "disc")
         fx0["fs_ops"].chown(fx0["root"] / "var/lib/silvasonic", 450, 450)
@@ -786,10 +796,12 @@ class TestPreActivationVerificationR4:
             hook=fwd_pts.append,
         )
         assert len(fwd_pts) >= 6
+        ref_host = _snap_tree(fx0["root"] / "host")
+        ref_slot = _snap_tree(fx0["slot_b_root"])
 
         shared = (fx0["disk_img"], fx0["bundle_path"], fx0["key_path"], fx0["cert_path"])
         for idx, pt in enumerate(fwd_pts):
-            if idx % 4 != slice_idx:
+            if idx % 8 != slice_idx:
                 continue
             fx = _make_station_and_slot_b_fixture(tmp_path / f"fwd_{idx}", shared_readonly=shared)
             fx["fs_ops"].chown(fx["root"] / "var/lib/silvasonic", 450, 450)
@@ -832,6 +844,12 @@ class TestPreActivationVerificationR4:
                 apply=True,
             )
             assert res["status"] == "proven", pt
+            got_host = _snap_tree(fx["root"] / "host")
+            got_slot = _snap_tree(fx["slot_b_root"])
+            assert not any(".tmp." in k for k in got_host), pt
+            assert not any(".tmp." in k for k in got_slot), pt
+            assert got_host == ref_host, pt
+            assert got_slot == ref_slot, pt
 
     def test_r17_step7_rollback_kill_sweep_converges(self, tmp_path: Path) -> None:
         """R17: Cutting off step7-rollback at EVERY write point and re-running converges."""

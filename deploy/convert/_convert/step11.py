@@ -553,6 +553,15 @@ def run_step11(
     soft_deleted_ids: list[str] = list(step11_rec.get("soft_deleted_recording_ids") or [])
     moved_boot_entries: list[str] = list(step11_rec.get("moved_boot_entries") or [])
 
+    # M2: mark Step 11 in_progress BEFORE its first rename so step6/9/10-rollback refuse
+    # to delete autoboot.txt while Step 11 is half done.
+    if state.get("steps", {}).get("11", {}).get("status") != "in_progress":
+        state["steps"]["11"] = {
+            "status": "in_progress",
+            "started_at": utc_now_iso(),
+        }
+        store.save(state)
+
     # 1. RENAME_EXCHANGE: var/lib/silvasonic <-> silvasonic (atomic, idempotent on resume)
     if silv_link.is_symlink():
         real_silv = data_dir / os.readlink(silv_link)
@@ -575,10 +584,31 @@ def run_step11(
     legacy_root.mkdir(parents=True, exist_ok=True)
     fsync_directory(data_dir)
 
-    # 3. Move non-carried files out of identity/ into legacy-root/etc-silvasonic-excluded/
+    # 3. Move non-carried files out of identity/ into legacy-root/etc-silvasonic-excluded/ (H1).
+    # Expand directories into individual file moves so having both 'stage2-migration/state.json'
+    # (recorded by Step 7) and 'stage2-migration' NEVER attempts os.rename onto a non-empty dir.
+    ident_dir_post = data_dir / "identity"
     excl_base = legacy_root / _EXCLUDED_IDENTITY_SUBDIR
+    excl_file_rels: list[str] = []
+    excl_dirs_to_prune: list[Path] = []
     for rel in excluded_id_files:
-        src = data_dir / "identity" / rel
+        cand = ident_dir_post / rel
+        if cand.is_symlink() or cand.is_file():
+            if rel not in excl_file_rels:
+                excl_file_rels.append(rel)
+        elif cand.is_dir():
+            excl_dirs_to_prune.append(cand)
+            for dirpath, dirnames, filenames in os.walk(cand):
+                dirnames.sort()
+                filenames.sort()
+                cur = Path(dirpath)
+                for name in filenames:
+                    frel = (cur / name).relative_to(ident_dir_post).as_posix()
+                    if frel not in excl_file_rels:
+                        excl_file_rels.append(frel)
+
+    for rel in excl_file_rels:
+        src = ident_dir_post / rel
         dst = excl_base / rel
         if src.exists() or src.is_symlink():
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -586,9 +616,24 @@ def run_step11(
             os.rename(src, dst)
             fsync_directory(src.parent)
             fsync_directory(dst.parent)
+            _prune_empty_dirs(src.parent, stop_at=ident_dir_post)
             emit_kill_point(hook, f"step11.after_move_excluded:{rel}")
-        if (dst.exists() or dst.is_symlink()) and rel not in moved_excluded:
-            moved_excluded.append(rel)
+    for d in excl_dirs_to_prune:
+        if d.is_dir() and not d.is_symlink():
+            for dirpath, dirnames, _filenames in os.walk(d, topdown=False):
+                dirnames.sort()
+                with contextlib.suppress(OSError):
+                    Path(dirpath).rmdir()
+            fsync_directory(d.parent)
+    if excl_base.is_dir():
+        for dirpath, dirnames, filenames in os.walk(excl_base):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(dirpath)
+            for name in filenames:
+                frel = (cur / name).relative_to(excl_base).as_posix()
+                if frel not in moved_excluded:
+                    moved_excluded.append(frel)
 
     # 4. Move the rest of the old root tree on data into legacy-root/ by rename
     for name in sorted(p.name for p in data_dir.iterdir() if p.name not in exempt_top):

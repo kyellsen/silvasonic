@@ -27,7 +27,12 @@ from silvasonic.test_utils.station_vm.audio import (
     USB_MIC_UNIT,
     render_usb_mic_service_unit,
 )
-from silvasonic.test_utils.station_vm.disk_io import copy_sparse_file, diff_disk_sectors
+from silvasonic.test_utils.station_vm.disk_io import (
+    copy_sparse_file,
+    diff_disk_sectors,
+    list_fat_dir,
+    read_fat_file,
+)
 from silvasonic.test_utils.station_vm.errors import VM_ASSETS_DIR
 from silvasonic.test_utils.station_vm.firmware_vm import FirmwareStationVm
 from silvasonic.test_utils.station_vm.vm import VmCommandResult, build_ssh_cmd
@@ -362,8 +367,11 @@ class FirmwareVmHarness:
             return fh.read(length)
 
     def inject_fault(self, name: str) -> None:
-        """Record a fault hook name for compatibility with ``VMHarness``."""
-        _ = name
+        """Fail explicitly: live VM fault injection uses the dedicated ``fault_step*`` functions."""
+        raise NotImplementedError(
+            f"FirmwareVmHarness.inject_fault({name!r}) is not implemented; "
+            "use the dedicated fault_step*() rehearsal functions instead"
+        )
 
     def measure_elapsed_s(self, label: str) -> float:
         """Return measured seconds for *label*."""
@@ -373,6 +381,25 @@ class FirmwareVmHarness:
 def _wait_reboot_and_start(vm: FirmwareStationVm, *, timeout_s: float = 240.0) -> Any:
     vm.wait_for_exit(timeout=timeout_s)
     return vm.start(boot_timeout=timeout_s, wait_systemd=True)
+
+
+def _snapshot_fat_files(
+    disk_path: Path, partition: int, *, exclude: frozenset[str] = frozenset()
+) -> dict[str, bytes]:
+    """Read every regular file inside FAT *partition* except lowercase paths in *exclude*."""
+    out: dict[str, bytes] = {}
+
+    def _walk(rel_dir: str) -> None:
+        for entry in list_fat_dir(disk_path, partition, rel_dir or "/"):
+            rel_path = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+            key = rel_path.lower()
+            if entry.is_dir:
+                _walk(rel_path)
+            elif key not in exclude:
+                out[key] = read_fat_file(disk_path, partition, rel_path)
+
+    _walk("")
+    return out
 
 
 def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
@@ -460,6 +487,18 @@ def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
             "step6",
             False,
             f"step6 modified {len(forbidden_final)} sector(s) in unused slots p4..p6",
+        )
+    before_p1 = _snapshot_fat_files(before_snap, 1, exclude=frozenset({"autoboot.txt"}))
+    after_p1 = _snapshot_fat_files(ctx.disk_path, 1, exclude=frozenset({"autoboot.txt"}))
+    if before_p1 != after_p1:
+        changed = sorted(
+            k for k in set(before_p1) | set(after_p1) if before_p1.get(k) != after_p1.get(k)
+        )
+        return RehearsalStepResult(
+            6,
+            "step6",
+            False,
+            f"step6 modified non-autoboot file(s) on partition 1: {', '.join(changed[:8])}",
         )
     ctx.vm.start(boot_timeout=240.0, wait_systemd=True)
     return RehearsalStepResult(

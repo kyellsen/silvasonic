@@ -235,7 +235,7 @@ class TestReview2LowFindings:
         for kill_pt in (
             "step7.host_machine_id.before_replace",
             "step7.station_keys.before_replace",
-            "step7.machine_id.before_replace",
+            "step7.slot_machine_id.before_replace",
         ):
             fx_k = _make_station_and_slot_b_fixture(tmp_path / f"l1_{kill_pt}")
             fx_k["fs_ops"].chown(fx_k["root"] / "var/lib/silvasonic", 450, 450)

@@ -519,7 +519,7 @@ def _fault_step5_case12_controls(harness: VMHarness) -> VMFaultResult:
 
 def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
     """Format boot-a, one-shot test-boot p3, verify DT, write autoboot.txt, confirm plain reboot."""
-    p1_before = harness.read_disk_region(2048 * 512, 4096)
+    p1_before = harness.read_disk_region(2048 * 512, 65536)
     rc_fmt, _of, err_fmt = harness.exec_guest(
         _cli(
             "step6",
@@ -538,7 +538,7 @@ def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
             "vm_step6_boot_a_and_autoboot", False, f"step6 format failed: {err_fmt}"
         )
     # R2 / M3: assert partition 1 was completely untouched during format!
-    p1_after_format = harness.read_disk_region(2048 * 512, 4096)
+    p1_after_format = harness.read_disk_region(2048 * 512, 65536)
     if p1_after_format != p1_before:
         return VMCaseResult(
             "vm_step6_boot_a_and_autoboot",
@@ -603,7 +603,7 @@ def _case_step6_boot_a_and_autoboot(harness: VMHarness) -> VMCaseResult:
     )
 
 
-def _fault_step6_kernel_partition_mismatch(harness: VMHarness) -> VMFaultResult:
+def _fault_step6_autoboot_before_p3_proof(harness: VMHarness) -> VMFaultResult:
     """Seeded fault: calling step6 autoboot before p3 proof -> refused with partition 3 error."""
     harness.inject_fault("autoboot_before_p3_proof")
     rc, _out, err = harness.exec_guest(
@@ -851,7 +851,7 @@ def _case_step9_clean_rewrite_commit_and_rollback(harness: VMHarness) -> VMCaseR
     )
 
 
-def _fault_step9_fault_left_behind(harness: VMHarness) -> VMFaultResult:
+def _fault_step9_confirm_on_wrong_slot(harness: VMHarness) -> VMFaultResult:
     """Seeded fault: confirming step 9 while still booted on slot A (p3) -> refused (M3)."""
     harness.inject_fault("confirm_on_wrong_slot")
     rc, _out, err = harness.exec_guest(
@@ -876,7 +876,7 @@ def _fault_step9_fault_left_behind(harness: VMHarness) -> VMFaultResult:
 
 
 def _case_step10_first_local_update_and_p1_fallback(harness: VMHarness) -> VMCaseResult:
-    """Run step10 pre check, switcher stage+activate into slot A, and step10 post check."""
+    """Run step10 pre check, switcher install+activate into slot A, and step10 post check."""
     rc_pre, _o1, err1 = harness.exec_guest(
         _cli(
             "step10",
@@ -932,7 +932,7 @@ def _case_step10_first_local_update_and_p1_fallback(harness: VMHarness) -> VMCas
     )
 
 
-def _fault_step10_p1_legacy_broken(harness: VMHarness) -> VMFaultResult:
+def _fault_step10_post_before_slot_a(harness: VMHarness) -> VMFaultResult:
     """Seeded fault: step10 post check run while still on slot B (p4) -> refused (M3)."""
     harness.inject_fault("post_before_slot_a_confirmed")
     rc, _out, err = harness.exec_guest(
@@ -1011,7 +1011,7 @@ def _case_step11_atomic_retire_and_rollback(harness: VMHarness) -> VMCaseResult:
     )
 
 
-def _fault_step11_broken_link(harness: VMHarness) -> VMFaultResult:
+def _fault_step11_unknown_keep_path(harness: VMHarness) -> VMFaultResult:
     """Seeded fault: mistyped --keep path -> step11 refuses before renaming anything (M3/M5)."""
     harness.inject_fault("unknown_keep_path")
     rc, _out, err = harness.exec_guest(
@@ -1133,7 +1133,7 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
         fault_name="autoboot_before_p3_proof",
         fault_description="Calling step6 autoboot before partition 3 DT proof -> refused.",
         run=_case_step6_boot_a_and_autoboot,
-        run_fault=_fault_step6_kernel_partition_mismatch,
+        run_fault=_fault_step6_autoboot_before_p3_proof,
     ),
     VMCaseSpec(
         case_id="vm_step7_stage_slot_b_and_verify",
@@ -1172,7 +1172,7 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
         fault_name="confirm_on_wrong_slot",
         fault_description="Confirming step 9 while booted on slot A (p3) -> refused.",
         run=_case_step9_clean_rewrite_commit_and_rollback,
-        run_fault=_fault_step9_fault_left_behind,
+        run_fault=_fault_step9_confirm_on_wrong_slot,
     ),
     VMCaseSpec(
         case_id="vm_step10_first_local_update_and_p1_fallback",
@@ -1185,7 +1185,7 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
         fault_name="post_before_slot_a_confirmed",
         fault_description="Step 10 post check while booted on slot B (p4) -> refused.",
         run=_case_step10_first_local_update_and_p1_fallback,
-        run_fault=_fault_step10_p1_legacy_broken,
+        run_fault=_fault_step10_post_before_slot_a,
     ),
     VMCaseSpec(
         case_id="vm_step11_atomic_retire_and_rollback",
@@ -1198,7 +1198,7 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
         fault_name="unknown_keep_path",
         fault_description="Mistyped --keep path -> refused before any rename.",
         run=_case_step11_atomic_retire_and_rollback,
-        run_fault=_fault_step11_broken_link,
+        run_fault=_fault_step11_unknown_keep_path,
     ),
 )
 

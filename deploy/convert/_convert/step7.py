@@ -312,8 +312,6 @@ def _copy_dir_tree_with_owner(
     copied = 0
     if not src_dir.is_dir():
         return copied
-    if hook_prefix:
-        emit_kill_point(hook, f"{hook_prefix}.before_copy")
     for dirpath, dirnames, filenames in os.walk(src_dir):
         dirnames.sort()
         filenames.sort()
@@ -335,11 +333,10 @@ def _copy_dir_tree_with_owner(
                 if file_mode_override is not None
                 else stat.S_IMODE(src.lstat().st_mode)
             )
-            atomic_write_bytes(dst, src.read_bytes(), mode=src_mode)
+            prefix = f"{hook_prefix}:{name}" if hook_prefix else None
+            atomic_write_bytes(dst, src.read_bytes(), mode=src_mode, hook=hook, hook_prefix=prefix)
             chown_fn(dst, uid, gid)
             copied += 1
-    if hook_prefix:
-        emit_kill_point(hook, f"{hook_prefix}.after_copy")
     return copied
 
 
@@ -1316,15 +1313,19 @@ def run_step7(
                 chown_fn(dst, uid, gid)
                 ssh_src = under_root(root, "/etc/ssh")
                 if ssh_src.is_dir():
-                    emit_kill_point(hook, "step7.before_ssh_host_keys")
                     for key_file in sorted(ssh_src.glob("ssh_host_*_key*")):
                         if key_file.is_symlink() or not key_file.is_file():
                             continue
                         kmode = 0o644 if key_file.name.endswith(".pub") else 0o600
                         kdst = dst / key_file.name
-                        atomic_write_bytes(kdst, key_file.read_bytes(), mode=kmode)
+                        atomic_write_bytes(
+                            kdst,
+                            key_file.read_bytes(),
+                            mode=kmode,
+                            hook=hook,
+                            hook_prefix=f"step7.ssh:{key_file.name}",
+                        )
                         chown_fn(kdst, uid, gid)
-                    emit_kill_point(hook, "step7.after_ssh_host_keys")
             elif rel == "host/ssh/authorized_keys":
                 dst.mkdir(parents=True, exist_ok=True)
                 os.chmod(dst, mode)
@@ -1543,6 +1544,8 @@ def run_step7_rollback(
     root: Path,
     disk_path: Path,
     state_dir: Path,
+    dt_root: Path | None = None,
+    slot_lib_dir: Path | None = None,
     apply: bool = False,
     hook: KillHook | None = None,
 ) -> dict[str, Any]:
@@ -1554,11 +1557,38 @@ def run_step7_rollback(
     table = gpt.parse_disk_table(disk_path, sector_size=sector_size)
     verify_disk_fingerprint(state, fingerprint_from_table(disk_path, table))
 
-    if state.get("steps", {}).get("9", {}).get("status") == "proven":
+    for later in ("9", "10", "11"):
+        st_later = state.get("steps", {}).get(later, {}).get("status")
+        if st_later in ("in_progress", "proven"):
+            raise PreconditionError(
+                f"cannot roll back step 7 while step {later} is {st_later}; "
+                "roll back later steps first"
+            )
+
+    # L7: inspect switcher state & live DT — never delete links/host/update under a committed slot!
+    state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
+    slot_st = state_mod.read_state(root / "update" / "state.json")
+    if slot_st is not None and (
+        slot_st.confirmed_slot == "b"
+        or slot_st.slots["a"].kind == "image"
+        or slot_st.pending_trial is not None
+    ):
         raise PreconditionError(
-            "cannot roll back step 7 while step 9 (slot B confirmed) is active; "
-            "run step9-rollback first"
+            f"refusing step7-rollback: slot state shows slot B or an image slot is active "
+            f"(confirmed_slot={slot_st.confirmed_slot!r}, slot_a.kind={slot_st.slots['a'].kind!r}, "
+            f"pending_trial={slot_st.pending_trial is not None}); roll back slot B first"
         )
+    dt_available = dt_root is not None or (
+        Path("/proc/device-tree/chosen/bootloader/partition").is_file()
+        or Path("/run/silvasonic-dt/chosen/bootloader/partition").is_file()
+    )
+    if dt_available:
+        booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
+        if booted_part == 4 or is_trial:
+            raise PreconditionError(
+                f"refusing step7-rollback while running in slot B / trial "
+                f"(partition={booted_part}, tryboot={is_trial})"
+            )
 
     plan = [
         f"Step 7 rollback plan for {root}:",

@@ -350,6 +350,14 @@ class TestStep9AndStep10KillSweepsR17:
                 apply=True,
             )
             assert res["status"] == "activated"
+            assert not list(fx["state_dir"].glob("*.tmp.*")), pt
+            assert (fx["bootsel_dir"] / "autoboot.txt").read_bytes() == (
+                base_fx["bootsel_dir"] / "autoboot.txt"
+            ).read_bytes()
+            assert (
+                common.StateStore(fx["state_dir"]).load()["steps"]["9"]["status"]
+                == common.StateStore(base_fx["state_dir"]).load()["steps"]["9"]["status"]
+            )
 
     def test_r17_step9_and_step10_rollback_kill_sweeps(self, tmp_path: Path) -> None:
         """R17: Killing step9-rollback or step10-rollback at EVERY write point converges."""
@@ -405,9 +413,13 @@ class TestStep9AndStep10KillSweepsR17:
                 apply=True,
             )
             assert res_rb9["status"] == "rolled_back"
+            assert not list(base_fx["state_dir"].glob("*.tmp.*")), pt
             assert (
                 autoboot_mod.inspect_autoboot_file(base_fx["bootsel_dir"] / "autoboot.txt")
                 == "valid_a"
+            )
+            assert common.StateStore(base_fx["state_dir"]).load()["steps"]["9"]["status"] == (
+                "rolled_back"
             )
 
         # 2. Step 10 rollback kill sweep (delete autoboot.txt -> killed -> re-run converges)
@@ -438,4 +450,8 @@ class TestStep9AndStep10KillSweepsR17:
                 apply=True,
             )
             assert res_rb10["status"] == "rolled_back"
+            assert not list(base_fx["state_dir"].glob("*.tmp.*")), pt
             assert not (base_fx["bootsel_dir"] / "autoboot.txt").exists()
+            assert common.StateStore(base_fx["state_dir"]).load()["steps"]["10"]["status"] == (
+                "rolled_back"
+            )

@@ -85,6 +85,17 @@ def fsync_directory(directory: Path) -> None:
         os.close(dir_fd)
 
 
+def _cleanup_stale_atomic_temps(path: Path) -> None:
+    """Remove leftover ``.<name>.tmp.*`` siblings left by an interrupted atomic write (L1)."""
+    prefix = f".{path.name}.tmp."
+    if not path.parent.is_dir():
+        return
+    for entry in path.parent.iterdir():
+        if entry.name.startswith(prefix):
+            with contextlib.suppress(OSError):
+                entry.unlink(missing_ok=True)
+
+
 def atomic_write_bytes(
     path: Path,
     data: bytes,
@@ -98,10 +109,12 @@ def atomic_write_bytes(
     """Write *data* to *path* by write-temp, fsync, replace, fsync-dir.
 
     Preserves existing mode when *mode* is ``None`` and *path* already exists.
+    Cleans any stale ``.<name>.tmp.*`` files from prior interrupted runs (R17, L1).
     Calls *hook* around every write/sync/rename step.
     """
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True)
+    _cleanup_stale_atomic_temps(path)
     effective_mode = mode
     if effective_mode is None and path.exists() and not path.is_symlink():
         effective_mode = stat.S_IMODE(path.lstat().st_mode)
@@ -137,6 +150,7 @@ def atomic_write_bytes(
     emit_kill_point(hook, f"{hook_prefix}.before_replace")
     os.replace(tmp_path, path)
     emit_kill_point(hook, f"{hook_prefix}.after_replace")
+    _cleanup_stale_atomic_temps(path)
     fsync_directory(parent)
     emit_kill_point(hook, f"{hook_prefix}.after_dir_sync")
 
