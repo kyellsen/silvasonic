@@ -23,7 +23,8 @@ SECRET_REF_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}
 BCRYPT_HASH_RE: re.Pattern[str] = re.compile(r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$")
 
 #: Inline secret patterns scrubbed as defense-in-depth even if unregistered.
-_BCRYPT_INLINE_RE: re.Pattern[str] = re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")
+BCRYPT_INLINE_RE: re.Pattern[str] = re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")
+_BCRYPT_INLINE_RE: re.Pattern[str] = BCRYPT_INLINE_RE
 _FLEET_TOKEN_INLINE_RE: re.Pattern[str] = re.compile(r"\bsft_[A-Za-z0-9._-]{8,}\b")
 _PEM_PRIVATE_KEY_RE: re.Pattern[str] = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",

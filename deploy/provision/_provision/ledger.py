@@ -1,0 +1,529 @@
+"""Append-only provisioning ledger with flock locking, fsync, and torn-line detection (ADR-0057 §2.3-§2.4).
+
+One JSON object per line in ``<batch>.ledger.jsonl`` beside the batch file.
+Every write holds an exclusive ``fcntl.flock`` lock, verifies the file has no
+torn last line, rejects any secret material, writes one newline-terminated UTF-8
+line with ``O_APPEND | O_NOFOLLOW``, and calls ``os.fsync`` on the file and its
+parent directory.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import secrets
+import stat
+import time
+import uuid
+from collections.abc import Generator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from _provision.secrets import BCRYPT_INLINE_RE, SecretLeakError, SecretRedactor
+
+#: Current ledger line schema version.
+LEDGER_SCHEMA_VERSION: int = 1
+
+LedgerEventKind = Literal["started", "written", "enrolled", "delivered", "replaced", "retired"]
+
+#: Closed set of ledger event types (ADR-0057 §2.3).
+VALID_EVENTS: frozenset[str] = frozenset(
+    {"started", "written", "enrolled", "delivered", "replaced", "retired"}
+)
+
+
+def _parse_event_kind(raw: Any) -> LedgerEventKind:
+    if raw == "started":
+        return "started"
+    if raw == "written":
+        return "written"
+    if raw == "enrolled":
+        return "enrolled"
+    if raw == "delivered":
+        return "delivered"
+    if raw == "replaced":
+        return "replaced"
+    if raw == "retired":
+        return "retired"
+    raise ValueError(f"invalid ledger event kind: {raw!r}")
+
+#: Short public prefix of a fleet token (never a full token).
+_TOKEN_PREFIX_RE: re.Pattern[str] = re.compile(r"^sft_[A-Za-z0-9]{4,12}$")
+
+#: Full fleet token pattern (forbidden anywhere in the ledger).
+_FULL_FLEET_TOKEN_RE: re.Pattern[str] = re.compile(r"\bsft_[A-Za-z0-9._-]{17,}\b")
+
+#: PEM private key marker (forbidden anywhere in the ledger).
+_PEM_PRIVATE_KEY_RE: re.Pattern[str] = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE
+)
+
+#: Allowed top-level keys of a serialized ledger event (closed set).
+_ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "event",
+        "batch_id",
+        "station_id",
+        "name",
+        "host",
+        "bundle_release",
+        "bundle_sha256",
+        "medium",
+        "token_id",
+        "token_prefix",
+        "token_status",
+        "ssh_host_key_fingerprints",
+        "timestamp",
+    }
+)
+
+
+class LedgerError(RuntimeError):
+    """Base error for ledger read, write, or claim failures."""
+
+
+class TornLedgerError(LedgerError):
+    """Raised when the last line of a ledger file is truncated, malformed, or lacks a newline."""
+
+    def __init__(self, path: Path, *, line_number: int, reason: str) -> None:
+        """Record the path, 1-based line number, and cause of the torn tail."""
+        self.path = path
+        self.line_number = line_number
+        self.reason = reason
+        super().__init__(
+            f"torn last line in ledger {path} at line {line_number}: {reason} "
+            "(repair or inspect manually; never dropped automatically)"
+        )
+
+
+class LedgerCorruptionError(LedgerError):
+    """Raised when an interior line of a ledger file is malformed or unreadable."""
+
+    def __init__(self, path: Path, *, line_number: int, reason: str) -> None:
+        """Record the path, 1-based line number, and cause of interior corruption."""
+        self.path = path
+        self.line_number = line_number
+        self.reason = reason
+        super().__init__(f"corrupt ledger {path} at line {line_number}: {reason}")
+
+
+@dataclass(frozen=True)
+class MediumRecord:
+    """Non-secret hardware metadata of the provisioned medium (ADR-0057 §2.3)."""
+
+    model: str | None = None
+    size_bytes: int | None = None
+    serial: str | None = None
+    gpt_guid: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        return {
+            "model": self.model,
+            "size_bytes": self.size_bytes,
+            "serial": self.serial,
+            "gpt_guid": self.gpt_guid,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MediumRecord:
+        """Validate and parse a :class:`MediumRecord`."""
+        size = data.get("size_bytes")
+        if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size < 0):
+            raise ValueError(f"invalid medium.size_bytes: {size!r}")
+        return cls(
+            model=data.get("model") if isinstance(data.get("model"), str) else None,
+            size_bytes=size,
+            serial=data.get("serial") if isinstance(data.get("serial"), str) else None,
+            gpt_guid=data.get("gpt_guid") if isinstance(data.get("gpt_guid"), str) else None,
+        )
+
+
+@dataclass(frozen=True)
+class LedgerEvent:
+    """One append-only event line in ``<batch>.ledger.jsonl``."""
+
+    event: LedgerEventKind
+    batch_id: str
+    station_id: str
+    name: str
+    host: str
+    bundle_release: str | None = None
+    bundle_sha256: str | None = None
+    medium: MediumRecord | None = None
+    token_id: str | None = None
+    token_prefix: str | None = None
+    token_status: str | None = None
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None
+    timestamp: str = ""
+    schema_version: int = LEDGER_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a compact deterministic dictionary."""
+        return {
+            "schema_version": self.schema_version,
+            "event": self.event,
+            "batch_id": self.batch_id,
+            "station_id": self.station_id,
+            "name": self.name,
+            "host": self.host,
+            "bundle_release": self.bundle_release,
+            "bundle_sha256": self.bundle_sha256,
+            "medium": self.medium.to_dict() if self.medium is not None else None,
+            "token_id": self.token_id,
+            "token_prefix": self.token_prefix,
+            "token_status": self.token_status,
+            "ssh_host_key_fingerprints": (
+                dict(sorted(self.ssh_host_key_fingerprints.items()))
+                if self.ssh_host_key_fingerprints is not None
+                else None
+            ),
+            "timestamp": self.timestamp or utc_now_iso(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LedgerEvent:
+        """Validate and parse a :class:`LedgerEvent` from decoded JSON."""
+        extra = set(data) - _ALLOWED_EVENT_KEYS
+        if extra:
+            raise ValueError(f"unexpected ledger event keys: {sorted(extra)}")
+        raw_ver = data.get("schema_version")
+        if isinstance(raw_ver, bool) or raw_ver != LEDGER_SCHEMA_VERSION:
+            raise ValueError(f"unsupported ledger schema_version: {raw_ver!r}")
+        event_kind = _parse_event_kind(data.get("event"))
+        batch_id = data.get("batch_id")
+        station_id = data.get("station_id")
+        name = data.get("name")
+        host = data.get("host")
+        timestamp = data.get("timestamp")
+        for label, val in (
+            ("batch_id", batch_id),
+            ("station_id", station_id),
+            ("name", name),
+            ("host", host),
+            ("timestamp", timestamp),
+        ):
+            if not isinstance(val, str) or not val:
+                raise ValueError(f"missing or invalid required string field {label!r}")
+        assert isinstance(batch_id, str)
+        assert isinstance(station_id, str)
+        assert isinstance(name, str)
+        assert isinstance(host, str)
+        assert isinstance(timestamp, str)
+        # Validate station_id is a valid UUID.
+        uuid.UUID(station_id)
+
+        raw_medium = data.get("medium")
+        medium: MediumRecord | None = None
+        if raw_medium is not None:
+            if not isinstance(raw_medium, Mapping):
+                raise ValueError("medium must be an object or null")
+            medium = MediumRecord.from_dict(raw_medium)
+
+        raw_fps = data.get("ssh_host_key_fingerprints")
+        fps: dict[str, str] | None = None
+        if raw_fps is not None:
+            if not isinstance(raw_fps, Mapping) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in raw_fps.items()
+            ):
+                raise ValueError("ssh_host_key_fingerprints must be a string map or null")
+            fps = dict(raw_fps)
+
+        return cls(
+            schema_version=LEDGER_SCHEMA_VERSION,
+            event=event_kind,
+            batch_id=batch_id,
+            station_id=station_id,
+            name=name,
+            host=host,
+            bundle_release=(
+                data.get("bundle_release") if isinstance(data.get("bundle_release"), str) else None
+            ),
+            bundle_sha256=(
+                data.get("bundle_sha256") if isinstance(data.get("bundle_sha256"), str) else None
+            ),
+            medium=medium,
+            token_id=data.get("token_id") if isinstance(data.get("token_id"), str) else None,
+            token_prefix=(
+                data.get("token_prefix") if isinstance(data.get("token_prefix"), str) else None
+            ),
+            token_status=(
+                data.get("token_status") if isinstance(data.get("token_status"), str) else None
+            ),
+            ssh_host_key_fingerprints=fps,
+            timestamp=timestamp,
+        )
+
+
+def utc_now_iso(now: dt.datetime | None = None) -> str:
+    """Return an aware UTC timestamp formatted as RFC 3339 with trailing ``Z``."""
+    ts = now.astimezone(dt.UTC) if now is not None else dt.datetime.now(dt.UTC)
+    return ts.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def generate_uuid7() -> str:
+    """Generate an RFC 9562 UUIDv7 string using the Python standard library."""
+    uuid7_fn = getattr(uuid, "uuid7", None)
+    if callable(uuid7_fn):
+        return str(uuid7_fn())
+    ts_ms = time.time_ns() // 1_000_000
+    rand_a = secrets.randbits(12)
+    rand_b = secrets.randbits(62)
+    val = ((ts_ms & 0xFFFFFFFFFFFF) << 80) | (0x7 << 76) | (rand_a << 64) | (0x2 << 62) | rand_b
+    return str(uuid.UUID(int=val))
+
+
+def ledger_path_for_batch(batch_path: Path) -> Path:
+    """Return ``<batch>.ledger.jsonl`` beside *batch_path* (ADR-0057 §2.3)."""
+    if batch_path.suffix == ".toml":
+        return batch_path.with_suffix(".ledger.jsonl")
+    return batch_path.with_name(f"{batch_path.name}.ledger.jsonl")
+
+
+def _lock_path_for_ledger(ledger_path: Path) -> Path:
+    return ledger_path.with_name(f".{ledger_path.name}.lock")
+
+
+@contextlib.contextmanager
+def _exclusive_ledger_lock(ledger_path: Path) -> Generator[None]:
+    """Acquire an inter-process exclusive ``flock`` on the ledger's lock file."""
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = _lock_path_for_ledger(ledger_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(directory: Path) -> None:
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _assert_no_secrets_in_event(
+    event: LedgerEvent,
+    payload_dict: Mapping[str, Any],
+    *,
+    redactor: SecretRedactor | None,
+) -> None:
+    """Refuse writing any secret value or full fleet token into the ledger."""
+    if event.token_prefix is not None and not _TOKEN_PREFIX_RE.fullmatch(event.token_prefix):
+        raise SecretLeakError(
+            "ledger token_prefix must be a short public prefix (e.g. 'sft_9c1e'), not a full token"
+        )
+
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, str):
+            if BCRYPT_INLINE_RE.search(obj) or _PEM_PRIVATE_KEY_RE.search(obj):
+                raise SecretLeakError(f"refusing secret material in ledger field {path}")
+            if path != "token_prefix" and _FULL_FLEET_TOKEN_RE.search(obj):
+                raise SecretLeakError(f"refusing fleet token in ledger field {path}")
+            if redactor is not None and redactor.contains_secret(obj):
+                raise SecretLeakError(f"refusing registered secret in ledger field {path}")
+        elif isinstance(obj, Mapping):
+            for k, v in obj.items():
+                sub = f"{path}.{k}" if path else str(k)
+                _walk(v, sub)
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(payload_dict, "")
+
+
+def _read_ledger_unlocked(ledger_path: Path) -> list[LedgerEvent]:
+    try:
+        st = os.lstat(ledger_path)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise LedgerError(f"cannot stat ledger {ledger_path}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise LedgerError(f"refusing symlink or non-regular ledger file: {ledger_path}")
+
+    raw = ledger_path.read_bytes()
+    if not raw:
+        return []
+
+    raw_lines = raw.split(b"\n")
+    has_trailing_nl = raw.endswith(b"\n")
+    if has_trailing_nl:
+        raw_lines = raw_lines[:-1]
+    else:
+        raise TornLedgerError(
+            ledger_path,
+            line_number=len(raw_lines),
+            reason="missing trailing newline (interrupted write)",
+        )
+
+    events: list[LedgerEvent] = []
+    total_lines = len(raw_lines)
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        is_last = line_no == total_lines
+        if not raw_line.strip():
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(ledger_path, line_number=line_no, reason="blank line in JSONL ledger")
+        try:
+            text_line = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(
+                ledger_path, line_number=line_no, reason=f"invalid UTF-8 bytes ({exc})"
+            ) from exc
+        try:
+            parsed = json.loads(text_line)
+        except json.JSONDecodeError as exc:
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(
+                ledger_path, line_number=line_no, reason=f"invalid JSON ({exc.msg})"
+            ) from exc
+        if not isinstance(parsed, dict):
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(
+                ledger_path, line_number=line_no, reason="JSON value must be an object"
+            )
+        try:
+            events.append(LedgerEvent.from_dict(parsed))
+        except ValueError as exc:
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(ledger_path, line_number=line_no, reason=str(exc)) from exc
+
+    return events
+
+
+def read_ledger(ledger_path: Path) -> list[LedgerEvent]:
+    """Read and strictly validate every event in *ledger_path*, reporting a torn tail."""
+    return _read_ledger_unlocked(ledger_path)
+
+
+def _append_event_unlocked(
+    ledger_path: Path,
+    event: LedgerEvent,
+    *,
+    redactor: SecretRedactor | None = None,
+) -> None:
+    if event.event not in VALID_EVENTS:
+        raise LedgerError(f"unsupported ledger event kind: {event.event!r}")
+    uuid.UUID(event.station_id)
+
+    # Refuse to silently append past a torn or corrupt existing ledger.
+    _read_ledger_unlocked(ledger_path)
+
+    payload = event.to_dict()
+    _assert_no_secrets_in_event(event, payload, redactor=redactor)
+
+    line_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if "\n" in line_str or "\r" in line_str:
+        raise LedgerError("serialized ledger event contains embedded newline")
+    line_bytes = (line_str + "\n").encode("utf-8")
+
+    existed = ledger_path.exists()
+    fd = os.open(
+        ledger_path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o644,
+    )
+    try:
+        view = memoryview(line_bytes)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if not existed:
+        _fsync_dir(ledger_path.parent)
+
+
+def append_event(
+    ledger_path: Path,
+    event: LedgerEvent,
+    *,
+    redactor: SecretRedactor | None = None,
+) -> None:
+    """Durably append one event line to *ledger_path* under an exclusive lock."""
+    with _exclusive_ledger_lock(ledger_path):
+        _append_event_unlocked(ledger_path, event, redactor=redactor)
+
+
+def claim_next_station(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    bundle_release: str,
+    bundle_sha256: str,
+    redactor: SecretRedactor | None = None,
+) -> LedgerEvent | None:
+    """Atomically claim the next unclaimed ``(name, host)`` station under the ledger lock.
+
+    Returns the durably recorded ``started`` event, or ``None`` when every
+    candidate has already been claimed or written.
+    """
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        taken_names = {ev.name for ev in events}
+        taken_hosts = {ev.host.lower() for ev in events}
+
+        for name, host in candidates:
+            if name in taken_names or host.lower() in taken_hosts:
+                continue
+            started = LedgerEvent(
+                event="started",
+                batch_id=batch_id,
+                station_id=generate_uuid7(),
+                name=name,
+                host=host,
+                bundle_release=bundle_release,
+                bundle_sha256=bundle_sha256,
+                timestamp=utc_now_iso(),
+            )
+            _append_event_unlocked(ledger_path, started, redactor=redactor)
+            return started
+        return None
+
+
+def claim_station_for_retry_or_replace(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    name: str,
+    host: str,
+    bundle_release: str,
+    bundle_sha256: str,
+    redactor: SecretRedactor | None = None,
+) -> LedgerEvent:
+    """Claim *name* for a retry or replacement, reusing its recorded ``station_id``."""
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        station_events = [ev for ev in events if ev.name == name]
+        if station_events and station_events[-1].event == "retired":
+            raise LedgerError(f"station {name!r} is retired and cannot be replaced or retried")
+        station_id = station_events[-1].station_id if station_events else generate_uuid7()
+        started = LedgerEvent(
+            event="started",
+            batch_id=batch_id,
+            station_id=station_id,
+            name=name,
+            host=host,
+            bundle_release=bundle_release,
+            bundle_sha256=bundle_sha256,
+            timestamp=utc_now_iso(),
+        )
+        _append_event_unlocked(ledger_path, started, redactor=redactor)
+        return started

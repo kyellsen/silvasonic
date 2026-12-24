@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import available_timezones
 
-from _provision.secrets import BCRYPT_HASH_RE, SECRET_REF_RE
+from _provision.secrets import BCRYPT_INLINE_RE, SECRET_REF_RE
 
 #: Default update mirror URL from ADR-0044 §2.4 and ADR-0057 §2.8.
 DEFAULT_UPDATE_URL: str = "https://updates.silvasonic.de"
@@ -278,7 +278,7 @@ def _is_secret_key(key: str) -> bool:
 def _value_looks_like_secret(value: Any) -> bool:
     if isinstance(value, str):
         return bool(
-            BCRYPT_HASH_RE.search(value)
+            BCRYPT_INLINE_RE.search(value)
             or _FLEET_TOKEN_RE.search(value)
             or _PEM_PRIVATE_KEY_HEADER_RE.search(value)
         )
