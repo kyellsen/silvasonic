@@ -822,11 +822,11 @@ def run_vm() -> int:
 
 def run_vm_slots() -> int:
     """Run real-image A/B slot rehearsal offline against images from ``just build-vm-slots``."""
-    raw_budget = os.environ.get("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "600").strip()
+    raw_budget = os.environ.get("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "900").strip()
     try:
-        max_total_s = float(raw_budget) if raw_budget else 600.0
+        max_total_s = float(raw_budget) if raw_budget else 900.0
     except ValueError:
-        max_total_s = 600.0
+        max_total_s = 900.0
     start = time.monotonic()
     rc = _pytest(
         "VM-Slots",

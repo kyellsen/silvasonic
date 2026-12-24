@@ -404,18 +404,18 @@ class TestVmSuiteWiring:
                 f"{fn.name} missing R12 wait_for_recorder_segment_after_boot call"
             )
 
-    def test_l4_run_vm_slots_enforces_ten_minute_wall_clock_budget(
+    def test_l4_run_vm_slots_enforces_fifteen_minute_wall_clock_budget(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """L4 (R9): run_vm_slots fails when total wall time exceeds the 600s KVM budget."""
-        ticks = iter([100.0, 701.0])
+        """L4 (R9): run_vm_slots fails when total wall time exceeds the 900s KVM budget."""
+        ticks = iter([100.0, 1001.0])
         monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks))
         monkeypatch.setattr(test_runner, "_pytest", lambda _label, _cmd, **_kw: 0)
         monkeypatch.delenv("SILVASONIC_VM_SLOT_MAX_TOTAL_S", raising=False)
         assert test_runner.run_vm_slots() != 0
 
-        # Under 600s passes cleanly.
-        ticks_ok = iter([100.0, 400.0])
+        # Under 900s passes cleanly.
+        ticks_ok = iter([100.0, 800.0])
         monkeypatch.setattr(test_runner.time, "monotonic", lambda: next(ticks_ok))
         assert test_runner.run_vm_slots() == 0
 

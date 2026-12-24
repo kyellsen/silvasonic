@@ -605,7 +605,7 @@ sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
 
 ## Step 9 — Clean Rewrite of Slot B, Activate, and Commit
 
-- **What stops recording:** One trial reboot into slot B (about 30 to 60 seconds). The clean rewrite of both `boot-b` and `root-b` happens while today's system keeps recording at `IOWeight=50`.
+- **What stops recording:** One trial reboot into slot B (about 18 seconds on the first station). The clean rewrite of both `boot-b` and `root-b` happens while today's system keeps recording at `IOWeight=50`.
 - **Expected duration:** 4 to 9 minutes (rewrite + verify + reboot + confirmation).
 - **The way back:** One command (`step9-rollback --apply`), which overwrites `autoboot.txt` in place back to slot A (`boot_partition=3`) and reboots into today's system.
 
@@ -658,7 +658,7 @@ sudo python3 /data/silvasonic-convert/convert.py \
 
 ## Step 10 — First Local Update into Slot A
 
-- **What stops recording:** One A/B update reboot into slot A (about 30 to 60 seconds). Installing via `silvasonic-slot` happens while slot B keeps recording.
+- **What stops recording:** One A/B update reboot into slot A (about 18 seconds on the first station). Installing via `silvasonic-slot` happens while slot B keeps recording.
 - **Expected duration:** 5 to 10 minutes.
 - **The way back:** To return from slot A to slot B (the confirmed A/B image), run `sudo silvasonic-slot rollback` (ADR-0044 §5.6 row 10). Today's legacy system is also **still intact** on partition 1 and partition 2 even after slot A's boot partition (partition 3) is overwritten by the A/B update: run `step10-rollback --apply` to delete `autoboot.txt` on partition 1 so the firmware boots partition 1 directly (today's system).
 
