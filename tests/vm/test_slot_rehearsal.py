@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -48,8 +49,10 @@ from silvasonic.test_utils.station_vm import (
     FIXED_UIDS,
     PreparedSlotRehearsal,
     SlotRehearsalVm,
+    build_ssh_cmd,
     create_case_disk,
     diff_disk_sectors,
+    ensure_ssh_keypair,
     evaluate_case1_guest_report,
     evaluate_case2_persistence,
     evaluate_case3_pruned_set_asides,
@@ -57,6 +60,7 @@ from silvasonic.test_utils.station_vm import (
     inject_root_files,
     mutate_boot_cmdline,
     mutate_root_fstab_remove_bind,
+    parse_accept_station_resources,
     parse_iw_reg_country,
     read_fat_file,
     render_autoboot_txt,
@@ -98,23 +102,17 @@ def _collect_case1_guest_report(vm: SlotRehearsalVm) -> dict[str, Any]:
         "ctrl_path = Path('/sys/fs/cgroup/cgroup.controllers')\n"
         "controllers = ctrl_path.read_text(encoding='utf-8').strip() "
         "if ctrl_path.is_file() else ''\n"
-        "accept_ok = False\n"
-        "accept_detail = 'missing'\n"
+        "accept_stdout = ''\n"
+        "accept_rc = -1\n"
+        "accept_present = False\n"
         "accept_py = Path('/opt/silvasonic/current/deploy/native/accept_station.py')\n"
         "if accept_py.is_file():\n"
+        "    accept_present = True\n"
         "    ar = subprocess.run("
-        "['python3', '-I', str(accept_py), '--json', '--skip-recorder', '--window', '5'], "
+        "['python3', '-I', str(accept_py), '--skip-recorder', '--window', '5'], "
         "capture_output=True, text=True, check=False)\n"
-        "    try:\n"
-        "        adoc = json.loads(ar.stdout)\n"
-        "        res_checks = [c for c in adoc.get('checks', []) if c.get('name') == 'resources']\n"
-        "        if res_checks:\n"
-        "            accept_ok = bool(res_checks[0].get('ok'))\n"
-        "            accept_detail = str(res_checks[0].get('detail', ''))\n"
-        "        else:\n"
-        "            accept_detail = 'no resources check found'\n"
-        "    except Exception as exc:\n"
-        "        accept_detail = f'parse error: {exc}; rc={ar.returncode}'\n"
+        "    accept_stdout = ar.stdout\n"
+        "    accept_rc = ar.returncode\n"
         "accounts = {}\n"
         f"for name in {sorted(fixed_uids)!r}:\n"
         "    try:\n"
@@ -159,8 +157,9 @@ def _collect_case1_guest_report(vm: SlotRehearsalVm) -> dict[str, Any]:
         "    'failed_units': failed_units,\n"
         "    'readonly_fs_journal_lines': ro_lines,\n"
         "    'cgroup_controllers': controllers,\n"
-        "    'accept_resources_ok': accept_ok,\n"
-        "    'accept_resources_detail': accept_detail,\n"
+        "    'accept_present': accept_present,\n"
+        "    'accept_stdout': accept_stdout,\n"
+        "    'accept_rc': accept_rc,\n"
         "    'accounts': accounts,\n"
         "    'groups': groups,\n"
         "    'installer_records_exist': inst_records,\n"
@@ -170,6 +169,17 @@ def _collect_case1_guest_report(vm: SlotRehearsalVm) -> dict[str, Any]:
     )
     res = vm.exec(["python3", "-I", "-B", "-c", probe], timeout=60.0, check=True)
     doc: dict[str, Any] = json.loads(res.stdout.strip())
+    if doc.pop("accept_present", False):
+        acc_ok, acc_detail = parse_accept_station_resources(
+            str(doc.pop("accept_stdout", "")),
+            returncode=int(doc.pop("accept_rc", -1)),
+        )
+    else:
+        doc.pop("accept_stdout", None)
+        doc.pop("accept_rc", None)
+        acc_ok, acc_detail = False, "accept_station.py missing"
+    doc["accept_resources_ok"] = acc_ok
+    doc["accept_resources_detail"] = acc_detail
     return doc
 
 
@@ -219,7 +229,8 @@ def _collect_case2_observations(
     journal_marker: str,
     check_station_ssh: bool = True,
     pinned_host_keys: dict[str, str] | None = None,
-    ssh_key_path: Path | None = None,
+    station_key_path: Path | None = None,
+    old_station_key_path: Path | None = None,
     work_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Read every persistence.tsv item inside the currently booted slot."""
@@ -287,23 +298,60 @@ def _collect_case2_observations(
     obs["wifi_country_effective"] = parse_iw_reg_country(str(obs.pop("iw_reg_get", "")))
     sshd_t_out = str(obs.pop("sshd_t", ""))
     assert evaluate_sshd_effective_policy(sshd_t_out) == [], sshd_t_out
-    # Read the SSH host keys sshd actually presents over TCP (M2, not /data/host/ssh/*.pub).
+    # Read the SSH host keys sshd actually presents over TCP (M2, LV4).
     obs["ssh_served_host_keys"] = scan_vm_ssh_host_keys(vm.vm.ssh_port)
-    if pinned_host_keys is not None and ssh_key_path is not None and work_dir is not None:
+    active_station_key = station_key_path or vm.vm.ssh_key
+    if pinned_host_keys is not None and work_dir is not None:
         obs["ssh_pinned_login_ok"] = verify_pinned_ssh_login(
             port=vm.vm.ssh_port,
-            key_path=ssh_key_path,
+            key_path=active_station_key,
             served_host_keys=pinned_host_keys,
             work_dir=work_dir,
             user="station",
         )
     if check_station_ssh:
-        login_res = vm.exec_as_user("station", ["id", "-un"], check=False)
-        sudo_res = vm.exec_as_user("station", ["sudo", "-n", "id", "-u"], check=False)
+        login_res = subprocess.run(
+            build_ssh_cmd(
+                port=vm.vm.ssh_port,
+                key_path=active_station_key,
+                remote_cmd=["id", "-un"],
+                user="station",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+        sudo_res = subprocess.run(
+            build_ssh_cmd(
+                port=vm.vm.ssh_port,
+                key_path=active_station_key,
+                remote_cmd=["sudo", "-n", "id", "-u"],
+                user="station",
+            ),
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
         obs["station_ssh_login_ok"] = (
             login_res.returncode == 0 and login_res.stdout.strip() == "station"
         )
         obs["station_sudo_ok"] = sudo_res.returncode == 0 and sudo_res.stdout.strip() == "0"
+        if old_station_key_path is not None:
+            old_res = subprocess.run(
+                build_ssh_cmd(
+                    port=vm.vm.ssh_port,
+                    key_path=old_station_key_path,
+                    remote_cmd=["id", "-un"],
+                    user="station",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=False,
+            )
+            obs["old_station_key_refused"] = old_res.returncode != 0
     return obs
 
 
@@ -456,19 +504,30 @@ def test_case_02_persistence_across_slot_switch(
     )
     assert initial_mids["etc"] == initial_mids["data"] == slot_rehearsal.machine_id, initial_mids
 
+    # LV5: confirm slot B's bundle root image holds an empty /etc/machine-id before install.
+    slot_b_pre_mid = subprocess.run(
+        ["debugfs", "-R", "cat /etc/machine-id", str(slot_rehearsal.image_b_same.root_img)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert slot_b_pre_mid == "", (
+        f"slot B pre-install root must have empty machine-id: {slot_b_pre_mid!r}"
+    )
+
     # Snapshot prep defaults before giving every persistent row a non-default value in slot A (M2).
     default_served_keys = scan_vm_ssh_host_keys(vm.vm.ssh_port)
     default_iw_out = vm.exec(["/usr/sbin/iw", "reg", "get"], check=False).stdout
     default_regdom = parse_iw_reg_country(default_iw_out)
     target_country = "GB" if default_regdom == "DE" else "DE"
-    non_default_machine_id = (
-        "fedcba9876543210fedcba9876543210"
-        if slot_rehearsal.machine_id != "fedcba9876543210fedcba9876543210"
-        else "abcdef0123456789abcdef0123456789"
-    )
+
+    # Review 3 L1: rotate the operator `station` login key in slot A (leaving root's key intact).
+    rotated_station_priv, rotated_station_pub = ensure_ssh_keypair(tmp_path / "case2-station-ssh")
+    rotated_pub_line = rotated_station_pub.read_text(encoding="utf-8").strip()
 
     # Seed distinct non-default values in slot A for every row of persistence.tsv, including
-    # freshly generated SSH host keys, a non-default machine-id, and an active Wi-Fi country.
+    # freshly generated SSH host keys, a rotated station login key, and an active Wi-Fi country.
+    # machine-id stays at the seeded prep id (LV5: slot A keeps its seeded /etc/machine-id).
     seed_script = (
         "set -eu\n"
         "printf 'data-a\\n' > /var/lib/silvasonic/case2-data-marker\n"
@@ -488,8 +547,8 @@ def test_case_02_persistence_across_slot_switch(
         '  chmod 0644 "/data/host/ssh/ssh_host_${algo}_key.pub"\n'
         "done\n"
         "systemctl restart ssh.service\n"
-        f"printf '{non_default_machine_id}\\n' > /data/host/machine-id\n"
-        "chmod 0444 /data/host/machine-id\n"
+        f"printf '%s\\n' {shlex.quote(rotated_pub_line)} > /data/host/ssh/authorized_keys/station\n"
+        "chmod 0644 /data/host/ssh/authorized_keys/station\n"
         "printf 'home-a\\n' > /home/station/case2-home-marker\n"
         "chown 1000:1000 /home/station/case2-home-marker\n"
         "printf 'silvasonic-case2\\n' > /data/host/hostname\n"
@@ -502,10 +561,16 @@ def test_case_02_persistence_across_slot_switch(
         "sync\n"
     )
     vm.exec(["sh", "-c", seed_script], check=True)
-    obs_a = _collect_case2_observations(vm, journal_marker=journal_marker)
+    obs_a = _collect_case2_observations(
+        vm,
+        journal_marker=journal_marker,
+        station_key_path=rotated_station_priv,
+        old_station_key_path=slot_rehearsal.ssh_private_key,
+    )
+    # hostname is applied on boot by silvasonic-hostname.service; machine_id is read directly in A.
     obs_a["hostname"] = "silvasonic-case2"
-    obs_a["machine_id"] = non_default_machine_id
-    obs_a["default_machine_id"] = slot_rehearsal.machine_id
+    obs_a["expected_machine_id"] = slot_rehearsal.machine_id
+    obs_a["slot_b_preinstall_machine_id"] = slot_b_pre_mid
     obs_a["ssh_default_host_keys"] = default_served_keys
     obs_a["wifi_country_default"] = default_regdom
 
@@ -526,7 +591,8 @@ def test_case_02_persistence_across_slot_switch(
         vm,
         journal_marker=journal_marker,
         pinned_host_keys=obs_a["ssh_served_host_keys"],
-        ssh_key_path=slot_rehearsal.ssh_private_key,
+        station_key_path=rotated_station_priv,
+        old_station_key_path=slot_rehearsal.ssh_private_key,
         work_dir=tmp_path,
     )
     assert evaluate_case2_persistence(obs_a, obs_b, persistence_path=_PERSISTENCE_TSV) == [], (
@@ -545,11 +611,12 @@ def test_case_02_persistence_across_slot_switch(
         journal_marker=journal_marker,
         check_station_ssh=False,
         pinned_host_keys=obs_a["ssh_served_host_keys"],
-        ssh_key_path=slot_rehearsal.ssh_private_key,
+        station_key_path=rotated_station_priv,
         work_dir=tmp_path,
     )
     obs_ctrl["station_ssh_login_ok"] = True
     obs_ctrl["station_sudo_ok"] = True
+    obs_ctrl["old_station_key_refused"] = True
     ctrl_findings = evaluate_case2_persistence(obs_a, obs_ctrl, persistence_path=_PERSISTENCE_TSV)
     assert any("/var/lib/caddy" in m for m in ctrl_findings), ctrl_findings
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
@@ -900,19 +967,18 @@ def test_case_08_autoboot_guard_and_single_sector_commit(
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
 
 
-# ── Case 13 (R8, R9, R12) ────────────────────────────────────────────────────
+# ── Case 13 (R8, R9, R12, LV6, LV7, LV9, LV10, Review 3 M2) ──────────────────
 
 
-@pytest.mark.timeout(540)
-def test_case_13_rollback_and_schema_guard(
+@pytest.mark.timeout(480)
+def test_case_13a_rollback_same_schema(
     slot_rehearsal: PreparedSlotRehearsal,
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
-    """Case 13 (R8): same-schema rollback (pass & byte-identical fail), refusals, and control."""
-    # Part 1: same schema head — confirmed rollback, then failing rollback with byte-identical DB.
+    """Case 13a (R8): same-schema rollback confirmed, then failed (Recorder fault), DB intact."""
     disk1 = create_case_disk(slot_rehearsal.base_disk, tmp_path / "c13-same.raw", writable_raw=True)
-    vm1 = open_rehearsal_vm(disk1, case_name="case13-same-schema")
+    vm1 = open_rehearsal_vm(disk1, case_name="case13a-same-schema")
     vm1.start(boot_timeout=180.0, wait_systemd=True)
     vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
 
@@ -938,13 +1004,15 @@ def test_case_13_rollback_and_schema_guard(
     vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
     vm1.shutdown(timeout=60.0)
 
-    # Sentence 1b: fault slot A's migrate unit so no DB client writes and confirm immediately fails.
+    # Sentence 1b (Review 3 M2, LV10): fault slot A's Recorder (120 s Check 1) rather than migrate
+    # so migrate + station services start normally while Check 1 triggers fallback without waiting
+    # for the 600 s deadline.
     inject_root_files(
         disk1,
         "root-a",
         files={
-            "/etc/systemd/system/silvasonic-database-migrate.service.d/99-fail.conf": (
-                b"[Service]\nExecStart=\nExecStart=/bin/false\n"
+            "/etc/systemd/system/silvasonic-recorder@.service.d/99-fail.conf": (
+                b"[Service]\nRestart=no\nExecStart=\nExecStart=/bin/false\n"
             )
         },
     )
@@ -953,15 +1021,16 @@ def test_case_13_rollback_and_schema_guard(
     vm1.slot_cmd("rollback", timeout=180.0, check=True)
     assert vm1.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
 
-    # Snapshot DB + WAL + SHM bytes on disk right before the failing rollback trial boots (L2).
+    # Snapshot main DB + WAL bytes on disk right before the failing rollback trial boots (LV6).
     db_before_trial = snapshot_sqlite_files(disk1)
 
     plan_fail_a = vm1.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
     assert (plan_fail_a.partition_index, plan_fail_a.tryboot) == (3, True)
-    rec_fb = vm1.wait_for_exit(timeout=180.0)
+    rec_fb = vm1.wait_for_exit(timeout=240.0)
     assert rec_fb.exit_kind == "guest_reset", rec_fb
 
-    # Main DB, -wal, and -shm on disk must be byte-for-byte identical after failed rollback trial.
+    # Main DB and -wal on disk must be byte-for-byte identical after failed rollback trial (-shm
+    # is excluded as a cache rebuilt on open, LV6).
     db_after_trial = snapshot_sqlite_files(disk1)
     assert db_after_trial == db_before_trial
 
@@ -970,13 +1039,19 @@ def test_case_13_rollback_and_schema_guard(
     assert (plan_back_b.partition_index, plan_back_b.tryboot) == (4, False)
     assert vm1.slot_status()["confirmed_slot"] == "b"
     vm1.wait_for_recorder_segment_after_boot(timeout=120.0)
-    vm1.shutdown(timeout=60.0)
 
-    # Part 2: higher schema head on slot B -> refusal on lower schema head & legacy A + control.
+
+@pytest.mark.timeout(480)
+def test_case_13b_rollback_schema_guard_and_control(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case 13b (R8): lower-schema & legacy rollback refusals plus refusal-bypassed control."""
     disk2 = create_case_disk(
         slot_rehearsal.base_disk, tmp_path / "c13-schema.raw", writable_raw=True
     )
-    vm2 = open_rehearsal_vm(disk2, case_name="case13-schema-refusal")
+    vm2 = open_rehearsal_vm(disk2, case_name="case13b-schema-refusal")
     vm2.start(boot_timeout=180.0, wait_systemd=True)
     vm2.wait_for_recorder_segment_after_boot(timeout=120.0)
 
@@ -1030,9 +1105,9 @@ def test_case_13_rollback_and_schema_guard(
         check=True,
     )
 
-    # Control: refusal taken out, marked row written before rollback, fault in slot A acceptance ->
-    # slot A's recover unit restores the pre-migration backup, slot A fails, slot B boots and
-    # migrates the restored backup forward -> the marked row is GONE from the live database!
+    # Control: refusal taken out, marked row written before rollback, fault slot A's Recorder
+    # (120 s Check 1, LV7/LV10) -> slot A's recover unit restores the pre-migration backup,
+    # Check 1 fails, slot B boots and migrates the restored backup forward -> marked row is GONE!
     vm2.exec(
         [
             "runuser",
@@ -1058,13 +1133,13 @@ def test_case_13_rollback_and_schema_guard(
     assert _read_db_info(vm2)["rollback_marker"] is not None
     vm2.shutdown(timeout=60.0)
 
-    # Fault slot A's API (after silvasonic-database-recover.service has already restored the DB).
+    # Fault slot A's Recorder (runs Check 1 120 s fallback after recover restores the DB, LV10).
     inject_root_files(
         disk2,
         "root-a",
         files={
-            "/etc/systemd/system/silvasonic-api.service.d/99-fail.conf": (
-                b"[Service]\nExecStart=\nExecStart=/bin/false\n"
+            "/etc/systemd/system/silvasonic-recorder@.service.d/99-fail.conf": (
+                b"[Service]\nRestart=no\nExecStart=\nExecStart=/bin/false\n"
             )
         },
     )
@@ -1093,7 +1168,7 @@ def test_case_13_rollback_and_schema_guard(
     vm2.exec(["python3", "-I", "-B", "-c", bypass_py], timeout=60.0, check=False)
     assert vm2.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
 
-    # Trial A boots, restores pre-migration DB, fails API health, and reboots back to B.
+    # Trial A boots, restores pre-migration DB, fails Check 1 (Recorder, 120 s), reboots to B.
     plan_ctrl_a = vm2.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
     assert (plan_ctrl_a.partition_index, plan_ctrl_a.tryboot) == (3, True)
     assert vm2.wait_for_exit(timeout=240.0).exit_kind == "guest_reset"

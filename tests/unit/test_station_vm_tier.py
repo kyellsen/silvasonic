@@ -389,7 +389,8 @@ class TestVmSuiteWiring:
             "test_case_03_signed_local_update_and_schema_migration",
             "test_case_07_signature_and_tamper_refusal",
             "test_case_08_autoboot_guard_and_single_sector_commit",
-            "test_case_13_rollback_and_schema_guard",
+            "test_case_13a_rollback_same_schema",
+            "test_case_13b_rollback_schema_guard_and_control",
         }
         for fn in test_funcs:
             decs = [ast.unparse(d) for d in fn.decorator_list]
