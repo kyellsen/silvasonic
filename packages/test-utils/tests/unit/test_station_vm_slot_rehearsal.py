@@ -695,6 +695,7 @@ class TestNegativeBundlesAndEvaluators:
             "ssh_pinned_login_ok": True,
             "station_ssh_login_ok": True,
             "station_sudo_ok": True,
+            "old_station_key_refused": True,
             "journal_boot_ids": ["boot-id-slot-a", "boot-id-slot-b"],
             "journal_marker_found": True,
             "swap_has_file_in_slot": False,
@@ -836,6 +837,7 @@ class TestNegativeBundlesAndEvaluators:
             "ssh_pinned_login_ok": True,
             "station_ssh_login_ok": True,
             "station_sudo_ok": True,
+            "old_station_key_refused": True,
             "journal_boot_ids": ["boot-id-slot-a", "boot-id-slot-b"],
             "journal_marker_found": True,
             "swap_has_file_in_slot": False,
@@ -920,7 +922,7 @@ class TestNegativeBundlesAndEvaluators:
         snap_before = snapshot_sqlite_files(disk)
         assert snap_before["silvasonic.db"] == b"MAIN_DB_BYTES"
         assert snap_before["silvasonic.db-wal"] is None
-        assert snap_before["silvasonic.db-shm"] is None
+        assert "silvasonic.db-shm" not in snap_before
 
         # A WAL-only write leaves silvasonic.db identical but MUST change the snapshot.
         inject_root_files(

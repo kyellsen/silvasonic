@@ -1383,13 +1383,105 @@ def snapshot_sqlite_files(
     partition: int | str = "data",
     db_rel_path: str = "/silvasonic/database/silvasonic.db",
 ) -> dict[str, bytes | None]:
-    """Snapshot the main SQLite database plus ``-wal`` and ``-shm`` sidecars (L2)."""
+    """Snapshot the main SQLite database plus ``-wal`` sidecar (L2, LV6).
+
+    Excludes ``-shm``, which is a shared-memory WAL index cache rebuilt by the
+    first opener after every reboot.
+    """
     base_name = Path(db_rel_path).name
     return {
         base_name: read_ext4_file_optional(disk_path, partition, db_rel_path),
         f"{base_name}-wal": read_ext4_file_optional(disk_path, partition, f"{db_rel_path}-wal"),
-        f"{base_name}-shm": read_ext4_file_optional(disk_path, partition, f"{db_rel_path}-shm"),
     }
+
+
+def parse_accept_station_resources(stdout: str, *, returncode: int) -> tuple[bool, str]:
+    """Parse ``accept_station.py`` JSON output for the ``resources`` check (LV3).
+
+    ``accept_station.py`` emits JSON unconditionally (no ``--json`` flag) and
+    reports check problems under ``issues``, or top-level ``error`` with an
+    empty ``checks`` list on usage/runtime errors.
+    """
+    try:
+        doc = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        return False, f"parse error: {exc}; rc={returncode}"
+    if not isinstance(doc, Mapping):
+        return False, f"unexpected accept_station JSON type (rc={returncode})"
+    err = doc.get("error")
+    if err:
+        return False, f"accept_station error (rc={returncode}): {err}"
+    checks = doc.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False, f"accept_station returned empty checks list (rc={returncode})"
+    res_checks = [c for c in checks if isinstance(c, Mapping) and c.get("name") == "resources"]
+    if not res_checks:
+        return False, f"accept_station output missing 'resources' check (rc={returncode})"
+    entry = res_checks[0]
+    ok = bool(entry.get("ok"))
+    raw_issues = entry.get("issues")
+    if isinstance(raw_issues, list):
+        detail = "; ".join(str(item) for item in raw_issues if str(item))
+    elif raw_issues:
+        detail = str(raw_issues)
+    else:
+        detail = ""
+    return ok, detail
+
+
+#: Algorithms every Silvasonic station ``sshd`` serves from ``/data/host/ssh/`` (LV4).
+REQUIRED_SSH_HOST_KEY_TYPES: tuple[str, ...] = ("ssh-rsa", "ecdsa-sha2-nistp256", "ssh-ed25519")
+
+
+def _missing_ssh_host_key_types(keys: Mapping[str, str]) -> list[str]:
+    missing: list[str] = []
+    if "ssh-rsa" not in keys:
+        missing.append("ssh-rsa")
+    if not any(k.startswith("ecdsa-sha2-") for k in keys):
+        missing.append("ecdsa-sha2-nistp256")
+    if "ssh-ed25519" not in keys:
+        missing.append("ssh-ed25519")
+    return missing
+
+
+def scan_vm_ssh_host_keys(
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    timeout: float = 60.0,
+    attempts: int = 3,
+    retry_delay_s: float = 1.0,
+) -> dict[str, str]:
+    """Read all three SSH host public keys served by ``sshd`` over TCP via ``ssh-keyscan`` (LV4).
+
+    Demands ``rsa``, ``ecdsa``, and ``ed25519`` with retries under host load; an
+    incomplete scan raises :class:`VmError` (rig error), never a partial dict.
+    """
+    keyscan = _require_tool("ssh-keyscan")
+    keys: dict[str, str] = {}
+    last_missing: list[str] = list(REQUIRED_SSH_HOST_KEY_TYPES)
+    for attempt in range(max(1, attempts)):
+        proc = _run_tool(
+            [keyscan, "-T", "30", "-t", "rsa,ecdsa,ed25519", "-p", str(port), host],
+            timeout=timeout,
+            context=f"ssh-keyscan {host}:{port} (attempt {attempt + 1})",
+        )
+        for raw in proc.stdout.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) >= 3:
+                keys[parts[1]] = f"{parts[1]} {parts[2]}"
+        last_missing = _missing_ssh_host_key_types(keys)
+        if not last_missing:
+            return keys
+        if attempt + 1 < max(1, attempts):
+            time.sleep(retry_delay_s)
+    raise VmError(
+        f"incomplete ssh-keyscan from {host}:{port} after {max(1, attempts)} attempts: "
+        f"missing {', '.join(last_missing)} (got {sorted(keys.keys())})"
+    )
 
 
 def parse_iw_reg_country(iw_output: str) -> str | None:
@@ -1410,32 +1502,6 @@ def parse_iw_reg_country(iw_output: str) -> str | None:
             if m is not None:
                 return m.group(1)
     return None
-
-
-def scan_vm_ssh_host_keys(
-    port: int,
-    *,
-    host: str = "127.0.0.1",
-    timeout: float = 15.0,
-) -> dict[str, str]:
-    """Read the SSH host public keys actually served by ``sshd`` over TCP via ``ssh-keyscan``."""
-    keyscan = _require_tool("ssh-keyscan")
-    proc = _run_tool(
-        [keyscan, "-T", "5", "-p", str(port), host],
-        timeout=timeout,
-        context=f"ssh-keyscan {host}:{port}",
-    )
-    keys: dict[str, str] = {}
-    for raw in proc.stdout.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) >= 3:
-            keys[parts[1]] = f"{parts[1]} {parts[2]}"
-    if not keys:
-        raise VmError(f"ssh-keyscan returned no host keys from {host}:{port}")
-    return keys
 
 
 def verify_pinned_ssh_login(
@@ -1774,6 +1840,11 @@ def evaluate_case2_persistence(
                 findings.append("SSH login as operator user 'station' failed in slot B")
             if slot_b.get("station_sudo_ok") is not True:
                 findings.append("passwordless sudo for user 'station' failed in slot B")
+            if slot_b.get("old_station_key_refused") is not True:
+                findings.append(
+                    "old prep SSH login key for 'station' was not refused in slot B "
+                    "(or rotation not verified)"
+                )
         elif key == ("bind", "host/home", "/home"):
             if slot_a.get("home_marker") != slot_b.get("home_marker") or not slot_b.get(
                 "home_marker"
@@ -1796,17 +1867,33 @@ def evaluate_case2_persistence(
             mid_b = slot_b.get("machine_id")
             if mid_a != mid_b or not mid_b:
                 findings.append(f"machine-id mismatch: A={mid_a!r} B={mid_b!r}")
+            expected_mid = slot_a.get("expected_machine_id")
+            if expected_mid and (mid_a != expected_mid or mid_b != expected_mid):
+                findings.append(
+                    f"machine-id does not match seeded prep id {expected_mid!r}: "
+                    f"A={mid_a!r} B={mid_b!r}"
+                )
+            preinstall_b = slot_a.get("slot_b_preinstall_machine_id")
+            if preinstall_b is not None and str(preinstall_b).strip() != "":
+                findings.append(
+                    f"slot B pre-install bundle image already held a machine-id: {preinstall_b!r}"
+                )
             default_mid = slot_a.get("default_machine_id")
             if default_mid and mid_b == default_mid:
                 findings.append(
                     f"machine-id in slot B still equals the prep default {default_mid!r}"
                 )
         elif key == ("bind", "host/journal", "/var/log/journal"):
-            boots_b = list(slot_b.get("journal_boot_ids", ()))
-            boot_a = slot_a.get("boot_id")
-            if not boot_a or boot_a not in boots_b:
+            boots_b_norm = [
+                str(b).strip().replace("-", "").lower()
+                for b in slot_b.get("journal_boot_ids", ())
+                if str(b).strip()
+            ]
+            boot_a_norm = str(slot_a.get("boot_id") or "").strip().replace("-", "").lower()
+            if not boot_a_norm or boot_a_norm not in boots_b_norm:
                 findings.append(
-                    f"slot B journal does not contain slot A boot_id {boot_a!r}: {boots_b!r}"
+                    f"slot B journal does not contain slot A boot_id "
+                    f"{slot_a.get('boot_id')!r}: {list(slot_b.get('journal_boot_ids', ()))!r}"
                 )
             if slot_b.get("journal_marker_found") is not True:
                 findings.append("slot A journal marker not visible in slot B journal")
@@ -2593,6 +2680,7 @@ __all__ = [
     "FIXED_GIDS",
     "FIXED_UIDS",
     "KNOWN_PERSISTENCE_ROWS",
+    "REQUIRED_SSH_HOST_KEY_TYPES",
     "VM_SLOT_MAX_PARALLEL_GUESTS",
     "VM_SLOT_RAM_MIB",
     "VM_SLOT_REHEARSAL_DIR_ENV",
@@ -2621,6 +2709,7 @@ __all__ = [
     "make_unsigned_slot_bundle",
     "mutate_boot_cmdline",
     "mutate_root_fstab_remove_bind",
+    "parse_accept_station_resources",
     "parse_iw_reg_country",
     "prepare_slot_rehearsal",
     "prepare_vm_slot_image",
