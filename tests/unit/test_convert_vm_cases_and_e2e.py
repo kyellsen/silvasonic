@@ -45,18 +45,6 @@ class _FakeVMHarness:
             return 3, "", "ERROR: refusing to write: dead-man timer is still active"
         if "step5-rollback" in joined and self.fault == "sector0_withheld":
             return 3, "", "ERROR: saved sector 0 file is missing"
-        if "step6" in joined and "autoboot" in joined and self.fault == "autoboot_before_p3_proof":
-            return 3, "", "ERROR: expected partition 3 in device tree after test-boot"
-        if "step7" in joined and self.fault == "foreign_bundle_sig":
-            return 3, "", "ERROR: bundle signature verification failed"
-        if "step8" in joined and "held" in joined and self.fault == "out_of_order_trial":
-            return 3, "", "ERROR: prerequisite trial 'plain' has status 'not run'"
-        if "step9" in joined and "confirm" in joined and self.fault == "confirm_on_wrong_slot":
-            return 3, "", "ERROR: step 9 confirm expects partition 4 (slot B), found partition 3"
-        if "step10" in joined and "post" in joined and self.fault == "post_before_slot_a_confirmed":
-            return 3, "", "ERROR: step 10 post-check expects confirmed slot A (partition 3)"
-        if "step11" in joined and "--keep" in joined and self.fault == "unknown_keep_path":
-            return 3, "", "ERROR: --keep path does not match any file under /data/silvasonic"
         if "findmnt" in joined and self.fault == "root_busy":
             return 0, "/ /dev/vda2 ext4 rw", ""
         if "findmnt" in joined:

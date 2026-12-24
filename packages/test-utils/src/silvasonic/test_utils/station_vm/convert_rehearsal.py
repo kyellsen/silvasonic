@@ -1524,17 +1524,21 @@ _REHEARSAL_STEPS_6_TO_12: tuple[RehearsalStepSpec, ...] = (
     RehearsalStepSpec(
         9,
         "step9_clean_rewrite_and_commit",
-        "step9_fault_missing_bundle",
+        "step9_fault_confirm_on_slot_a",
         rehearse_step9,
         fault_step9,
     ),
     RehearsalStepSpec(
-        10, "step10_first_local_update", "step10_fault_missing_state", rehearse_step10, fault_step10
+        10,
+        "step10_first_local_update",
+        "step10_fault_post_before_slot_a",
+        rehearse_step10,
+        fault_step10,
     ),
     RehearsalStepSpec(
         11,
         "step11_atomic_retire_and_rollback",
-        "step11_fault_precondition",
+        "step11_fault_unknown_keep_path",
         rehearse_step11,
         fault_step11,
     ),
