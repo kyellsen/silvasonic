@@ -348,3 +348,72 @@ gateway_login = "bench-gw"
                 text = p.read_text(encoding="utf-8", errors="replace")
                 for secret in all_canaries:
                     assert secret not in text
+
+        # Verify no leftover staging directories remain in /dev/shm for our PID.
+        leftovers = list(Path("/dev/shm").glob(f"silvasonic-provision-{os.getpid()}-*"))
+        assert leftovers == []
+
+    def test_operator_secret_store_env_vars_preserved_while_silvasonic_secrets_stripped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F9: keep operator store env vars (pass, vault, op) while stripping tool secrets."""
+        from _provision import secrets as prov_secrets
+
+        redactor = prov_secrets.SecretRedactor()
+        redactor.register(CANARY_WIFI_PSK)
+        monkeypatch.setenv("PASSWORD_STORE_DIR", "/home/op/.password-store")
+        monkeypatch.setenv("VAULT_TOKEN", "operator-vault-session")
+        monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "operator-op-session")
+        monkeypatch.setenv("BW_SESSION", "operator-bw-session")
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/run/agent")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", CANARY_FLEET_TOKEN)
+        monkeypatch.setenv("SILVASONIC_WIFI_PSK", CANARY_WIFI_PSK)
+        monkeypatch.setenv("ARBITRARY_VAR_WITH_OUR_SECRET", CANARY_WIFI_PSK)
+
+        clean = prov_secrets.sanitized_child_env(None, redactor=redactor)
+        assert clean["PASSWORD_STORE_DIR"] == "/home/op/.password-store"
+        assert clean["VAULT_TOKEN"] == "operator-vault-session"
+        assert clean["OP_SERVICE_ACCOUNT_TOKEN"] == "operator-op-session"
+        assert clean["BW_SESSION"] == "operator-bw-session"
+        assert clean["SSH_AUTH_SOCK"] == "/run/agent"
+        assert "SILVASONIC_FLEET_TOKEN" not in clean
+        assert "SILVASONIC_WIFI_PSK" not in clean
+        assert "ARBITRARY_VAR_WITH_OUR_SECRET" not in clean
+
+    def test_secret_resolver_reads_operator_env_var_and_cli_override(
+        self, tmp_path: Path
+    ) -> None:
+        """F10: operator can configure the secret helper via SILVASONIC_PROVISION_SECRET_CMD or CLI."""
+        from _provision import secrets as prov_secrets
+
+        record = tmp_path / "env_helper.json"
+        helper = _make_secret_helper(tmp_path / "helper.py", record_file=record)
+        redactor = prov_secrets.SecretRedactor()
+
+        resolver = prov_secrets.SecretResolver.from_environment(
+            env={"SILVASONIC_PROVISION_SECRET_CMD": str(helper)},
+            redactor=redactor,
+        )
+        assert resolver.command == (str(helper),)
+        gw = resolver.resolve_gateway_login("bench-gw")
+        assert gw.user == "stationadmin"
+        assert gw.password_hash == CANARY_GW_HASH
+
+        # CLI override takes precedence over environment variable.
+        resolver_cli = prov_secrets.SecretResolver.from_environment(
+            cli_command=f"{helper}",
+            env={"SILVASONIC_PROVISION_SECRET_CMD": "/nonexistent/helper"},
+            redactor=redactor,
+        )
+        assert resolver_cli.command == (str(helper),)
+
+        # Empty/unset falls back to interactive prompt mode (command=None).
+        resolver_none = prov_secrets.SecretResolver.from_environment(env={}, redactor=redactor)
+        assert resolver_none.command is None
+
+        # Secret embedded in command string is refused.
+        with pytest.raises(prov_secrets.SecretLeakError):
+            prov_secrets.SecretResolver.from_environment(
+                env={"SILVASONIC_PROVISION_SECRET_CMD": f"{helper} {CANARY_FLEET_TOKEN}"},
+                redactor=redactor,
+            )
