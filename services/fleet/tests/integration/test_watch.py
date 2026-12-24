@@ -1124,8 +1124,6 @@ class TestAlertDamping:
         assert resolves == []
         assert await _count(sessions, models.Alert) == 1
 
-    # 22 s alone on a fast workstation: a simulated day of reports.
-    @pytest.mark.timeout(120)
     async def test_flapping_critical_alert_for_a_simulated_day_stays_within_bounds(
         self,
         settings: FleetServerSettings,
