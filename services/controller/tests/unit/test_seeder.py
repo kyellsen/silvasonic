@@ -290,6 +290,90 @@ class TestConfigSeeder:
         assert existing.value == {"name": "Garten", "id": _STATION_ID}
         session.add.assert_not_called()
 
+    async def test_station_id_loaded_from_identity_file_and_kept_across_db_recreate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ADR-0056 §2.6 / R2: ConfigSeeder takes /etc/silvasonic/station-id on fresh DB."""
+        yml = _make_defaults_yml(tmp_path)
+        file_id = "01941234-abcd-7ef0-8000-112233445566"
+        id_file = tmp_path / "station-id"
+        id_file.write_text(f"{file_id}\n", encoding="utf-8")
+        monkeypatch.setenv("SILVASONIC_STATION_ID_PATH", str(id_file))
+
+        # First DB creation seeds station.id from the identity file without generating a UUID.
+        session1 = _uuid_session()
+        session1.get = AsyncMock(return_value=None)
+        with patch("silvasonic.controller.seeder.uuid7") as gen1:
+            await ConfigSeeder(defaults_path=yml).seed(session1)
+        added1 = {call[0][0].section: call[0][0].value for call in session1.add.call_args_list}
+        assert added1["station"]["id"] == file_id
+        gen1.assert_not_called()
+
+        # Recreated fresh DB seeds the exact same station.id from the identity file.
+        session2 = _uuid_session()
+        session2.get = AsyncMock(return_value=None)
+        with patch("silvasonic.controller.seeder.uuid7") as gen2:
+            await ConfigSeeder(defaults_path=yml).seed(session2)
+        added2 = {call[0][0].section: call[0][0].value for call in session2.add.call_args_list}
+        assert added2["station"]["id"] == file_id
+        gen2.assert_not_called()
+
+    async def test_station_id_file_never_overwrites_existing_db_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ADR-0056 §2.6: a database that already holds an identifier is never rewritten."""
+        yml = _make_defaults_yml(tmp_path)
+        id_file = tmp_path / "station-id"
+        id_file.write_text("01941234-abcd-7ef0-8000-999999999999\n", encoding="utf-8")
+        monkeypatch.setenv("SILVASONIC_STATION_ID_PATH", str(id_file))
+
+        existing = MagicMock()
+        existing.value = {"id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e5f", "name": "Station"}
+        session = _uuid_session()
+        session.get = AsyncMock(return_value=existing)
+
+        await ConfigSeeder(defaults_path=yml).seed(session)
+        assert existing.value["id"] == "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e5f"
+
+    async def test_station_id_file_used_for_existing_row_without_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Existing station row lacking id takes the identity file's UUID."""
+        yml = _make_defaults_yml(tmp_path)
+        file_id = "01941234-abcd-7ef0-8000-223344556677"
+        id_file = tmp_path / "station-id"
+        id_file.write_text(f"  {file_id}  \n", encoding="utf-8")
+        monkeypatch.setenv("SILVASONIC_STATION_ID_PATH", str(id_file))
+
+        existing = MagicMock()
+        existing.value = {"name": "Station", "id": None}
+        session = _uuid_session()
+        session.get = AsyncMock(return_value=existing)
+
+        with patch("silvasonic.controller.seeder.uuid7") as gen:
+            await ConfigSeeder(defaults_path=yml).seed(session)
+        assert existing.value == {"name": "Station", "id": file_id}
+        gen.assert_not_called()
+
+    async def test_invalid_station_id_file_falls_back_to_generated_uuid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A corrupt station-id file logs a warning and falls back to generating a UUIDv7."""
+        yml = _make_defaults_yml(tmp_path)
+        id_file = tmp_path / "station-id"
+        id_file.write_text("not-a-valid-uuid\n", encoding="utf-8")
+        monkeypatch.setenv("SILVASONIC_STATION_ID_PATH", str(id_file))
+
+        session = _uuid_session()
+        session.get = AsyncMock(return_value=None)
+        with patch(
+            "silvasonic.controller.seeder.uuid7", return_value=uuid.UUID(_STATION_ID)
+        ) as gen:
+            await ConfigSeeder(defaults_path=yml).seed(session)
+        added = {call[0][0].section: call[0][0].value for call in session.add.call_args_list}
+        assert added["station"]["id"] == _STATION_ID
+        gen.assert_called_once()
+
     async def test_seed_skips_existing_values(self, tmp_path: Path) -> None:
         """ConfigSeeder skips keys that already exist in DB."""
         yml = _make_defaults_yml(tmp_path)
