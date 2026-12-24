@@ -1058,7 +1058,7 @@ class TestM1DatabaseAdoptionAndPreflight:
 
 @pytest.mark.unit
 class TestReview1LowFindingsL1ToL4:
-    """Review-1 L1–L4: stale temp sweep, gateway user preservation, non-root owner honesty, L4."""
+    """Review-1 L1-L4: stale temp sweep, gateway user preservation, non-root owner honesty, L4."""
 
     def test_l1_atomic_write_sweeps_stale_dead_pid_temp_files(self, tmp_path: Path) -> None:
         inst = _load_install()

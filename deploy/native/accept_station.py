@@ -1949,6 +1949,7 @@ def _check_host_files(
 
     # 4c. /etc/silvasonic/ holds identity and operator settings only (ADR-0056 §2.1 rule 2 / R3)
     etc_layout_issues: list[str] = []
+    etc_layout_warnings: list[str] = []
     etc_extra_entries: list[str] = []
     etc_dir = root / _ETC_DIR_REL
     if etc_dir.is_dir() and not etc_dir.is_symlink():
@@ -1958,11 +1959,20 @@ def _check_host_files(
             etc_layout_issues.append(f"cannot list {etc_dir}: {exc}")
         else:
             for entry_name in etc_names:
-                if entry_name not in _ETC_ALLOWED_ENTRIES:
-                    etc_extra_entries.append(entry_name)
-                    etc_layout_issues.append(
-                        f"/etc/silvasonic contains non-identity entry {entry_name!r}"
-                    )
+                if entry_name in _ETC_ALLOWED_ENTRIES:
+                    continue
+                if entry_name == "recorder":
+                    rec_path = etc_dir / "recorder"
+                    if rec_path.is_dir() and not rec_path.is_symlink():
+                        etc_layout_warnings.append(
+                            "/etc/silvasonic/recorder/ is a pre-cutover Stage 1 directory; "
+                            "remove it once Stage 1 rollback is no longer needed"
+                        )
+                        continue
+                etc_extra_entries.append(entry_name)
+                etc_layout_issues.append(
+                    f"/etc/silvasonic contains non-identity entry {entry_name!r}"
+                )
     if creds_dir.is_dir() and not creds_dir.is_symlink():
         try:
             cred_names = sorted(os.listdir(creds_dir))
@@ -2015,6 +2025,7 @@ def _check_host_files(
         "name": "host_files",
         "ok": not issues,
         "issues": issues,
+        **({"warnings": etc_layout_warnings} if etc_layout_warnings else {}),
         "station_env": {
             "exists": st_env_stat is not None,
             "mode": f"{stat.S_IMODE(st_env_stat.st_mode):04o}" if st_env_stat is not None else None,

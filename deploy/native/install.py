@@ -3688,6 +3688,57 @@ def _ensure_identity_dir_strict(target: Path, *, mode: int) -> None:
         os.chown(target, 0, 0)
 
 
+def _identity_ownership_status(uid: int, gid: int, *, dry_run: bool) -> tuple[bool, str | None]:
+    """Return ``(applied, warning)`` for setting numeric ``uid:gid`` on identity files (L3)."""
+    if dry_run or os.geteuid() == 0 or (os.geteuid() == uid and os.getegid() == gid):
+        return True, None
+    return (
+        False,
+        f"not running as root: target ownership {uid}:{gid} was not applied; "
+        "re-run as root to set file owners",
+    )
+
+
+def _sweep_stale_identity_temps(directory: Path, target_name: str) -> None:
+    """Remove dead-PID ``.<target_name>.tmp.<pid>.<hex>`` leftovers from killed writes (L1)."""
+    if not directory.is_dir() or directory.is_symlink():
+        return
+    prefix = f".{target_name}.tmp."
+    removed_any = False
+    try:
+        names = os.listdir(directory)
+    except OSError as _exc:
+        return
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        suffix = name[len(prefix) :]
+        parts = suffix.split(".")
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid <= 0 or pid == os.getpid():
+            continue
+        try:
+            os.kill(pid, 0)
+            continue
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        candidate = directory / name
+        try:
+            st = os.lstat(candidate)
+            if stat.S_ISREG(st.st_mode):
+                candidate.unlink()
+                removed_any = True
+        except OSError as _exc:
+            pass
+    if removed_any:
+        with contextlib.suppress(OSError):
+            _fsync_dir(directory)
+
+
 def _atomic_write_identity_bytes(
     dest: Path,
     content: bytes,
@@ -3704,6 +3755,7 @@ def _atomic_write_identity_bytes(
         raise InstallerError(EXIT_PRECONDITION, f"identity path is not a regular file: {dest}")
 
     _ensure_identity_dir_strict(dest.parent, mode=parent_mode)
+    _sweep_stale_identity_temps(dest.parent, dest.name)
 
     if dest.exists():
         try:
@@ -4239,7 +4291,8 @@ def init_identity(
         dry_run=dry_run,
         actions=act,
     )
-    return {
+    ownership_applied, owner_warning = _identity_ownership_status(0, 0, dry_run=dry_run)
+    res_id: dict[str, Any] = {
         "ok": True,
         "command": "init-identity",
         "dry_run": dry_run,
@@ -4251,15 +4304,19 @@ def init_identity(
         "station_id_source": station_id_source,
         "encryption_key_path": str(enc_path),
         "encryption_key_created": enc_created,
+        "ownership_applied": ownership_applied,
         "actions": act,
     }
+    if owner_warning is not None:
+        res_id["warnings"] = [owner_warning]
+    return res_id
 
 
 def set_gateway_login(
     identity_dir: Path,
     *,
     password: str,
-    user: str = _DEFAULT_GATEWAY_USER,
+    user: str | None = None,
     address: str | None = None,
     dry_run: bool = False,
     actions: list[str] | None = None,
@@ -4267,11 +4324,12 @@ def set_gateway_login(
     """Write ``<identity_dir>/gateway.env`` (``0600 root:root``) atomically (R1, R3, R8).
 
     Pure filesystem writer: hashes ``password`` with bcrypt ``$2b$``, runs no
-    ``systemctl`` and performs no workstation account lookup.
+    ``systemctl`` and performs no workstation account lookup. When ``user`` is
+    omitted, preserves any existing ``SILVASONIC_GATEWAY_USER`` before falling
+    back to ``admin``.
     """
     _RUNTIME_SECRETS.add(password)
     act = actions if actions is not None else []
-    validated_user = _validate_gateway_user(user)
     validated_addr = _validate_gateway_address(address) if address is not None else None
     pw_hash = _hash_gateway_password(password)
 
@@ -4283,20 +4341,29 @@ def set_gateway_login(
             EXIT_PRECONDITION, f"gateway.env path is not a regular file: {gw_path}"
         )
 
-    # Preserve existing SILVASONIC_GATEWAY_ADDRESS on password rotation unless overridden.
-    effective_addr = validated_addr
-    if effective_addr is None and gw_path.exists():
+    # Preserve existing SILVASONIC_GATEWAY_USER and SILVASONIC_GATEWAY_ADDRESS on rotation
+    # unless explicitly overridden (L2).
+    existing_user: str | None = None
+    existing_addr: str | None = None
+    if gw_path.exists():
         try:
             for raw_line in gw_path.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                if k.strip() == "SILVASONIC_GATEWAY_ADDRESS" and v.strip():
-                    effective_addr = v.strip().strip("'\"")
-                    break
+                key = k.strip()
+                val = v.strip().strip("'\"")
+                if key == "SILVASONIC_GATEWAY_USER" and val and existing_user is None:
+                    existing_user = val
+                elif key == "SILVASONIC_GATEWAY_ADDRESS" and val and existing_addr is None:
+                    existing_addr = val
         except (OSError, UnicodeDecodeError) as _exc:
             pass
+
+    effective_user_raw = user if user is not None else (existing_user or _DEFAULT_GATEWAY_USER)
+    validated_user = _validate_gateway_user(effective_user_raw)
+    effective_addr = validated_addr if validated_addr is not None else existing_addr
 
     lines = [
         f"SILVASONIC_GATEWAY_USER={validated_user}",
@@ -4306,7 +4373,9 @@ def set_gateway_login(
         lines.append(f"SILVASONIC_GATEWAY_ADDRESS={effective_addr}")
     payload = ("\n".join(lines) + "\n").encode("utf-8")
 
-    act.append(f"write {gw_path} (mode 0600, user={validated_user})")
+    ownership_applied, owner_warning = _identity_ownership_status(0, 0, dry_run=dry_run)
+    owner_note = "" if ownership_applied else "; ownership skipped: not root"
+    act.append(f"write {gw_path} (mode 0600, user={validated_user}{owner_note})")
     changed = True
     if not dry_run:
         changed = _atomic_write_identity_bytes(
@@ -4316,7 +4385,7 @@ def set_gateway_login(
             uid=0,
             gid=0,
         )
-    return {
+    res_gw: dict[str, Any] = {
         "ok": True,
         "command": "set-gateway-login",
         "dry_run": dry_run,
@@ -4326,8 +4395,12 @@ def set_gateway_login(
         "gateway_user": validated_user,
         "gateway_address": effective_addr,
         "service_restarted": False,
+        "ownership_applied": ownership_applied,
         "actions": act,
     }
+    if owner_warning is not None:
+        res_gw["warnings"] = [owner_warning]
+    return res_gw
 
 
 def set_fleet(
@@ -4419,8 +4492,25 @@ def set_fleet(
     env_payload = ("\n".join(env_lines) + "\n").encode("utf-8")
     tok_payload = f"{validated_token}\n".encode("ascii")
 
-    act.append(f"write {tok_path} (mode 0600)")
-    act.append(f"write {env_path} (mode 0640, gid={gid})")
+    tok_ownership_applied, tok_warning = _identity_ownership_status(0, 0, dry_run=dry_run)
+    env_ownership_applied, env_warning = _identity_ownership_status(0, gid, dry_run=dry_run)
+    ownership_applied = tok_ownership_applied and env_ownership_applied
+    fleet_warnings: list[str] = []
+    if env_warning is not None:
+        fleet_warnings.append(env_warning)
+    elif tok_warning is not None:
+        fleet_warnings.append(tok_warning)
+
+    act.append(
+        f"write {tok_path} (mode 0600)"
+        if tok_ownership_applied
+        else f"write {tok_path} (mode 0600, target owner 0:0; ownership skipped: not root)"
+    )
+    act.append(
+        f"write {env_path} (mode 0640, gid={gid})"
+        if env_ownership_applied
+        else f"write {env_path} (mode 0640, target gid={gid}; ownership skipped: not root)"
+    )
     changed = True
     if not dry_run:
         _ensure_identity_dir_strict(identity_dir, mode=0o755)
@@ -4441,7 +4531,7 @@ def set_fleet(
             parent_mode=0o755,
         )
         changed = tok_changed or env_changed
-    return {
+    res_fl: dict[str, Any] = {
         "ok": True,
         "command": "set-fleet",
         "dry_run": dry_run,
@@ -4454,8 +4544,12 @@ def set_fleet(
         "allow_http": allow_http,
         "report_interval_s": report_interval_s,
         "service_restarted": False,
+        "ownership_applied": ownership_applied,
         "actions": act,
     }
+    if fleet_warnings:
+        res_fl["warnings"] = fleet_warnings
+    return res_fl
 
 
 def set_network_helper(
@@ -4479,6 +4573,9 @@ def set_network_helper(
             EXIT_PRECONDITION, f"network-helper marker path is not a regular file: {marker_path}"
         )
 
+    ownership_applied, owner_warning = (
+        _identity_ownership_status(0, 0, dry_run=dry_run) if enabled else (True, None)
+    )
     if enabled:
         content = b"# Enabled by silvasonic install.py set-network-helper\n"
         changed = not marker_path.exists()
@@ -4491,7 +4588,8 @@ def set_network_helper(
                 gid=0,
             )
         if changed:
-            act.append(f"write {marker_path} (mode 0644)")
+            owner_note = "" if ownership_applied else "; ownership skipped: not root"
+            act.append(f"write {marker_path} (mode 0644{owner_note})")
     else:
         changed = marker_path.exists()
         if changed:
@@ -4500,7 +4598,7 @@ def set_network_helper(
                 marker_path.unlink()
                 _fsync_dir(marker_path.parent)
 
-    return {
+    res_nh: dict[str, Any] = {
         "ok": True,
         "command": "set-network-helper",
         "dry_run": dry_run,
@@ -4509,8 +4607,12 @@ def set_network_helper(
         "enabled": enabled,
         "marker_path": str(marker_path),
         "service_action": None,
+        "ownership_applied": ownership_applied,
         "actions": act,
     }
+    if owner_warning is not None:
+        res_nh["warnings"] = [owner_warning]
+    return res_nh
 
 
 def _release_uses_network_helper_marker(
@@ -8710,9 +8812,10 @@ def _execute_rollback(
         legacy_state_location=prev_uses_legacy_records,
     )
 
-    # ADR-0056 §2.6 / R4: when rolling back to a pre-P4 Stage 2 release whose
+    # ADR-0056 §2.6 / R4 & L4: when rolling back to a pre-P4 Stage 2 release whose
     # silvasonic.target does not list silvasonic-network-helper.service in Wants=,
-    # put the legacy enablement link back when the marker is present.
+    # put the legacy enablement link back and remove the marker so that disabling
+    # the helper on the older release stays off on the next update.
     network_helper_link_restored = False
     if prev_is_stage2 and not _release_uses_network_helper_marker(prev_dir):
         nh_marker = root / _NETWORK_HELPER_MARKER_REL
@@ -8720,6 +8823,11 @@ def _execute_rollback(
             network_helper_link_restored = _restore_legacy_network_helper_link(
                 root, dry_run=dry_run, actions=actions
             )
+            if actions is not None:
+                actions.append(f"remove {nh_marker}")
+            if not dry_run:
+                nh_marker.unlink()
+                _fsync_dir(nh_marker.parent)
 
     # (b) Restart the Recorders on previous and check them — Recorder has no DB access (D1, R7).
     # Record any verification failure without skipping steps (c) DB recovery and (d) Stage 2 (M1).
@@ -11227,8 +11335,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gw.add_argument(
         "--user",
-        default=_DEFAULT_GATEWAY_USER,
-        help=f"Gateway Basic-Auth username (default: {_DEFAULT_GATEWAY_USER}).",
+        default=None,
+        help=(
+            "Gateway Basic-Auth username (preserves existing SILVASONIC_GATEWAY_USER on "
+            f"rotation; defaults to {_DEFAULT_GATEWAY_USER} on first write)."
+        ),
     )
     p_gw.add_argument(
         "--address",
