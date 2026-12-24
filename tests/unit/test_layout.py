@@ -193,8 +193,8 @@ class TestR2ComputeLayout:
             table.compute_layout(32 * 10**9, 512)
 
         # Exact boundary: 1 MiB + 512 MiB (bootsel) + 16 GiB (min data) + 25 GiB (slots)
-        # + 1 MiB (backup GPT) = 42498 MiB
-        exact_min_bytes = (1 + 512 + 16 * 1024 + 25 * 1024 + 1) * MIB
+        # + 33 backup GPT sectors (32 entry sectors + 1 backup header sector).
+        exact_min_bytes = (1 + 512 + 16 * 1024 + 25 * 1024) * MIB + 33 * 512
         ok = table.compute_layout(exact_min_bytes, 512)
         assert ok.partition_by_label("data").size_sectors * 512 == 16 * GIB
 
@@ -214,7 +214,7 @@ class TestR2ComputeLayout:
 
     def test_property_many_disk_sizes_never_overlap_or_leave_usable_range(self) -> None:
         rng = random.Random(20261224)
-        exact_min_bytes = (1 + 512 + 16 * 1024 + 25 * 1024 + 1) * MIB
+        exact_min_bytes = (1 + 512 + 16 * 1024 + 25 * 1024) * MIB + 33 * 512
 
         # Deterministic mix: exact boundary, small increments, odd byte counts,
         # 3%-undersized real cards (N-10), up to 16 TiB.

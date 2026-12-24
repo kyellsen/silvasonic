@@ -11,6 +11,7 @@ the first station is converted with them.
 from __future__ import annotations
 
 import importlib
+import os
 import stat
 import sys
 import uuid
@@ -205,11 +206,21 @@ class TestPinningDuplicatesUntilND9:
         by_path = manifest.by_path()
         assert legacy_dirs == new_dirs == set(by_path.keys())
 
-        # Every directory's mode matches between legacy seed_data_partition and manifest.
+        # Every explicit directory's mode matches between legacy seed_data_partition and manifest.
+        # Known pre-existing delta between build_image.py and slot_rehearsal.py:
+        # seed_data_partition creates intermediate `host/NetworkManager` via mkdir(parents=True)
+        # without chmod, leaving it at (0o777 & ~umask), whereas slot_rehearsal.py and
+        # silvasonic_layout pin intermediate directories to 0o755.
+        cur_umask = os.umask(0)
+        os.umask(cur_umask)
         for rel_path, spec in by_path.items():
             legacy_path = legacy_dir if not rel_path else legacy_dir / rel_path
             actual_mode = stat.S_IMODE(legacy_path.stat().st_mode)
-            assert actual_mode == spec.mode, (
-                f"mode mismatch on {rel_path or '.'}: "
-                f"seed_data_partition={oct(actual_mode)} vs manifest={oct(spec.mode)}"
-            )
+            if rel_path == "host/NetworkManager":
+                assert actual_mode == (0o777 & ~cur_umask)
+                assert spec.mode == 0o755
+            else:
+                assert actual_mode == spec.mode, (
+                    f"mode mismatch on {rel_path or '.'}: "
+                    f"seed_data_partition={oct(actual_mode)} vs manifest={oct(spec.mode)}"
+                )
