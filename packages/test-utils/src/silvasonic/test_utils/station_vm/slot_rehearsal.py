@@ -553,17 +553,46 @@ def validate_persistence_table_coverage(persistence_path: Path) -> tuple[Persist
 # ── Ephemeral signing certificate (R2) ────────────────────────────────────────
 
 
+def _cert_has_remaining_validity(cert_path: Path, *, min_remaining_seconds: int) -> bool:
+    """Return True if ``cert_path`` stays valid for at least ``min_remaining_seconds``."""
+    openssl = shutil.which("openssl")
+    if openssl is None or not cert_path.is_file():
+        return False
+    proc = subprocess.run(
+        [
+            openssl,
+            "x509",
+            "-in",
+            str(cert_path),
+            "-noout",
+            "-checkend",
+            str(max(0, min_remaining_seconds)),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
 def ensure_ephemeral_signing_cert(
     key_dir: Path,
     *,
     common_name: str = "Silvasonic VM Slot Test Signer",
     days: int = 30,
+    min_remaining_days: int = 7,
 ) -> SigningKeyPair:
-    """Create (or reuse) a runtime-only RSA-2048 X.509 signing keypair inside ``key_dir``."""
+    """Create (or reuse if still valid) a runtime-only RSA-2048 X.509 signing keypair."""
     key_dir.mkdir(parents=True, exist_ok=True)
     key_path = key_dir / "signing-key.pem"
     cert_path = key_dir / "signing-cert.pem"
-    if key_path.is_file() and cert_path.is_file():
+    min_sec = max(0, min_remaining_days) * 86400
+    if (
+        key_path.is_file()
+        and cert_path.is_file()
+        and _cert_has_remaining_validity(cert_path, min_remaining_seconds=min_sec)
+    ):
         os.chmod(key_path, 0o600)
         return SigningKeyPair(
             key_path=key_path,
@@ -2223,6 +2252,11 @@ def _load_rehearsal_manifest(manifest_path: Path) -> PreparedSlotRehearsal:
         raise VmError(
             "prepared slot rehearsal artifacts missing (run 'just build-vm-slots' first): "
             + ", ".join(missing)
+        )
+    if not _cert_has_remaining_validity(prepared.signing_cert, min_remaining_seconds=0):
+        raise VmError(
+            f"prepared slot rehearsal signing certificate expired: {prepared.signing_cert}. "
+            "Re-run 'just build-vm-slots' to renew the ephemeral certificate and bundles."
         )
     return prepared
 
