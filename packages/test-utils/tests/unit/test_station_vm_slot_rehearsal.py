@@ -1194,3 +1194,209 @@ class TestNegativeBundlesAndEvaluators:
         # Immediate second call reuses the healthy 30-day cert.
         reused = ensure_ephemeral_signing_cert(key_dir)
         assert reused.cert_sha256 == renewed.cert_sha256
+
+    def test_lv3_parse_accept_station_resources_uses_issues_and_flags_errors_or_empty_checks(
+        self,
+    ) -> None:
+        """LV3: accept_station.py has no --json, reports 'issues', and empty checks/errors fail."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import (
+            parse_accept_station_resources,
+        )
+
+        # Healthy accept_station.py document.
+        ok, detail = parse_accept_station_resources(
+            json.dumps({"ok": True, "checks": [{"name": "resources", "ok": True, "issues": []}]}),
+            returncode=0,
+        )
+        assert ok is True
+        assert detail == ""
+
+        # Failing resources check carries issues list, not detail.
+        ok_bad, detail_bad = parse_accept_station_resources(
+            json.dumps(
+                {
+                    "ok": False,
+                    "checks": [
+                        {"name": "resources", "ok": False, "issues": ["cgroup memory disabled"]}
+                    ],
+                }
+            ),
+            returncode=1,
+        )
+        assert ok_bad is False
+        assert "cgroup memory disabled" in detail_bad
+
+        # UsageError document with error + empty checks (like passing removed --json flag).
+        ok_err, detail_err = parse_accept_station_resources(
+            json.dumps({"ok": False, "error": "unrecognized arguments: --json", "checks": []}),
+            returncode=2,
+        )
+        assert ok_err is False
+        assert "unrecognized arguments" in detail_err
+
+        # Empty checks without error still fails loudly.
+        ok_empty, detail_empty = parse_accept_station_resources(
+            json.dumps({"ok": True, "checks": []}),
+            returncode=0,
+        )
+        assert ok_empty is False
+        assert "empty" in detail_empty.lower()
+
+    def test_lv4_scan_vm_ssh_host_keys_demands_all_three_algorithms_and_retries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """LV4: ssh-keyscan retries on partial output and raises VmError if still incomplete."""
+        from silvasonic.test_utils.station_vm import slot_rehearsal as sr
+
+        calls: list[list[str]] = []
+        outputs = iter(
+            [
+                # Attempt 1 misses ssh-ed25519 (under host load).
+                "127.0.0.1 ssh-rsa AAAARSA\n127.0.0.1 ecdsa-sha2-nistp256 AAAAECDSA\n",
+                # Attempt 2 returns all three.
+                (
+                    "127.0.0.1 ssh-rsa AAAARSA\n"
+                    "127.0.0.1 ecdsa-sha2-nistp256 AAAAECDSA\n"
+                    "127.0.0.1 ssh-ed25519 AAAAED25519\n"
+                ),
+            ]
+        )
+
+        def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, next(outputs), "")
+
+        monkeypatch.setattr(sr, "_run_tool", _fake_run)
+        monkeypatch.setattr(sr, "_require_tool", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(sr.time, "sleep", lambda _s: None)
+
+        keys = sr.scan_vm_ssh_host_keys(2222)
+        assert set(keys.keys()) == {"ssh-rsa", "ecdsa-sha2-nistp256", "ssh-ed25519"}
+        assert len(calls) == 2
+        assert "-t" in calls[0] and "rsa,ecdsa,ed25519" in calls[0]
+
+        # If ed25519 never arrives across all retries, raise VmError (never return partial dict).
+        def _always_partial(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "127.0.0.1 ssh-rsa AAAARSA\n127.0.0.1 ecdsa-sha2-nistp256 AAAAECDSA\n",
+                "",
+            )
+
+        monkeypatch.setattr(sr, "_run_tool", _always_partial)
+        with pytest.raises(VmError, match="ssh-ed25519"):
+            sr.scan_vm_ssh_host_keys(2222, attempts=2)
+
+    def test_lv5_lv8_r3_l1_case2_boot_id_formats_preinstall_mid_and_old_login_key_refused(
+        self,
+    ) -> None:
+        """LV5, LV8 & Review 3 L1: dashed/dashless boot_id, empty preinstall mid, old key check."""
+        obs_a: dict[str, Any] = {
+            "station_id": "11111111-2222-3333-4444-555555555555",
+            "data_root_marker": "data-ok",
+            "update_marker": "upd-ok",
+            "wifi_profile": "case2-wifi.nmconnection",
+            "nm_state_marker": "nm-ok",
+            "rfkill_marker": "rf-ok",
+            "wifi_country": "DE",
+            "wifi_country_default": "00",
+            "wifi_country_effective": "DE",
+            "ssh_default_host_keys": {"ssh-ed25519": "ssh-ed25519 AAAADEFAULT"},
+            "ssh_served_host_keys": {"ssh-ed25519": "ssh-ed25519 AAAAROTATED"},
+            "home_marker": "home-ok",
+            "hostname": "silvasonic-case2",
+            "timezone_file": "Europe/Berlin",
+            "expected_machine_id": DEFAULT_MACHINE_ID,
+            "slot_b_preinstall_machine_id": "",
+            "machine_id": DEFAULT_MACHINE_ID,
+            # LV8: /proc/sys/kernel/random/boot_id has dashes.
+            "boot_id": "12345678-9abc-def0-1234-56789abcdef0",
+            "timesync_marker": "ts-ok",
+            "caddy_marker": "caddy-ok",
+            "identity_marker": "id-ok",
+        }
+        obs_b: dict[str, Any] = {
+            **obs_a,
+            "wifi_country_unit_ok": True,
+            "ssh_pinned_login_ok": True,
+            "station_ssh_login_ok": True,
+            "station_sudo_ok": True,
+            "old_station_key_refused": True,
+            # LV8: journalctl --list-boots prints 32 hex without dashes.
+            "journal_boot_ids": ["123456789abcdef0123456789abcdef0", "a" * 32],
+            "journal_marker_found": True,
+            "swap_has_file_in_slot": False,
+        }
+        assert evaluate_case2_persistence(obs_a, obs_b, persistence_path=_PERSISTENCE_TSV) == []
+
+        # LV8 reverse form: dashless boot_id vs dashed journal entry also matches.
+        obs_a_no_dash = {**obs_a, "boot_id": "123456789abcdef0123456789abcdef0"}
+        obs_b_dash = {
+            **obs_b,
+            "journal_boot_ids": ["12345678-9abc-def0-1234-56789abcdef0"],
+        }
+        assert (
+            evaluate_case2_persistence(obs_a_no_dash, obs_b_dash, persistence_path=_PERSISTENCE_TSV)
+            == []
+        )
+
+        # LV5: non-empty pre-install machine-id in slot B's bundle root MUST fail.
+        a_bad_pre = {**obs_a, "slot_b_preinstall_machine_id": DEFAULT_MACHINE_ID}
+        assert any(
+            "pre-install" in m.lower()
+            for m in evaluate_case2_persistence(a_bad_pre, obs_b, persistence_path=_PERSISTENCE_TSV)
+        )
+
+        # Review 3 L1: old prep SSH login key still accepted in Slot B MUST fail.
+        b_old_accepted = {**obs_b, "old_station_key_refused": False}
+        assert any(
+            "old" in m.lower() and "key" in m.lower()
+            for m in evaluate_case2_persistence(
+                obs_a, b_old_accepted, persistence_path=_PERSISTENCE_TSV
+            )
+        )
+
+    def test_lv6_sqlite_snapshot_excludes_shm_cache_and_keeps_db_and_wal(
+        self, tmp_path: Path
+    ) -> None:
+        """LV6: -shm is rebuilt on reboot; snapshot_sqlite_files compares .db and -wal only."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import snapshot_sqlite_files
+
+        compact = SlotDiskLayout(bootsel_mib=4, data_mib=16, boot_mib=4, root_mib=12)
+        _priv, pub = ensure_ssh_keypair(tmp_path / "ssh")
+        boot_a = _make_small_boot_fat(tmp_path / "boot-a.img", kernel_bytes=b"K")
+        root_a = _make_small_root_ext4(tmp_path / "root-a.img")
+        data_img = build_data_partition_image(
+            tmp_path / "data.img",
+            size_mib=compact.data_mib,
+            persistence_path=_PERSISTENCE_TSV,
+            ssh_login_pub=pub,
+            host_keys_dir=tmp_path / "host-keys",
+            slot_a_meta=_meta_for(boot_a, root_a, release="0.9.5+11111111", schema_head=9),
+        )
+        disk = assemble_ab_slot_disk(
+            tmp_path / "disk.raw",
+            boot_a_img=boot_a,
+            root_a_img=root_a,
+            data_img=data_img,
+            layout=compact,
+        )
+        inject_root_files(
+            disk,
+            "data",
+            files={
+                "/silvasonic/database/silvasonic.db": b"MAIN_DB_BYTES",
+                "/silvasonic/database/silvasonic.db-shm": b"SHM_V1",
+            },
+        )
+        snap1 = snapshot_sqlite_files(disk)
+        assert set(snap1.keys()) == {"silvasonic.db", "silvasonic.db-wal"}
+
+        # Changing ONLY -shm does NOT change the snapshot.
+        inject_root_files(
+            disk,
+            "data",
+            files={"/silvasonic/database/silvasonic.db-shm": b"SHM_V2_REBUILT"},
+        )
+        assert snapshot_sqlite_files(disk) == snap1
