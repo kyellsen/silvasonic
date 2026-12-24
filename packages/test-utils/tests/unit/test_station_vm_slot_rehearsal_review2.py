@@ -88,8 +88,8 @@ class _FakeTmpPathFactory:
 
 
 class _FakeInnerVm:
-    def copy_in(self, src: Path, dst: str) -> None:
-        del src, dst
+    def copy_in(self, src: Path, dst: str, *, durable: bool = False) -> None:
+        del src, dst, durable
 
 
 class _FakeRehearsalVm:
@@ -376,9 +376,7 @@ class TestReview2Findings:
     def test_l3_case5_controls_also_cover_mid_migration_after_commit_cut(self) -> None:
         """L3: Case 5 exercises both ADR-0056 controls on migrate.after_commit as well."""
         src = _FAULTS_TEST.read_text(encoding="utf-8")
-        fn = _get_func_node(
-            src, "test_case_05b_adr0056_mid_migration_cut_missing_backup_and_controls"
-        )
+        fn = _get_func_node(src, "test_case_05b_adr0056_mid_migration_cut_and_controls")
         str_consts = {
             n.value
             for n in ast.walk(fn)

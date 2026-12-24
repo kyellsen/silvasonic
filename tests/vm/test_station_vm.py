@@ -273,7 +273,7 @@ def _install_vm_kill_hook(
 def _stage_db_continuity_helper(vm: StationVm) -> str:
     """Copy ``box_db_continuity.py`` into the VM and seed deterministic station rows."""
     dst = "/usr/local/lib/silvasonic-vm/box_db_continuity.py"
-    vm.copy_in(BOX_ASSETS_DIR / "box_db_continuity.py", dst)
+    vm.copy_in(BOX_ASSETS_DIR / "box_db_continuity.py", dst, durable=True)
     vm.exec(["chmod", "0644", dst], check=True)
     res = vm.exec(
         [

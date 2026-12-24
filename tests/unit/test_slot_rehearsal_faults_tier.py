@@ -101,23 +101,39 @@ class TestAb3cStaticContracts:
         switcher_points = load_switcher_write_kill_points(_ROOT)
         guard_points = load_switcher_guard_write_kill_points(_ROOT)
         src = _FAULTS_TEST.read_text(encoding="utf-8")
-        lists = (
-            _extract_dict_or_tuple_literal(src, "CASE4_STEP2_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_STEP3_BOOT_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_STEP3_ROOT_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_STEP4_AND_EARLY_STEP5_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_LATE_STEP5_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_STEPS_6_7_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_STEPS_8_9_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_STEP10_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_GUARD_COMMIT_POINTS"),
-            _extract_dict_or_tuple_literal(src, "CASE4_GUARD_RECOVERY_POINTS"),
+        const_names = (
+            "CASE4_STEP2_POINTS",
+            "CASE4_STEP3_BOOT_POINTS",
+            "CASE4_STEP3_ROOT_POINTS",
+            "CASE4_STEP4_AND_EARLY_STEP5_POINTS",
+            "CASE4_LATE_STEP5_POINTS",
+            "CASE4_STEPS_6_7_POINTS",
+            "CASE4_STEPS_8_9_POINTS",
+            "CASE4_STEP10_POINTS",
+            "CASE4_GUARD_COMMIT_POINTS",
+            "CASE4_GUARD_RECOVERY_POINTS",
         )
         covered: list[str] = []
-        for raw_list in lists:
+        for const_name in const_names:
+            raw_list = _extract_dict_or_tuple_literal(src, const_name)
             assert isinstance(raw_list, (tuple, list))
             assert len(raw_list) <= 5, f"H1: Case 4 group too large ({len(raw_list)} > 5)"
             covered.extend(str(p) for p in raw_list)
+
+        # Review 3 L2: every CASE4_*_POINTS constant must be iterated in a for-loop in a 04* test.
+        tree = ast.parse(src)
+        iterated: set[str] = set()
+        for fn in tree.body:
+            if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_case_04"):
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.For):
+                        for sub in ast.walk(node.iter):
+                            if isinstance(sub, ast.Name) and sub.id in const_names:
+                                iterated.add(sub.id)
+        assert iterated == set(const_names), (
+            f"L2: Case 4 constants never iterated in test_case_04*: "
+            f"{sorted(set(const_names) - iterated)}"
+        )
 
         missing_sw = [p for p in switcher_points if p not in covered]
         assert missing_sw == [], f"Case 4 omits switcher write kill points: {missing_sw}"

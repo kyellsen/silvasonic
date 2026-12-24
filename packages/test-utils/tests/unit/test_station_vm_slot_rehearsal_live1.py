@@ -90,7 +90,7 @@ class TestLive1AndReview3Findings:
     """Red-first reproductions for LX1-LX7 and Review 3 (M1, L2-L4, L7)."""
 
     def test_lx1_stage_tarball_and_durable_copy_in_sync_and_verify_sha256(
-        self, tmp_path: Path
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         """LX1: stage_tarball and durable copy_in fsync file+dir and verify guest SHA-256."""
         from silvasonic.test_utils.station_vm.firmware_vm import FirmwareStationVm
@@ -108,9 +108,16 @@ class TestLive1AndReview3Findings:
                 self._guest_sha = guest_sha
 
             def copy_in(
-                self, local_path: Path, remote_path: str, *, recursive: bool = False
+                self,
+                local_path: Path,
+                remote_path: str,
+                *,
+                recursive: bool = False,
+                durable: bool = False,
             ) -> None:
-                recorded.append(["copy_in", str(local_path), remote_path, str(recursive)])
+                recorded.append(
+                    ["copy_in", str(local_path), remote_path, str(recursive), str(durable)]
+                )
 
             def exec(self, cmd: Any, **kwargs: Any) -> VmCommandResult:
                 del kwargs
@@ -150,15 +157,14 @@ class TestLive1AndReview3Findings:
                 return VmCommandResult(args=tuple(argv), returncode=0, stdout=stdout, stderr="")
 
         fw = _FakeFwVm(expected_sha)
-        # Monkeypatch subprocess.run inside firmware_vm for scp.
         import silvasonic.test_utils.station_vm.firmware_vm as fw_mod
 
-        orig_run = fw_mod.subprocess.run
-        fw_mod.subprocess.run = lambda *a, **kw: subprocess.CompletedProcess([], 0, "", "")
-        try:
-            fw.copy_in(tarball, "/data/update/bundles/update.slot", durable=True)
-        finally:
-            fw_mod.subprocess.run = orig_run
+        monkeypatch.setattr(
+            fw_mod.subprocess,
+            "run",
+            lambda *a, **kw: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        fw.copy_in(tarball, "/data/update/bundles/update.slot", durable=True)
         fw_joined = "\n".join(" ".join(c) for c in fw_recorded)
         assert "fsync" in fw_joined and "sha256" in fw_joined
 
@@ -440,40 +446,38 @@ class TestLive1AndReview3Findings:
         )
 
         e_pre = RecorderSegmentJournalEntry(
-            segment="2026-12-24T09-00-00Z_10s_aaaa1111_00000000.flac",
             run_id="aaaa1111",
             sequence=0,
-            started_at_s=1000.0,
-            duration_s=10.0,
+            started_at="2026-12-24T09:00:00Z",
+            started_at_unix_s=1000.0,
             frames=3840000,
             sample_rate_hz=384000,
-            raw_path="data/raw/2026-12-24/2026-12-24T09-00-00Z_10s_aaaa1111_00000000.flac",
-            clock_synced=True,
+            raw_name="2026-12-24T09-00-00Z_10s_aaaa1111_00000000.flac",
         )
         e_trial = RecorderSegmentJournalEntry(
-            segment="2026-12-24T09-00-25Z_10s_bbbb2222_00000000.flac",
             run_id="bbbb2222",
             sequence=0,
-            started_at_s=1025.0,
-            duration_s=10.0,
+            started_at="2026-12-24T09:00:25Z",
+            started_at_unix_s=1025.0,
             frames=3840000,
             sample_rate_hz=384000,
-            raw_path="data/raw/2026-12-24/2026-12-24T09-00-25Z_10s_bbbb2222_00000000.flac",
-            clock_synced=True,
+            raw_name="2026-12-24T09-00-25Z_10s_bbbb2222_00000000.flac",
         )
         e_post = RecorderSegmentJournalEntry(
-            segment="2026-12-24T09-00-50Z_10s_cccc3333_00000000.flac",
             run_id="cccc3333",
             sequence=0,
-            started_at_s=1050.0,
-            duration_s=10.0,
+            started_at="2026-12-24T09:00:50Z",
+            started_at_unix_s=1050.0,
             frames=3840000,
             sample_rate_hz=384000,
-            raw_path="data/raw/2026-12-24/2026-12-24T09-00-50Z_10s_cccc3333_00000000.flac",
-            clock_synced=True,
+            raw_name="2026-12-24T09-00-50Z_10s_cccc3333_00000000.flac",
         )
-        pre_files = {e_pre.raw_path}
-        post_files = {e_pre.raw_path, e_trial.raw_path, e_post.raw_path}
+        pre_files = {f"/var/lib/silvasonic/recorder/m/data/raw/2026-12-24/{e_pre.raw_name}"}
+        post_files = {
+            f"/var/lib/silvasonic/recorder/m/data/raw/2026-12-24/{e_pre.raw_name}",
+            f"/var/lib/silvasonic/recorder/m/data/raw/2026-12-24/{e_trial.raw_name}",
+            f"/var/lib/silvasonic/recorder/m/data/raw/2026-12-24/{e_post.raw_name}",
+        }
 
         assert (
             evaluate_case5_in_every_case(
@@ -497,7 +501,10 @@ class TestLive1AndReview3Findings:
         # Missing trial file on data must fail!
         assert evaluate_case5_in_every_case(
             pre_files=pre_files,
-            post_files={e_pre.raw_path, e_post.raw_path},
+            post_files={
+                f"/var/lib/silvasonic/recorder/m/data/raw/2026-12-24/{e_pre.raw_name}",
+                f"/var/lib/silvasonic/recorder/m/data/raw/2026-12-24/{e_post.raw_name}",
+            },
             pre_entries=(e_pre,),
             post_entries=(e_pre, e_trial, e_post),
             max_reboot_gap_s=60.0,
@@ -513,7 +520,13 @@ class TestLive1AndReview3Findings:
 
         # Gap exceeding max_reboot_gap_s must fail!
         e_late = RecorderSegmentJournalEntry(
-            **{**e_post.__dict__, "started_at_s": 1200.0},
+            run_id="cccc3333",
+            sequence=0,
+            started_at="2026-12-24T09:03:20Z",
+            started_at_unix_s=1200.0,
+            frames=3840000,
+            sample_rate_hz=384000,
+            raw_name="2026-12-24T09-00-50Z_10s_cccc3333_00000000.flac",
         )
         assert evaluate_case5_in_every_case(
             pre_files=pre_files,

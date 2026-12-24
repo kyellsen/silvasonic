@@ -39,6 +39,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -1226,6 +1227,78 @@ def create_case_disk(
 # ── Host-side rootless fault-injection helpers (controls) ─────────────────────
 
 
+def _ext4_partition_needs_recovery(spec: str) -> bool:
+    """Return True if an ext4 superblock has ``needs_recovery`` or a non-clean state (LX2)."""
+    debugfs = _require_tool("debugfs")
+    proc = _run_tool([debugfs, "-R", "stats", spec], context=f"debugfs stats {spec}")
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("Filesystem features:") and "needs_recovery" in line.split():
+            return True
+        if line.startswith("Filesystem state:"):
+            state = line.split(":", 1)[1].strip()
+            if state != "clean":
+                return True
+    return False
+
+
+def _replay_ext4_partition_journal(
+    disk_path: Path,
+    start_bytes: int,
+    size_bytes: int,
+    work_dir: Path,
+) -> None:
+    """Extract an ext4 partition slice, run ``e2fsck -fy`` (exit 0/1 only), and write back (LX2).
+
+    ``e2fsck`` strips ``?offset=`` when re-opening a filesystem after replaying its journal, so
+    we replay on an extracted slice and copy only modified chunks back into ``disk_path``.
+    """
+    e2fsck = _require_tool("e2fsck")
+    part_img = work_dir / "ext4-replay.img"
+    chunk_size = 1024 * 1024
+    with disk_path.open("rb") as src, part_img.open("wb") as dst:
+        dst.truncate(size_bytes)
+        src.seek(start_bytes)
+        rem = size_bytes
+        pos = 0
+        while rem > 0:
+            buf = src.read(min(chunk_size, rem))
+            if not buf:
+                break
+            if any(buf):
+                dst.seek(pos)
+                dst.write(buf)
+            pos += len(buf)
+            rem -= len(buf)
+
+    proc = subprocess.run(
+        [e2fsck, "-fy", str(part_img)],
+        capture_output=True,
+        text=True,
+        timeout=300.0,
+        check=False,
+    )
+    if proc.returncode not in (0, 1):
+        raise VmError(
+            f"e2fsck -fy on ext4 partition slice (offset={start_bytes}) failed "
+            f"(exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
+        )
+
+    with part_img.open("rb") as src, disk_path.open("r+b") as dst:
+        rem = size_bytes
+        pos = 0
+        while rem > 0:
+            n = min(chunk_size, rem)
+            new_buf = src.read(n)
+            dst.seek(start_bytes + pos)
+            old_buf = dst.read(len(new_buf))
+            if new_buf != old_buf:
+                dst.seek(start_bytes + pos)
+                dst.write(new_buf)
+            pos += len(new_buf)
+            rem -= len(new_buf)
+
+
 def inject_root_files(
     disk_path: Path,
     partition: int | str,
@@ -1235,13 +1308,20 @@ def inject_root_files(
     symlinks: Sequence[tuple[str, str]] = (),
     removals: Sequence[str] = (),
 ) -> None:
-    """Mutate files/symlinks inside an ext4 partition of a raw disk image without root."""
+    """Mutate files/symlinks inside an ext4 partition of a raw disk image without root (LX2).
+
+    Replays any dirty ext4 journal via ``e2fsck -fy`` before writing (accepting exit 0/1 only)
+    and verifies every written file and removal by reading back from the image.
+    """
     table = read_partition_table(disk_path)
     entry = table.find_partition(partition)
     spec = f"{disk_path}?offset={entry.start_bytes}"
 
     with tempfile.TemporaryDirectory(dir=disk_path.parent, prefix=".inject-") as td:
         td_path = Path(td)
+        if _ext4_partition_needs_recovery(spec):
+            _replay_ext4_partition_journal(disk_path, entry.start_bytes, entry.size_bytes, td_path)
+
         parent_dirs: list[str] = []
         for guest_path in files or {}:
             norm = guest_path if guest_path.startswith("/") else f"/{guest_path}"
@@ -1284,6 +1364,22 @@ def inject_root_files(
 
         if cmds:
             _run_debugfs_script(spec, cmds, ignore_mkdir_exists=False)
+
+        for guest_path, expected in sorted((files or {}).items()):
+            norm = guest_path if guest_path.startswith("/") else f"/{guest_path}"
+            actual = read_ext4_file(disk_path, partition, norm)
+            if actual != expected:
+                raise VmError(
+                    f"inject_root_files read-back mismatch for {norm} on {partition}: "
+                    f"expected {len(expected)} bytes, got {len(actual)} bytes"
+                )
+        for rem in removals:
+            norm = rem if rem.startswith("/") else f"/{rem}"
+            if read_ext4_file_optional(disk_path, partition, norm) is not None:
+                raise VmError(
+                    f"inject_root_files removal verification failed: {norm} still exists "
+                    f"on {partition}"
+                )
 
 
 def mutate_root_fstab_remove_bind(
@@ -2048,8 +2144,30 @@ def evaluate_case2_persistence(
     return findings
 
 
+_SEGMENT_RUN_ID_RE = re.compile(r"_([0-9a-f]{8})_\d{8}(?:_unsynced)?\.flac$")
+_RUN_ID_HEX_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+def extract_segment_run_id(filename_or_path: str) -> str | None:
+    """Extract the 8-hex ``run_id`` from a promoted Recorder ``.flac`` filename (LX6)."""
+    name = Path(filename_or_path).name
+    if name.endswith(".part.flac"):
+        return None
+    m = _SEGMENT_RUN_ID_RE.search(name)
+    return m.group(1) if m is not None else None
+
+
+def filter_set_aside_db_paths(paths: Sequence[str]) -> list[str]:
+    """Return sorted set-aside SQLite DB paths excluding ``-wal``/``-shm`` sidecars (LX5)."""
+    return sorted(
+        p
+        for p in paths
+        if "silvasonic.db.rollback-" in Path(p).name and not p.endswith(("-wal", "-shm"))
+    )
+
+
 def evaluate_recording_after_boot(report: Mapping[str, Any]) -> list[str]:
-    """Verify R12: non-silvasonic virtual mic running and Recorder finished a FLAC after boot."""
+    """Verify R12/R8/LX6: virtual mic active and Recorder finished a FLAC for the current run."""
     findings: list[str] = []
     mic_unit = str(report.get("mic_unit", ""))
     if not mic_unit or mic_unit.startswith("silvasonic-"):
@@ -2061,21 +2179,64 @@ def evaluate_recording_after_boot(report: Mapping[str, Any]) -> list[str]:
     boot_wall_s = float(report.get("boot_wall_s", 0.0))
     if boot_wall_s <= 0:
         findings.append(f"invalid boot_wall_s: {boot_wall_s}")
+
+    enforce_run = "current_run_id" in report
+    current_run_id: str | None = None
+    if enforce_run:
+        raw_run = report.get("current_run_id")
+        if not isinstance(raw_run, str) or not _RUN_ID_HEX_RE.fullmatch(raw_run):
+            findings.append(f"current boot Recorder run_id not yet observed: {raw_run!r}")
+        else:
+            current_run_id = raw_run
+        if "status_state" in report and report.get("status_state") != "recording":
+            st_val = report.get("status_state")
+            findings.append(f"Recorder status.json state is {st_val!r}, expected 'recording'")
+        if "status_segments_promoted" in report:
+            promoted = report.get("status_segments_promoted")
+            if not isinstance(promoted, int) or promoted < 1:
+                findings.append(
+                    f"Recorder status.json segments_promoted={promoted!r}, expected >= 1"
+                )
+        if (
+            "journal_has_current_run" in report
+            and report.get("journal_has_current_run") is not True
+        ):
+            findings.append(
+                f"Recorder segment journal does not yet contain current_run_id={current_run_id!r}"
+            )
+
     segments = list(report.get("segments", ()))
-    after_boot = [
-        seg
-        for seg in segments
-        if isinstance(seg, Mapping)
-        and not str(seg.get("path", "")).endswith(".part.flac")
-        and float(seg.get("mtime", 0.0)) > boot_wall_s
-        and int(seg.get("size", 0)) > 0
-        and seg.get("flac_ok") is True
-    ]
+    after_boot: list[Mapping[str, Any]] = []
+    for seg in segments:
+        if not isinstance(seg, Mapping):
+            continue
+        path_str = str(seg.get("path", ""))
+        if path_str.endswith(".part.flac"):
+            continue
+        if not (
+            float(seg.get("mtime", 0.0)) > boot_wall_s
+            and int(seg.get("size", 0)) > 0
+            and seg.get("flac_ok") is True
+        ):
+            continue
+        if enforce_run:
+            seg_run = seg.get("run_id")
+            if not isinstance(seg_run, str) or not seg_run:
+                seg_run = extract_segment_run_id(path_str)
+            if current_run_id is None or seg_run != current_run_id:
+                continue
+        after_boot.append(seg)
     if not after_boot:
-        findings.append(
-            f"no valid promoted FLAC segment finished after boot_wall_s={boot_wall_s:.1f} "
-            f"(observed {len(segments)} total segments)"
-        )
+        if enforce_run:
+            findings.append(
+                f"no valid promoted FLAC segment finished for current_run_id={current_run_id!r} "
+                f"after boot_wall_s={boot_wall_s:.1f} (observed {len(segments)} total segments)"
+            )
+        else:
+            findings.append(
+                f"no valid promoted FLAC segment finished after boot_wall_s={boot_wall_s:.1f} "
+                f"(observed {len(segments)} total segments)"
+            )
     return findings
 
 
@@ -2247,6 +2408,51 @@ def expected_case4_cut_outcome(point: str) -> Case4CutExpectation:
             retry_action="verify_confirmed_idempotent",
         )
     raise VmError(f"unknown Case 4 write kill point: {point!r}")
+
+
+def evaluate_case4_install_recovery_state(
+    exp: Case4CutExpectation,
+    *,
+    activate_rc: int | None,
+    activate_stderr: str,
+    update_log: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    """Verify Case 4 install recovery state for ``empty``, ``writing``, or ``written`` (LX4)."""
+    findings: list[str] = []
+    if exp.expected_slot_b_status in ("empty", "writing"):
+        if activate_rc != 3:
+            findings.append(
+                f"{exp.point}: expected activate rc=3 for slot B status "
+                f"{exp.expected_slot_b_status!r}, got {activate_rc}"
+            )
+        if "slot_not_written" not in activate_stderr:
+            findings.append(
+                f"{exp.point}: expected 'slot_not_written' in activate stderr, got "
+                f"{activate_stderr!r}"
+            )
+    elif exp.expected_slot_b_status == "written":
+        installed = [
+            e for e in update_log if e.get("result") == "installed" and e.get("to_slot") == "b"
+        ]
+        if len(installed) != 1:
+            findings.append(
+                f"{exp.point}: expected 1 installed log entry for slot B, got {len(installed)}"
+            )
+    else:
+        findings.append(f"{exp.point}: unexpected slot B status {exp.expected_slot_b_status!r}")
+    return findings
+
+
+def render_vm_serial_output_lines() -> str:
+    """Return ``[Service]`` directives routing test-only stdout directly to ``/dev/ttyS0`` (LX3).
+
+    The VM command line carries ``console=ttyS0,115200 console=tty0``, making ``/dev/console``
+    point to ``tty0``, and unprivileged units like ``silvasonic-database-migrate.service`` run
+    as ``User=silvasonic`` with ``DevicePolicy=closed``. ``StandardOutput=tty`` +
+    ``TTYPath=/dev/ttyS0`` + ``DeviceAllow=/dev/ttyS0 rw`` guarantees markers reach
+    ``serial.log`` without modifying the image's kernel command line.
+    """
+    return "StandardOutput=tty\nTTYPath=/dev/ttyS0\nDeviceAllow=/dev/ttyS0 rw\n"
 
 
 def render_slot_kill_hook_script() -> str:
@@ -2475,6 +2681,99 @@ if __name__ == "__main__":
 '''
 
 
+def evaluate_case5_in_every_case(
+    *,
+    pre_files: set[str],
+    post_files: set[str],
+    pre_entries: Sequence[RecorderSegmentJournalEntry],
+    post_entries: Sequence[RecorderSegmentJournalEntry],
+    max_reboot_gap_s: float,
+    station_id_before: str | None,
+    station_id_after: str | None,
+    trial_station_id: str | None = None,
+    login_ok_before: bool = True,
+    login_ok_after: bool = True,
+    trial_login_ok: bool | None = None,
+    slot_a_models_ok: bool = True,
+    slot_b_models_ok: bool = True,
+) -> list[str]:
+    """Verify ADR-0056 §6.3 'in every case' invariants for Case 5 (Review 3 M1)."""
+    findings: list[str] = []
+    if not pre_files:
+        findings.append("no pre-activate Recorder segment files observed on /data")
+    missing_pre = sorted(pre_files - post_files)
+    if missing_pre:
+        findings.append(f"pre-activate recordings missing after fallback: {missing_pre[:5]}")
+
+    post_basenames = {Path(p).name for p in post_files}
+    if not post_entries:
+        findings.append("post-fallback Recorder segment journal is empty")
+    else:
+        for entry in post_entries:
+            seg_name = Path(entry.raw_name).name
+            if entry.raw_name not in post_files and seg_name not in post_basenames:
+                findings.append(
+                    f"journaled segment {seg_name} (run {entry.run_id}) missing on /data"
+                )
+
+    # Check consecutive cross-run gaps from the last pre-activate run onward.
+    if pre_entries and post_entries:
+        start_run = pre_entries[-1].run_id
+        in_window = False
+        window: list[RecorderSegmentJournalEntry] = []
+        for entry in post_entries:
+            if entry.run_id == start_run:
+                in_window = True
+            if in_window:
+                window.append(entry)
+        run_bounds: list[tuple[str, float, float]] = []
+        for entry in window:
+            if not run_bounds or run_bounds[-1][0] != entry.run_id:
+                run_bounds.append((entry.run_id, entry.started_at_unix_s, entry.ended_at_unix_s))
+            else:
+                rid, r_start, r_end = run_bounds[-1]
+                run_bounds[-1] = (
+                    rid,
+                    min(r_start, entry.started_at_unix_s),
+                    max(r_end, entry.ended_at_unix_s),
+                )
+        if len(run_bounds) < 2:
+            findings.append(
+                f"expected at least 2 Recorder runs across reboot, saw {[r[0] for r in run_bounds]}"
+            )
+        for idx in range(1, len(run_bounds)):
+            prev_id, _ps, prev_end = run_bounds[idx - 1]
+            curr_id, curr_start, _ce = run_bounds[idx]
+            gap_s = curr_start - prev_end
+            if gap_s > max_reboot_gap_s:
+                findings.append(
+                    f"cross-run recording gap {prev_id}->{curr_id} is {gap_s:.2f}s > "
+                    f"max_reboot_gap_s={max_reboot_gap_s:.1f}s"
+                )
+
+    if not station_id_before or station_id_before != station_id_after:
+        findings.append(
+            f"station_id changed across fallback: before={station_id_before!r} "
+            f"after={station_id_after!r}"
+        )
+    if trial_station_id is not None and trial_station_id != station_id_before:
+        findings.append(
+            f"trial slot reported different station_id: trial={trial_station_id!r} "
+            f"slot_a={station_id_before!r}"
+        )
+    if not login_ok_before or not login_ok_after:
+        findings.append(
+            f"station SSH login failed on slot A: before={login_ok_before} after={login_ok_after}"
+        )
+    if trial_login_ok is False:
+        findings.append("station SSH login failed on trial slot B")
+    if not slot_a_models_ok:
+        findings.append("slot A release models missing or digest mismatch on /data")
+    if not slot_b_models_ok:
+        findings.append("slot B release models missing or digest mismatch on /data")
+    return findings
+
+
 def evaluate_case5_missing_backup_report(report: Mapping[str, Any]) -> list[str]:
     """Verify ADR-0056 §6.3 missing-backup outcome: Recorder up, 5 DB clients down, log reason."""
     findings: list[str] = []
@@ -2672,9 +2971,9 @@ def render_slow_data_check_unit(delay_s: int) -> str:
 
 
 def render_no_data_observer_unit() -> str:
-    """Render test-only serial-console observer for Case 10 when ``data`` does not mount (R4)."""
+    """Render test-only serial observer for Case 10 when ``data`` does not mount (R4, LX3)."""
     py = (
-        "import json, subprocess; from pathlib import Path; "
+        "import json, subprocess, sys; from pathlib import Path; "
         "rec_active = subprocess.run(['systemctl', 'is-active', '--quiet', "
         "'silvasonic-recorder@0869-0389-VM000001.service']).returncode == 0; "
         "emerg = subprocess.run(['systemctl', 'is-active', 'emergency.target'], "
@@ -2696,7 +2995,7 @@ def render_no_data_observer_unit() -> str:
         "'emergency_state': emerg, 'multi_user_state': mu, "
         "'dir_contents': empties, "
         "'api': dict(l.split('=', 1) for l in api_props if '=' in l), "
-        "'caddy': dict(l.split('=', 1) for l in caddy_props if '=' in l)}))"
+        "'caddy': dict(l.split('=', 1) for l in caddy_props if '=' in l)}), flush=True)"
     )
     return (
         "[Unit]\n"
@@ -2705,12 +3004,61 @@ def render_no_data_observer_unit() -> str:
         "\n"
         "[Service]\n"
         "Type=oneshot\n"
-        "StandardOutput=journal+console\n"
+        f"{render_vm_serial_output_lines()}"
         f'ExecStart=/usr/bin/python3 -I -B -c "{py}"\n'
         "\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
+
+
+def render_emergency_observer_unit() -> str:
+    """Render test-only serial marker unit fired on ``emergency.target`` (Case 10 ctrl 2, LX3)."""
+    return (
+        "[Unit]\n"
+        "Description=Test-only serial observer for emergency.target (Case 10 control 2)\n"
+        "DefaultDependencies=no\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"{render_vm_serial_output_lines()}"
+        "ExecStart=/bin/sh -c 'echo CASE10_EMERGENCY_TARGET_REACHED'\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=emergency.target\n"
+    )
+
+
+def evaluate_case10_outer_control(
+    *,
+    baseline_elapsed_s: float,
+    control_survived_s: float,
+    margin_s: float = 20.0,
+) -> list[str]:
+    """Verify Case 10 Control 4 survived past the same-scale outer-timer baseline + margin (L4)."""
+    findings: list[str] = []
+    if baseline_elapsed_s <= 0:
+        findings.append(f"invalid outer-timer baseline_elapsed_s: {baseline_elapsed_s}")
+        return findings
+    required = baseline_elapsed_s + margin_s
+    if control_survived_s < required:
+        findings.append(
+            f"outer-timer DefaultDependencies=yes control only observed for "
+            f"{control_survived_s:.1f}s, must exceed baseline {baseline_elapsed_s:.1f}s + "
+            f"margin {margin_s:.1f}s ({required:.1f}s)"
+        )
+    return findings
+
+
+def _split_systemd_property_list(raw: str) -> list[str]:
+    """Split a ``systemctl show`` list property, unquoting systemd's C-escaped quotes (LX7)."""
+    tokens: list[str] = []
+    for raw_tok in shlex.split(raw, posix=False):
+        if len(raw_tok) >= 2 and raw_tok[0] == '"' and raw_tok[-1] == '"':
+            tokens.append(shlex.split(raw_tok, posix=True)[0])
+        else:
+            tokens.append(raw_tok)
+    return tokens
 
 
 def systemd_mount_unit_name(mount_path: str) -> str:
@@ -2728,14 +3076,14 @@ def evaluate_case10_fstab_units(
     *,
     persistence_path: Path,
 ) -> list[str]:
-    """Verify ``systemctl show`` properties of ``data.mount`` and every bind unit (R4)."""
+    """Verify ``systemctl show`` properties of ``data.mount`` and every bind unit (R4, LX7)."""
     rows = load_persistence_rows(persistence_path)
     bind_units = [systemd_mount_unit_name(r.target_path) for r in rows if r.kind == "bind"]
     all_expected = ["data.mount", *bind_units]
 
-    wants = set(local_fs_props.get("Wants", "").split())
-    requires = set(local_fs_props.get("Requires", "").split())
-    after = set(local_fs_props.get("After", "").split())
+    wants = set(_split_systemd_property_list(local_fs_props.get("Wants", "")))
+    requires = set(_split_systemd_property_list(local_fs_props.get("Requires", "")))
+    after = set(_split_systemd_property_list(local_fs_props.get("After", "")))
 
     findings: list[str] = []
     for unit in all_expected:
@@ -2747,14 +3095,14 @@ def evaluate_case10_fstab_units(
         if props is None:
             findings.append(f"systemctl show properties missing for {unit}")
             continue
-        before = set(props.get("Before", "").split())
+        before = set(_split_systemd_property_list(props.get("Before", "")))
         if "local-fs.target" not in before and unit not in after:
             findings.append(
                 f"{unit} is not ordered Before=local-fs.target (missing x-systemd.before=)"
             )
         if unit != "data.mount":
-            req_mounts = set(props.get("RequiresMountsFor", "").split())
-            unit_requires = set(props.get("Requires", "").split())
+            req_mounts = set(_split_systemd_property_list(props.get("RequiresMountsFor", "")))
+            unit_requires = set(_split_systemd_property_list(props.get("Requires", "")))
             if "/data" not in req_mounts and "data.mount" not in unit_requires:
                 findings.append(f"bind unit {unit} does not require /data mount")
     return findings
@@ -2773,8 +3121,7 @@ def parse_journal_unit_first_monotonic_s(journal_json_lines: str, unit_name: str
             continue
         if not isinstance(doc, Mapping):
             continue
-        unit_field = doc.get("_SYSTEMD_UNIT") or doc.get("UNIT")
-        if unit_field != unit_name:
+        if unit_name not in (doc.get("_SYSTEMD_UNIT"), doc.get("UNIT")):
             continue
         mono = doc.get("__MONOTONIC_TIMESTAMP")
         if mono is not None and str(mono).isdigit():
@@ -2874,13 +3221,13 @@ def parse_f4_measurement_from_journal(
             continue
         if not isinstance(doc, Mapping):
             continue
-        unit = doc.get("_SYSTEMD_UNIT") or doc.get("UNIT")
-        if unit in by_unit:
-            mono = doc.get("__MONOTONIC_TIMESTAMP")
-            if mono is not None and str(mono).isdigit():
-                val = int(str(mono)) / 1_000_000.0
-                if val > 0:
-                    by_unit[str(unit)].append(val)
+        for cand in (doc.get("_SYSTEMD_UNIT"), doc.get("UNIT")):
+            if cand in by_unit:
+                mono = doc.get("__MONOTONIC_TIMESTAMP")
+                if mono is not None and str(mono).isdigit():
+                    val = int(str(mono)) / 1_000_000.0
+                    if val > 0:
+                        by_unit[str(cand)].append(val)
 
     missing = [u for u, vals in by_unit.items() if not vals]
     if missing:
@@ -3716,15 +4063,28 @@ class SlotRehearsalVm:
             f"silvasonic-slot-confirm.service did not finish within {timeout}s in {self.case_name}"
         )
 
+    def list_set_aside_dbs(self) -> list[str]:
+        """List set-aside SQLite rollback files in Python without shell/grep flag issues (LX5)."""
+        py = (
+            "import json; from pathlib import Path\n"
+            "d = Path('/var/lib/silvasonic/database')\n"
+            "files = sorted(str(p) for p in d.glob('silvasonic.db.rollback-*')) "
+            "if d.is_dir() else []\n"
+            "print(json.dumps(files))\n"
+        )
+        res = self.exec(["python3", "-I", "-B", "-c", py], check=True)
+        raw_paths: list[str] = json.loads(res.stdout.strip() or "[]")
+        return filter_set_aside_db_paths(raw_paths)
+
     def wait_for_recorder_segment_after_boot(
         self,
         *,
         mic: UsbMicSpec = DEFAULT_USB_MIC,
         timeout: float = 120.0,
     ) -> dict[str, Any]:
-        """Wait for the virtual USB mic's Recorder to finish a valid FLAC after last boot (R12)."""
+        """Wait for the current boot's Recorder run to finish a valid FLAC + journal entry (LX6)."""
         probe_py = (
-            "import json, subprocess\n"
+            "import json, re, shutil, subprocess\n"
             "from pathlib import Path\n"
             "def _valid_flac(path):\n"
             "    try:\n"
@@ -3778,10 +4138,52 @@ class SlotRehearsalVm:
             "boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()\n"
             f"mic_unit = {USB_MIC_UNIT!r}\n"
             f"rec_unit = {mic.recorder_unit!r}\n"
+            f"inst_id = {mic.instance_id!r}\n"
             "mic_ok = subprocess.run(['systemctl', 'is-active', '-q', mic_unit]).returncode == 0\n"
             "rec_ok = subprocess.run(['systemctl', 'is-active', '-q', rec_unit]).returncode == 0\n"
+            "runtime_dir = Path('/run/silvasonic')\n"
+            "has_journalctl = shutil.which('journalctl') is not None\n"
+            "track_run = runtime_dir.is_dir() or has_journalctl\n"
+            "status_state = None\n"
+            "status_promoted = 0\n"
+            "current_run_id = None\n"
+            "status_path = runtime_dir / inst_id / 'status.json'\n"
+            "if status_path.is_file():\n"
+            "    try:\n"
+            "        sdoc = json.loads(status_path.read_text(encoding='utf-8'))\n"
+            "        rec_blk = sdoc.get('recorder') or {}\n"
+            "        status_state = rec_blk.get('state')\n"
+            "        status_promoted = int(rec_blk.get('segments_promoted') or 0)\n"
+            "        meta_rec = (sdoc.get('meta') or {}).get('recording') or {}\n"
+            "        cand_run = rec_blk.get('run_id') or meta_rec.get('run_id')\n"
+            "        if isinstance(cand_run, str) and re.fullmatch(r'[0-9a-f]{8}', cand_run):\n"
+            "            current_run_id = cand_run\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "if current_run_id is None and has_journalctl:\n"
+            "    try:\n"
+            "        jout = subprocess.run(\n"
+            "            ['journalctl', '-b', '0', '-u', rec_unit, '-o', 'cat', '--no-pager'],\n"
+            "            capture_output=True, text=True, check=False,\n"
+            "        ).stdout\n"
+            "    except OSError:\n"
+            "        jout = ''\n"
+            "    for ln in jout.splitlines():\n"
+            "        ln = ln.strip()\n"
+            "        if not ln.startswith('{'):\n"
+            "            continue\n"
+            "        try:\n"
+            "            jd = json.loads(ln)\n"
+            "        except Exception:\n"
+            "            continue\n"
+            "        if jd.get('event') == 'pipeline.starting':\n"
+            "            rid = jd.get('run_id')\n"
+            "            if isinstance(rid, str) and re.fullmatch(r'[0-9a-f]{8}', rid):\n"
+            "                current_run_id = rid\n"
+            "run_re = re.compile(r'_([0-9a-f]{8})_\\d{8}(?:_unsynced)?\\.flac$')\n"
             "rec_root = Path('/var/lib/silvasonic/recorder')\n"
             "segs = []\n"
+            "journal_has_run = False\n"
             "if rec_root.is_dir():\n"
             "    for p in sorted(rec_root.glob('*/data/raw/**/*.flac')):\n"
             "        if p.name.endswith('.part.flac'):\n"
@@ -3790,14 +4192,42 @@ class SlotRehearsalVm:
             "            st = p.stat()\n"
             "        except OSError:\n"
             "            continue\n"
-            "        flac_ok = (\n"
-            "            _valid_flac(p) if (st.st_mtime > btime and st.st_size > 0) else False\n"
+            "        m = run_re.search(p.name)\n"
+            "        s_run = m.group(1) if m else None\n"
+            "        run_match = (not track_run) or (\n"
+            "            current_run_id is not None and s_run == current_run_id\n"
             "        )\n"
-            "        segs.append({'path': str(p), 'mtime': st.st_mtime, "
+            "        flac_ok = (\n"
+            "            _valid_flac(p)\n"
+            "            if (run_match and st.st_mtime > btime and st.st_size > 0)\n"
+            "            else False\n"
+            "        )\n"
+            "        segs.append({'path': str(p), 'run_id': s_run, 'mtime': st.st_mtime, "
             "'size': st.st_size, 'flac_ok': flac_ok})\n"
-            "print(json.dumps({'boot_wall_s': btime, 'boot_id': boot_id, "
+            "    if track_run and current_run_id is not None:\n"
+            "        for jf in sorted(rec_root.glob('*/journal/segments-*.jsonl')):\n"
+            "            try:\n"
+            "                for jln in jf.read_text(encoding='utf-8').splitlines():\n"
+            "                    if current_run_id in jln:\n"
+            "                        try:\n"
+            "                            if json.loads(jln).get('run_id') == current_run_id:\n"
+            "                                journal_has_run = True\n"
+            "                                break\n"
+            "                        except Exception:\n"
+            "                            pass\n"
+            "            except OSError:\n"
+            "                continue\n"
+            "            if journal_has_run:\n"
+            "                break\n"
+            "out = {'boot_wall_s': btime, 'boot_id': boot_id, "
             "'mic_unit': mic_unit, 'mic_unit_active': mic_ok, "
-            "'recorder_unit_active': rec_ok, 'segments': segs}))\n"
+            "'recorder_unit_active': rec_ok, 'segments': segs}\n"
+            "if track_run:\n"
+            "    out['current_run_id'] = current_run_id\n"
+            "    out['status_state'] = status_state\n"
+            "    out['status_segments_promoted'] = status_promoted\n"
+            "    out['journal_has_current_run'] = journal_has_run\n"
+            "print(json.dumps(out))\n"
         )
         deadline = time.monotonic() + timeout
         last_report: dict[str, Any] = {}

@@ -354,7 +354,7 @@ def _ensure_shared_slot_checkpoint(
                     check=True,
                 )
             vm.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
-            vm.vm.copy_in(bundle_path, "/data/update/bundles/update.slot")
+            vm.vm.copy_in(bundle_path, "/data/update/bundles/update.slot", durable=True)
             if install_slot_b:
                 vm.slot_cmd(
                     "install", "/data/update/bundles/update.slot", timeout=600.0, check=True
