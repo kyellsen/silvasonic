@@ -650,7 +650,7 @@ class TestStationLifecycleMigration:
     def test_kill_in_the_middle_of_migration_leaves_old_database_usable(
         self, tmp_path: Path
     ) -> None:
-        """SIGKILL midway through rebuilding ``stations`` rolls back cleanly to v3."""
+        """SIGKILL midway through ``ensure_schema`` rebuilding ``stations`` rolls back to v3."""
         path = tmp_path / "fleet.db"
         seeded = _seed_v3_database(path)
         station_id = seeded["station_id"]
@@ -660,23 +660,27 @@ class TestStationLifecycleMigration:
 
         shipped = migrations()
         assert len(shipped) >= 4
-        migration_0004 = shipped[3]
-        assert len(migration_0004.statements) >= 4
 
-        # Child opens BEGIN IMMEDIATE, executes statements through DROP TABLE stations,
-        # then kills itself with SIGKILL before COMMIT.
+        # Child drives the server's own ensure_schema() path and kills itself with
+        # SIGKILL right after DROP TABLE stations (when the RENAME statement starts).
         script = textwrap.dedent(
             """
             import os, signal, sqlite3, sys
-            from silvasonic.fleet.database import migrations
+            from silvasonic.fleet.database import ensure_schema, migrations
 
             db_path = sys.argv[1]
-            m = migrations()[3]
             conn = sqlite3.connect(db_path, isolation_level=None)
-            conn.execute("BEGIN IMMEDIATE")
-            for stmt in m.statements[:3]:
-                conn.execute(stmt)
-            os.kill(os.getpid(), signal.SIGKILL)
+            seen_drop = False
+
+            def on_sql(sql: str) -> None:
+                global seen_drop
+                if "DROP TABLE stations" in sql:
+                    seen_drop = True
+                elif seen_drop and "ALTER TABLE stations_new RENAME TO stations" in sql:
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            conn.set_trace_callback(on_sql)
+            ensure_schema(conn, migrations())
             """
         )
         result = subprocess.run(
@@ -697,7 +701,8 @@ class TestStationLifecycleMigration:
             ).fetchall() == [(token_id.hex, station_id.hex), (unbound_id.hex, None)]
             assert conn.execute("SELECT id FROM alerts").fetchall() == [(alert_id.hex,)]
 
-            # A subsequent migration completes cleanly.
+            # A subsequent migration completes cleanly and preserves every v3 row.
             ensure_schema(conn, shipped)
             assert _version(conn) == len(shipped)
             assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            _assert_v4_preserved_v3_rows(conn, seeded)

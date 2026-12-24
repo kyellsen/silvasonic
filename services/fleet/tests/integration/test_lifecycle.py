@@ -9,6 +9,7 @@ import pytest
 from silvasonic.fleet import models
 from silvasonic.fleet.__main__ import build_parser, run_token_command
 from silvasonic.fleet.routes import reports as reports_route
+from silvasonic.fleet.routes import stations as stations_route
 from silvasonic.fleet.settings import FleetServerSettings
 from silvasonic.fleet.tokens import hash_secret, new_secret, prefix_of
 from sqlalchemy import func, select
@@ -309,6 +310,35 @@ class TestStationLifecycle:
                 headers=bearer(secret),
             )
             assert refused.status_code == 401
+
+    async def test_retire_rolls_back_lifecycle_if_token_revocation_fails(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        example: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Review 3 finding 3: retire and token revocation share one transaction."""
+        station = await fleet.add("Atomic Retire")
+
+        async def fail_revoke(_session: AsyncSession, _station_id: uuid.UUID) -> int:
+            raise RuntimeError("simulated token revocation failure")
+
+        monkeypatch.setattr(stations_route, "revoke_station_tokens", fail_revoke)
+        with pytest.raises(RuntimeError, match="simulated token revocation failure"):
+            await client.patch(f"{STATIONS}/{station.id}", json={"lifecycle": "retired"})
+
+        after = (await client.get(f"{STATIONS}/{station.id}")).json()
+        assert after["lifecycle"] == "reporting"
+
+        clock.advance(minutes=1)
+        accepted = await client.post(
+            REPORTS,
+            json=build_report(example, clock(), station_id=station.id, name=station.name),
+            headers=bearer(station.secret),
+        )
+        assert accepted.status_code == 204
 
     async def test_unreported_prepared_station_can_be_delivered_or_retired(
         self, client: httpx.AsyncClient, contract: Contract
