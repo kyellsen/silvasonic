@@ -2270,8 +2270,9 @@ SWITCHER_UNIT_NAMES: tuple[str, ...] = (
     "silvasonic-slot-outer-deadline.service",
 )
 
-#: Default Case 11 limits (seconds) under KVM: derived from P3 baseline (max 4.32 s) and
-#: ADR-0044 A-13 (~17 s reboot gap) plus parallel-load margin; confirm/tighten from live run.
+#: Provisional Case 11 limits (seconds) under parallel KVM load: derived from P3 baseline
+#: (max 4.32 s) and ADR-0044 A-13 (~17 s reboot gap) plus margin; not yet confirmed by a
+#: live Case 11 pass (update from first live run + margin once green).
 CASE11_DEFAULT_MAX_BOOT_S: float = 20.0
 CASE11_DEFAULT_MAX_GAP_S: float = 30.0
 
@@ -2688,6 +2689,7 @@ def evaluate_case5_in_every_case(
     pre_entries: Sequence[RecorderSegmentJournalEntry],
     post_entries: Sequence[RecorderSegmentJournalEntry],
     max_reboot_gap_s: float,
+    require_trial_run: bool = False,
     station_id_before: str | None,
     station_id_after: str | None,
     trial_station_id: str | None = None,
@@ -2697,7 +2699,7 @@ def evaluate_case5_in_every_case(
     slot_a_models_ok: bool = True,
     slot_b_models_ok: bool = True,
 ) -> list[str]:
-    """Verify ADR-0056 §6.3 'in every case' invariants for Case 5 (Review 3 M1)."""
+    """Verify ADR-0056 §6.3 'in every case' invariants for Case 5 (Review 3 M1, Review 4 M1)."""
     findings: list[str] = []
     if not pre_files:
         findings.append("no pre-activate Recorder segment files observed on /data")
@@ -2737,10 +2739,18 @@ def evaluate_case5_in_every_case(
                     min(r_start, entry.started_at_unix_s),
                     max(r_end, entry.ended_at_unix_s),
                 )
-        if len(run_bounds) < 2:
-            findings.append(
-                f"expected at least 2 Recorder runs across reboot, saw {[r[0] for r in run_bounds]}"
-            )
+        min_runs = 3 if require_trial_run else 2
+        if len(run_bounds) < min_runs:
+            if require_trial_run:
+                findings.append(
+                    f"expected at least 3 Recorder runs (pre, trial, post) across trial+fallback, "
+                    f"saw {[r[0] for r in run_bounds]}"
+                )
+            else:
+                findings.append(
+                    f"expected at least 2 Recorder runs across reboot, "
+                    f"saw {[r[0] for r in run_bounds]}"
+                )
         for idx in range(1, len(run_bounds)):
             prev_id, _ps, prev_end = run_bounds[idx - 1]
             curr_id, curr_start, _ce = run_bounds[idx]
@@ -2952,8 +2962,29 @@ def evaluate_case6_timer_controls(
     return findings
 
 
+def evaluate_case6_watchdog_control(
+    *,
+    row7_max_s: float,
+    control_survived_s: float,
+    margin_s: float = 15.0,
+) -> list[str]:
+    """Verify Case 6 watchdog-lines control survived strictly past row 7's upper bound (L2)."""
+    findings: list[str] = []
+    if row7_max_s <= 0:
+        findings.append(f"invalid row7_max_s: {row7_max_s}")
+        return findings
+    required = row7_max_s + margin_s
+    if control_survived_s < required:
+        findings.append(
+            f"watchdog-lines control only observed for {control_survived_s:.1f}s, "
+            f"must exceed row 7 upper bound {row7_max_s:.1f}s + margin {margin_s:.1f}s "
+            f"({required:.1f}s)"
+        )
+    return findings
+
+
 def render_slow_data_check_unit(delay_s: int) -> str:
-    """Render test-only oneshot ordered before ``data`` fsck without editing product units (R4)."""
+    """Render test-only oneshot ordered before ``data`` fsck without touching ``data.mount``."""
     return (
         "[Unit]\n"
         "Description=Test-only slow data check delay (AB3c Case 10)\n"
@@ -2966,7 +2997,7 @@ def render_slow_data_check_unit(delay_s: int) -> str:
         f"ExecStart=/bin/sleep {int(delay_s)}\n"
         "\n"
         "[Install]\n"
-        "RequiredBy=data.mount\n"
+        "WantedBy=sysinit.target\n"
     )
 
 
@@ -3129,6 +3160,29 @@ def parse_journal_unit_first_monotonic_s(journal_json_lines: str, unit_name: str
             if earliest is None or val < earliest:
                 earliest = val
     return earliest
+
+
+def parse_journal_unit_last_monotonic_s(journal_json_lines: str, unit_name: str) -> float | None:
+    """Return latest ``__MONOTONIC_TIMESTAMP`` (seconds) logged for ``unit_name`` (L5)."""
+    latest: float | None = None
+    for raw in journal_json_lines.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            doc = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        if unit_name not in (doc.get("_SYSTEMD_UNIT"), doc.get("UNIT")):
+            continue
+        mono = doc.get("__MONOTONIC_TIMESTAMP")
+        if mono is not None and str(mono).isdigit():
+            val = int(str(mono)) / 1_000_000.0
+            if latest is None or val > latest:
+                latest = val
+    return latest
 
 
 def evaluate_case10_late_mount_order(
