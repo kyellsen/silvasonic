@@ -1160,7 +1160,7 @@ _VM_CASES: tuple[VMCaseSpec, ...] = (
         step=10,
         name="First local A/B update into slot A while preserving partition 1 fallback",
         description=(
-            "Run step10 pre check, silvasonic-slot stage+activate into slot A, and step10 "
+            "Run step10 pre check, silvasonic-slot install+activate into slot A, and step10 "
             "post check proving partition 1 still boots today's system."
         ),
         fault_name="p1_legacy_boot_broken",
