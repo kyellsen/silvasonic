@@ -301,6 +301,7 @@ class TestHighFindingsH1H2H3AndL7BootSafetyGates:
                 slot_b_root_dir=fx["slot_b_root"],
                 chown_fn=fx["fs_ops"].chown,
                 owner_fn=fx["fs_ops"].get_owner,
+                allow_unweighted_io=True,
                 apply=True,
             )
 
@@ -708,6 +709,7 @@ class TestLowFindingsL3L5L8:
             slot_b_root_dir=fx7["slot_b_root"],
             chown_fn=fx7["fs_ops"].chown,
             owner_fn=fx7["fs_ops"].get_owner,
+            allow_unweighted_io=True,
             apply=True,
             hook=pts7.append,
         )
@@ -920,6 +922,7 @@ class TestLowFindingsL3L5L8:
             dt_root=fx["dt_root"],
             owner_fn=fx["fs_ops"].get_owner,
             reboot_fn=lambda _a: None,
+            allow_unweighted_io=True,
             apply=True,
         )
         assert res["status"] == "activated"

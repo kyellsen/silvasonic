@@ -227,6 +227,7 @@ class TestReview2LowFindings:
             slot_b_root_dir=fx_ref["slot_b_root"],
             chown_fn=fx_ref["fs_ops"].chown,
             owner_fn=fx_ref["fs_ops"].get_owner,
+            allow_unweighted_io=True,
             apply=True,
         )
         ref_host = _snapshot_tree(fx_ref["root"] / "host")
@@ -252,6 +253,7 @@ class TestReview2LowFindings:
                     slot_b_root_dir=fx_k["slot_b_root"],
                     chown_fn=fx_k["fs_ops"].chown,
                     owner_fn=fx_k["fs_ops"].get_owner,
+                    allow_unweighted_io=True,
                     apply=True,
                     hook=_kill_at(common, kill_pt),
                 )
@@ -267,6 +269,7 @@ class TestReview2LowFindings:
                 slot_b_root_dir=fx_k["slot_b_root"],
                 chown_fn=fx_k["fs_ops"].chown,
                 owner_fn=fx_k["fs_ops"].get_owner,
+                allow_unweighted_io=True,
                 apply=True,
             )
             assert res["status"] == "proven"
@@ -296,6 +299,7 @@ class TestReview2LowFindings:
             slot_b_root_dir=fx["slot_b_root"],
             chown_fn=fx["fs_ops"].chown,
             owner_fn=fx["fs_ops"].get_owner,
+            allow_unweighted_io=True,
             apply=True,
             hook=pts.append,
         )

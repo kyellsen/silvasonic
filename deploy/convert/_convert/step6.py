@@ -40,6 +40,7 @@ from _convert.common import (
     invalidate_steps_after,
     require_copies_verified,
     require_no_later_step_proven,
+    require_step12_not_started,
     require_step_proven,
     sha256_file,
     under_root,
@@ -671,6 +672,7 @@ def run_step6_rollback(
     """Way back from Step 6: delete ``autoboot.txt`` from partition 1 (idempotent, R17)."""
     store = StateStore(state_dir)
     state = store.load()
+    require_step12_not_started(state, action="roll back step 6")
     _verify_gpt_and_fingerprint(disk_path, state)
 
     step11_status = state.get("steps", {}).get("11", {}).get("status")

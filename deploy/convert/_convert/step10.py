@@ -30,6 +30,7 @@ from _convert.common import (
     fsync_directory,
     invalidate_steps_after,
     require_copies_verified,
+    require_step12_not_started,
     require_step_proven,
     sha256_file,
     utc_now_iso,
@@ -333,6 +334,7 @@ def run_step10_rollback(
     """Way back from Step 10 to today's system: delete ``autoboot.txt`` so p1 boots (R7, R17)."""
     store = StateStore(state_dir)
     state = store.load()
+    require_step12_not_started(state, action="roll back step 10")
     _verify_gpt(disk_path, state)
 
     step11_st = state.get("steps", {}).get("11", {}).get("status")

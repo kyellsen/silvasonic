@@ -331,6 +331,16 @@ def invalidate_steps_after(state: dict[str, Any], step_num: int) -> list[int]:
     return invalidated
 
 
+def require_step12_not_started(state: dict[str, Any], *, action: str) -> None:
+    """Refuse any rollback of Steps 5..11 once Step 12 has started removing legacy trees (M1)."""
+    step12_status = state.get("steps", {}).get("12", {}).get("status")
+    if isinstance(state.get("step12_pending"), dict) or step12_status in ("in_progress", "proven"):
+        raise PreconditionError(
+            f"cannot {action}: step 12 has already started removing legacy-root/ and "
+            "legacy-boot/; run step 12 again to completion instead"
+        )
+
+
 def require_copies_verified(state: dict[str, Any]) -> None:
     """Raise PreconditionError unless off-disk copies passed ``verify-copies``."""
     copies = state.get("copies", {})

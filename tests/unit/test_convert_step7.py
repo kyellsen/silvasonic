@@ -473,6 +473,7 @@ class TestStep7StagingAndPersistenceR3R13R14:
             slot_b_root_dir=fx["slot_b_root"],
             chown_fn=fs_ops.chown,
             owner_fn=fs_ops.get_owner,
+            allow_unweighted_io=True,
             apply=True,
         )
         assert res["status"] == "proven"
@@ -602,6 +603,7 @@ class TestStep7StagingAndPersistenceR3R13R14:
                 slot_b_root_dir=fx["slot_b_root"],
                 chown_fn=fx["fs_ops"].chown,
                 owner_fn=fx["fs_ops"].get_owner,
+                allow_unweighted_io=True,
                 apply=True,
             )
 
@@ -624,6 +626,7 @@ class TestStep7StagingAndPersistenceR3R13R14:
                 slot_b_root_dir=fx["slot_b_root"],
                 chown_fn=fx["fs_ops"].chown,
                 owner_fn=fx["fs_ops"].get_owner,
+                allow_unweighted_io=True,
                 apply=True,
             )
         assert fx["boot_b_dev"].read_bytes() == boot_before
@@ -676,6 +679,7 @@ class TestPreActivationVerificationR4:
             slot_b_root_dir=fx["slot_b_root"],
             chown_fn=fx["fs_ops"].chown,
             owner_fn=fx["fs_ops"].get_owner,
+            allow_unweighted_io=True,
             apply=True,
         )
         ok_findings = step7.verify_slot_b_ready(
@@ -792,6 +796,7 @@ class TestPreActivationVerificationR4:
             slot_b_root_dir=fx0["slot_b_root"],
             chown_fn=fx0["fs_ops"].chown,
             owner_fn=fx0["fs_ops"].get_owner,
+            allow_unweighted_io=True,
             apply=True,
             hook=fwd_pts.append,
         )
@@ -826,6 +831,7 @@ class TestPreActivationVerificationR4:
                     slot_b_root_dir=fx["slot_b_root"],
                     chown_fn=fx["fs_ops"].chown,
                     owner_fn=fx["fs_ops"].get_owner,
+                    allow_unweighted_io=True,
                     apply=True,
                     hook=_kill(pt),
                 )
@@ -841,6 +847,7 @@ class TestPreActivationVerificationR4:
                 slot_b_root_dir=fx["slot_b_root"],
                 chown_fn=fx["fs_ops"].chown,
                 owner_fn=fx["fs_ops"].get_owner,
+                allow_unweighted_io=True,
                 apply=True,
             )
             assert res["status"] == "proven", pt
@@ -870,6 +877,7 @@ class TestPreActivationVerificationR4:
             slot_b_root_dir=fx0["slot_b_root"],
             chown_fn=fx0["fs_ops"].chown,
             owner_fn=fx0["fs_ops"].get_owner,
+            allow_unweighted_io=True,
             apply=True,
         )
         rb_pts: list[str] = []
@@ -898,6 +906,7 @@ class TestPreActivationVerificationR4:
                 slot_b_root_dir=fx["slot_b_root"],
                 chown_fn=fx["fs_ops"].chown,
                 owner_fn=fx["fs_ops"].get_owner,
+                allow_unweighted_io=True,
                 apply=True,
             )
 

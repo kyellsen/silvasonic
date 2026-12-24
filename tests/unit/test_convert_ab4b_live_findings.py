@@ -512,6 +512,7 @@ class TestLiveFindingsLF11AndLF12StateAndSelfContainedTool:
             slot_b_root_dir=fx["slot_b_root"],
             chown_fn=fx["fs_ops"].chown,
             owner_fn=fx["fs_ops"].get_owner,
+            allow_unweighted_io=True,
             apply=True,
         )
         assert res["status"] == "proven"

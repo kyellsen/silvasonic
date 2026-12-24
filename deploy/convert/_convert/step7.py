@@ -50,6 +50,7 @@ from _convert.common import (
     invalidate_steps_after,
     require_copies_verified,
     require_no_later_step_proven,
+    require_step12_not_started,
     require_step_proven,
     sha256_file,
     under_root,
@@ -1050,6 +1051,7 @@ def run_step7(
     slot_bin: Path | None = None,
     slot_b_root_dir: Path | None = None,
     systemd_io_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    allow_unweighted_io: bool = False,
     free_space_fn: Callable[[Path], int] | None = None,
     chown_fn: ChownFn = _default_chown,
     owner_fn: OwnerFn = _default_owner,
@@ -1173,7 +1175,8 @@ def run_step7(
         if io_weighted
         else (
             f"UNWEIGHTED (direct write; IOWeight={switcher_mod.WORKER_IO_WEIGHT} "
-            "unavailable without root + systemd-run + silvasonic-slot)"
+            "unavailable without root + systemd-run + silvasonic-slot; "
+            "requires --allow-unweighted-io on --apply)"
         )
     )
 
@@ -1222,6 +1225,14 @@ def run_step7(
             "old_home_entries": old_home_entries,
             "unreferenced_identity_files": unreferenced_id_files,
         }
+
+    if not io_weighted and not allow_unweighted_io:
+        raise PreconditionError(
+            f"refusing unweighted slot B image write while station is recording: "
+            f"IOWeight={switcher_mod.WORKER_IO_WEIGHT} systemd-run runner is unavailable "
+            "(ensure root + systemd-run + silvasonic-slot, or pass --allow-unweighted-io "
+            "in non-systemd test environments)"
+        )
 
     # 1. Stream both images into slot B (at workers' I/O weight when runner available)
     _stream_slot_b_images(
@@ -1570,6 +1581,7 @@ def run_step7_rollback(
     """Way back from Step 7: remove the two symlinks, ``host/``, and ``update/`` (idempotent)."""
     store = StateStore(state_dir)
     state = store.load()
+    require_step12_not_started(state, action="roll back step 7")
     rec_fp = state.get("disk_fingerprint", {})
     sector_size = int(rec_fp.get("sector_size", 512))
     table = gpt.parse_disk_table(disk_path, sector_size=sector_size)

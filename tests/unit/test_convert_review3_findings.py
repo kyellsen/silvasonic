@@ -425,6 +425,7 @@ class TestReview3LowFindings:
             slot_b_root_dir=fx_u["slot_b_root"],
             chown_fn=fx_u["fs_ops"].chown,
             owner_fn=fx_u["fs_ops"].get_owner,
+            allow_unweighted_io=True,
             apply=True,
         )
         out_u = capsys.readouterr().out.lower()

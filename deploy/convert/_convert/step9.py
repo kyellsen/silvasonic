@@ -35,6 +35,7 @@ from _convert.common import (
     invalidate_steps_after,
     require_copies_verified,
     require_no_later_step_proven,
+    require_step12_not_started,
     require_step_proven,
     under_root,
     utc_now_iso,
@@ -72,6 +73,7 @@ def run_step9_activate(
     slot_lib_dir: Path | None = None,
     slot_bin: Path | None = None,
     systemd_io_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    allow_unweighted_io: bool = False,
     owner_fn: step7.OwnerFn = step7._default_owner,
     reboot_fn: Callable[[str], None] | None = None,
     trigger_reboot: bool = True,
@@ -144,7 +146,8 @@ def run_step9_activate(
         if io_weighted
         else (
             f"UNWEIGHTED (direct write; IOWeight={switcher_mod.WORKER_IO_WEIGHT} "
-            "unavailable without root + systemd-run + silvasonic-slot)"
+            "unavailable without root + systemd-run + silvasonic-slot; "
+            "requires --allow-unweighted-io on --apply)"
         )
     )
 
@@ -169,6 +172,14 @@ def run_step9_activate(
             "release": manifest.release,
             "io_weighted": io_weighted,
         }
+
+    if not io_weighted and not allow_unweighted_io:
+        raise PreconditionError(
+            f"refusing unweighted slot B image write while station is recording: "
+            f"IOWeight={switcher_mod.WORKER_IO_WEIGHT} systemd-run runner is unavailable "
+            "(ensure root + systemd-run + silvasonic-slot, or pass --allow-unweighted-io "
+            "in non-systemd test environments)"
+        )
 
     step7._stream_slot_b_images(
         bundle_path=bundle_path,
@@ -401,6 +412,7 @@ def run_step9_rollback(
     """One-command way back from Step 9: ``autoboot.txt`` back to slot A (in place, R6, R17)."""
     store = StateStore(state_dir)
     state = store.load()
+    require_step12_not_started(state, action="roll back step 9")
     _verify_gpt(disk_path, state)
 
     step11_st = state.get("steps", {}).get("11", {}).get("status")

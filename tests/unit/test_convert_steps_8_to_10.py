@@ -98,6 +98,7 @@ def _make_step7_proven_env(
         slot_b_root_dir=fx["slot_b_root"],
         chown_fn=fx["fs_ops"].chown,
         owner_fn=fx["fs_ops"].get_owner,
+        allow_unweighted_io=True,
         apply=True,
     )
 
@@ -472,6 +473,7 @@ class TestStep9CleanRewriteActivateAndRollbackR6:
             dt_root=fx["dt_root"],
             owner_fn=fx["fs_ops"].get_owner,
             reboot_fn=reboots.append,
+            allow_unweighted_io=True,
             apply=True,
         )
         assert r_act["status"] == "activated"

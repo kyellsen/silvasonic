@@ -470,6 +470,65 @@ def resolve_partition_device(disk_path: Path, part_number: int) -> Path:
     return disk_path.parent / f"{name}{sep}{part_number}"
 
 
+def verify_confirmed_running_image_slot(
+    *,
+    data_dir: Path,
+    bootsel_dir: Path,
+    dt_root: Path | None,
+    slot_lib_dir: Path | None,
+    step_label: str,
+    require_dt: bool = True,
+) -> str:
+    """Verify the running slot is a confirmed image slot (shared by Steps 11 and 12, M2).
+
+    Accepts a trial boot (``tryboot=1`` in device tree) whose booted partition
+    matches the slot confirmed by BOTH ``autoboot.txt`` and ``data/update/state.json``
+    with ``pending_trial is None``, matching ``silvasonic_slot.switcher``.
+    """
+    autoboot_mod = load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
+    state_mod = load_slot_module("state", slot_lib_dir=slot_lib_dir)
+
+    slot_st = state_mod.read_state(data_dir / "update" / "state.json")
+    if (
+        slot_st is None
+        or slot_st.pending_trial is not None
+        or slot_st.confirmed_slot not in ("a", "b")
+    ):
+        raise PreconditionError(
+            f"refusing {step_label}: data/update/state.json does not record a confirmed A/B slot "
+            "without a pending trial"
+        )
+    confirmed_slot = slot_st.confirmed_slot
+    slot_rec = slot_st.slots[confirmed_slot]
+    if slot_rec.kind != "image" or slot_rec.status != "confirmed":
+        raise PreconditionError(
+            f"refusing {step_label}: confirmed slot {confirmed_slot!r} is not a confirmed "
+            f"image slot (kind={slot_rec.kind!r}, status={slot_rec.status!r})"
+        )
+
+    ab_state = autoboot_mod.inspect_autoboot_file(bootsel_dir / "autoboot.txt")
+    expected_ab = f"valid_{confirmed_slot}"
+    if ab_state != expected_ab:
+        raise PreconditionError(
+            f"refusing {step_label}: partition 1 autoboot.txt state is {ab_state!r}, expected "
+            f"{expected_ab!r} matching confirmed slot {confirmed_slot!r}"
+        )
+
+    dt_available = dt_root is not None or (
+        Path("/proc/device-tree/chosen/bootloader/partition").is_file()
+        or Path("/run/silvasonic-dt/chosen/bootloader/partition").is_file()
+    )
+    if require_dt or dt_available:
+        booted_part, _is_trial = read_raw_dt_boot_info(dt_root)
+        expected_part = 3 if confirmed_slot == "a" else 4
+        if booted_part != expected_part:
+            raise PreconditionError(
+                f"refusing {step_label}: booted device tree reports partition={booted_part}, "
+                f"expected confirmed slot {confirmed_slot!r} (partition={expected_part})"
+            )
+    return confirmed_slot
+
+
 def make_slot_write_runner(
     *,
     slot_bin: Path | None = None,

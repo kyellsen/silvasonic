@@ -659,6 +659,22 @@ def run_step8_arm(
 
     prev_created_dirs = list(step8_state.get("created_dirs") or [])
     with _open_root_b() as rb_dir, _open_boot_b() as bb_dir:
+        # L1: Save the pristine cmdline-b.txt durably BEFORE editing boot-b so a kill at
+        # step8.no_root.after_cmdline never loses the original command line on resume!
+        if trial == "no-root" and orig_boot_b_cmdline is None:
+            if bb_dir is None:
+                raise PreconditionError(
+                    "no-root trial requires access to boot-b to read cmdline-b.txt"
+                )
+            cmdline_src = bb_dir / "cmdline-b.txt"
+            if not cmdline_src.is_file():
+                raise PreconditionError(f"cmdline-b.txt not found on boot-b at {cmdline_src}")
+            orig_boot_b_cmdline = cmdline_src.read_text(encoding="utf-8")
+            step8_state["orig_boot_b_cmdline"] = orig_boot_b_cmdline
+            step8_state["boot_b_cmdline_dirty"] = True
+            state["step8"] = step8_state
+            store.save(state, hook=hook)
+
         fault_meta = _inject_fault_into_slot_b(
             trial=trial,
             trial_id=trial_id,

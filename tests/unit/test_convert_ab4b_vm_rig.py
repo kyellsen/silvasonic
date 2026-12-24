@@ -291,6 +291,7 @@ class TestStep9AndStep10KillSweepsR17:
             dt_root=base_fx["dt_root"],
             owner_fn=base_fx["fs_ops"].get_owner,
             reboot_fn=lambda _arg: None,
+            allow_unweighted_io=True,
             apply=True,
             hook=act_pts.append,
         )
@@ -331,6 +332,7 @@ class TestStep9AndStep10KillSweepsR17:
                     dt_root=fx["dt_root"],
                     owner_fn=fx["fs_ops"].get_owner,
                     reboot_fn=lambda _arg: None,
+                    allow_unweighted_io=True,
                     apply=True,
                     hook=_kill_at(pt),
                 )
@@ -347,6 +349,7 @@ class TestStep9AndStep10KillSweepsR17:
                 dt_root=fx["dt_root"],
                 owner_fn=fx["fs_ops"].get_owner,
                 reboot_fn=lambda _arg: None,
+                allow_unweighted_io=True,
                 apply=True,
             )
             assert res["status"] == "activated"

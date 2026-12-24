@@ -527,6 +527,7 @@ def _cmd_step7(args: argparse.Namespace) -> int:
         platform=args.platform,
         persistence_path=args.persistence_tsv,
         models_source_dir=args.models_dir,
+        allow_unweighted_io=args.allow_unweighted_io,
         apply=args.apply,
     )
     if args.json:
@@ -556,7 +557,18 @@ def _cmd_verify_slot_b(args: argparse.Namespace) -> int:
     if args.disk is None and args.slot_b_root is None:
         raise common.PreconditionError("--disk or --slot-b-root is required for verify-slot-b")
     store = common.StateStore(args.state_dir)
-    models = store.load().get("step7", {}).get("models", []) if store.exists() else []
+    if not store.exists():
+        raise common.PreconditionError(
+            "conversion state has no recorded step 7 model list (state.json missing); "
+            "run `step7 --apply` before `verify-slot-b`"
+        )
+    step7_rec = store.load().get("step7")
+    if not isinstance(step7_rec, dict) or not isinstance(step7_rec.get("models"), list):
+        raise common.PreconditionError(
+            "conversion state has no recorded step 7 model list (step 7 did not finish); "
+            "refusing to report verify-slot-b OK without verifying models"
+        )
+    models = step7_rec["models"]
     if args.slot_b_root is not None:
         findings = step7.verify_slot_b_ready(
             root=args.root,
@@ -687,6 +699,7 @@ def _cmd_step9(args: argparse.Namespace) -> int:
             keyring_path=args.keyring,
             state_dir=args.state_dir,
             platform=args.platform,
+            allow_unweighted_io=args.allow_unweighted_io,
             trigger_reboot=not args.no_reboot,
             apply=args.apply,
         )
@@ -1112,6 +1125,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_step7.add_argument(
         "--models-dir", type=Path, default=None, help="Optional source directory for models."
     )
+    p_step7.add_argument(
+        "--allow-unweighted-io",
+        action="store_true",
+        help="Allow unweighted slot writes when IOWeight=50 systemd-run runner is unavailable.",
+    )
     p_step7.set_defaults(func=_cmd_step7)
 
     p_step7_rb = sub.add_parser(
@@ -1179,6 +1197,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_step9.add_argument("--boot-b-part", type=Path, default=None, help="Partition 4 (boot-b).")
     p_step9.add_argument("--root-b-part", type=Path, default=None, help="Partition 6 (root-b).")
     p_step9.add_argument("--data-dir", type=Path, default=Path("/data"), help="Data mount point.")
+    p_step9.add_argument(
+        "--allow-unweighted-io",
+        action="store_true",
+        help="Allow unweighted slot writes when IOWeight=50 systemd-run runner is unavailable.",
+    )
     p_step9.add_argument("--no-reboot", action="store_true", help="Do not invoke reboot.")
     p_step9.set_defaults(func=_cmd_step9)
 

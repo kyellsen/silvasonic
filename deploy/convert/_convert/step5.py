@@ -18,6 +18,7 @@ from _convert.common import (
     fingerprint_from_table,
     get_disk_size_bytes,
     require_copies_verified,
+    require_step12_not_started,
     require_step_proven,
     utc_now_iso,
     verify_disk_fingerprint,
@@ -273,6 +274,7 @@ def run_step5_rollback(
     """Restore saved sector 0 first and clear both GPT copies, strictly gated on this disk (H2)."""
     store = StateStore(state_dir)
     state = store.load()
+    require_step12_not_started(state, action="roll back step 5")
     layout = gpt.TargetLayout.from_dict(state["target_layout"])
     saved_sec0 = _load_verified_saved_sector0(state, layout.sector_size)
 

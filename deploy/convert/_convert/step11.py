@@ -51,6 +51,7 @@ from _convert.common import (
     merge_and_enforce_recorded_keeps,
     require_copies_verified,
     require_no_later_step_proven,
+    require_step12_not_started,
     require_step_proven,
     utc_now_iso,
     verify_disk_fingerprint,
@@ -381,54 +382,18 @@ def _verify_autoboot_and_confirmed_slot(
     dt_root: Path | None,
     slot_lib_dir: Path | None,
 ) -> str:
-    """Refuse Step 11 unless ``autoboot.txt`` points to the confirmed running image slot (H1)."""
-    autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
-    state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
-
-    slot_st = state_mod.read_state(data_dir / "update" / "state.json")
-    if (
-        slot_st is None
-        or slot_st.pending_trial is not None
-        or slot_st.confirmed_slot not in ("a", "b")
-    ):
-        raise PreconditionError(
-            "refusing step 11: data/update/state.json does not record a confirmed A/B slot "
-            "without a pending trial"
-        )
-    confirmed_slot = slot_st.confirmed_slot
-    slot_rec = slot_st.slots[confirmed_slot]
-    if slot_rec.kind != "image" or slot_rec.status != "confirmed":
-        raise PreconditionError(
-            f"refusing step 11: confirmed slot {confirmed_slot!r} is not a confirmed image slot "
-            f"(kind={slot_rec.kind!r}, status={slot_rec.status!r})"
-        )
-
+    """Refuse Step 11 unless ``autoboot.txt`` and state confirm the running image slot (M2)."""
     with _open_bootsel(
         boot_part_path=boot_part_path, bootsel_mount_dir=bootsel_mount_dir, writable=False
     ) as p1_dir:
-        ab_state = autoboot_mod.inspect_autoboot_file(p1_dir / "autoboot.txt")
-    expected_ab = f"valid_{confirmed_slot}"
-    if ab_state != expected_ab:
-        raise PreconditionError(
-            f"refusing step 11: partition 1 autoboot.txt state is {ab_state!r}, expected "
-            f"{expected_ab!r} matching confirmed slot {confirmed_slot!r} "
-            "(would leave disk unbootable)"
+        return slot_bridge.verify_confirmed_running_image_slot(
+            data_dir=data_dir,
+            bootsel_dir=p1_dir,
+            dt_root=dt_root,
+            slot_lib_dir=slot_lib_dir,
+            step_label="step 11",
+            require_dt=False,
         )
-
-    dt_available = dt_root is not None or (
-        Path("/proc/device-tree/chosen/bootloader/partition").is_file()
-        or Path("/run/silvasonic-dt/chosen/bootloader/partition").is_file()
-    )
-    if dt_available:
-        booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
-        expected_part = 3 if confirmed_slot == "a" else 4
-        if booted_part != expected_part or is_trial:
-            raise PreconditionError(
-                f"refusing step 11: booted device tree reports partition={booted_part} "
-                f"tryboot={is_trial}, expected confirmed slot {confirmed_slot!r} "
-                f"(partition={expected_part}, tryboot=False)"
-            )
-    return confirmed_slot
 
 
 def _exempt_top_entries(data_dir: Path, state_dir: Path) -> set[str]:
@@ -838,12 +803,8 @@ def run_step11_rollback(
     """Way back from Step 11: move everything back by renames and re-exchange links (R8, R17)."""
     store = StateStore(state_dir)
     state = store.load()
+    require_step12_not_started(state, action="roll back step 11")
     _verify_gpt(disk_path, state)
-
-    if state.get("steps", {}).get("12", {}).get("status") == "proven":
-        raise PreconditionError(
-            "cannot roll back step 11 after step 12 removed legacy-root/ and legacy-boot/"
-        )
 
     plan = [
         f"Step 11 rollback plan for {data_dir}:",

@@ -94,44 +94,15 @@ def _verify_running_slot_confirmed(
     dt_root: Path | None,
     slot_lib_dir: Path | None,
 ) -> str:
-    """Refuse unless the currently booted slot is a confirmed image slot."""
-    booted_part, is_trial = slot_bridge.read_raw_dt_boot_info(dt_root)
-    if booted_part not in (3, 4):
-        raise PreconditionError(
-            f"step 12 requires running from a confirmed image slot (3 or 4), "
-            f"found booted partition {booted_part}"
-        )
-    booted_slot = "a" if booted_part == 3 else "b"
-
-    autoboot_mod = slot_bridge.load_slot_module("autoboot", slot_lib_dir=slot_lib_dir)
-    state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
-
-    ab_state = autoboot_mod.inspect_autoboot_file(bootsel_dir / "autoboot.txt")
-    expected_ab = f"valid_{booted_slot}"
-    if ab_state != expected_ab:
-        raise PreconditionError(
-            f"running slot {booted_slot!r} is not confirmed in autoboot.txt "
-            f"(got {ab_state!r}, expected {expected_ab!r})"
-        )
-    if is_trial and ab_state != expected_ab:
-        raise PreconditionError(f"running slot {booted_slot!r} is an unconfirmed trial boot")
-
-    slot_st = state_mod.read_state(data_dir / "update" / "state.json")
-    if slot_st is None:
-        raise PreconditionError("data/update/state.json is missing; running slot not confirmed")
-    if (
-        slot_st.confirmed_slot != booted_slot
-        or slot_st.slots[booted_slot].status != "confirmed"
-        or slot_st.slots[booted_slot].kind != "image"
-        or slot_st.pending_trial is not None
-    ):
-        raise PreconditionError(
-            f"running slot {booted_slot!r} is not a confirmed image slot in state.json "
-            f"(confirmed_slot={slot_st.confirmed_slot!r}, "
-            f"status={slot_st.slots[booted_slot].status!r}, "
-            f"pending_trial={slot_st.pending_trial is not None})"
-        )
-    return booted_slot
+    """Refuse unless the currently booted slot is a confirmed image slot (shared M2 gate)."""
+    return slot_bridge.verify_confirmed_running_image_slot(
+        data_dir=data_dir,
+        bootsel_dir=bootsel_dir,
+        dt_root=dt_root,
+        slot_lib_dir=slot_lib_dir,
+        step_label="step 12",
+        require_dt=True,
+    )
 
 
 @contextlib.contextmanager
@@ -226,14 +197,9 @@ def run_step12(
                     "deleting."
                 )
 
-        # Support idempotent resume after a kill between removal and final state write (R17)
+        # L2: Support idempotent resume after a kill at ANY point once step12_pending is saved!
         pending = state.get("step12_pending")
-        if (
-            isinstance(pending, dict)
-            and isinstance(pending.get("required_confirmation"), str)
-            and not legacy_root.exists()
-            and not legacy_boot.exists()
-        ):
+        if isinstance(pending, dict) and isinstance(pending.get("required_confirmation"), str):
             lr_bytes = int(pending["legacy_root_bytes"])
             lb_bytes = int(pending["legacy_boot_bytes"])
             required_confirm = str(pending["required_confirmation"])
@@ -283,14 +249,24 @@ def run_step12(
             f"pass --confirm-delete {required_confirm!r}"
         )
 
-    # Persist pending record BEFORE deleting so a kill before final state save can resume (R17)
+    # Persist pending record & in_progress status BEFORE deleting (M1, L2, R17)
+    started_iso = (
+        str(state["step12_pending"]["started_at"])
+        if isinstance(state.get("step12_pending"), dict)
+        and isinstance(state["step12_pending"].get("started_at"), str)
+        else utc_now_iso()
+    )
     state["step12_pending"] = {
         "legacy_root": str(legacy_root),
         "legacy_root_bytes": lr_bytes,
         "legacy_boot": str(legacy_boot),
         "legacy_boot_bytes": lb_bytes,
         "required_confirmation": required_confirm,
-        "started_at": utc_now_iso(),
+        "started_at": started_iso,
+    }
+    state["steps"]["12"] = {
+        "status": "in_progress",
+        "started_at": started_iso,
     }
     store.save(state, hook=hook)
 
