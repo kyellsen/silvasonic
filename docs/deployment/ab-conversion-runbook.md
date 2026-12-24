@@ -542,7 +542,7 @@ sudo python3 /silvasonic-convert/convert.py --disk <disk> --apply \
   step8 --trial held --phase arm --boot-b-part <boot-b-part> --root-b-part <root-b-part>
 ```
 
-While the station is booted in slot B during the held window, sign in as **`station`** (note the account name change from Step 7), verify SSH, Wi-Fi/Tailscale, recording, and run the acceptance check:
+While the station is booted in slot B during the held window, sign in as **`station`** (note the account name change from Step 7), verify SSH and Wi-Fi, recording, and run the acceptance check:
 
 ```bash
 sudo python3 /data/silvasonic-convert/convert.py \

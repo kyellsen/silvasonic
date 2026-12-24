@@ -402,7 +402,7 @@ Every step but 11 and 12 ends in today's system or, from step 9 on, in a slot th
 
 A trial that panics or is not confirmed ends in today's system without a person (§5.5). **Two failures of step 8 need one, to cycle the power,** after which today's system boots [F]: boot files the firmware cannot load, because the bootloader's own watchdog is unset (§5.9, 3), and a watchdog that turns out not to work. The first is possible at the image's first boot on the board (A-4), the second in the trial made to show it (A-12). After step 8 both are shown.
 
-**The Janitor afterwards.** The writable space is 25.0 GiB smaller (about 856 GiB instead of 881 GiB); 70 % of it is about 599 GiB, and the station held 616 GiB before the thinning [S]. The thinning removed about as much as the 17.5 GiB difference, and the Janitor removes the rest by itself (A-14).
+**The Janitor afterwards.** The writable space is 25.0 GiB smaller (about 856 GiB instead of 881 GiB); 70 % of it is about 599 GiB, and the station held 616 GiB before the thinning [S]. The thinning removed about 17.5 GiB, matching the 17 GiB difference (616 minus 599 GiB), and the Janitor removes any remainder by itself (A-14).
 
 ### 5.7 Proof before the station
 
