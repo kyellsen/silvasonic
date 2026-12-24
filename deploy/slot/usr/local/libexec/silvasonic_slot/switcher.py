@@ -61,6 +61,7 @@ from .provisioned import (
     provisioned_mark_exists,
     read_provisioned_mark,
     remove_provisioned_mark_durable,
+    sanitize_single_line,
     write_provisioned_mark_durable,
 )
 from .state import (
@@ -762,11 +763,14 @@ class SlotSwitcher:
                 failed_check="running_release_unknown",
             )
         expected_schema = slot_rec.schema_head or self._running_schema_head()
+        boot_wall_s = (
+            max(0.0, self._now_utc().timestamp() - 5.0) if self._is_clock_synced() else 0.0
+        )
         return run_confirmation(
             env=self._env,
             expected_release=expected_release,
             expected_schema_head=expected_schema,
-            boot_wall_s=0.0,
+            boot_wall_s=boot_wall_s,
             pre_switch_recorders={},
             recorders_known=False,
             recording_timeout_s=self._cfg.recording_timeout_s,
@@ -785,8 +789,12 @@ class SlotSwitcher:
         target_state: ProvisionedState = "failed",
     ) -> None:
         now_iso = utc_now_iso(self._now_utc())
+        clean_check = sanitize_single_line(failed_check) or "first_boot_failed"
+        clean_reason = sanitize_single_line(reason) or clean_check
         log_reason = (
-            reason if reason.startswith(f"{failed_check}:") else f"{failed_check}: {reason}"
+            clean_reason
+            if clean_reason.startswith(f"{clean_check}:")
+            else f"{clean_check}: {clean_reason}"
         )
         with contextlib.suppress(OSError):
             append_audit_log(
@@ -804,8 +812,8 @@ class SlotSwitcher:
         self._hit_kill_hook("first_boot.after_failed_log_before_mark")
         if mark is not None:
             mark.state = target_state
-            mark.failed_check = failed_check
-            mark.failure_reason = reason
+            mark.failed_check = clean_check
+            mark.failure_reason = clean_reason
             mark.failed_at = now_iso
             mark.updated_at = now_iso
             write_provisioned_mark_durable(
@@ -834,14 +842,25 @@ class SlotSwitcher:
             "pending_trial": state.to_dict()["pending_trial"] if state is not None else None,
         }
         if data_mounted and provisioned_mark_exists(self._cfg.provisioned_path):
+            can_activate = (
+                not booted.is_trial
+                and state is not None
+                and state.confirmed_slot == booted.slot
+                and ab_default == booted.slot
+                and state.slots[other_slot(booted.slot)].status == "written"
+            )
             try:
                 mark = read_provisioned_mark(self._cfg.provisioned_path)
             except ProvisionedMarkError as exc:
-                out["first_boot"] = format_first_boot_status_line(None, error=str(exc))
+                out["first_boot"] = format_first_boot_status_line(
+                    None, error=str(exc), can_activate=False, in_trial=booted.is_trial
+                )
                 out["provisioned"] = {"valid": False, "error": str(exc)}
             else:
                 if mark is not None:
-                    out["first_boot"] = format_first_boot_status_line(mark)
+                    out["first_boot"] = format_first_boot_status_line(
+                        mark, can_activate=can_activate, in_trial=booted.is_trial
+                    )
                     out["provisioned"] = mark.to_dict()
         return out
 
@@ -1476,6 +1495,18 @@ class SlotSwitcher:
                         reason=str(exc),
                         target_state=target_state,
                     )
+                raise
+            except OSError as exc:
+                if mark is not None:
+                    meta_release, _ = self._running_metadata()
+                    with contextlib.suppress(OSError):
+                        self._record_first_boot_failure(
+                            slot=running_slot,
+                            release=state.slots[running_slot].release or meta_release,
+                            mark=mark,
+                            failed_check="arm_io_error",
+                            reason=str(exc),
+                        )
                 raise
 
     def first_boot(self) -> dict[str, Any]:
