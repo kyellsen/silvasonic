@@ -1143,6 +1143,30 @@ export interface operations {
             default: components["responses"]["Problem"];
         };
     };
+    deleteFleetStation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The station's own identifier (`Station.id`) */
+                station_id: components["parameters"]["StationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Deleted */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: components["responses"]["CsrfRejected"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Problem"];
+        };
+    };
     updateFleetStationLifecycle: {
         parameters: {
             query?: never;
@@ -1172,30 +1196,6 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
-            default: components["responses"]["Problem"];
-        };
-    };
-    deleteFleetStation: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description The station's own identifier (`Station.id`) */
-                station_id: components["parameters"]["StationId"];
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Deleted */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            403: components["responses"]["CsrfRejected"];
-            404: components["responses"]["NotFound"];
             default: components["responses"]["Problem"];
         };
     };
