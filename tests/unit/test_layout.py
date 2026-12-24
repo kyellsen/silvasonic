@@ -47,6 +47,7 @@ PERSISTENCE_TSV = REPO_ROOT / "deploy" / "image" / "persistence.tsv"
 if str(LAYOUT_ROOT) not in sys.path:
     sys.path.insert(0, str(LAYOUT_ROOT))
 
+from silvasonic.test_utils.station_vm.disk_io import read_fat_file  # noqa: E402
 from silvasonic_layout import filesystems, persistence, table  # noqa: E402
 
 MIB = 1024 * 1024
@@ -67,6 +68,60 @@ def _make_blank_disk(path: Path, size_bytes: int, *, sentinel: bool = False) -> 
             fh.write(b"BOOTSEL-INTERIOR" * 64)
             fh.seek(1_050_624 * 512)
             fh.write(b"DATA-INTERIOR!!!" * 64)
+
+
+def _make_dos_mbr_disk(path: Path, size_bytes: int) -> None:
+    """Create a sparse disk carrying a standard non-protective DOS MBR (type 0x0C)."""
+    _make_blank_disk(path, size_bytes)
+    mbr = bytearray(512)
+    mbr[446:462] = struct.pack(
+        "<B3sB3sII", 0x00, b"\x00\x00\x00", 0x0C, b"\x00\x00\x00", 2048, 100_000
+    )
+    mbr[510:512] = b"\x55\xaa"
+    with path.open("r+b") as fh:
+        fh.seek(0)
+        fh.write(mbr)
+
+
+def _fat32_cluster_count(disk_path: Path, offset_bytes: int) -> tuple[int, int]:
+    """Read a FAT32 BPB at *offset_bytes* and return ``(sectors_per_cluster, cluster_count)``."""
+    with disk_path.open("rb") as fh:
+        fh.seek(offset_bytes)
+        bpb = fh.read(512)
+    assert len(bpb) == 512 and bpb[510:512] == b"\x55\xaa"
+    sectors_per_cluster = bpb[13]
+    reserved_sectors = struct.unpack_from("<H", bpb, 14)[0]
+    num_fats = bpb[16]
+    total_sectors_16 = struct.unpack_from("<H", bpb, 19)[0]
+    total_sectors_32 = struct.unpack_from("<I", bpb, 32)[0]
+    total_sectors = total_sectors_16 or total_sectors_32
+    sectors_per_fat_16 = struct.unpack_from("<H", bpb, 22)[0]
+    sectors_per_fat_32 = struct.unpack_from("<I", bpb, 36)[0]
+    sectors_per_fat = sectors_per_fat_16 or sectors_per_fat_32
+    data_sectors = total_sectors - reserved_sectors - (num_fats * sectors_per_fat)
+    return sectors_per_cluster, data_sectors // sectors_per_cluster
+
+
+def _write_raw_gpt_with_partitions(
+    disk: Path,
+    disk_bytes: int,
+    partitions: tuple[table.PartitionSpec, ...],
+) -> None:
+    """Write a syntactically valid, CRC-correct GPT for arbitrary *partitions* (for L4 tests)."""
+    _make_blank_disk(disk, disk_bytes)
+    total_sectors = disk_bytes // 512
+    ent_sectors = table.entry_array_sectors(512)
+    fake_layout = table.DiskLayout(
+        disk_bytes=disk_bytes,
+        sector_size=512,
+        total_sectors=total_sectors,
+        entry_array_sectors=ent_sectors,
+        first_usable_lba=2 + ent_sectors,
+        last_usable_lba=total_sectors - 2 - ent_sectors,
+        partitions=partitions,
+    )
+    ids = table.generate_gpt_identifiers(len(partitions))
+    table.write_gpt(disk, fake_layout, ids)
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +450,7 @@ class TestR3GptEncodeParseWrite:
             assert uuid.UUID(sf_part["type"]) == want.type_guid
             assert uuid.UUID(sf_part["uuid"]) == want_guid
 
+    @pytest.mark.parametrize("prior_state", ["blank", "old_gpt", "old_dos"])
     @pytest.mark.parametrize(
         "stop_point",
         [
@@ -409,12 +465,25 @@ class TestR3GptEncodeParseWrite:
             "before_protective_mbr",
         ],
     )
-    def test_stop_before_last_write_leaves_no_table(self, tmp_path: Path, stop_point: str) -> None:
-        disk = tmp_path / f"stopped-{stop_point}.img"
+    def test_stop_before_last_write_leaves_no_table(
+        self, tmp_path: Path, prior_state: str, stop_point: str
+    ) -> None:
+        disk = tmp_path / f"stopped-{prior_state}-{stop_point}.img"
         disk_bytes = 64 * 10**9
-        _make_blank_disk(disk, disk_bytes)
         layout = table.compute_layout(disk_bytes, 512)
         identifiers = table.generate_gpt_identifiers()
+
+        if prior_state == "blank":
+            _make_blank_disk(disk, disk_bytes)
+        elif prior_state == "old_gpt":
+            _make_blank_disk(disk, disk_bytes)
+            table.write_gpt(disk, layout, table.generate_gpt_identifiers())
+            table.clear_table(disk, sector_size=512)
+        elif prior_state == "old_dos":
+            _make_dos_mbr_disk(disk, disk_bytes)
+            table.clear_table(disk, sector_size=512)
+        else:
+            pytest.fail(f"unexpected prior_state: {prior_state}")
 
         def killer(point: str) -> None:
             if point == stop_point:
@@ -433,8 +502,101 @@ class TestR3GptEncodeParseWrite:
             pytest.skip("sfdisk binary not installed in environment")
         res = subprocess.run([sfdisk, "--json", str(disk)], capture_output=True, text=True)
         assert res.returncode != 0, (
-            f"sfdisk unexpectedly recognized a table when stopped at {stop_point}: {res.stdout}"
+            f"sfdisk unexpectedly recognized a table on {prior_state} when stopped at "
+            f"{stop_point}: {res.stdout}"
         )
+
+    @pytest.mark.parametrize("prior_state", ["old_gpt", "old_dos"])
+    def test_write_gpt_refuses_non_blank_sector0_without_clear_table(
+        self, tmp_path: Path, prior_state: str
+    ) -> None:
+        """M1: write_gpt refuses any disk whose sector 0 is not blank until clear_table runs."""
+        disk = tmp_path / f"reused-{prior_state}.img"
+        disk_bytes = 64 * 10**9
+        layout = table.compute_layout(disk_bytes, 512)
+        if prior_state == "old_gpt":
+            _make_blank_disk(disk, disk_bytes)
+            table.write_gpt(disk, layout, table.generate_gpt_identifiers())
+        else:
+            _make_dos_mbr_disk(disk, disk_bytes)
+
+        with pytest.raises(table.InvalidLayoutError, match="sector 0"):
+            table.write_gpt(disk, layout, table.generate_gpt_identifiers())
+
+    def test_clear_table_clears_sector0_first_behind_hooks(self, tmp_path: Path) -> None:
+        """M1: clear_table zeros sector 0 first so any subsequent stop leaves no table."""
+        disk = tmp_path / "clear-hooks.img"
+        disk_bytes = 64 * 10**9
+        layout = table.compute_layout(disk_bytes, 512)
+        _make_blank_disk(disk, disk_bytes)
+        table.write_gpt(disk, layout, table.generate_gpt_identifiers())
+
+        seen: list[str] = []
+        table.clear_table(disk, sector_size=512, hook=seen.append)
+        assert seen[0] == "before_clear_sector0"
+        assert seen[1] == "after_clear_sector0"
+        assert "after_clear_backup_header" in seen
+
+        with pytest.raises(table.TableParseError):
+            table.parse_gpt(disk, sector_size=512)
+
+        # Stopping right after clearing sector 0 already leaves no table.
+        table.write_gpt(disk, layout, table.generate_gpt_identifiers())
+
+        def stop_after_s0(point: str) -> None:
+            if point == "after_clear_sector0":
+                raise _HookStop(point)
+
+        with pytest.raises(_HookStop):
+            table.clear_table(disk, sector_size=512, hook=stop_after_s0)
+
+        with pytest.raises(table.TableParseError):
+            table.parse_gpt(disk, sector_size=512)
+        sfdisk = shutil.which("sfdisk")
+        if sfdisk is not None:
+            res = subprocess.run([sfdisk, "--json", str(disk)], capture_output=True, text=True)
+            assert res.returncode != 0
+
+    def test_parse_gpt_rejects_overlapping_and_out_of_usable_range_entries(
+        self, tmp_path: Path
+    ) -> None:
+        """L4: parse_gpt validates usable-range bounds and non-overlap even when CRCs pass."""
+        disk_bytes = 64 * 10**9
+        total_sectors = disk_bytes // 512
+        last_usable = total_sectors - 34
+
+        # Overlapping partitions with valid CRC32.
+        overlap_disk = tmp_path / "overlap.img"
+        _write_raw_gpt_with_partitions(
+            overlap_disk,
+            disk_bytes,
+            (
+                table.PartitionSpec(1, "p1", table.GUID_BASIC_DATA, 2048, 4096),
+                table.PartitionSpec(2, "p2", table.GUID_BASIC_DATA, 4096, 4096),
+            ),
+        )
+        with pytest.raises(table.TableParseError, match="overlap"):
+            table.parse_gpt(overlap_disk, sector_size=512)
+
+        # Partition extending past last_usable_lba with valid CRC32.
+        past_end_disk = tmp_path / "past-end.img"
+        _write_raw_gpt_with_partitions(
+            past_end_disk,
+            disk_bytes,
+            (table.PartitionSpec(1, "p1", table.GUID_BASIC_DATA, last_usable - 10, 20),),
+        )
+        with pytest.raises(table.TableParseError, match="usable range"):
+            table.parse_gpt(past_end_disk, sector_size=512)
+
+        # Partition starting before first_usable_lba with valid CRC32.
+        before_start_disk = tmp_path / "before-start.img"
+        _write_raw_gpt_with_partitions(
+            before_start_disk,
+            disk_bytes,
+            (table.PartitionSpec(1, "p1", table.GUID_BASIC_DATA, 10, 100),),
+        )
+        with pytest.raises(table.TableParseError, match="usable range"):
+            table.parse_gpt(before_start_disk, sector_size=512)
 
     def test_parse_gpt_falls_back_to_backup_when_primary_is_corrupted(self, tmp_path: Path) -> None:
         disk = tmp_path / "backup-fallback.img"
@@ -530,6 +692,8 @@ class TestFilesystems:
             "BOOT",
             "/var/tmp/boot.img",
         )
+        # Must include explicit cluster size (-s 8 for 512 MiB) so mkfs.vfat does not
+        # pick 64 sectors/cluster from the whole disk size (H1).
         assert filesystems.bootsel_mkfs_args(
             "/dev/sdz",
             offset_bytes=1 * MIB,
@@ -540,6 +704,8 @@ class TestFilesystems:
             "32",
             "-n",
             "BOOTSEL",
+            "-s",
+            "8",
             "--offset",
             "2048",
             "/dev/sdz",
@@ -636,6 +802,48 @@ class TestFilesystems:
         assert res_fsck.returncode == 0, f"{res_fsck.stdout}\n{res_fsck.stderr}"
         # 60 MiB / 64 KiB = 960 inodes
         assert "/960 files" in res_fsck.stdout
+
+    @pytest.mark.parametrize("disk_bytes", [64 * 10**9, 1000 * 10**9])
+    def test_bootsel_at_offset_on_real_medium_sizes_is_valid_fat32_and_readable(
+        self, tmp_path: Path, disk_bytes: int
+    ) -> None:
+        """H1: bootsel on 64 GB / 1 TB sparse disk has >= 65525 clusters and reads autoboot.txt."""
+        for tool in ("mkfs.vfat", "mcopy"):
+            if shutil.which(tool) is None:
+                pytest.skip(f"{tool} binary not installed in environment")
+
+        disk = tmp_path / f"medium-{disk_bytes}.img"
+        _make_blank_disk(disk, disk_bytes)
+        layout = table.compute_layout(disk_bytes, 512)
+        bootsel = layout.partition_by_label("bootsel")
+
+        cmd = filesystems.bootsel_mkfs_args(
+            disk,
+            offset_bytes=bootsel.offset_bytes(512),
+            size_bytes=bootsel.size_bytes(512),
+        )
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        assert res.returncode == 0, res.stderr
+
+        spc, clusters = _fat32_cluster_count(disk, bootsel.offset_bytes(512))
+        assert spc == 8
+        assert clusters >= 65_525, f"invalid FAT32 cluster count: {clusters} (spc={spc})"
+
+        # Write autoboot.txt via mcopy, write GPT, and read back with station_vm's spec FAT reader.
+        ab_content = b"[all]\ntryboot_a_b=1\nboot_partition=3\n[tryboot]\nboot_partition=4\n"
+        ab_src = tmp_path / "autoboot.txt"
+        ab_src.write_bytes(ab_content)
+        target = filesystems.mcopy_target(disk, offset_bytes=bootsel.offset_bytes(512))
+        res_copy = subprocess.run(
+            ["mcopy", "-i", target, str(ab_src), "::autoboot.txt"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_copy.returncode == 0, res_copy.stderr
+
+        table.write_gpt(disk, layout, table.generate_gpt_identifiers())
+        assert read_fat_file(disk, "bootsel", "autoboot.txt") == ab_content
 
     def test_n5_inode_budget_holds_for_10s_segments_across_all_media_sizes(self) -> None:
         # ADR-0057 §7 N-5: 10 s segments = 8,640 segments/day per stream.
@@ -822,6 +1030,113 @@ class TestR4PersistenceAndStageDataTree:
         )
         with pytest.raises(persistence.PersistenceError, match="Bad image row"):
             persistence.stage_data_tree((row_bad_image,), persistence.DEFAULT_ACCOUNTS)
+
+    @pytest.mark.parametrize("bad_rel", [".", "./", "./host", "host/./ssh", "host//ssh"])
+    def test_refuses_dot_and_non_canonical_data_rel(self, tmp_path: Path, bad_rel: str) -> None:
+        """L1: data_rel='.' or non-canonical dot/empty segments must be rejected."""
+        row = persistence.PersistenceRow(
+            adr_item="Dot path",
+            kind="data_only",
+            data_rel=bad_rel,
+            target_path="",
+            owner="root",
+            group="root",
+            mode=0o755,
+            mount_dep_units=(),
+            notes="",
+        )
+        with pytest.raises(persistence.PersistenceError, match="Dot path"):
+            persistence.stage_data_tree((row,), persistence.DEFAULT_ACCOUNTS)
+
+        tsv = tmp_path / "dot.tsv"
+        tsv.write_text(
+            "adr_item\tkind\tdata_rel\ttarget_path\towner\tgroup\tmode\tmount_dep_units\tnotes\n"
+            f"Dot path\tdata_only\t{bad_rel}\t\troot\troot\t0755\t\tbad\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(persistence.PersistenceError, match="Dot path"):
+            persistence.load_persistence_table(tsv)
+
+    def test_refuses_file_and_directory_collisions_and_modeless_file_rows(self) -> None:
+        """L2: a path cannot be both a file and a directory, and file rows need a mode."""
+        file_row = persistence.PersistenceRow(
+            adr_item="File item",
+            kind="oneshot",
+            data_rel="host/conflict",
+            target_path="",
+            owner="root",
+            group="root",
+            mode=0o644,
+            mount_dep_units=(),
+            notes="",
+        )
+        same_dir_row = persistence.PersistenceRow(
+            adr_item="Dir item",
+            kind="data_only",
+            data_rel="host/conflict",
+            target_path="",
+            owner="root",
+            group="root",
+            mode=0o755,
+            mount_dep_units=(),
+            notes="",
+        )
+        sub_dir_row = persistence.PersistenceRow(
+            adr_item="Subdir item",
+            kind="data_only",
+            data_rel="host/conflict/sub",
+            target_path="",
+            owner="root",
+            group="root",
+            mode=0o755,
+            mount_dep_units=(),
+            notes="",
+        )
+        # File then directory (same path), and reverse order.
+        with pytest.raises(persistence.PersistenceError, match="Dir item"):
+            persistence.stage_data_tree((file_row, same_dir_row), persistence.DEFAULT_ACCOUNTS)
+        with pytest.raises(persistence.PersistenceError, match="File item"):
+            persistence.stage_data_tree((same_dir_row, file_row), persistence.DEFAULT_ACCOUNTS)
+
+        # File then subdirectory underneath it, and reverse order.
+        with pytest.raises(persistence.PersistenceError, match="Subdir item"):
+            persistence.stage_data_tree((file_row, sub_dir_row), persistence.DEFAULT_ACCOUNTS)
+        with pytest.raises(persistence.PersistenceError, match="File item"):
+            persistence.stage_data_tree((sub_dir_row, file_row), persistence.DEFAULT_ACCOUNTS)
+
+        # oneshot / seeded without an octal mode must be refused by name.
+        for kind, target in (("oneshot", ""), ("seeded", "/etc/machine-id")):
+            modeless = persistence.PersistenceRow(
+                adr_item=f"Modeless {kind}",
+                kind=kind,
+                data_rel="host/modeless",
+                target_path=target,
+                owner="root",
+                group="root",
+                mode=None,
+                mount_dep_units=(),
+                notes="",
+            )
+            with pytest.raises(persistence.PersistenceError, match=f"Modeless {kind}"):
+                persistence.stage_data_tree((modeless,), persistence.DEFAULT_ACCOUNTS)
+
+    def test_parser_error_reports_actual_file_line_number_after_comments(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: parser error messages must report the true 1-based line number in the file."""
+        tsv = tmp_path / "commented.tsv"
+        tsv.write_text(
+            "# comment line 1\n"
+            "# comment line 2\n"
+            "# comment line 3\n"
+            "\n"
+            "adr_item\tkind\tdata_rel\ttarget_path\towner\tgroup\tmode\tmount_dep_units\tnotes\n"
+            "Good row\tdata_only\tupdate\t\troot\troot\t0700\t\tok\n"
+            "Bad row\tunknown_kind\thost/x\t\troot\troot\t0755\t\tbad\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(persistence.PersistenceError, match=r":7 \("):
+            persistence.load_persistence_table(tsv)
 
 
 # ---------------------------------------------------------------------------
