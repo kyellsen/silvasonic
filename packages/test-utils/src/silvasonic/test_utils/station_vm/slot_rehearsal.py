@@ -26,6 +26,7 @@ Implements the rehearsal module of ADR-0044 §5.2 to §5.5 and §5.7 (cases 1, 2
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import csv
@@ -39,6 +40,7 @@ import os
 import re
 import secrets
 import shutil
+import statistics
 import subprocess
 import sys
 import tarfile
@@ -1379,22 +1381,108 @@ def read_ext4_file_optional(disk_path: Path, partition: int | str, guest_path: s
         raise
 
 
-def snapshot_sqlite_files(
+def mutate_boot_config_txt(
     disk_path: Path,
+    partition: int | str,
     *,
-    partition: int | str = "data",
-    db_rel_path: str = "/silvasonic/database/silvasonic.db",
-) -> dict[str, bytes | None]:
-    """Snapshot the main SQLite database plus ``-wal`` sidecar (L2, LV6).
+    remove_keys: Sequence[str] = (),
+    set_keys: Mapping[str, str] | None = None,
+) -> str:
+    """Modify ``config.txt`` inside a FAT boot partition without root (Case 6 controls)."""
+    mcopy = _require_tool("mcopy")
+    table = read_partition_table(disk_path)
+    entry = table.find_partition(partition)
+    current = read_fat_file(disk_path, partition, "config.txt").decode("utf-8")
+    remove_set = {k.strip().lower() for k in remove_keys}
+    updates = {k.strip().lower(): (k.strip(), str(v)) for k, v in (set_keys or {}).items()}
+    seen_updates: set[str] = set()
 
-    Excludes ``-shm``, which is a shared-memory WAL index cache rebuilt by the
-    first opener after every reboot.
-    """
-    base_name = Path(db_rel_path).name
-    return {
-        base_name: read_ext4_file_optional(disk_path, partition, db_rel_path),
-        f"{base_name}-wal": read_ext4_file_optional(disk_path, partition, f"{db_rel_path}-wal"),
-    }
+    out_lines: list[str] = []
+    for raw_line in current.splitlines():
+        stripped = raw_line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip().lower()
+            if key in remove_set:
+                continue
+            if key in updates:
+                orig_k, new_v = updates[key]
+                out_lines.append(f"{orig_k}={new_v}")
+                seen_updates.add(key)
+                continue
+        out_lines.append(raw_line)
+    for key, (orig_k, new_v) in updates.items():
+        if key not in seen_updates:
+            out_lines.append(f"{orig_k}={new_v}")
+    updated = "\n".join(out_lines) + "\n"
+
+    with tempfile.TemporaryDirectory(dir=disk_path.parent, prefix=".configtxt-") as td:
+        tmp_f = Path(td) / "config.txt"
+        tmp_f.write_text(updated, encoding="utf-8")
+        _run_tool(
+            [
+                mcopy,
+                "-o",
+                "-i",
+                f"{disk_path}@@{entry.start_bytes}",
+                str(tmp_f),
+                "::config.txt",
+            ],
+            env={**os.environ, "MTOOLS_SKIP_CHECK": "1"},
+            context="mcopy config.txt",
+        )
+    return updated
+
+
+def mutate_root_fstab_option(
+    disk_path: Path,
+    partition: int | str,
+    target_path: str,
+    *,
+    remove_options: Sequence[str] = (),
+    add_options: Sequence[str] = (),
+) -> str:
+    """Mutate mount options for ``target_path`` inside ``/etc/fstab`` on an ext4 partition."""
+    raw = read_ext4_file(disk_path, partition, "/etc/fstab").decode("utf-8")
+    remove_set = set(remove_options)
+    out_lines: list[str] = []
+    changed = 0
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            cols = stripped.split()
+            if len(cols) >= 4 and cols[1] == target_path:
+                opts = [o for o in cols[3].split(",") if o and o not in remove_set]
+                for extra in add_options:
+                    if extra not in opts:
+                        opts.append(extra)
+                cols[3] = ",".join(opts) if opts else "defaults"
+                out_lines.append(" ".join(cols))
+                changed += 1
+                continue
+        out_lines.append(line)
+    if changed == 0:
+        raise VmError(f"no /etc/fstab entry found for {target_path!r} on {partition}")
+    updated = "\n".join(out_lines) + "\n"
+    inject_root_files(
+        disk_path,
+        partition,
+        files={"/etc/fstab": updated.encode("utf-8")},
+        modes={"/etc/fstab": 0o644},
+    )
+    return updated
+
+
+def mutate_gpt_partition_label(
+    disk_path: Path,
+    partition_index: int,
+    new_label: str,
+) -> None:
+    """Change the GPT PARTLABEL of ``partition_index`` in place without root (Case 10)."""
+    sfdisk = _require_tool("sfdisk")
+    _run_tool(
+        [sfdisk, "--part-label", str(disk_path), str(partition_index), new_label],
+        context=f"sfdisk --part-label {partition_index} {new_label}",
+    )
 
 
 def parse_accept_station_resources(stdout: str, *, returncode: int) -> tuple[bool, str]:
@@ -1938,6 +2026,7 @@ def evaluate_recording_after_boot(report: Mapping[str, Any]) -> list[str]:
         seg
         for seg in segments
         if isinstance(seg, Mapping)
+        and not str(seg.get("path", "")).endswith(".part.flac")
         and float(seg.get("mtime", 0.0)) > boot_wall_s
         and int(seg.get("size", 0)) > 0
         and seg.get("flac_ok") is True
@@ -1947,6 +2036,810 @@ def evaluate_recording_after_boot(report: Mapping[str, Any]) -> list[str]:
             f"no valid promoted FLAC segment finished after boot_wall_s={boot_wall_s:.1f} "
             f"(observed {len(segments)} total segments)"
         )
+    return findings
+
+
+# ── AB3c fault rehearsal constants, renderers, parsers, and evaluators ─────────
+
+#: Serial/stdout marker emitted by the trial-only guest kill hook before blocking for SIGKILL.
+KILL_HOOK_MARKER_PREFIX: str = "SILVASONIC_KILL_HOOK_REACHED"
+
+#: Arm file on ``/data`` telling trial-only guard/confirm drop-ins which point to stop at.
+KILL_HOOK_ARM_FILE: str = "/data/update/.vm-kill-point"
+
+#: Synthetic point name for Case 4 step 7 (power cut in trial boot before step 8 guard writes).
+CASE4_STEP7_POINT: str = "step7.trial_boot_before_guard"
+
+#: All five SQLite database-client systemd services (ADR-0056 §2.4, §6.3).
+DB_CLIENT_UNITS: tuple[str, ...] = (
+    "silvasonic-controller.service",
+    "silvasonic-processor.service",
+    "silvasonic-api.service",
+    "silvasonic-birdnet.service",
+    "silvasonic-bats.service",
+)
+
+#: All six slot switcher units forbidden from appearing in the Recorder's start chain (R5).
+SWITCHER_UNIT_NAMES: tuple[str, ...] = (
+    "silvasonic-slot-guard.service",
+    "silvasonic-slot-confirm.service",
+    "silvasonic-slot-deadline.timer",
+    "silvasonic-slot-deadline.service",
+    "silvasonic-slot-outer-deadline.timer",
+    "silvasonic-slot-outer-deadline.service",
+)
+
+#: Default Case 11 limits (seconds) under KVM: derived from P3 baseline (max 4.32 s) and
+#: ADR-0044 A-13 (~17 s reboot gap) plus parallel-load margin; confirm/tighten from live run.
+CASE11_DEFAULT_MAX_BOOT_S: float = 20.0
+CASE11_DEFAULT_MAX_GAP_S: float = 30.0
+
+
+@dataclasses.dataclass(frozen=True)
+class Case4CutExpectation:
+    """Expected post-power-cut state for one write point of ADR-0044 §5.4 steps 2-10."""
+
+    point: str
+    expected_boot_slot: Literal["a", "b"]
+    expected_confirmed_slot: Literal["a", "b"]
+    expected_slot_b_status: Literal["empty", "writing", "written", "confirmed"]
+    retry_action: Literal["install", "activate", "verify_confirmed_idempotent"]
+
+
+def load_switcher_write_kill_points(repo_root: Path) -> tuple[str, ...]:
+    """Read ``ALL_WRITE_KILL_POINTS`` statically from ``deploy/slot/.../switcher.py``."""
+    switcher_py = (
+        repo_root
+        / "deploy"
+        / "slot"
+        / "usr"
+        / "local"
+        / "libexec"
+        / "silvasonic_slot"
+        / "switcher.py"
+    )
+    if not switcher_py.is_file():
+        raise VmError(f"switcher.py not found: {switcher_py}")
+    tree = ast.parse(switcher_py.read_text(encoding="utf-8"))
+    for node in tree.body:
+        value = None
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(t, ast.Name) and t.id == "ALL_WRITE_KILL_POINTS" for t in node.targets
+            ):
+                value = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "ALL_WRITE_KILL_POINTS"
+        ):
+            value = node.value
+        if value is not None:
+            parsed = ast.literal_eval(value)
+            if isinstance(parsed, (tuple, list)):
+                return tuple(str(x) for x in parsed)
+    raise VmError(f"ALL_WRITE_KILL_POINTS not found in {switcher_py}")
+
+
+def expected_case4_cut_outcome(point: str) -> Case4CutExpectation:
+    """Return the ADR-0044 §5.4 expected post-power-cut outcome for ``point``."""
+    if point == "step2.before_state_writing":
+        return Case4CutExpectation(
+            point=point,
+            expected_boot_slot="a",
+            expected_confirmed_slot="a",
+            expected_slot_b_status="empty",
+            retry_action="install",
+        )
+    if point in (
+        "step2.after_state_writing",
+        "step3.after_boot_write",
+        "step3.after_boot_verify",
+        "step3.after_root_write",
+        "step3.after_root_verify",
+        "step4.after_machine_id_write",
+        "step4.after_root_unmount",
+        "step5.before_state_written",
+    ):
+        return Case4CutExpectation(
+            point=point,
+            expected_boot_slot="a",
+            expected_confirmed_slot="a",
+            expected_slot_b_status="writing",
+            retry_action="install",
+        )
+    if point in (
+        "step5.after_state_written",
+        "step5.after_install_log_append_before_state",
+        "step5.after_install_log_append",
+    ):
+        return Case4CutExpectation(
+            point=point,
+            expected_boot_slot="a",
+            expected_confirmed_slot="a",
+            expected_slot_b_status="written",
+            retry_action="install",
+        )
+    if point in (
+        "step6.before_state_armed",
+        "step6.after_state_armed",
+        CASE4_STEP7_POINT,
+        "step8.before_trial_started_state",
+        "step8.after_trial_started_state",
+        "step9.before_autoboot_commit",
+    ):
+        return Case4CutExpectation(
+            point=point,
+            expected_boot_slot="a",
+            expected_confirmed_slot="a",
+            expected_slot_b_status="written",
+            retry_action="activate",
+        )
+    if point in (
+        "step9.after_autoboot_commit",
+        "step10.before_state_confirmed",
+        "step10.after_state_confirmed",
+        "step10.after_log_append_before_state",
+        "step10.after_log_append",
+        "step10.after_prune_set_aside",
+    ):
+        return Case4CutExpectation(
+            point=point,
+            expected_boot_slot="b",
+            expected_confirmed_slot="b",
+            expected_slot_b_status="confirmed",
+            retry_action="verify_confirmed_idempotent",
+        )
+    raise VmError(f"unknown Case 4 write kill point: {point!r}")
+
+
+def render_slot_kill_hook_script() -> str:
+    """Render trial-only guest script stopping at a named write for SIGKILL (R1, R2).
+
+    Never modifies any product file: invokes ``silvasonic_slot.switcher.SlotSwitcher``
+    or ``silvasonic.core.database.migrate.run`` with a test-only ``kill_hook``/``fault_hook``
+    that emits ``SILVASONIC_KILL_HOOK_REACHED <point>`` to ``/dev/ttyS0`` and stdout,
+    then blocks until the host kills QEMU.
+    """
+    return f'''#!/usr/bin/env python3
+"""Trial-only guest kill-hook driver for AB3c Cases 4 and 5 (never part of product)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+MARKER_PREFIX = {KILL_HOOK_MARKER_PREFIX!r}
+
+
+def _emit_and_block(point: str) -> None:
+    line = f"{{MARKER_PREFIX}} {{point}}\\n"
+    try:
+        fd = os.open("/dev/ttyS0", os.O_WRONLY | os.O_NOCTTY)
+        try:
+            os.write(fd, line.encode("ascii"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    while True:
+        time.sleep(60.0)
+
+
+def _resolve_target_point(point: str | None, arm_file: Path | None) -> str | None:
+    if point:
+        return point.strip()
+    if arm_file is not None and arm_file.is_file():
+        raw = arm_file.read_text(encoding="utf-8").strip()
+        return raw or None
+    return None
+
+
+def _run_migrate(db_path: Path, target_point: str | None) -> int:
+    from silvasonic.core.database.migrate import run as migrate_run
+
+    def _fault_hook(stage: str) -> None:
+        if target_point is not None and stage == target_point:
+            _emit_and_block(stage)
+
+    migrate_run(db_path, fault_hook=_fault_hook if target_point is not None else None)
+    return 0
+
+
+def _build_switcher(target_point: str | None) -> Any:
+    sys.path.insert(0, "/usr/local/libexec")
+    from silvasonic_slot.boot import (
+        DEFAULT_BOOTSEL_DEVICE,
+        DEFAULT_BOOTSEL_MOUNTPOINT,
+        DEFAULT_DEVICE_TREE_ROOT,
+        Pi5FirmwareBootBackend,
+    )
+    from silvasonic_slot.confirm import (
+        DEFAULT_CONFIRM_TIMEOUT_S,
+        DEFAULT_RECORDING_TIMEOUT_S,
+        build_default_confirmation_environment,
+    )
+    from silvasonic_slot.switcher import SlotSwitcher, SwitcherConfig
+
+    def _env_float(name: str, default: float) -> float:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            v = float(raw)
+            return v if v > 0 else default
+        except ValueError:
+            return default
+
+    backend = Pi5FirmwareBootBackend(
+        device_tree_root=Path(
+            os.environ.get("SILVASONIC_SLOT_DT_ROOT", str(DEFAULT_DEVICE_TREE_ROOT))
+        ),
+        bootsel_device=Path(
+            os.environ.get("SILVASONIC_SLOT_BOOTSEL_DEV", str(DEFAULT_BOOTSEL_DEVICE))
+        ),
+        mountpoint=Path(
+            os.environ.get("SILVASONIC_SLOT_BOOTSEL_MNT", str(DEFAULT_BOOTSEL_MOUNTPOINT))
+        ),
+    )
+    use_systemd_run = shutil.which("systemd-run") is not None and (
+        os.environ.get("SILVASONIC_SLOT_NO_SYSTEMD_RUN", "") != "1"
+    )
+    data_dir = Path(os.environ.get("SILVASONIC_SLOT_DATA_DIR", "/data"))
+    cfg = SwitcherConfig(
+        platform=os.environ.get("SILVASONIC_SLOT_PLATFORM", "rpi5-arm64"),
+        data_dir=data_dir,
+        keyring_path=Path(
+            os.environ.get("SILVASONIC_SLOT_KEYRING", "/usr/share/silvasonic/slot-keyring.pem")
+        ),
+        systemd_io_runner=(
+            (lambda cmd: subprocess.run(cmd, capture_output=True, text=True, check=False))
+            if use_systemd_run
+            else None
+        ),
+        recording_timeout_s=_env_float(
+            "SILVASONIC_SLOT_RECORDING_TIMEOUT_S", DEFAULT_RECORDING_TIMEOUT_S
+        ),
+        confirm_timeout_s=_env_float(
+            "SILVASONIC_SLOT_CONFIRM_TIMEOUT_S", DEFAULT_CONFIRM_TIMEOUT_S
+        ),
+    )
+    env = build_default_confirmation_environment(data_dir=data_dir)
+
+    def _kill_hook(pt: str) -> None:
+        if target_point is not None and pt == target_point:
+            _emit_and_block(pt)
+
+    return SlotSwitcher(
+        boot_backend=backend,
+        config=cfg,
+        confirm_env=env,
+        kill_hook=_kill_hook if target_point is not None else None,
+    )
+
+
+def _run_step2_skipped_control(bundle_path: Path) -> int:
+    """Case 4 control: skip step 2 state write, half-write root-b tail, and block for SIGKILL."""
+    sys.path.insert(0, "/usr/local/libexec")
+    import silvasonic_slot.switcher as sw_mod
+    from silvasonic_slot.state import read_state
+
+    orig_write = sw_mod.write_state_durable
+
+    def _skip_step2_write(path: Path, state: Any, **kwargs: Any) -> Any:
+        if kwargs.get("before_point") == "step2.before_state_writing":
+            return None
+        return orig_write(path, state, **kwargs)
+
+    sw_mod.write_state_durable = _skip_step2_write
+    sw = _build_switcher(None)
+    st_before = read_state(sw._cfg.state_path)
+    assert st_before is not None
+    root_size = st_before.slots["b"].root_size_bytes
+    assert root_size is not None and root_size > 65536
+
+    def _hook(pt: str) -> None:
+        if pt == "step3.after_boot_verify":
+            # Corrupt the unused tail of root-b so root-b is genuinely half-written (fails hash)
+            # while ext4 superblock + /etc/systemd/system remain readable for unit validation.
+            root_dev = sw._part_path("root-b")
+            fd = os.open(root_dev, os.O_RDWR | os.O_SYNC)
+            try:
+                os.pwrite(fd, b"\\xA5" * 65536, root_size - 65536)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            _emit_and_block("step2.control_half_written")
+
+    sw._kill_hook = _hook
+    sw.install(bundle_path)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--command",
+        required=True,
+        choices=("install", "activate", "guard", "confirm", "migrate", "step2-control"),
+    )
+    parser.add_argument("--bundle", type=Path, default=None)
+    parser.add_argument("--database", type=Path, default=None)
+    parser.add_argument("--point", default=None)
+    parser.add_argument("--arm-file", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    target = _resolve_target_point(args.point, args.arm_file)
+    if args.command == "migrate":
+        assert args.database is not None
+        return _run_migrate(args.database, target)
+    if args.command == "step2-control":
+        assert args.bundle is not None
+        return _run_step2_skipped_control(args.bundle)
+
+    sw = _build_switcher(target)
+    if args.command == "install":
+        assert args.bundle is not None
+        print(json.dumps(sw.install(args.bundle)))
+        return 0
+    if args.command == "activate":
+        print(json.dumps(sw.activate()))
+        return 0
+    if args.command == "guard":
+        res = sw.guard()
+        print(json.dumps(res))
+        return 1 if res.get("action") == "slot_lock_timeout" else 0
+    if args.command == "confirm":
+        res = sw.confirm()
+        print(json.dumps(res))
+        return 1 if res.get("result") == "failed" else 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def evaluate_case5_missing_backup_report(report: Mapping[str, Any]) -> list[str]:
+    """Verify ADR-0056 §6.3 missing-backup outcome: Recorder up, 5 DB clients down, log reason."""
+    findings: list[str] = []
+    if report.get("booted_slot") != "a":
+        findings.append(f"expected fallback to slot 'a', got {report.get('booted_slot')!r}")
+    db_ver = report.get("db_user_version")
+    slot_a_head = report.get("slot_a_schema_head")
+    if not isinstance(db_ver, int) or not isinstance(slot_a_head, int) or db_ver <= slot_a_head:
+        findings.append(
+            f"expected unrestored DB version > slot A schema head ({slot_a_head!r}), got {db_ver!r}"
+        )
+    if report.get("recover_active_state") != "failed":
+        findings.append(
+            f"expected silvasonic-database-recover.service failed, got "
+            f"{report.get('recover_active_state')!r}"
+        )
+    if report.get("recover_exec_status") != 14:
+        findings.append(
+            f"expected recover exit code 14 (EXIT_BACKUP_INVALID), got "
+            f"{report.get('recover_exec_status')!r}"
+        )
+    journal_text = str(report.get("recover_journal", ""))
+    if "backup_invalid" not in journal_text and "backup" not in journal_text.lower():
+        findings.append("recover journal does not state the missing-backup refusal reason")
+    client_states = report.get("db_client_states", {})
+    if not isinstance(client_states, Mapping):
+        findings.append("db_client_states missing from report")
+    else:
+        for unit in DB_CLIENT_UNITS:
+            st = client_states.get(unit)
+            if st == "active":
+                findings.append(f"database client {unit} must stay down, but is active")
+            elif not st:
+                findings.append(f"database client {unit} missing from report")
+    if report.get("recorder_active") is not True:
+        findings.append("Recorder must keep recording when recover refuses missing backup")
+    return findings
+
+
+def parse_adr_0044_section_5_5_fallback_table(adr_path: Path) -> tuple[str, ...]:
+    """Extract every first-column row title from ADR-0044 §5.5's second markdown table (R3)."""
+    if not adr_path.is_file():
+        raise VmError(f"ADR-0044 not found: {adr_path}")
+    lines = adr_path.read_text(encoding="utf-8").splitlines()
+    in_5_5 = False
+    tables: list[list[str]] = []
+    cur_table: list[str] | None = None
+
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped.startswith("### 5.5 "):
+            in_5_5 = True
+            continue
+        if in_5_5 and stripped.startswith("### "):
+            break
+        if not in_5_5:
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            if cur_table is None:
+                cur_table = []
+                tables.append(cur_table)
+            cur_table.append(stripped)
+        else:
+            cur_table = None
+
+    if len(tables) < 2:
+        raise VmError(f"expected at least 2 tables in ADR-0044 §5.5, found {len(tables)}")
+    second = tables[1]
+    rows: list[str] = []
+    for line in second[2:]:
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if cells and cells[0]:
+            rows.append(cells[0])
+    if not rows:
+        raise VmError("ADR-0044 §5.5 second table has zero data rows")
+    return tuple(rows)
+
+
+def render_slow_data_check_unit(delay_s: int) -> str:
+    """Render test-only oneshot ordered before ``data`` fsck without editing product units (R4)."""
+    return (
+        "[Unit]\n"
+        "Description=Test-only slow data check delay (AB3c Case 10)\n"
+        "DefaultDependencies=no\n"
+        "After=dev-disk-by\\x2dpartlabel-data.device\n"
+        "Before=systemd-fsck@dev-disk-by\\x2dpartlabel-data.service data.mount\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart=/bin/sleep {int(delay_s)}\n"
+        "\n"
+        "[Install]\n"
+        "RequiredBy=data.mount\n"
+    )
+
+
+def render_no_data_observer_unit() -> str:
+    """Render test-only serial-console observer for Case 10 when ``data`` does not mount (R4)."""
+    py = (
+        "import json, subprocess; from pathlib import Path; "
+        "rec_active = subprocess.run(['systemctl', 'is-active', '--quiet', "
+        "'silvasonic-recorder@0869-0389-VM000001.service']).returncode == 0; "
+        "emerg = subprocess.run(['systemctl', 'is-active', 'emergency.target'], "
+        "capture_output=True, text=True).stdout.strip(); "
+        "mu = subprocess.run(['systemctl', 'is-active', 'multi-user.target'], "
+        "capture_output=True, text=True).stdout.strip(); "
+        "data_mnt = subprocess.run(['findmnt', '-n', '/data'], "
+        "capture_output=True, text=True).returncode == 0; "
+        "empties = {p: sorted(x.name for x in Path(p).iterdir()) if Path(p).is_dir() else None "
+        "for p in ('/data', '/var/lib/silvasonic', '/etc/silvasonic')}; "
+        "api_props = subprocess.run(['systemctl', 'show', 'silvasonic-api.service', "
+        "'--property=ActiveState,Result,ExecMainStartTimestampMonotonic'], "
+        "capture_output=True, text=True).stdout.strip().splitlines(); "
+        "caddy_props = subprocess.run(['systemctl', 'show', 'caddy.service', "
+        "'--property=ActiveState,Result,ExecMainStartTimestampMonotonic'], "
+        "capture_output=True, text=True).stdout.strip().splitlines(); "
+        "print('CASE10_NO_DATA_REPORT ' + json.dumps({"
+        "'data_mounted': data_mnt, 'recorder_active': rec_active, "
+        "'emergency_state': emerg, 'multi_user_state': mu, "
+        "'dir_contents': empties, "
+        "'api': dict(l.split('=', 1) for l in api_props if '=' in l), "
+        "'caddy': dict(l.split('=', 1) for l in caddy_props if '=' in l)}))"
+    )
+    return (
+        "[Unit]\n"
+        "Description=Test-only observer when data does not mount (Case 10)\n"
+        "After=multi-user.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "StandardOutput=journal+console\n"
+        f'ExecStart=/usr/bin/python3 -I -B -c "{py}"\n'
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def systemd_mount_unit_name(mount_path: str) -> str:
+    """Convert an absolute mount path (e.g. ``/var/lib/caddy``) to its systemd ``.mount`` unit."""
+    cleaned = mount_path.strip("/")
+    if not cleaned:
+        return "-.mount"
+    escaped = cleaned.replace("-", "\\x2d").replace("/", "-")
+    return f"{escaped}.mount"
+
+
+def evaluate_case10_fstab_units(
+    local_fs_props: Mapping[str, str],
+    mount_units_props: Mapping[str, Mapping[str, str]],
+    *,
+    persistence_path: Path,
+) -> list[str]:
+    """Verify ``systemctl show`` properties of ``data.mount`` and every bind unit (R4)."""
+    rows = load_persistence_rows(persistence_path)
+    bind_units = [systemd_mount_unit_name(r.target_path) for r in rows if r.kind == "bind"]
+    all_expected = ["data.mount", *bind_units]
+
+    wants = set(local_fs_props.get("Wants", "").split())
+    requires = set(local_fs_props.get("Requires", "").split())
+    after = set(local_fs_props.get("After", "").split())
+
+    findings: list[str] = []
+    for unit in all_expected:
+        if unit not in wants:
+            findings.append(f"{unit} is missing from local-fs.target Wants")
+        if unit in requires:
+            findings.append(f"{unit} must not be in local-fs.target Requires (missing nofail)")
+        props = mount_units_props.get(unit)
+        if props is None:
+            findings.append(f"systemctl show properties missing for {unit}")
+            continue
+        before = set(props.get("Before", "").split())
+        if "local-fs.target" not in before and unit not in after:
+            findings.append(
+                f"{unit} is not ordered Before=local-fs.target (missing x-systemd.before=)"
+            )
+        if unit != "data.mount":
+            req_mounts = set(props.get("RequiresMountsFor", "").split())
+            unit_requires = set(props.get("Requires", "").split())
+            if "/data" not in req_mounts and "data.mount" not in unit_requires:
+                findings.append(f"bind unit {unit} does not require /data mount")
+    return findings
+
+
+def parse_journal_unit_first_monotonic_s(journal_json_lines: str, unit_name: str) -> float | None:
+    """Return earliest ``__MONOTONIC_TIMESTAMP`` (seconds) logged for ``unit_name``."""
+    earliest: float | None = None
+    for raw in journal_json_lines.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            doc = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(doc, Mapping):
+            continue
+        unit_field = doc.get("_SYSTEMD_UNIT") or doc.get("UNIT")
+        if unit_field != unit_name:
+            continue
+        mono = doc.get("__MONOTONIC_TIMESTAMP")
+        if mono is not None and str(mono).isdigit():
+            val = int(str(mono)) / 1_000_000.0
+            if earliest is None or val < earliest:
+                earliest = val
+    return earliest
+
+
+def evaluate_case10_late_mount_order(
+    *,
+    data_mount_ready_s: float,
+    unit_start_times_s: Mapping[str, float | None],
+    required_units: Sequence[str],
+    tolerance_s: float = 0.05,
+) -> list[str]:
+    """Verify every required unit started monotonically at or after ``data.mount`` (R4)."""
+    findings: list[str] = []
+    if data_mount_ready_s <= 0:
+        findings.append(f"invalid data_mount_ready_s: {data_mount_ready_s}")
+        return findings
+    for unit in required_units:
+        t_start = unit_start_times_s.get(unit)
+        if t_start is None:
+            findings.append(f"unit {unit} has no recorded monotonic start time in journal")
+        elif t_start + tolerance_s < data_mount_ready_s:
+            findings.append(
+                f"unit {unit} started at {t_start:.3f}s BEFORE data.mount ready at "
+                f"{data_mount_ready_s:.3f}s"
+            )
+    return findings
+
+
+@dataclasses.dataclass(frozen=True)
+class F4Measurement:
+    """Measured Check 1 fallback timing under slow ``data`` mount (Finding F4, R6)."""
+
+    slow_data_delay_s: float
+    data_mount_ready_s: float
+    local_fs_ready_s: float
+    confirm_start_s: float
+    fallback_monotonic_s: float
+    host_elapsed_s: float
+
+    @property
+    def confirm_start_lag_s(self) -> float:
+        """Seconds elapsed between ``local-fs.target`` and ``confirm.service`` start."""
+        return round(self.confirm_start_s - self.local_fs_ready_s, 6)
+
+
+def evaluate_f4_slow_data_fallback(
+    measurement: F4Measurement,
+    *,
+    deadline_s: float = 600.0,
+) -> list[str]:
+    """Check whether kernel-start-to-fallback stays below the 600 s deadline (R6)."""
+    findings: list[str] = []
+    if measurement.fallback_monotonic_s <= 0:
+        findings.append(f"invalid fallback_monotonic_s: {measurement.fallback_monotonic_s}")
+    if measurement.fallback_monotonic_s >= deadline_s:
+        findings.append(
+            f"F4: kernel-start-to-fallback {measurement.fallback_monotonic_s:.2f}s "
+            f"(confirm lag after local-fs: {measurement.confirm_start_lag_s:.2f}s, "
+            f"slow data delay: {measurement.slow_data_delay_s:.1f}s) "
+            f"reached/exceeded {deadline_s:.0f}s deadline"
+        )
+    if measurement.host_elapsed_s >= deadline_s:
+        findings.append(
+            f"F4: host wall elapsed {measurement.host_elapsed_s:.2f}s "
+            f"reached/exceeded {deadline_s:.0f}s deadline"
+        )
+    return findings
+
+
+@dataclasses.dataclass(frozen=True)
+class RecorderSegmentJournalEntry:
+    """Parsed entry from ``<workspace>/journal/segments-*.jsonl``."""
+
+    run_id: str
+    sequence: int
+    started_at: str
+    started_at_unix_s: float
+    frames: int
+    sample_rate_hz: int
+    raw_name: str
+
+    @property
+    def duration_s(self) -> float:
+        """Exact audio duration in seconds from frame count and sample rate."""
+        return self.frames / float(self.sample_rate_hz)
+
+    @property
+    def ended_at_unix_s(self) -> float:
+        """Exact UTC timestamp of the last sample in this segment."""
+        return self.started_at_unix_s + self.duration_s
+
+
+def _parse_rfc3339_unix_s(ts: str) -> float:
+    cleaned = ts.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    return dt.datetime.fromisoformat(cleaned).timestamp()
+
+
+def parse_recorder_segment_journal(jsonl_text: str) -> tuple[RecorderSegmentJournalEntry, ...]:
+    """Parse concatenated ``segments-*.jsonl`` entries sorted by ``started_at``."""
+    entries: list[RecorderSegmentJournalEntry] = []
+    for raw in jsonl_text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        doc = json.loads(line)
+        raw_file = doc["files"]["raw"]
+        started = str(doc["started_at"])
+        entries.append(
+            RecorderSegmentJournalEntry(
+                run_id=str(doc["run_id"]),
+                sequence=int(doc["sequence"]),
+                started_at=started,
+                started_at_unix_s=_parse_rfc3339_unix_s(started),
+                frames=int(raw_file["frames"]),
+                sample_rate_hz=int(raw_file["sample_rate_hz"]),
+                raw_name=str(raw_file["name"]),
+            )
+        )
+    entries.sort(key=lambda e: (e.started_at_unix_s, e.sequence))
+    return tuple(entries)
+
+
+@dataclasses.dataclass(frozen=True)
+class Case11BootMeasurement:
+    """One reboot measurement of Case 11 (R5)."""
+
+    boot_index: int
+    boot_id: str
+    kernel_to_first_sample_s: float
+    reboot_gap_s: float
+    pipeline_starting_monotonic_s: float
+
+
+@dataclasses.dataclass(frozen=True)
+class Case11Summary:
+    """Aggregated Case 11 ten-boot summary (R5)."""
+
+    boots_count: int
+    median_kernel_to_first_sample_s: float
+    max_kernel_to_first_sample_s: float
+    median_reboot_gap_s: float
+    max_reboot_gap_s: float
+    samples: tuple[Case11BootMeasurement, ...]
+
+
+def compute_case11_boot_measurement(
+    *,
+    boot_index: int,
+    boot_id: str,
+    boot_realtime_s: float,
+    last_entry_before: RecorderSegmentJournalEntry,
+    first_entry_after: RecorderSegmentJournalEntry,
+    pipeline_starting_monotonic_s: float,
+) -> Case11BootMeasurement:
+    """Compute kernel-start-to-first-sample and last-to-first-sample reboot gap (R5)."""
+    kernel_to_first = first_entry_after.started_at_unix_s - boot_realtime_s
+    gap = first_entry_after.started_at_unix_s - last_entry_before.ended_at_unix_s
+    return Case11BootMeasurement(
+        boot_index=boot_index,
+        boot_id=boot_id,
+        kernel_to_first_sample_s=round(kernel_to_first, 6),
+        reboot_gap_s=round(gap, 6),
+        pipeline_starting_monotonic_s=round(pipeline_starting_monotonic_s, 6),
+    )
+
+
+def summarize_case11_boots(
+    samples: Sequence[Case11BootMeasurement],
+    *,
+    max_kernel_to_first_sample_s: float = CASE11_DEFAULT_MAX_BOOT_S,
+    max_reboot_gap_s: float = CASE11_DEFAULT_MAX_GAP_S,
+) -> tuple[Case11Summary, list[str]]:
+    """Compute Case 11 median/max and check both against configured limits (R5)."""
+    if not samples:
+        raise VmError("Case 11 requires at least one boot measurement")
+    boots = [s.kernel_to_first_sample_s for s in samples]
+    gaps = [s.reboot_gap_s for s in samples]
+    summary = Case11Summary(
+        boots_count=len(samples),
+        median_kernel_to_first_sample_s=round(statistics.median(boots), 6),
+        max_kernel_to_first_sample_s=round(max(boots), 6),
+        median_reboot_gap_s=round(statistics.median(gaps), 6),
+        max_reboot_gap_s=round(max(gaps), 6),
+        samples=tuple(samples),
+    )
+    findings: list[str] = []
+    if summary.max_kernel_to_first_sample_s > max_kernel_to_first_sample_s:
+        findings.append(
+            f"max kernel-to-first-sample {summary.max_kernel_to_first_sample_s:.3f}s "
+            f"exceeds limit {max_kernel_to_first_sample_s:.3f}s"
+        )
+    if summary.max_reboot_gap_s > max_reboot_gap_s:
+        findings.append(
+            f"max reboot recording gap {summary.max_reboot_gap_s:.3f}s "
+            f"exceeds limit {max_reboot_gap_s:.3f}s"
+        )
+    for s in samples:
+        if s.kernel_to_first_sample_s <= 0:
+            findings.append(
+                f"boot {s.boot_index} non-positive kernel_to_first_sample_s="
+                f"{s.kernel_to_first_sample_s}"
+            )
+        if s.reboot_gap_s < 0:
+            findings.append(f"boot {s.boot_index} negative reboot_gap_s={s.reboot_gap_s}")
+    return summary, findings
+
+
+def evaluate_recorder_dependency_chain(
+    after_output: str,
+    before_output: str,
+    *,
+    forbidden_units: Sequence[str] = SWITCHER_UNIT_NAMES,
+) -> list[str]:
+    """Verify ``systemctl list-dependencies --after/--before`` names no switcher unit (R5)."""
+    findings: list[str] = []
+    unit_re = re.compile(r"[A-Za-z0-9_@.:\\-]+\.(?:service|timer|target|mount|socket|slice)")
+    for direction, text in (("after", after_output), ("before", before_output)):
+        tokens = set(unit_re.findall(text))
+        for unit in forbidden_units:
+            if unit in tokens or unit in text:
+                findings.append(
+                    f"Recorder dependency chain (--{direction}) names switcher unit {unit}"
+                )
     return findings
 
 
@@ -2388,6 +3281,7 @@ class SlotRehearsalVm:
         ram_mb: int = VM_SLOT_RAM_MIB,
         disk_cache: str = "unsafe",
         watchdog_enabled: bool = True,
+        watchdog_open_timeout_s: float | None = None,
         on_invalid_partition: OnInvalidBootPartition = "halt",
         walk_preferred_partition: int | None = None,
     ) -> None:
@@ -2409,6 +3303,7 @@ class SlotRehearsalVm:
             ram_mb=ram_mb,
             cpus=2,
             watchdog_enabled=watchdog_enabled,
+            watchdog_open_timeout_s=watchdog_open_timeout_s,
             on_invalid_partition=on_invalid_partition,
             walk_preferred_partition=walk_preferred_partition,
         )
@@ -2519,6 +3414,42 @@ class SlotRehearsalVm:
         """Hard-kill QEMU with ``SIGKILL``."""
         return self.vm.power_cut()
 
+    def wait_for_serial_pattern(
+        self,
+        pattern: str | re.Pattern[str],
+        *,
+        timeout: float = 120.0,
+    ) -> str:
+        """Poll ``serial.log`` until a line matches ``pattern`` and return that line."""
+        regex = re.compile(pattern) if isinstance(pattern, str) else pattern
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.vm.serial_log.is_file():
+                with contextlib.suppress(OSError):
+                    text = self.vm.serial_log.read_text(encoding="utf-8", errors="replace")
+                    for line in text.splitlines():
+                        if regex.search(line):
+                            return line
+            if not self.vm.is_running:
+                raise VmError(
+                    f"VM {self.case_name} exited before serial.log matched {regex.pattern!r}"
+                )
+            time.sleep(0.02)
+        raise VmError(
+            f"serial.log in {self.case_name} did not match {regex.pattern!r} within {timeout}s"
+        )
+
+    def power_cut_on_serial_pattern(
+        self,
+        pattern: str | re.Pattern[str],
+        *,
+        timeout: float = 120.0,
+    ) -> tuple[GuestExitRecord, str]:
+        """Wait for ``serial.log`` to match ``pattern`` and immediately ``SIGKILL`` QEMU."""
+        matched = self.wait_for_serial_pattern(pattern, timeout=timeout)
+        exit_rec = self.power_cut()
+        return exit_rec, matched
+
     def close(self) -> None:
         """Stop QEMU and release sockets."""
         self.vm.close()
@@ -2614,6 +3545,8 @@ class SlotRehearsalVm:
             "segs = []\n"
             "if rec_root.is_dir():\n"
             "    for p in sorted(rec_root.glob('*/data/raw/**/*.flac')):\n"
+            "        if p.name.endswith('.part.flac'):\n"
+            "            continue\n"
             "        try:\n"
             "            st = p.stat()\n"
             "        except OSError:\n"
@@ -2674,6 +3607,10 @@ class SlotRehearsalVm:
 __all__ = [
     "ARCH_TO_PLATFORM",
     "CASE1_REQUIRED_ENABLED_UNITS",
+    "CASE4_STEP7_POINT",
+    "CASE11_DEFAULT_MAX_BOOT_S",
+    "CASE11_DEFAULT_MAX_GAP_S",
+    "DB_CLIENT_UNITS",
     "DEFAULT_GATEWAY_PASSWORD_HASH",
     "DEFAULT_GATEWAY_USER",
     "DEFAULT_MACHINE_ID",
@@ -2681,20 +3618,29 @@ __all__ = [
     "DEFAULT_VM_HOSTNAME",
     "FIXED_GIDS",
     "FIXED_UIDS",
+    "KILL_HOOK_ARM_FILE",
+    "KILL_HOOK_MARKER_PREFIX",
     "KNOWN_PERSISTENCE_ROWS",
     "REQUIRED_SSH_HOST_KEY_TYPES",
+    "SWITCHER_UNIT_NAMES",
     "VM_SLOT_MAX_PARALLEL_GUESTS",
     "VM_SLOT_RAM_MIB",
     "VM_SLOT_REHEARSAL_DIR_ENV",
     "VM_SLOT_WORKERS_ENV",
+    "Case4CutExpectation",
+    "Case11BootMeasurement",
+    "Case11Summary",
+    "F4Measurement",
     "PersistenceRow",
     "PreparedSlotRehearsal",
+    "RecorderSegmentJournalEntry",
     "SigningKeyPair",
     "SlotDiskLayout",
     "SlotImageMeta",
     "SlotRehearsalVm",
     "assemble_ab_slot_disk",
     "build_data_partition_image",
+    "compute_case11_boot_measurement",
     "compute_parallel_vm_workers",
     "compute_slot_rehearsal_key",
     "create_case_disk",
@@ -2702,26 +3648,43 @@ __all__ = [
     "evaluate_case1_guest_report",
     "evaluate_case2_persistence",
     "evaluate_case3_pruned_set_asides",
+    "evaluate_case5_missing_backup_report",
+    "evaluate_case10_fstab_units",
+    "evaluate_case10_late_mount_order",
+    "evaluate_f4_slow_data_fallback",
+    "evaluate_recorder_dependency_chain",
     "evaluate_recording_after_boot",
     "evaluate_sshd_effective_policy",
+    "expected_case4_cut_outcome",
     "find_prepared_slot_rehearsal",
     "inject_root_files",
     "load_persistence_rows",
+    "load_switcher_write_kill_points",
     "make_tampered_slot_bundle",
     "make_unsigned_slot_bundle",
     "mutate_boot_cmdline",
+    "mutate_boot_config_txt",
+    "mutate_gpt_partition_label",
+    "mutate_root_fstab_option",
     "mutate_root_fstab_remove_bind",
     "parse_accept_station_resources",
+    "parse_adr_0044_section_5_5_fallback_table",
     "parse_iw_reg_country",
+    "parse_journal_unit_first_monotonic_s",
+    "parse_recorder_segment_journal",
     "prepare_slot_rehearsal",
     "prepare_vm_slot_image",
     "read_ext4_file_optional",
     "read_host_available_ram_bytes",
+    "render_no_data_observer_unit",
+    "render_slot_kill_hook_script",
+    "render_slow_data_check_unit",
     "render_vm_reboot_wrapper",
     "render_vm_slot_unit_dropin",
     "render_vm_sshd_dropin",
     "scan_vm_ssh_host_keys",
-    "snapshot_sqlite_files",
+    "summarize_case11_boots",
+    "systemd_mount_unit_name",
     "validate_persistence_table_coverage",
     "verify_pinned_ssh_login",
     "write_bootsel_autoboot",

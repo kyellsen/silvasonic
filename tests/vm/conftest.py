@@ -161,6 +161,7 @@ def open_rehearsal_vm(
         case_name: str,
         disk_cache: str = "unsafe",
         watchdog_enabled: bool = True,
+        watchdog_open_timeout_s: float | None = None,
         walk_preferred_partition: int | None = None,
     ) -> SlotRehearsalVm:
         idx = len(opened) + 1
@@ -173,6 +174,7 @@ def open_rehearsal_vm(
             case_name=case_name,
             disk_cache=disk_cache,
             watchdog_enabled=watchdog_enabled,
+            watchdog_open_timeout_s=watchdog_open_timeout_s,
             walk_preferred_partition=walk_preferred_partition,
         )
         opened.append(vm)
