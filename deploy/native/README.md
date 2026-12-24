@@ -258,7 +258,7 @@ sudo python3 -I /root/silvasonic-release/install.py install \
 
 On a fresh station domain writes are **off** by default (`writes_enabled: false`, `403 writes_disabled`) until the operator writes `SILVASONIC_API_WRITES_ENABLED=true` into `/etc/silvasonic/station.env` (`0640 root:silvasonic`) and restarts `silvasonic-api.service`.
 
-To provision an offline medium at a workstation (for example a mounted `data` partition whose `identity/` directory binds at `/etc/silvasonic` per `deploy/image/persistence.tsv`), pass `--identity-dir <mount>/identity` (or `--root <mount>` for a tarball root); no `systemctl` and no workstation account lookup runs (fixed UID/GID `450` from `deploy/native/sysusers/silvasonic.conf`):
+To provision an offline medium at a workstation (for example a mounted `data` partition whose `identity/` directory binds at `/etc/silvasonic` per `deploy/image/persistence.tsv`), pass `--identity-dir <mount>/identity` (or `--root <mount>` for a tarball root) with `sudo` so the exact `root:root` and `root:450` owners are applied (running without `sudo` refuses with exit `3` unless `--allow-unprivileged` is passed for unowned test trees). No `systemctl` and no workstation account lookup runs (fixed UID/GID `450` from `deploy/native/sysusers/silvasonic.conf`). When `--identity-dir <mount>/identity` sits beside an existing `<mount>/silvasonic/database/silvasonic.db` (or when `--database <path>` is passed), `init-identity` automatically adopts its station identifier instead of generating a new one:
 
 ```bash
 sudo python3 -I deploy/native/install.py init-identity --identity-dir /mnt/data/identity --station-id <uuid>

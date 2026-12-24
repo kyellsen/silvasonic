@@ -3688,14 +3688,31 @@ def _ensure_identity_dir_strict(target: Path, *, mode: int) -> None:
         os.chown(target, 0, 0)
 
 
-def _identity_ownership_status(uid: int, gid: int, *, dry_run: bool) -> tuple[bool, str | None]:
-    """Return ``(applied, warning)`` for setting numeric ``uid:gid`` on identity files (L3)."""
+_IDENTITY_COMMANDS: frozenset[str] = frozenset(
+    {"init-identity", "set-gateway-login", "set-fleet", "set-network-helper"}
+)
+
+
+def _identity_ownership_status(
+    uid: int,
+    gid: int,
+    *,
+    dry_run: bool,
+    allow_unprivileged: bool = False,
+) -> tuple[bool, str | None]:
+    """Return ``(applied, warning)`` for numeric ``uid:gid``; refuse non-root unless allowed."""
     if dry_run or os.geteuid() == 0 or (os.geteuid() == uid and os.getegid() == gid):
         return True, None
+    if not allow_unprivileged:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"cannot set target ownership {uid}:{gid} without root privileges; "
+            "re-run with sudo, or pass --allow-unprivileged for unowned test trees",
+        )
     return (
         False,
-        f"not running as root: target ownership {uid}:{gid} was not applied; "
-        "re-run as root to set file owners",
+        f"not running as root: target ownership {uid}:{gid} was not applied "
+        "(--allow-unprivileged); re-run with sudo to set file owners",
     )
 
 
@@ -4203,6 +4220,7 @@ def init_identity(
     db_owner: OwnerInfo | None = None,
     use_runuser: bool = False,
     dry_run: bool = False,
+    allow_unprivileged: bool = False,
     actions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Ensure ``station-id`` and ``credentials/encryption-key`` in ``identity_dir`` (R1, R8).
@@ -4225,6 +4243,10 @@ def init_identity(
         raise InstallerError(
             EXIT_PRECONDITION, f"station-id path is not a regular file: {sid_path}"
         )
+
+    ownership_applied, owner_warning = _identity_ownership_status(
+        0, 0, dry_run=dry_run, allow_unprivileged=allow_unprivileged
+    )
 
     station_id_created = False
     station_id_source: str
@@ -4291,7 +4313,6 @@ def init_identity(
         dry_run=dry_run,
         actions=act,
     )
-    ownership_applied, owner_warning = _identity_ownership_status(0, 0, dry_run=dry_run)
     res_id: dict[str, Any] = {
         "ok": True,
         "command": "init-identity",
@@ -4319,6 +4340,7 @@ def set_gateway_login(
     user: str | None = None,
     address: str | None = None,
     dry_run: bool = False,
+    allow_unprivileged: bool = False,
     actions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Write ``<identity_dir>/gateway.env`` (``0600 root:root``) atomically (R1, R3, R8).
@@ -4373,7 +4395,9 @@ def set_gateway_login(
         lines.append(f"SILVASONIC_GATEWAY_ADDRESS={effective_addr}")
     payload = ("\n".join(lines) + "\n").encode("utf-8")
 
-    ownership_applied, owner_warning = _identity_ownership_status(0, 0, dry_run=dry_run)
+    ownership_applied, owner_warning = _identity_ownership_status(
+        0, 0, dry_run=dry_run, allow_unprivileged=allow_unprivileged
+    )
     owner_note = "" if ownership_applied else "; ownership skipped: not root"
     act.append(f"write {gw_path} (mode 0600, user={validated_user}{owner_note})")
     changed = True
@@ -4413,6 +4437,7 @@ def set_fleet(
     disable: bool = False,
     station_gid: int | None = None,
     dry_run: bool = False,
+    allow_unprivileged: bool = False,
     actions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Write or remove ``fleet.env`` and ``credentials/fleet-token`` atomically (R1, R3, R8).
@@ -4492,8 +4517,12 @@ def set_fleet(
     env_payload = ("\n".join(env_lines) + "\n").encode("utf-8")
     tok_payload = f"{validated_token}\n".encode("ascii")
 
-    tok_ownership_applied, tok_warning = _identity_ownership_status(0, 0, dry_run=dry_run)
-    env_ownership_applied, env_warning = _identity_ownership_status(0, gid, dry_run=dry_run)
+    tok_ownership_applied, tok_warning = _identity_ownership_status(
+        0, 0, dry_run=dry_run, allow_unprivileged=allow_unprivileged
+    )
+    env_ownership_applied, env_warning = _identity_ownership_status(
+        0, gid, dry_run=dry_run, allow_unprivileged=allow_unprivileged
+    )
     ownership_applied = tok_ownership_applied and env_ownership_applied
     fleet_warnings: list[str] = []
     if env_warning is not None:
@@ -4557,6 +4586,7 @@ def set_network_helper(
     *,
     enabled: bool,
     dry_run: bool = False,
+    allow_unprivileged: bool = False,
     actions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create or remove ``<identity_dir>/network-helper.enabled`` atomically (R1, R3, R8).
@@ -4574,7 +4604,9 @@ def set_network_helper(
         )
 
     ownership_applied, owner_warning = (
-        _identity_ownership_status(0, 0, dry_run=dry_run) if enabled else (True, None)
+        _identity_ownership_status(0, 0, dry_run=dry_run, allow_unprivileged=allow_unprivileged)
+        if enabled
+        else (True, None)
     )
     if enabled:
         content = b"# Enabled by silvasonic install.py set-network-helper\n"
@@ -9265,10 +9297,25 @@ def cmd_init_identity(args: argparse.Namespace) -> dict[str, Any]:
     """CLI handler for ``install.py init-identity`` (ADR-0056 §2.6, R1, R8)."""
     identity_dir, is_live = _resolve_identity_command_target(args)
     dry_run: bool = args.dry_run
+    allow_unprivileged: bool = bool(getattr(args, "allow_unprivileged", False))
     station_id_arg: str | None = args.station_id
+    explicit_db: Path | None = getattr(args, "database", None)
     db_path: Path | None = None
     db_owner: OwnerInfo | None = None
-    if getattr(args, "identity_dir", None) is None:
+    if explicit_db is not None:
+        db_path = explicit_db
+        if is_live and os.geteuid() == 0 and (explicit_db.exists() or explicit_db.is_symlink()):
+            root_live: Path = args.root
+            env_live = read_station_env(root_live)
+            owner_fallback = resolve_data_root_owner(root_live, env_live.data_root)
+            db_owner = _resolve_db_owner(explicit_db, owner_fallback)
+    elif getattr(args, "identity_dir", None) is not None:
+        # On a mounted data partition (deploy/image/persistence.tsv), identity/ sits beside
+        # silvasonic/database/silvasonic.db; adopt its station identifier if present (L2).
+        sibling_db = identity_dir.parent / "silvasonic" / "database" / "silvasonic.db"
+        if sibling_db.exists() or sibling_db.is_symlink():
+            db_path = sibling_db
+    else:
         root: Path = args.root
         try:
             env = read_station_env(root)
@@ -9288,6 +9335,7 @@ def cmd_init_identity(args: argparse.Namespace) -> dict[str, Any]:
         db_owner=db_owner,
         use_runuser=is_live,
         dry_run=dry_run,
+        allow_unprivileged=allow_unprivileged,
     )
 
 
@@ -9295,6 +9343,7 @@ def cmd_set_gateway_login(args: argparse.Namespace) -> dict[str, Any]:
     """CLI handler for ``install.py set-gateway-login`` (ADR-0056 §2.6, R1, R8)."""
     identity_dir, is_live = _resolve_identity_command_target(args)
     dry_run: bool = args.dry_run
+    allow_unprivileged: bool = bool(getattr(args, "allow_unprivileged", False))
     password = _read_secret_from_stdin_or_prompt(
         from_stdin=bool(args.password_stdin),
         prompt="Gateway password: ",
@@ -9306,6 +9355,7 @@ def cmd_set_gateway_login(args: argparse.Namespace) -> dict[str, Any]:
         user=args.user,
         address=args.address,
         dry_run=dry_run,
+        allow_unprivileged=allow_unprivileged,
     )
     if is_live and not dry_run and _is_systemd_unit_active("caddy.service"):
         res["actions"].append("run systemctl restart caddy.service")
@@ -9318,6 +9368,7 @@ def cmd_set_fleet(args: argparse.Namespace) -> dict[str, Any]:
     """CLI handler for ``install.py set-fleet`` (ADR-0056 §2.6, R1, R8)."""
     identity_dir, is_live = _resolve_identity_command_target(args)
     dry_run: bool = args.dry_run
+    allow_unprivileged: bool = bool(getattr(args, "allow_unprivileged", False))
     disable: bool = bool(args.disable)
     if disable and (args.url is not None or args.token_stdin or args.allow_http):
         raise InstallerError(
@@ -9345,6 +9396,7 @@ def cmd_set_fleet(args: argparse.Namespace) -> dict[str, Any]:
         disable=disable,
         station_gid=station_gid,
         dry_run=dry_run,
+        allow_unprivileged=allow_unprivileged,
     )
     if is_live and not dry_run and _is_systemd_unit_active("silvasonic.target"):
         if disable:
@@ -9363,8 +9415,14 @@ def cmd_set_network_helper(args: argparse.Namespace) -> dict[str, Any]:
     """CLI handler for ``install.py set-network-helper on|off`` (ADR-0056 §2.6, R1, R8)."""
     identity_dir, is_live = _resolve_identity_command_target(args)
     dry_run: bool = args.dry_run
+    allow_unprivileged: bool = bool(getattr(args, "allow_unprivileged", False))
     enabled = args.state == "on"
-    res = set_network_helper(identity_dir, enabled=enabled, dry_run=dry_run)
+    res = set_network_helper(
+        identity_dir,
+        enabled=enabled,
+        dry_run=dry_run,
+        allow_unprivileged=allow_unprivileged,
+    )
     if is_live and not dry_run:
         if enabled and _is_systemd_unit_active("silvasonic.target"):
             res["actions"].append("run systemctl start silvasonic-network-helper.service")
@@ -10031,6 +10089,7 @@ def _cmd_install_unlocked(
                 db_owner=db_owner_conv,
                 use_runuser=root == Path("/"),
                 dry_run=dry_run,
+                allow_unprivileged=True,
                 actions=actions,
             )
             conv_uses_nh_marker = _release_uses_network_helper_marker(release_dir)
@@ -10043,6 +10102,7 @@ def _cmd_install_unlocked(
                     root / "etc" / "silvasonic",
                     enabled=True,
                     dry_run=dry_run,
+                    allow_unprivileged=True,
                     actions=actions,
                 )
         prev_start_pending = _is_stage2_start_pending(root) if is_stage2 else False
@@ -10483,6 +10543,7 @@ def _cmd_install_unlocked(
                 db_owner=db_owner_live,
                 use_runuser=root == Path("/"),
                 dry_run=False,
+                allow_unprivileged=True,
                 actions=actions,
             )
             # ADR-0056 §2.6 / R4: write the marker when migrating from a legacy enablement
@@ -10496,6 +10557,7 @@ def _cmd_install_unlocked(
                     root / "etc" / "silvasonic",
                     enabled=True,
                     dry_run=False,
+                    allow_unprivileged=True,
                     actions=actions,
                 )
                 nh_marker_created_for_move = True
@@ -11321,6 +11383,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit station UUID to write when none exists yet (refuses changing existing).",
     )
+    p_id.add_argument(
+        "--database",
+        type=Path,
+        default=None,
+        help="Optional station SQLite database path from which to adopt an existing station UUID.",
+    )
+    p_id.add_argument(
+        "--allow-unprivileged",
+        action="store_true",
+        help="Allow non-root runs without setting root:root file ownership (for test trees only).",
+    )
     p_id.set_defaults(func=cmd_init_identity)
 
     p_gw = sub.add_parser(
@@ -11350,6 +11423,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--password-stdin",
         action="store_true",
         help="Read the Gateway password from standard input (one line).",
+    )
+    p_gw.add_argument(
+        "--allow-unprivileged",
+        action="store_true",
+        help="Allow non-root runs without setting root:root file ownership (for test trees only).",
     )
     p_gw.set_defaults(func=cmd_set_gateway_login)
 
@@ -11389,6 +11467,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Remove fleet.env and credentials/fleet-token to disable fleet reporting.",
     )
+    p_fl.add_argument(
+        "--allow-unprivileged",
+        action="store_true",
+        help="Allow non-root runs without setting root:450 file ownership (for test trees only).",
+    )
     p_fl.set_defaults(func=cmd_set_fleet)
 
     p_nh = sub.add_parser(
@@ -11405,6 +11488,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Target identity directory directly (e.g. <data>/identity on an offline medium).",
+    )
+    p_nh.add_argument(
+        "--allow-unprivileged",
+        action="store_true",
+        help="Allow non-root runs without setting root:root file ownership (for test trees only).",
     )
     p_nh.set_defaults(func=cmd_set_network_helper)
 
@@ -11608,7 +11696,11 @@ def main(argv: list[str] | None = None) -> int:
             raw_id_dir = getattr(args, "identity_dir", None)
             identity_dir = raw_id_dir if isinstance(raw_id_dir, Path) else None
             args._completed_steps = completed_steps
-            _verify_root_only_writable(Path(__file__), label="install.py")
+            is_offline_identity_cmd = getattr(args, "command", None) in _IDENTITY_COMMANDS and (
+                identity_dir is not None or (root is not None and root != Path("/"))
+            )
+            if not is_offline_identity_cmd:
+                _verify_root_only_writable(Path(__file__), label="install.py")
             result = args.func(args)
             redacted = (
                 _redact_json(result, root=root, identity_dir=identity_dir)

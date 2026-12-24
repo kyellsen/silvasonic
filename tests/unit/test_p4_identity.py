@@ -70,16 +70,31 @@ def _verify_bcrypt_with_libcrypt(password: str, bcrypt_hash: str) -> bool:
     raise AssertionError("libcrypt not available for bcrypt verification")
 
 
+_REAL_GETEUID = os.geteuid
+_IDENTITY_SUBCOMMANDS = frozenset(
+    {"init-identity", "set-gateway-login", "set-fleet", "set-network-helper"}
+)
+
+
 def _run_cli(
     argv: list[str],
     *,
     stdin_text: str | None = None,
     env: dict[str, str] | None = None,
+    allow_unprivileged: bool = True,
 ) -> tuple[int, dict[str, Any], str, str]:
+    run_argv = list(argv)
+    if (
+        allow_unprivileged
+        and _REAL_GETEUID() != 0
+        and any(tok in _IDENTITY_SUBCOMMANDS for tok in run_argv)
+        and "--allow-unprivileged" not in run_argv
+    ):
+        run_argv.append("--allow-unprivileged")
     run_env = dict(os.environ if env is None else env)
     run_env["PYTHONDONTWRITEBYTECODE"] = "1"
     proc = subprocess.run(
-        [sys.executable, "-I", str(_INSTALL_SCRIPT), *argv],
+        [sys.executable, "-I", str(_INSTALL_SCRIPT), *run_argv],
         input=stdin_text,
         capture_output=True,
         text=True,
@@ -1086,7 +1101,9 @@ class TestReview1LowFindingsL1ToL4:
         stale_tmp = identity_dir / ".gateway.env.tmp.999999999.deadbeefcafe"
         stale_tmp.write_text("partial interrupted write", encoding="utf-8")
 
-        res = inst.set_gateway_login(identity_dir, password="SweepTempPassword-1!")
+        res = inst.set_gateway_login(
+            identity_dir, password="SweepTempPassword-1!", allow_unprivileged=True
+        )
         assert res["ok"] is True
         assert not stale_tmp.exists()
 
@@ -1266,7 +1283,7 @@ class TestReview2FindingsM1M2L2:
             ),
             (["set-network-helper", "on", "--identity-dir", str(id_dir)], None),
         ):
-            rc, doc, _, _ = _run_cli(argv, stdin_text=stdin_text)
+            rc, doc, _, _ = _run_cli(argv, stdin_text=stdin_text, allow_unprivileged=False)
             assert rc == 3, (argv, doc)
             assert doc.get("ok") is False
             assert "sudo" in doc.get("error", "").lower() or "root" in doc.get("error", "").lower()
