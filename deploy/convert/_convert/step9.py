@@ -132,11 +132,27 @@ def run_step9_activate(
         raise PreconditionError(f"persisted host/machine-id missing at {host_mid_path}")
     machine_id_val = host_mid_path.read_text(encoding="utf-8").strip().lower()
 
+    resolved_slot_bin = slot_bridge.find_slot_bin(slot_bin)
+    io_runner = (
+        systemd_io_runner
+        if systemd_io_runner is not None
+        else slot_bridge.make_slot_write_runner(slot_bin=resolved_slot_bin)
+    )
+    io_weighted = io_runner is not None and resolved_slot_bin is not None
+    io_desc = (
+        f"at IOWeight={switcher_mod.WORKER_IO_WEIGHT} (via systemd-run)"
+        if io_weighted
+        else (
+            f"UNWEIGHTED (direct write; IOWeight={switcher_mod.WORKER_IO_WEIGHT} "
+            "unavailable without root + systemd-run + silvasonic-slot)"
+        )
+    )
+
     plan = [
         f"Step 9 plan (the trial that counts) for bundle {bundle_path.name}:",
         f"  - Re-write BOTH boot-b ({manifest.boot_size_bytes} B) and root-b "
-        f"({manifest.root_size_bytes} B) fresh from verified bundle at IOWeight="
-        f"{switcher_mod.WORKER_IO_WEIGHT} and read back SHA-256 (wipes every Step 8 fault)",
+        f"({manifest.root_size_bytes} B) fresh from verified bundle {io_desc} "
+        "and read back SHA-256 (wipes every Step 8 fault)",
         "  - Write /etc/machine-id into freshly written slot B root (R13)",
         "  - Remove Step 8 trial probe/acceptance files from data/update/",
         "  - Write complete SlotRecord metadata into data/update/state.json (R13)",
@@ -147,14 +163,13 @@ def run_step9_activate(
         print(line)
 
     if not apply:
-        return {"status": "dry_run", "plan": plan, "release": manifest.release}
+        return {
+            "status": "dry_run",
+            "plan": plan,
+            "release": manifest.release,
+            "io_weighted": io_weighted,
+        }
 
-    resolved_slot_bin = slot_bridge.find_slot_bin(slot_bin)
-    io_runner = (
-        systemd_io_runner
-        if systemd_io_runner is not None
-        else slot_bridge.make_slot_write_runner(slot_bin=resolved_slot_bin)
-    )
     step7._stream_slot_b_images(
         bundle_path=bundle_path,
         manifest=manifest,
@@ -282,6 +297,7 @@ def run_step9_activate(
         "status": "activated",
         "release": manifest.release,
         "target_slot": act_res["target_slot"],
+        "io_weighted": io_weighted,
     }
 
 

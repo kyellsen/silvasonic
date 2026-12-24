@@ -515,20 +515,46 @@ def rehearse_step6(ctx: RehearsalContext) -> RehearsalStepResult:
 
 
 def fault_step6(ctx: RehearsalContext) -> RehearsalStepResult:
-    """Seeded fault for Step 6: calling autoboot phase before p3 proof must refuse (LF4)."""
-    res = ctx.vm.exec(
-        _convert_cmd("--apply", "step6", "--phase", "autoboot", include_boot=True),
-        check=False,
-        timeout=60.0,
+    """Seeded fault for Step 6: calling autoboot while booted on p1 must hit the DT p3 gate (L4)."""
+    state_file = f"{GUEST_HOST_STATE_DIR}/state.json"
+    backup_file = f"{GUEST_HOST_STATE_DIR}/.state.json.fault6.bak"
+    arm_state_py = (
+        "import json, shutil\n"
+        "from pathlib import Path\n"
+        f"st = Path({state_file!r})\n"
+        f"bak = Path({backup_file!r})\n"
+        "shutil.copy2(st, bak)\n"
+        "doc = json.loads(st.read_text(encoding='utf-8'))\n"
+        "doc['step6'] = {'phase': 'test_boot_armed'}\n"
+        "st.write_text(json.dumps(doc, indent=2, sort_keys=True) + '\\n', encoding='utf-8')\n"
     )
+    restore_state_py = (
+        "import os\n"
+        "from pathlib import Path\n"
+        f"st = Path({state_file!r})\n"
+        f"bak = Path({backup_file!r})\n"
+        "if bak.is_file():\n"
+        "    os.replace(bak, st)\n"
+    )
+    arm_res = ctx.vm.exec(["python3", "-I", "-B", "-c", arm_state_py], check=False, timeout=30.0)
+    if arm_res.returncode != 0:
+        return RehearsalStepResult(
+            6,
+            "step6_fault_no_dt_p3",
+            False,
+            f"failed to arm temporary test_boot_armed state for DT gate check: "
+            f"rc={arm_res.returncode} err={arm_res.stderr.strip()!r}",
+        )
+    try:
+        res = ctx.vm.exec(
+            _convert_cmd("--apply", "step6", "--phase", "autoboot", include_boot=True),
+            check=False,
+            timeout=60.0,
+        )
+    finally:
+        ctx.vm.exec(["python3", "-I", "-B", "-c", restore_state_py], check=False, timeout=30.0)
     msg = _combined_err(res)
-    caught = res.returncode == 3 and (
-        "partition 3" in msg
-        or "boot-a" in msg
-        or "format" in msg
-        or "device tree" in msg
-        or "test-boot" in msg
-    )
+    caught = res.returncode == 3 and "device tree" in msg and "partition 3" in msg
     return RehearsalStepResult(
         6,
         "step6_fault_no_dt_p3",

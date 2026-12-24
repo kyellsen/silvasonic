@@ -329,7 +329,7 @@ class TestStep8FirmwareTrialsR5:
         )
         assert r_hr["trial_status"] == "passed"
 
-        # 3. panic: removes hold drop-in, installs panic unit gated on tryboot
+        # 3. panic: keeps hold drop-in/marker (Review 3 M2) and installs panic unit on tryboot
         r_pna = step8.run_step8_arm(
             trial="panic",
             root=fx["root"],
@@ -345,7 +345,7 @@ class TestStep8FirmwareTrialsR5:
             now_wall_s=4000.0,
             apply=True,
         )
-        assert not (fx["slot_b_root"] / "etc/silvasonic-convert-hold-confirm").exists()
+        assert (fx["slot_b_root"] / "etc/silvasonic-convert-hold-confirm").is_file()
         assert (
             fx["slot_b_root"] / "etc/systemd/system/silvasonic-convert-trial-panic.service"
         ).is_file()

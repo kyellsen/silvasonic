@@ -424,6 +424,10 @@ def _stream_slot_b_images(
                     f"IOWeight={switcher_mod.WORKER_IO_WEIGHT} stream failed for {member}: {detail}"
                 )
         else:
+            print(
+                f"WARNING: streaming {member} UNWEIGHTED "
+                f"(no IOWeight={switcher_mod.WORKER_IO_WEIGHT} systemd-run runner available)"
+            )
             bundle_mod.stream_decompress_member_to_device(
                 bundle_path,
                 member,
@@ -1155,13 +1159,31 @@ def run_step7(
     old_home_entries = _list_old_home_entries(login_home)
     unreferenced_id_files = _list_unreferenced_identity_files(root, slot_b_root_dir)
 
+    # Resolve IOWeight runner BEFORE rendering the plan so the plan never falsely claims
+    # IOWeight=50 when streaming will run unweighted (Review 3 L2).
+    resolved_slot_bin = slot_bridge.find_slot_bin(slot_bin)
+    io_runner = (
+        systemd_io_runner
+        if systemd_io_runner is not None
+        else slot_bridge.make_slot_write_runner(slot_bin=resolved_slot_bin)
+    )
+    io_weighted = io_runner is not None and resolved_slot_bin is not None
+    io_desc = (
+        f"at IOWeight={switcher_mod.WORKER_IO_WEIGHT} (via systemd-run)"
+        if io_weighted
+        else (
+            f"UNWEIGHTED (direct write; IOWeight={switcher_mod.WORKER_IO_WEIGHT} "
+            "unavailable without root + systemd-run + silvasonic-slot)"
+        )
+    )
+
     plan = [
         f"Step 7 plan (while the station keeps recording) for bundle {bundle_path.name}:",
         f"  - Verified CMS signature and images: release={manifest.release}, "
         f"platform={manifest.platform}, schema_head={manifest.schema_head}",
         f"  - Stream boot.img ({manifest.boot_size_bytes} B) -> {boot_b_part_path} and "
-        f"root.img ({manifest.root_size_bytes} B) -> {root_b_part_path} at IOWeight="
-        f"{switcher_mod.WORKER_IO_WEIGHT}, sync, and verify SHA-256 read-back",
+        f"root.img ({manifest.root_size_bytes} B) -> {root_b_part_path} {io_desc}, "
+        "sync, and verify SHA-256 read-back",
         "  - Write /etc/machine-id into slot B root and data/host/machine-id",
         "  - Create relative links on data: silvasonic -> var/lib/silvasonic, "
         "identity -> etc/silvasonic",
@@ -1194,19 +1216,14 @@ def run_step7(
             "plan": plan,
             "release": manifest.release,
             "schema_head": manifest.schema_head,
+            "io_weighted": io_weighted,
             "login_user_before": login_user,
             "login_user_after": "station",
             "old_home_entries": old_home_entries,
             "unreferenced_identity_files": unreferenced_id_files,
         }
 
-    # 1. Stream both images into slot B at workers' I/O weight and verify read-back
-    resolved_slot_bin = slot_bridge.find_slot_bin(slot_bin)
-    io_runner = (
-        systemd_io_runner
-        if systemd_io_runner is not None
-        else slot_bridge.make_slot_write_runner(slot_bin=resolved_slot_bin)
-    )
+    # 1. Stream both images into slot B (at workers' I/O weight when runner available)
     _stream_slot_b_images(
         bundle_path=bundle_path,
         manifest=manifest,
@@ -1533,6 +1550,7 @@ def run_step7(
         "status": "proven",
         "release": manifest.release,
         "schema_head": manifest.schema_head,
+        "io_weighted": io_weighted,
         "models_staged": models_staged,
         "old_home_entries": old_home_entries,
         "unreferenced_identity_files": unreferenced_id_files,

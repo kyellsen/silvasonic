@@ -1,11 +1,11 @@
-"""End-to-end KVM VM rehearsal of A/B conversion Steps 6 to 11 (R12, R14, R15).
+"""End-to-end KVM VM rehearsal of A/B conversion Steps 6 to 12 (R12, R14, R15).
 
 Requires:
 - Prepared Debian 13 VM base image + Stage 2 bundle (``just vm-prepare`` / ``vm_artifacts``).
 - A signed A/B slot bundle and keyring specified via ``SILVASONIC_VM_SLOT_BUNDLE`` and
   ``SILVASONIC_VM_SLOT_KEYRING`` (built by ``deploy/image/`` for the host architecture).
-- Optionally ``SILVASONIC_VM_POST_STEP5_DISK`` pointing to a pre-built post-Step-5 raw disk
-  snapshot so Steps 6 to 11 can run directly without repeating Steps 0 to 5.
+- ``SILVASONIC_VM_POST_STEP5_DISK`` pointing to a pre-built post-Step-5 raw disk snapshot
+  (GPT 6-partition layout with conversion state at ``/silvasonic-convert/state.json``).
 """
 
 from __future__ import annotations
@@ -18,13 +18,11 @@ from silvasonic.test_utils.station_vm import (
     VM_SLOT_BUNDLE_ENV,
     VM_SLOT_KEYRING_ENV,
     FirmwareStationVm,
-    LegacyStationSpec,
     PreparedVmArtifacts,
     RehearsalContext,
     VmBundleSet,
     assert_operator_session_and_sudo,
     assert_recorder_finished_flac,
-    build_legacy_station_disk,
     copy_sparse_file,
     install_virtual_usb_mic,
     list_rehearsal_steps_6_to_11,
@@ -53,38 +51,32 @@ def _require_slot_bundle_and_keyring() -> tuple[Path, Path]:
     return bundle, keyring
 
 
+def _require_post_step5_disk() -> Path:
+    raw = os.environ.get(POST_STEP5_DISK_ENV, "").strip()
+    if not raw:
+        pytest.fail(
+            f"Set {POST_STEP5_DISK_ENV} to a post-Step-5 raw disk snapshot (GPT 6-partition "
+            "layout with conversion state at /silvasonic-convert/state.json) before running "
+            "tests/vm/test_convert_steps_6_to_11.py"
+        )
+    disk = Path(raw)
+    if not disk.is_file():
+        pytest.fail(f"{POST_STEP5_DISK_ENV} points to a missing file: {disk}")
+    return disk
+
+
 def test_convert_steps_6_to_11_with_virtual_usb_mic_and_station_login(
     vm_artifacts: PreparedVmArtifacts,
     vm_bundles: VmBundleSet,
     tmp_path: Path,
 ) -> None:
-    """R12, R14, R15: Rehearse Steps 6..11 against the real image, real switcher, and USB mic."""
+    """R12, R14, R15: Rehearse Steps 6..12 against the real image, real switcher, and USB mic."""
+    _ = vm_bundles
     bundle, keyring = _require_slot_bundle_and_keyring()
+    post_step5_disk = _require_post_step5_disk()
 
-    post_step5_env = os.environ.get(POST_STEP5_DISK_ENV, "").strip()
     disk_path = tmp_path / "station-ab4b.raw"
-    if post_step5_env:
-        copy_sparse_file(Path(post_step5_env), disk_path)
-    else:
-        # Build legacy station disk with real recordings filler (R15) ready for conversion.
-        spec = LegacyStationSpec(
-            disk_size_gib=64.0,
-            boot_size_mib=512,
-            fill_fraction=0.10,
-            tail_fill_fraction=0.02,
-            fill_as_recordings=True,
-            tail_size_mib=2048,
-            disk_format="raw",
-        )
-        build_legacy_station_disk(
-            disk_path,
-            base_image=vm_artifacts.base_image,
-            ssh_key=vm_artifacts.ssh_private_key,
-            bundles=vm_bundles,
-            work_dir=tmp_path / "build-legacy",
-            arch=vm_artifacts.arch,
-            spec=spec,
-        )
+    copy_sparse_file(post_step5_disk, disk_path)
 
     vm = FirmwareStationVm(
         disk_path,

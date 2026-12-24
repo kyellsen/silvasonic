@@ -871,6 +871,8 @@ class TestLiveFindingsRigLF1LF2LF3LF4LF6LF10LF13LF14:
                 _ = (check, timeout)
                 if cmd and cmd[0] == "openssl":
                     return type("_R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+                if cmd and cmd[0] == "python3" and "-c" in cmd:
+                    return type("_R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
                 return type("_R", (), {"returncode": 3, "stdout": "", "stderr": self._err})()
 
             def exec_as_user(self, user: str, command: str, *, timeout: float = 120.0) -> Any:

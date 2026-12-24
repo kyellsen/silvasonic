@@ -76,8 +76,19 @@ _PROBE_WANTS_REL = (
 _PROBE_SCRIPT_REL = "usr/local/sbin/silvasonic-convert-trial-probe"
 
 _OPEN_TIMEOUT_RE = re.compile(r"(?:^|\s)watchdog\.open_timeout=(\d+)(?:\s|$)")
+_PANIC_SECONDS_RE = re.compile(r"(?:^|\s)panic=(\d+)(?:\s|$)")
 _PANIC_TOKEN_RE = re.compile(r"(?:^|\s)panic=\S+")
 _ROOT_TOKEN_RE = re.compile(r"(?:^|\s)root=\S+")
+
+
+def _control_boot_elapsed_s(trials_map: dict[str, Any]) -> float:
+    """Return measured plain-reboot duration from the ``control`` trial (clamped 20..180 s)."""
+    ctrl = trials_map.get("control")
+    if isinstance(ctrl, dict):
+        raw = ctrl.get("elapsed_s")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+            return float(min(180.0, max(20.0, float(raw))))
+    return 60.0
 
 
 def _verify_step8_preconditions(disk_path: Path, state: dict[str, Any]) -> None:
@@ -207,6 +218,29 @@ def _install_trial_probe(
     os.symlink(f"/{_PROBE_UNIT_REL}", wants)
 
 
+def _install_confirm_hold(
+    slot_b_root: Path,
+    *,
+    reason: str,
+    created_dirs: list[str] | None = None,
+    hook: KillHook | None = None,
+    hook_prefix: str = "step8.held",
+) -> None:
+    """Withhold ``silvasonic-slot-confirm.service`` via marker + drop-in so slot B cannot commit."""
+    marker = slot_b_root / _HOLD_MARKER_REL
+    dropin = slot_b_root / _HOLD_DROPIN_REL
+    _mkdir_tracked(slot_b_root, marker.parent, created_dirs)
+    _mkdir_tracked(slot_b_root, dropin.parent, created_dirs)
+    emit_kill_point(hook, f"{hook_prefix}.before_hold_marker")
+    atomic_write_bytes(marker, f"{reason}\n".encode(), mode=0o644)
+    atomic_write_bytes(
+        dropin,
+        (f"# {reason}\n[Unit]\nConditionPathExists=!/{_HOLD_MARKER_REL}\n").encode(),
+        mode=0o644,
+    )
+    emit_kill_point(hook, f"{hook_prefix}.after_hold_marker")
+
+
 def _inject_fault_into_slot_b(
     *,
     trial: str,
@@ -215,12 +249,27 @@ def _inject_fault_into_slot_b(
     boot_b_dir: Path | None,
     hook: KillHook | None,
     created_dirs: list[str] | None = None,
+    orig_boot_b_cmdline: str | None = None,
+    restore_boot_b_cmdline: bool = False,
 ) -> dict[str, Any]:
     """Write *trial*'s exact fault into slot B's root and/or boot partition copy."""
     _clean_slot_b_trial_artifacts(slot_b_root, created_dirs=created_dirs)
     if created_dirs is not None:
         created_dirs.clear()
     meta: dict[str, Any] = {}
+
+    # L1: If an earlier no-root trial edited cmdline-b.txt, restore the pristine original
+    # before arming any other trial so slot B never boots with the no-root command line.
+    if restore_boot_b_cmdline and trial != "no-root":
+        if boot_b_dir is None or orig_boot_b_cmdline is None:
+            raise PreconditionError(
+                "boot-b cmdline-b.txt was modified by a prior no-root trial and cannot be restored"
+            )
+        cmdline_path = boot_b_dir / "cmdline-b.txt"
+        emit_kill_point(hook, "step8.restore_boot_b.before_cmdline")
+        atomic_write_bytes(cmdline_path, orig_boot_b_cmdline.encode("utf-8"), mode=0o644)
+        emit_kill_point(hook, "step8.restore_boot_b.after_cmdline")
+        meta["boot_b_restored"] = True
 
     if trial == "plain":
         _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
@@ -243,26 +292,26 @@ def _inject_fault_into_slot_b(
 
     elif trial == "held":
         _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
-        marker = slot_b_root / _HOLD_MARKER_REL
-        dropin = slot_b_root / _HOLD_DROPIN_REL
-        _mkdir_tracked(slot_b_root, marker.parent, created_dirs)
-        _mkdir_tracked(slot_b_root, dropin.parent, created_dirs)
-        emit_kill_point(hook, "step8.held.before_hold_marker")
-        atomic_write_bytes(marker, b"Hold confirmation for step 8 held trial.\n", mode=0o644)
-        atomic_write_bytes(
-            dropin,
-            (
-                "# Step 8 held trial: withhold confirmation so deadline timer ends trial.\n"
-                "[Unit]\n"
-                f"ConditionPathExists=!/{_HOLD_MARKER_REL}\n"
-            ).encode(),
-            mode=0o644,
+        _install_confirm_hold(
+            slot_b_root,
+            reason="Step 8 held trial: withhold confirmation so deadline timer ends trial.",
+            created_dirs=created_dirs,
+            hook=hook,
+            hook_prefix="step8.held",
         )
-        emit_kill_point(hook, "step8.held.after_hold_marker")
         meta["fault"] = f"confirmation withheld via /{_HOLD_MARKER_REL}"
 
     elif trial == "panic":
         _install_trial_probe(slot_b_root, trial_id=trial_id, created_dirs=created_dirs)
+        # M2: Also install the confirmation hold marker during panic so if the panic unit
+        # fails to fire, slot B can NEVER commit [all] boot_partition=4 during Step 8.
+        _install_confirm_hold(
+            slot_b_root,
+            reason="Step 8 panic trial: prevent accidental confirmation if panic unit fails.",
+            created_dirs=created_dirs,
+            hook=hook,
+            hook_prefix="step8.panic",
+        )
         panic_unit = slot_b_root / _PANIC_UNIT_REL
         _mkdir_tracked(slot_b_root, panic_unit.parent, created_dirs)
         panic_body = (
@@ -300,7 +349,12 @@ def _inject_fault_into_slot_b(
         cmdline_path = boot_b_dir / "cmdline-b.txt"
         if not cmdline_path.is_file():
             raise PreconditionError(f"cmdline-b.txt not found on boot-b at {cmdline_path}")
-        orig = cmdline_path.read_text(encoding="utf-8").strip()
+        pristine_raw = (
+            orig_boot_b_cmdline
+            if orig_boot_b_cmdline is not None
+            else cmdline_path.read_text(encoding="utf-8")
+        )
+        orig = pristine_raw.strip()
         m_open = _OPEN_TIMEOUT_RE.search(orig)
         if m_open is None:
             raise PreconditionError(f"cmdline-b.txt lacks watchdog.open_timeout=<N>: {orig!r}")
@@ -314,6 +368,7 @@ def _inject_fault_into_slot_b(
         emit_kill_point(hook, "step8.no_root.after_cmdline")
         meta["fault"] = "cmdline-b.txt points at nonexistent root without panic="
         meta["open_timeout_s"] = open_timeout_s
+        meta["orig_boot_b_cmdline"] = pristine_raw
 
     return meta
 
@@ -563,12 +618,18 @@ def run_step8_arm(
                 slot_bridge.request_reboot_with_arg("")
         return {"status": "armed", "trial": trial, "trial_id": trial_id}
 
+    boot_b_dirty = bool(step8_state.get("boot_b_cmdline_dirty"))
+    orig_boot_b_cmdline = step8_state.get("orig_boot_b_cmdline")
+    if not isinstance(orig_boot_b_cmdline, str):
+        orig_boot_b_cmdline = None
+    needs_boot_b = trial == "no-root" or boot_b_dirty
+
     # Fault trials: check slot B partitions unmounted when using real devices
     if slot_b_root_dir is None:
         proc_mounts = under_root(root, "/proc/mounts")
         if memroot.is_device_mounted(root_b_part_path, proc_mounts=proc_mounts):
             raise PreconditionError(f"root-b ({root_b_part_path}) is currently mounted")
-    if boot_b_mount_dir is None and trial == "no-root":
+    if boot_b_mount_dir is None and needs_boot_b:
         proc_mounts = under_root(root, "/proc/mounts")
         if memroot.is_device_mounted(boot_b_part_path, proc_mounts=proc_mounts):
             raise PreconditionError(f"boot-b ({boot_b_part_path}) is currently mounted")
@@ -585,7 +646,7 @@ def run_step8_arm(
 
     @contextlib.contextmanager
     def _open_boot_b() -> Any:
-        if trial != "no-root":
+        if not needs_boot_b:
             yield None
             return
         if boot_b_mount_dir is not None:
@@ -605,11 +666,20 @@ def run_step8_arm(
             boot_b_dir=bb_dir,
             hook=hook,
             created_dirs=prev_created_dirs,
+            orig_boot_b_cmdline=orig_boot_b_cmdline,
+            restore_boot_b_cmdline=boot_b_dirty,
         )
     step8_state["created_dirs"] = prev_created_dirs
+    if trial == "no-root":
+        step8_state["orig_boot_b_cmdline"] = fault_meta.pop(
+            "orig_boot_b_cmdline", orig_boot_b_cmdline
+        )
+        step8_state["boot_b_cmdline_dirty"] = True
+    elif fault_meta.pop("boot_b_restored", False):
+        step8_state["boot_b_cmdline_dirty"] = False
 
-    # Refresh slot B's recorded boot_sha256 ONLY for no-root (where we intentionally edited boot-b)
-    # so the switcher's own activate() verifies the exact modified boot-b bytes before arming.
+    # Refresh slot B's recorded boot_sha256 whenever boot-b was modified or restored
+    # so the switcher's own activate() verifies the exact current boot-b bytes before arming.
     bundle_mod = slot_bridge.load_slot_module("bundle", slot_lib_dir=slot_lib_dir)
     state_mod = slot_bridge.load_slot_module("state", slot_lib_dir=slot_lib_dir)
     slot_state = state_mod.read_state(root / "update" / "state.json")
@@ -617,7 +687,7 @@ def run_step8_arm(
         raise PreconditionError("data/update/state.json is missing; run step 7 first")
     slot_state.slots["b"].status = "written"
     slot_state.pending_trial = None
-    if trial == "no-root" and slot_state.slots["b"].boot_size_bytes is not None:
+    if needs_boot_b and slot_state.slots["b"].boot_size_bytes is not None:
         slot_state.slots["b"].boot_sha256 = bundle_mod.hash_partition_prefix(
             boot_b_part_path, slot_state.slots["b"].boot_size_bytes
         )
@@ -985,13 +1055,31 @@ def run_step8_record(
         ):
             failures.append("slot B did not record a trial probe for partition 4 (tryboot=True)")
         cmdline = str(probe_doc.get("cmdline", ""))
-        if "panic=" not in cmdline:
-            failures.append(f"slot B cmdline missing panic= token: {cmdline!r}")
-        if any(
-            e.get("result") == "confirmed" and e.get("to_slot") == "b" for e in new_audit_entries
-        ):
-            failures.append("slot B was unexpectedly confirmed during panic trial")
-        reason_summary = "panic trial ended via panic=10 reboot back to partition 3"
+        m_panic = _PANIC_SECONDS_RE.search(cmdline)
+        panic_s = int(m_panic.group(1)) if m_panic is not None else 0
+        if panic_s <= 0:
+            failures.append(f"slot B cmdline missing positive panic=<N> token: {cmdline!r}")
+        non_panic_audit = [
+            e
+            for e in new_audit_entries
+            if e.get("to_slot") == "b"
+            and e.get("result") in ("confirmed", "confirm_failed", "deadline_timeout")
+        ]
+        if non_panic_audit:
+            results_seen = ", ".join(str(e.get("result")) for e in non_panic_audit)
+            failures.append(
+                f"panic trial did not end by kernel panic: slot B recorded audit result(s) "
+                f"[{results_seen}]"
+            )
+        control_boot_s = _control_boot_elapsed_s(trials_map)
+        max_panic_s = float(panic_s if panic_s > 0 else 10) + 2.5 * control_boot_s + 90.0
+        if elapsed_s > max_panic_s:
+            failures.append(
+                f"panic trial took {elapsed_s}s (> upper bound {max_panic_s:.1f}s for "
+                f"panic={panic_s}s and control_boot={control_boot_s:.1f}s): "
+                "kernel panic reboot not proven"
+            )
+        reason_summary = f"panic trial ended via panic={panic_s} reboot back to partition 3"
 
     elif trial == "no-root":
         open_timeout_s = int(armed_rec.get("open_timeout_s", 120))
@@ -1003,11 +1091,19 @@ def run_step8_record(
             and slot_st.pending_trial.status == "started"
         ):
             failures.append("no-root trial unexpectedly ran slot B's guard")
+        control_boot_s = _control_boot_elapsed_s(trials_map)
         min_expected_s = open_timeout_s * 0.75
+        max_expected_s = float(open_timeout_s) + 60.0 + 2.0 * control_boot_s
         if elapsed_s < min_expected_s:
             failures.append(
                 f"no-root trial returned in {elapsed_s}s (< {min_expected_s}s for "
                 f"watchdog.open_timeout={open_timeout_s}s): watchdog reset not proven"
+            )
+        elif elapsed_s > max_expected_s:
+            failures.append(
+                f"no-root trial returned in {elapsed_s}s (> upper bound {max_expected_s:.1f}s for "
+                f"watchdog.open_timeout={open_timeout_s}s and control_boot={control_boot_s:.1f}s): "
+                "watchdog reset not proven (exceeds expected watchdog window)"
             )
         reason_summary = (
             f"watchdog reset after {elapsed_s}s (watchdog.open_timeout={open_timeout_s}s)"
