@@ -68,7 +68,6 @@ from silvasonic.test_utils.station_vm import (
     VmError,
     compute_case11_boot_measurement,
     create_case_disk,
-    evaluate_case3_pruned_set_asides,
     evaluate_case4_install_recovery_state,
     evaluate_case5_in_every_case,
     evaluate_case5_missing_backup_report,
@@ -356,13 +355,14 @@ def _inject_kill_hook_dropins(
     ),
     arm_file: str = KILL_HOOK_ARM_FILE,
 ) -> None:
+    # Standard output stays the journal, as on a station: the login prompt on ttyS0 hangs the
+    # terminal up, and a unit that prints there fails. The hook opens ttyS0 itself.
     files: dict[str, bytes] = {_KILL_HOOK_GUEST_PATH: render_slot_kill_hook_script().encode()}
     modes: dict[str, int] = {_KILL_HOOK_GUEST_PATH: 0o755}
     for unit, cmd in units:
         path = f"/etc/systemd/system/{unit}.d/99-test-kill-hook.conf"
         files[path] = (
             "[Service]\n"
-            f"{render_vm_serial_output_lines()}"
             "ExecStart=\n"
             f"ExecStart=/usr/bin/python3 -I -B {_KILL_HOOK_GUEST_PATH} "
             f"--command {cmd} --arm-file {arm_file}\n"
@@ -471,10 +471,10 @@ def _verify_post_commit_b_converged(vm: SlotRehearsalVm, *, pt: str) -> None:
         if e.get("result") == "confirmed" and e.get("to_slot") == "b"
     ]
     assert len(confirmed_entries) == 1, (pt, confirmed_entries)
-    prune_findings = evaluate_case3_pruned_set_asides(
-        _list_set_aside_dbs(vm), seeded_timestamps=_SEEDED_SET_ASIDES
-    )
-    assert prune_findings == [], (pt, prune_findings)
+    # Same schema: the trial set nothing aside, so the newest seeded copy is the one that stays.
+    remaining = _list_set_aside_dbs(vm)
+    assert len(remaining) == 1, (pt, remaining)
+    assert remaining[0].endswith(max(_SEEDED_SET_ASIDES)), (pt, remaining)
     r_conf = vm.slot_cmd("confirm", json_output=True, check=True)
     assert json.loads(r_conf.stdout).get("result") == "not_a_trial", (pt, r_conf.stdout)
 

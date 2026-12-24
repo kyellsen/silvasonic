@@ -36,7 +36,7 @@ def _run(command: str, result: dict[str, Any], monkeypatch: pytest.MonkeyPatch) 
     getattr(switcher, command.replace("-", "_")).return_value = result
     monkeypatch.setattr(cli, "_build_default_switcher", lambda _args: switcher)
     monkeypatch.setattr(sys, "stdout", _GoneTerminal())
-    return cli.main([command])
+    return cli.main([command, *(["--mode", "normal"] if command == "deadline" else [])])
 
 
 @pytest.mark.parametrize(

@@ -89,7 +89,8 @@ class TestLiveRun2Failures:
         assert "DeviceAllow=" not in render_no_data_observer_unit()
         assert "DeviceAllow=" not in render_emergency_observer_unit()
 
-        # _inject_kill_hook_dropins (guard/confirm) must NOT pass device_allow=True.
+        # guard and confirm keep the journal as output: live run 3 showed that the login prompt
+        # hangs ttyS0 up and a printing unit then fails (EIO), which reboots a committed slot.
         fn_hook = _get_func_node(_FAULTS_TEST, "_inject_kill_hook_dropins")
         hook_calls = [
             n
@@ -98,11 +99,8 @@ class TestLiveRun2Failures:
             and isinstance(n.func, ast.Name)
             and n.func.id == "render_vm_serial_output_lines"
         ]
-        assert hook_calls
-        for call in hook_calls:
-            for kw in call.keywords:
-                if kw.arg == "device_allow":
-                    assert isinstance(kw.value, ast.Constant) and kw.value.value is False
+        assert hook_calls == []
+        assert "TTYPath" not in ast.unparse(fn_hook)
 
         # 05b (silvasonic-database-migrate.service has DevicePolicy=closed) needs device_allow=True.
         fn_05b = _get_func_node(

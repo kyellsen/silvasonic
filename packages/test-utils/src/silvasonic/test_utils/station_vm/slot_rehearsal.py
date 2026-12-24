@@ -2515,8 +2515,8 @@ def render_slot_kill_hook_script() -> str:
 
     Never modifies any product file: invokes ``silvasonic_slot.switcher.SlotSwitcher``
     or ``silvasonic.core.database.migrate.run`` with a test-only ``kill_hook``/``fault_hook``
-    that emits ``SILVASONIC_KILL_HOOK_REACHED <point>`` to ``/dev/ttyS0`` and stdout,
-    then blocks until the host kills QEMU.
+    that emits ``SILVASONIC_KILL_HOOK_REACHED <point>`` once to stdout and every second to
+    ``/dev/ttyS0`` until the host kills QEMU: a kernel message may split one line of it.
     """
     return f'''#!/usr/bin/env python3
 """Trial-only guest kill-hook driver for AB3c Cases 4 and 5 (never part of product)."""
@@ -2538,18 +2538,18 @@ MARKER_PREFIX = {KILL_HOOK_MARKER_PREFIX!r}
 
 def _emit_and_block(point: str) -> None:
     line = f"{{MARKER_PREFIX}} {{point}}\\n"
-    try:
-        fd = os.open("/dev/ttyS0", os.O_WRONLY | os.O_NOCTTY)
-        try:
-            os.write(fd, line.encode("ascii"))
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
     sys.stdout.write(line)
     sys.stdout.flush()
     while True:
-        time.sleep(60.0)
+        try:
+            fd = os.open("/dev/ttyS0", os.O_WRONLY | os.O_NOCTTY)
+            try:
+                os.write(fd, b"\\n" + line.encode("ascii"))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        time.sleep(1.0)
 
 
 def _resolve_target_point(point: str | None, arm_file: Path | None) -> str | None:

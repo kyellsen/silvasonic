@@ -33,6 +33,9 @@ EXIT_USAGE = 2
 EXIT_REFUSED = 3
 EXIT_VERIFY_FAILED = 4
 
+#: Commands of the systemd units. Some carry ``FailureAction=reboot``.
+_UNIT_COMMANDS = frozenset({"guard", "confirm", "first-boot", "deadline"})
+
 _VERIFY_CODES = frozenset(
     {
         "bundle_missing",
@@ -187,6 +190,20 @@ def _emit(payload: Any, *, as_json: bool) -> None:
         print(payload)
 
 
+def _emit_unit_result(payload: Any, *, as_json: bool) -> None:
+    """Print a unit's result; output that cannot be written is no failure of the command.
+
+    The work is done and recorded by then. An exit code from the output alone would let
+    ``FailureAction=reboot`` restart a station whose slot is already committed.
+    """
+    try:
+        _emit(payload, as_json=as_json)
+        sys.stdout.flush()
+    except OSError:
+        # The interpreter flushes standard output once more at its end.
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for ``silvasonic-slot``."""
     parser = _build_parser()
@@ -216,24 +233,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "guard":
             result = switcher.guard()
             if result.get("action") == "slot_lock_timeout":
-                _emit(result, as_json=args.json)
+                _emit_unit_result(result, as_json=args.json)
                 return EXIT_ERROR
         elif args.command == "confirm":
             result = switcher.confirm()
             if result.get("result") == "failed":
-                _emit(result, as_json=args.json)
+                _emit_unit_result(result, as_json=args.json)
                 return EXIT_ERROR
         elif args.command == "first-boot":
             result = switcher.first_boot()
             if result.get("result") == "failed":
-                _emit(result, as_json=args.json)
+                _emit_unit_result(result, as_json=args.json)
                 return EXIT_ERROR
         elif args.command == "deadline":
             result = switcher.deadline(mode=args.mode)
         else:
             parser.error(f"unknown command: {args.command}")
             return EXIT_USAGE
-        _emit(result, as_json=args.json)
+        if args.command in _UNIT_COMMANDS:
+            _emit_unit_result(result, as_json=args.json)
+        else:
+            _emit(result, as_json=args.json)
         return EXIT_OK
     except SlotRefusalError as exc:
         err_payload = {"error": exc.code, "message": str(exc), "details": exc.details}
