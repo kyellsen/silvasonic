@@ -41,20 +41,19 @@ def _host_vm_tools_available(arch: str) -> tuple[bool, str]:
     return True, emulator
 
 
-#: Longest-Processing-Time-First priority for ``test_slot_rehearsal_faults.py`` (R7).
-#: Schedules the slowest tests (600 s deadline, 12-min Case 6a, Case 6b, Case 10b) at t=0 across
-#: xdist workers so 06a and 06c never serialize on the same worker.
+#: Descending duration order for small subsets (< 8 tests, where xdist LoadScheduling
+#: distributes tests 1-by-1 round-robin across workers).
 _SLOT_FAULTS_LPT_ORDER: dict[str, int] = {
     "test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control": 0,
     "test_case_06c_real_600s_deadline_timer": 1,
     "test_case_06b_silent_recorder_and_timer_controls": 2,
-    "test_case_05c_adr0056_missing_backup_and_acceptance_controls": 3,
-    "test_case_10b_never_ending_check_no_mount_and_four_controls": 4,
-    "test_case_11_ten_boots_recorder_gap_chain_and_control": 5,
-    "test_case_10a_late_mount_fstab_order_and_f4_measurement": 6,
-    "test_case_05b_adr0056_mid_migration_cut_and_controls": 7,
-    "test_case_04f_power_cut_steps_8_and_9": 8,
-    "test_case_04g_power_cut_step10_writes": 9,
+    "test_case_10b_never_ending_check_no_mount_and_four_controls": 3,
+    "test_case_11_ten_boots_recorder_gap_chain_and_control": 4,
+    "test_case_10a_late_mount_fstab_order_and_f4_measurement": 5,
+    "test_case_05c_adr0056_missing_backup_and_acceptance_controls": 6,
+    "test_case_04f_power_cut_steps_8_and_9": 7,
+    "test_case_04g_power_cut_step10_writes": 8,
+    "test_case_05b_adr0056_mid_migration_cut_and_controls": 9,
     "test_case_04i_power_cut_guard_recovery_and_install_log_writes": 10,
     "test_case_05a_adr0056_target_and_failed_migration": 11,
     "test_case_04h_power_cut_guard_commit_writes": 12,
@@ -66,9 +65,35 @@ _SLOT_FAULTS_LPT_ORDER: dict[str, int] = {
     "test_case_04b1_power_cut_step3_boot_writes": 18,
 }
 
+#: Interleaved order for full runs (>= 8 tests, where xdist LoadScheduling sends initial chunks
+#: of 2 consecutive tests per worker): pairs the 4 longest tests (06a, 06c, 06b, 10b at indices
+#: 0, 2, 4, 6) with the 4 shortest (04b1, 04b2, 04a, 04e at indices 1, 3, 5, 7) so the longest
+#: cases always land on 4 distinct workers (gw0..gw3), followed by descending LPT for the queue.
+_SLOT_FAULTS_XDIST_INTERLEAVED_ORDER: dict[str, int] = {
+    "test_case_06a_kernel_root_panic_migration_power_hang_and_watchdog_control": 0,
+    "test_case_04b1_power_cut_step3_boot_writes": 1,
+    "test_case_06c_real_600s_deadline_timer": 2,
+    "test_case_04b2_power_cut_step3_root_writes": 3,
+    "test_case_06b_silent_recorder_and_timer_controls": 4,
+    "test_case_04a_power_cut_step2_and_control": 5,
+    "test_case_10b_never_ending_check_no_mount_and_four_controls": 6,
+    "test_case_04e_power_cut_steps_6_and_7": 7,
+    "test_case_11_ten_boots_recorder_gap_chain_and_control": 8,
+    "test_case_10a_late_mount_fstab_order_and_f4_measurement": 9,
+    "test_case_05c_adr0056_missing_backup_and_acceptance_controls": 10,
+    "test_case_04f_power_cut_steps_8_and_9": 11,
+    "test_case_04g_power_cut_step10_writes": 12,
+    "test_case_05b_adr0056_mid_migration_cut_and_controls": 13,
+    "test_case_04i_power_cut_guard_recovery_and_install_log_writes": 14,
+    "test_case_05a_adr0056_target_and_failed_migration": 15,
+    "test_case_04h_power_cut_guard_commit_writes": 16,
+    "test_case_04c_power_cut_step4_and_step5_before_state": 17,
+    "test_case_04d_power_cut_step5_after_state": 18,
+}
+
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Order ``test_slot_rehearsal_faults.py`` items LPT-first for balanced 4-worker execution."""
+    """Order ``test_slot_rehearsal_faults.py`` items for balanced 4-worker xdist scheduling (M3)."""
     fault_indices = [
         idx
         for idx, item in enumerate(items)
@@ -76,9 +101,12 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     ]
     if len(fault_indices) < 2:
         return
+    order_map = (
+        _SLOT_FAULTS_XDIST_INTERLEAVED_ORDER if len(fault_indices) >= 8 else _SLOT_FAULTS_LPT_ORDER
+    )
     ordered_faults = sorted(
         (items[idx] for idx in fault_indices),
-        key=lambda it: (_SLOT_FAULTS_LPT_ORDER.get(it.name, 999), it.name),
+        key=lambda it: (order_map.get(it.name, 999), it.name),
     )
     for slot_idx, item in zip(fault_indices, ordered_faults, strict=True):
         items[slot_idx] = item

@@ -231,6 +231,7 @@ from silvasonic.test_utils.station_vm.slot_rehearsal import (
     render_no_data_observer_unit,
     render_slot_kill_hook_script,
     render_slow_data_check_unit,
+    render_verify_slot_models_script,
     render_vm_reboot_wrapper,
     render_vm_serial_output_lines,
     render_vm_slot_unit_dropin,
@@ -242,6 +243,7 @@ from silvasonic.test_utils.station_vm.slot_rehearsal import (
     validate_persistence_table_coverage,
     verify_pinned_ssh_login,
     write_bootsel_autoboot,
+    write_f4_measurement_json,
 )
 from silvasonic.test_utils.station_vm.trivial_slots import (
     AbPartitionSpec,
@@ -490,6 +492,7 @@ __all__ = [
     "render_trivial_slot_fstab",
     "render_trivial_watchdog_conf",
     "render_usb_mic_service_unit",
+    "render_verify_slot_models_script",
     "render_vm_reboot_wrapper",
     "render_vm_serial_output_lines",
     "render_vm_slot_unit_dropin",
@@ -511,4 +514,5 @@ __all__ = [
     "verify_pcm_signal",
     "verify_pinned_ssh_login",
     "write_bootsel_autoboot",
+    "write_f4_measurement_json",
 ]

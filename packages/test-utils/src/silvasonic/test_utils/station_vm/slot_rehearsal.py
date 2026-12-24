@@ -2736,6 +2736,57 @@ if __name__ == "__main__":
 '''
 
 
+def render_verify_slot_models_script(
+    *,
+    manifest_path: str = "/opt/silvasonic/current/manifest.json",
+    models_root: str = "/var/lib/silvasonic/models",
+    other_root_label: str | None = None,
+) -> str:
+    """Render guest snippet verifying a slot manifest's non-empty models on ``/data`` (L4)."""
+    return (
+        "import hashlib, json, subprocess, tempfile\n"
+        "from pathlib import Path\n"
+        f"other_label = {other_root_label!r}\n"
+        f"default_manifest = {manifest_path!r}\n"
+        f"models_root = Path({models_root!r})\n"
+        "def _check(mp):\n"
+        "    doc = json.loads(Path(mp).read_text(encoding='utf-8'))\n"
+        "    models = doc.get('models')\n"
+        "    if not isinstance(models, list) or not models:\n"
+        "        return False\n"
+        "    for m in models:\n"
+        "        target = models_root / m['path']\n"
+        "        if not target.is_file():\n"
+        "            return False\n"
+        "        h = hashlib.sha256()\n"
+        "        with target.open('rb') as fh:\n"
+        "            while chunk := fh.read(1048576):\n"
+        "                h.update(chunk)\n"
+        "        if h.hexdigest() != m['sha256']:\n"
+        "            return False\n"
+        "    return True\n"
+        "if other_label is None:\n"
+        "    ok = _check(default_manifest)\n"
+        "else:\n"
+        "    with tempfile.TemporaryDirectory(prefix='vm-chk-slot-') as td:\n"
+        "        subprocess.run(\n"
+        "            ['mount', '-o', 'ro', f'/dev/disk/by-partlabel/{other_label}', td],\n"
+        "            check=True,\n"
+        "        )\n"
+        "        try:\n"
+        "            cur = Path(td) / 'opt/silvasonic/current'\n"
+        "            rel_target = cur.readlink() if cur.is_symlink() else Path('current')\n"
+        "            if rel_target.is_absolute():\n"
+        "                mf = Path(td) / str(rel_target).lstrip('/') / 'manifest.json'\n"
+        "            else:\n"
+        "                mf = (cur.parent / rel_target / 'manifest.json').resolve()\n"
+        "            ok = _check(mf)\n"
+        "        finally:\n"
+        "            subprocess.run(['umount', td], check=False)\n"
+        "print(json.dumps({'ok': ok}))\n"
+    )
+
+
 def evaluate_case5_in_every_case(
     *,
     pre_files: set[str],
@@ -3352,6 +3403,24 @@ def parse_f4_measurement_from_journal(
         fallback_monotonic_s=confirm_vals[-1],
         host_elapsed_s=float(host_elapsed_s),
     )
+
+
+def write_f4_measurement_json(measurement: F4Measurement, output_path: Path) -> Path:
+    """Persist a structured Finding F4 measurement JSON report atomically (M2, R6)."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "slow_data_delay_s": measurement.slow_data_delay_s,
+        "data_mount_ready_s": round(measurement.data_mount_ready_s, 3),
+        "local_fs_ready_s": round(measurement.local_fs_ready_s, 3),
+        "confirm_start_s": round(measurement.confirm_start_s, 3),
+        "confirm_start_lag_s": round(measurement.confirm_start_lag_s, 3),
+        "fallback_monotonic_s": round(measurement.fallback_monotonic_s, 3),
+        "host_elapsed_s": round(measurement.host_elapsed_s, 3),
+    }
+    tmp_path = output_path.with_name(f".{output_path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(output_path)
+    return output_path
 
 
 def evaluate_f4_slow_data_fallback(
