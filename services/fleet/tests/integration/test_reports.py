@@ -1167,6 +1167,7 @@ class TestAlertIntakeBounds:
             await watch.run_once()
 
         station = await _station(sessions)
+        assert station.report is not None
         assert station.report["alerts"] == []
         assert await _count(sessions, models.Sample) == 61
         assert await _count(sessions, models.DailyCount) == len(
@@ -1206,6 +1207,7 @@ class TestAlertIntakeBounds:
 
         assert response.status_code == 204, response.text
         station = await _station(sessions)
+        assert station.report is not None
         assert len(station.report["alerts"]) == (1 if kept else 0)
         assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
 
@@ -1244,6 +1246,7 @@ class TestAlertIntakeBounds:
 
         assert response.status_code == 204, response.text
         station = await _station(sessions)
+        assert station.report is not None
         assert len(station.report["alerts"]) == (1 if kept else 0)
         assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
 
@@ -1270,6 +1273,7 @@ class TestAlertIntakeBounds:
 
         assert response.status_code == 204, response.text
         station = await _station(sessions)
+        assert station.report is not None
         assert len(station.report["alerts"]) == (1 if kept else 0)
         assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
 
@@ -1296,6 +1300,7 @@ class TestAlertIntakeBounds:
 
         assert response.status_code == 204, response.text
         station = await _station(sessions)
+        assert station.report is not None
         assert len(station.report["alerts"]) == (1 if kept else 0)
         assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
 
@@ -1347,6 +1352,7 @@ class TestAlertIntakeBounds:
 
         assert response.status_code == 204, response.text
         station = await _station(sessions)
+        assert station.report is not None
         assert len(station.report["alerts"]) == (1 if kept else 0)
         assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
 
@@ -1373,6 +1379,7 @@ class TestAlertIntakeBounds:
 
         assert response.status_code == 204, response.text
         station = await _station(sessions)
+        assert station.report is not None
         assert len(station.report["alerts"]) == (1 if kept else 0)
         assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
 
@@ -1454,6 +1461,7 @@ class TestAlertIntakeBounds:
         assert response.status_code == 204, response.text
         await watch.run_once()
         station = await _station(sessions)
+        assert station.report is not None
         assert [item["id"] for item in station.report["alerts"]] == [valid_id]
         assert app.state.alert_drops.count(station.id) == 3
         async with sessions() as session:
@@ -1488,6 +1496,7 @@ class TestAlertIntakeBounds:
 
         assert response.status_code == 204, response.text
         station = await _station(sessions)
+        assert station.report is not None
         assert len(station.report["alerts"]) == (1 if kept else 0)
         assert app.state.alert_drops.count(station.id) == (0 if kept else 1)
 
@@ -1520,6 +1529,7 @@ class TestAlertIntakeBounds:
         assert response.status_code == 204, response.text
         await watch.run_once()
         station = await _station(sessions)
+        assert station.report is not None
         assert [item["id"] for item in station.report["alerts"]] == [at_limit_id]
         assert app.state.alert_drops.count(station.id) == 1
         conn = sqlite3.connect(settings.DB_PATH)

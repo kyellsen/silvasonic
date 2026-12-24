@@ -112,7 +112,7 @@ def state_condition(states: list[str], rule: SilenceRule) -> ColumnElement[bool]
 
 def _degraded_reasons_of(station: models.Station, *, state: str) -> list[str]:
     """Server-side reasons when ``state`` is ``degraded``; empty otherwise."""
-    if state != DEGRADED:
+    if state != DEGRADED or station.report is None:
         return []
     try:
         parsed = StationReport.model_validate(station.report)
@@ -124,8 +124,12 @@ def _degraded_reasons_of(station: models.Station, *, state: str) -> list[str]:
 def station_document(row: Any, rule: SilenceRule) -> dict[str, Any]:
     """``FleetStation`` as JSON: the server's own fields and the report as stored."""
     station: models.Station = row.Station
-    silent = rule.shown(station.last_report_at, alerted=bool(row.silent_alert))
-    state = SILENT if silent else station.report_state
+    if station.last_report_at is None:
+        silent = False
+        state = "pending"
+    else:
+        silent = rule.shown(station.last_report_at, alerted=bool(row.silent_alert))
+        state = SILENT if silent else (station.report_state or "pending")
     head = FleetStationHead(
         id=station.id,
         name=station.name,

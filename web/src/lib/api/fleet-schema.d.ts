@@ -114,8 +114,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Every station that has reported, with its last report
-         * @description Ordered by name. A station appears with its first report; a token that has not reported yet is in `/station-tokens`.
+         * Stations known to the fleet server, with their last report
+         * @description Ordered by name. Without `lifecycle`, returns only stations that have reported so readers of the initial contract never see a station without a report. With `lifecycle`, returns stations in those lifecycle states, including registered stations that have not reported yet.
          */
         get: operations["listStations"];
         put?: never;
@@ -138,7 +138,17 @@ export interface paths {
         };
         /** One station with its last report */
         get: operations["getFleetStation"];
-        put?: never;
+        /**
+         * Register an expected station before its first report
+         * @description Registers a station in lifecycle `prepared` before its medium boots
+         *     (ADR-0057 §2.7), so a bound token can be created with `POST /station-tokens`
+         *     ahead of its first report. Answers `201` for a new station, `200` for
+         *     the same `name` and `group` on a `prepared` station that has not
+         *     reported yet, and `409` if the identifier has already reported, is
+         *     `retired`, carries another name or group, or if another station was
+         *     registered with or last reported that name.
+         */
+        put: operations["registerFleetStation"];
         post?: never;
         /**
          * Forget a station
@@ -147,7 +157,14 @@ export interface paths {
         delete: operations["deleteFleetStation"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Advance a station's lifecycle
+         * @description Sets `lifecycle` to `delivered` (from `prepared` only; refused with
+         *     `409` if the station reported within the last five minutes) or
+         *     `retired` (final; revokes all station tokens in the same transaction).
+         *     Any transition not in ADR-0057 §2.7 is refused with `409`.
+         */
+        patch: operations["updateFleetStationLifecycle"];
         trace?: never;
     };
     "/stations/{station_id}/reports": {
@@ -249,7 +266,7 @@ export interface paths {
         put?: never;
         /**
          * Create a token for one station
-         * @description The secret is in this response and nowhere else. Without `station_id` the token belongs to no station until its first report, and that report must bring a station the server does not know; with `station_id` it is bound to that station from the start, which is how a station gets a second token before the first is revoked.
+         * @description The secret is in this response and nowhere else. Without `station_id` the token belongs to no station until its first report, and that report must bring a station the server does not know; with `station_id` it is bound to that station from the start (including a `prepared` station before its first report), and refused with `409` if the station is `retired`.
          */
         post: operations["createStationToken"];
         delete?: never;
@@ -311,16 +328,30 @@ export interface components {
         };
         /**
          * @description Open enum; the server's judgement of the last report.
-         *     `silent`: no report within the silence period. `error`: a connected,
-         *     enrolled, enabled microphone does not record (or is stalled), or the
-         *     station calls itself `error`. `degraded`: an enabled, enrolled
-         *     microphone is disconnected (`microphone_not_connected`, raising no
-         *     critical alert), the station calls itself `degraded`, a part of the
+         *     `pending`: a registered station that has not reported yet.
+         *     `silent`: no report within the silence period (for `reporting` stations).
+         *     `error`: a connected, enrolled, enabled microphone does not record (or is
+         *     stalled), or the station calls itself `error`. `degraded`: an enabled,
+         *     enrolled microphone is disconnected (`microphone_not_connected`, raising
+         *     no critical alert), the station calls itself `degraded`, a part of the
          *     report is `null`, the clock is not synchronised or off by more than
          *     30 s, or the disk is at retention level `critical` or above.
          * @enum {string}
          */
-        FleetStationState: "ok" | "degraded" | "error" | "silent";
+        FleetStationState: "ok" | "degraded" | "error" | "silent" | "pending";
+        /**
+         * @description Where a station stands in its life (ADR-0057 §2.7).
+         *     `prepared`: registered before delivery; reports from the bench are taken
+         *     and shown, no silence alarm, critical conditions shown and not sent.
+         *     `delivered`: handed over; no silence alarm, critical conditions shown and
+         *     not sent; the first report transitions to `reporting`.
+         *     `reporting`: active in the field; silence and critical conditions raise
+         *     and send alarms.
+         *     `retired`: final; tokens are revoked, reports, registrations and new
+         *     tokens are refused, and its name stays taken until deleted.
+         * @enum {string}
+         */
+        StationLifecycle: "prepared" | "delivered" | "reporting" | "retired";
         AlertCounts: {
             critical_count: number;
             warning_count: number;
@@ -329,25 +360,48 @@ export interface components {
             /** @description The station's own identifier */
             id: components["schemas"]["Uuid"];
             /**
-             * @description As the last report named the station
+             * @description As the last report named the station, or the registered name until the first report
              * @example Garten Nord
              */
             name: string;
             state: components["schemas"]["FleetStationState"];
             /** @description Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise */
             degraded_reasons?: string[];
-            /** @description Server clock */
-            first_report_at: components["schemas"]["Timestamp"];
-            /** @description Server clock; the last contact */
-            last_report_at: components["schemas"]["Timestamp"];
+            /** @description Server clock; `null` until the first report */
+            first_report_at: components["schemas"]["NullableTimestamp"];
+            /** @description Server clock; the last contact, or `null` until the first report */
+            last_report_at: components["schemas"]["NullableTimestamp"];
             /** @description The last contact of a station that is `silent`; `null` otherwise */
             silent_since: components["schemas"]["NullableTimestamp"];
             /** @description Server time at arrival minus `sent_at` of the last report. Positive when the station clock is behind. It includes the time the report travelled. */
             clock_offset_s: number | null;
             /** @description Active alerts of this station */
             alerts: components["schemas"]["AlertCounts"];
-            /** @description The last report, as received */
-            report: components["schemas"]["StationReport"];
+            lifecycle?: components["schemas"]["StationLifecycle"];
+            /** @description Operator group label for filtering and update waves; `null` for stations created by report without registration */
+            group?: string | null;
+            /** @description Server clock when the station was registered; `null` for stations created by report */
+            prepared_at?: components["schemas"]["NullableTimestamp"];
+            /** @description The name given at registration; kept beside `name` as the last report names the station */
+            registered_name?: string | null;
+            /** @description Board serial seen before the current one, when a station changed boards; shown without sending an alarm when it changes once and stays */
+            previous_board_serial?: string | null;
+            /** @description Server clock when the reported board serial last changed; `null` if it has never changed */
+            board_serial_changed_at?: components["schemas"]["NullableTimestamp"];
+            /** @description The last report, as received, or `null` until the first report */
+            report: components["schemas"]["StationReport"] | null;
+        };
+        StationRegister: {
+            name: string;
+            /** @description Operator group label; defaults to `default` (ADR-0057 §2.3) */
+            group?: string;
+        };
+        StationLifecycleUpdate: {
+            /**
+             * @description `delivered` (from `prepared`, refused within five minutes of a report) or `retired` (final; revokes all tokens in the same transaction)
+             * @enum {string}
+             */
+            lifecycle: "delivered" | "retired";
         };
         FleetStationPage: {
             items: components["schemas"]["FleetStation"][];
@@ -387,8 +441,10 @@ export interface components {
         };
         /**
          * @description The station contract's `Alert`, with the station it concerns. Stage 1
-         *     raises two codes: `station.silent` (no subject) and
-         *     `recording.stalled` (the subject is the microphone).
+         *     raises three codes of its own: `station.silent` (no subject),
+         *     `recording.stalled` (the subject is the microphone) and
+         *     `station.duplicate` (no subject; two boards reporting under one
+         *     identity, ADR-0057 §2.3).
          *
          *     An alert is one occurrence: a condition that returns is a new alert
          *     with a new `id`, and a resolved one stays in the list. The list is
@@ -396,12 +452,14 @@ export interface components {
          *
          *     `params` holds, for `station.silent`, `last_report_at`; for
          *     `recording.stalled`, `microphone_name` (on one line, without control or
-         *     format characters, at most 80 characters) and `last_segment_at`. A
-         *     resolved alert adds `resolution` (`reported`: the station reported
-         *     again; `recording`: a newer segment; `not_expected`: the microphone
-         *     was disabled, unenrolled or removed, or is no longer among those the
-         *     server judges) and `duration_s`, the seconds
-         *     the condition lasted, where it can be measured. A resolved
+         *     format characters, at most 80 characters) and `last_segment_at`; for
+         *     `station.duplicate`, `board_serial`, `previous_board_serial` and
+         *     `duplicate_seen_at`. A resolved alert adds `resolution` (`reported`:
+         *     the station reported again; `recording`: a newer segment;
+         *     `not_expected`: the microphone was disabled, unenrolled or removed, or
+         *     is no longer among those the server judges; `cleared`: the condition
+         *     ended; `retired`: the station was retired) and `duration_s`, the
+         *     seconds the condition lasted, where it can be measured. A resolved
          *     `station.silent` adds `uptime_s` and `dropped_count` of the report
          *     that ended it: a station up for longer than it was silent kept
          *     running.
@@ -997,6 +1055,7 @@ export interface operations {
         parameters: {
             query?: {
                 state?: components["schemas"]["FleetStationState"][];
+                lifecycle?: components["schemas"]["StationLifecycle"][];
                 limit?: components["parameters"]["Limit"];
                 /** @description The `next_cursor` of the previous page */
                 cursor?: components["parameters"]["Cursor"];
@@ -1041,6 +1100,78 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    registerFleetStation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The station's own identifier (`Station.id`) */
+                station_id: components["parameters"]["StationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StationRegister"];
+            };
+        };
+        responses: {
+            /** @description Already registered with the same name and group */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetStation"];
+                };
+            };
+            /** @description Registered */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetStation"];
+                };
+            };
+            403: components["responses"]["CsrfRejected"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
+            default: components["responses"]["Problem"];
+        };
+    };
+    updateFleetStationLifecycle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The station's own identifier (`Station.id`) */
+                station_id: components["parameters"]["StationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StationLifecycleUpdate"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FleetStation"];
+                };
+            };
+            403: components["responses"]["CsrfRejected"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
             default: components["responses"]["Problem"];
         };
     };
@@ -1234,6 +1365,7 @@ export interface operations {
             };
             403: components["responses"]["CsrfRejected"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
             default: components["responses"]["Problem"];
         };

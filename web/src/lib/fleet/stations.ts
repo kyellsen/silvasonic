@@ -43,15 +43,15 @@ export function stateTone(state: string): Tone | "unknown" {
  */
 export function zoneOf(station: FleetStation): string | null {
   return (
-    knownZone(station.report.detection_timeline?.timezone) ??
-    knownZone(station.report.station.timezone)
+    knownZone(station.report?.detection_timeline?.timezone) ??
+    knownZone(station.report?.station.timezone)
   );
 }
 
 /** A microphone's name as the last report of any station names it, or null. */
 export function microphoneNameIn(stations: FleetStation[], id: string): string | null {
   for (const station of stations) {
-    const found = station.report.microphones?.find((microphone) => microphone.id === id);
+    const found = station.report?.microphones?.find((microphone) => microphone.id === id);
     if (found) return found.name;
   }
   return null;
@@ -65,7 +65,7 @@ export interface ClockInfo {
 
 /** What a station's report and arrival offset say about its clock. */
 export function clockInfo(station: FleetStation): ClockInfo {
-  const synced = station.report.status?.clock.synced ?? null;
+  const synced = station.report?.status?.clock.synced ?? null;
   const offsetS = station.clock_offset_s;
   const off = offsetS !== null && Math.abs(offsetS) > CLOCK_OFFSET_LIMIT_S;
   return { synced, offsetS, off };
@@ -101,7 +101,7 @@ function calendarDay(date: Date, timeZone: string): string {
  * matched in the station's time zone. Null if the report carries no timeline.
  */
 export function detectionsToday(station: FleetStation, now: Date): DayCount | null {
-  const timeline = station.report.detection_timeline;
+  const timeline = station.report?.detection_timeline;
   if (!timeline) return null;
   const zone = zoneOf(station) ?? "UTC";
   const today = calendarDay(now, zone);
@@ -114,13 +114,13 @@ export function detectionsToday(station: FleetStation, now: Date): DayCount | nu
 
 /** Software version reported by the station (`report.station.software.version`). */
 export function softwareVersionOf(station: FleetStation): string | null {
-  const version = station.report.station.software?.version;
+  const version = station.report?.station.software?.version;
   return typeof version === "string" && version.trim() !== "" ? version : null;
 }
 
 /** Count of reports the station could not deliver before its last contact (`report.dropped_count`). */
 export function droppedReportsCount(station: FleetStation): number {
-  const count = station.report.dropped_count;
+  const count = station.report?.dropped_count;
   return typeof count === "number" && Number.isFinite(count) && count > 0 ? Math.round(count) : 0;
 }
 

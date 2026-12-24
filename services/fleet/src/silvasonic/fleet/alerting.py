@@ -144,7 +144,9 @@ class Changes:
 
 
 def read_report(station: models.Station) -> StationReport | None:
-    """The stored report as a model; ``None`` if this server can no longer read it."""
+    """The stored report as a model; ``None`` if absent or unreadable."""
+    if station.report is None:
+        return None
     try:
         return StationReport.model_validate(station.report)
     except ValidationError as exc:
@@ -168,12 +170,13 @@ def verdict_of(
     conditions: list[Condition] = []
     unknown: set[str] = set()
 
-    silent = rule.judge(station.last_report_at)
-    if silent is None:
-        unknown.add(AlertCode.STATION_SILENT.value)
-    elif silent:
-        params = {"last_report_at": timestamp(station.last_report_at)}
-        conditions.append(Condition(AlertCode.STATION_SILENT, None, params))
+    if station.last_report_at is not None:
+        silent = rule.judge(station.last_report_at)
+        if silent is None:
+            unknown.add(AlertCode.STATION_SILENT.value)
+        elif silent:
+            params = {"last_report_at": timestamp(station.last_report_at)}
+            conditions.append(Condition(AlertCode.STATION_SILENT, None, params))
 
     fleet_stalls: dict[str, Condition] = {}
     mics_by_id: dict[str, Any] = {}
@@ -281,7 +284,11 @@ def _ended_at(alert: models.Alert, station: models.Station, now: datetime | None
     """When a report-backed alert stopped being present, excluding any resolve hold."""
     if alert.absent_since is not None:
         return alert.absent_since
-    return now if now is not None else station.last_report_at
+    if now is not None:
+        return now
+    if station.last_report_at is not None:
+        return station.last_report_at
+    return alert.raised_at
 
 
 def resolution_of(
@@ -303,11 +310,12 @@ def resolution_of(
     measured until the condition first disappeared.
     """
     if alert.code == AlertCode.STATION_SILENT.value:
+        end_at = station.last_report_at or now
         return {
             "resolution": REPORTED,
-            "duration_s": _seconds_since(
-                alert.params.get("last_report_at"), station.last_report_at
-            ),
+            "duration_s": _seconds_since(alert.params.get("last_report_at"), end_at)
+            if end_at is not None
+            else None,
             "uptime_s": dig(station.report, "status", "uptime_s"),
             "dropped_count": dig(station.report, "dropped_count"),
         }
@@ -331,7 +339,11 @@ def resolution_of(
         last_segment_at = microphone.recording.last_segment_at
         if alert.params.get("last_segment_at") is not None and last_segment_at is not None:
             end_segment_at = last_segment_at
-            if alert.absent_since is not None and report is not None:
+            if (
+                alert.absent_since is not None
+                and report is not None
+                and station.last_report_at is not None
+            ):
                 after_recovery = station.last_report_at - alert.absent_since
                 if after_recovery > timedelta(0):
                     # Clamp to the station-clock instant when recovery began so fresh segments

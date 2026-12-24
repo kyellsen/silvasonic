@@ -36,16 +36,16 @@ let {
 
 let report = $derived(station.report);
 let silent = $derived(station.state === "silent");
-let recording = $derived(report.status?.recording ?? null);
+let recording = $derived(report?.status?.recording ?? null);
 let forecast = $derived.by(() => {
-  const storage = report.storage;
+  const storage = report?.storage;
   if (storage?.retention_level !== "normal") return null;
   const days = storage.days_until_cleanup;
   return days === null || days === undefined
     ? null
     : cleanupForecast(days, storage.thresholds.warning_percent, i18n.locale);
 });
-let pending = $derived(report.status?.sync?.pending_count ?? null);
+let pending = $derived(report?.status?.sync?.pending_count ?? null);
 let zone = $derived(zoneOf(station));
 let clockText = $derived(formatClockSummary(station, i18n.locale));
 let today = $derived(detectionsToday(station, now));
@@ -80,11 +80,11 @@ function silentSince(since: string): string {
         </a>
       </h2>
       <p id={stateId} class="text-sm text-muted-foreground">
-        {reportedLabel(stationStateLabel(station.state), past)} · {m.fleet_last_contact()}: {formatRelative(
-          new Date(station.last_report_at),
-          now,
-          i18n.locale,
-        )}
+        {reportedLabel(stationStateLabel(station.state), past)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}: {formatRelative(
+            new Date(station.last_report_at),
+            now,
+            i18n.locale,
+          )}{/if}
       </p>
     </div>
     {#if station.alerts.critical_count > 0 || station.alerts.warning_count > 0}
@@ -126,7 +126,7 @@ function silentSince(since: string): string {
         </span>
       {/if}
     </p>
-    {#if report.microphones && report.microphones.length > 0}
+    {#if report?.microphones && report.microphones.length > 0}
       <ul class="mt-1 divide-y text-sm" data-testid="fleet-station-microphones">
         {#each report.microphones as microphone (microphone.id)}
           {@const activity = microphone.recording}
@@ -151,7 +151,7 @@ function silentSince(since: string): string {
           </li>
         {/each}
       </ul>
-    {:else if report.microphones === null}
+    {:else if !report || report.microphones === null}
       <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_unreported()}</p>
     {:else}
       <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_none()}</p>
@@ -162,7 +162,7 @@ function silentSince(since: string): string {
     rows={[
       {
         term: m.storage_usage(),
-        value: report.storage ? formatPercent(report.storage.used_percent, i18n.locale) : null,
+        value: report?.storage ? formatPercent(report.storage.used_percent, i18n.locale) : null,
       },
       { term: m.storage_forecast(), value: forecast },
       {
@@ -179,7 +179,7 @@ function silentSince(since: string): string {
             })
           : null,
       },
-      { term: m.identity_software(), value: report.station.software.version },
+      { term: m.identity_software(), value: report?.station.software.version ?? null },
     ]}
   />
 </article>

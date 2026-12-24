@@ -27,8 +27,10 @@ TIMELINE_BEFORE = timedelta(days=TIMELINE_DAYS + 1)
 TIMELINE_AFTER = timedelta(days=1)
 
 
-def timezone_of(document: dict[str, Any]) -> str:
+def timezone_of(document: dict[str, Any] | None) -> str:
     """The time zone whose days a station counts in, as a stored report names it."""
+    if document is None:
+        return "UTC"
     for part in ("detection_timeline", "station"):
         value = document.get(part)
         if isinstance(value, dict) and isinstance(value.get("timezone"), str):

@@ -162,6 +162,7 @@ const STATION_STATE: Words = {
   error: () => m.station_state_error(),
   // Only a fleet server says it of a station (fleet-openapi.yaml, `FleetStationState`).
   silent: () => m.station_state_silent(),
+  pending: () => m.station_state_pending(),
 } satisfies WordsFor<Schemas["StationStatus"]["state"] | FleetSchemas["FleetStationState"]>;
 
 export function stationStateLabel(state: string): string {

@@ -14,7 +14,7 @@ and answers with the remaining models.
 from __future__ import annotations
 
 import uuid
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
 
@@ -37,6 +37,15 @@ LOCATION_DECIMALS = 2
 
 #: Days of ``detection_timeline`` in a report: today and the seven before.
 TIMELINE_DAYS = 8
+
+#: Pattern of an operator station group label (ADR-0057 §2.3, §2.7).
+STATION_GROUP_PATTERN = r"^[a-z0-9-]{1,40}$"
+
+#: Lifecycle states of a station on the fleet server (ADR-0057 §2.7).
+StationLifecycle = Literal["prepared", "delivered", "reporting", "retired"]
+
+#: Lifecycle states settable through ``PATCH /stations/{station_id}``.
+StationLifecycleTarget = Literal["delivered", "retired"]
 
 # --- What a station sends ------------------------------------------------------
 
@@ -114,21 +123,40 @@ class FleetStationHead(BaseModel):
 
     id: uuid.UUID
     name: str
-    #: Open enum (``FleetStationState``): ``ok``, ``degraded``, ``error``, ``silent``.
+    #: Open enum (``FleetStationState``): ``ok``, ``degraded``, ``error``, ``silent``, ``pending``.
     state: str
     #: Open enum; server-side reasons when ``state`` is ``degraded``, empty otherwise.
     degraded_reasons: list[str] = Field(default_factory=list)
-    first_report_at: AwareDatetime
-    last_report_at: AwareDatetime
+    first_report_at: AwareDatetime | None
+    last_report_at: AwareDatetime | None
     silent_since: AwareDatetime | None
     clock_offset_s: float | None
     alerts: AlertCounts
+    lifecycle: StationLifecycle = "reporting"
+    group: str | None = None
+    prepared_at: AwareDatetime | None = None
+    registered_name: str | None = None
+    previous_board_serial: str | None = None
+    board_serial_changed_at: AwareDatetime | None = None
 
 
 class FleetStation(FleetStationHead):
     """One station with its last report (``FleetStation``)."""
 
-    report: StationReport
+    report: StationReport | None
+
+
+class StationRegister(BaseModel):
+    """Request to register an expected station before its first report (``StationRegister``)."""
+
+    name: str = Field(min_length=1, max_length=100)
+    group: str = Field(default="default", pattern=STATION_GROUP_PATTERN)
+
+
+class StationLifecycleUpdate(BaseModel):
+    """Request to advance a station's lifecycle (``StationLifecycleUpdate``)."""
+
+    lifecycle: StationLifecycleTarget
 
 
 class ReportSample(BaseModel):
@@ -159,7 +187,7 @@ class FleetAlert(BaseModel):
     """A condition the fleet server found (``FleetAlert``).
 
     The station contract's ``Alert`` with the station it concerns.  Stage 1
-    raises ``station.silent`` and ``recording.stalled``.
+    raises ``station.silent``, ``recording.stalled`` and ``station.duplicate``.
     """
 
     id: uuid.UUID
