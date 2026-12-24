@@ -975,10 +975,18 @@ _POWER_CUT_ROWS: tuple[tuple[str, str, str], ...] = (
     ("first_boot.after_failed_log_before_mark", "failure_write", "failure_re_evaluates_no_reboot"),
     ("first_boot.before_mark_failed", "failure_write", "failure_re_evaluates_no_reboot"),
     ("first_boot.after_mark_failed", "failure_write", "failure_stays_stopped_no_reboot"),
+    ("guard.after_recovery_log_before_state", "guard_fallback", "guard_fallback_idempotent"),
     ("guard.before_mark_trial_unconfirmed", "guard_fallback", "guard_fallback_idempotent"),
     ("guard.after_mark_trial_unconfirmed", "guard_fallback", "guard_fallback_idempotent"),
+    ("guard.after_recovery_state", "guard_fallback", "guard_fallback_idempotent"),
     ("guard.commit.before_state_confirmed", "guard_commit", "guard_commit_idempotent"),
     ("guard.commit.after_state_confirmed", "guard_commit", "guard_commit_idempotent"),
+    (
+        "guard.finalize.after_log_append_before_state",
+        "guard_commit",
+        "guard_commit_idempotent",
+    ),
+    ("guard.finalize.after_log_append", "guard_commit", "guard_commit_idempotent"),
     (
         "guard.finalize.before_provisioned_remove",
         "guard_commit",
@@ -989,6 +997,7 @@ _POWER_CUT_ROWS: tuple[tuple[str, str, str], ...] = (
         "guard_commit",
         "guard_commit_idempotent",
     ),
+    ("guard.finalize.after_prune_set_aside", "guard_commit", "guard_commit_idempotent"),
 )
 
 

@@ -17,7 +17,10 @@ ConditionPathExists=/data/update/provisioned.json
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-TimeoutStartSec=630s
+# The switcher enforces both acceptance limits (including config-derived Check 1
+# waits longer than 600 s) itself so systemd never kills the unit before it
+# records failure in provisioned.json and update-log.jsonl.
+TimeoutStartSec=infinity
 # Gate strictly to plain boots (chosen/bootloader/tryboot != 1): on a trial boot
 # ExecCondition exits 1 so systemd skips this unit cleanly while confirm runs.
 ExecCondition=/usr/bin/sh -c 'test "$(od -An -tx1 -N4 /proc/device-tree/chosen/bootloader/tryboot 2>/dev/null | tr -d " \n")" != "00000001"'

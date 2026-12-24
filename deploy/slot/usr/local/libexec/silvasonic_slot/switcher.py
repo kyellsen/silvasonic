@@ -1304,7 +1304,13 @@ class SlotSwitcher:
                 f"refusing to arm slot {target_slot!r}: no recorded boot partition hash to verify",
             )
         boot_dev = self._part_path(boot_label)
-        actual_sha = hash_partition_prefix(boot_dev, target_rec.boot_size_bytes)
+        try:
+            actual_sha = hash_partition_prefix(boot_dev, target_rec.boot_size_bytes)
+        except OSError as exc:
+            raise SlotRefusalError(
+                "boot_partition_read_error",
+                f"cannot read target boot partition {boot_label} at {boot_dev}: {exc}",
+            ) from exc
         if actual_sha != target_rec.boot_sha256:
             raise SlotRefusalError(
                 "boot_partition_hash_mismatch",
@@ -1448,13 +1454,29 @@ class SlotSwitcher:
                         before_point="first_boot.before_mark_slot_a_passed",
                         after_point="first_boot.after_mark_slot_a_passed",
                     )
-            return self._arm_trial(
-                running_slot=running_slot,
-                target_slot=target_slot,
-                state=state,
-                trial_kind="update",
-                provisioned_mark=mark,
-            )
+            try:
+                return self._arm_trial(
+                    running_slot=running_slot,
+                    target_slot=target_slot,
+                    state=state,
+                    trial_kind="update",
+                    provisioned_mark=mark,
+                )
+            except SlotRefusalError as exc:
+                if mark is not None:
+                    meta_release, _ = self._running_metadata()
+                    target_state: ProvisionedState = (
+                        "trial_unconfirmed" if exc.code == "boot_arm_failed" else "failed"
+                    )
+                    self._record_first_boot_failure(
+                        slot=running_slot,
+                        release=state.slots[running_slot].release or meta_release,
+                        mark=mark,
+                        failed_check=exc.code,
+                        reason=str(exc),
+                        target_state=target_state,
+                    )
+                raise
 
     def first_boot(self) -> dict[str, Any]:
         """Run first-boot acceptance on slot A and arm slot B once (ADR-0057 §2.6)."""
@@ -1508,14 +1530,6 @@ class SlotSwitcher:
             }
 
         state = read_state(self._cfg.state_path)
-        if (
-            state is not None
-            and state.slots["a"].confirmed_once
-            and state.slots["b"].confirmed_once
-        ):
-            remove_provisioned_mark_durable(self._cfg.provisioned_path)
-            return {"result": "already_completed", "slot": booted.slot}
-
         running_release = (
             state.slots[booted.slot].release if state is not None else None
         ) or meta_release
@@ -1635,6 +1649,20 @@ class SlotSwitcher:
                 "result": "failed",
                 "slot": booted.slot,
                 "failed_check": exc.code,
+                "reason": str(exc),
+            }
+        except OSError as exc:
+            self._record_first_boot_failure(
+                slot=booted.slot,
+                release=running_release,
+                mark=mark,
+                failed_check="arm_io_error",
+                reason=str(exc),
+            )
+            return {
+                "result": "failed",
+                "slot": booted.slot,
+                "failed_check": "arm_io_error",
                 "reason": str(exc),
             }
 
@@ -2006,17 +2034,6 @@ class SlotSwitcher:
             self._finalize_step10(state, now_iso=now_iso, by_guard=True)
             action_out = "step10_finalized_by_guard"
 
-        if (
-            data_mounted
-            and not booted.is_trial
-            and state is not None
-            and state.confirmed_slot == booted.slot
-            and state.slots["a"].confirmed_once
-            and state.slots["b"].confirmed_once
-            and provisioned_mark_exists(self._cfg.provisioned_path)
-        ):
-            remove_provisioned_mark_durable(self._cfg.provisioned_path)
-
         if decision.reboot:
             self._boot.reboot_plain(force=False)
 
@@ -2083,7 +2100,12 @@ class SlotSwitcher:
             slot_rec.schema_head if slot_rec is not None else None
         ) or self._running_schema_head()
         boot_wall_s = pending.boot_wall_s if pending is not None else time.time() - 5.0
-        if not self._is_clock_synced() and self._now_utc().timestamp() < boot_wall_s:
+        if (
+            data_mounted
+            and provisioned_mark_exists(self._cfg.provisioned_path)
+            and not self._is_clock_synced()
+            and self._now_utc().timestamp() < boot_wall_s
+        ):
             boot_wall_s = 0.0
         pre_recorders = pending.recorders if pending is not None else {}
         recorders_known = pending.recorders_known if pending is not None else False

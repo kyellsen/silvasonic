@@ -46,6 +46,29 @@ pytestmark = pytest.mark.vm
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PERSISTENCE_TSV = _REPO_ROOT / "deploy" / "image" / "persistence.tsv"
+_RECORDER_UNIT_PATH = "/etc/systemd/system/silvasonic-recorder@.service"
+
+
+def mask_recorder_unit_on_disk(disk_path: Path, partition: str) -> bytes:
+    """Save ``silvasonic-recorder@.service`` from ``partition`` and mask it to ``/dev/null``."""
+    saved = read_ext4_file_optional(disk_path, partition, _RECORDER_UNIT_PATH)
+    assert saved is not None, f"{_RECORDER_UNIT_PATH} missing in {partition}"
+    inject_root_files(
+        disk_path,
+        partition,
+        symlinks=[(_RECORDER_UNIT_PATH, "/dev/null")],
+    )
+    return saved
+
+
+def unmask_recorder_unit_on_disk(disk_path: Path, partition: str, saved_unit_bytes: bytes) -> None:
+    """Restore the saved ``silvasonic-recorder@.service`` unit file onto ``partition``."""
+    inject_root_files(
+        disk_path,
+        partition,
+        files={_RECORDER_UNIT_PATH: saved_unit_bytes},
+        modes={_RECORDER_UNIT_PATH: 0o644},
+    )
 
 
 def _render_first_boot_vm_dropin(
@@ -125,15 +148,13 @@ def _build_provisioned_vm_disk(
     )
     dropin_path = "/etc/systemd/system/silvasonic-slot-first-boot.service.d/90-vm.conf"
     for root_part in ("root-a", "root-b"):
-        extra_symlinks: list[tuple[str, str]] = []
-        if root_part == "root-a" and mask_recorder_on_slot_a:
-            extra_symlinks.append(("/etc/systemd/system/silvasonic-recorder@.service", "/dev/null"))
         inject_root_files(
             disk,
             root_part,
             files={dropin_path: dropin_bytes},
-            symlinks=extra_symlinks,
         )
+    if mask_recorder_on_slot_a:
+        mask_recorder_unit_on_disk(disk, "root-a")
 
     if with_mark:
         mark_payload = (
@@ -238,8 +259,9 @@ def test_case_n9_masked_recorder_fails_without_reboot_loop_and_seeded_fault(
         microphones_expected=1,
         recording_timeout_s=rec_limit_s,
         confirm_timeout_s=confirm_limit_s,
-        mask_recorder_on_slot_a=True,
+        mask_recorder_on_slot_a=False,
     )
+    saved_recorder_unit = mask_recorder_unit_on_disk(disk_n9, "root-a")
     vm = open_rehearsal_vm(disk_n9, case_name="case-n9-masked-recorder")
     plan_a = vm.start(boot_timeout=180.0, wait_systemd=False)
     assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
@@ -274,14 +296,10 @@ def test_case_n9_masked_recorder_fails_without_reboot_loop_and_seeded_fault(
     assert len(fb_lines) == 1, plain_status
     assert "failed" in fb_lines[0] and "check1_recorder" in fb_lines[0]
 
-    # Shut down, unmask the Recorder on root-a, boot plainly: first-boot MUST NOT re-arm by
-    # itself; operator `silvasonic-slot activate` completes slot B and removes the mark.
+    # Shut down, unmask the Recorder on root-a by restoring its saved unit file, boot plainly:
+    # first-boot MUST NOT re-arm by itself; operator `silvasonic-slot activate` completes slot B.
     vm.shutdown(timeout=60.0)
-    inject_root_files(
-        disk_n9,
-        "root-a",
-        removals=["/etc/systemd/system/silvasonic-recorder@.service"],
-    )
+    unmask_recorder_unit_on_disk(disk_n9, "root-a", saved_recorder_unit)
     plan_a2 = vm.start(boot_timeout=180.0, wait_systemd=True)
     assert (plan_a2.partition_index, plan_a2.tryboot) == (3, False)
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
