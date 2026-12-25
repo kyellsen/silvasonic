@@ -2710,7 +2710,11 @@ class TestMigrateForwardAndFleet:
             assert "SILVASONIC_GATEWAY_ADDRESS=:8443\n" in gw_text
 
             calls = _read_calls(fx.log_file)
-            assert any(
+            assert (fx.root / "etc" / "silvasonic" / "network-helper.enabled").is_file()
+            assert (
+                (fx.root / "etc" / "silvasonic" / "network-helper.enabled").stat().st_mode & 0o777
+            ) == 0o644
+            assert not any(
                 c["tool"] == "systemctl"
                 and c["args"] == ["reenable", "silvasonic-network-helper.service"]
                 for c in calls

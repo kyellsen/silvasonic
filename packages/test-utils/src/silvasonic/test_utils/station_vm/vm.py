@@ -1076,6 +1076,7 @@ class StationVm:
         *,
         env: Mapping[str, str] | None = None,
         timeout: float = 240.0,
+        input_text: str | None = None,
     ) -> tuple[int, dict[str, Any], VmCommandResult]:
         """Run staged ``install.py`` inside the VM and parse its JSON stdout."""
         res = self.exec(
@@ -1083,6 +1084,7 @@ class StationVm:
             env=env,
             timeout=timeout,
             check=False,
+            input_text=input_text,
         )
         doc = parse_json_stdout(res.stdout, context=f"install.py {' '.join(args)}")
         return res.returncode, doc, res

@@ -4793,6 +4793,12 @@ def _step_install_stage2_nostart(
         argv.extend(["--models-cache", str(models_cache)])
     _register_structural_argv([tarball, models_cache])
     _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
+    if not (root / _STATION_ID_REL).exists():
+        written_id: list[str] = list(state.get("written_credential_files", []))
+        if _STATION_ID_REL not in written_id:
+            written_id.append(_STATION_ID_REL)
+            state["written_credential_files"] = written_id
+            _save_state(root, state)
     rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
         raise MigrateError(
@@ -4908,6 +4914,12 @@ def _step_activate_stage2_services(
         argv.extend(["--models-cache", str(models_cache)])
     _register_structural_argv([tarball, models_cache])
     _verify_stage2_key_before_installer(root, state, require_stage2_env=False)
+    if not (root / _STATION_ID_REL).exists():
+        written_id2: list[str] = list(state.get("written_credential_files", []))
+        if _STATION_ID_REL not in written_id2:
+            written_id2.append(_STATION_ID_REL)
+            state["written_credential_files"] = written_id2
+            _save_state(root, state)
     rc, _parsed, detail = _run_installer(root, argv, timeout=install_timeout)
     if rc != 0:
         raise MigrateError(EXIT_ERROR, f"second install.py install failed (exit {rc}): {detail}")
@@ -4921,14 +4933,30 @@ def _step_activate_stage2_services(
             raise MigrateError(EXIT_ERROR, f"failed to enable caddy.service: {detail}")
 
     if state.get("network_helper_enabled_before"):
-        re_nh = _run_cmd(
-            ["systemctl", "reenable", "silvasonic-network-helper.service"], timeout=30.0
-        )
-        if re_nh.returncode != 0:
-            detail = re_nh.stderr.strip() or re_nh.stdout.strip() or f"exit {re_nh.returncode}"
-            raise MigrateError(
-                EXIT_ERROR, f"failed to reenable silvasonic-network-helper.service: {detail}"
+        if _stage2_release_uses_network_helper_marker(root):
+            marker_path = root / _NETWORK_HELPER_MARKER_REL
+            written: list[str] = list(state.get("written_credential_files", []))
+            if _NETWORK_HELPER_MARKER_REL not in written and not marker_path.exists():
+                written.append(_NETWORK_HELPER_MARKER_REL)
+                state["written_credential_files"] = written
+                _save_state(root, state)
+            _atomic_write_strict(
+                marker_path,
+                b"# Enabled by silvasonic migrate_station.py (ADR-0056 P4)\n",
+                mode=0o644,
+                uid=0,
+                gid=0,
+                root=root,
             )
+        else:
+            re_nh = _run_cmd(
+                ["systemctl", "reenable", "silvasonic-network-helper.service"], timeout=30.0
+            )
+            if re_nh.returncode != 0:
+                detail = re_nh.stderr.strip() or re_nh.stdout.strip() or f"exit {re_nh.returncode}"
+                raise MigrateError(
+                    EXIT_ERROR, f"failed to reenable silvasonic-network-helper.service: {detail}"
+                )
         rs_nh = _run_cmd(
             ["systemctl", "restart", "silvasonic-network-helper.service"], timeout=30.0
         )
@@ -4939,6 +4967,29 @@ def _step_activate_stage2_services(
             )
 
 
+_NETWORK_HELPER_MARKER_REL = "etc/silvasonic/network-helper.enabled"
+_STATION_ID_REL = "etc/silvasonic/station-id"
+
+
+def _stage2_release_uses_network_helper_marker(root: Path) -> bool:
+    """Return True if the active Stage 2 release gates network-helper on its marker (P4)."""
+    target_path = root / "etc" / "systemd" / "system" / "silvasonic.target"
+    if not target_path.is_file():
+        return False
+    try:
+        text = target_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if (
+            line.startswith("Wants=")
+            and "silvasonic-network-helper.service" in line.split("=", 1)[1].split()
+        ):
+            return True
+    return False
+
+
 def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) -> None:
     """M5 Step 14: verify Stage 2 target, Caddy, API health, Controller reconcile, Recorders."""
     if not _is_unit_active("silvasonic.target"):
@@ -4946,7 +4997,13 @@ def _step_verify_stage2(root: Path, state: dict[str, Any], *, timeout_s: float) 
     if not _is_unit_active("caddy.service"):
         raise MigrateError(EXIT_ERROR, "caddy.service is not active")
     if state.get("network_helper_enabled_before"):
-        if not _is_unit_enabled("silvasonic-network-helper.service"):
+        if _stage2_release_uses_network_helper_marker(root):
+            marker_path = root / _NETWORK_HELPER_MARKER_REL
+            if not (marker_path.is_file() and not marker_path.is_symlink()):
+                raise MigrateError(
+                    EXIT_ERROR, f"network-helper opt-in marker missing: {marker_path}"
+                )
+        elif not _is_unit_enabled("silvasonic-network-helper.service"):
             raise MigrateError(EXIT_ERROR, "silvasonic-network-helper.service is not enabled")
         if not _is_unit_active("silvasonic-network-helper.service"):
             raise MigrateError(EXIT_ERROR, "silvasonic-network-helper.service is not active")

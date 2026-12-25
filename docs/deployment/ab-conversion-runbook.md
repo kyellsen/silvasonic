@@ -29,7 +29,7 @@ Every command is provided by `deploy/convert/convert.py` (Python standard librar
 
 ### 1. Preview and run Step 0
 
-First update the station on the tarball path to the target release (including ADR-0056 P3 and P6b). That release must hold the Janitor's `remove-paths` command, because Step 3 thins through it; check it with `/opt/silvasonic/current/venv/bin/python -m silvasonic.processor.janitor remove-paths --help`.
+First update the station on the tarball path to the target release (including ADR-0056 P3, P4, and P6b). That release carries `/etc/silvasonic/station-id`, the marker-gated `silvasonic-network-helper.service`, the identity commands (`init-identity`, `set-gateway-login`, `set-fleet`, `set-network-helper`), and the Janitor's `remove-paths` command, because Step 3 thins through it; check it with `/opt/silvasonic/current/venv/bin/python -m silvasonic.processor.janitor remove-paths --help`.
 
 The conversion tool is no part of a release. Copy `deploy/convert/`, `deploy/slot/`, and `deploy/image/persistence.tsv` (alongside `deploy/convert/`) from a checkout of the repository at the tag of that release, and run Steps 0 to 7 from the directory you copied them into (Step 7 then stages a self-contained copy of the tool and its slot library into `/silvasonic-convert/` so Steps 8 to 12 need no checkout):
 

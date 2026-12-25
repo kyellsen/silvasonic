@@ -391,6 +391,7 @@ class TestVmSuiteWiring:
             "test_case_08_autoboot_guard_and_single_sector_commit",
             "test_case_13a_rollback_same_schema",
             "test_case_13b_rollback_schema_guard_and_control",
+            "test_case_p4_shared_identity_and_delayed_etc_bind",
         }
         for fn in test_funcs:
             decs = [ast.unparse(d) for d in fn.decorator_list]
@@ -451,3 +452,55 @@ class TestVmSuiteWiring:
         assert test_runner._vm_slot_workers() <= 2
         assert test_runner.run_vm_slots() == 0
         assert captured[-1].get("memory_limit") == "8G", captured
+
+    def test_p4_vm_network_cases_cover_lan_wifi_and_ten_minute_outage(self) -> None:
+        """ADR-0056 P4 (R6, Review-2 L1): LAN + Wi-Fi boot and outage/wrong-PSK with timeouts."""
+        src = (_ROOT / "tests" / "vm" / "test_station_vm.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        func_nodes = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+        }
+        funcs = {name: ast.unparse(node) for name, node in func_nodes.items()}
+
+        boot_node = func_nodes.get("test_case_p4_network_lan_alone_and_wifi_boot_without_watchdog")
+        assert boot_node is not None, "missing P4 LAN + Wi-Fi boot autoconnect VM case"
+        boot_fn = funcs["test_case_p4_network_lan_alone_and_wifi_boot_without_watchdog"]
+        assert any("timeout" in ast.unparse(d) for d in boot_node.decorator_list)
+        assert "mac80211_hwsim" in boot_fn
+        assert "hostapd" in boot_fn
+        assert "reboot(" in boot_fn
+        assert "autoconnect-retries" not in boot_fn
+        assert "silvasonic-wifi-watchdog" in boot_fn
+
+        outage_node = func_nodes.get(
+            "test_case_p4_network_wifi_outage_alone_and_wrong_psk_with_watchdog"
+        )
+        assert outage_node is not None, "missing P4 Wi-Fi 10-min outage & wrong-PSK VM case"
+        outage_fn = funcs["test_case_p4_network_wifi_outage_alone_and_wrong_psk_with_watchdog"]
+        assert any("timeout" in ast.unparse(d) for d in outage_node.decorator_list)
+        assert "mac80211_hwsim" in src and "_P4_HWSIM_AP_SETUP_SH" in outage_fn
+        assert "hostapd" in outage_fn
+        assert "WIFI_OUTAGE_DURATION_S" in outage_fn
+        assert "WIFI_RECOVERY_BOUND_S" in outage_fn
+        assert "WIFI_WRONG_PSK_DURATION_S" in outage_fn
+        assert "WIFI_WATCHDOG_RECOVERY_BOUND_S" in outage_fn
+        assert "silvasonic-wifi-watchdog.timer" in outage_fn
+        assert "autoconnect-retries" not in outage_fn
+        assert "split(':')[-1:]" not in outage_fn
+        assert "silvasonic-wifi-watchdog" in outage_fn
+
+        slot_src = (_ROOT / "tests" / "vm" / "test_slot_rehearsal.py").read_text(encoding="utf-8")
+        slot_tree = ast.parse(slot_src)
+        slot_funcs = {
+            node.name: ast.unparse(node)
+            for node in slot_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+        }
+        slot_p4 = slot_funcs.get("test_case_p4_shared_identity_and_delayed_etc_bind")
+        assert slot_p4 is not None, "missing P4 slot shared-identity & delayed-bind test"
+        assert "/etc/silvasonic" in slot_p4
+        assert "station-id" in slot_p4 or "station_id" in slot_p4
+        # Review-1 L8: both roots must report the same station identifier through /api/v1/station.
+        assert "/api/v1/station" in slot_p4

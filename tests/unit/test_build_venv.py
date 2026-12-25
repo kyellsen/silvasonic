@@ -175,6 +175,13 @@ class TestBuildVenvCliAndPaths:
             assert excluded not in selected
         assert env["UV_PROJECT_ENVIRONMENT"] == str(paths.venv_dir)
 
+    def test_sync_command_rebuilds_every_own_package_instead_of_taking_a_cached_wheel(self) -> None:
+        """Uv keys a path package by its ``pyproject.toml``: a changed module alone is not seen."""
+        paths = build_venv.release_paths(Path("/opt/silvasonic/releases"), "0.13.0", "ab" * 20)
+        cmd, _env = build_venv.build_uv_sync_command(uv_bin="uv", paths=paths)
+        rebuilt = [cmd[i + 1] for i, token in enumerate(cmd) if token == "--reinstall-package"]
+        assert rebuilt == list(build_venv.STATION_PACKAGES)
+
 
 @pytest.mark.unit
 class TestBuildVenvVerification:
