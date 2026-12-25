@@ -993,3 +993,29 @@ class TestSizeFiguresAndRpiboot:
         assert len(result) == 1
         assert result[0].desktop_mountpoints() == ("/run/media/op/SDCARD",)
         assert clock["t"] >= 3.0
+
+
+class TestProvisionUnitSafetyGuard:
+    """R11: autouse fixture blocks real privileged tools and /dev block-device opens."""
+
+    @pytest.mark.parametrize("tool", ["sudo", "umount", "udisksctl", "rpiboot", "blockdev"])
+    def test_r11_blocks_real_privileged_tool_calls(self, tool: str) -> None:
+        with pytest.raises(AssertionError, match="privileged tool"):
+            subprocess.run([f"/nonexistent/r11/{tool}", "--version"], check=False)
+
+    def test_r11_blocks_dev_block_device_opens_and_allows_safe_dev_paths(self) -> None:
+        import os
+
+        fake_blk = "/dev/silvasonic-r11-nonexistent"
+        with pytest.raises(AssertionError, match="/dev"):
+            os.open(fake_blk, os.O_RDONLY)
+        with pytest.raises(AssertionError, match="/dev"):
+            open(fake_blk, "rb")
+        with pytest.raises(AssertionError, match="/dev"):
+            Path(fake_blk).open("rb")
+
+        # Non-block safe /dev paths remain usable (e.g. /dev/null and /dev/shm).
+        with Path("/dev/null").open("rb") as fh:
+            assert fh.read() == b""
+        fd = os.open("/dev/null", os.O_RDONLY)
+        os.close(fd)
