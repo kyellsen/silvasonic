@@ -2150,3 +2150,161 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         err3 = capsys.readouterr().err
         assert "boom" in err3
         assert CANARY_GW_HASH not in err3
+
+    @pytest.mark.parametrize("answer", ["n", "", "no", "WRONG-SERIAL"])
+    def test_h1_r2_wipe_declined_on_non_station_disk_refuses_without_writing(
+        self, tmp_path: Path, answer: str
+    ) -> None:
+        """Review 2 H1: --wipe on a non-station disk refuses any non-matching answer."""
+        from _provision import disks, ledger, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Wipe Box",), with_fleet=False
+        )
+        disk_path = _make_sparse_disk(tmp_path / f"foreign_{answer or 'empty'}.raw")
+        fd = os.open(str(disk_path), os.O_RDWR)
+        try:
+            os.pwrite(fd, b"USER-DATA-BLOCK" * 64, 1024 * 1024)
+            os.pwrite(fd, b"MORE-USER-DATA" * 64, 1024**3)
+        finally:
+            os.close(fd)
+        before_fp = _sparse_disk_fingerprint(disk_path)
+        disk = _disk_info_for_sparse(disk_path, serial="FOREIGN-SER-7")
+
+        def _ok_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+            )
+
+        with pytest.raises((disks.DiskRefusalError, writer.WriteAbortedError)):
+            writer.write_station(
+                batch_file,
+                device=disk_path,
+                wipe=True,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: answer,
+                child_runner=_ok_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert _sparse_disk_fingerprint(disk_path) == before_fp
+        lp = ledger.ledger_path_for_batch(batch_file)
+        assert not lp.exists() or ledger.read_ledger(lp) == []
+        disk_path.unlink(missing_ok=True)
+
+    def test_h1_r2_wipe_declined_on_resumed_disk_and_child_rejects_mismatched_wipe_serial(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 H1: --wipe also requires exact serial on resumed disk and in the child."""
+        from _provision import disks, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Resume Wipe",), with_fleet=False
+        )
+        disk_path = _make_sparse_disk(tmp_path / "resume_wipe.raw")
+        disk = _disk_info_for_sparse(disk_path, serial="RES-SER-42")
+
+        class _KillAfterGpt(BaseException):
+            pass
+
+        def _kill_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=lambda: [disk],
+                _allow_sparse_file_for_tests=True,
+                _step_hook=lambda pt: (
+                    (_ for _ in ()).throw(_KillAfterGpt(pt)) if pt == "after_gpt" else None
+                ),
+            )
+
+        def _ok_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+            )
+
+        with pytest.raises(_KillAfterGpt):
+            writer.write_station(
+                batch_file,
+                device=disk_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_kill_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        before_retry_fp = _sparse_disk_fingerprint(disk_path)
+
+        # Declining --wipe on the resumed station medium MUST refuse and leave disk unchanged.
+        for bad_ans in ("n", "", "WRONG"):
+            with pytest.raises((disks.DiskRefusalError, writer.WriteAbortedError)):
+                writer.write_station(
+                    batch_file,
+                    device=disk_path,
+                    wipe=True,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache_dir,
+                    secret_command=[str(secret_helper)],
+                    facts_reader=lambda: [disk],
+                    confirm_fn=lambda _p, ans=bad_ans: ans,
+                    child_runner=_ok_child,
+                    _allow_sparse_file_for_tests=True,
+                )
+            assert _sparse_disk_fingerprint(disk_path) == before_retry_fp
+
+        # Child directly refuses a WritePlan with wipe=True and wrong confirmed_wipe_serial.
+        blank_path = _make_sparse_disk(tmp_path / "child_wipe.raw")
+        blank_before = _sparse_disk_fingerprint(blank_path)
+        blank_disk = _disk_info_for_sparse(blank_path, serial="CHILD-SER-9")
+        bad_plan = writer_child.WritePlan(
+            device_path=str(blank_path),
+            expected_real_path=str(blank_path.resolve()),
+            expected_model=blank_disk.model,
+            expected_serial=blank_disk.serial,
+            expected_size_bytes=blank_disk.size_bytes,
+            expected_st_rdev=blank_disk.st_rdev,
+            expected_st_ino=blank_disk.st_ino,
+            boot_img_path=str(built.boot_img),
+            boot_size_bytes=built.boot_img.stat().st_size,
+            boot_sha256="0" * 64,
+            root_img_path=str(built.root_img),
+            root_size_bytes=built.root_img.stat().st_size,
+            root_sha256="0" * 64,
+            bootsel_dir=str(tmp_path),
+            data_dir=str(tmp_path),
+            data_manifest=(),
+            readback_files=(),
+            wipe=True,
+            confirmed_wipe_serial="WRONG",
+        )
+        with pytest.raises(disks.DiskRefusalError) as exc_child:
+            writer_child.execute_write_plan(
+                bad_plan,
+                facts_reader=lambda: [blank_disk],
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_child.value.rule == disks.RULE_STATION_DATA
+        assert _sparse_disk_fingerprint(blank_path) == blank_before
+
+        # Positive case: typing the exact serial with --wipe completes the write.
+        res_ok = writer.write_station(
+            batch_file,
+            device=disk_path,
+            wipe=True,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "RES-SER-42",
+            child_runner=_ok_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res_ok.station_name == "Resume Wipe"
+        disk_path.unlink(missing_ok=True)
+        blank_path.unlink(missing_ok=True)
