@@ -1,7 +1,7 @@
 //! R5 static tests for native udev rule, systemd slice/service units, tmpfiles entry,
 //! and `deploy/native/README.md` (N-8, N-9, R5, R7).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,6 +43,52 @@ fn parse_unit_sections(content: &str) -> HashMap<String, HashMap<String, Vec<Str
 
 fn directive_last<'a>(sec: &'a HashMap<String, Vec<String>>, key: &str) -> Option<&'a str> {
     sec.get(key).and_then(|v| v.last()).map(String::as_str)
+}
+
+fn directive_tokens<'a>(sec: &'a HashMap<String, Vec<String>>, key: &str) -> Vec<&'a str> {
+    sec.get(key)
+        .into_iter()
+        .flatten()
+        .flat_map(|line| line.split_whitespace())
+        .collect()
+}
+
+fn assert_recorder_path_boundaries(svc_sec: &HashMap<String, Vec<String>>) {
+    // R1: ReadWritePaths must equal the exact pre-existing parent dir set (never per-instance %i).
+    let rw_tokens = directive_tokens(svc_sec, "ReadWritePaths");
+    assert!(
+        rw_tokens.iter().all(|p| !p.contains("%i")),
+        "ReadWritePaths must never include per-instance paths: {rw_tokens:?}"
+    );
+    let rw_set: BTreeSet<&str> = rw_tokens.iter().copied().collect();
+    assert_eq!(
+        rw_tokens.len(),
+        rw_set.len(),
+        "ReadWritePaths must not contain duplicates: {rw_tokens:?}"
+    );
+    let expected_rw = BTreeSet::from(["/run/silvasonic", "/var/lib/silvasonic/recorder"]);
+    assert_eq!(
+        rw_set, expected_rw,
+        "ReadWritePaths must match exact set {expected_rw:?}, got {rw_set:?}"
+    );
+
+    // R3 & R4: hide D-Bus, the network helper socket dir, and the database dir (leading '-' on optional paths).
+    let inacc_tokens = directive_tokens(svc_sec, "InaccessiblePaths");
+    let inacc_set: BTreeSet<&str> = inacc_tokens.iter().copied().collect();
+    assert_eq!(
+        inacc_tokens.len(),
+        inacc_set.len(),
+        "InaccessiblePaths must not contain duplicates: {inacc_tokens:?}"
+    );
+    let expected_inacc = BTreeSet::from([
+        "/run/dbus/system_bus_socket",
+        "-/run/silvasonic-network-helper",
+        "-/var/lib/silvasonic/database",
+    ]);
+    assert_eq!(
+        inacc_set, expected_inacc,
+        "InaccessiblePaths must match exact set {expected_inacc:?}, got {inacc_set:?}"
+    );
 }
 
 fn parse_systemd_seconds(val: &str) -> u64 {
@@ -411,25 +457,7 @@ fn recorder_service_unit_enforces_n8_n9_r5_and_verifies_with_systemd_analyze() {
         content.contains("adjtimex"),
         "unit comment must explain why ProtectClock=no is required (read-only adjtimex(2))"
     );
-    assert_eq!(
-        directive_last(svc_sec, "InaccessiblePaths"),
-        Some("/run/dbus/system_bus_socket")
-    );
-
-    // ReadWritePaths must name only pre-existing parent dirs, NEVER per-instance %i (N-9).
-    let rw_paths = svc_sec
-        .get("ReadWritePaths")
-        .expect("ReadWritePaths must be set");
-    let rw_tokens: Vec<&str> = rw_paths
-        .iter()
-        .flat_map(|line| line.split_whitespace())
-        .collect();
-    assert!(rw_tokens.contains(&"/run/silvasonic"));
-    assert!(rw_tokens.contains(&"/var/lib/silvasonic/recorder"));
-    assert!(
-        rw_tokens.iter().all(|p| !p.contains("%i")),
-        "ReadWritePaths must never include per-instance paths: {rw_tokens:?}"
-    );
+    assert_recorder_path_boundaries(svc_sec);
 
     // Every absolute path in every directive across all units must stay inside the documented layout (R5).
     for unit_name in [
@@ -575,15 +603,13 @@ fn r4_f6_unit_avoids_time_sync_ordering_and_requires_its_data_directory() {
         "Finding 6: capture unit must not pull in Wants=time-sync.target: {wants_tokens:?}"
     );
 
-    let rw_tokens: Vec<&str> = svc_sec
-        .get("ReadWritePaths")
-        .expect("ReadWritePaths must be set")
-        .iter()
-        .flat_map(|line| line.split_whitespace())
+    let rw_set: BTreeSet<&str> = directive_tokens(svc_sec, "ReadWritePaths")
+        .into_iter()
         .collect();
-    assert!(
-        rw_tokens.contains(&"/var/lib/silvasonic/recorder"),
-        "ADR-0056 §2.6: a missing recording directory fails the unit instead of being skipped: {rw_tokens:?}"
+    assert_eq!(
+        rw_set,
+        BTreeSet::from(["/run/silvasonic", "/var/lib/silvasonic/recorder"]),
+        "ADR-0056 §2.6 / iso1 R1: ReadWritePaths must equal the exact pre-existing parent dirs"
     );
     let mounts: Vec<&str> = unit_sec
         .get("RequiresMountsFor")
@@ -596,4 +622,66 @@ fn r4_f6_unit_avoids_time_sync_ordering_and_requires_its_data_directory() {
         ["/var/lib/silvasonic"],
         "ADR-0056 §2.6: the Recorder waits for the data partition and for nothing else"
     );
+}
+
+#[test]
+fn seeded_recorder_unit_path_faults_are_caught() {
+    let valid_base = "\
+[Service]
+ReadWritePaths=/run/silvasonic /var/lib/silvasonic/recorder
+InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper -/var/lib/silvasonic/database
+";
+    let base_secs = parse_unit_sections(valid_base);
+    assert_recorder_path_boundaries(base_secs.get("Service").unwrap());
+
+    let seeded_cases = [
+        (
+            "extra_database_rw",
+            valid_base.replace(
+                "ReadWritePaths=/run/silvasonic /var/lib/silvasonic/recorder",
+                "ReadWritePaths=/run/silvasonic /var/lib/silvasonic/recorder /var/lib/silvasonic/database",
+            ),
+        ),
+        (
+            "extra_run_subdir_rw",
+            valid_base.replace(
+                "ReadWritePaths=/run/silvasonic /var/lib/silvasonic/recorder",
+                "ReadWritePaths=/run/silvasonic /var/lib/silvasonic/recorder /run/silvasonic/controller",
+            ),
+        ),
+        (
+            "missing_helper_inaccessible",
+            valid_base.replace(" -/run/silvasonic-network-helper", ""),
+        ),
+        (
+            "missing_leading_dash_helper",
+            valid_base.replace(
+                "-/run/silvasonic-network-helper",
+                "/run/silvasonic-network-helper",
+            ),
+        ),
+        (
+            "missing_database_inaccessible",
+            valid_base.replace(" -/var/lib/silvasonic/database", ""),
+        ),
+        (
+            "missing_leading_dash_database",
+            valid_base.replace(
+                "-/var/lib/silvasonic/database",
+                "/var/lib/silvasonic/database",
+            ),
+        ),
+    ];
+
+    for (name, mutated) in seeded_cases {
+        let secs = parse_unit_sections(&mutated);
+        let svc = secs.get("Service").unwrap().clone();
+        let caught = std::panic::catch_unwind(move || {
+            assert_recorder_path_boundaries(&svc);
+        });
+        assert!(
+            caught.is_err(),
+            "seeded recorder unit fault '{name}' was not caught"
+        );
+    }
 }
