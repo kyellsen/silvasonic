@@ -755,13 +755,13 @@ def _exclusive_device_handle(
         lock_fd = os.open(str(real_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
         rule = (
-            disks.RULE_READ_ONLY
-            if exc.errno in {errno.EROFS, errno.EACCES}
-            else disks.RULE_NODE_TYPE
+            disks.RULE_STATION_DATA
+            if exc.errno == errno.EACCES
+            else (disks.RULE_READ_ONLY if exc.errno == errno.EROFS else disks.RULE_NODE_TYPE)
         )
         raise disks.DiskRefusalError(
             rule,
-            f"cannot open {real_path} for exclusive lock before writing: {exc.strerror or exc}",
+            f"cannot read {real_path} to open exclusive lock before writing: {exc.strerror or exc}",
         ) from exc
     try:
         try:
@@ -1004,7 +1004,7 @@ def _verify_inspected_medium_unchanged(
         )
     if diffs:
         raise disks.DiskRefusalError(
-            disks.RULE_MEDIUM_CHANGED,
+            disks.RULE_STATION_DATA,
             f"medium {disk.path} changed since it was shown ({'; '.join(diffs)})",
         )
     return fresh_probe
@@ -1248,6 +1248,14 @@ def execute_write_plan(
                 disks.RULE_MIN_SIZE,
                 f"bootsel start LBA must be 2048 (1 MiB), got {bootsel_part.start_lba}",
             )
+
+        # Final post-facts/post-open TOCTOU guard right before clearing the partition table.
+        disks.verify_symlink_unchanged(
+            Path(plan.device_path),
+            expected_real_path=plan.expected_real_path,
+            expected_st_rdev=plan.expected_st_rdev,
+            expected_st_ino=plan.expected_st_ino,
+        )
 
         # ── Step 1: clear sector 0 and both GPT areas on O_EXCL fd, then BLKRRPART (R2, R5, L2) ──
         t0 = time.monotonic()

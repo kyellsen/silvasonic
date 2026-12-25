@@ -38,7 +38,6 @@ RULE_MIN_SIZE: str = "min_size"
 RULE_STATION_DATA: str = "station_data"
 RULE_BUSY: str = "busy"
 RULE_READ_ONLY: str = "read_only"
-RULE_MEDIUM_CHANGED: str = "medium_changed"
 
 #: Transport strings accepted as removable/external media without override (ADR-0057 §2.4).
 ALLOWED_REMOVABLE_TRANSPORTS: frozenset[str] = frozenset({"usb", "mmc"})
@@ -383,9 +382,7 @@ def _clean_mountpoints(raw: Any) -> tuple[str, ...]:
     return ()
 
 
-def read_sysfs_diskseq(
-    disk_name: str, *, sys_block_root: Path = Path("/sys/block")
-) -> int | None:
+def read_sysfs_diskseq(disk_name: str, *, sys_block_root: Path = Path("/sys/block")) -> int | None:
     """Read the kernel's ``/sys/block/<disk>/diskseq`` sequence number if offered (R1)."""
     base = Path(disk_name).name
     if not base:
@@ -1283,9 +1280,7 @@ def unmount_desktop_mounts(
             ) from exc
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise DiskRefusalError(
-                RULE_MOUNTED, f"failed to unmount desktop mount on {dev}: {err}"
-            )
+            raise DiskRefusalError(RULE_MOUNTED, f"failed to unmount desktop mount on {dev}: {err}")
         unmounted.append(dev)
     return unmounted
 

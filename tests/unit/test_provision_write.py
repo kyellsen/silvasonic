@@ -1131,8 +1131,9 @@ class TestChildSelfChecksAndReadbackFaultsR3R4R5:
         def _facts_with_stale_part() -> list[Any]:
             nonlocal read_count
             read_count += 1
-            # First two reads (parent + child initial check) have no children; post-BLKRRPART has!
-            return [disk] if read_count <= 2 else [disk_after_reread]
+            # First three reads (discover, --inspect, child pre-write check) have no children;
+            # post-BLKRRPART check sees the lingering partition!
+            return [disk] if read_count <= 3 else [disk_after_reread]
 
         def _child_stale(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
             plan = writer_child.load_write_plan(plan_path)
