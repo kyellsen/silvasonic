@@ -1778,3 +1778,178 @@ class TestAbp4bR2IdentityDirParent:
         rc_r2, doc_r2, _, _ = _run_cli(["--root", str(empty_root2), "set-network-helper", "on"])
         assert rc_r2 == 0, doc_r2
         assert (empty_root2 / "etc" / "silvasonic" / "network-helper.enabled").is_file()
+
+
+# ---------------------------------------------------------------------------
+# abp4b R3 (L3): station-id vs database mismatch detection (read-only, no sidecars)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR3StationIdMismatch:
+    """abp4b R3 (L3): init-identity refuses file vs database mismatch without mutating disk."""
+
+    @staticmethod
+    def _create_uncheckpointed_wal_without_shm(
+        staging_dir: Path, target_db_dir: Path, station_id: str
+    ) -> Path:
+        """Create a WAL-mode DB whose station row lives only in -wal, copied without -shm."""
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        src_db = staging_dir / "silvasonic.db"
+        con = sqlite3.connect(src_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+        con.commit()
+        reader = sqlite3.connect(src_db)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM settings").fetchall()
+        con.execute(
+            "INSERT INTO settings(section, value) VALUES (?, ?)",
+            ("station", json.dumps({"id": station_id, "name": "WAL Station"})),
+        )
+        con.commit()
+        src_wal = staging_dir / "silvasonic.db-wal"
+        assert src_wal.is_file() and src_wal.stat().st_size > 0
+        target_db_dir.mkdir(parents=True, exist_ok=True)
+        dst_db = target_db_dir / "silvasonic.db"
+        dst_wal = target_db_dir / "silvasonic.db-wal"
+        dst_db.write_bytes(src_db.read_bytes())
+        dst_wal.write_bytes(src_wal.read_bytes())
+        reader.close()
+        con.close()
+        assert sorted(p.name for p in target_db_dir.iterdir()) == [
+            "silvasonic.db",
+            "silvasonic.db-wal",
+        ]
+        return dst_db
+
+    @pytest.mark.parametrize("mode", ["root", "identity_dir_sibling", "identity_dir_explicit_db"])
+    def test_r3_init_identity_refuses_file_vs_database_mismatch_without_changing_anything(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+
+        if mode == "root":
+            root = tmp_path / "root"
+            id_dir = root / "etc" / "silvasonic"
+            db_dir = root / "var" / "lib" / "silvasonic" / "database"
+            argv = ["--root", str(root), "init-identity"]
+        elif mode == "identity_dir_sibling":
+            mnt = tmp_path / "mnt-data"
+            id_dir = mnt / "identity"
+            db_dir = mnt / "silvasonic" / "database"
+            argv = ["init-identity", "--identity-dir", str(id_dir)]
+        else:
+            mnt = tmp_path / "mnt-custom"
+            id_dir = mnt / "identity"
+            db_dir = tmp_path / "other-db"
+            argv = [
+                "init-identity",
+                "--identity-dir",
+                str(id_dir),
+                "--database",
+                str(db_dir / "silvasonic.db"),
+            ]
+
+        id_dir.mkdir(parents=True)
+        sid_path = id_dir / "station-id"
+        sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+        sid_path.chmod(0o644)
+        db_path = db_dir / "silvasonic.db"
+        _seed_station_db(db_path, id_db)
+        before_db_files = sorted(p.name for p in db_dir.iterdir())
+
+        rc, doc, _, _ = _run_cli(argv)
+        assert rc == 3, (mode, doc)
+        assert doc.get("ok") is False
+        err = doc.get("error", "")
+        assert id_file in err and id_db in err, (mode, doc)
+        # Changes nothing: station-id untouched, encryption-key not created, no DB sidecars.
+        assert sid_path.read_text(encoding="utf-8") == f"{id_file}\n"
+        assert not (id_dir / "credentials" / "encryption-key").exists()
+        assert sorted(p.name for p in db_dir.iterdir()) == before_db_files
+
+    def test_r3_init_identity_reads_uncheckpointed_wal_without_creating_shm(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+        root = tmp_path / "root-wal"
+        id_dir = root / "etc" / "silvasonic"
+        id_dir.mkdir(parents=True)
+        sid_path = id_dir / "station-id"
+        sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+        db_dir = root / "var" / "lib" / "silvasonic" / "database"
+        self._create_uncheckpointed_wal_without_shm(tmp_path / "stage-wal", db_dir, id_db)
+
+        rc_bad, doc_bad, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc_bad == 3, doc_bad
+        err = doc_bad.get("error", "")
+        assert id_file in err and id_db in err, doc_bad
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+        assert not (id_dir / "credentials" / "encryption-key").exists()
+
+        # When station-id matches the WAL database, succeeds without creating -shm.
+        sid_path.write_text(f"{id_db}\n", encoding="utf-8")
+        rc_ok, doc_ok, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc_ok == 0, doc_ok
+        assert doc_ok["station_id"] == id_db
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+
+    def test_r3_init_identity_allows_missing_empty_unmigrated_or_matching_database(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-cccccccccccc"
+
+        # 1. Missing database -> no mismatch.
+        root_missing = tmp_path / "missing"
+        (root_missing / "etc" / "silvasonic").mkdir(parents=True)
+        (root_missing / "etc" / "silvasonic" / "station-id").write_text(
+            f"{id_file}\n", encoding="utf-8"
+        )
+        rc1, doc1, _, _ = _run_cli(["--root", str(root_missing), "init-identity"])
+        assert rc1 == 0, doc1
+        assert doc1["station_id"] == id_file
+
+        # 2. Empty (0-byte) database -> no mismatch, no sidecar created.
+        root_empty = tmp_path / "empty"
+        (root_empty / "etc" / "silvasonic").mkdir(parents=True)
+        (root_empty / "etc" / "silvasonic" / "station-id").write_text(
+            f"{id_file}\n", encoding="utf-8"
+        )
+        db_dir_empty = root_empty / "var" / "lib" / "silvasonic" / "database"
+        db_dir_empty.mkdir(parents=True)
+        (db_dir_empty / "silvasonic.db").write_bytes(b"")
+        rc2, doc2, _, _ = _run_cli(["--root", str(root_empty), "init-identity"])
+        assert rc2 == 0, doc2
+        assert sorted(p.name for p in db_dir_empty.iterdir()) == ["silvasonic.db"]
+
+        # 3. Valid SQLite database with no settings table (not yet migrated) -> no mismatch.
+        root_unmig = tmp_path / "unmigrated"
+        (root_unmig / "etc" / "silvasonic").mkdir(parents=True)
+        (root_unmig / "etc" / "silvasonic" / "station-id").write_text(
+            f"{id_file}\n", encoding="utf-8"
+        )
+        db_dir_unmig = root_unmig / "var" / "lib" / "silvasonic" / "database"
+        db_dir_unmig.mkdir(parents=True)
+        con = sqlite3.connect(db_dir_unmig / "silvasonic.db")
+        con.execute("CREATE TABLE other_table (id INTEGER PRIMARY KEY)")
+        con.commit()
+        con.close()
+        rc3, doc3, _, _ = _run_cli(["--root", str(root_unmig), "init-identity"])
+        assert rc3 == 0, doc3
+        assert sorted(p.name for p in db_dir_unmig.iterdir()) == ["silvasonic.db"]
+
+        # 4. Matching database -> succeeds, no sidecar created.
+        root_match = tmp_path / "matching"
+        (root_match / "etc" / "silvasonic").mkdir(parents=True)
+        (root_match / "etc" / "silvasonic" / "station-id").write_text(
+            f"{id_file}\n", encoding="utf-8"
+        )
+        db_dir_match = root_match / "var" / "lib" / "silvasonic" / "database"
+        _seed_station_db(db_dir_match / "silvasonic.db", id_file)
+        rc4, doc4, _, _ = _run_cli(["--root", str(root_match), "init-identity"])
+        assert rc4 == 0, doc4
+        assert sorted(p.name for p in db_dir_match.iterdir()) == ["silvasonic.db"]

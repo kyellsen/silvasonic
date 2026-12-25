@@ -3407,3 +3407,180 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             _assert_only_check_failed(bad, "units")
         finally:
             st.close()
+
+
+@pytest.mark.unit
+class TestAbp4bR3StationIdAcceptanceCheck:
+    """abp4b R3 (L3): accept_station reports station-id vs DB mismatch as its own check."""
+
+    @staticmethod
+    def _seed_station_id_in_db(db_path: Path, station_id: str) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS settings (section TEXT PRIMARY KEY, value TEXT)"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (section, value) VALUES ('station', ?)",
+                (json.dumps({"id": station_id, "name": "Test Station"}),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+
+    def test_r3_mismatch_is_own_failed_check_naming_both_without_sidecars(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+        st = _FakeStage2Station(tmp_path / "mismatch", include_recorder=False)
+        try:
+            sid_path = st.etc_dir / "station-id"
+            sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+            sid_path.chmod(0o644)
+            self._seed_station_id_in_db(st.db_path, id_db)
+            db_dir = st.db_path.parent
+            assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db"]
+
+            res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res, "station_id")
+            chk = res.check("station_id")
+            assert chk["ok"] is False
+            assert chk["file_station_id"] == id_file
+            assert chk["database_station_id"] == id_db
+            issues_text = " ".join(chk["issues"])
+            assert id_file in issues_text and id_db in issues_text, chk
+            assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db"]
+        finally:
+            st.close()
+
+    def test_r3_reads_uncheckpointed_wal_without_creating_shm(self, tmp_path: Path) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+        st = _FakeStage2Station(tmp_path / "wal", include_recorder=False)
+        try:
+            # Build a WAL DB where the station row lives strictly in -wal, then copy without -shm.
+            stage = tmp_path / "wal-stage"
+            stage.mkdir()
+            src_db = stage / "silvasonic.db"
+            _init_station_db(src_db, user_version=5)
+            con = sqlite3.connect(src_db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+            con.commit()
+            reader = sqlite3.connect(src_db)
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM settings").fetchall()
+            con.execute(
+                "INSERT INTO settings (section, value) VALUES ('station', ?)",
+                (json.dumps({"id": id_db, "name": "WAL Station"}),),
+            )
+            con.commit()
+            src_wal = stage / "silvasonic.db-wal"
+            assert src_wal.is_file() and src_wal.stat().st_size > 0
+            st.db_path.write_bytes(src_db.read_bytes())
+            Path(f"{st.db_path}-wal").write_bytes(src_wal.read_bytes())
+            reader.close()
+            con.close()
+
+            db_dir = st.db_path.parent
+            assert sorted(p.name for p in db_dir.iterdir()) == [
+                "silvasonic.db",
+                "silvasonic.db-wal",
+            ]
+
+            sid_path = st.etc_dir / "station-id"
+            sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+            sid_path.chmod(0o644)
+            res_bad = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_bad, "station_id")
+            issues_text = " ".join(res_bad.check("station_id")["issues"])
+            assert id_file in issues_text and id_db in issues_text
+            assert sorted(p.name for p in db_dir.iterdir()) == [
+                "silvasonic.db",
+                "silvasonic.db-wal",
+            ]
+
+            # Matching ID passes cleanly without creating -shm.
+            sid_path.write_text(f"{id_db}\n", encoding="utf-8")
+            sid_path.chmod(0o644)
+            res_ok = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res_ok.returncode == 0, res_ok.stdout
+            assert res_ok.check("station_id")["ok"] is True
+            assert res_ok.check("station_id")["match"] is True
+            assert sorted(p.name for p in db_dir.iterdir()) == [
+                "silvasonic.db",
+                "silvasonic.db-wal",
+            ]
+        finally:
+            st.close()
+
+    def test_r3_missing_empty_unmigrated_or_matching_db_is_no_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-dddddddddddd"
+
+        # 1. Unmigrated DB (default _FakeStage2Station DB has no settings table) -> passes all.
+        st_unmig = _FakeStage2Station(tmp_path / "unmig", include_recorder=False)
+        try:
+            sid = st_unmig.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            res_unmig = st_unmig.run_cli(st_unmig.default_argv(extra=["--skip-recorder"]))
+            assert res_unmig.returncode == 0, res_unmig.stdout
+            chk = res_unmig.check("station_id")
+            assert chk["ok"] is True
+            assert chk["file_station_id"] == id_file
+            assert chk["database_station_id"] is None
+            assert sorted(p.name for p in st_unmig.db_path.parent.iterdir()) == ["silvasonic.db"]
+        finally:
+            st_unmig.close()
+
+        # 2. Missing DB -> station_id reports no mismatch (database check fails on missing DB).
+        st_missing = _FakeStage2Station(tmp_path / "missing", include_recorder=False)
+        try:
+            sid = st_missing.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            st_missing.db_path.unlink()
+            res_miss = st_missing.run_cli(st_missing.default_argv(extra=["--skip-recorder"]))
+            assert res_miss.check("station_id")["ok"] is True
+            assert res_miss.check("station_id")["database_station_id"] is None
+            assert list(st_missing.db_path.parent.iterdir()) == []
+        finally:
+            st_missing.close()
+
+        # 3. Empty 0-byte DB -> station_id reports no mismatch, creates no sidecars.
+        st_empty = _FakeStage2Station(tmp_path / "empty", include_recorder=False)
+        try:
+            sid = st_empty.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            st_empty.db_path.write_bytes(b"")
+            res_empty = st_empty.run_cli(st_empty.default_argv(extra=["--skip-recorder"]))
+            assert res_empty.check("station_id")["ok"] is True
+            assert res_empty.check("station_id")["database_station_id"] is None
+            assert sorted(p.name for p in st_empty.db_path.parent.iterdir()) == ["silvasonic.db"]
+        finally:
+            st_empty.close()
+
+        # 4. Matching DB -> all checks pass, match is True, no sidecars.
+        st_match = _FakeStage2Station(tmp_path / "match", include_recorder=False)
+        try:
+            sid = st_match.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            self._seed_station_id_in_db(st_match.db_path, id_file)
+            res_match = st_match.run_cli(st_match.default_argv(extra=["--skip-recorder"]))
+            assert res_match.returncode == 0, res_match.stdout
+            chk = res_match.check("station_id")
+            assert chk["ok"] is True
+            assert chk["match"] is True
+            assert sorted(p.name for p in st_match.db_path.parent.iterdir()) == ["silvasonic.db"]
+        finally:
+            st_match.close()
