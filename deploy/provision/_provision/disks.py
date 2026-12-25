@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from _provision import ensure_repo_import_paths
 from _provision.secrets import SecretRedactor, run_clean_subprocess
@@ -702,6 +702,46 @@ def summarize_disk_contents(disk: DiskInfo, probe: ExistingStationProbe) -> str:
     return "blank"
 
 
+def _is_debugfs_not_found(returncode: int, stderr_lines: list[str]) -> bool:
+    """Return True only when ``debugfs`` explicitly reports a missing file or directory (R2)."""
+    return (
+        returncode == 0
+        and len(stderr_lines) == 1
+        and stderr_lines[0].endswith(": File not found by ext2_lookup")
+    )
+
+
+def _run_debugfs_ro_status(
+    disk_path: Path,
+    offset_bytes: int,
+    command: str,
+    *,
+    redactor: SecretRedactor | None = None,
+) -> tuple[Literal["ok", "absent", "error"], bytes, str]:
+    debugfs_bin = shutil.which("debugfs")
+    if debugfs_bin is None:
+        return ("error", b"", "debugfs (e2fsprogs) is not available on PATH")
+    target = filesystems.ext4_offset_target(disk_path, offset_bytes=offset_bytes)
+    try:
+        proc = run_clean_subprocess(
+            [debugfs_bin, "-R", command, target],
+            redactor=redactor,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ("error", b"", f"debugfs could not be started or timed out ({exc})")
+    stderr_lines = [
+        line.strip()
+        for line in proc.stderr.decode("utf-8", errors="replace").splitlines()
+        if line.strip() and not _DEBUGFS_BANNER_RE.match(line.strip())
+    ]
+    if proc.returncode == 0 and not stderr_lines:
+        return ("ok", proc.stdout, "")
+    if _is_debugfs_not_found(proc.returncode, stderr_lines):
+        return ("absent", b"", "; ".join(stderr_lines))
+    detail = "; ".join(stderr_lines) if stderr_lines else f"exit status {proc.returncode}"
+    return ("error", proc.stdout, detail)
+
+
 def _run_debugfs_ro(
     disk_path: Path,
     offset_bytes: int,
@@ -709,21 +749,10 @@ def _run_debugfs_ro(
     *,
     redactor: SecretRedactor | None = None,
 ) -> tuple[bool, bytes, str]:
-    debugfs_bin = shutil.which("debugfs")
-    if debugfs_bin is None:
-        raise DiskError("debugfs (e2fsprogs) is required to inspect station data partitions")
-    target = filesystems.ext4_offset_target(disk_path, offset_bytes=offset_bytes)
-    proc = run_clean_subprocess(
-        [debugfs_bin, "-R", command, target],
-        redactor=redactor,
+    status, stdout, err = _run_debugfs_ro_status(
+        disk_path, offset_bytes, command, redactor=redactor
     )
-    stderr_lines = [
-        line.strip()
-        for line in proc.stderr.decode("utf-8", errors="replace").splitlines()
-        if line.strip() and not _DEBUGFS_BANNER_RE.match(line.strip())
-    ]
-    ok = proc.returncode == 0 and not stderr_lines
-    return ok, proc.stdout, "; ".join(stderr_lines)
+    return status == "ok", stdout, err
 
 
 def _list_debugfs_entries_recursive(
@@ -733,17 +762,19 @@ def _list_debugfs_entries_recursive(
     *,
     max_depth: int = 4,
     redactor: SecretRedactor | None = None,
-) -> list[str]:
-    """Return regular file paths found under *root_dir* inside ext4 via read-only ``debugfs``."""
+) -> tuple[list[str], str | None]:
+    """Return regular file paths under *root_dir* inside ext4 and any non-absent probe error."""
     found: list[str] = []
     queue: list[tuple[str, int]] = [(root_dir, 0)]
     while queue:
         cur_dir, depth = queue.pop(0)
-        ok, stdout, _err = _run_debugfs_ro(
+        status, stdout, err = _run_debugfs_ro_status(
             disk_path, offset_bytes, f'ls -p "{cur_dir}"', redactor=redactor
         )
-        if not ok:
+        if status == "absent":
             continue
+        if status == "error":
+            return found, f"cannot list {cur_dir} on data ext4 ({err})"
         for line in stdout.decode("utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line.startswith("/"):
@@ -766,8 +797,8 @@ def _list_debugfs_entries_recursive(
             elif stat.S_ISREG(mode_int):
                 found.append(full_path)
                 if len(found) >= 5:
-                    return found
-    return found
+                    return found, None
+    return found, None
 
 
 def probe_existing_station_data(
@@ -812,32 +843,39 @@ def probe_existing_station_data(
     data_offset = data_part.start_lba * parsed.sector_size
 
     # Verify the data ext4 filesystem can actually be opened by debugfs.
-    ok_root, _out_root, err_root = _run_debugfs_ro(
+    root_status, _out_root, err_root = _run_debugfs_ro_status(
         disk_path, data_offset, "stat /", redactor=redactor
     )
-    if not ok_root:
+    if root_status != "ok":
         return ExistingStationProbe(
             has_six_labels=True,
             probe_error=f"cannot inspect data ext4 on existing station disk ({err_root})",
         )
 
-    # Read /identity/station-id if present.
+    probe_errors: list[str] = []
+
+    # Read /identity/station-id if present; only ext2_lookup not-found counts as absent (R2).
     station_id: str | None = None
-    ok_id, out_id, _err_id = _run_debugfs_ro(
+    id_status, out_id, err_id = _run_debugfs_ro_status(
         disk_path, data_offset, "cat /identity/station-id", redactor=redactor
     )
-    if ok_id:
+    if id_status == "ok":
         candidate = out_id.decode("utf-8", errors="replace").strip()
         if candidate:
             station_id = candidate
+    elif id_status == "error":
+        probe_errors.append(f"cannot read /identity/station-id ({err_id})")
 
-    # Search recording directories for any recorded file.
+    # Search recording directories for any recorded file; any non-absent error is a probe error.
     recordings: list[str] = []
     for rec_dir in _RECORDING_DIRS:
-        recordings.extend(
-            _list_debugfs_entries_recursive(disk_path, data_offset, rec_dir, redactor=redactor)
+        rec_found, rec_err = _list_debugfs_entries_recursive(
+            disk_path, data_offset, rec_dir, redactor=redactor
         )
-        if recordings:
+        if rec_err is not None:
+            probe_errors.append(rec_err)
+        if rec_found:
+            recordings.extend(rec_found)
             break
 
     return ExistingStationProbe(
@@ -845,6 +883,7 @@ def probe_existing_station_data(
         station_id=station_id,
         has_recordings=bool(recordings),
         recording_samples=tuple(recordings[:5]),
+        probe_error="; ".join(probe_errors) if probe_errors else None,
     )
 
 
