@@ -1379,6 +1379,116 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert len(seen) >= 2
         assert seen[0][0] < 1.0, f"first step line arrived only after child finished: {seen}"
 
+    def test_l2_desktop_unmount_runs_inside_single_root_child_without_parent_sudo(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: desktop mounts unmount inside the ONE root child (no separate parent sudo)."""
+        from _provision import disks, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Desk Mount Box",), with_fleet=False
+        )
+        disk_path = _make_sparse_disk(tmp_path / "desk_mount.raw")
+        mounted_child = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="vfat",
+            mountpoints=("/run/media/op/BOOTSEL",),
+            is_swap=False,
+        )
+        disk_mounted = _disk_info_for_sparse(disk_path, children=(mounted_child,))
+        disk_unmounted = _disk_info_for_sparse(disk_path, children=())
+
+        is_unmounted = False
+        unmount_cmds: list[list[str]] = []
+
+        def _facts() -> list[Any]:
+            return [disk_unmounted] if is_unmounted else [disk_mounted]
+
+        def _fake_umount(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal is_unmounted
+            unmount_cmds.append(list(cmd))
+            assert cmd[0] != "sudo", f"child must not call sudo umount: {cmd}"
+            is_unmounted = True
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        parent_sudo_called = False
+
+        def _forbid_parent_unmount(*_a: Any, **_kw: Any) -> Any:
+            nonlocal parent_sudo_called
+            parent_sudo_called = True
+            raise AssertionError("parent must not invoke sudo umount separately")
+
+        def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            assert plan.unmount_desktop_mounts is True
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=_facts,
+                unmount_runner=_fake_umount,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        res = writer.write_station(
+            batch_file,
+            device=disk_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            facts_reader=_facts,
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            unmount_runner=_forbid_parent_unmount,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert not parent_sudo_called
+        assert unmount_cmds == [["umount", "--all-targets", "/dev/sdb1"]]
+        assert res.station_name == "Desk Mount Box"
+        disk_path.unlink(missing_ok=True)
+
+    def test_l2_child_keeps_oexcl_fd_open_across_clear_table_and_write_gpt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: clear_table and write_gpt write through the open O_EXCL fd without closing it."""
+        from _provision import writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Oexcl Box",), with_fleet=False
+        )
+        disk_path = _make_sparse_disk(tmp_path / "oexcl_gpt.raw")
+        disk = _disk_info_for_sparse(disk_path)
+
+        # Spy on table.clear_table and table.write_gpt: the child must NOT call path-opening
+        # table.clear_table/write_gpt (which open without O_EXCL); it must use its own O_EXCL fd.
+        from silvasonic_layout import table
+
+        def _forbid_path_open(*_a: Any, **_kw: Any) -> None:
+            raise AssertionError("child must write GPT/clear through its own O_EXCL fd")
+
+        monkeypatch.setattr(table, "clear_table", _forbid_path_open)
+        monkeypatch.setattr(table, "write_gpt", _forbid_path_open)
+
+        def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+            )
+
+        res = writer.write_station(
+            batch_file,
+            device=disk_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert str(table.parse_gpt(disk_path).disk_guid) == res.gpt_guid
+        disk_path.unlink(missing_ok=True)
+
     @pytest.mark.parametrize(
         "refusal_case",
         ["system_disk", "fixed_disk", "mounted", "too_small", "existing_station"],

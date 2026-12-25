@@ -571,19 +571,61 @@ class TestSizeFiguresAndRpiboot:
     def test_size_figures_match_adr_0057_table(self) -> None:
         from _provision import disks
 
-        # 64 GB, 128 GB, 256 GB, 1 TB nominal sizes from ADR-0057 §2.4
+        # 64 GB, 128 GB, 256 GB, 1 TB nominal sizes: every column of ADR-0057 §2.4 (L3).
         expected = [
-            (64 * 1000**3, 59.6, 34.1, 2.5, 3.4),
-            (128 * 1000**3, 119.2, 93.7, 7.9, 10.3),
-            (256 * 1000**3, 238.4, 212.9, 18.6, 24.1),
-            (1000 * 1000**3, 931.3, 905.8, 81.1, 104.4),
+            (
+                64 * 1000**3,
+                59.6,
+                34.1,
+                33.5,
+                (2.5, 3.4),
+                (1.3, 1.7),
+                (0.3, 0.4),
+                (0.2, 0.3),
+            ),
+            (
+                128 * 1000**3,
+                119.2,
+                93.7,
+                92.8,
+                (7.9, 10.3),
+                (3.9, 5.1),
+                (0.9, 1.1),
+                (0.7, 0.9),
+            ),
+            (
+                256 * 1000**3,
+                238.4,
+                212.9,
+                211.0,
+                (18.6, 24.1),
+                (9.3, 12.0),
+                (2.1, 2.7),
+                (1.7, 2.2),
+            ),
+            (
+                1000 * 1000**3,
+                931.3,
+                905.8,
+                901.1,
+                (81.1, 104.4),
+                (40.5, 52.2),
+                (9.0, 11.6),
+                (7.4, 9.5),
+            ),
         ]
-        for size_bytes, med_gib, data_gib, mono_70, mono_90 in expected:
+        for size_bytes, med, data_g, writ, mono, stereo, ultra, ultra_st in expected:
             figs = disks.compute_size_figures(size_bytes)
-            assert figs.medium_gib == pytest.approx(med_gib, abs=0.15)
-            assert figs.data_gib == pytest.approx(data_gib, abs=0.15)
-            assert figs.mono_48k.days_70 == pytest.approx(mono_70, abs=0.25)
-            assert figs.mono_48k.days_90 == pytest.approx(mono_90, abs=0.25)
+            assert figs.medium_gib == med
+            assert figs.data_gib == data_g
+            assert figs.writable_gib == writ
+            assert (figs.mono_48k.days_70, figs.mono_48k.days_90) == mono
+            assert (figs.stereo_48k.days_70, figs.stereo_48k.days_90) == stereo
+            assert (figs.ultrasonic.days_70, figs.ultrasonic.days_90) == ultra
+            assert (
+                figs.ultrasonic_and_stereo.days_70,
+                figs.ultrasonic_and_stereo.days_90,
+            ) == ultra_st
             rendered = disks.format_size_figures_table(figs)
             assert "48 kHz mono" in rendered
             assert "Ultrasonic" in rendered
