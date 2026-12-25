@@ -177,7 +177,7 @@ _CANONICAL_CHECK_ORDER: dict[str, int] = {
 }
 
 _SQLITE_STATION_ID_NO_SHM_HELPER = """
-import json, os, sqlite3, stat, struct, sys, urllib.parse
+import json, os, re, sqlite3, stat, struct, sys, urllib.parse
 
 def _wal_checksum(data, s0, s1, big_endian):
     fmt = ">2I" if big_endian else "<2I"
@@ -186,28 +186,36 @@ def _wal_checksum(data, s0, s1, big_endian):
         s1 = (s1 + x1 + s0) & 0xFFFFFFFF
     return s0, s1
 
-def _read_wal_committed_pages(wal_path):
-    try:
-        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
+def _pread_exact(fd, size, offset):
+    chunks = []
+    rem = size
+    pos = offset
+    while rem > 0:
+        chunk = os.pread(fd, rem, pos)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        rem -= len(chunk)
+        pos += len(chunk)
+    return b"".join(chunks)
+
+def _scan_wal_committed_offsets(wal_fd, wal_size):
+    if wal_size < 32:
         return None, {}, 0
-    try:
-        wst = os.fstat(fd)
-        if not stat.S_ISREG(wst.st_mode):
-            raise RuntimeError(f"database WAL path is not a regular file: {wal_path}")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            wal = fh.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(wal) < 32:
+    hdr = _pread_exact(wal_fd, 32, 0)
+    if len(hdr) < 32:
         return None, {}, 0
-    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", wal[:32])
-    if magic not in (0x377F0682, 0x377F0683) or fmt_ver != 3007000 or page_size < 512:
+    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", hdr)
+    if (
+        magic not in (0x377F0682, 0x377F0683)
+        or fmt_ver != 3007000
+        or page_size < 512
+        or page_size > 65536
+        or (page_size & (page_size - 1)) != 0
+    ):
         return None, {}, 0
     big_endian = magic == 0x377F0683
-    s0, s1 = _wal_checksum(wal[:24], 0, 0, big_endian)
+    s0, s1 = _wal_checksum(hdr[:24], 0, 0, big_endian)
     if (s0, s1) != (hdr_s0, hdr_s1):
         return None, {}, 0
     frame_size = 24 + page_size
@@ -215,9 +223,12 @@ def _read_wal_committed_pages(wal_path):
     committed = {}
     pending = {}
     committed_db_size = 0
-    while offset + frame_size <= len(wal):
-        fhdr = wal[offset : offset + 24]
-        page = wal[offset + 24 : offset + frame_size]
+    while offset + frame_size <= wal_size:
+        frame = _pread_exact(wal_fd, frame_size, offset)
+        if len(frame) < frame_size:
+            break
+        fhdr = frame[:24]
+        page = frame[24:]
         pgno, db_size, fs1, fs2, f_s0, f_s1 = struct.unpack(">6I", fhdr)
         if (fs1, fs2) != (salt1, salt2):
             break
@@ -225,7 +236,7 @@ def _read_wal_committed_pages(wal_path):
         s0, s1 = _wal_checksum(page, s0, s1, big_endian)
         if (s0, s1) != (f_s0, f_s1):
             break
-        pending[pgno] = page
+        pending[pgno] = offset + 24
         if db_size != 0:
             committed.update(pending)
             pending.clear()
@@ -234,6 +245,231 @@ def _read_wal_committed_pages(wal_path):
                 del committed[stale_pgno]
         offset += frame_size
     return page_size, committed, committed_db_size
+
+def _read_varint(buf, pos):
+    val = 0
+    for _ in range(8):
+        if pos >= len(buf):
+            raise ValueError("truncated SQLite varint")
+        b = buf[pos]
+        pos += 1
+        val = (val << 7) | (b & 0x7F)
+        if (b & 0x80) == 0:
+            return val, pos
+    if pos >= len(buf):
+        raise ValueError("truncated 9-byte SQLite varint")
+    b = buf[pos]
+    pos += 1
+    return (val << 8) | b, pos
+
+def _decode_record(payload, encoding):
+    hdr_len, pos = _read_varint(payload, 0)
+    if hdr_len > len(payload) or hdr_len < pos:
+        raise ValueError("invalid SQLite record header")
+    stypes = []
+    while pos < hdr_len:
+        st, pos = _read_varint(payload, pos)
+        stypes.append(st)
+    bpos = hdr_len
+    vals = []
+    for st in stypes:
+        if st == 0:
+            vals.append(None)
+        elif st == 1:
+            vals.append(struct.unpack(">b", payload[bpos : bpos + 1])[0])
+            bpos += 1
+        elif st == 2:
+            vals.append(struct.unpack(">h", payload[bpos : bpos + 2])[0])
+            bpos += 2
+        elif st == 3:
+            vals.append(int.from_bytes(payload[bpos : bpos + 3], "big", signed=True))
+            bpos += 3
+        elif st == 4:
+            vals.append(struct.unpack(">i", payload[bpos : bpos + 4])[0])
+            bpos += 4
+        elif st == 5:
+            vals.append(int.from_bytes(payload[bpos : bpos + 6], "big", signed=True))
+            bpos += 6
+        elif st == 6:
+            vals.append(struct.unpack(">q", payload[bpos : bpos + 8])[0])
+            bpos += 8
+        elif st == 7:
+            vals.append(struct.unpack(">d", payload[bpos : bpos + 8])[0])
+            bpos += 8
+        elif st == 8:
+            vals.append(0)
+        elif st == 9:
+            vals.append(1)
+        elif st >= 12 and (st % 2 == 0):
+            n = (st - 12) // 2
+            vals.append(payload[bpos : bpos + n])
+            bpos += n
+        elif st >= 13 and (st % 2 == 1):
+            n = (st - 13) // 2
+            vals.append(payload[bpos : bpos + n].decode(encoding))
+            bpos += n
+        else:
+            raise ValueError(f"unsupported SQLite serial type {st}")
+    return vals
+
+def _parse_settings_col_indices(sql_text):
+    if not isinstance(sql_text, str):
+        return 0, 1
+    m = re.search(r"\\((.*)\\)", sql_text, re.DOTALL)
+    if not m:
+        return 0, 1
+    cols = []
+    depth = 0
+    cur = []
+    for ch in m.group(1):
+        if ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            cols.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        cols.append("".join(cur).strip())
+    names = []
+    for col in cols:
+        first = col.split(None, 1)[0].strip('"`[]').lower() if col else ""
+        if first in ("constraint", "primary", "unique", "check", "foreign"):
+            continue
+        names.append(first)
+    if "section" in names and "value" in names:
+        return names.index("section"), names.index("value")
+    return 0, 1
+
+def _read_station_id_wal_overlay(db_fd, wal_fd, page_size, committed, committed_db_size):
+    def read_page(pgno):
+        if pgno < 1 or (committed_db_size > 0 and pgno > committed_db_size):
+            raise ValueError(f"SQLite page {pgno} out of bounds")
+        wal_off = committed.get(pgno)
+        if wal_off is not None:
+            data = _pread_exact(wal_fd, page_size, wal_off)
+        else:
+            data = _pread_exact(db_fd, page_size, (pgno - 1) * page_size)
+        if len(data) != page_size:
+            raise ValueError(f"short read for SQLite page {pgno}")
+        return data
+
+    page1 = read_page(1)
+    if len(page1) < 100 or page1[:16] != b"SQLite format 3\\x00":
+        raise ValueError("not a valid SQLite database header")
+    raw_ps = struct.unpack(">H", page1[16:18])[0]
+    db_ps = 65536 if raw_ps == 1 else raw_ps
+    if db_ps != page_size:
+        raise ValueError(f"WAL page size {page_size} disagrees with DB header {db_ps}")
+    usable = page_size - page1[20]
+    if usable < 480:
+        raise ValueError("invalid SQLite usable page size")
+    enc_code = struct.unpack(">I", page1[56:60])[0]
+    encoding = {1: "utf-8", 2: "utf-16-le", 3: "utf-16-be"}.get(enc_code, "utf-8")
+
+    def read_payload(page, pos, payload_len, max_local):
+        if payload_len <= max_local:
+            return page[pos : pos + payload_len]
+        min_local = ((usable - 12) * 32 // 255) - 23
+        k = min_local + ((payload_len - min_local) % (usable - 4))
+        local_len = k if k <= max_local else min_local
+        chunks = [page[pos : pos + local_len]]
+        ovf = struct.unpack(">I", page[pos + local_len : pos + local_len + 4])[0]
+        rem = payload_len - local_len
+        seen_ovf = set()
+        while rem > 0:
+            if ovf < 1 or ovf in seen_ovf:
+                raise ValueError("corrupt SQLite overflow page chain")
+            seen_ovf.add(ovf)
+            ovf_page = read_page(ovf)
+            next_ovf = struct.unpack(">I", ovf_page[:4])[0]
+            take = min(rem, usable - 4)
+            chunks.append(ovf_page[4 : 4 + take])
+            rem -= take
+            ovf = next_ovf
+        return b"".join(chunks)
+
+    def iter_btree_records(root_pgno):
+        stack = [root_pgno]
+        visited = set()
+        while stack:
+            pgno = stack.pop()
+            if pgno in visited:
+                raise ValueError("cycle in SQLite B-tree")
+            visited.add(pgno)
+            page = read_page(pgno)
+            hdr_off = 100 if pgno == 1 else 0
+            ptype = page[hdr_off]
+            cell_count = struct.unpack(">H", page[hdr_off + 3 : hdr_off + 5])[0]
+            if ptype == 0x05:
+                right_child = struct.unpack(">I", page[hdr_off + 8 : hdr_off + 12])[0]
+                ptrs_off = hdr_off + 12
+                children = []
+                for idx in range(cell_count):
+                    cptr = struct.unpack(">H", page[ptrs_off + 2 * idx : ptrs_off + 2 * idx + 2])[0]
+                    children.append(struct.unpack(">I", page[cptr : cptr + 4])[0])
+                stack.append(right_child)
+                for child in reversed(children):
+                    stack.append(child)
+            elif ptype == 0x0D:
+                ptrs_off = hdr_off + 8
+                for idx in range(cell_count):
+                    cptr = struct.unpack(">H", page[ptrs_off + 2 * idx : ptrs_off + 2 * idx + 2])[0]
+                    plen, pos = _read_varint(page, cptr)
+                    _rowid, pos = _read_varint(page, pos)
+                    yield _decode_record(read_payload(page, pos, plen, usable - 35), encoding)
+            elif ptype == 0x02:
+                right_child = struct.unpack(">I", page[hdr_off + 8 : hdr_off + 12])[0]
+                ptrs_off = hdr_off + 12
+                max_local = ((usable - 12) * 64 // 255) - 23
+                children = []
+                for idx in range(cell_count):
+                    cptr = struct.unpack(">H", page[ptrs_off + 2 * idx : ptrs_off + 2 * idx + 2])[0]
+                    children.append(struct.unpack(">I", page[cptr : cptr + 4])[0])
+                    plen, pos = _read_varint(page, cptr + 4)
+                    yield _decode_record(read_payload(page, pos, plen, max_local), encoding)
+                stack.append(right_child)
+                for child in reversed(children):
+                    stack.append(child)
+            elif ptype == 0x0A:
+                ptrs_off = hdr_off + 8
+                max_local = ((usable - 12) * 64 // 255) - 23
+                for idx in range(cell_count):
+                    cptr = struct.unpack(">H", page[ptrs_off + 2 * idx : ptrs_off + 2 * idx + 2])[0]
+                    plen, pos = _read_varint(page, cptr)
+                    yield _decode_record(read_payload(page, pos, plen, max_local), encoding)
+            else:
+                raise ValueError(f"unexpected SQLite B-tree page type 0x{ptype:02x}")
+
+    settings_root = None
+    settings_sql = None
+    for rec in iter_btree_records(1):
+        if len(rec) >= 4 and rec[0] == "table" and rec[1] == "settings":
+            settings_root = rec[3]
+            settings_sql = rec[4] if len(rec) >= 5 else None
+            break
+    if not isinstance(settings_root, int) or settings_root < 1:
+        return {"status": "absent"}
+    sec_idx, val_idx = _parse_settings_col_indices(settings_sql)
+    for rec in iter_btree_records(settings_root):
+        if len(rec) > max(sec_idx, val_idx) and rec[sec_idx] == "station":
+            raw_val = rec[val_idx]
+            if raw_val is None:
+                return {"status": "absent"}
+            doc = json.loads(raw_val)
+            if not isinstance(doc, dict):
+                raise ValueError("settings.station row is not a JSON object")
+            sid = doc.get("id")
+            if sid is None or (isinstance(sid, str) and not sid.strip()):
+                return {"status": "absent"}
+            if not isinstance(sid, str):
+                raise ValueError(f"settings.station.id must be a string, got {type(sid).__name__}")
+            return {"status": "found", "station_id": sid.strip()}
+    return {"status": "absent"}
 
 def _query_station_id(con):
     con.execute("PRAGMA query_only = ON")
@@ -255,30 +491,6 @@ def _query_station_id(con):
         raise ValueError(f"settings.station.id must be a string, got {type(sid).__name__}")
     return {"status": "found", "station_id": sid.strip()}
 
-def _open_merged_wal_connection(db_path, page_size, committed, committed_db_size):
-    fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw_db = fh.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    target_size = committed_db_size * page_size if committed_db_size > 0 else len(raw_db)
-    buf = bytearray(raw_db[:target_size])
-    if len(buf) < target_size:
-        buf.extend(b"\\x00" * (target_size - len(buf)))
-    for pgno, page_bytes in committed.items():
-        if 1 <= pgno <= committed_db_size:
-            start = (pgno - 1) * page_size
-            buf[start : start + page_size] = page_bytes
-    if len(buf) >= 100 and buf[:16] == b"SQLite format 3\\x00":
-        buf[18] = 1
-        buf[19] = 1
-    con = sqlite3.connect(":memory:")
-    con.deserialize(bytes(buf))
-    return con
-
 def _main():
     req = json.loads(sys.stdin.read())
     db_path = req["db_path"]
@@ -286,19 +498,37 @@ def _main():
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RuntimeError(f"database path is not a regular file: {db_path}")
     for attempt in range(2):
-        page_size, committed, committed_db_size = _read_wal_committed_pages(db_path + "-wal")
-        if committed and page_size is not None:
+        wal_fd = -1
+        db_fd = -1
+        try:
             try:
-                con = _open_merged_wal_connection(db_path, page_size, committed, committed_db_size)
-                try:
-                    print(json.dumps(_query_station_id(con)))
-                    return
-                finally:
-                    con.close()
-            except sqlite3.DatabaseError:
-                if attempt == 0:
-                    continue
-                raise
+                wal_fd = os.open(db_path + "-wal", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                wal_fd = -1
+            if wal_fd >= 0:
+                wst = os.fstat(wal_fd)
+                if not stat.S_ISREG(wst.st_mode):
+                    raise RuntimeError(f"database WAL path is not a regular file: {db_path}-wal")
+                page_size, committed, committed_db_size = _scan_wal_committed_offsets(
+                    wal_fd, wst.st_size
+                )
+                if committed and page_size is not None:
+                    db_fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        res = _read_station_id_wal_overlay(
+                            db_fd, wal_fd, page_size, committed, committed_db_size
+                        )
+                        print(json.dumps(res))
+                        return
+                    except ValueError:
+                        if attempt == 0:
+                            continue
+                        raise
+        finally:
+            if db_fd >= 0:
+                os.close(db_fd)
+            if wal_fd >= 0:
+                os.close(wal_fd)
         if st.st_size == 0:
             print(json.dumps({"status": "absent"}))
             return
@@ -2695,39 +2925,54 @@ def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[st
     }
 
 
-def _read_wal_committed_pages(wal_path: Path) -> tuple[int | None, dict[int, bytes], int]:
-    """Scan committed SQLite WAL frames without creating ``-shm``."""
-    try:
-        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    """Read up to ``size`` bytes at ``offset`` via ``os.pread`` without moving the fd offset."""
+    chunks: list[bytes] = []
+    rem = size
+    pos = offset
+    while rem > 0:
+        chunk = os.pread(fd, rem, pos)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        rem -= len(chunk)
+        pos += len(chunk)
+    return b"".join(chunks)
+
+
+def _scan_wal_committed_offsets(
+    wal_fd: int, wal_size: int
+) -> tuple[int | None, dict[int, int], int]:
+    """Stream SQLite WAL frames in O(1) memory, returning ``(page_size, offsets, db_size)``."""
+    if wal_size < 32:
         return None, {}, 0
-    try:
-        wst = os.fstat(fd)
-        if not stat.S_ISREG(wst.st_mode):
-            raise OSError(f"database WAL path is not a regular file: {wal_path}")
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            wal = fh.read()
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    if len(wal) < 32:
+    hdr = _pread_exact(wal_fd, 32, 0)
+    if len(hdr) < 32:
         return None, {}, 0
-    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", wal[:32])
-    if magic not in (0x377F0682, 0x377F0683) or fmt_ver != 3007000 or page_size < 512:
+    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", hdr)
+    if (
+        magic not in (0x377F0682, 0x377F0683)
+        or fmt_ver != 3007000
+        or page_size < 512
+        or page_size > 65536
+        or (page_size & (page_size - 1)) != 0
+    ):
         return None, {}, 0
     big_endian = magic == 0x377F0683
-    s0, s1 = _wal_checksum(wal[:24], 0, 0, big_endian)
+    s0, s1 = _wal_checksum(hdr[:24], 0, 0, big_endian)
     if (s0, s1) != (hdr_s0, hdr_s1):
         return None, {}, 0
     frame_size = 24 + page_size
     offset = 32
-    committed: dict[int, bytes] = {}
-    pending: dict[int, bytes] = {}
+    committed: dict[int, int] = {}
+    pending: dict[int, int] = {}
     committed_db_size = 0
-    while offset + frame_size <= len(wal):
-        fhdr = wal[offset : offset + 24]
-        page = wal[offset + 24 : offset + frame_size]
+    while offset + frame_size <= wal_size:
+        frame = _pread_exact(wal_fd, frame_size, offset)
+        if len(frame) < frame_size:
+            break
+        fhdr = frame[:24]
+        page = frame[24:]
         pgno, db_size, fs1, fs2, f_s0, f_s1 = struct.unpack(">6I", fhdr)
         if (fs1, fs2) != (salt1, salt2):
             break
@@ -2735,7 +2980,7 @@ def _read_wal_committed_pages(wal_path: Path) -> tuple[int | None, dict[int, byt
         s0, s1 = _wal_checksum(page, s0, s1, big_endian)
         if (s0, s1) != (f_s0, f_s1):
             break
-        pending[pgno] = page
+        pending[pgno] = offset + 24
         if db_size != 0:
             committed.update(pending)
             pending.clear()
@@ -2744,6 +2989,248 @@ def _read_wal_committed_pages(wal_path: Path) -> tuple[int | None, dict[int, byt
                 del committed[stale_pgno]
         offset += frame_size
     return page_size, committed, committed_db_size
+
+
+def _read_sqlite_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    """Decode one SQLite 1..9 byte big-endian varint starting at ``pos``."""
+    val = 0
+    for _ in range(8):
+        if pos >= len(buf):
+            raise ValueError("truncated SQLite varint")
+        b = buf[pos]
+        pos += 1
+        val = (val << 7) | (b & 0x7F)
+        if (b & 0x80) == 0:
+            return val, pos
+    if pos >= len(buf):
+        raise ValueError("truncated 9-byte SQLite varint")
+    b = buf[pos]
+    pos += 1
+    return (val << 8) | b, pos
+
+
+def _decode_sqlite_record(payload: bytes, encoding: str) -> list[Any]:
+    """Decode one SQLite record payload into Python column values."""
+    hdr_len, pos = _read_sqlite_varint(payload, 0)
+    if hdr_len > len(payload) or hdr_len < pos:
+        raise ValueError("invalid SQLite record header")
+    stypes: list[int] = []
+    while pos < hdr_len:
+        st, pos = _read_sqlite_varint(payload, pos)
+        stypes.append(st)
+    bpos = hdr_len
+    vals: list[Any] = []
+    for st in stypes:
+        if st == 0:
+            vals.append(None)
+        elif st == 1:
+            vals.append(struct.unpack(">b", payload[bpos : bpos + 1])[0])
+            bpos += 1
+        elif st == 2:
+            vals.append(struct.unpack(">h", payload[bpos : bpos + 2])[0])
+            bpos += 2
+        elif st == 3:
+            vals.append(int.from_bytes(payload[bpos : bpos + 3], "big", signed=True))
+            bpos += 3
+        elif st == 4:
+            vals.append(struct.unpack(">i", payload[bpos : bpos + 4])[0])
+            bpos += 4
+        elif st == 5:
+            vals.append(int.from_bytes(payload[bpos : bpos + 6], "big", signed=True))
+            bpos += 6
+        elif st == 6:
+            vals.append(struct.unpack(">q", payload[bpos : bpos + 8])[0])
+            bpos += 8
+        elif st == 7:
+            vals.append(struct.unpack(">d", payload[bpos : bpos + 8])[0])
+            bpos += 8
+        elif st == 8:
+            vals.append(0)
+        elif st == 9:
+            vals.append(1)
+        elif st >= 12 and (st % 2 == 0):
+            n = (st - 12) // 2
+            vals.append(payload[bpos : bpos + n])
+            bpos += n
+        elif st >= 13 and (st % 2 == 1):
+            n = (st - 13) // 2
+            vals.append(payload[bpos : bpos + n].decode(encoding))
+            bpos += n
+        else:
+            raise ValueError(f"unsupported SQLite serial type {st}")
+    return vals
+
+
+def _parse_settings_col_indices(sql_text: Any) -> tuple[int, int]:
+    """Extract ``(section_idx, value_idx)`` from ``CREATE TABLE settings (...)`` DDL."""
+    if not isinstance(sql_text, str):
+        return 0, 1
+    m = re.search(r"\((.*)\)", sql_text, re.DOTALL)
+    if not m:
+        return 0, 1
+    cols: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for ch in m.group(1):
+        if ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            cols.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        cols.append("".join(cur).strip())
+    names: list[str] = []
+    for col in cols:
+        first = col.split(None, 1)[0].strip('"`[]').lower() if col else ""
+        if first in ("constraint", "primary", "unique", "check", "foreign"):
+            continue
+        names.append(first)
+    if "section" in names and "value" in names:
+        return names.index("section"), names.index("value")
+    return 0, 1
+
+
+def _read_station_id_wal_overlay(
+    db_fd: int,
+    wal_fd: int,
+    page_size: int,
+    committed: dict[int, int],
+    committed_db_size: int,
+) -> tuple[str | None, str | None]:
+    """Read ``settings.station.id`` by resolving only needed B-tree pages over ``db_fd`` + WAL."""
+
+    def read_page(pgno: int) -> bytes:
+        if pgno < 1 or (committed_db_size > 0 and pgno > committed_db_size):
+            raise ValueError(f"SQLite page {pgno} out of bounds")
+        wal_off = committed.get(pgno)
+        if wal_off is not None:
+            data = _pread_exact(wal_fd, page_size, wal_off)
+        else:
+            data = _pread_exact(db_fd, page_size, (pgno - 1) * page_size)
+        if len(data) != page_size:
+            raise ValueError(f"short read for SQLite page {pgno}")
+        return data
+
+    page1 = read_page(1)
+    if len(page1) < 100 or page1[:16] != b"SQLite format 3\x00":
+        raise ValueError("not a valid SQLite database header")
+    raw_ps = struct.unpack(">H", page1[16:18])[0]
+    db_ps = 65536 if raw_ps == 1 else raw_ps
+    if db_ps != page_size:
+        raise ValueError(f"WAL page size {page_size} disagrees with DB header {db_ps}")
+    usable = page_size - page1[20]
+    if usable < 480:
+        raise ValueError("invalid SQLite usable page size")
+    enc_code = struct.unpack(">I", page1[56:60])[0]
+    encoding = {1: "utf-8", 2: "utf-16-le", 3: "utf-16-be"}.get(enc_code, "utf-8")
+
+    def read_payload(page: bytes, pos: int, payload_len: int, max_local: int) -> bytes:
+        if payload_len <= max_local:
+            return page[pos : pos + payload_len]
+        min_local = ((usable - 12) * 32 // 255) - 23
+        k = min_local + ((payload_len - min_local) % (usable - 4))
+        local_len = k if k <= max_local else min_local
+        chunks = [page[pos : pos + local_len]]
+        ovf = struct.unpack(">I", page[pos + local_len : pos + local_len + 4])[0]
+        rem = payload_len - local_len
+        seen_ovf: set[int] = set()
+        while rem > 0:
+            if ovf < 1 or ovf in seen_ovf:
+                raise ValueError("corrupt SQLite overflow page chain")
+            seen_ovf.add(ovf)
+            ovf_page = read_page(ovf)
+            next_ovf = struct.unpack(">I", ovf_page[:4])[0]
+            take = min(rem, usable - 4)
+            chunks.append(ovf_page[4 : 4 + take])
+            rem -= take
+            ovf = next_ovf
+        return b"".join(chunks)
+
+    def iter_btree_records(root_pgno: int) -> Any:
+        stack = [root_pgno]
+        visited: set[int] = set()
+        while stack:
+            pgno = stack.pop()
+            if pgno in visited:
+                raise ValueError("cycle in SQLite B-tree")
+            visited.add(pgno)
+            page = read_page(pgno)
+            hdr_off = 100 if pgno == 1 else 0
+            ptype = page[hdr_off]
+            cell_count = struct.unpack(">H", page[hdr_off + 3 : hdr_off + 5])[0]
+            if ptype == 0x05:
+                right_child = struct.unpack(">I", page[hdr_off + 8 : hdr_off + 12])[0]
+                ptrs_off = hdr_off + 12
+                children: list[int] = []
+                for idx in range(cell_count):
+                    cptr = struct.unpack(">H", page[ptrs_off + 2 * idx : ptrs_off + 2 * idx + 2])[0]
+                    children.append(struct.unpack(">I", page[cptr : cptr + 4])[0])
+                stack.append(right_child)
+                for child in reversed(children):
+                    stack.append(child)
+            elif ptype == 0x0D:
+                ptrs_off = hdr_off + 8
+                for idx in range(cell_count):
+                    cptr = struct.unpack(">H", page[ptrs_off + 2 * idx : ptrs_off + 2 * idx + 2])[0]
+                    plen, pos = _read_sqlite_varint(page, cptr)
+                    _rowid, pos = _read_sqlite_varint(page, pos)
+                    yield _decode_sqlite_record(
+                        read_payload(page, pos, plen, usable - 35), encoding
+                    )
+            elif ptype == 0x02:
+                right_child = struct.unpack(">I", page[hdr_off + 8 : hdr_off + 12])[0]
+                ptrs_off = hdr_off + 12
+                max_local = ((usable - 12) * 64 // 255) - 23
+                idx_children: list[int] = []
+                for idx in range(cell_count):
+                    cptr = struct.unpack(">H", page[ptrs_off + 2 * idx : ptrs_off + 2 * idx + 2])[0]
+                    idx_children.append(struct.unpack(">I", page[cptr : cptr + 4])[0])
+                    plen, pos = _read_sqlite_varint(page, cptr + 4)
+                    yield _decode_sqlite_record(read_payload(page, pos, plen, max_local), encoding)
+                stack.append(right_child)
+                for child in reversed(idx_children):
+                    stack.append(child)
+            elif ptype == 0x0A:
+                ptrs_off = hdr_off + 8
+                max_local = ((usable - 12) * 64 // 255) - 23
+                for idx in range(cell_count):
+                    cptr = struct.unpack(">H", page[ptrs_off + 2 * idx : ptrs_off + 2 * idx + 2])[0]
+                    plen, pos = _read_sqlite_varint(page, cptr)
+                    yield _decode_sqlite_record(read_payload(page, pos, plen, max_local), encoding)
+            else:
+                raise ValueError(f"unexpected SQLite B-tree page type 0x{ptype:02x}")
+
+    settings_root: Any = None
+    settings_sql: Any = None
+    for rec in iter_btree_records(1):
+        if len(rec) >= 4 and rec[0] == "table" and rec[1] == "settings":
+            settings_root = rec[3]
+            settings_sql = rec[4] if len(rec) >= 5 else None
+            break
+    if not isinstance(settings_root, int) or settings_root < 1:
+        return None, None
+    sec_idx, val_idx = _parse_settings_col_indices(settings_sql)
+    for rec in iter_btree_records(settings_root):
+        if len(rec) > max(sec_idx, val_idx) and rec[sec_idx] == "station":
+            raw_val = rec[val_idx]
+            if raw_val is None:
+                return None, None
+            doc = json.loads(raw_val)
+            if not isinstance(doc, dict):
+                return None, "settings.station row is not a JSON object"
+            sid = doc.get("id")
+            if sid is None or (isinstance(sid, str) and not sid.strip()):
+                return None, None
+            if not isinstance(sid, str):
+                return repr(sid), f"settings.station.id must be a string, got {type(sid).__name__}"
+            return sid.strip(), None
+    return None, None
 
 
 def _query_station_id_from_conn(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
@@ -2827,43 +3314,38 @@ def _read_sqlite_station_id_ro(db_path: Path) -> tuple[str | None, str | None, s
         wal_path = Path(f"{db_path}-wal")
         try:
             for attempt in range(2):
-                page_size, committed, committed_db_size = _read_wal_committed_pages(wal_path)
-                if committed and page_size is not None:
+                wal_fd = -1
+                db_fd = -1
+                try:
                     try:
-                        fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-                        try:
-                            with os.fdopen(fd, "rb") as fh:
-                                fd = -1
-                                raw_db = fh.read()
-                        finally:
-                            if fd >= 0:
-                                os.close(fd)
-                        target_size = (
-                            committed_db_size * page_size if committed_db_size > 0 else len(raw_db)
+                        wal_fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    except FileNotFoundError:
+                        wal_fd = -1
+                    if wal_fd >= 0:
+                        wst = os.fstat(wal_fd)
+                        if not stat.S_ISREG(wst.st_mode):
+                            raise OSError(f"database WAL path is not a regular file: {wal_path}")
+                        page_size, committed, committed_db_size = _scan_wal_committed_offsets(
+                            wal_fd, wst.st_size
                         )
-                        buf = bytearray(raw_db[:target_size])
-                        if len(buf) < target_size:
-                            buf.extend(b"\x00" * (target_size - len(buf)))
-                        for pgno, page_bytes in committed.items():
-                            if 1 <= pgno <= committed_db_size:
-                                start = (pgno - 1) * page_size
-                                buf[start : start + page_size] = page_bytes
-                        if len(buf) >= 100 and buf[:16] == b"SQLite format 3\x00":
-                            buf[18] = 1
-                            buf[19] = 1
-                        conn = sqlite3.connect(":memory:")
-                        try:
-                            conn.deserialize(bytes(buf))
-                            raw_sid, q_err = _query_station_id_from_conn(conn)
-                        finally:
-                            conn.close()
-                        if q_err is not None:
-                            return raw_sid, db_user, q_err
-                        break
-                    except sqlite3.DatabaseError:
-                        if attempt == 0:
-                            continue
-                        raise
+                        if committed and page_size is not None:
+                            db_fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                            try:
+                                raw_sid, q_err = _read_station_id_wal_overlay(
+                                    db_fd, wal_fd, page_size, committed, committed_db_size
+                                )
+                            except ValueError:
+                                if attempt == 0:
+                                    continue
+                                raise
+                            if q_err is not None:
+                                return raw_sid, db_user, q_err
+                            break
+                finally:
+                    if db_fd >= 0:
+                        os.close(db_fd)
+                    if wal_fd >= 0:
+                        os.close(wal_fd)
                 if st.st_size == 0:
                     return None, db_user, None
                 uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro&immutable=1"
