@@ -7,7 +7,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NoReturn
 
 import structlog
 from fastapi import APIRouter, Request, Response
@@ -213,6 +213,47 @@ async def _read_capped(request: Request, limit: int) -> bytes:
     return bytes(body)
 
 
+def _reject_unsupported_protocol_version(version: int, supported: frozenset[int]) -> NoReturn:
+    """Log and reject a report whose protocol major version is outside ``supported``."""
+    supported_sorted = sorted(supported)
+    supported_text = ", ".join(str(v) for v in supported_sorted)
+    logger.warning(
+        "fleet.report_unsupported_protocol_version",
+        protocol_version=version,
+        supported=supported_sorted,
+    )
+    raise ApiError(
+        422,
+        "validation_failed",
+        f"Report protocol_version {version} is not supported; "
+        f"this server accepts: {supported_text}.",
+        errors=[
+            ProblemFieldError(
+                pointer="/protocol_version",
+                code="not_supported",
+                detail=(
+                    f"protocol_version {version} is not supported (supported: {supported_text})."
+                ),
+            )
+        ],
+    )
+
+
+def _extract_raw_protocol_version(raw: Any) -> int | None:
+    """Return an integer protocol version from raw JSON (int, integer float, or digit string)."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+        return int(raw)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isdigit():
+            return int(stripped)
+    return None
+
+
 def parse_report(
     body: bytes,
     *,
@@ -247,30 +288,9 @@ def parse_report(
         raise ApiError(422, "validation_failed", "The body is not a JSON object.")
 
     supported = supported_fleet_protocol_versions(current_protocol_version)
-    raw_version = document.get("protocol_version", 1)
-    if (
-        isinstance(raw_version, int)
-        and not isinstance(raw_version, bool)
-        and raw_version >= 1
-        and raw_version not in supported
-    ):
-        supported_text = ", ".join(str(v) for v in sorted(supported))
-        raise ApiError(
-            422,
-            "validation_failed",
-            f"Report protocol_version {raw_version} is not supported; "
-            f"this server accepts: {supported_text}.",
-            errors=[
-                ProblemFieldError(
-                    pointer="/protocol_version",
-                    code="not_supported",
-                    detail=(
-                        f"protocol_version {raw_version} is not supported "
-                        f"(supported: {supported_text})."
-                    ),
-                )
-            ],
-        )
+    raw_version = _extract_raw_protocol_version(document.get("protocol_version", 1))
+    if raw_version is not None and raw_version >= 1 and raw_version not in supported:
+        _reject_unsupported_protocol_version(raw_version, supported)
 
     try:
         report = StationReport.model_validate(document)
@@ -281,6 +301,8 @@ def parse_report(
         raise ApiError(
             422, "validation_failed", "The report is invalid.", errors=field_errors(errors)
         ) from exc
+    if report.protocol_version not in supported:
+        _reject_unsupported_protocol_version(report.protocol_version, supported)
     if (reason := unstorable(report.model_dump())) is not None:
         raise ApiError(422, "validation_failed", reason)
     return report, document
