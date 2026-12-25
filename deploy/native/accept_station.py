@@ -2898,7 +2898,7 @@ def _check_station_id(*, root: Path, data_root_dir: Path) -> dict[str, Any]:
             raw_sid = station_id_path.read_text(encoding="utf-8").strip()
             if raw_sid:
                 file_id = str(uuid.UUID(raw_sid))
-        except OSError, UnicodeDecodeError, ValueError:
+        except (OSError, UnicodeDecodeError, ValueError) as _exc:
             file_id = None
 
     db_id: str | None = None
