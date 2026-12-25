@@ -1178,7 +1178,7 @@ microphone_profile: null
         above_debug_events = {
             entry.get("event") for entry in captured if entry.get("log_level") != "debug"
         }
-        assert above_debug_events == {"seeder.no_defaults_file", "seeder.config.inserted"}
+        assert above_debug_events == {"seeder.config.inserted"}
 
     async def test_symlink_seed_refused_with_single_warning_and_defaults(
         self, tmp_path: Path
@@ -1203,11 +1203,7 @@ microphone_profile: null
 
         added = {call[0][0].section: call[0][0].value for call in session.add.call_args_list}
         assert added["station"]["name"] == "Test Station"
-        warnings = [
-            e
-            for e in captured
-            if e.get("log_level") == "warning" and e.get("event") != "seeder.no_defaults_file"
-        ]
+        warnings = [e for e in captured if e.get("log_level") == "warning"]
         assert len(warnings) == 1
         assert warnings[0].get("event") == "seeder.config.invalid_station_seed"
         assert "From Symlink" not in repr(captured)
@@ -1234,11 +1230,7 @@ microphone_profile: null
 
         added = {call[0][0].section: call[0][0].value for call in session.add.call_args_list}
         assert added["station"]["name"] == "Test Station"
-        warnings = [
-            e
-            for e in captured
-            if e.get("log_level") == "warning" and e.get("event") != "seeder.no_defaults_file"
-        ]
+        warnings = [e for e in captured if e.get("log_level") == "warning"]
         assert len(warnings) == 1
         assert warnings[0].get("event") == "seeder.config.invalid_station_seed"
 
@@ -1334,11 +1326,7 @@ microphone_profile: null
         assert added["station"]["longitude"] is None
         assert added["station"]["timezone"] is None
 
-        warnings = [
-            e
-            for e in captured
-            if e.get("log_level") == "warning" and e.get("event") != "seeder.no_defaults_file"
-        ]
+        warnings = [e for e in captured if e.get("log_level") == "warning"]
         assert len(warnings) == 1
         assert warnings[0].get("event") == "seeder.config.invalid_station_seed"
         if expected_field is not None:
@@ -1444,3 +1432,64 @@ microphone_profile: null
         }
         assert added2["station"]["name"] == "Seed Name"
         assert added2["station"]["latitude"] == 53.5
+
+    @pytest.mark.parametrize(
+        ("override_content", "expect_warning"),
+        [
+            (None, False),
+            ("# Developer overrides template\n# station:\n#   name: Dev\n", False),
+            (": [broken: yaml\n", True),
+            ("recording:\n", True),
+            ("just-a-scalar\n", True),
+        ],
+    )
+    async def test_run_all_seeders_optional_override_never_warns_absent_or_aborts_on_fault(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        override_content: str | None,
+        expect_warning: bool,
+    ) -> None:
+        """F1: absent/commented defaults.override.yml is quiet; bad override warns and seeds."""
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "profiles").mkdir()
+        real_defaults = Path(__file__).resolve().parents[4] / "config" / "defaults.yml"
+        (cfg_dir / "defaults.yml").write_text(
+            real_defaults.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        if override_content is not None:
+            (cfg_dir / "defaults.override.yml").write_text(override_content, encoding="utf-8")
+
+        monkeypatch.setenv("SILVASONIC_CONFIG_DIR", str(cfg_dir))
+        monkeypatch.setenv("SILVASONIC_STATION_SEED_PATH", str(tmp_path / "absent-seed.yml"))
+        for var in (
+            "SILVASONIC_CLOUD_REMOTE_TYPE",
+            "SILVASONIC_CLOUD_REMOTE_URL",
+            "SILVASONIC_CLOUD_REMOTE_USER",
+            "SILVASONIC_CLOUD_REMOTE_PASS",
+            "SILVASONIC_ARCHIVE_BUDGET_BYTES",
+            "SILVASONIC_ARCHIVE_BUDGET_START",
+            "SILVASONIC_ARCHIVE_BUDGET_END",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        factory, sessions = TestRunAllSeeders._make_session_factory()
+        with structlog.testing.capture_logs() as captured:
+            failed = await run_all_seeders(factory)
+
+        assert failed == []
+        added_sections = {
+            call.args[0].section
+            for call in sessions[0].add.call_args_list
+            if hasattr(call.args[0], "section")
+        }
+        assert added_sections == {"station", "recording", "storage", "sync", "birdnet", "bats"}
+
+        above_info = [e for e in captured if e.get("log_level") in ("warning", "error", "critical")]
+        if expect_warning:
+            assert len(above_info) == 1
+            assert above_info[0].get("log_level") == "warning"
+            assert above_info[0].get("event") == "seeder.config.invalid_override"
+        else:
+            assert above_info == []
