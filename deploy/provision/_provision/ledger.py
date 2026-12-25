@@ -759,6 +759,7 @@ class StationReservation:
     station_id: str
     is_retry: bool
     prior_token_ids: tuple[str, ...]
+    prior_medium_serial: str | None = None
 
 
 def reserve_station_for_write(
@@ -827,10 +828,12 @@ def reserve_station_for_write(
                 prior_ids = tuple(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
+                prior_serial = last.medium.serial if last.medium is not None else None
                 station_id = last.station_id
                 is_retry = True
             else:
                 prior_ids = ()
+                prior_serial = None
                 claim_entry = claims.get(name)
                 claimed_sid = (
                     claim_entry.get("station_id")
@@ -851,6 +854,7 @@ def reserve_station_for_write(
                 station_id=station_id,
                 is_retry=is_retry,
                 prior_token_ids=prior_ids,
+                prior_medium_serial=prior_serial,
             )
 
         # Auto-pick mode: first resume any interrupted (dead-PID) `started` station in this batch,
@@ -866,6 +870,9 @@ def reserve_station_for_write(
                 prior_ids = tuple(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
+                prior_serial = (
+                    st_events[-1].medium.serial if st_events[-1].medium is not None else None
+                )
                 station_id = st_events[-1].station_id
                 _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
                 return StationReservation(
@@ -874,6 +881,7 @@ def reserve_station_for_write(
                     station_id=station_id,
                     is_retry=True,
                     prior_token_ids=prior_ids,
+                    prior_medium_serial=prior_serial,
                 )
             if not st_events and host.lower() not in host_owner:
                 claim_entry = claims.get(name)

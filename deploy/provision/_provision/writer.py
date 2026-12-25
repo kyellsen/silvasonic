@@ -265,6 +265,7 @@ def _build_confirmation_prompt(
     needs_size_model_override: bool,
     needs_wipe_serial: bool,
     station_probe_deferred: bool = False,
+    prior_medium_warning: str | None = None,
 ) -> str:
     lines = [
         f"Target disk: {disk.describe()}",
@@ -274,6 +275,8 @@ def _build_confirmation_prompt(
     ]
     if figures is not None:
         lines.append(disks.format_size_figures_table(figures))
+    if prior_medium_warning is not None:
+        lines.append(prior_medium_warning)
     if station_probe_deferred:
         lines.append(
             f"Note: cannot inspect {disk.path} for existing station data as operator "
@@ -451,6 +454,22 @@ def write_station(
         if disks.RULE_MIN_SIZE not in _skip_checks_for_tests:
             figures = disks.compute_size_figures(disk.size_bytes)
 
+        # Warn if retrying a `started` station onto a different medium serial (L1, ADR §2.3).
+        prior_medium_warning: str | None = None
+        if (
+            reservation.is_retry
+            and reservation.prior_medium_serial
+            and disk.serial.strip()
+            and reservation.prior_medium_serial.strip() != disk.serial.strip()
+        ):
+            prior_medium_warning = (
+                f"Warning: an interrupted write for station {station_spec.name!r} targeted "
+                f"medium serial {reservation.prior_medium_serial!r}, whereas this disk has "
+                f"serial {disk.serial.strip()!r}. Ensure the earlier medium is wiped or "
+                "destroyed so two media never share one station identity."
+            )
+            emit(prior_medium_warning)
+
         # 4. Print disk, station, and real §2.4 figures and ask ONCE (R8).
         prompt = _build_confirmation_prompt(
             disk,
@@ -463,6 +482,7 @@ def write_station(
             needs_size_model_override=needs_size_model,
             needs_wipe_serial=needs_wipe_serial,
             station_probe_deferred=station_probe_deferred,
+            prior_medium_warning=prior_medium_warning,
         )
         answer = ask(prompt).strip()
 
@@ -565,6 +585,13 @@ def write_station(
                         "station registration; finishing medium without fleet.env or token "
                         "(token: pending)."
                     )
+            if token_status == "pending" and reservation.prior_token_ids:
+                prior_list = ", ".join(reservation.prior_token_ids)
+                emit(
+                    f"Warning: prior fleet token(s) ({prior_list}) from an interrupted run "
+                    "could not be revoked while the fleet administration server is unavailable; "
+                    "revoke them or run 'enrol' once the server is reachable."
+                )
 
         # 7. Step 1 (ledger): append `started` IMMEDIATELY after registration/token minting
         #    and BEFORE staging or touching the disk (H1 / R2 / N6).
