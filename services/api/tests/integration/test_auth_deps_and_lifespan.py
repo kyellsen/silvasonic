@@ -2123,3 +2123,53 @@ class TestResolvePrincipalClockInjection:
         finally:
             await reader.dispose()
             await writer.dispose()
+
+    async def test_denied_audit_row_uses_injected_utc_clock(self, tmp_path: Path) -> None:
+        """L5: ``_record_denied_audit`` stamps ``occurred_at`` from ``app.state.utc_clock``."""
+        db_path = tmp_path / "clock_denied.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            viewer = await _add_user(writers, username="clock-viewer", role="viewer")
+            fixed_now = datetime(2020, 1, 1, 12, 0, 0, tzinfo=UTC)
+            async with write(writers) as db:
+                _, raw_session = create_session(db, viewer, now=fixed_now)
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            app.state.utc_clock = lambda: fixed_now
+
+            @app.get("/api/v1/_test/clock-admin-only")
+            async def admin_only(
+                _principal: Principal = Depends(require_role("admin")),
+            ) -> dict[str, str]:
+                return {"ok": "true"}
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://station.local",
+            ) as client:
+                r = await client.get(
+                    "/api/v1/_test/clock-admin-only",
+                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+                )
+            assert r.status_code == 403, r.text
+
+            async with app.state.sessions() as db:
+                rows = (
+                    (
+                        await db.execute(
+                            select(AuditLog).where(AuditLog.action == AUDIT_ACTION_DENIED)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert len(rows) == 1
+            assert rows[0].occurred_at == fixed_now
+        finally:
+            await reader.dispose()
+            await writer.dispose()
