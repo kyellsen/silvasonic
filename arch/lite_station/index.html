@@ -1588,6 +1588,60 @@
 
               
             
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Central Applications
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Central Applications
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
               
                 
   
@@ -1638,10 +1692,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
         
           
-          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
             
   
   
@@ -1659,8 +1713,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_8">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1748,10 +1802,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
         
           
-          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
             
   
   
@@ -1769,8 +1823,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_9">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3398,10 +3452,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
         
           
-          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
             
   
   
@@ -3419,8 +3473,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_10">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4460,10 +4514,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_12" >
         
           
-          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_12" id="__nav_12_label" tabindex="0">
             
   
   
@@ -4481,8 +4535,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_11">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_12_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_12">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -5058,7 +5112,7 @@
 <h3 id="non-goals">Non-Goals<a class="headerlink" href="#non-goals" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>No ultrasonic / bat recording (384 kHz):</strong> Continuous 384 kHz capture produces 66.4 GB/day raw (~33–43 GB/day FLAC, 3.1–6.1 Mbit/s). Sustained uploads at that rate over single-antenna 2.4 GHz Wi-Fi without Ethernet or PoE are brittle outdoors, an SD ring buffer holds under two days, and saving ~€50 on the board is marginal next to a €100–220 ultrasonic microphone. Ultrasonic stations stay on the Raspberry Pi 5 (<a href="../../adr/0049-reference-hardware-media-and-platforms/">ADR-0049</a>).</li>
-<li><strong>No raw audio to the fleet server:</strong> The fleet server (<code>services/fleet</code>) remains a lightweight metadata and alerting service (<a href="../../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a>) and never receives audio streams or recordings.</li>
+<li><strong>No raw audio to the fleet server:</strong> The fleet server (<code>central/fleet</code>) remains a lightweight metadata and alerting service (<a href="../../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a>) and never receives audio streams or recordings.</li>
 <li><strong>No live-only streaming (RTSP without local buffer):</strong> Dropping local storage violates the Core Directive (Data Capture Integrity).</li>
 </ul>
 <hr />
@@ -5087,7 +5141,7 @@
 </tr>
 <tr>
 <td><code>fleet-agent</code> <em>(or hub-proxied reporting)</em></td>
-<td>Reports station health and upload backlog to <code>services/fleet</code> (exact mechanism TBD below)</td>
+<td>Reports station health and upload backlog to <code>central/fleet</code> (exact mechanism TBD below)</td>
 <td>Optional</td>
 </tr>
 <tr>
@@ -5148,7 +5202,7 @@
 <ol>
 <li><strong>Pi Zero 2 W bench trial:</strong> Measure memory usage (RSS + page cache), CPU load of FLAC encoding (levels 1–5 at 48 kHz), SD write latency, and 2.4 GHz Wi-Fi upload stability over ≥24 hours under native v0.13.0 systemd units.</li>
 <li><strong>Hub ingest contract:</strong> Define how a central Silvasonic Hub receives satellite segments (e.g., authenticated HTTP ingest or shared archive drop-zone) while preserving <code>station_id</code>, <code>microphone_id</code>, segment timestamps, and clock-sync provenance (<a href="../../adr/0033-unified-naming-and-global-identifiers/">ADR-0033</a>).</li>
-<li><strong>Health reporting without full API:</strong> Decide whether a Lite node runs a minimal status reporter directly to <code>services/fleet</code> (reading ADR-0041 status files instead of a full Station API process) or lets the Hub report satellite liveness.</li>
+<li><strong>Health reporting without full API:</strong> Decide whether a Lite node runs a minimal status reporter directly to <code>central/fleet</code> (reading ADR-0041 status files instead of a full Station API process) or lets the Hub report satellite liveness.</li>
 <li><strong>OS image &amp; rollout:</strong> Check whether the read-only A/B OS image of <a href="../../development/milestones/milestone_0_14_0/">v0.14.0</a> can ship one shared arm64 image for both Pi 5 and Pi Zero 2 W or needs a dedicated Zero 2 W image variant.</li>
 <li><strong>Controller footprint:</strong> Verify whether the native Controller (udev/profile matching without Podman) fits the 512 MB RAM budget or whether Lite nodes use static per-microphone configuration files written at provisioning time.</li>
 </ol>

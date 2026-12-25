@@ -1406,6 +1406,60 @@
 
               
             
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Central Applications
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Central Applications
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
               
                 
   
@@ -1456,10 +1510,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
         
           
-          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
             
   
   
@@ -1477,8 +1531,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_8">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1568,10 +1622,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" checked>
         
           
-          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
             
   
   
@@ -1589,8 +1643,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
-          <label class="md-nav__title" for="__nav_9">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_10">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3431,10 +3485,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
         
           
-          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
             
   
   
@@ -3452,8 +3506,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_10">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4493,10 +4547,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_12" >
         
           
-          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_12" id="__nav_12_label" tabindex="0">
             
   
   
@@ -4514,8 +4568,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_11">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_12_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_12">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -5179,7 +5233,7 @@
 <p>It talks to NetworkManager over D-Bus, not through <code>nmcli</code>. A command line is readable by every local user in <code>/proc</code>, so a password on it is a password shown to every process on the host.</p>
 <ul>
 <li><strong>It accepts nothing else.</strong> It refuses every operation on a profile that is not a Wi-Fi client profile: Ethernet, VPN, its own setup access point (§2.5). It refuses a change that would leave the station without any uplink, unless the request says so explicitly (§2.4).</li>
-<li><strong>One way in.</strong> It listens on a Unix socket owned by root and the station user's group. The socket is mounted into the <code>api</code> container only, and the helper checks the peer's user (<code>SO_PEERCRED</code>). The Controller, the workers and the Recorders have no path to it.</li>
+<li><strong>One way in.</strong> It listens on a Unix socket owned by root and the station user's group (<code>/run/silvasonic-network-helper/network-helper.sock</code>). Originally mounted into the <code>api</code> container only; under native systemd units (<a href="../0042-native-units-rust-first/">ADR-0042</a> §2.10), every other unit (including the Recorder, Controller, Processor, analysis workers, Fleet-Agent, database oneshots, memory-class, and Caddy) hides <code>/run/silvasonic-network-helper</code> via <code>InaccessiblePaths=-/run/silvasonic-network-helper</code>, while the helper checks the peer's user (<code>SO_PEERCRED</code>). The Controller, the workers and the Recorders have no path to it. Because non-root station services share system user <code>silvasonic</code>, this mount-namespace isolation guards against mistakes, not against hostile code running under the same user.</li>
 <li><strong>It is the one component that talks to NetworkManager.</strong> ADR-0038 has the Cloud-Sync-Worker read the connection type from NetworkManager over the system D-Bus. Once the helper exists, that read goes through the helper too, and no container needs the system bus.</li>
 <li><strong>It never touches recording.</strong> It starts, stops and restarts no container. It runs with a memory limit and a high <code>OOMScoreAdjust</code>, so it is the first thing the kernel would drop, not a Recorder.</li>
 <li><strong>Before v0.13.0</strong> it is one systemd system unit that the prototype playbook installs, as it installs <code>silvasonic.service</code> today. <strong>From v0.13.0</strong> it is part of the host component ADR-0042 describes. Its socket interface stays the same.</li>

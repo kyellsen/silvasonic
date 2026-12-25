@@ -1406,6 +1406,60 @@
 
               
             
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Central Applications
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Central Applications
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
               
                 
   
@@ -1456,10 +1510,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
         
           
-          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
             
   
   
@@ -1477,8 +1531,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_8">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1568,10 +1622,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" checked>
         
           
-          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
             
   
   
@@ -1589,8 +1643,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
-          <label class="md-nav__title" for="__nav_9">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_10">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3492,10 +3546,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
         
           
-          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
             
   
   
@@ -3513,8 +3567,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_10">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4554,10 +4608,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_12" >
         
           
-          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_12" id="__nav_12_label" tabindex="0">
             
   
   
@@ -4575,8 +4629,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_11">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_12_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_12">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -5339,7 +5393,7 @@
 <ul>
 <li><strong>Dedicated unprivileged user:</strong> Station services run as system user <code>silvasonic</code> (group <code>silvasonic</code>; supplementary group <code>audio</code> only on the Recorder and Controller; supplementary group <code>systemd-journal</code> only on the Station API so only the API can read <code>silvasonic-*</code> journals, while the Station API reaches the network helper socket via its primary group <code>silvasonic</code> and <code>SO_PEERCRED</code>).</li>
 <li><strong>No root code besides the installer and network helper (B-6, B-9):</strong> There is <strong>no</strong> root <code>reconcile</code> daemon, <strong>no</strong> <code>silvasonic-reconcile.path</code>, and <strong>no</strong> polkit rule. Only <code>silvasonic-network-helper.service</code> runs as <code>root</code> behind a group-restricted Unix socket in a separate root-owned top-level runtime directory (<code>/run/silvasonic-network-helper/network-helper.sock</code>, directory <code>root:silvasonic</code> <code>0750</code>, socket <code>0660</code>, <code>SO_PEERCRED</code>, <a href="../0048-network-setup-wifi/">ADR-0048</a>), alongside the station installer during upgrades and the distribution's <code>caddy</code> system package unit.</li>
-<li><strong>Hardening:</strong> Every service unit applies systemd sandboxing (<code>ProtectSystem=strict</code>, <code>ProtectHome=yes</code>, <code>NoNewPrivileges=yes</code>, <code>PrivateTmp=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectControlGroups=yes</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code> on every unit except <code>silvasonic-network-helper.service</code>, explicit <code>ReadWritePaths=</code> / <code>ReadOnlyPaths=</code>, <code>DevicePolicy=closed</code>, and <code>IPAddressDeny=any</code> on every unit that needs no network access).</li>
+<li><strong>Hardening:</strong> Every service unit applies systemd sandboxing (<code>ProtectSystem=strict</code>, <code>ProtectHome=yes</code>, <code>NoNewPrivileges=yes</code>, <code>PrivateTmp=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectControlGroups=yes</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code> on every unit except <code>silvasonic-network-helper.service</code> and <code>silvasonic-memory-class.service</code>, explicit <code>ReadWritePaths=</code> / <code>ReadOnlyPaths=</code>, <code>DevicePolicy=closed</code>, and <code>IPAddressDeny=any</code> on every unit that needs no network access).</li>
 <li><strong>Why system units:</strong> System units give the Recorder real kernel <code>OOMScoreAdjust=-999</code>, <code>CPUWeight=1000</code>, <code>IOWeight=1000</code>, and <code>Nice=-10</code> (impossible under rootless user units or rootless Podman), and <code>udev</code> activates system units directly on boot and USB hot-plug.</li>
 </ul>
 <h3 id="23-recorder-lifecycle-independent-of-the-control-plane-d-3-b-3-b-4-b-5-b-6">2.3 Recorder Lifecycle Independent of the Control Plane (D-3, B-3, B-4, B-5, B-6)<a class="headerlink" href="#23-recorder-lifecycle-independent-of-the-control-plane-d-3-b-3-b-4-b-5-b-6" title="Permanent link">&para;</a></h3>
@@ -5521,7 +5575,7 @@
 </tbody>
 </table>
 <h3 id="210-unit-layout-table-to-be">2.10 Unit Layout Table (TO-BE)<a class="headerlink" href="#210-unit-layout-table-to-be" title="Permanent link">&para;</a></h3>
-<p>All units run as systemd <strong>system units</strong>. Unit files themselves are authored in Stage 1 and Stage 2. Every service besides <code>caddy.service</code> and <code>silvasonic-network-helper.service</code> uses the common baseline hardening block (<code>NoNewPrivileges=yes</code>, <code>PrivateTmp=yes</code>, <code>ProtectSystem=strict</code>, <code>ProtectHome=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectControlGroups=yes</code>, <code>ProtectClock=yes</code>, <code>LockPersonality=yes</code>, <code>RestrictSUIDSGID=yes</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>, <code>MemoryDenyWriteExecute=yes</code> except where JIT/ONNX/Python ctypes requires <code>no</code>, <code>CapabilityBoundingSet=</code>). Only <code>silvasonic-network-helper.service</code> reaches <code>/run/dbus/system_bus_socket</code>; every other unit sets <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>. <strong><code>silvasonic-processor.service</code> is the single unit that fetches species portraits over the internet</strong> — no other unit (neither BirdNET nor Bats) reaches the internet for species portraits.</p>
+<p>All units run as systemd <strong>system units</strong>. Unit files themselves are authored in Stage 1 and Stage 2. Every service besides <code>caddy.service</code>, <code>silvasonic-memory-class.service</code>, and <code>silvasonic-network-helper.service</code> uses the common baseline hardening block (<code>NoNewPrivileges=yes</code>, <code>PrivateTmp=yes</code>, <code>ProtectSystem=strict</code>, <code>ProtectHome=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectControlGroups=yes</code>, <code>ProtectClock=yes</code>, <code>LockPersonality=yes</code>, <code>RestrictSUIDSGID=yes</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>, <code>MemoryDenyWriteExecute=yes</code> except where JIT/ONNX/Python ctypes requires <code>no</code>, <code>CapabilityBoundingSet=</code>). Only <code>silvasonic-network-helper.service</code> and <code>silvasonic-memory-class.service</code> reach <code>/run/dbus/system_bus_socket</code>; every other unit sets <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>. Only <code>silvasonic-api.service</code> and <code>silvasonic-network-helper.service</code> reach <code>/run/silvasonic-network-helper</code>; every other unit in the table below (including <code>silvasonic-recorder@.service</code>, <code>silvasonic-memory-class.service</code>, and the <code>caddy.service</code> drop-in) hides it with <code>InaccessiblePaths=-/run/silvasonic-network-helper</code> (the leading <code>-</code> ensures a missing directory never stops a unit, least of all the Recorder). Units with no database access (<code>silvasonic-recorder@.service</code>, <code>silvasonic-fleet-agent.service</code>, <code>silvasonic-network-helper.service</code>, <code>silvasonic-memory-class.service</code>, and the <code>caddy.service</code> drop-in) hide <code>-/var/lib/silvasonic/database</code>, and <code>silvasonic-fleet-agent.service</code> also hides <code>-/var/lib/silvasonic/recorder</code>, <code>-/var/lib/silvasonic/birdnet</code>, <code>-/var/lib/silvasonic/bats</code>, and <code>-/var/lib/silvasonic/config</code> with the same leading <code>-</code>; on hosts with a deviating <code>SILVASONIC_DATA_ROOT</code>, <code>deploy/native/install.py</code> adds the matching rewritten <code>InaccessiblePaths=-&lt;data_root&gt;/...</code> entries in <code>10-silvasonic-station.conf</code> so the same paths stay hidden there too. <strong>Threat-model boundary:</strong> because all non-root station services share system user <code>silvasonic</code> (UID 450), <code>ProtectSystem=strict</code>, <code>ReadWritePaths=</code>, and <code>InaccessiblePaths=</code> guard against <strong>mistakes and accidental cross-boundary access</strong>, not against hostile code running under the same user. <strong><code>silvasonic-processor.service</code> is the single unit that fetches species portraits over the internet</strong> — no other unit (neither BirdNET nor Bats) reaches the internet for species portraits.</p>
 <table>
 <thead>
 <tr>
@@ -5545,22 +5599,40 @@
 <td><strong>Reaches: none (target).</strong> Aggregates enabled Tier 1 units (<code>Wants=</code> API, Controller, Processor, optional Fleet-Agent/Network-Helper; service members declare <code>PartOf=silvasonic.target</code> so <code>systemctl restart/stop silvasonic.target</code> propagates to running daemons). Never includes or blocks Recorders.</td>
 </tr>
 <tr>
+<td><strong><code>silvasonic-memory-class.service</code></strong></td>
+<td><code>root:root</code></td>
+<td><code>Type=oneshot</code>, <code>RemainAfterExit=yes</code></td>
+<td><code>Wants=</code> / <code>After=</code> from <code>silvasonic-birdnet.service</code> and <code>silvasonic-bats.service</code>; <code>ConditionMemory=&gt;4096M</code>; <code>Before=silvasonic-birdnet.service silvasonic-bats.service</code> (no <code>[Install]</code>, <a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.7</a>)</td>
+<td><strong>R:</strong> system D-Bus / systemd private socket (no filesystem <code>ReadWritePaths=</code>)</td>
+<td><code>32M</code> / <code>64M</code> / <code>CPUQuota=50%</code> / <code>IOWeight=100</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
+<td><strong>Reaches: nothing</strong> (calls <code>systemctl set-property --runtime</code> on the two analysis workers only). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code>, <code>DevicePolicy=closed</code>, <code>InaccessiblePaths=-/run/silvasonic-network-helper -/var/lib/silvasonic/database</code></td>
+</tr>
+<tr>
+<td><strong><code>silvasonic-database-recover.service</code></strong></td>
+<td><code>silvasonic:silvasonic</code></td>
+<td><code>Type=oneshot</code>, <code>RemainAfterExit=yes</code></td>
+<td><code>RequiredBy=silvasonic-database-migrate.service</code>; <code>Before=silvasonic-database-migrate.service</code> (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.4</a>); <code>EnvironmentFile=-/etc/silvasonic/station.env</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code></td>
+<td><code>192M</code> / <code>256M</code> / <code>CPUQuota=50%</code> / <code>IOWeight=100</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
+<td><strong>Reaches: nothing</strong> (local SQLite recovery only, same sandbox as migration unit). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>DevicePolicy=closed</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper</code>, <code>ReadWritePaths=/var/lib/silvasonic/database</code></td>
+</tr>
+<tr>
 <td><strong><code>silvasonic-database-migrate.service</code></strong></td>
 <td><code>silvasonic:silvasonic</code></td>
 <td><code>Type=oneshot</code>, <code>RemainAfterExit=yes</code></td>
-<td><code>RequiredBy=</code> DB-client units; <code>Before=silvasonic-controller.service silvasonic-processor.service silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service</code> (restarted explicitly after flipping <code>current</code> on rollout/rollback); <code>EnvironmentFile=/etc/silvasonic/station.env</code> with explicit <code>--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"</code></td>
+<td><code>RequiredBy=</code> DB-client units; <code>Requires=silvasonic-database-recover.service</code>; <code>Before=silvasonic-controller.service silvasonic-processor.service silvasonic-api.service silvasonic-birdnet.service silvasonic-bats.service</code> (restarted explicitly after flipping <code>current</code> on rollout/rollback); <code>EnvironmentFile=-/etc/silvasonic/station.env</code> with explicit <code>--database "${SILVASONIC_DATA_ROOT}/database/silvasonic.db"</code></td>
 <td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code></td>
 <td><code>192M</code> / <code>256M</code> / <code>CPUQuota=50%</code> / <code>IOWeight=100</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
-<td><strong>Reaches: nothing</strong> (local SQLite only). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>DevicePolicy=closed</code>, <code>ReadWritePaths=/var/lib/silvasonic/database</code></td>
+<td><strong>Reaches: nothing</strong> (local SQLite only). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>DevicePolicy=closed</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper</code>, <code>ReadWritePaths=/var/lib/silvasonic/database</code></td>
 </tr>
 <tr>
 <td><strong><code>silvasonic-recorder@&lt;instance-id&gt;.service</code></strong></td>
 <td><code>silvasonic:silvasonic</code> (<code>audio</code>)</td>
-<td><code>Type=notify</code>, <code>NotifyAccess=main</code>, <code>WatchdogSec=60s</code> upper bound (narrowed at start via <code>WATCHDOG_USEC</code> to <code>2 * stall_timeout_s</code>; <code>WATCHDOG=1</code> on timer in <code>standby</code>, only while audio frames arrive while <code>recording</code>), <code>Restart=always</code>, growing delay (<code>RestartSec=</code>, <code>RestartSteps=</code>, <code>RestartMaxDelaySec=60s</code>, cap <code>&lt;= 60s</code>, B-6a), <code>StartLimitIntervalSec=0</code> (never gives up), <code>TimeoutStopSec=25s</code>, <code>ExecStopPost=</code> Recorder subcommand writing <code>state: stopped</code> on unreportable exit; takes valid config changes over in place and never exits for config change (B-3a)</td>
+<td><code>Type=notify</code>, <code>NotifyAccess=main</code>, <code>WatchdogSec=60s</code> upper bound (narrowed at start via <code>WATCHDOG_USEC</code> to <code>2 * stall_timeout_s</code>; <code>WATCHDOG=1</code> on timer in <code>standby</code>, only while audio frames arrive while <code>recording</code>), <code>Restart=always</code>, growing delay (<code>RestartSec=</code>, <code>RestartSteps=</code>, <code>RestartMaxDelaySec=60s</code>, cap <code>&lt;= 60s</code>, B-6a), <code>StartLimitIntervalSec=0</code> (never gives up), <code>TimeoutStopSec=45s</code>, <code>ExecStopPost=</code> Recorder subcommand writing <code>state: stopped</code> on unreportable exit; takes valid config changes over in place and never exits for config change (B-3a)</td>
 <td><strong>udev rule</strong> (<code>SYSTEMD_WANTS=</code>); <strong>no <code>ConditionPathExists=</code></strong>, <strong>no <code>BindsTo=</code></strong> on a device unit (waits on its own for config file and device, never opens/probes capture device in <code>standby</code>/<code>no_config</code>, retries <code>device_busy</code> on a fixed interval, B-6/B-6a); independent of <code>silvasonic.target</code> (restarted one at a time by installer on rollout/rollback, B-8)</td>
-<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/config/recorder</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/recorder</code>, <code>/run/silvasonic</code> (creates <code>%i/status.json</code> and boot <code>start_count</code> file on hot-plug) · <strong>Dev:</strong> <code>/dev/snd</code></td>
+<td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/config/recorder</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/recorder</code>, <code>/run/silvasonic</code> (creates <code>%i/status.json</code>, <code>.instance.lock</code>, <code>invocation_id</code>, and boot <code>start_count</code> on hot-plug; stays on the parent runtime root because dynamic hot-plug <code>%i</code> cannot be pre-created by <code>tmpfiles.d</code>, a per-instance <code>ReadWritePaths=</code> fails with <code>226/NAMESPACE</code> without <code>-</code> or leaves the parent read-only with <code>-</code>, and <code>RuntimeDirectory=</code> is forbidden by §2.4 and ignores deviating <code>SILVASONIC_RUNTIME_PATH</code>) · <strong>Dev:</strong> <code>/dev/snd</code></td>
 <td><code>192M</code> / <code>256M</code> / <code>CPUWeight=1000</code> / <code>IOWeight=1000</code> / <code>OOM=-999</code> / <code>Nice=-10</code></td>
-<td><strong>Reaches: nothing</strong> (pure audio capture; no DB, no network). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>DevicePolicy=closed</code>, <code>DeviceAllow=char-alsa rw</code>, <code>RestrictAddressFamilies=AF_UNIX</code> (for <code>sd_notify</code>), <code>MemoryDenyWriteExecute=yes</code></td>
+<td><strong>Reaches: nothing</strong> (pure audio capture; no DB, no network). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>DevicePolicy=closed</code>, <code>DeviceAllow=char-alsa rw</code>, <code>RestrictAddressFamilies=AF_UNIX</code> (for <code>sd_notify</code>), <code>MemoryDenyWriteExecute=yes</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper -/var/lib/silvasonic/database</code></td>
 </tr>
 <tr>
 <td><strong><code>silvasonic-controller.service</code></strong></td>
@@ -5569,7 +5641,7 @@
 <td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code>; <code>After=silvasonic-database-migrate.service</code></td>
 <td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/proc/asound</code>, <code>/sys/class/sound</code>, <code>/run/silvasonic</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code>, <code>/var/lib/silvasonic/config</code> (writes/removes recorder configs and worker enable files; never talks to systemd), <code>/var/lib/silvasonic/controller</code>, <code>/var/lib/silvasonic/recorder</code> (mkdir only), <code>/run/silvasonic/controller</code></td>
 <td><code>128M</code> / <code>160M</code> / <code>CPUWeight=100</code> / <code>CPUQuota=100%</code> / <code>IOWeight=100</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
-<td><strong>Reaches: nothing</strong> (local USB/DB/files only; never talks to systemd or D-Bus, restarts nothing). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code> (for <code>sd_notify</code> only), <code>DevicePolicy=closed</code></td>
+<td><strong>Reaches: nothing</strong> (local USB/DB/files only; never talks to systemd or D-Bus, restarts nothing). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code> (for <code>sd_notify</code> only), <code>DevicePolicy=closed</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper</code></td>
 </tr>
 <tr>
 <td><strong><code>silvasonic-processor.service</code></strong></td>
@@ -5578,7 +5650,7 @@
 <td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code>; <code>After=silvasonic-database-migrate.service silvasonic-controller.service</code></td>
 <td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code>, <code>/var/lib/silvasonic/recorder</code> (Janitor delete authority + journal cleanup), <code>/var/lib/silvasonic/processor</code>, <code>/var/lib/silvasonic/birdnet</code> (clip cleanup &amp; portrait cache), <code>/var/lib/silvasonic/bats</code> (clip cleanup &amp; portrait cache), <code>/run/silvasonic/processor</code></td>
 <td><code>240M</code> / <code>288M</code> / <code>CPUWeight=80</code> / <code>CPUQuota=100%</code> / <code>IOWeight=80</code> / <code>OOM=300</code> / <code>Nice=5</code></td>
-<td><strong>Reaches: internet (outbound only)</strong> — Cloud-Sync (<code>rclone</code>) and <strong>the sole unit that fetches species portraits</strong> (Wikipedia/Wikimedia Commons; no other unit reaches the internet for species portraits). No listening TCP port; <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code>, <code>DevicePolicy=closed</code></td>
+<td><strong>Reaches: internet (outbound only)</strong> — Cloud-Sync (<code>rclone</code>) and <strong>the sole unit that fetches species portraits</strong> (Wikipedia/Wikimedia Commons; no other unit reaches the internet for species portraits). No listening TCP port; <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code>, <code>DevicePolicy=closed</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper</code></td>
 </tr>
 <tr>
 <td><strong><code>silvasonic-api.service</code></strong></td>
@@ -5587,7 +5659,7 @@
 <td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code>; <code>After=silvasonic-database-migrate.service silvasonic-controller.service</code></td>
 <td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/recorder</code>, <code>/var/lib/silvasonic/birdnet</code>, <code>/var/lib/silvasonic/bats</code>, <code>/run/silvasonic</code>, journal (<code>silvasonic-*</code>) · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code> (WAL/writes when enabled), <code>/run/silvasonic/api</code></td>
 <td><code>192M</code> / <code>256M</code> / <code>CPUWeight=100</code> / <code>CPUQuota=50%</code> / <code>IOWeight=100</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
-<td><strong>Reaches: local host only</strong> — binds <code>127.0.0.1:8000</code> behind Caddy and connects over <code>AF_UNIX</code> to <code>/run/silvasonic-network-helper/network-helper.sock</code> via primary group <code>silvasonic</code>. <code>IPAddressDeny=any</code>, <code>IPAddressAllow=localhost</code>, <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code>, <code>DevicePolicy=closed</code></td>
+<td><strong>Reaches: local host only</strong> — binds <code>127.0.0.1:8000</code> behind Caddy and is the sole client allowed to connect over <code>AF_UNIX</code> to <code>/run/silvasonic-network-helper/network-helper.sock</code> via primary group <code>silvasonic</code>. <code>IPAddressDeny=any</code>, <code>IPAddressAllow=localhost</code>, <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code>, <code>DevicePolicy=closed</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code></td>
 </tr>
 <tr>
 <td><strong><code>silvasonic-birdnet.service</code></strong></td>
@@ -5595,8 +5667,8 @@
 <td><code>Type=notify</code>, <code>WatchdogSec=180s</code>, <code>Restart=on-failure</code> with systemd growing delay (<code>RestartSteps=</code>, <code>RestartMaxDelaySec=</code>) and start limit (<code>StartLimitBurst=</code>, <code>StartLimitIntervalSec=</code>) (B-9)</td>
 <td>Enabled while Controller's module marker file exists (activation mechanism settled by Stage 2 systemd 257 experiment, §5; no root code); <code>After=silvasonic-database-migrate.service</code></td>
 <td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/config</code>, <code>/var/lib/silvasonic/models</code>, <code>/var/lib/silvasonic/recorder</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code>, <code>/var/lib/silvasonic/birdnet</code>, <code>/run/silvasonic/birdnet</code></td>
-<td>Fixed per device RAM class, written once by installer drop-in (4 GB Pi 5 default: <code>448M</code> / <code>512M</code>; Controller only selects models that fit, B-9) / <code>CPUWeight=50</code> / <code>CPUQuota=100%</code> / <code>IOWeight=50</code> / <code>OOM=500</code> / <code>Nice=10</code></td>
-<td><strong>Reaches: nothing</strong> (offline local inference only; does not fetch species portraits — handled by <code>silvasonic-processor.service</code>). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code>, <code>DevicePolicy=closed</code>, <code>MemoryDenyWriteExecute=no</code> (ONNX/LiteRT JIT)</td>
+<td>Fixed per device RAM class (4 GB Pi 5 default: <code>448M</code> / <code>512M</code>, raised at boot by <code>silvasonic-memory-class.service</code>; Controller only selects models that fit, B-9) / <code>CPUWeight=50</code> / <code>CPUQuota=100%</code> / <code>IOWeight=50</code> / <code>OOM=500</code> / <code>Nice=10</code></td>
+<td><strong>Reaches: nothing</strong> (offline local inference only; does not fetch species portraits — handled by <code>silvasonic-processor.service</code>). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code>, <code>DevicePolicy=closed</code>, <code>MemoryDenyWriteExecute=no</code> (ONNX/LiteRT JIT), <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper</code></td>
 </tr>
 <tr>
 <td><strong><code>silvasonic-bats.service</code></strong></td>
@@ -5604,8 +5676,8 @@
 <td><code>Type=notify</code>, <code>WatchdogSec=180s</code>, <code>Restart=on-failure</code> with systemd growing delay (<code>RestartSteps=</code>, <code>RestartMaxDelaySec=</code>) and start limit (<code>StartLimitBurst=</code>, <code>StartLimitIntervalSec=</code>) (B-9)</td>
 <td>Enabled while Controller's module marker file exists (activation mechanism settled by Stage 2 systemd 257 experiment, §5; no root code); <code>After=silvasonic-database-migrate.service</code></td>
 <td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/var/lib/silvasonic/config</code>, <code>/var/lib/silvasonic/models</code>, <code>/var/lib/silvasonic/recorder</code> · <strong>RW:</strong> <code>/var/lib/silvasonic/database</code>, <code>/var/lib/silvasonic/bats</code>, <code>/run/silvasonic/bats</code></td>
-<td>Fixed per device RAM class, written once by installer drop-in (4 GB Pi 5 default: <code>448M</code> / <code>512M</code>, B-9) / <code>CPUWeight=50</code> / <code>CPUQuota=100%</code> / <code>IOWeight=50</code> / <code>OOM=500</code> / <code>Nice=10</code></td>
-<td><strong>Reaches: nothing</strong> (offline local inference only; does not fetch species portraits — handled by <code>silvasonic-processor.service</code>). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code>, <code>DevicePolicy=closed</code>, <code>MemoryDenyWriteExecute=no</code> (ONNX Runtime), <code>Environment=OPENBLAS_NUM_THREADS=1</code></td>
+<td>Fixed per device RAM class (4 GB Pi 5 default: <code>448M</code> / <code>512M</code>, raised at boot by <code>silvasonic-memory-class.service</code>, B-9) / <code>CPUWeight=50</code> / <code>CPUQuota=100%</code> / <code>IOWeight=50</code> / <code>OOM=500</code> / <code>Nice=10</code></td>
+<td><strong>Reaches: nothing</strong> (offline local inference only; does not fetch species portraits — handled by <code>silvasonic-processor.service</code>). <code>PrivateNetwork=yes</code>, <code>IPAddressDeny=any</code>, <code>RestrictAddressFamilies=AF_UNIX</code>, <code>DevicePolicy=closed</code>, <code>MemoryDenyWriteExecute=no</code> (ONNX Runtime), <code>Environment=OPENBLAS_NUM_THREADS=1</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper</code></td>
 </tr>
 <tr>
 <td><strong><code>silvasonic-fleet-agent.service</code></strong></td>
@@ -5614,7 +5686,7 @@
 <td><code>WantedBy=silvasonic.target</code>; <code>PartOf=silvasonic.target</code> (when fleet reporting is configured); <code>ConditionPathExists=/etc/silvasonic/fleet.env</code>; <code>After=silvasonic-api.service network-online.target</code></td>
 <td><strong>R:</strong> <code>/opt/silvasonic/current</code>, <code>/etc/silvasonic/station.env</code>, <code>/etc/silvasonic/fleet.env</code>, <code>LoadCredential=fleet-token</code> · <strong>RW:</strong> <code>/run/silvasonic/fleet-agent</code> (no DB, no recordings)</td>
 <td><code>96M</code> / <code>128M</code> / <code>CPUWeight=20</code> / <code>CPUQuota=10%</code> / <code>IOWeight=50</code> / <code>OOM=300</code> / <code>Nice=10</code></td>
-<td><strong>Reaches: local host + internet (outbound only)</strong> — polls local Station API (<code>127.0.0.1:8000</code>) and pushes status reports over outbound HTTPS to the configured fleet server. No listening port; <code>DevicePolicy=closed</code>, <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code></td>
+<td><strong>Reaches: local host + internet (outbound only)</strong> — polls local Station API (<code>127.0.0.1:8000</code>) and pushes status reports over outbound HTTPS to the configured fleet server. No listening port; <code>DevicePolicy=closed</code>, <code>RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper -/var/lib/silvasonic/database -/var/lib/silvasonic/recorder -/var/lib/silvasonic/birdnet -/var/lib/silvasonic/bats -/var/lib/silvasonic/config</code></td>
 </tr>
 <tr>
 <td><strong><code>silvasonic-network-helper.service</code></strong></td>
@@ -5623,16 +5695,16 @@
 <td>Pulled in by <code>silvasonic.target</code> (<code>Wants=</code>, no <code>[Install]</code>); switched on by marker file <code>/etc/silvasonic/network-helper.enabled</code> (<code>ConditionPathExists=/etc/silvasonic/network-helper.enabled</code>, <a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.6</a>); <code>PartOf=silvasonic.target</code>; <code>After=NetworkManager.service dbus.service</code></td>
 <td><strong>R:</strong> <code>/opt/silvasonic/current</code>, system D-Bus · <strong>RW:</strong> <code>/var/lib/silvasonic/network-helper</code> (<code>0700</code>), <code>/run/silvasonic-network-helper</code> (creates and binds <code>network-helper.sock</code> <code>root:silvasonic</code>, <code>0660</code>, <code>SO_PEERCRED</code>)</td>
 <td><code>96M</code> / <code>128M</code> / <code>CPUWeight=20</code> / <code>CPUQuota=25%</code> / <code>IOWeight=50</code> / <code>OOM=900</code> / <code>Nice=10</code></td>
-<td><strong>Reaches: nothing (host link control only via netlink &amp; system D-Bus; no IP traffic).</strong> <code>IPAddressDeny=any</code>, <strong>no <code>RuntimeDirectory=silvasonic</code></strong> (owned by <code>tmpfiles.d</code>), <code>PrivateTmp=yes</code>, <code>ProtectHome=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectControlGroups=yes</code>, <code>RestrictRealtime=yes</code>, <code>NoNewPrivileges=yes</code>, <code>RestrictAddressFamilies=AF_UNIX AF_NETLINK</code></td>
+<td><strong>Reaches: nothing (host link control only via netlink &amp; system D-Bus; no IP traffic).</strong> <code>IPAddressDeny=any</code>, <strong>no <code>RuntimeDirectory=silvasonic</code></strong> (owned by <code>tmpfiles.d</code>), <code>PrivateTmp=yes</code>, <code>ProtectHome=yes</code>, <code>ProtectKernelModules=yes</code>, <code>ProtectKernelTunables=yes</code>, <code>ProtectControlGroups=yes</code>, <code>RestrictRealtime=yes</code>, <code>NoNewPrivileges=yes</code>, <code>RestrictAddressFamilies=AF_UNIX AF_NETLINK</code>, <code>InaccessiblePaths=-/var/lib/silvasonic/database</code></td>
 </tr>
 <tr>
 <td><strong><code>caddy.service</code> (drop-in)</strong></td>
 <td><code>caddy:caddy</code></td>
 <td><code>Type=notify</code>, system package unit</td>
 <td><code>WantedBy=multi-user.target</code>; <code>After=network-online.target silvasonic-api.service</code></td>
-<td><strong>R:</strong> <code>/etc/caddy/Caddyfile</code>, <code>/opt/silvasonic/current/web</code> (plus <code>EnvironmentFile=-/etc/silvasonic/gateway.env</code>, <code>0600 root:root</code>, read by systemd PID 1 as root for Gateway credentials and bind settings without adding <code>caddy</code> to group <code>silvasonic</code>) · <strong>RW:</strong> <code>/var/lib/caddy</code> (no <code>/var/log/caddy</code>: access logs write to stderr and are kept by <code>systemd-journald</code>)</td>
+<td><strong>R:</strong> <code>/etc/caddy/Caddyfile</code>, <code>/opt/silvasonic/current/web</code> (plus <code>EnvironmentFile=-/etc/silvasonic/gateway.env</code>, <code>0600 root:root</code>, read by systemd PID 1 as root for Gateway credentials and bind settings without adding <code>caddy</code> to group <code>silvasonic</code>) · <strong>RW:</strong> <code>/var/lib/caddy</code> (no file access-log directory: access logs write to stderr and are kept by <code>systemd-journald</code>)</td>
 <td><code>48M</code> / <code>64M</code> / <code>CPUWeight=50</code> / <code>CPUQuota=50%</code> / <code>IOWeight=50</code> / <code>OOM=300</code> / <code>Nice=0</code></td>
-<td><strong>Reaches: LAN/internet (inbound) + local host</strong> — <strong>only unit facing the network</strong> (<code>:80</code>, later <code>:443</code> if ADR-0035 is accepted), reverse-proxying <code>/api/*</code> → <code>127.0.0.1:8000</code>. <code>AmbientCapabilities=CAP_NET_BIND_SERVICE</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket</code>, <code>ProtectHome=yes</code>, <code>ProtectSystem=strict</code></td>
+<td><strong>Reaches: LAN/internet (inbound) + local host</strong> — <strong>only unit facing the network</strong> (<code>:80</code>, later <code>:443</code> if ADR-0035 is accepted), reverse-proxying <code>/api/*</code> → <code>127.0.0.1:8000</code>. <code>AmbientCapabilities=CAP_NET_BIND_SERVICE</code>, <code>InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper -/var/lib/silvasonic/database</code>, <code>ProtectHome=yes</code>, <code>ProtectSystem=strict</code></td>
 </tr>
 </tbody>
 </table>

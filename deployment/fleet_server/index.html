@@ -1406,6 +1406,60 @@
 
               
             
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Central Applications
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Central Applications
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
               
                 
   
@@ -1458,10 +1512,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" checked>
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" checked>
         
           
-          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
             
   
   
@@ -1479,8 +1533,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="true">
-          <label class="md-nav__title" for="__nav_8">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1721,10 +1775,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
         
           
-          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
             
   
   
@@ -1742,8 +1796,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_9">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3371,10 +3425,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
         
           
-          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
             
   
   
@@ -3392,8 +3446,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_10">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4433,10 +4487,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_12" >
         
           
-          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_12" id="__nav_12_label" tabindex="0">
             
   
   
@@ -4454,8 +4508,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_11">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_12_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_12">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4988,12 +5042,12 @@
 
 <h1 id="fleet-server-deployment">Fleet Server Deployment<a class="headerlink" href="#fleet-server-deployment" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> <strong>AS-IS (built &amp; decided):</strong> Fleet stage 1 is decided for a small VM under <code>fleet.silvasonic.de</code> (<a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>). The server package (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md"><code>services/fleet</code></a>), the Fleet-Agent and compose profile <code>fleet</code> (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet-agent/README.md"><code>services/fleet-agent</code></a>), the image (carrying the static Console build with station list, detail view and per-station token management) and <code>deploy/fleet/</code> exist and were tried in a clone on the workstation (x86-64 and arm64 under emulation, two reporting stations, move between the two). <strong>TO-BE (not yet tried live):</strong> <code>.github/workflows/fleet-image.yml</code> has not run yet (no image published to GHCR yet); the template has not yet run on a VM or on <code>brain</code>; the <code>tailscale serve</code> recipe has not yet been tried on a tailnet; and the live VM rollout (provisioned in the VM's own infrastructure repository) and stage-1 desk/acceptance check (§4) are open.</p>
+<p><strong>Status:</strong> <strong>AS-IS (built &amp; decided):</strong> Fleet stage 1 is decided for a small VM under <code>fleet.silvasonic.de</code> (<a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>). The server package (<a href="https://github.com/kyellsen/silvasonic/blob/main/central/fleet/README.md"><code>central/fleet</code></a>), the Fleet-Agent and compose profile <code>fleet</code> (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet-agent/README.md"><code>services/fleet-agent</code></a>), the image (carrying the static Console build with station list, detail view and per-station token management) and <code>deploy/fleet/</code> exist and were tried in a clone on the workstation (x86-64 and arm64 under emulation, two reporting stations, move between the two). <strong>TO-BE (not yet tried live):</strong> <code>.github/workflows/fleet-image.yml</code> has not run yet (no image published to GHCR yet); the template has not yet run on a VM or on <code>brain</code>; the <code>tailscale serve</code> recipe has not yet been tried on a tailnet; and the live VM rollout (provisioned in the VM's own infrastructure repository) and stage-1 desk/acceptance check (§4) are open.</p>
 </blockquote>
 <p>The <a href="../../services/fleet/">fleet server</a> runs on a machine of its own, not on a station: in stage 1 on a small cloud VM under <code>fleet.silvasonic.de</code>, and the same template also fits a home machine that runs day and night such as <code>brain</code> (<a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>). This repository delivers the image, a template to run it and the list below. The VM, its Caddy and Tailscale setup, its certificate and its secrets belong to the VM's own infrastructure repository, which fetches the image and the template from here; this repository writes into none of them.</p>
 <h2 id="1-what-this-repository-delivers">1. What this repository delivers<a class="headerlink" href="#1-what-this-repository-delivers" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>The image</strong> <code>ghcr.io/&lt;owner&gt;/silvasonic-fleet:&lt;version&gt;</code> (x86-64 and arm64), built from <code>services/fleet/Containerfile</code> (Fleet API and the static build of <code>web/</code>): by the 2026-12-11 decision (<a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>), published as a public GHCR package by running <code>.github/workflows/fleet-image.yml</code> by hand for a release tag (<code>v&lt;version&gt;</code>), which builds on native x86-64 and arm64 runners, smoke-tests <code>/api/v1/health</code>, and pushes a multi-arch manifest list. <strong>TO-BE:</strong> the workflow has never run yet (its header still marks it manual/draft); until a release tag is published, local trials build <code>localhost/silvasonic_fleet:latest</code> from a tagged checkout (<code>podman build -f services/fleet/Containerfile</code>). Pin a release tag in deployment rather than <code>:latest</code>.</li>
+<li><strong>The image</strong> <code>ghcr.io/&lt;owner&gt;/silvasonic-fleet:&lt;version&gt;</code> (x86-64 and arm64), built from <code>central/fleet/Containerfile</code> (Fleet API and the static build of <code>web/</code>): by the 2026-12-11 decision (<a href="../../adr/0047-fleet-stage-1-status-reports/#27-server-and-console">ADR-0047 §2.7</a>), published as a public GHCR package by running <code>.github/workflows/fleet-image.yml</code> by hand for a release tag (<code>v&lt;version&gt;</code>), which builds on native x86-64 and arm64 runners, smoke-tests <code>/api/v1/health</code>, and pushes a multi-arch manifest list. <strong>TO-BE:</strong> the workflow has never run yet (its header still marks it manual/draft); until a release tag is published, local trials build <code>localhost/silvasonic_fleet:latest</code> from a tagged checkout (<code>podman build -f central/fleet/Containerfile</code>). Pin a release tag in deployment rather than <code>:latest</code>.</li>
 <li><strong>The template</strong> <a href="https://github.com/kyellsen/silvasonic/tree/main/deploy/fleet"><code>deploy/fleet/</code></a>: <code>compose.yml</code> with the server and, under the profile <code>proxy</code>, a stock Caddy; the stations-only <code>Caddyfile</code>; <code>.env.example</code>; and <code>silvasonic-fleet.container</code>, the same server as a reference Quadlet unit for a machine that runs its containers that way. Every container uses the host's network, so the listener for reading and administration stays on the machine's loopback.</li>
 <li><strong>A command to create station tokens</strong> inside the container: <code>podman exec silvasonic-fleet python -m silvasonic.fleet token create --name &lt;station&gt;</code>.</li>
 </ul>
@@ -5010,7 +5064,7 @@
 <tr>
 <td>Directory</td>
 <td>One directory with <code>compose.yml</code>, <code>.env</code>, <code>data/</code> and, with the proxy, <code>Caddyfile</code> and <code>caddy/</code></td>
-<td>Everything the server keeps. Copied while stopped, it moves the server (<a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#moving-to-another-machine">README, Moving</a>)</td>
+<td>Everything the server keeps. Copied while stopped, it moves the server (<a href="https://github.com/kyellsen/silvasonic/blob/main/central/fleet/README.md#moving-to-another-machine">README, Moving</a>)</td>
 </tr>
 <tr>
 <td>Image</td>
@@ -5035,7 +5089,7 @@
 <tr>
 <td>Variables</td>
 <td><code>SILVASONIC_FLEET_SERVER_*</code> in <code>.env</code></td>
-<td>The table in the <a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#5-configuration--environment">service README §5</a>, including damping settings <code>ALERT_RESOLVE_HOLD_S</code> (default <code>600</code>) and <code>ALERT_CODE_BUDGET_PER_HOUR</code> (default <code>4</code>). <code>NOTIFY_URLS</code> holds secrets and comes from where the machine keeps its secrets</td>
+<td>The table in the <a href="https://github.com/kyellsen/silvasonic/blob/main/central/fleet/README.md#5-configuration--environment">service README §5</a>, including damping settings <code>ALERT_RESOLVE_HOLD_S</code> (default <code>600</code>) and <code>ALERT_CODE_BUDGET_PER_HOUR</code> (default <code>4</code>). <code>NOTIFY_URLS</code> holds secrets and comes from where the machine keeps its secrets</td>
 </tr>
 <tr>
 <td>Limits</td>
@@ -5285,7 +5339,7 @@
 <li>The compose profile <code>fleet</code>, which starts the <a href="../../services/fleet_agent/">Fleet-Agent</a>.</li>
 </ul>
 <h3 id="operator-steps-on-the-station-as-is">Operator steps on the station (AS-IS)<a class="headerlink" href="#operator-steps-on-the-station-as-is" title="Permanent link">&para;</a></h3>
-<p>For a station registered before its first boot on the admin listener (<code>PUT /api/v1/stations/{station_id}</code> with <code>name</code> and <code>group</code>, followed by <code>POST /api/v1/station-tokens</code> with <code>station_id</code> and <code>PATCH /api/v1/stations/{station_id}</code> to <code>delivered</code> once switched off for at least five minutes after benching), the server holds the station in <code>prepared</code> and then <code>delivered</code> without raising silence alarms or pushing bench alerts until the first field report moves it to <code>reporting</code>. For retiring a lost station, rotating tokens on a replaced medium, or handling a replaced board, see <a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#8-implementation-details-domain-specific">services/fleet/README.md §8</a>.</p>
+<p>For a station registered before its first boot on the admin listener (<code>PUT /api/v1/stations/{station_id}</code> with <code>name</code> and <code>group</code>, followed by <code>POST /api/v1/station-tokens</code> with <code>station_id</code> and <code>PATCH /api/v1/stations/{station_id}</code> to <code>delivered</code> once switched off for at least five minutes after benching), the server holds the station in <code>prepared</code> and then <code>delivered</code> without raising silence alarms or pushing bench alerts until the first field report moves it to <code>reporting</code>. For retiring a lost station, rotating tokens on a replaced medium, or handling a replaced board, see <a href="https://github.com/kyellsen/silvasonic/blob/main/central/fleet/README.md#8-implementation-details-domain-specific">central/fleet/README.md §8</a>.</p>
 <ol>
 <li><strong>Check reachability and version order first.</strong> Update the fleet server before its stations. From the station, confirm the public endpoint answers HTTP <code>200</code> (<code>{"status":"ok"}</code>):
     <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>curl<span class="w"> </span>-fsS<span class="w"> </span>https://fleet.silvasonic.de/api/v1/health

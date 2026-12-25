@@ -1563,6 +1563,60 @@
 
               
             
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Central Applications
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Central Applications
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
               
                 
   
@@ -1613,10 +1667,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
         
           
-          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
             
   
   
@@ -1634,8 +1688,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_8">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1723,10 +1777,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
         
           
-          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
             
   
   
@@ -1744,8 +1798,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_9">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3373,10 +3427,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
         
           
-          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
             
   
   
@@ -3394,8 +3448,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_10">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4435,10 +4489,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_12" >
         
           
-          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_12" id="__nav_12_label" tabindex="0">
             
   
   
@@ -4456,8 +4510,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_11">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_12_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_12">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -5006,8 +5060,8 @@ You suffer from a known VS Code shell integration bug where reading stdout direc
 *   <strong>Primary Directive:</strong> Silvasonic is a recording station, not just an analytics cluster. <strong>Data Capture Integrity</strong> is paramount.
 *   <strong>CRITICAL RULE:</strong> Any operation that risks the continuity of Sound Recording is <strong>FORBIDDEN</strong>.
 *   <strong>Resource Limits &amp; QoS:</strong> You <strong>MUST</strong> specify memory, CPU limits, and <code>oom_score_adj</code> for every Tier 2 container. The Recorder is the most protected service, while analysis workers are expendable. See <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0020-resource-limits-qos.md">ADR-0020</a></strong>.
-*   <strong>Container Runtime:</strong> Containers run as root inside (no <code>USER</code> directive). Podman rootless maps container-root to the host user automatically. See <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0004-use-podman.md">ADR-0004</a></strong> and <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0007-rootless-os-compliance.md">ADR-0007</a></strong>.
-*   <strong>Services Architecture:</strong> <strong>Tier 1 (Infrastructure)</strong> and <strong>Tier 2 (Application)</strong>. All Tier 2 containers are <strong>IMMUTABLE</strong>, configured dynamically by the Controller. The Recorder has <strong>NO database access</strong>. See <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0013-tier2-container-management.md">ADR-0013</a></strong> and <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/VISION.md">VISION.md</a></strong>.</p>
+*   <strong>Container Runtime:</strong> Stations run native systemd units with no containers, no Podman, and no Redis (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md">ADR-0058</a>); <code>compose.yml</code> stays only as a station development tool until the container lane removes it. Central applications (<code>central/</code>) run as rootless Podman containers (no <code>USER</code> directive inside; Quadlet in <code>deploy/&lt;app&gt;/</code>). See <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0004-use-podman.md">ADR-0004</a></strong>, <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0007-rootless-os-compliance.md">ADR-0007</a></strong>, <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a></strong> and <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md">ADR-0058</a></strong>.
+*   <strong>Services Architecture:</strong> <strong>Station services</strong> (<code>services/</code>) run on a Raspberry Pi as native systemd units in <strong>Tier 1 (Infrastructure)</strong> and <strong>Tier 2 (Application)</strong> — the Recorder is a native Rust binary with <strong>NO database access</strong> (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0051-rust-recorder-and-flac-first-storage.md">ADR-0051</a>). <strong>Central applications</strong> (<code>central/</code>) run off-station in containers with their own database and share only interfaces and named building blocks from <code>packages/</code> (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md">ADR-0058</a>). See <strong><a href="https://github.com/kyellsen/silvasonic/blob/main/VISION.md">VISION.md</a></strong>.</p>
 <h2 id="2-language-domain-policy">2. Language &amp; Domain Policy<a class="headerlink" href="#2-language-domain-policy" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Repository Content:</strong> <strong>ENGLISH ONLY</strong> (Code, Docs, Commits, Configs).</li>
@@ -5053,6 +5107,11 @@ You suffer from a known VS Code shell integration bug where reading stdout direc
 <td><code>services/&lt;svc&gt;/README.md</code></td>
 <td>Implemented/partial service (SoT)</td>
 <td><code>services/&lt;svc&gt;/</code></td>
+</tr>
+<tr>
+<td><code>central/&lt;app&gt;/README.md</code></td>
+<td>Central application (SoT)</td>
+<td><code>central/&lt;app&gt;/</code></td>
 </tr>
 <tr>
 <td><code>docs/services/&lt;svc&gt;.md</code></td>
@@ -5122,7 +5181,7 @@ You suffer from a known VS Code shell integration bug where reading stdout direc
 </tr>
 <tr>
 <td>Notify</td>
-<td><code>apprise</code>, in the fleet server (<code>services/fleet</code>) only: every channel is one URL (ADR-0047)</td>
+<td><code>apprise</code>, in the fleet server (<code>central/fleet</code>) only: every channel is one URL (ADR-0047)</td>
 </tr>
 <tr>
 <td>Agents</td>

@@ -1490,6 +1490,60 @@
 
               
             
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Central Applications
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Central Applications
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
               
                 
   
@@ -1540,10 +1594,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
         
           
-          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
             
   
   
@@ -1561,8 +1615,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_8">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -1650,10 +1704,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
         
           
-          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
             
   
   
@@ -1671,8 +1725,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_9">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -3300,10 +3354,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
         
           
-          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
             
   
   
@@ -3321,8 +3375,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_10">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4362,10 +4416,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_12" >
         
           
-          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_12" id="__nav_12_label" tabindex="0">
             
   
   
@@ -4383,8 +4437,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_11">
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_12_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_12">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4906,7 +4960,7 @@
 <ol>
 <li><strong>Server accepts current and previous protocol versions (<code>N</code> and <code>N - 1</code>).</strong> When a breaking change requires bumping <code>protocol_version</code> from <code>N - 1</code> to <code>N</code>, the fleet server must continue accepting reports with <code>protocol_version == N - 1</code> (and omitted, for version <code>1</code>) alongside <code>N</code> until all stations have migrated. Readers refuse only a higher major <code>protocol_version</code> than they support (B-2).</li>
 <li><strong>Tolerant reading within a major version (B-2).</strong> Readers in both Python and Rust ignore unknown fields at every level (<code>StationReport</code> and every embedded Station API document). Both languages validate <code>valid_unknown_top_level_field.json</code> and <code>valid_unknown_nested_field.json</code>.</li>
-<li><strong>Additions are optional fields.</strong> Within a major <code>protocol_version</code>, every new field in the envelope or any embedded Station API document must be optional or carry a default. Adding a required field breaks older stations (<code>422</code>) and is caught by frozen station report replay tests (<code>services/fleet/tests/fixtures/reports/</code>).</li>
+<li><strong>Additions are optional fields.</strong> Within a major <code>protocol_version</code>, every new field in the envelope or any embedded Station API document must be optional or carry a default. Adding a required field breaks older stations (<code>422</code>) and is caught by frozen station report replay tests (<code>central/fleet/tests/fixtures/reports/</code>).</li>
 <li><strong>Nothing is removed within a major version.</strong> Fields are neither deleted nor narrowed in type or closed-enum values within a major version. Servers upgrade ahead of stations so newer open-enum values and optional fields are tolerated.</li>
 <li><strong>Outbound-only connectivity.</strong> A station <strong>only ever connects outwards</strong> to the fleet server (<code>POST /api/v1/reports</code> over HTTPS with a station-bound <code>sft_</code> bearer token; <a href="../../../adr/0047-fleet-stage-1-status-reports/">ADR-0047 §2.2–§2.3</a>). The fleet server never initiates a connection to a station and <code>POST /reports</code> returns <code>204 No Content</code> with no control payload.</li>
 </ol>
