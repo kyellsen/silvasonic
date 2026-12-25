@@ -3178,6 +3178,30 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
         finally:
             st.close()
 
+    def test_nd6_etc_silvasonic_allows_station_seed_yml_and_update_env(
+        self, tmp_path: Path
+    ) -> None:
+        """ADR-0057 §2.5 / ND6 R8: station-seed.yml and update.env are known /etc/silvasonic entries."""
+        st = _FakeStage2Station(tmp_path / "nd6-etc", include_recorder=False)
+        try:
+            seed = st.etc_dir / "station-seed.yml"
+            seed.write_text(
+                "schema_version: 1\nstation:\n  name: Meadow\n",
+                encoding="utf-8",
+            )
+            seed.chmod(0o644)
+            upd = st.etc_dir / "update.env"
+            upd.write_text("SILVASONIC_UPDATE_CHANNEL=stable\n", encoding="utf-8")
+            upd.chmod(0o644)
+
+            res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res.returncode == 0, res.stdout
+            etc_layout = res.check("host_files")["etc_layout"]
+            assert etc_layout["ok"] is True
+            assert etc_layout["extra_entries"] == []
+        finally:
+            st.close()
+
     def test_l1_legacy_stage1_recorder_dir_warns_instead_of_failing_host_files(
         self, tmp_path: Path
     ) -> None:

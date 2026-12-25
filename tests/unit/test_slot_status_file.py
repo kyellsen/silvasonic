@@ -440,3 +440,68 @@ class TestSlotStatusLifecycle:
         assert not mark_c.exists()
         assert any("status.json" in msg for msg in notices_c)
         assert victim.read_text(encoding="utf-8") == "KEEP"
+
+
+@pytest.mark.unit
+class TestSystemdUnitsReadVisibility:
+    """R9: Controller unit reads station-seed.yml and API unit reads slot status.json as-is."""
+
+    @staticmethod
+    def _parse_unit(path: Path) -> dict[str, dict[str, list[str]]]:
+        sections: dict[str, dict[str, list[str]]] = {}
+        current: dict[str, list[str]] | None = None
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith(("#", ";")):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current = sections.setdefault(line[1:-1].strip(), {})
+                continue
+            if current is not None and "=" in line:
+                k, v = line.split("=", 1)
+                current.setdefault(k.strip(), []).append(v.strip())
+        return sections
+
+    @staticmethod
+    def _tokens(parsed: dict[str, dict[str, list[str]]], section: str, key: str) -> list[str]:
+        out: list[str] = []
+        for val in parsed.get(section, {}).get(key, ()):
+            out.extend(val.split())
+        return out
+
+    def test_controller_unit_can_read_station_seed_with_existing_sandboxing(self) -> None:
+        unit = self._parse_unit(
+            ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic-controller.service"
+        )
+        assert "/etc/silvasonic" in self._tokens(unit, "Unit", "RequiresMountsFor")
+        assert self._tokens(unit, "Service", "ProtectSystem") == ["strict"]
+        blocked = set(self._tokens(unit, "Service", "InaccessiblePaths")) | set(
+            self._tokens(unit, "Service", "TemporaryFileSystem")
+        )
+        for prefix in ("/etc", "/etc/silvasonic", "/etc/silvasonic/station-seed.yml"):
+            assert prefix not in blocked
+
+    def test_api_unit_can_read_slot_status_and_starts_after_guard(self) -> None:
+        stage2 = ROOT / "deploy" / "native" / "stage2" / "systemd"
+        api = self._parse_unit(stage2 / "silvasonic-api.service")
+        migrate = self._parse_unit(stage2 / "silvasonic-database-migrate.service")
+        recover = self._parse_unit(stage2 / "silvasonic-database-recover.service")
+        guard = self._parse_unit(SLOT_UNITS_DIR / "silvasonic-slot-guard.service")
+
+        assert self._tokens(api, "Service", "ProtectSystem") == ["strict"]
+        blocked = set(self._tokens(api, "Service", "InaccessiblePaths")) | set(
+            self._tokens(api, "Service", "TemporaryFileSystem")
+        )
+        for prefix in (
+            "/run",
+            "/run/silvasonic-slot",
+            "/run/silvasonic-slot/status.json",
+            "/proc/device-tree",
+        ):
+            assert prefix not in blocked
+
+        # Ordering chain: guard -> recover -> migrate -> api.
+        assert "silvasonic-database-recover.service" in self._tokens(guard, "Unit", "Before")
+        assert "silvasonic-database-migrate.service" in self._tokens(recover, "Unit", "Before")
+        assert "silvasonic-database-recover.service" in self._tokens(migrate, "Unit", "After")
+        assert "silvasonic-database-migrate.service" in self._tokens(api, "Unit", "After")
