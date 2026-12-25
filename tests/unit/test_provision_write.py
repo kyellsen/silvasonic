@@ -2308,3 +2308,144 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert res_ok.station_name == "Resume Wipe"
         disk_path.unlink(missing_ok=True)
         blank_path.unlink(missing_ok=True)
+
+    def test_m1_r2_stock_workstation_permission_denied_defers_to_root_child_while_eio_fails_closed(
+        self, tmp_path: Path, real_fleet_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 M1: chmod 0 defers to root child while real EIO still fails closed."""
+        import errno
+        import stat
+
+        from _provision import disks, ledger, writer, writer_child
+        from silvasonic_layout import table
+
+        from tests.unit.test_provision_disks import _create_station_gpt_disk
+
+        if os.geteuid() == 0:
+            pytest.skip("requires unprivileged user")
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Blank Stock", "Station Stock")
+        )
+
+        # 1. Blank disk unreadable by operator (chmod 0), readable by root child: MUST write!
+        blank_path = _make_sparse_disk(tmp_path / "stock_blank.raw")
+        blank_disk = _disk_info_for_sparse(blank_path, serial="STOCK-BLANK-1")
+        blank_path.chmod(0)
+        prompts_blank: list[str] = []
+
+        def _root_child_blank(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            blank_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [blank_disk], _allow_sparse_file_for_tests=True
+            )
+
+        try:
+            res_blank = writer.write_station(
+                batch_file,
+                station_name="Blank Stock",
+                device=blank_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_transport=_asgi_transport(real_fleet_client),
+                facts_reader=lambda: [blank_disk],
+                confirm_fn=lambda p: (prompts_blank.append(p), "y")[1],
+                child_runner=_root_child_blank,
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_blank.station_name == "Blank Stock"
+            assert len(prompts_blank) == 1
+            assert "permission denied" in prompts_blank[0].lower()
+            assert "root writer child" in prompts_blank[0].lower()
+            parsed = table.parse_gpt(blank_path)
+            assert str(parsed.disk_guid) == res_blank.gpt_guid
+        finally:
+            blank_path.chmod(0o600)
+            blank_path.unlink(missing_ok=True)
+
+        # 2. Existing station disk unreadable by operator, readable by root child:
+        #    parent notifies in prompt, root child refuses untouched and minted token is revoked!
+        st_path = _create_station_gpt_disk(
+            tmp_path / "stock_station.raw",
+            station_id=str(uuid.uuid4()),
+            recording_file=("silvasonic/recorder/mic0/seg.flac", b"fLaC"),
+        )
+        before_st_fp = _sparse_disk_fingerprint(st_path)
+        st_disk = _disk_info_for_sparse(st_path, serial="STOCK-STAT-2")
+        st_path.chmod(0)
+        prompts_st: list[str] = []
+        child_ran = False
+
+        def _root_child_station(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            nonlocal child_ran
+            child_ran = True
+            st_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [st_disk], _allow_sparse_file_for_tests=True
+            )
+
+        try:
+            with pytest.raises(disks.DiskRefusalError) as exc_st:
+                writer.write_station(
+                    batch_file,
+                    station_name="Station Stock",
+                    device=st_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache_dir,
+                    secret_command=[str(secret_helper)],
+                    fleet_admin_url="http://fleet-admin.example.invalid",
+                    fleet_transport=_asgi_transport(real_fleet_client),
+                    facts_reader=lambda: [st_disk],
+                    confirm_fn=lambda p: (prompts_st.append(p), "y")[1],
+                    child_runner=_root_child_station,
+                    _allow_sparse_file_for_tests=True,
+                )
+            assert exc_st.value.rule == disks.RULE_STATION_DATA
+            assert child_ran is True
+            assert len(prompts_st) == 1
+            assert "permission denied" in prompts_st[0].lower()
+            st_path.chmod(0o600)
+            assert _sparse_disk_fingerprint(st_path) == before_st_fp
+            # Token minted for Station Stock was revoked when the root child refused!
+            toks = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+            assert [t["station_id"] for t in toks] == [res_blank.station_id]
+        finally:
+            st_path.chmod(0o600)
+            st_path.unlink(missing_ok=True)
+
+        # 3. Non-permission EIO in parent still fails closed BEFORE prompt, fleet, or ledger!
+        eio_path = _make_sparse_disk(tmp_path / "eio_disk.raw")
+        eio_disk = _disk_info_for_sparse(eio_path, serial="STOCK-EIO-3")
+        asked_eio: list[str] = []
+
+        def _raise_eio(_p: Path, **_kw: Any) -> disks.ExistingStationProbe:
+            return disks.ExistingStationProbe(
+                has_six_labels=False,
+                unreadable_io_error=True,
+                probe_error=f"cannot read {eio_path} (Input/output error)",
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(disks, "probe_existing_station_data", _raise_eio)
+            with pytest.raises(disks.DiskRefusalError) as exc_eio:
+                writer.write_station(
+                    batch_file,
+                    station_name="Station Stock",
+                    device=eio_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache_dir,
+                    secret_command=[str(secret_helper)],
+                    facts_reader=lambda: [eio_disk],
+                    confirm_fn=lambda p: (asked_eio.append(p), "y")[1],
+                    _allow_sparse_file_for_tests=True,
+                )
+        assert exc_eio.value.rule == disks.RULE_STATION_DATA
+        assert asked_eio == []
+        _ = errno.EIO
+        lp = ledger.ledger_path_for_batch(batch_file)
+        assert [e.name for e in ledger.read_ledger(lp) if e.event == "written"] == ["Blank Stock"]
+        eio_path.unlink(missing_ok=True)
