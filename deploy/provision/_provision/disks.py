@@ -37,6 +37,8 @@ RULE_MOUNTED: str = "mounted"
 RULE_MIN_SIZE: str = "min_size"
 RULE_STATION_DATA: str = "station_data"
 RULE_BUSY: str = "busy"
+RULE_READ_ONLY: str = "read_only"
+RULE_MEDIUM_CHANGED: str = "medium_changed"
 
 #: Transport strings accepted as removable/external media without override (ADR-0057 §2.4).
 ALLOWED_REMOVABLE_TRANSPORTS: frozenset[str] = frozenset({"usb", "mmc"})
@@ -1209,10 +1211,21 @@ def unmount_desktop_mounts(
 
     prefix = ["sudo"] if use_sudo else []
     for dev in targets:
-        proc = runner([*prefix, "umount", "--all-targets", dev], redactor=redactor)
+        try:
+            proc = (
+                runner([*prefix, "umount", "--all-targets", dev], redactor=redactor, timeout=None)
+                if use_sudo
+                else runner([*prefix, "umount", "--all-targets", dev], redactor=redactor)
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DiskRefusalError(
+                RULE_MOUNTED, f"failed to unmount desktop mount on {dev}: {exc}"
+            ) from exc
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise DiskError(f"failed to unmount desktop mount on {dev}: {err}")
+            raise DiskRefusalError(
+                RULE_MOUNTED, f"failed to unmount desktop mount on {dev}: {err}"
+            )
         unmounted.append(dev)
     return unmounted
 

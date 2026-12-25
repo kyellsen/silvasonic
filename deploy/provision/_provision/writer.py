@@ -514,20 +514,37 @@ def write_station(
         if disks.RULE_MIN_SIZE not in _skip_checks_for_tests:
             figures = disks.compute_size_figures(disk.size_bytes)
 
-        # Warn if retrying a `started` station onto a different medium serial (L1, ADR §2.3).
-        prior_medium_warning: str | None = None
-        if (
-            reservation.is_retry
-            and reservation.prior_medium_serial
-            and disk.serial.strip()
-            and reservation.prior_medium_serial.strip() != disk.serial.strip()
-        ):
-            prior_medium_warning = (
-                f"Warning: an interrupted write for station {station_spec.name!r} targeted "
-                f"medium serial {reservation.prior_medium_serial!r}, whereas this disk has "
-                f"serial {disk.serial.strip()!r}. Ensure the earlier medium is wiped or "
-                "destroyed so two media never share one station identity."
+        # Warn if retrying a `started` station when one or more distinct earlier interrupted
+        # media may still carry this station's identity (R6/L3, ADR §2.3).
+        current_serial = disk.serial.strip()
+        prior_candidates = (
+            reservation.prior_medium_serials
+            if reservation.prior_medium_serials
+            else (
+                (reservation.prior_medium_serial.strip(),)
+                if reservation.prior_medium_serial and reservation.prior_medium_serial.strip()
+                else ()
             )
+        )
+        other_prior_serials = tuple(s for s in prior_candidates if s and s != current_serial)
+        prior_medium_warning: str | None = None
+        if reservation.is_retry and other_prior_serials:
+            serial_list = ", ".join(repr(s) for s in other_prior_serials)
+            current_desc = repr(current_serial) if current_serial else "(no serial)"
+            if len(other_prior_serials) == 1:
+                prior_medium_warning = (
+                    f"Warning: an interrupted write for station {station_spec.name!r} targeted "
+                    f"medium serial {serial_list}, whereas this disk has serial {current_desc}. "
+                    "Ensure the earlier medium is wiped or destroyed so two media never share "
+                    "one station identity."
+                )
+            else:
+                prior_medium_warning = (
+                    f"Warning: interrupted writes for station {station_spec.name!r} targeted "
+                    f"medium serials {serial_list}, whereas this disk has serial {current_desc}. "
+                    "Ensure every earlier medium is wiped or destroyed so two media never share "
+                    "one station identity."
+                )
             emit(prior_medium_warning)
 
         # 4. Print disk, contents, station, and §2.4 figures and ask ONCE (R8, chief_2 #1).
@@ -687,118 +704,128 @@ def write_station(
         # 8. Stage 0700 in-memory tree, run single privileged child (which unmounts desktop
         #    automounts directly without a second sudo, L2), and record step 7 (`written`).
         del unmount_runner  # retained in signature for compatibility; unmounting runs in child.
-        with staging.stage_station(
-            spec,
-            station_spec,
-            prepared=prepared,
-            gateway_login=gw_secret,
-            wifi=wifi_secret,
-            fleet_token=token_secret,
-            existing_station_id=reservation.station_id,
-            persistence_tsv=persistence_tsv,
-            redactor=redactor,
-        ) as staged:
-            plan = WritePlan(
-                device_path=disk.path,
-                expected_real_path=disk.real_path,
-                expected_model=disk.model,
-                expected_serial=disk.serial,
-                expected_size_bytes=disk.size_bytes,
-                expected_st_rdev=disk.st_rdev,
-                expected_st_ino=disk.st_ino,
-                boot_img_path=str(prepared.boot_img_path),
-                boot_size_bytes=prepared.bundle_manifest.boot_size_bytes,
-                boot_sha256=prepared.bundle_manifest.boot_sha256,
-                root_img_path=str(prepared.root_img_path),
-                root_size_bytes=prepared.bundle_manifest.root_size_bytes,
-                root_sha256=prepared.bundle_manifest.root_sha256,
-                bootsel_dir=str(staged.bootsel_dir),
-                data_dir=str(staged.data_dir),
-                data_manifest=tuple(
-                    PlanManifestEntry(
-                        rel_path=e.rel_path,
-                        kind=e.kind,
-                        uid=e.uid,
-                        gid=e.gid,
-                        mode=e.mode,
-                    )
-                    for e in staged.manifest.entries
-                ),
-                readback_files=_select_readback_files(staged.manifest),
-                explicit_device=explicit_device,
-                confirmed_serial=confirmed_serial,
-                confirmed_model=confirmed_model,
-                confirmed_size_gib=confirmed_size_gib,
-                wipe=wipe,
-                confirmed_wipe_serial=confirmed_wipe_serial,
-                allow_resume_station_id=allow_resume_id,
-                unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
-                expected_sector_size=disk.logical_sector_size,
-                check_inspected_contents=True,
-                expected_has_six_labels=pre_probe.has_six_labels,
-                expected_station_id=pre_probe.station_id,
-                expected_has_recordings=pre_probe.has_recordings,
-            )
-            plan_path = staged.root_dir / "write-plan.json"
-            save_write_plan(plan, plan_path)
 
-            runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
-            try:
-                write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
-            except disks.DiskRefusalError:
-                # Child refused before writing a byte (e.g. deferred station probe on a
-                # stock 0660 block device); mark this started attempt untouched so retry never
-                # warns to wipe the refused medium (M1), and revoke any freshly minted token (L1).
-                with contextlib.suppress(ledger.LedgerError):
-                    ledger.mark_started_refused(
-                        ledger_path,
-                        reservation.name,
-                        started_event.timestamp,
-                        attempt_id=started_event.attempt_id,
-                    )
-                if token_id is not None and active_fleet_client is not None:
-                    with contextlib.suppress(Exception):
-                        active_fleet_client.revoke_token(token_id)
-                raise
+        def _cleanup_pre_write_refusal() -> None:
+            with contextlib.suppress(ledger.LedgerError):
+                ledger.mark_started_refused(
+                    ledger_path,
+                    reservation.name,
+                    started_event.timestamp,
+                    attempt_id=started_event.attempt_id,
+                )
+            if token_id is not None and active_fleet_client is not None:
+                with contextlib.suppress(Exception):
+                    active_fleet_client.revoke_token(token_id)
 
-            # Step 7 (ledger): durably append `written` and clear active claim.
-            medium_done = ledger.MediumRecord(
-                model=disk.model or None,
-                size_bytes=disk.size_bytes,
-                serial=disk.serial or None,
-                gpt_guid=write_res.gpt_guid,
-            )
-            ledger.record_write_completed(
-                ledger_path,
-                batch_id=spec.batch_id,
-                station_id=staged.station_id,
-                name=station_spec.name,
-                host=station_spec.host,
-                bundle_release=prepared.bundle_manifest.release,
-                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-                medium=medium_done,
-                token_id=token_id,
-                token_prefix=token_prefix,
-                token_status=token_status,
-                ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+        child_started = False
+        try:
+            with staging.stage_station(
+                spec,
+                station_spec,
+                prepared=prepared,
+                gateway_login=gw_secret,
+                wifi=wifi_secret,
+                fleet_token=token_secret,
+                existing_station_id=reservation.station_id,
+                persistence_tsv=persistence_tsv,
                 redactor=redactor,
-            )
+            ) as staged:
+                plan = WritePlan(
+                    device_path=disk.path,
+                    expected_real_path=disk.real_path,
+                    expected_model=disk.model,
+                    expected_serial=disk.serial,
+                    expected_size_bytes=disk.size_bytes,
+                    expected_st_rdev=disk.st_rdev,
+                    expected_st_ino=disk.st_ino,
+                    boot_img_path=str(prepared.boot_img_path),
+                    boot_size_bytes=prepared.bundle_manifest.boot_size_bytes,
+                    boot_sha256=prepared.bundle_manifest.boot_sha256,
+                    root_img_path=str(prepared.root_img_path),
+                    root_size_bytes=prepared.bundle_manifest.root_size_bytes,
+                    root_sha256=prepared.bundle_manifest.root_sha256,
+                    bootsel_dir=str(staged.bootsel_dir),
+                    data_dir=str(staged.data_dir),
+                    data_manifest=tuple(
+                        PlanManifestEntry(
+                            rel_path=e.rel_path,
+                            kind=e.kind,
+                            uid=e.uid,
+                            gid=e.gid,
+                            mode=e.mode,
+                        )
+                        for e in staged.manifest.entries
+                    ),
+                    readback_files=_select_readback_files(staged.manifest),
+                    explicit_device=explicit_device,
+                    confirmed_serial=confirmed_serial,
+                    confirmed_model=confirmed_model,
+                    confirmed_size_gib=confirmed_size_gib,
+                    wipe=wipe,
+                    confirmed_wipe_serial=confirmed_wipe_serial,
+                    allow_resume_station_id=allow_resume_id,
+                    unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
+                    expected_sector_size=disk.logical_sector_size,
+                    check_inspected_contents=True,
+                    expected_has_six_labels=pre_probe.has_six_labels,
+                    expected_station_id=pre_probe.station_id,
+                    expected_has_recordings=pre_probe.has_recordings,
+                )
+                plan_path = staged.root_dir / "write-plan.json"
+                save_write_plan(plan, plan_path)
 
-            return ProvisionedMediumResult(
-                batch_id=spec.batch_id,
-                station_id=staged.station_id,
-                station_name=station_spec.name,
-                host=station_spec.host,
-                device_path=disk.path,
-                gpt_guid=write_res.gpt_guid,
-                bundle_release=prepared.bundle_manifest.release,
-                token_id=token_id,
-                token_prefix=token_prefix,
-                token_status=token_status,
-                ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
-                total_bytes=write_res.total_bytes,
-                total_seconds=write_res.total_seconds,
-            )
+                runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
+                child_started = True
+                try:
+                    write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+                except disks.DiskRefusalError:
+                    # R5 (L2): every failure before the first byte is changed is a refusal;
+                    # mark this started attempt untouched and revoke any freshly minted token.
+                    _cleanup_pre_write_refusal()
+                    raise
+
+                # Step 7 (ledger): durably append `written` and clear active claim.
+                medium_done = ledger.MediumRecord(
+                    model=disk.model or None,
+                    size_bytes=disk.size_bytes,
+                    serial=disk.serial or None,
+                    gpt_guid=write_res.gpt_guid,
+                )
+                ledger.record_write_completed(
+                    ledger_path,
+                    batch_id=spec.batch_id,
+                    station_id=staged.station_id,
+                    name=station_spec.name,
+                    host=station_spec.host,
+                    bundle_release=prepared.bundle_manifest.release,
+                    bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                    medium=medium_done,
+                    token_id=token_id,
+                    token_prefix=token_prefix,
+                    token_status=token_status,
+                    ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                    redactor=redactor,
+                )
+
+                return ProvisionedMediumResult(
+                    batch_id=spec.batch_id,
+                    station_id=staged.station_id,
+                    station_name=station_spec.name,
+                    host=station_spec.host,
+                    device_path=disk.path,
+                    gpt_guid=write_res.gpt_guid,
+                    bundle_release=prepared.bundle_manifest.release,
+                    token_id=token_id,
+                    token_prefix=token_prefix,
+                    token_status=token_status,
+                    ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
+                    total_bytes=write_res.total_bytes,
+                    total_seconds=write_res.total_seconds,
+                )
+        except Exception:
+            if not child_started:
+                _cleanup_pre_write_refusal()
+            raise
     finally:
         if not started_written and not fleet_registered:
             with contextlib.suppress(ledger.LedgerError):

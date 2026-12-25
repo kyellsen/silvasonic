@@ -707,7 +707,18 @@ def _exclusive_device_handle(
     allow_regular_file: bool,
 ) -> Any:
     """Open *real_path* exclusively with ``O_EXCL`` + ``flock`` and verify inode/rdev."""
-    lock_fd = os.open(str(real_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        lock_fd = os.open(str(real_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        rule = (
+            disks.RULE_READ_ONLY
+            if exc.errno in {errno.EROFS, errno.EACCES}
+            else disks.RULE_NODE_TYPE
+        )
+        raise disks.DiskRefusalError(
+            rule,
+            f"cannot open {real_path} for exclusive lock before writing: {exc.strerror or exc}",
+        ) from exc
     try:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -715,6 +726,11 @@ def _exclusive_device_handle(
             raise disks.DiskRefusalError(
                 disks.RULE_BUSY,
                 f"device {real_path} is busy (locked by another provisioning process)",
+            ) from exc
+        except OSError as exc:
+            raise disks.DiskRefusalError(
+                disks.RULE_BUSY,
+                f"cannot lock {real_path} before writing: {exc.strerror or exc}",
             ) from exc
 
         class _Handle:
@@ -733,10 +749,22 @@ def _exclusive_device_handle(
                         os.O_RDWR | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                     )
                 except OSError as exc:
-                    if not self._opened_once and exc.errno == errno.EBUSY:
+                    if not self._opened_once:
+                        if exc.errno == errno.EBUSY:
+                            raise disks.DiskRefusalError(
+                                disks.RULE_BUSY,
+                                f"device {real_path} is busy (O_EXCL): {exc.strerror or exc}",
+                            ) from exc
+                        if exc.errno in {errno.EROFS, errno.EACCES}:
+                            raise disks.DiskRefusalError(
+                                disks.RULE_READ_ONLY,
+                                f"device {real_path} is write-protected or not writable: "
+                                f"{exc.strerror or exc}",
+                            ) from exc
                         raise disks.DiskRefusalError(
-                            disks.RULE_BUSY,
-                            f"device {real_path} is busy (O_EXCL): {exc.strerror or exc}",
+                            disks.RULE_NODE_TYPE,
+                            f"cannot open {real_path} exclusively before writing: "
+                            f"{exc.strerror or exc}",
                         ) from exc
                     raise WriterChildError(
                         f"cannot open {real_path} exclusively (O_EXCL): {exc.strerror or exc}"
@@ -872,12 +900,17 @@ def _child_reverify_plan(
         expected_st_rdev=plan.expected_st_rdev,
         expected_st_ino=plan.expected_st_ino,
     )
-    all_disks = facts_reader()
-    disk = disks.resolve_device_disk(
-        Path(plan.device_path),
-        all_disks,
-        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-    )
+    try:
+        all_disks = facts_reader()
+        disk = disks.resolve_device_disk(
+            Path(plan.device_path),
+            all_disks,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        )
+    except disks.DiskRefusalError:
+        raise
+    except disks.DiskError as exc:
+        raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
     if disk.real_path != plan.expected_real_path:
         raise disks.DiskRefusalError(
             disks.RULE_NODE_TYPE,
@@ -1034,8 +1067,9 @@ def execute_write_plan(
     real_path = Path(disk.real_path)
     bootsel_part = layout.partition_by_label("bootsel")
     if bootsel_part.start_lba != 2048:
-        raise WriterChildError(
-            f"bootsel start LBA must be 2048 (1 MiB), got {bootsel_part.start_lba}"
+        raise disks.DiskRefusalError(
+            disks.RULE_MIN_SIZE,
+            f"bootsel start LBA must be 2048 (1 MiB), got {bootsel_part.start_lba}",
         )
 
     boot_img = Path(plan.boot_img_path)

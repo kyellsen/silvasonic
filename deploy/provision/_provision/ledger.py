@@ -806,6 +806,30 @@ class StationReservation:
     is_retry: bool
     prior_token_ids: tuple[str, ...]
     prior_medium_serial: str | None = None
+    prior_medium_serials: tuple[str, ...] = ()
+
+
+def _prior_interrupted_medium_serials(
+    st_events: Sequence[LedgerEvent],
+    claim_rec: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Return every distinct non-refused ``started`` medium serial in chronological order (R6)."""
+    refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
+    refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
+    serials: list[str] = []
+    for ev in st_events:
+        if ev.event != "started":
+            continue
+        is_refused = (
+            ev.attempt_id in refused_aids
+            if ev.attempt_id is not None
+            else ev.timestamp in refused_ts
+        )
+        if is_refused:
+            continue
+        if ev.medium is not None and ev.medium.serial and ev.medium.serial.strip():
+            serials.append(ev.medium.serial.strip())
+    return tuple(dict.fromkeys(serials))
 
 
 def reserve_station_for_write(
@@ -875,28 +899,14 @@ def reserve_station_for_write(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
                 claim_rec = claims.get(name, {})
-                refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
-                refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
-                prior_serial = next(
-                    (
-                        ev.medium.serial
-                        for ev in reversed(st_events)
-                        if ev.event == "started"
-                        and not (
-                            ev.attempt_id in refused_aids
-                            if ev.attempt_id is not None
-                            else ev.timestamp in refused_ts
-                        )
-                        and ev.medium is not None
-                        and ev.medium.serial
-                    ),
-                    None,
-                )
+                prior_serials = _prior_interrupted_medium_serials(st_events, claim_rec)
+                prior_serial = prior_serials[-1] if prior_serials else None
                 station_id = last.station_id
                 is_retry = True
             else:
                 prior_ids = ()
                 prior_serial = None
+                prior_serials = ()
                 claim_entry = claims.get(name)
                 claimed_sid = (
                     claim_entry.get("station_id")
@@ -918,6 +928,7 @@ def reserve_station_for_write(
                 is_retry=is_retry,
                 prior_token_ids=prior_ids,
                 prior_medium_serial=prior_serial,
+                prior_medium_serials=prior_serials,
             )
 
         # Auto-pick mode: first resume any interrupted (dead-PID) `started` station in this batch,
@@ -934,23 +945,8 @@ def reserve_station_for_write(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
                 claim_rec = claims.get(name, {})
-                refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
-                refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
-                prior_serial = next(
-                    (
-                        ev.medium.serial
-                        for ev in reversed(st_events)
-                        if ev.event == "started"
-                        and not (
-                            ev.attempt_id in refused_aids
-                            if ev.attempt_id is not None
-                            else ev.timestamp in refused_ts
-                        )
-                        and ev.medium is not None
-                        and ev.medium.serial
-                    ),
-                    None,
-                )
+                prior_serials = _prior_interrupted_medium_serials(st_events, claim_rec)
+                prior_serial = prior_serials[-1] if prior_serials else None
                 station_id = st_events[-1].station_id
                 _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
                 return StationReservation(
@@ -960,6 +956,7 @@ def reserve_station_for_write(
                     is_retry=True,
                     prior_token_ids=prior_ids,
                     prior_medium_serial=prior_serial,
+                    prior_medium_serials=prior_serials,
                 )
             if not st_events and host.lower() not in host_owner:
                 claim_entry = claims.get(name)
