@@ -305,15 +305,26 @@ class TestWriteOrderAndKillRecoveryN6:
         positions = [steps_seen.index(marker) for marker in expected_order]
         assert positions == sorted(positions), steps_seen
 
-        # R5 & R6: GPT parsed by parse_gpt, bootsel starts at sector 2048.
+        # R5 & R6: GPT parsed by parse_gpt, bootsel starts at sector 2048 and fits its partition.
+        import struct
+
         parsed_gpt = table.parse_gpt(disk_path)
         assert str(parsed_gpt.disk_guid) == res.gpt_guid
         by_label = {p.label: p for p in parsed_gpt.partitions}
         assert set(by_label) == set(table.PARTITION_LABELS)
         assert by_label["bootsel"].start_lba == 2048
 
-        # R6: autoboot.txt in bootsel, state.json read by read_state, mark by provisioned.py.
+        # R5 (L3): FAT32 BPB sector count must not exceed the bootsel partition size.
         bs_off = by_label["bootsel"].start_lba * 512
+        with disk_path.open("rb") as bpb_fh:
+            bpb_fh.seek(bs_off)
+            bpb = bpb_fh.read(512)
+        fat_tot16 = struct.unpack_from("<H", bpb, 0x13)[0]
+        fat_tot32 = struct.unpack_from("<I", bpb, 0x20)[0]
+        fat_sectors = fat_tot16 or fat_tot32
+        assert 0 < fat_sectors <= by_label["bootsel"].size_sectors
+
+        # R6: autoboot.txt in bootsel, state.json read by read_state, mark by provisioned.py.
         ab_bytes = _mtype_read(disk_path, bs_off, "::/autoboot.txt")
         assert ab_bytes == autoboot.AUTOBOOT_CONTENT_A
 
@@ -438,12 +449,13 @@ class TestWriteOrderAndKillRecoveryN6:
             "after_machine_id_root-a",
             "after_data",
             "gpt_before_protective_mbr",
+            "after_gpt",
         ],
     )
     def test_kill_at_every_step_leaves_blank_disk_and_retry_completes_with_one_token_n6(
         self, tmp_path: Path, real_fleet_client: TestClient, kill_point: str
     ) -> None:
-        """R2 & N6: kill at each step leaves no GPT for firmware; retry reuses id and 1 token."""
+        """R2 & N6: kill at each step (incl. after_gpt) recovers with same id and 1 token."""
         from _provision import ledger, writer, writer_child
         from silvasonic_layout import table
 
@@ -485,8 +497,12 @@ class TestWriteOrderAndKillRecoveryN6:
             )
 
         # Before step 6 protective_mbr: disk has NO valid GPT (blank to firmware)!
-        with pytest.raises(table.TableParseError):
+        # After step 6 (after_gpt, before step 7): GPT exists and retry resumes without --wipe.
+        if kill_point == "after_gpt":
             table.parse_gpt(disk_path)
+        else:
+            with pytest.raises(table.TableParseError):
+                table.parse_gpt(disk_path)
 
         # Ledger holds `started` with the first station_id and first token_id.
         lp = ledger.ledger_path_for_batch(batch_file)
