@@ -535,6 +535,9 @@ class TestStagedTreeAndManifest:
         for raw_ssid, expected_line in (
             ("12;34;", "ssid=49;50;59;51;52;59;\n"),
             ("12;34", "ssid=49;50;59;51;52;\n"),
+            ("a\\;b", "ssid=97;92;59;98;\n"),
+            ("12; 34;", "ssid=49;50;59;32;51;52;59;\n"),
+            ("BenchNet", "ssid=66;101;110;99;104;78;101;116;\n"),
         ):
             wifi = prov_secrets.WifiSecret(ssid=raw_ssid, psk="passphrase-123")
             with staging.stage_station(
@@ -816,6 +819,8 @@ assert not issues and spec is not None
 gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash={TEST_BCRYPT_HASH!r})
 ctx = staging.stage_station(spec, spec.stations[0], prepared=prepared, gateway_login=gw)
 st = ctx.__enter__()
+# L4a: disable generator finally cleanup so ONLY the registered atexit handler removes the tree.
+staging._unregister_and_remove_dir = lambda _p: None
 print(str(st.root_dir), flush=True)
 """
         proc = subprocess.run(

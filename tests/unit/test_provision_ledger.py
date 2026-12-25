@@ -226,9 +226,10 @@ class TestLedgerTornLastLine:
         assert not isinstance(exc_info.value, ledger.TornLedgerError)
         assert exc_info.value.line_number == 2
 
-    def test_check_cli_reports_torn_ledger_and_already_written_station(
+    def test_check_cli_reports_torn_ledger_done_station_and_foreign_batch_id(
         self, tmp_path: Path
     ) -> None:
+        """L7: same-batch written station passes as done; foreign batch.id and torn tail fail."""
         from _provision import ledger
 
         built = build_test_slot_bundle(tmp_path / "b")
@@ -250,6 +251,10 @@ bundle_sha256 = "{built.bundle_sha256}"
 [[stations]]
 name = "Meadow North"
 gateway_login = "bench-gw"
+
+[[stations]]
+name = "Brook West"
+gateway_login = "bench-gw"
 """,
             encoding="utf-8",
         )
@@ -262,8 +267,35 @@ gateway_login = "bench-gw"
         )
         ledger.append_event(lp, ev)
 
-        # 1. Written station is refused by check.
+        # 1. Written station under the same batch.id passes and is reported as done (L7).
         proc1 = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_SCRIPT),
+                "check",
+                str(batch_file),
+                "--keyring",
+                str(built.keyring_path),
+                "--cache-dir",
+                str(cache_dir),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc1.returncode == 0, proc1.stderr
+        doc = json.loads(proc1.stdout)
+        assert doc["ok"] is True
+        assert doc["done_count"] == 1
+        assert doc["done_stations"] == ["Meadow North"]
+        assert {s["name"]: s["status"] for s in doc["stations"]} == {
+            "Meadow North": "done",
+            "Brook West": "pending",
+        }
+
+        # Human output also passes and reports done count.
+        proc1_text = subprocess.run(
             [
                 sys.executable,
                 str(PROVISION_SCRIPT),
@@ -278,10 +310,45 @@ gateway_login = "bench-gw"
             text=True,
             check=False,
         )
-        assert proc1.returncode != 0
-        assert "already_written" in (proc1.stdout + proc1.stderr)
+        assert proc1_text.returncode == 0, proc1_text.stderr
+        assert "1 done" in proc1_text.stdout
 
-        # 2. Torn last line in ledger is reported by check.
+        # 2. A ledger belonging to another batch.id is refused (L7).
+        other_batch = tmp_path / "other.toml"
+        other_batch.write_text(
+            f"""
+[batch]
+id = "autumn-2027"
+bundle = "{built.bundle_path}"
+bundle_sha256 = "{built.bundle_sha256}"
+
+[[stations]]
+name = "Meadow North"
+gateway_login = "bench-gw"
+""",
+            encoding="utf-8",
+        )
+        other_lp = ledger.ledger_path_for_batch(other_batch)
+        ledger.append_event(other_lp, ev)  # batch_id="spring-2027" != "autumn-2027"
+        proc_foreign = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_SCRIPT),
+                "check",
+                str(other_batch),
+                "--keyring",
+                str(built.keyring_path),
+                "--cache-dir",
+                str(cache_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_foreign.returncode != 0
+        assert "batch" in (proc_foreign.stdout + proc_foreign.stderr).lower()
+
+        # 3. Torn last line in ledger is reported by check.
         lp.write_bytes(lp.read_bytes() + b'{"event":"started","name":"CutOff')
         proc2 = subprocess.run(
             [
@@ -727,3 +794,79 @@ except ledger.LedgerError as exc:
                 bundle_sha256="a" * 64,
                 retry_interrupted=True,
             )
+
+    def test_l1_failed_claim_leaves_no_started_line(self, tmp_path: Path) -> None:
+        """R0/L1: damaged claims file fails BEFORE appending any started line."""
+        from _provision import ledger
+
+        lp = tmp_path / "l1_next.ledger.jsonl"
+        ledger._claims_path_for_ledger(lp).write_text("{damaged", encoding="utf-8")
+        cands = [("One", "h-one"), ("Two", "h-two"), ("Three", "h-three")]
+        for _ in range(3):
+            with pytest.raises(ledger.LedgerError):
+                ledger.claim_next_station(
+                    lp,
+                    batch_id="b",
+                    candidates=cands,
+                    bundle_release="r",
+                    bundle_sha256="0" * 64,
+                )
+        assert not lp.exists() or ledger.read_ledger(lp) == []
+
+        # Named claim must also leave no started line when claims file is damaged.
+        lp2 = tmp_path / "l1_named.ledger.jsonl"
+        ledger._claims_path_for_ledger(lp2).write_text("{damaged", encoding="utf-8")
+        with pytest.raises(ledger.LedgerError):
+            ledger.claim_station_for_retry_or_replace(
+                lp2,
+                batch_id="b",
+                name="One",
+                host="h-one",
+                bundle_release="r",
+                bundle_sha256="0" * 64,
+            )
+        assert not lp2.exists() or ledger.read_ledger(lp2) == []
+
+    @pytest.mark.parametrize("entry", ["garbage", {"pid": "not-an-int"}, {"starttime": "1"}])
+    def test_l2_malformed_claim_entry_is_refused(self, tmp_path: Path, entry: object) -> None:
+        """R0/L2: any malformed entry in .claims.json is refused."""
+        from _provision import ledger
+
+        lp = tmp_path / "l2.ledger.jsonl"
+        ledger.append_event(
+            lp,
+            ledger.LedgerEvent(
+                event="started",
+                batch_id="b",
+                station_id=str(uuid.uuid4()),
+                name="One",
+                host="h-one",
+            ),
+        )
+        ledger._claims_path_for_ledger(lp).write_text(json.dumps({"One": entry}), encoding="utf-8")
+        with pytest.raises(ledger.LedgerError):
+            ledger.claim_station_for_retry_or_replace(
+                lp,
+                batch_id="b",
+                name="One",
+                host="h-one",
+                bundle_release="r",
+                bundle_sha256="0" * 64,
+                retry_interrupted=True,
+            )
+
+    def test_l8_redactor_error_in_ledger_names_cause(self, tmp_path: Path) -> None:
+        """R0/L8: a registered secret substring match names both the field and the cause."""
+        from _provision import ledger
+        from _provision.secrets import SecretLeakError, SecretRedactor
+
+        lp = tmp_path / "l8_cause.ledger.jsonl"
+        redactor = SecretRedactor()
+        redactor.register("silvasonic")
+        ev = _sample_event(event="started", name="One", host="silvasonic-one")
+        with pytest.raises(SecretLeakError) as exc_info:
+            ledger.append_event(lp, ev, redactor=redactor)
+        msg = str(exc_info.value).lower()
+        assert "host" in msg
+        assert "substring" in msg or "registered secret" in msg
+        assert "cause" in msg or "overlap" in msg or "matches" in msg
