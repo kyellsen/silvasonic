@@ -15,7 +15,9 @@ from __future__ import annotations
 import contextlib
 import json
 import shutil
+import subprocess
 import sys
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +36,7 @@ from _provision import (
 from _provision.secrets import (
     SecretRedactor,
     SecretResolver,
+    assert_clean_subprocess_args,
     run_clean_subprocess,
 )
 from _provision.writer_child import (
@@ -107,22 +110,55 @@ def run_sudo_writer_child(
     *,
     redactor: SecretRedactor | None = None,
     progress_fn: ProgressFn | None = None,
-    runner: disks.SubprocessRunner = run_clean_subprocess,
+    runner: disks.SubprocessRunner | None = None,
 ) -> WriteResult:
-    """Spawn the single privileged child via ``sudo`` passing ONLY ``--plan <plan_path>``."""
+    """Spawn the single privileged child via ``sudo`` and stream stderr progress live (M3)."""
     cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--plan", str(plan_path)]
-    proc = runner(cmd, redactor=redactor, timeout=None)
-    stderr_text = proc.stderr.decode("utf-8", errors="replace")
-    if redactor is not None:
-        stderr_text = redactor.redact(stderr_text)
-    if progress_fn is not None and stderr_text.strip():
-        for line in stderr_text.splitlines():
-            progress_fn(line)
-    if proc.returncode != 0:
-        detail = stderr_text.strip() or f"exit status {proc.returncode}"
+    if runner is not None:
+        proc = runner(cmd, redactor=redactor, timeout=None)
+        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        if redactor is not None:
+            stderr_text = redactor.redact(stderr_text)
+        if progress_fn is not None and stderr_text.strip():
+            for line in stderr_text.splitlines():
+                progress_fn(line)
+        stdout_bytes = proc.stdout
+        returncode = proc.returncode
+    else:
+        clean_env = assert_clean_subprocess_args(cmd, redactor=redactor)
+        stdout_chunks: list[bytes] = []
+        stderr_lines: list[str] = []
+        with subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=clean_env,
+        ) as popen:
+            assert popen.stdout is not None and popen.stderr is not None
+
+            def _drain_stdout() -> None:
+                assert popen.stdout is not None
+                stdout_chunks.append(popen.stdout.read())
+
+            out_thread = threading.Thread(target=_drain_stdout, daemon=True)
+            out_thread.start()
+            for raw_line in popen.stderr:
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if redactor is not None:
+                    line = redactor.redact(line)
+                stderr_lines.append(line)
+                if progress_fn is not None and line:
+                    progress_fn(line)
+            out_thread.join()
+            returncode = popen.wait()
+        stdout_bytes = b"".join(stdout_chunks)
+        stderr_text = "\n".join(stderr_lines)
+
+    if returncode != 0:
+        detail = stderr_text.strip() or f"exit status {returncode}"
         raise WriteError(f"privileged writer child failed: {detail}")
     try:
-        doc = json.loads(proc.stdout.decode("utf-8"))
+        doc = json.loads(stdout_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WriteError(f"privileged writer child returned invalid JSON: {exc}") from exc
     return WriteResult(

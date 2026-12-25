@@ -196,16 +196,13 @@ def sanitized_child_env(
     return clean
 
 
-def run_clean_subprocess(
+def assert_clean_subprocess_args(
     cmd: Sequence[str],
     *,
     env: Mapping[str, str] | None = None,
     redactor: SecretRedactor | None = None,
-    stdin_bytes: bytes | None = None,
-    timeout: float | None = 120.0,
-    cwd: Path | None = None,
-) -> subprocess.CompletedProcess[bytes]:
-    """Execute *cmd* after verifying no secret appears in argv or the child environment."""
+) -> dict[str, str]:
+    """Verify no secret appears in *cmd* or *env* and return a sanitized child environment."""
     if not cmd:
         raise ValueError("subprocess command must not be empty")
     for idx, arg in enumerate(cmd):
@@ -229,7 +226,20 @@ def run_clean_subprocess(
                     "refusing to pass secret-like literal to child process in environment "
                     f"variable {key}"
                 )
-    clean_env = sanitized_child_env(env, redactor=redactor)
+    return sanitized_child_env(env, redactor=redactor)
+
+
+def run_clean_subprocess(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+    stdin_bytes: bytes | None = None,
+    timeout: float | None = 120.0,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Execute *cmd* after verifying no secret appears in argv or the child environment."""
+    clean_env = assert_clean_subprocess_args(cmd, env=env, redactor=redactor)
     return subprocess.run(
         list(cmd),
         input=stdin_bytes,
