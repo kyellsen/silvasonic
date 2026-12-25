@@ -36,13 +36,16 @@ it is struck.
 from __future__ import annotations
 
 import ast
+import importlib.metadata
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
+import tomllib
 from collections import deque
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -130,6 +133,16 @@ DYNAMIC_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "silvasonic.birdnet.service",
         "_lazy",
     ): "lazy ML/numeric/audio loader over _LAZY_IMPORTS (resolved statically from _LAZY_IMPORTS)",
+}
+
+#: Third-party top-level modules re-exported by design by a declared library.
+#: Keys are normalized PyPI distribution names from ``pyproject.toml``; values
+#: are top-level import names their public API exposes directly.
+REEXPORTED_MODULES: dict[str, frozenset[str]] = {
+    # FastAPI is built on Starlette and documents importing ASGI/middleware/exception types from it.
+    "fastapi": frozenset({"starlette"}),
+    # Pydantic v2 exposes pydantic_core.PydanticCustomError for custom validation errors by design.
+    "pydantic": frozenset({"pydantic_core"}),
 }
 
 #: Edges that break a rule today, ``(importing module, imported module)``,
@@ -738,6 +751,91 @@ def central_disallowed_reaches(
     return found
 
 
+def _normalize_dist_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _requirement_dist_name(requirement: str) -> str:
+    match = re.match(r"^\s*([A-Za-z0-9_.-]+)", requirement)
+    return _normalize_dist_name(match.group(1)) if match else ""
+
+
+def _declared_distributions(pyproject_path: Path) -> set[str]:
+    with pyproject_path.open("rb") as handle:
+        data = tomllib.load(handle)
+    project = data.get("project", {})
+    raw: list[str] = []
+    deps = project.get("dependencies", [])
+    if isinstance(deps, list):
+        raw.extend(item for item in deps if isinstance(item, str))
+    opt_deps = project.get("optional-dependencies", {})
+    if isinstance(opt_deps, dict):
+        for group in opt_deps.values():
+            if isinstance(group, list):
+                raw.extend(item for item in group if isinstance(item, str))
+    return {name for req in raw if (name := _requirement_dist_name(req))}
+
+
+def undeclared_dependency_violations(
+    root: Path = ROOT,
+    *,
+    reexported: Mapping[str, Collection[str]] = REEXPORTED_MODULES,
+    packages_to_dists: Mapping[str, Sequence[str]] | None = None,
+) -> list[str]:
+    """Report third-party modules imported by a package without declaring them in pyproject.toml."""
+    pkg_dist_map = (
+        importlib.metadata.packages_distributions()
+        if packages_to_dists is None
+        else packages_to_dists
+    )
+    stdlib = sys.stdlib_module_names
+    found: list[str] = []
+
+    pkg_dirs = sorted(
+        path
+        for pattern in ("packages/*", "services/*", "central/*")
+        for path in root.glob(pattern)
+        if path.is_dir() and path.name != "test-utils"
+    )
+    for pkg_dir in pkg_dirs:
+        pyproject = pkg_dir / "pyproject.toml"
+        src_root = pkg_dir / "src" / "silvasonic"
+        if not pyproject.is_file() or not src_root.is_dir():
+            continue
+
+        declared = _declared_distributions(pyproject)
+        reexported_mods: set[str] = set()
+        for dist in declared:
+            reexported_mods.update(reexported.get(dist, ()))
+
+        rel_pkg = pkg_dir.relative_to(root).as_posix()
+        seen_missing: set[tuple[str, str]] = set()
+        for path in sorted(src_root.rglob("*.py")):
+            module = _module_name(path, src_root)
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            imports, _, _ = _scan_module(tree, module, is_package=_is_package(path))
+            for item in imports:
+                top = item.imported.split(".", 1)[0]
+                if not top or top == "silvasonic" or top in stdlib:
+                    continue
+                if top in reexported_mods:
+                    continue
+                dists = [_normalize_dist_name(d) for d in pkg_dist_map.get(top, ())]
+                if not dists:
+                    dists = [_normalize_dist_name(top)]
+                if any(d in declared for d in dists):
+                    continue
+                key = (module, top)
+                if key not in seen_missing:
+                    seen_missing.add(key)
+                    found.append(
+                        f"{rel_pkg}: {module}:{item.line} imports undeclared third-party "
+                        f"module {top!r} (distribution(s): {', '.join(dists)})"
+                    )
+
+    return sorted(found)
+
+
 def _excepted() -> set[tuple[str, str]]:
     return {edge for edges in EXCEPTIONS.values() for edge in edges}
 
@@ -785,6 +883,14 @@ class TestImportRules:
         assert not stale, (
             "DYNAMIC_IMPORT_ALLOWLIST entries no longer match; strike them:\n"
             + "\n".join(f"{mod}:{scope}" for mod, scope in stale)
+        )
+
+    def test_every_package_declares_its_third_party_imports(self) -> None:
+        """R2: every package declares every third-party module it imports in its pyproject.toml."""
+        broken = undeclared_dependency_violations(ROOT)
+        assert not broken, (
+            "package imports third-party module not declared in its own pyproject.toml:\n"
+            + "\n".join(broken)
         )
 
     def test_every_exception_still_breaks_a_rule(self, graph: Graph) -> None:
@@ -1163,3 +1269,31 @@ class TestReader:
             "silvasonic.core.schemas.api -> silvasonic.core.schemas.settings",
         ) in found
         assert not any(imp == "silvasonic.fleet.allowed_lazy" for imp, _ in found), found
+
+    def test_r2_undeclared_third_party_import_caught(self, tmp_path: Path) -> None:
+        """R2 (seed 12 / E05b): undeclared third-party imports fail; re-exports pass."""
+        api_dir = tmp_path / "services" / "api"
+        src_dir = api_dir / "src" / "silvasonic" / "api"
+        src_dir.mkdir(parents=True)
+        (api_dir / "pyproject.toml").write_text(
+            '[project]\nname = "silvasonic-api"\n'
+            'dependencies = ["fastapi>=0.115.0", "pydantic>=2.0.0"]\n',
+            encoding="utf-8",
+        )
+        (src_dir / "__init__.py").write_text("", encoding="utf-8")
+        (src_dir / "app.py").write_text(
+            "import importlib\n"
+            "import json\n"
+            "import onnxruntime\n"
+            "from starlette.responses import Response\n"
+            "from pydantic_core import PydanticCustomError\n"
+            "def f():\n"
+            "    importlib.import_module('anyio')\n",
+            encoding="utf-8",
+        )
+        broken = undeclared_dependency_violations(tmp_path)
+        assert any("'onnxruntime'" in msg for msg in broken), broken
+        assert any("'anyio'" in msg for msg in broken), broken
+        assert not any("'starlette'" in msg for msg in broken), broken
+        assert not any("'pydantic_core'" in msg for msg in broken), broken
+        assert not any("'json'" in msg for msg in broken), broken
