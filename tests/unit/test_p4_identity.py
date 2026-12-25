@@ -2092,3 +2092,39 @@ class TestAbp4bR4DryRunMoveActions:
         assert not any("write station-id" in a for a in actions_dry), actions_dry
         assert not any("network-helper.enabled" in a for a in actions_dry), actions_dry
         assert self._snapshot_tree(root) == before_dry
+
+
+# ---------------------------------------------------------------------------
+# abp4b R5 (L5): ADR-0042 §2.10 and deploy/native/README.md stay aligned
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR5Docs:
+    """abp4b R5 (L5): ADR-0042 §2.10 helper activation and native README command descriptions."""
+
+    def test_r5_adr_0042_section_2_10_uses_marker_file_not_wanted_by(self) -> None:
+        adr = (_ROOT / "docs" / "adr" / "0042-native-units-rust-first.md").read_text(
+            encoding="utf-8"
+        )
+        sec = adr.split("### 2.10 Unit Layout Table", 1)[1].split(
+            "**4 GB Pi 5 steady-state memory sum", 1
+        )[0]
+        helper_rows = [
+            line
+            for line in sec.splitlines()
+            if line.startswith("| **`silvasonic-network-helper.service`**")
+        ]
+        assert len(helper_rows) == 1, helper_rows
+        row = helper_rows[0]
+        assert "WantedBy=silvasonic.target" not in row, row
+        assert "/etc/silvasonic/network-helper.enabled" in row, row
+        assert "marker" in row.lower(), row
+
+    def test_r5_native_readme_describes_r1_to_r4(self) -> None:
+        readme = (_NATIVE_DIR / "README.md").read_text(encoding="utf-8")
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S" in readme
+        assert "not mounted" in readme.lower()
+        assert "10. `station_id`" in readme
+        assert "disagree" in readme.lower() or "mismatch" in readme.lower()
+        assert "--dry-run" in readme and "legacy enablement link" in readme.lower()
