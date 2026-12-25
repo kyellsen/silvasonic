@@ -2404,20 +2404,30 @@ class TestAbp4bF3F4InstallPreflightAndRemedy:
         db_path = data_dir / "database" / "silvasonic.db"
         db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # (a1) Unreadable / non-SQLite database with valid station-id -> install still succeeds.
+        # (a1) Unreadable / non-SQLite database with valid station-id -> install still succeeds
+        #      and emits a warning naming the database and noting identifiers were not compared.
         db_path.write_bytes(b"definitely not a sqlite database\n")
         rc_corrupt, out_corrupt = s2._run_installer(
             bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
         )
         assert rc_corrupt == 0, out_corrupt
+        corrupt_warnings = out_corrupt.get("warnings", [])
+        assert any(str(db_path) in w and "not compared" in w.lower() for w in corrupt_warnings), (
+            out_corrupt
+        )
 
-        # (a2) Non-UUID settings.station.id with valid station-id -> install still succeeds.
+        # (a2) Non-UUID settings.station.id with valid station-id -> install still succeeds
+        #      and emits a warning naming the database and noting identifiers were not compared.
         db_path.unlink()
         _seed_station_db(db_path, "not-a-valid-uuid")
         rc_bad_uuid, out_bad_uuid = s2._run_installer(
             bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
         )
         assert rc_bad_uuid == 0, out_bad_uuid
+        bad_uuid_warnings = out_bad_uuid.get("warnings", [])
+        assert any(str(db_path) in w and "not compared" in w.lower() for w in bad_uuid_warnings), (
+            out_bad_uuid
+        )
 
         # (b) Real UUID mismatch -> install refuses in preflight (exit 3) naming both IDs & remedy.
         other_id = (
