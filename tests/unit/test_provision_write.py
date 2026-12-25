@@ -3251,3 +3251,196 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         blank_path.unlink(missing_ok=True)
         half_path.unlink(missing_ok=True)
         blank2_path.unlink(missing_ok=True)
+
+    def test_p1_new_disk_mode_sees_desktop_automount_that_finished_during_settle(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 4 M1 (Probe P1): desktop mount appearing during settle is unmounted by child."""
+        from _provision import disks, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Auto Mount Box",), with_fleet=False
+        )
+        disk_path = _make_sparse_disk(tmp_path / "automount.raw")
+        mounted_child = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=("/run/media/op/SDCARD",),
+            is_swap=False,
+        )
+        first_sighting = _disk_info_for_sparse(disk_path)
+        mounted = _disk_info_for_sparse(disk_path, children=(mounted_child,))
+        unmounted = _disk_info_for_sparse(disk_path)
+        state = {"reads": 0, "unmounted": False}
+
+        def _facts() -> list[Any]:
+            state["reads"] += 1
+            if state["reads"] == 1:
+                return []
+            if state["reads"] == 2:
+                return [first_sighting]
+            return [unmounted] if state["unmounted"] else [mounted]
+
+        def _fake_umount(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+            state["unmounted"] = True
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=_facts,
+                unmount_runner=_fake_umount,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        res = writer.write_station(
+            batch_file,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            facts_reader=_facts,
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            settle_s=0.05,
+            poll_interval_s=0.01,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res.station_name == "Auto Mount Box"
+        assert state["unmounted"] is True
+        disk_path.unlink(missing_ok=True)
+
+    def test_r4_root_inspect_runs_before_prompt_fleet_and_ledger_and_cli_inspect_refuses_sparse(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """chief_2 #1: root --inspect runs first, shows contents, refuses station before prompt."""
+        import stat
+
+        from _provision import disks, ledger, writer, writer_child
+
+        from tests.unit.test_provision_disks import _create_station_gpt_disk
+
+        if os.geteuid() == 0:
+            pytest.skip("requires unprivileged user")
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Inspect Station", "Inspect Blank")
+        )
+
+        # 1. writer_child.py --inspect CLI refuses sparse files with structured node_type JSON.
+        sparse_cli = _make_sparse_disk(tmp_path / "inspect_cli.raw")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_DIR / "_provision" / "writer_child.py"),
+                "--inspect",
+                str(sparse_cli),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1
+        refusal_doc = json.loads(proc.stdout.strip())
+        assert refusal_doc["refusal_rule"] == disks.RULE_NODE_TYPE
+        sparse_cli.unlink(missing_ok=True)
+
+        # 2. Existing station disk (chmod 0 for operator): root --inspect reads it BEFORE prompt,
+        #    so operator is NEVER asked, nothing registered on fleet, nothing in ledger!
+        st_path = _create_station_gpt_disk(
+            tmp_path / "inspect_st.raw",
+            station_id=str(uuid.uuid4()),
+            recording_file=("silvasonic/recorder/mic0/data/raw/seg.flac", b"fLaC"),
+        )
+        before_st = _sparse_disk_fingerprint(st_path)
+        st_disk = _disk_info_for_sparse(st_path, serial="INSP-ST-1")
+        st_path.chmod(0)
+        asked_st: list[str] = []
+
+        def _root_inspector_st(dev: Path, **_kw: Any) -> Any:
+            st_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            try:
+                return writer_child.inspect_target_disk(
+                    dev, facts_reader=lambda: [st_disk], _allow_sparse_file_for_tests=True
+                )
+            finally:
+                st_path.chmod(0)
+
+        try:
+            with pytest.raises(disks.DiskRefusalError) as exc_st:
+                writer.write_station(
+                    batch_file,
+                    station_name="Inspect Station",
+                    device=st_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache_dir,
+                    secret_command=[str(secret_helper)],
+                    fleet_admin_url="http://fleet-admin.example.invalid",
+                    fleet_transport=_asgi_transport(real_fleet_client),
+                    facts_reader=lambda: [st_disk],
+                    inspector_runner=_root_inspector_st,
+                    confirm_fn=lambda p: (asked_st.append(p), "y")[1],
+                    _allow_sparse_file_for_tests=True,
+                )
+            assert exc_st.value.rule == disks.RULE_STATION_DATA
+            assert asked_st == []
+            lp = ledger.ledger_path_for_batch(batch_file)
+            assert not lp.exists() or ledger.read_ledger(lp) == []
+            assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+            assert (
+                real_fleet_client.get("/api/v1/stations?lifecycle=prepared").json()["items"] == []
+            )
+        finally:
+            st_path.chmod(0o600)
+            assert _sparse_disk_fingerprint(st_path) == before_st
+            st_path.unlink(missing_ok=True)
+
+        # 3. Blank disk (chmod 0 for operator): root --inspect sees blank, shows Contents: blank
+        #    (NO "cannot inspect as operator" note!), writes cleanly.
+        blank_path = _make_sparse_disk(tmp_path / "inspect_blank.raw")
+        blank_disk = _disk_info_for_sparse(blank_path, serial="INSP-BL-2")
+        blank_path.chmod(0)
+        prompts_blank: list[str] = []
+
+        def _root_inspector_blank(dev: Path, **_kw: Any) -> Any:
+            blank_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            try:
+                return writer_child.inspect_target_disk(
+                    dev, facts_reader=lambda: [blank_disk], _allow_sparse_file_for_tests=True
+                )
+            finally:
+                blank_path.chmod(0)
+
+        def _root_writer_blank(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            blank_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [blank_disk], _allow_sparse_file_for_tests=True
+            )
+
+        try:
+            res_bl = writer.write_station(
+                batch_file,
+                station_name="Inspect Blank",
+                device=blank_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_transport=_asgi_transport(real_fleet_client),
+                facts_reader=lambda: [blank_disk],
+                inspector_runner=_root_inspector_blank,
+                confirm_fn=lambda p: (prompts_blank.append(p), "y")[1],
+                child_runner=_root_writer_blank,
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_bl.station_name == "Inspect Blank"
+            assert len(prompts_blank) == 1
+            assert "Contents:" in prompts_blank[0]
+            assert "blank" in prompts_blank[0].lower()
+            assert "cannot inspect" not in prompts_blank[0].lower()
+        finally:
+            blank_path.chmod(0o600)
+            blank_path.unlink(missing_ok=True)

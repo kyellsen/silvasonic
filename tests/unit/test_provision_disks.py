@@ -846,3 +846,84 @@ class TestSizeFiguresAndRpiboot:
         assert exc_child.value.rule == disks.RULE_NODE_TYPE
         assert _disk_digest(sparse) == before_fp
         sparse.unlink(missing_ok=True)
+
+    def test_p2_card_put_into_an_attached_empty_reader_is_a_new_disk(self) -> None:
+        """Review 4 L1 (Probe P2) & D15: size-0 reader ignored in before and after."""
+        from _provision import disks
+
+        def _reader(size: int) -> disks.DiskInfo:
+            return disks.DiskInfo(
+                name="/dev/sdb",
+                path="/dev/sdb",
+                real_path="/dev/sdb",
+                size_bytes=size,
+                tran="usb",
+                removable=True,
+                disk_type="disk",
+                model="Card Reader",
+                serial="READER-0001",
+            )
+
+        found = disks.find_new_disks([_reader(0)], [_reader(64 * 1000**3)])
+        assert [d.path for d in found] == ["/dev/sdb"]
+        # D15: an empty size-0 disk appearing in after is NOT a usable medium.
+        assert disks.find_new_disks([], [_reader(0)]) == []
+
+    def test_m1_wait_for_new_disk_returns_latest_poll_after_settle(self) -> None:
+        """Review 4 M1 & D24: wait_for_new_disk settles and returns latest poll DiskInfo."""
+        from _provision import disks
+
+        first_sighting = disks.DiskInfo(
+            name="/dev/sdb",
+            path="/dev/sdb",
+            real_path="/dev/sdb",
+            size_bytes=64 * 1000**3,
+            tran="usb",
+            removable=True,
+            disk_type="disk",
+            model="Card Reader",
+            serial="READER-0002",
+        )
+        mounted_later = disks.DiskInfo(
+            name="/dev/sdb",
+            path="/dev/sdb",
+            real_path="/dev/sdb",
+            size_bytes=64 * 1000**3,
+            tran="usb",
+            removable=True,
+            disk_type="disk",
+            model="Card Reader",
+            serial="READER-0002",
+            children=(
+                disks.DiskChild(
+                    path="/dev/sdb1",
+                    name="sdb1",
+                    node_type="part",
+                    fstype="exfat",
+                    mountpoints=("/run/media/op/SDCARD",),
+                    is_swap=False,
+                ),
+            ),
+        )
+        clock = {"t": 0.0}
+        reads = {"n": 0}
+
+        def _facts() -> list[disks.DiskInfo]:
+            reads["n"] += 1
+            return [first_sighting] if reads["n"] == 1 else [mounted_later]
+
+        def _sleep(dt: float) -> None:
+            clock["t"] += dt
+
+        result = disks.wait_for_new_disk(
+            [],
+            facts_reader=_facts,
+            timeout_s=10.0,
+            settle_s=3.0,
+            poll_interval_s=0.5,
+            monotonic=lambda: clock["t"],
+            sleep_fn=_sleep,
+        )
+        assert len(result) == 1
+        assert result[0].desktop_mountpoints() == ("/run/media/op/SDCARD",)
+        assert clock["t"] >= 3.0
