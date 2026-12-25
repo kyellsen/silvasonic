@@ -11,6 +11,7 @@ This page walks an operator from a blank SD card or NVMe SSD to a recording A/B 
 
 - **Workstation tools:** `python3` (3.12+), `mkfs.vfat`, `mcopy`, `mtype`, `mke2fs`, `e2fsck`, `debugfs`, `ssh-keygen`, `lsblk`, `openssl`, `zstd`, and `sudo`. For flashing an NVMe SSD inside a Raspberry Pi 5 over USB-C, also install `rpiboot` (with its `mass-storage-gadget64` boot image).
 - **Signed slot bundle:** One `.slot.tar` release bundle for `rpi5-arm64` whose signing certificate is trusted by `deploy/image/keyring/slot-keyring.pem` and valid for at least 180 days.
+- **Disk read access:** To inspect an existing station medium read-only before the confirmation prompt, the operator user needs read access to the removable block device (for example via the `disk` group or a udev ACL); if a medium cannot be read, `write` fails closed and refuses it rather than treating it as blank.
 - **Storage medium:** Minimum **64 GB** SD card (for benching or one audible microphone); **256 GB endurance card** is the reference medium; **1 TB NVMe SSD** is recommended for ultrasonic stations. Every medium carries six partitions (`bootsel`, `data`, `boot-a`, `boot-b`, `root-a`, `root-b`), with 25.5 GiB reserved for both slots and `bootsel`, and at least 16 GiB required for `data`:
 
 | Medium | Real size (approx.) | `data` | 1× 48 kHz mono (70 % / 90 %) | Ultrasonic + stereo (70 % / 90 %) |
@@ -20,7 +21,7 @@ This page walks an operator from a blank SD card or NVMe SSD to a recording A/B 
 | 256 GB card | 238.4 GiB | 212.9 GiB | 18.6 / 24.1 days | 1.7 / 2.2 days |
 | 1 TB NVMe | 931.3 GiB | 905.8 GiB | 81.1 / 104.4 days | 7.4 / 9.5 days |
 
-The writer prints the exact figures for the inserted disk before asking you to confirm.
+The writer computes and prints these capacity and recording-day figures for the inserted disk's actual size before asking you to confirm.
 
 ---
 
@@ -85,7 +86,7 @@ What `check` verifies:
 
 ### SD card or USB NVMe enclosure
 
-Run `write` and insert a blank medium when prompted (or name it directly with `--device /dev/sdX`):
+Run `write` and insert a blank medium when prompted (if the medium is already connected, pass `--device /dev/sdX` directly):
 
 ```bash
 export SILVASONIC_FLEET_ADMIN_URL="https://fleet-admin.example.invalid"
@@ -111,8 +112,8 @@ Unplug the Pi's power (including PoE), hold its power button, connect its USB-C 
   - Refuses an existing Silvasonic station medium containing a `station-id` or recordings (inspected read-only via `debugfs` without mounting) unless `--wipe` is passed and you type the disk serial.
 - **Single confirmation:** Prints the target disk, station name/host/short ID, bundle release, and real recording-day figures, then asks once before touching anything.
 - **Fleet registration and offline fallback:** Registers the station (`PUT /api/v1/stations/{station_id}` with `X-Silvasonic-Csrf: 1`) and mints a token bound to that `station_id`. A `409` conflict stops before a single byte is written. If the fleet server cannot be reached (or is too old and answers `404`/`405`), `write` finishes the medium without `identity/fleet.env` or `identity/credentials/fleet-token`, prints a one-sentence notice, and records `token_status: "pending"` in the ledger.
-- **Least privilege and read-back:** Only one root child (`sudo`) opens the disk exclusively (`O_EXCL`). It re-checks the plan and disk refusals itself, clears sector 0 and both GPT copies, asks the kernel to drop old partitions (`BLKRRPART`), writes `bootsel` (starting at sector 2048), all four slot partitions (`boot-a`, `root-a`, `boot-b`, `root-b`), `/etc/machine-id` in both roots, and `data` (with numeric owners/groups/modes from the bundle's `/etc/passwd` and `/etc/group`) at byte offsets without mounting. It verifies every image hash (with page cache dropped), `e2fsck -fn`, every `data` inode's owner/group/mode, every identity file's bytes, and re-hashes all four slot partitions after `data`. The protective MBR at sector 0 is written **strictly last**, followed by `parse_gpt` verification.
-- **Safe interrupt recovery:** If `write` is killed at any step before the final GPT write, the medium has no partition table (blank to the Pi 5 firmware). Re-running `provision.py write <batch>` automatically resumes that station with the same `station-id`, revokes the interrupted run's fleet token by its ID, and leaves exactly one token on the server.
+- **Least privilege and read-back:** For SD cards and USB enclosures, only one root child (`sudo`) runs: it re-checks the plan and disk refusals itself, unmounts any desktop automounts inside that same child, and opens the disk exclusively (`O_EXCL`). (For `--rpiboot`, `rpiboot` itself also runs under `sudo` to put the Raspberry Pi 5 into USB mass-storage mode.) It clears sector 0 and both GPT copies, asks the kernel to drop old partitions (`BLKRRPART`), writes `bootsel` (starting at sector 2048), all four slot partitions (`boot-a`, `root-a`, `boot-b`, `root-b`), `/etc/machine-id` in both roots, and `data` (with numeric owners/groups/modes from the bundle's `/etc/passwd` and `/etc/group`) at byte offsets without mounting. It verifies every image hash (with page cache dropped), `e2fsck -fn`, every `data` inode's owner/group/mode, every identity file's bytes, and re-hashes all four slot partitions after `data`. The protective MBR at sector 0 is written **strictly last**, followed by `parse_gpt` verification.
+- **Safe interrupt recovery:** If `write` stops or is killed at any step — including right after fleet registration or token minting, or at any write step before the final GPT write — the medium has no partition table (blank to the Pi 5 firmware). Re-running `provision.py write <batch>` automatically resumes that station with the same `station-id`, revokes any prior tokens on the fleet server for that station, and leaves exactly one token on the server.
 - **Writing several media at once:** Run multiple `provision.py write <batch>` processes in parallel; each claims a distinct station under the ledger file lock and holds its own disk exclusively.
 - **Physical label:** At the end, `write` prints the station label (`name | host | last 6 chars of station-id`) and the three SSH host key SHA-256 fingerprints recorded in `<batch>.ledger.jsonl`.
 
