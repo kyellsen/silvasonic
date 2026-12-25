@@ -114,6 +114,27 @@ class TestFleetAdminClientRealApp:
         assert items[0]["id"] == tok2.token_id
         assert items[0]["station_id"] == station_id
 
+    def test_l4_list_tokens_for_station_finds_tokens_whose_response_was_lost(
+        self, real_fleet_client: TestClient
+    ) -> None:
+        """L4: list_tokens_for_station queries GET /station-tokens across pages for a station."""
+        from _provision import fleet_client
+
+        client = fleet_client.FleetAdminClient(
+            "http://fleet-admin.example.invalid",
+            transport=_asgi_transport(real_fleet_client),
+        )
+        sid_a = str(uuid.uuid4())
+        sid_b = str(uuid.uuid4())
+        client.register_station(sid_a, name="Lost Resp A", group="default")
+        client.register_station(sid_b, name="Other Station B", group="default")
+        t1 = client.create_bound_token(name="Lost Resp A", station_id=sid_a)
+        t2 = client.create_bound_token(name="Lost Resp A", station_id=sid_a)
+        _tb = client.create_bound_token(name="Other Station B", station_id=sid_b)
+
+        found = client.list_tokens_for_station(sid_a)
+        assert set(found) == {t1.token_id, t2.token_id}
+
     def test_put_409_conflict_stops_with_server_reason(self, real_fleet_client: TestClient) -> None:
         from _provision import fleet_client
 

@@ -522,6 +522,156 @@ class TestWriteOrderAndKillRecoveryN6:
 
         disk_path.unlink(missing_ok=True)
 
+    @pytest.mark.parametrize("how", ["error", "kill"])
+    def test_h1_stop_between_token_and_started_line_recovers_with_one_token(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        how: str,
+    ) -> None:
+        """H1: stop after token minting and before staging/child still recovers cleanly."""
+        from _provision import staging, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Station One",)
+        )
+        disk_path = _make_sparse_disk(tmp_path / f"h1_{how}.raw")
+        disk = _disk_info_for_sparse(disk_path)
+
+        class _Kill(BaseException):
+            pass
+
+        def _boom(*_a: Any, **_k: Any) -> Any:
+            if how == "kill":
+                raise _Kill("killed while staging")
+            raise OSError(28, "No space left on device")
+
+        def _ok_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(staging, "stage_station", _boom)
+            with pytest.raises((_Kill, OSError)):
+                writer.write_station(
+                    batch_file,
+                    device=disk_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache_dir,
+                    secret_command=[str(secret_helper)],
+                    fleet_admin_url="http://fleet-admin.example.invalid",
+                    fleet_transport=_asgi_transport(real_fleet_client),
+                    facts_reader=lambda: [disk],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_ok_child,
+                    _allow_sparse_file_for_tests=True,
+                )
+
+        tokens_after_1 = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        first_station_ids = {t["station_id"] for t in tokens_after_1}
+        assert len(first_station_ids) == 1
+
+        res2 = writer.write_station(
+            batch_file,
+            device=disk_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_transport=_asgi_transport(real_fleet_client),
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_ok_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        tokens_after_2 = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert {res2.station_id} == first_station_ids
+        assert len(tokens_after_2) == 1
+        assert tokens_after_2[0]["id"] == res2.token_id
+        disk_path.unlink(missing_ok=True)
+
+    def test_l4_lost_post_token_response_is_revoked_on_retry(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """L4: if POST /station-tokens succeeds on server but response is lost, retry revokes it."""
+        from _provision import fleet_client, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Lost Post Box",)
+        )
+        disk_path = _make_sparse_disk(tmp_path / "l4_lost.raw")
+        disk = _disk_info_for_sparse(disk_path)
+        base_transport = _asgi_transport(real_fleet_client)
+
+        def _drop_post_response(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+            timeout_s: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            status, hdrs, resp_body = base_transport(method, url, headers, body, timeout_s)
+            if method == "POST" and url.endswith("/station-tokens"):
+                # Server created the token, then the connection dropped before we saw the response!
+                raise fleet_client.FleetUnavailableError("connection reset after POST")
+            return status, hdrs, resp_body
+
+        class _KillAfterStart(BaseException):
+            pass
+
+        def _kill_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            del plan_path
+            raise _KillAfterStart("stop before completing pending medium")
+
+        with pytest.raises(_KillAfterStart):
+            writer.write_station(
+                batch_file,
+                device=disk_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_transport=_drop_post_response,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_kill_child,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # Server now holds 1 orphaned token whose id the ledger NEVER learned!
+        orphan_tokens = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(orphan_tokens) == 1
+        orphan_id = orphan_tokens[0]["id"]
+
+        def _ok_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+            )
+
+        # Retry with working transport revokes the unknown orphan token and leaves exactly 1!
+        res2 = writer.write_station(
+            batch_file,
+            device=disk_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_transport=base_transport,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_ok_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        final_tokens = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(final_tokens) == 1
+        assert final_tokens[0]["id"] == res2.token_id
+        assert final_tokens[0]["id"] != orphan_id
+        disk_path.unlink(missing_ok=True)
+
 
 class TestChildSelfChecksAndReadbackFaultsR3R4R5:
     """R3 child isolation & zero secrets, R4 seeded debugfs faults, R5 overrun & BLKRRPART."""
