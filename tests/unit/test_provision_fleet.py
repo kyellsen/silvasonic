@@ -36,7 +36,7 @@ def real_fleet_client(tmp_path: Path) -> Iterator[TestClient]:
     app = create_app(settings, engine=engine, reader=reader)
     with TestClient(
         app,
-        base_url="http://fleet-admin.example.invalid",
+        base_url="https://fleet-admin.example.invalid",
         follow_redirects=False,
     ) as tc:
         yield tc
@@ -71,7 +71,7 @@ class TestFleetAdminClientRealApp:
         caplog.set_level(logging.DEBUG)
         redactor = SecretRedactor()
         client = fleet_client.FleetAdminClient(
-            "http://fleet-admin.example.invalid",
+            "https://fleet-admin.example.invalid",
             redactor=redactor,
             transport=_asgi_transport(real_fleet_client),
         )
@@ -121,7 +121,7 @@ class TestFleetAdminClientRealApp:
         from _provision import fleet_client
 
         client = fleet_client.FleetAdminClient(
-            "http://fleet-admin.example.invalid",
+            "https://fleet-admin.example.invalid",
             transport=_asgi_transport(real_fleet_client),
         )
         sid_a = str(uuid.uuid4())
@@ -139,7 +139,7 @@ class TestFleetAdminClientRealApp:
         from _provision import fleet_client
 
         client = fleet_client.FleetAdminClient(
-            "http://fleet-admin.example.invalid",
+            "https://fleet-admin.example.invalid",
             transport=_asgi_transport(real_fleet_client),
         )
         sid1 = str(uuid.uuid4())
@@ -177,7 +177,7 @@ class TestFleetAdminClientRealApp:
             return base_transport(method, url, headers, body, timeout_s)
 
         client = fleet_client.FleetAdminClient(
-            "http://fleet-admin.example.invalid",
+            "https://fleet-admin.example.invalid",
             transport=_spy_transport,
         )
         sid = str(uuid.uuid4())
@@ -358,3 +358,76 @@ class TestFleetClientEdgeCasesAndTransport:
         with pytest.raises(fleet_client.FleetError) as exc_info:
             client.create_bound_token(name="Station A", station_id=requested_sid)
         assert secret not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "http://fleet.example.com",
+            "http://fleet-admin.example.invalid",
+            "http://192.168.1.10:8001",
+            "http://0.0.0.0:8001",
+            "http://localhost.example.invalid",
+        ],
+    )
+    def test_r10_plain_http_refused_for_non_loopback_hosts(self, bad_url: str) -> None:
+        """R10 (L7): administration URL must use https:// except on loopback hosts."""
+        from _provision import fleet_client
+
+        with pytest.raises(fleet_client.FleetError, match="https"):
+            fleet_client.resolve_fleet_admin_url(bad_url, env={})
+        with pytest.raises(fleet_client.FleetError, match="https"):
+            fleet_client.FleetAdminClient(bad_url)
+
+    @pytest.mark.parametrize(
+        "ok_url",
+        [
+            "https://fleet.example.com",
+            "https://fleet-admin.example.invalid:8443",
+            "http://localhost:8001",
+            "http://127.0.0.1:8001",
+            "http://127.0.0.2:8001",
+            "http://[::1]:8001",
+        ],
+    )
+    def test_r10_https_and_loopback_http_accepted(self, ok_url: str) -> None:
+        """R10 (L7): https:// everywhere and http:// on loopback hosts are accepted."""
+        from _provision import fleet_client
+
+        assert fleet_client.resolve_fleet_admin_url(ok_url, env={}) == ok_url.rstrip("/")
+
+    def test_r7_unavailable_error_distinguishes_cert_unreachable_and_unsupported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R7 (L4): FleetUnavailableError records certificate_refused, unreachable, unsupported."""
+        import http.client
+        import ssl
+
+        from _provision import fleet_client
+
+        def _cert_boom(self: Any, *_a: Any, **_kw: Any) -> None:
+            raise ssl.SSLCertVerificationError("certificate has expired")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "request", _cert_boom)
+        c1 = fleet_client.FleetAdminClient("https://fleet-admin.example.invalid")
+        with pytest.raises(fleet_client.FleetUnavailableError) as exc_cert:
+            c1.register_station(str(uuid.uuid4()), name="Cert", group="default")
+        assert exc_cert.value.reason_kind == "certificate_refused"
+        assert "certificate" in str(exc_cert.value).lower()
+
+        def _net_boom(self: Any, *_a: Any, **_kw: Any) -> None:
+            raise ConnectionRefusedError("connection refused")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "request", _net_boom)
+        with pytest.raises(fleet_client.FleetUnavailableError) as exc_net:
+            c1.register_station(str(uuid.uuid4()), name="Down", group="default")
+        assert exc_net.value.reason_kind == "unreachable"
+        assert "unreachable" in str(exc_net.value).lower()
+
+        c2 = fleet_client.FleetAdminClient(
+            "https://fleet-admin.example.invalid",
+            transport=lambda *_a: (404, {}, b'{"detail":"not found"}'),
+        )
+        with pytest.raises(fleet_client.FleetUnavailableError) as exc_404:
+            c2.register_station(str(uuid.uuid4()), name="Old", group="default")
+        assert exc_404.value.reason_kind == "unsupported"
+        assert "no station registration" in str(exc_404.value).lower()

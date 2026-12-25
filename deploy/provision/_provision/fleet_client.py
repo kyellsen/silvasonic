@@ -11,6 +11,7 @@ registration conflicts (``409``) from unreachable or legacy servers
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 import ssl
@@ -47,7 +48,12 @@ class FleetError(RuntimeError):
 
 
 class FleetUnavailableError(FleetError):
-    """Raised when the fleet server cannot be reached or lacks station registration (404/405)."""
+    """Raised when the fleet server is unreachable, fails TLS, or lacks registration (404/405)."""
+
+    def __init__(self, message: str, *, reason_kind: str = "unreachable") -> None:
+        """Record the coarse unavailability category (*reason_kind*) and message."""
+        self.reason_kind = reason_kind
+        super().__init__(message)
 
 
 class FleetRedirectError(FleetError):
@@ -81,6 +87,17 @@ class MintedToken:
         )
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    """Return True iff *hostname* is ``localhost`` or an IPv4/IPv6 loopback address."""
+    host = hostname.strip().lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def resolve_fleet_admin_url(
     cli_url: str | None = None,
     *,
@@ -100,8 +117,16 @@ def resolve_fleet_admin_url(
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         raise FleetError("fleet administration URL must not contain whitespace or control chars")
     parts = urllib.parse.urlsplit(cleaned)
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
-        raise FleetError("fleet administration URL must use http:// or https:// with a valid host")
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"} or not parts.hostname:
+        raise FleetError(
+            "fleet administration URL must use https:// (or http:// for a loopback host)"
+        )
+    if scheme == "http" and not _is_loopback_host(parts.hostname):
+        raise FleetError(
+            f"fleet administration URL must use https:// for non-loopback host "
+            f"{parts.hostname!r} (http:// is accepted only for loopback hosts)"
+        )
     if parts.username is not None or parts.password is not None:
         raise FleetError("fleet administration URL must not embed credentials")
     if parts.query or parts.fragment:
@@ -145,9 +170,16 @@ def _stdlib_http_transport(
         resp_body = resp.read()
         resp_headers = dict(resp.getheaders())
         return resp.status, resp_headers, resp_body
+    except ssl.SSLError as exc:
+        raise FleetUnavailableError(
+            f"fleet administration listener TLS certificate refused ({exc.__class__.__name__}: "
+            f"{exc})",
+            reason_kind="certificate_refused",
+        ) from exc
     except (OSError, http.client.HTTPException, TimeoutError) as exc:
         raise FleetUnavailableError(
-            f"fleet administration listener unreachable ({exc.__class__.__name__}: {exc})"
+            f"fleet administration listener unreachable ({exc.__class__.__name__}: {exc})",
+            reason_kind="unreachable",
         ) from exc
     finally:
         conn.close()
@@ -261,7 +293,8 @@ class FleetAdminClient:
 
         if status in {404, 405}:
             raise FleetUnavailableError(
-                f"fleet server does not support PUT /stations/{{station_id}} (HTTP {status})"
+                f"no station registration on this server (HTTP {status})",
+                reason_kind="unsupported",
             )
 
         code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)

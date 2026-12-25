@@ -190,7 +190,7 @@ def real_fleet_client(tmp_path: Path) -> Iterator[TestClient]:
     app = create_app(settings, engine=engine, reader=reader)
     with TestClient(
         app,
-        base_url="http://fleet-admin.example.invalid",
+        base_url="https://fleet-admin.example.invalid",
         follow_redirects=False,
     ) as tc:
         yield tc
@@ -267,7 +267,7 @@ class TestWriteOrderAndKillRecoveryN6:
             keyring_path=built.keyring_path,
             cache_dir=cache_dir,
             secret_command=[str(secret_helper)],
-            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
             fleet_transport=_asgi_transport(real_fleet_client),
             facts_reader=lambda: [disk],
             confirm_fn=_confirm,
@@ -501,7 +501,7 @@ class TestWriteOrderAndKillRecoveryN6:
                 keyring_path=built.keyring_path,
                 cache_dir=cache_dir,
                 secret_command=[str(secret_helper)],
-                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_admin_url="https://fleet-admin.example.invalid",
                 fleet_transport=_asgi_transport(real_fleet_client),
                 facts_reader=lambda: [disk],
                 confirm_fn=lambda _p: "y",
@@ -553,7 +553,7 @@ class TestWriteOrderAndKillRecoveryN6:
             keyring_path=built.keyring_path,
             cache_dir=cache_dir,
             secret_command=[str(secret_helper)],
-            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
             fleet_transport=_asgi_transport(real_fleet_client),
             facts_reader=lambda: [disk],
             confirm_fn=lambda _p: "y",
@@ -615,7 +615,7 @@ class TestWriteOrderAndKillRecoveryN6:
                     keyring_path=built.keyring_path,
                     cache_dir=cache_dir,
                     secret_command=[str(secret_helper)],
-                    fleet_admin_url="http://fleet-admin.example.invalid",
+                    fleet_admin_url="https://fleet-admin.example.invalid",
                     fleet_transport=_asgi_transport(real_fleet_client),
                     facts_reader=lambda: [disk],
                     confirm_fn=lambda _p: "y",
@@ -633,7 +633,7 @@ class TestWriteOrderAndKillRecoveryN6:
             keyring_path=built.keyring_path,
             cache_dir=cache_dir,
             secret_command=[str(secret_helper)],
-            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
             fleet_transport=_asgi_transport(real_fleet_client),
             facts_reader=lambda: [disk],
             confirm_fn=lambda _p: "y",
@@ -686,7 +686,7 @@ class TestWriteOrderAndKillRecoveryN6:
                 keyring_path=built.keyring_path,
                 cache_dir=cache_dir,
                 secret_command=[str(secret_helper)],
-                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_admin_url="https://fleet-admin.example.invalid",
                 fleet_transport=_drop_post_response,
                 facts_reader=lambda: [disk],
                 confirm_fn=lambda _p: "y",
@@ -712,7 +712,7 @@ class TestWriteOrderAndKillRecoveryN6:
             keyring_path=built.keyring_path,
             cache_dir=cache_dir,
             secret_command=[str(secret_helper)],
-            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
             fleet_transport=base_transport,
             facts_reader=lambda: [disk],
             confirm_fn=lambda _p: "y",
@@ -1131,8 +1131,9 @@ class TestChildSelfChecksAndReadbackFaultsR3R4R5:
         def _facts_with_stale_part() -> list[Any]:
             nonlocal read_count
             read_count += 1
-            # First two reads (parent + child initial check) have no children; post-BLKRRPART has!
-            return [disk] if read_count <= 2 else [disk_after_reread]
+            # First three reads (discover, --inspect, child pre-write check) have no children;
+            # post-BLKRRPART check sees the lingering partition!
+            return [disk] if read_count <= 3 else [disk_after_reread]
 
         def _child_stale(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
             plan = writer_child.load_write_plan(plan_path)
@@ -1189,7 +1190,7 @@ class TestFleetOfflineAndConflictR7AndParallelR8AndRpibootR9:
                 keyring_path=built.keyring_path,
                 cache_dir=cache_dir,
                 secret_command=[str(secret_helper)],
-                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_admin_url="https://fleet-admin.example.invalid",
                 fleet_transport=_asgi_transport(real_fleet_client),
                 facts_reader=lambda: [disk],
                 confirm_fn=lambda _p: "y",
@@ -1239,7 +1240,7 @@ class TestFleetOfflineAndConflictR7AndParallelR8AndRpibootR9:
                         keyring_path=built.keyring_path,
                         cache_dir=cache_dir,
                         secret_command=[str(secret_helper)],
-                        fleet_admin_url="http://fleet-admin.example.invalid",
+                        fleet_admin_url="https://fleet-admin.example.invalid",
                         fleet_transport=_asgi_transport(real_fleet_client),
                         facts_reader=lambda: [disk],
                         confirm_fn=lambda p: (asked.append(p), "y")[1],
@@ -1324,7 +1325,7 @@ class TestFleetOfflineAndConflictR7AndParallelR8AndRpibootR9:
             keyring_path=built.keyring_path,
             cache_dir=cache_dir,
             secret_command=[str(secret_helper)],
-            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
             fleet_transport=_transport,
             facts_reader=lambda: [disk],
             confirm_fn=lambda _p: "y",
@@ -2619,7 +2620,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                 keyring_path=built.keyring_path,
                 cache_dir=cache_dir,
                 secret_command=[str(secret_helper)],
-                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_admin_url="https://fleet-admin.example.invalid",
                 fleet_transport=_asgi_transport(real_fleet_client),
                 facts_reader=lambda: [blank_disk],
                 inspector_runner=_root_inspect_blank,
@@ -2677,7 +2678,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                     keyring_path=built.keyring_path,
                     cache_dir=cache_dir,
                     secret_command=[str(secret_helper)],
-                    fleet_admin_url="http://fleet-admin.example.invalid",
+                    fleet_admin_url="https://fleet-admin.example.invalid",
                     fleet_transport=_asgi_transport(real_fleet_client),
                     facts_reader=lambda: [st_disk],
                     inspector_runner=_root_inspect_station,
@@ -2766,7 +2767,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             "keyring_path": built.keyring_path,
             "cache_dir": cache_dir,
             "secret_command": [str(secret_helper)],
-            "fleet_admin_url": "http://fleet-admin.example.invalid",
+            "fleet_admin_url": "https://fleet-admin.example.invalid",
             "fleet_transport": _asgi_transport(real_fleet_client),
             "facts_reader": lambda: [disk],
             "confirm_fn": lambda _p: "y",
@@ -3054,7 +3055,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                 keyring_path=built.keyring_path,
                 cache_dir=cache_dir,
                 secret_command=[str(secret_helper)],
-                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_admin_url="https://fleet-admin.example.invalid",
                 fleet_transport=_asgi_transport(real_fleet_client),
                 facts_reader=lambda: [disk],
                 confirm_fn=lambda _p: "y",
@@ -3076,7 +3077,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             keyring_path=built.keyring_path,
             cache_dir=cache_dir,
             secret_command=[str(secret_helper)],
-            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
             fleet_transport=_down_transport,
             facts_reader=lambda: [disk],
             confirm_fn=lambda _p: "y",
@@ -3120,7 +3121,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                 keyring_path=built.keyring_path,
                 cache_dir=cache_dir,
                 secret_command=[str(secret_helper)],
-                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_admin_url="https://fleet-admin.example.invalid",
                 fleet_transport=_asgi_transport(real_fleet_client),
                 facts_reader=lambda: [disk],
                 confirm_fn=lambda _p: "y",
@@ -3411,7 +3412,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                     keyring_path=built.keyring_path,
                     cache_dir=cache_dir,
                     secret_command=[str(secret_helper)],
-                    fleet_admin_url="http://fleet-admin.example.invalid",
+                    fleet_admin_url="https://fleet-admin.example.invalid",
                     fleet_transport=_asgi_transport(real_fleet_client),
                     facts_reader=lambda: [st_disk],
                     inspector_runner=_root_inspector_st,
@@ -3462,7 +3463,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                 keyring_path=built.keyring_path,
                 cache_dir=cache_dir,
                 secret_command=[str(secret_helper)],
-                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_admin_url="https://fleet-admin.example.invalid",
                 fleet_transport=_asgi_transport(real_fleet_client),
                 facts_reader=lambda: [blank_disk],
                 inspector_runner=_root_inspector_blank,
@@ -3883,3 +3884,1228 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert captured["cache_dir"] == cache_arg
         assert captured["model_cache"] == models_arg
         assert captured["keyring_path"] == keyring_arg
+
+    def test_r8_sudo_inspector_has_no_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """R8 (L5): typing the sudo password for --inspect must have no time limit."""
+        from _provision import disks, writer, writer_child
+
+        fake_disk = disks.DiskInfo(
+            name="sdb",
+            path="/dev/sdb",
+            real_path="/dev/sdb",
+            size_bytes=64 * 1000**3,
+            tran="usb",
+            removable=True,
+            disk_type="disk",
+            model="USB Reader",
+            serial="SER-R8",
+        )
+        fake_inspection = writer_child.DiskInspection(
+            disk=fake_disk,
+            all_disks=(fake_disk,),
+            station_probe=disks.ExistingStationProbe(has_six_labels=False),
+            contents_summary="blank",
+        )
+        payload = json.dumps(fake_inspection.to_dict()).encode("utf-8")
+
+        seen_runner_timeouts: list[object] = []
+
+        def _fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            assert cmd[0] == "sudo"
+            assert "--inspect" in cmd
+            seen_runner_timeouts.append(kwargs.get("timeout", "MISSING"))
+            return subprocess.CompletedProcess(cmd, 0, payload, b"")
+
+        res = writer.run_sudo_inspector(Path("/dev/sdb"), runner=_fake_runner)
+        assert res.disk.serial == "SER-R8"
+        assert seen_runner_timeouts == [None]
+
+        seen_clean_timeouts: list[object] = []
+
+        def _fake_clean_subproc(
+            cmd: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            assert cmd[0] == "sudo"
+            assert "--inspect" in cmd
+            seen_clean_timeouts.append(kwargs.get("timeout", "MISSING"))
+            return subprocess.CompletedProcess(cmd, 0, payload, b"")
+
+        monkeypatch.setattr(writer, "run_clean_subprocess", _fake_clean_subproc)
+        res2 = writer.run_sudo_inspector(Path("/dev/sdb"))
+        assert res2.disk.serial == "SER-R8"
+        assert seen_clean_timeouts == [None]
+
+    def test_r9_child_script_does_not_shadow_stdlib_secrets(self) -> None:
+        """R9 (L6): writer_child drops its own dir from sys.path so import secrets gets stdlib."""
+        child = PROVISION_DIR / "_provision" / "writer_child.py"
+        code = (
+            f"import pathlib, runpy, sys\n"
+            f"script_dir = str(pathlib.Path({str(child)!r}).resolve().parent)\n"
+            f"sys.path[0] = script_dir\n"
+            f"runpy.run_path({str(child)!r}, run_name='x')\n"
+            f"assert all(pathlib.Path(p or '.').resolve() != pathlib.Path(script_dir) "
+            f"for p in sys.path), sys.path\n"
+            f"import secrets\n"
+            f"assert pathlib.Path(secrets.__file__).resolve().parent != pathlib.Path(script_dir)\n"
+            f"tok = secrets.token_hex(4)\n"
+            f"assert len(tok) == 8\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+    def test_r3_ctrl_c_during_put_keeps_station_id(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R3 (M3): Ctrl-C after PUT reaches the server keeps station_id so next run succeeds."""
+        from _provision import ledger, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Ctrl C",))
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+        real = _asgi_transport(real_fleet_client)
+        state = {"n": 0}
+        put_urls: list[str] = []
+
+        def _tr(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            res = real(m, u, h, b, t)
+            if m == "PUT":
+                put_urls.append(u)
+                if state["n"] == 0:
+                    state["n"] = 1
+                    raise KeyboardInterrupt
+            return res
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        kw: dict[str, Any] = dict(
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_tr,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        with pytest.raises(KeyboardInterrupt):
+            writer.write_station(batch, **kw)
+
+        lp = ledger.ledger_path_for_batch(batch)
+        claims = json.loads(ledger._claims_path_for_ledger(lp).read_text(encoding="utf-8"))
+        assert "Ctrl C" in claims
+        first_sid = claims["Ctrl C"]["station_id"]
+
+        res = writer.write_station(batch, **kw)
+        assert res.token_status == "minted"
+        assert res.station_id == first_sid
+        assert len(put_urls) == 2
+        assert put_urls[0] == put_urls[1]
+        p.unlink(missing_ok=True)
+
+    def test_r3_server_5xx_after_commit_keeps_station_id(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R3 (M3): 5xx after PUT commits keeps station_id so next run completes."""
+        from _provision import fleet_client, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Bad Gateway",))
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+        real = _asgi_transport(real_fleet_client)
+        state = {"n": 0}
+        put_urls: list[str] = []
+
+        def _tr(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            res = real(m, u, h, b, t)
+            if m == "PUT":
+                put_urls.append(u)
+                if state["n"] == 0:
+                    state["n"] = 1
+                    return 502, {}, b"<html>bad gateway</html>"
+            return res
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        kw: dict[str, Any] = dict(
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_tr,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        with pytest.raises(fleet_client.FleetError):
+            writer.write_station(batch, **kw)
+
+        res = writer.write_station(batch, **kw)
+        assert res.token_status == "minted"
+        assert len(put_urls) == 2
+        assert put_urls[0] == put_urls[1]
+        p.unlink(missing_ok=True)
+
+    def test_r3_lost_answer_keeps_station_id_and_409_releases_reservation(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R3 (M3): lost PUT answer keeps station_id; 409 conflict releases the reservation."""
+        from _provision import fleet_client, ledger, writer, writer_child
+
+        # Part 1: lost answer after server committed PUT, interrupted before `started`.
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path / "lost", station_names=("Lost",)
+        )
+        p = _make_sparse_disk(tmp_path / "lost" / "d.raw")
+        d = _disk_info_for_sparse(p)
+        real = _asgi_transport(real_fleet_client)
+        state = {"n": 0}
+        put_urls: list[str] = []
+
+        def _tr_lost(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            res = real(m, u, h, b, t)
+            if m == "PUT":
+                put_urls.append(u)
+                if state["n"] == 0:
+                    state["n"] = 1
+                    raise fleet_client.FleetUnavailableError("connection reset after commit")
+            return res
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        def _abort_on_pending(msg: str) -> None:
+            if "pending" in msg.lower():
+                raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url="https://fleet-admin.example.invalid",
+                fleet_transport=_tr_lost,
+                facts_reader=lambda: [d],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child,
+                progress_fn=_abort_on_pending,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        res = writer.write_station(
+            batch,
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_tr_lost,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res.token_status == "minted"
+        assert len(put_urls) == 2
+        assert put_urls[0] == put_urls[1]
+        assert res.station_id == put_urls[0].rsplit("/", 1)[-1]
+        p.unlink(missing_ok=True)
+
+        # Part 2: 409 conflict proves nothing was stored and releases the reservation.
+        built2, cache2, batch2, sec2 = _setup_batch_and_cache(
+            tmp_path / "conflict", station_names=("Taken Name",)
+        )
+        p2 = _make_sparse_disk(tmp_path / "conflict" / "d2.raw")
+        d2 = _disk_info_for_sparse(p2)
+        other_sid = str(uuid.uuid4())
+        r_pre = real_fleet_client.put(
+            f"/api/v1/stations/{other_sid}",
+            json={"name": "Taken Name", "group": "field-north"},
+            headers={"X-Silvasonic-Csrf": "1"},
+        )
+        assert r_pre.status_code == 201
+        with pytest.raises(fleet_client.FleetConflictError):
+            writer.write_station(
+                batch2,
+                device=p2,
+                keyring_path=built2.keyring_path,
+                cache_dir=cache2,
+                secret_command=[str(sec2)],
+                fleet_admin_url="https://fleet-admin.example.invalid",
+                fleet_transport=real,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        lp2 = ledger.ledger_path_for_batch(batch2)
+        claims2_path = ledger._claims_path_for_ledger(lp2)
+        claims2 = (
+            json.loads(claims2_path.read_text(encoding="utf-8")) if claims2_path.exists() else {}
+        )
+        assert "Taken Name" not in claims2
+        p2.unlink(missing_ok=True)
+
+    def test_r5_unmount_failure_is_refusal_revokes_token_and_not_interrupted(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R5 (L2): failed unmount before first byte refuses, revokes token, not interrupted."""
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Busy Umount",))
+        p = _make_sparse_disk(tmp_path / "a.raw")
+        m = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=("/run/media/op/CARD",),
+            is_swap=False,
+        )
+        d = _disk_info_for_sparse(p, serial="CARD-A", children=(m,))
+        before = _sparse_disk_fingerprint(p)
+        real_tr = _asgi_transport(real_fleet_client)
+
+        def _um_fail(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(cmd, 32, b"", b"target is busy")
+
+        def _child_for(disk_obj: Any, **kw: Any) -> Any:
+            def _c(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+                return writer_child.execute_write_plan(
+                    writer_child.load_write_plan(plan_path),
+                    facts_reader=lambda: [disk_obj],
+                    _allow_sparse_file_for_tests=True,
+                    **kw,
+                )
+
+            return _c
+
+        base: dict[str, Any] = dict(
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=real_tr,
+            confirm_fn=lambda _p: "y",
+            _allow_sparse_file_for_tests=True,
+        )
+        with pytest.raises(disks.DiskRefusalError):
+            writer.write_station(
+                batch,
+                device=p,
+                facts_reader=lambda: [d],
+                child_runner=_child_for(d, unmount_runner=_um_fail),
+                **base,
+            )
+        assert _sparse_disk_fingerprint(p) == before
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+
+        p2 = _make_sparse_disk(tmp_path / "b.raw")
+        d2 = _disk_info_for_sparse(p2, serial="CARD-B")
+        msgs: list[str] = []
+        res = writer.write_station(
+            batch,
+            device=p2,
+            facts_reader=lambda: [d2],
+            child_runner=_child_for(d2),
+            progress_fn=msgs.append,
+            **base,
+        )
+        assert res.token_status == "minted"
+        assert not any("CARD-A" in msg for msg in msgs), msgs
+        p.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    def test_r5_write_protected_card_is_refusal_revokes_token_and_not_interrupted(
+        self, tmp_path: Path, real_fleet_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R5 (L2): write-protected card (EROFS) is a refusal, revokes token, not interrupted."""
+        import errno
+
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("RO Card",))
+        p = _make_sparse_disk(tmp_path / "ro.raw")
+        d = _disk_info_for_sparse(p, serial="CARD-RO")
+        before = _sparse_disk_fingerprint(p)
+        real_tr = _asgi_transport(real_fleet_client)
+
+        orig_open = os.open
+
+        def _erofs_on_rw(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if os.fspath(path) == str(p.resolve()) and (flags & os.O_RDWR):
+                raise OSError(errno.EROFS, "Read-only file system")
+            return orig_open(path, flags, *args, **kwargs)
+
+        def _child_for(disk_obj: Any) -> Any:
+            def _c(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+                return writer_child.execute_write_plan(
+                    writer_child.load_write_plan(plan_path),
+                    facts_reader=lambda: [disk_obj],
+                    _allow_sparse_file_for_tests=True,
+                )
+
+            return _c
+
+        base: dict[str, Any] = dict(
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=real_tr,
+            confirm_fn=lambda _p: "y",
+            _allow_sparse_file_for_tests=True,
+        )
+        monkeypatch.setattr(os, "open", _erofs_on_rw)
+        with pytest.raises(disks.DiskRefusalError):
+            writer.write_station(
+                batch,
+                device=p,
+                facts_reader=lambda: [d],
+                child_runner=_child_for(d),
+                **base,
+            )
+        monkeypatch.setattr(os, "open", orig_open)
+
+        assert _sparse_disk_fingerprint(p) == before
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+
+        p2 = _make_sparse_disk(tmp_path / "rw.raw")
+        d2 = _disk_info_for_sparse(p2, serial="CARD-RW")
+        msgs: list[str] = []
+        res = writer.write_station(
+            batch,
+            device=p2,
+            facts_reader=lambda: [d2],
+            child_runner=_child_for(d2),
+            progress_fn=msgs.append,
+            **base,
+        )
+        assert res.token_status == "minted"
+        assert not any("CARD-RO" in msg for msg in msgs), msgs
+        p.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    def test_r6_warning_names_every_distinct_interrupted_medium(self, tmp_path: Path) -> None:
+        """R6 (L3): after several interrupted media, write warns about every distinct one."""
+        from _provision import ledger, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Multi Warn",), with_fleet=False
+        )
+        lp = ledger.ledger_path_for_batch(batch)
+        sid = ledger.generate_uuid7()
+        for serial in ("CARD-A", "CARD-B"):
+            ledger.record_write_started(
+                lp,
+                batch_id="bench-2027",
+                station_id=sid,
+                name="Multi Warn",
+                host="silvasonic-multi-warn",
+                bundle_release=built.release,
+                bundle_sha256=built.bundle_sha256,
+                medium=ledger.MediumRecord(serial=serial),
+            )
+        refused_ev = ledger.record_write_started(
+            lp,
+            batch_id="bench-2027",
+            station_id=sid,
+            name="Multi Warn",
+            host="silvasonic-multi-warn",
+            bundle_release=built.release,
+            bundle_sha256=built.bundle_sha256,
+            medium=ledger.MediumRecord(serial="CARD-REFUSED"),
+        )
+        ledger.mark_started_refused(
+            lp, "Multi Warn", refused_ev.timestamp, attempt_id=refused_ev.attempt_id
+        )
+
+        p3 = _make_sparse_disk(tmp_path / "c.raw")
+        d3 = _disk_info_for_sparse(p3, serial="CARD-C")
+        prompts: list[str] = []
+        msgs: list[str] = []
+
+        def _confirm(text: str) -> str:
+            prompts.append(text)
+            return "y"
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d3],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        writer.write_station(
+            batch,
+            device=p3,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            facts_reader=lambda: [d3],
+            confirm_fn=_confirm,
+            child_runner=_child,
+            progress_fn=msgs.append,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert any("CARD-A" in m and "CARD-B" in m for m in msgs), msgs
+        assert "CARD-A" in prompts[0] and "CARD-B" in prompts[0], prompts[0]
+        assert "CARD-REFUSED" not in prompts[0]
+        assert not any("CARD-REFUSED" in m for m in msgs)
+        p3.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize(
+        ("case", "expected_phrase"),
+        [
+            ("certificate_refused", "certificate"),
+            ("unreachable", "unreachable"),
+            ("unsupported", "no station registration"),
+        ],
+    )
+    def test_r7_token_pending_names_redacted_cause(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+        expected_phrase: str,
+    ) -> None:
+        """R7 (L4): token: pending explains why (cert/unreachable/no registration), redacted."""
+        import http.client
+        import ssl
+
+        from _provision import ledger, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Pending",))
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+        msgs: list[str] = []
+        transport: Any = None
+
+        if case == "certificate_refused":
+
+            def _cert_boom(self: Any, *_a: Any, **_kw: Any) -> None:
+                raise ssl.SSLCertVerificationError(f"certificate expired ({CANARY_WIFI_PSK})")
+
+            monkeypatch.setattr(http.client.HTTPSConnection, "request", _cert_boom)
+        elif case == "unreachable":
+
+            def _net_boom(self: Any, *_a: Any, **_kw: Any) -> None:
+                raise ConnectionRefusedError(f"dial failed ({CANARY_WIFI_PSK})")
+
+            monkeypatch.setattr(http.client.HTTPSConnection, "request", _net_boom)
+        else:
+
+            def _old_tr(*_a: Any) -> tuple[int, Mapping[str, str], bytes]:
+                return 404, {}, b'{"detail":"not found"}'
+
+            transport = _old_tr
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        res = writer.write_station(
+            batch,
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=transport,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            progress_fn=msgs.append,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res.token_status == "pending"
+        assert res.token_may_exist_on_server is False
+        assert any(expected_phrase in m.lower() for m in msgs), msgs
+        joined = "\n".join(msgs)
+        assert CANARY_WIFI_PSK not in joined
+        if case in {"certificate_refused", "unreachable"}:
+            assert "[REDACTED]" in joined
+        events = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert events[-1].token_status == "pending"
+        assert events[-1].token_may_exist_on_server is False
+        p.unlink(missing_ok=True)
+
+    def test_r7_lost_post_response_marks_possible_server_token_and_next_run_revokes_it(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R7 (L4): lost POST answer notes possible server token in msg+ledger; next run revokes."""
+        from _provision import fleet_client, ledger, writer, writer_child
+
+        real_tr = _asgi_transport(real_fleet_client)
+
+        # Part 1: completed write after lost POST response -> message & ledger say token may exist.
+        built1, cache1, batch1, sec1 = _setup_batch_and_cache(
+            tmp_path / "p1", station_names=("Lost Post Done",)
+        )
+        p1 = _make_sparse_disk(tmp_path / "p1" / "d.raw")
+        d1 = _disk_info_for_sparse(p1)
+        msgs1: list[str] = []
+
+        def _tr_lose_post(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            res = real_tr(m, u, h, b, t)
+            if m == "POST":
+                raise fleet_client.FleetUnavailableError("response timeout after POST")
+            return res
+
+        def _child_for(disk_obj: Any, **kw: Any) -> Any:
+            def _c(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+                return writer_child.execute_write_plan(
+                    writer_child.load_write_plan(plan_path),
+                    facts_reader=lambda: [disk_obj],
+                    _allow_sparse_file_for_tests=True,
+                    **kw,
+                )
+
+            return _c
+
+        r1 = writer.write_station(
+            batch1,
+            device=p1,
+            keyring_path=built1.keyring_path,
+            cache_dir=cache1,
+            secret_command=[str(sec1)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_tr_lose_post,
+            facts_reader=lambda: [d1],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child_for(d1),
+            progress_fn=msgs1.append,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert r1.token_status == "pending"
+        assert r1.token_may_exist_on_server is True
+        assert any("token may exist on the server" in m.lower() for m in msgs1), msgs1
+        ev1 = ledger.read_ledger(ledger.ledger_path_for_batch(batch1))
+        assert [e.event for e in ev1] == ["started", "written"]
+        assert all(e.token_may_exist_on_server is True for e in ev1)
+        p1.unlink(missing_ok=True)
+
+        # Part 2: lost POST response + interrupted write -> next run revokes the stray token.
+        built2, cache2, batch2, sec2 = _setup_batch_and_cache(
+            tmp_path / "p2", station_names=("Lost Post Retry",)
+        )
+        p2 = _make_sparse_disk(tmp_path / "p2" / "d.raw")
+        d2 = _disk_info_for_sparse(p2)
+        msgs2: list[str] = []
+
+        def _kill_before_clear(point: str) -> None:
+            if point == "before_clear_table":
+                raise RuntimeError("simulated crash after lost POST")
+
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            writer.write_station(
+                batch2,
+                device=p2,
+                keyring_path=built2.keyring_path,
+                cache_dir=cache2,
+                secret_command=[str(sec2)],
+                fleet_admin_url="https://fleet-admin.example.invalid",
+                fleet_transport=_tr_lose_post,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child_for(d2, _step_hook=_kill_before_clear),
+                progress_fn=msgs2.append,
+                _allow_sparse_file_for_tests=True,
+            )
+        ev2_before = ledger.read_ledger(ledger.ledger_path_for_batch(batch2))
+        assert ev2_before[-1].event == "started"
+        assert ev2_before[-1].token_may_exist_on_server is True
+        sid2 = ev2_before[-1].station_id
+
+        items_before = [
+            it
+            for it in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+            if it["station_id"] == sid2
+        ]
+        assert len(items_before) == 1
+        stray_token_id = items_before[0]["id"]
+
+        r2 = writer.write_station(
+            batch2,
+            device=p2,
+            keyring_path=built2.keyring_path,
+            cache_dir=cache2,
+            secret_command=[str(sec2)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=real_tr,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert r2.station_id == sid2
+        assert r2.token_status == "minted"
+        assert r2.token_may_exist_on_server is False
+        items_after = [
+            it
+            for it in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+            if it["station_id"] == sid2
+        ]
+        assert len(items_after) == 1
+        assert items_after[0]["id"] == r2.token_id
+        assert items_after[0]["id"] != stray_token_id
+        p2.unlink(missing_ok=True)
+
+    def test_r4_every_readback_flushes_and_drops_page_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R4 (L1): fsync + POSIX_FADV_DONTNEED run over every partition and both GPT areas."""
+        from _provision import writer, writer_child
+        from silvasonic_layout import table
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Cache Drop",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+
+        events: list[tuple[Any, ...]] = []
+        orig_fsync = os.fsync
+        orig_fadvise = os.posix_fadvise
+        orig_run_tool = writer_child._run_tool
+        orig_parse_gpt = table.parse_gpt
+
+        def _spy_fsync(fd: int) -> None:
+            events.append(("fsync", fd))
+            orig_fsync(fd)
+
+        def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+            events.append(("fadvise", fd, offset, length, advice))
+            orig_fadvise(fd, offset, length, advice)
+
+        def _spy_run_tool(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            tool = Path(cmd[0]).name if cmd else ""
+            if tool == "mtype":
+                events.append(("readback_bootsel",))
+            elif tool == "e2fsck":
+                events.append(("readback_data_fsck",))
+            elif (
+                tool == "debugfs"
+                and "-R" in cmd
+                and "cat" in str(cmd)
+                and "/etc/machine-id" in str(cmd)
+            ):
+                events.append(("readback_machine_id", str(cmd[-1])))
+            return orig_run_tool(cmd, **kwargs)
+
+        def _spy_parse_gpt(target: Path, **kwargs: Any) -> Any:
+            events.append(("readback_gpt", str(target)))
+            return orig_parse_gpt(target, **kwargs)
+
+        monkeypatch.setattr(os, "fsync", _spy_fsync)
+        monkeypatch.setattr(os, "posix_fadvise", _spy_fadvise)
+        monkeypatch.setattr(writer_child, "_run_tool", _spy_run_tool)
+        monkeypatch.setattr(table, "parse_gpt", _spy_parse_gpt)
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        writer.write_station(
+            batch,
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+
+        # Collect every (index, offset, length) fadvise that was immediately preceded by fsync
+        # on the same fd and used POSIX_FADV_DONTNEED.
+        drops: list[tuple[int, int, int]] = []
+        for idx, ev in enumerate(events):
+            if ev[0] == "fadvise":
+                _, fd, off, length, advice = ev
+                assert advice == os.POSIX_FADV_DONTNEED
+                assert idx > 0 and events[idx - 1] == ("fsync", fd), (
+                    f"fadvise at ({off}, {length}) was not preceded by os.fsync"
+                )
+                drops.append((idx, off, length))
+
+        parsed = orig_parse_gpt(p)
+        by_label = {part.label: part for part in parsed.partitions}
+
+        # 1. bootsel drop must happen BEFORE mtype read-back.
+        bootsel = by_label["bootsel"]
+        b_off = bootsel.start_lba * 512
+        b_size = bootsel.size_sectors * 512
+        mtype_idx = next(i for i, e in enumerate(events) if e[0] == "readback_bootsel")
+        assert any(
+            i < mtype_idx and off == b_off and length >= b_size for i, off, length in drops
+        ), "missing fsync+DONTNEED drop for bootsel before mtype"
+
+        # 2. All 4 slot partitions dropped for step 3 AND again after data creation.
+        for label in ("boot-a", "boot-b"):
+            part = by_label[label]
+            p_off = part.start_lba * 512
+            matching = [d_ev for d_ev in drops if d_ev[1] == p_off and d_ev[2] > 0]
+            assert len(matching) >= 2, f"expected >=2 drops for {label}, got {matching}"
+
+        # 3. root-a and root-b: step 3 image read-back + step 4 machine-id read-back (before
+        #    debugfs cat /etc/machine-id) + step 4 post-mid hash + step 5 re-hash.
+        mid_indices = [i for i, e in enumerate(events) if e[0] == "readback_machine_id"]
+        assert len(mid_indices) == 2
+        for root_label, mid_idx in zip(("root-a", "root-b"), mid_indices, strict=True):
+            part = by_label[root_label]
+            r_off = part.start_lba * 512
+            r_size = part.size_sectors * 512
+            assert any(
+                i < mid_idx and off == r_off and length >= r_size for i, off, length in drops
+            ), f"missing full-partition fsync+DONTNEED drop for {root_label} before machine-id cat"
+            matching = [d_ev for d_ev in drops if d_ev[1] == r_off and d_ev[2] > 0]
+            assert len(matching) >= 4, f"expected >=4 drops for {root_label}, got {matching}"
+
+        # 4. data partition dropped BEFORE e2fsck -fn / debugfs read-back.
+        data_p = by_label["data"]
+        d_off = data_p.start_lba * 512
+        d_size = data_p.size_sectors * 512
+        fsck_idx = next(i for i, e in enumerate(events) if e[0] == "readback_data_fsck")
+        assert any(
+            i < fsck_idx and off == d_off and length >= d_size for i, off, length in drops
+        ), "missing fsync+DONTNEED drop for data before e2fsck/debugfs read-back"
+
+        # 5. Both GPT table areas (primary at LBA 0 and backup at end of disk) dropped BEFORE
+        #    table.parse_gpt read-back.
+        ent_sectors = table.entry_array_sectors(512)
+        primary_size = (2 + ent_sectors) * 512
+        total_sectors = p.stat().st_size // 512
+        backup_off = ((total_sectors - 1) - ent_sectors) * 512
+        backup_size = (ent_sectors + 1) * 512
+        gpt_idx = max(i for i, e in enumerate(events) if e[0] == "readback_gpt")
+        assert any(
+            i < gpt_idx and off == 0 and length >= primary_size for i, off, length in drops
+        ), "missing fsync+DONTNEED drop for primary GPT area before parse_gpt"
+        assert any(
+            i < gpt_idx and off == backup_off and length >= backup_size for i, off, length in drops
+        ), "missing fsync+DONTNEED drop for backup GPT area before parse_gpt"
+        p.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize(
+        "corrupt_path",
+        ["/host/ssh/ssh_host_ed25519_key", "/host/ssh/authorized_keys/station"],
+    )
+    def test_r4_ssh_host_keys_and_authorized_keys_in_content_readback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt_path: str
+    ) -> None:
+        """R4 (L1): SSH host keys and authorized_keys are in readback_files and mismatch fails."""
+        from _provision import writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("SSH Readback",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+        seen_plans: list[writer_child.WritePlan] = []
+        orig_cat = writer_child._debugfs_cat_bytes
+
+        def _corrupt_cat(ext4_target: str, inner_path: str, **kwargs: Any) -> bytes:
+            data = orig_cat(ext4_target, inner_path, **kwargs)
+            if inner_path == corrupt_path:
+                return data + b"CORRUPTED"
+            return data
+
+        monkeypatch.setattr(writer_child, "_debugfs_cat_bytes", _corrupt_cat)
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            seen_plans.append(plan)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [d], _allow_sparse_file_for_tests=True
+            )
+
+        with pytest.raises(writer_child.ReadbackError, match=corrupt_path.lstrip("/")):
+            writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=lambda: [d],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert len(seen_plans) == 1
+        rb = set(seen_plans[0].readback_files)
+        for expected_rel in (
+            "host/ssh/ssh_host_ed25519_key",
+            "host/ssh/ssh_host_ed25519_key.pub",
+            "host/ssh/ssh_host_ecdsa_key",
+            "host/ssh/ssh_host_ecdsa_key.pub",
+            "host/ssh/ssh_host_rsa_key",
+            "host/ssh/ssh_host_rsa_key.pub",
+            "host/ssh/authorized_keys/station",
+        ):
+            assert expected_rel in rb, f"missing {expected_rel} in readback_files"
+        p.unlink(missing_ok=True)
+
+    def test_r1_card_swapped_in_reader_between_prompt_and_child_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """R1 (M1): card swapped in same reader (blank -> exFAT) is refused; bytes untouched."""
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Swap",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        shown = _disk_info_for_sparse(p)
+        photo = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=(),
+            is_swap=False,
+        )
+        other = _disk_info_for_sparse(p, children=(photo,))
+        state = {"swapped": False}
+        prompts: list[str] = []
+
+        def _facts() -> list[Any]:
+            return [other if state["swapped"] else shown]
+
+        def _confirm(text: str) -> str:
+            prompts.append(text)
+            state["swapped"] = True
+            with p.open("r+b") as fh:
+                fh.seek(200 * 1024**2)
+                fh.write(b"HOLIDAY PHOTOS")
+            return "y"
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=_facts,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        with pytest.raises(disks.DiskRefusalError, match="changed since it was shown"):
+            writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=_facts,
+                confirm_fn=_confirm,
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert "Contents:    blank" in prompts[0]
+        with p.open("rb") as fh:
+            fh.seek(200 * 1024**2)
+            assert fh.read(14) == b"HOLIDAY PHOTOS"
+        p.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize(
+        ("shown_seq", "child_seq", "expect_refusal"),
+        [
+            (11, 12, True),
+            (None, 12, True),
+            (11, None, True),
+            (None, None, False),
+            (11, 11, False),
+        ],
+    )
+    def test_r1_blank_cards_differing_only_in_diskseq(
+        self,
+        tmp_path: Path,
+        shown_seq: int | None,
+        child_seq: int | None,
+        expect_refusal: bool,
+    ) -> None:
+        """R1 (M1): two blank cards differing only in diskseq (or missing on one side) refuse."""
+        from dataclasses import replace
+
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Seq Test",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        before = _sparse_disk_fingerprint(p)
+        base_d = _disk_info_for_sparse(p)
+        shown = replace(base_d, diskseq=shown_seq)
+        after = replace(base_d, diskseq=child_seq)
+        state = {"swapped": False}
+
+        def _facts() -> list[Any]:
+            return [after if state["swapped"] else shown]
+
+        def _confirm(_text: str) -> str:
+            state["swapped"] = True
+            return "y"
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=_facts,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        if expect_refusal:
+            with pytest.raises(disks.DiskRefusalError, match="changed since it was shown"):
+                writer.write_station(
+                    batch,
+                    device=p,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    facts_reader=_facts,
+                    confirm_fn=_confirm,
+                    child_runner=_child,
+                    _allow_sparse_file_for_tests=True,
+                )
+            assert _sparse_disk_fingerprint(p) == before
+        else:
+            res = writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=_facts,
+                confirm_fn=_confirm,
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res.station_name == "Seq Test"
+        p.unlink(missing_ok=True)
+
+    def test_r1_wipe_confirmed_for_one_station_refuses_another_station_in_same_reader(
+        self, tmp_path: Path
+    ) -> None:
+        """R1 (M1): --wipe confirmed for station A refuses when station B is found in child."""
+        from _provision import disks, writer, writer_child
+
+        from tests.unit.test_provision_disks import _create_station_gpt_disk
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Wipe Swap",), with_fleet=False
+        )
+        sid_a = "0197a000-0000-7000-8000-00000000000a"
+        sid_b = "0197a000-0000-7000-8000-00000000000b"
+        p = _create_station_gpt_disk(tmp_path / "slot.raw", station_id=sid_a)
+        # Pre-create station B image contents to swap into the same file (same reader/inode/serial).
+        p_b = _create_station_gpt_disk(
+            tmp_path / "station_b.raw",
+            station_id=sid_b,
+            recording_file=("silvasonic/recorder/mic0/data/raw/clip.flac", b"fLaC-B"),
+        )
+        d = _disk_info_for_sparse(p, serial="READER-WIPE-1")
+        prompts: list[str] = []
+        swapped_fp = {"fp": ""}
+
+        def _confirm(text: str) -> str:
+            prompts.append(text)
+            # Replace disk contents in place (same inode/device node/model/serial/size).
+            shutil.copyfile(p_b, p)
+            swapped_fp["fp"] = _sparse_disk_fingerprint(p)
+            return "READER-WIPE-1"
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        with pytest.raises(disks.DiskRefusalError, match="changed since it was shown"):
+            writer.write_station(
+                batch,
+                device=p,
+                wipe=True,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=lambda: [d],
+                confirm_fn=_confirm,
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert sid_a in prompts[0]
+        assert _sparse_disk_fingerprint(p) == swapped_fp["fp"]
+        p.unlink(missing_ok=True)
+        p_b.unlink(missing_ok=True)
+
+    def test_r1_comparison_runs_after_exclusive_open_and_before_unmount(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R1 (M1): child opens exclusively, compares medium BEFORE unmounting, refuses on swap."""
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Order Check",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "mounted.raw")
+        before = _sparse_disk_fingerprint(p)
+
+        # Case 1: mounted card A swapped for mounted card B (different label/size/mountpoint)
+        # -> refused BEFORE umount is ever called!
+        child_a = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=("/run/media/op/CARD_A",),
+            is_swap=False,
+            label="CARD_A",
+            size_bytes=63 * 1000**3,
+        )
+        child_b = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=("/run/media/op/PHOTOS",),
+            is_swap=False,
+            label="PHOTOS",
+            size_bytes=62 * 1000**3,
+        )
+        disk_a = _disk_info_for_sparse(p, children=(child_a,))
+        disk_b = _disk_info_for_sparse(p, children=(child_b,))
+        state = {"swapped": False}
+        unmount_calls: list[list[str]] = []
+
+        def _facts_swap() -> list[Any]:
+            return [disk_b if state["swapped"] else disk_a]
+
+        def _confirm_swap(_text: str) -> str:
+            state["swapped"] = True
+            return "y"
+
+        def _spy_umount(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            unmount_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        def _child_swap(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=_facts_swap,
+                unmount_runner=_spy_umount,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        with pytest.raises(disks.DiskRefusalError, match="changed since it was shown"):
+            writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=_facts_swap,
+                confirm_fn=_confirm_swap,
+                child_runner=_child_swap,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert unmount_calls == [], f"umount ran before comparison: {unmount_calls}"
+        assert _sparse_disk_fingerprint(p) == before
+
+        # Case 2: unswapped mounted card -> verify exact call order inside child:
+        # O_EXCL open -> medium comparison (probe/facts) -> umount!
+        p2 = _make_sparse_disk(tmp_path / "order.raw")
+        d2_mounted = _disk_info_for_sparse(p2, children=(child_a,))
+        d2_unmounted = _disk_info_for_sparse(p2, children=())
+        order_log: list[str] = []
+        in_child = {"active": False}
+        unmounted = {"done": False}
+        orig_open = os.open
+        orig_probe = disks.probe_existing_station_data
+
+        def _trace_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if (
+                in_child["active"]
+                and os.fspath(path) == str(p2.resolve())
+                and (flags & os.O_EXCL)
+                and (flags & os.O_RDWR)
+            ):
+                order_log.append("o_excl_open")
+            return orig_open(path, flags, *args, **kwargs)
+
+        def _trace_probe(path: Path, **kwargs: Any) -> Any:
+            if in_child["active"] and str(path) == str(p2.resolve()):
+                order_log.append("medium_probe")
+            return orig_probe(path, **kwargs)
+
+        def _facts_ok() -> list[Any]:
+            return [d2_unmounted] if unmounted["done"] else [d2_mounted]
+
+        def _trace_umount(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            order_log.append("umount")
+            unmounted["done"] = True
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        def _child_ok(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            in_child["active"] = True
+            try:
+                return writer_child.execute_write_plan(
+                    writer_child.load_write_plan(plan_path),
+                    facts_reader=_facts_ok,
+                    unmount_runner=_trace_umount,
+                    _allow_sparse_file_for_tests=True,
+                )
+            finally:
+                in_child["active"] = False
+
+        monkeypatch.setattr(os, "open", _trace_open)
+        monkeypatch.setattr(disks, "probe_existing_station_data", _trace_probe)
+        writer.write_station(
+            batch,
+            device=p2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            facts_reader=_facts_ok,
+            confirm_fn=lambda _p: "y",
+            child_runner=_child_ok,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert "o_excl_open" in order_log
+        assert "medium_probe" in order_log
+        assert "umount" in order_log
+        assert order_log.index("o_excl_open") < order_log.index("medium_probe"), order_log
+        assert order_log.index("medium_probe") < order_log.index("umount"), order_log
+        p.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)

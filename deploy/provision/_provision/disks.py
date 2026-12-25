@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from _provision import ensure_repo_import_paths
 from _provision.secrets import SecretRedactor, run_clean_subprocess
@@ -37,6 +37,7 @@ RULE_MOUNTED: str = "mounted"
 RULE_MIN_SIZE: str = "min_size"
 RULE_STATION_DATA: str = "station_data"
 RULE_BUSY: str = "busy"
+RULE_READ_ONLY: str = "read_only"
 
 #: Transport strings accepted as removable/external media without override (ADR-0057 §2.4).
 ALLOWED_REMOVABLE_TRANSPORTS: frozenset[str] = frozenset({"usb", "mmc"})
@@ -107,6 +108,9 @@ class DiskChild:
     mountpoints: tuple[str, ...]
     is_swap: bool
     children: tuple[DiskChild, ...] = ()
+    label: str = ""
+    partlabel: str = ""
+    size_bytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -118,11 +122,20 @@ class DiskChild:
             "mountpoints": list(self.mountpoints),
             "is_swap": self.is_swap,
             "children": [c.to_dict() for c in self.children],
+            "label": self.label,
+            "partlabel": self.partlabel,
+            "size_bytes": self.size_bytes,
         }
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> DiskChild:
         """Deserialize from a JSON dictionary."""
+        raw_size = doc.get("size_bytes", 0)
+        size_bytes = (
+            int(raw_size)
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
+            else 0
+        )
         return cls(
             path=str(doc["path"]),
             name=str(doc["name"]),
@@ -131,6 +144,9 @@ class DiskChild:
             mountpoints=tuple(str(m) for m in doc.get("mountpoints", ())),
             is_swap=bool(doc.get("is_swap", False)),
             children=tuple(cls.from_dict(c) for c in doc.get("children", ())),
+            label=str(doc.get("label", "")),
+            partlabel=str(doc.get("partlabel", "")),
+            size_bytes=size_bytes,
         )
 
 
@@ -157,6 +173,7 @@ class DiskInfo:
     is_block_device: bool = True
     is_regular_file: bool = False
     logical_sector_size: int = table.SECTOR_SIZE
+    diskseq: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -180,11 +197,16 @@ class DiskInfo:
             "is_block_device": self.is_block_device,
             "is_regular_file": self.is_regular_file,
             "logical_sector_size": self.logical_sector_size,
+            "diskseq": self.diskseq,
         }
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> DiskInfo:
         """Deserialize from a JSON dictionary."""
+        raw_diskseq = doc.get("diskseq")
+        diskseq: int | None = None
+        if raw_diskseq is not None and not isinstance(raw_diskseq, bool):
+            diskseq = int(raw_diskseq)
         return cls(
             name=str(doc["name"]),
             path=str(doc["path"]),
@@ -205,6 +227,7 @@ class DiskInfo:
             is_block_device=bool(doc.get("is_block_device", True)),
             is_regular_file=bool(doc.get("is_regular_file", False)),
             logical_sector_size=int(doc.get("logical_sector_size", table.SECTOR_SIZE)),
+            diskseq=diskseq,
         )
 
     def _walk_children(self) -> list[DiskChild]:
@@ -359,11 +382,33 @@ def _clean_mountpoints(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+def read_sysfs_diskseq(disk_name: str, *, sys_block_root: Path = Path("/sys/block")) -> int | None:
+    """Read the kernel's ``/sys/block/<disk>/diskseq`` sequence number if offered (R1)."""
+    base = Path(disk_name).name
+    if not base:
+        return None
+    seq_path = sys_block_root / base / "diskseq"
+    try:
+        raw = seq_path.read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 def _parse_child_node(entry: Mapping[str, Any], swaps: Collection[str]) -> DiskChild:
     path = str(entry.get("path") or f"/dev/{entry.get('name', '')}")
     name = str(entry.get("name") or "")
     node_type = str(entry.get("type") or "").lower()
-    fstype = str(entry.get("fstype") or "")
+    fstype = str(entry.get("fstype") or "").strip()
+    label = str(entry.get("label") or "").strip()
+    partlabel = str(entry.get("partlabel") or "").strip()
+    size_raw = entry.get("size")
+    size_bytes = int(size_raw) if isinstance(size_raw, (int, float)) and size_raw >= 0 else 0
     mountpoints = _clean_mountpoints(entry.get("mountpoints"))
     is_swap = "[SWAP]" in mountpoints or path in swaps
     raw_children = entry.get("children") or []
@@ -376,6 +421,9 @@ def _parse_child_node(entry: Mapping[str, Any], swaps: Collection[str]) -> DiskC
         mountpoints=mountpoints,
         is_swap=is_swap,
         children=children,
+        label=label,
+        partlabel=partlabel,
+        size_bytes=size_bytes,
     )
 
 
@@ -384,6 +432,7 @@ def parse_lsblk_disks(
     *,
     swaps: Collection[str] = (),
     stat_fn: Callable[[str], os.stat_result | None] | None = None,
+    diskseq_fn: Callable[[str], int | None] | None = None,
 ) -> list[DiskInfo]:
     """Parse ``lsblk --json --bytes --paths`` output into :class:`DiskInfo` objects."""
     try:
@@ -441,6 +490,8 @@ def parse_lsblk_disks(
         except (TypeError, ValueError):
             logical_sector_size = table.SECTOR_SIZE
 
+        diskseq = diskseq_fn(name) if diskseq_fn is not None and disk_type == "disk" else None
+
         disks.append(
             DiskInfo(
                 name=name,
@@ -462,6 +513,7 @@ def parse_lsblk_disks(
                 is_block_device=is_block,
                 is_regular_file=is_reg,
                 logical_sector_size=logical_sector_size,
+                diskseq=diskseq,
             )
         )
     return disks
@@ -479,7 +531,7 @@ def read_disk_facts(*, redactor: SecretRedactor | None = None) -> list[DiskInfo]
             "--bytes",
             "--paths",
             "-o",
-            "NAME,PATH,SIZE,TRAN,RM,TYPE,MODEL,SERIAL,MOUNTPOINTS,FSTYPE,LOG-SEC",
+            "NAME,PATH,SIZE,TRAN,RM,TYPE,MODEL,SERIAL,MOUNTPOINTS,FSTYPE,LABEL,PARTLABEL,LOG-SEC",
         ],
         redactor=redactor,
     )
@@ -499,6 +551,7 @@ def read_disk_facts(*, redactor: SecretRedactor | None = None) -> list[DiskInfo]
         proc.stdout.decode("utf-8", errors="replace"),
         swaps=swaps,
         stat_fn=_safe_stat,
+        diskseq_fn=read_sysfs_diskseq,
     )
 
 
@@ -550,6 +603,7 @@ def resolve_device_disk(
                     if st is not None
                     else disk.is_regular_file,
                     logical_sector_size=disk.logical_sector_size,
+                    diskseq=disk.diskseq,
                 )
             return disk
 
@@ -679,6 +733,11 @@ def summarize_disk_contents(disk: DiskInfo, probe: ExistingStationProbe) -> str:
         meta: list[str] = []
         if child.fstype:
             meta.append(child.fstype)
+        lbl = child.label or child.partlabel
+        if lbl:
+            meta.append(f"label={lbl}")
+        if child.size_bytes > 0:
+            meta.append(f"{child.size_bytes / table.GIB:.1f} GiB")
         if child.mountpoints:
             meta.append(f"mounted at {', '.join(child.mountpoints)}")
         if meta:
@@ -702,6 +761,46 @@ def summarize_disk_contents(disk: DiskInfo, probe: ExistingStationProbe) -> str:
     return "blank"
 
 
+def _is_debugfs_not_found(returncode: int, stderr_lines: list[str]) -> bool:
+    """Return True only when ``debugfs`` explicitly reports a missing file or directory (R2)."""
+    return (
+        returncode == 0
+        and len(stderr_lines) == 1
+        and stderr_lines[0].endswith(": File not found by ext2_lookup")
+    )
+
+
+def _run_debugfs_ro_status(
+    disk_path: Path,
+    offset_bytes: int,
+    command: str,
+    *,
+    redactor: SecretRedactor | None = None,
+) -> tuple[Literal["ok", "absent", "error"], bytes, str]:
+    debugfs_bin = shutil.which("debugfs")
+    if debugfs_bin is None:
+        return ("error", b"", "debugfs (e2fsprogs) is not available on PATH")
+    target = filesystems.ext4_offset_target(disk_path, offset_bytes=offset_bytes)
+    try:
+        proc = run_clean_subprocess(
+            [debugfs_bin, "-R", command, target],
+            redactor=redactor,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return ("error", b"", f"debugfs could not be started or timed out ({exc})")
+    stderr_lines = [
+        line.strip()
+        for line in proc.stderr.decode("utf-8", errors="replace").splitlines()
+        if line.strip() and not _DEBUGFS_BANNER_RE.match(line.strip())
+    ]
+    if proc.returncode == 0 and not stderr_lines:
+        return ("ok", proc.stdout, "")
+    if _is_debugfs_not_found(proc.returncode, stderr_lines):
+        return ("absent", b"", "; ".join(stderr_lines))
+    detail = "; ".join(stderr_lines) if stderr_lines else f"exit status {proc.returncode}"
+    return ("error", proc.stdout, detail)
+
+
 def _run_debugfs_ro(
     disk_path: Path,
     offset_bytes: int,
@@ -709,21 +808,10 @@ def _run_debugfs_ro(
     *,
     redactor: SecretRedactor | None = None,
 ) -> tuple[bool, bytes, str]:
-    debugfs_bin = shutil.which("debugfs")
-    if debugfs_bin is None:
-        raise DiskError("debugfs (e2fsprogs) is required to inspect station data partitions")
-    target = filesystems.ext4_offset_target(disk_path, offset_bytes=offset_bytes)
-    proc = run_clean_subprocess(
-        [debugfs_bin, "-R", command, target],
-        redactor=redactor,
+    status, stdout, err = _run_debugfs_ro_status(
+        disk_path, offset_bytes, command, redactor=redactor
     )
-    stderr_lines = [
-        line.strip()
-        for line in proc.stderr.decode("utf-8", errors="replace").splitlines()
-        if line.strip() and not _DEBUGFS_BANNER_RE.match(line.strip())
-    ]
-    ok = proc.returncode == 0 and not stderr_lines
-    return ok, proc.stdout, "; ".join(stderr_lines)
+    return status == "ok", stdout, err
 
 
 def _list_debugfs_entries_recursive(
@@ -733,17 +821,19 @@ def _list_debugfs_entries_recursive(
     *,
     max_depth: int = 4,
     redactor: SecretRedactor | None = None,
-) -> list[str]:
-    """Return regular file paths found under *root_dir* inside ext4 via read-only ``debugfs``."""
+) -> tuple[list[str], str | None]:
+    """Return regular file paths under *root_dir* inside ext4 and any non-absent probe error."""
     found: list[str] = []
     queue: list[tuple[str, int]] = [(root_dir, 0)]
     while queue:
         cur_dir, depth = queue.pop(0)
-        ok, stdout, _err = _run_debugfs_ro(
+        status, stdout, err = _run_debugfs_ro_status(
             disk_path, offset_bytes, f'ls -p "{cur_dir}"', redactor=redactor
         )
-        if not ok:
+        if status == "absent":
             continue
+        if status == "error":
+            return found, f"cannot list {cur_dir} on data ext4 ({err})"
         for line in stdout.decode("utf-8", errors="replace").splitlines():
             line = line.strip()
             if not line.startswith("/"):
@@ -766,8 +856,8 @@ def _list_debugfs_entries_recursive(
             elif stat.S_ISREG(mode_int):
                 found.append(full_path)
                 if len(found) >= 5:
-                    return found
-    return found
+                    return found, None
+    return found, None
 
 
 def probe_existing_station_data(
@@ -812,32 +902,39 @@ def probe_existing_station_data(
     data_offset = data_part.start_lba * parsed.sector_size
 
     # Verify the data ext4 filesystem can actually be opened by debugfs.
-    ok_root, _out_root, err_root = _run_debugfs_ro(
+    root_status, _out_root, err_root = _run_debugfs_ro_status(
         disk_path, data_offset, "stat /", redactor=redactor
     )
-    if not ok_root:
+    if root_status != "ok":
         return ExistingStationProbe(
             has_six_labels=True,
             probe_error=f"cannot inspect data ext4 on existing station disk ({err_root})",
         )
 
-    # Read /identity/station-id if present.
+    probe_errors: list[str] = []
+
+    # Read /identity/station-id if present; only ext2_lookup not-found counts as absent (R2).
     station_id: str | None = None
-    ok_id, out_id, _err_id = _run_debugfs_ro(
+    id_status, out_id, err_id = _run_debugfs_ro_status(
         disk_path, data_offset, "cat /identity/station-id", redactor=redactor
     )
-    if ok_id:
+    if id_status == "ok":
         candidate = out_id.decode("utf-8", errors="replace").strip()
         if candidate:
             station_id = candidate
+    elif id_status == "error":
+        probe_errors.append(f"cannot read /identity/station-id ({err_id})")
 
-    # Search recording directories for any recorded file.
+    # Search recording directories for any recorded file; any non-absent error is a probe error.
     recordings: list[str] = []
     for rec_dir in _RECORDING_DIRS:
-        recordings.extend(
-            _list_debugfs_entries_recursive(disk_path, data_offset, rec_dir, redactor=redactor)
+        rec_found, rec_err = _list_debugfs_entries_recursive(
+            disk_path, data_offset, rec_dir, redactor=redactor
         )
-        if recordings:
+        if rec_err is not None:
+            probe_errors.append(rec_err)
+        if rec_found:
+            recordings.extend(rec_found)
             break
 
     return ExistingStationProbe(
@@ -845,6 +942,7 @@ def probe_existing_station_data(
         station_id=station_id,
         has_recordings=bool(recordings),
         recording_samples=tuple(recordings[:5]),
+        probe_error="; ".join(probe_errors) if probe_errors else None,
     )
 
 
@@ -1170,10 +1268,19 @@ def unmount_desktop_mounts(
 
     prefix = ["sudo"] if use_sudo else []
     for dev in targets:
-        proc = runner([*prefix, "umount", "--all-targets", dev], redactor=redactor)
+        try:
+            proc = (
+                runner([*prefix, "umount", "--all-targets", dev], redactor=redactor, timeout=None)
+                if use_sudo
+                else runner([*prefix, "umount", "--all-targets", dev], redactor=redactor)
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DiskRefusalError(
+                RULE_MOUNTED, f"failed to unmount desktop mount on {dev}: {exc}"
+            ) from exc
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise DiskError(f"failed to unmount desktop mount on {dev}: {err}")
+            raise DiskRefusalError(RULE_MOUNTED, f"failed to unmount desktop mount on {dev}: {err}")
         unmounted.append(dev)
     return unmounted
 
@@ -1269,7 +1376,7 @@ def boot_rpiboot_usb_disk_mode(
 
     cmd = ["sudo", "timeout", str(timeout_s), rpiboot_bin, "-d", str(gadget_dir)]
     try:
-        proc = runner(cmd, redactor=redactor, timeout=float(timeout_s) + 30.0)
+        proc = runner(cmd, redactor=redactor, timeout=None)
     except FileNotFoundError as exc:
         raise RpibootError(f"required tool not found for rpiboot: {exc}") from exc
     except subprocess.TimeoutExpired as exc:

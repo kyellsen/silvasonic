@@ -82,6 +82,7 @@ class ProvisionedMediumResult:
     ssh_host_key_fingerprints: dict[str, str]
     total_bytes: int
     total_seconds: float
+    token_may_exist_on_server: bool = False
 
     @property
     def short_id(self) -> str:
@@ -90,7 +91,7 @@ class ProvisionedMediumResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict (zero secrets)."""
-        return {
+        out: dict[str, Any] = {
             "batch_id": self.batch_id,
             "station_id": self.station_id,
             "short_id": self.short_id,
@@ -106,6 +107,9 @@ class ProvisionedMediumResult:
             "total_bytes": self.total_bytes,
             "total_seconds": round(self.total_seconds, 4),
         }
+        if self.token_may_exist_on_server:
+            out["token_may_exist_on_server"] = True
+        return out
 
 
 def _parse_child_refusal_json(
@@ -137,9 +141,9 @@ def run_sudo_inspector(
     """Spawn the read-only root inspector via ``sudo writer_child.py --inspect`` (chief_2 #1)."""
     cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--inspect", str(device_path)]
     if runner is not None:
-        proc = runner(cmd, redactor=redactor, timeout=60.0)
+        proc = runner(cmd, redactor=redactor, timeout=None)
     else:
-        proc = run_clean_subprocess(cmd, redactor=redactor, timeout=60.0)
+        proc = run_clean_subprocess(cmd, redactor=redactor, timeout=None)
     if proc.returncode != 0:
         refusal = _parse_child_refusal_json(proc.stdout, redactor=redactor)
         if refusal is not None:
@@ -234,6 +238,7 @@ def _select_readback_files(manifest: staging.DataManifest) -> tuple[str, ...]:
             continue
         if (
             entry.rel_path.startswith("identity/")
+            or entry.rel_path.startswith("host/ssh/")
             or entry.rel_path
             in {
                 "host/machine-id",
@@ -514,20 +519,37 @@ def write_station(
         if disks.RULE_MIN_SIZE not in _skip_checks_for_tests:
             figures = disks.compute_size_figures(disk.size_bytes)
 
-        # Warn if retrying a `started` station onto a different medium serial (L1, ADR §2.3).
-        prior_medium_warning: str | None = None
-        if (
-            reservation.is_retry
-            and reservation.prior_medium_serial
-            and disk.serial.strip()
-            and reservation.prior_medium_serial.strip() != disk.serial.strip()
-        ):
-            prior_medium_warning = (
-                f"Warning: an interrupted write for station {station_spec.name!r} targeted "
-                f"medium serial {reservation.prior_medium_serial!r}, whereas this disk has "
-                f"serial {disk.serial.strip()!r}. Ensure the earlier medium is wiped or "
-                "destroyed so two media never share one station identity."
+        # Warn if retrying a `started` station when one or more distinct earlier interrupted
+        # media may still carry this station's identity (R6/L3, ADR §2.3).
+        current_serial = disk.serial.strip()
+        prior_candidates = (
+            reservation.prior_medium_serials
+            if reservation.prior_medium_serials
+            else (
+                (reservation.prior_medium_serial.strip(),)
+                if reservation.prior_medium_serial and reservation.prior_medium_serial.strip()
+                else ()
             )
+        )
+        other_prior_serials = tuple(s for s in prior_candidates if s and s != current_serial)
+        prior_medium_warning: str | None = None
+        if reservation.is_retry and other_prior_serials:
+            serial_list = ", ".join(repr(s) for s in other_prior_serials)
+            current_desc = repr(current_serial) if current_serial else "(no serial)"
+            if len(other_prior_serials) == 1:
+                prior_medium_warning = (
+                    f"Warning: an interrupted write for station {station_spec.name!r} targeted "
+                    f"medium serial {serial_list}, whereas this disk has serial {current_desc}. "
+                    "Ensure the earlier medium is wiped or destroyed so two media never share "
+                    "one station identity."
+                )
+            else:
+                prior_medium_warning = (
+                    f"Warning: interrupted writes for station {station_spec.name!r} targeted "
+                    f"medium serials {serial_list}, whereas this disk has serial {current_desc}. "
+                    "Ensure every earlier medium is wiped or destroyed so two media never share "
+                    "one station identity."
+                )
             emit(prior_medium_warning)
 
         # 4. Print disk, contents, station, and §2.4 figures and ask ONCE (R8, chief_2 #1).
@@ -599,12 +621,15 @@ def write_station(
         token_id: str | None = None
         token_prefix: str | None = None
         token_status: str | None = None
+        token_may_exist_on_server = False
+        token_pending_reason: str | None = None
         active_fleet_client: fleet_client.FleetAdminClient | None = None
 
         if spec.fleet_url is not None:
             resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
             if resolved_admin_url is None:
                 token_status = "pending"
+                token_pending_reason = "not_configured"
                 emit(
                     "Fleet administration listener URL is not configured; finishing medium "
                     "without fleet.env or token (token: pending)."
@@ -616,14 +641,23 @@ def write_station(
                     transport=fleet_transport,
                 )
                 active_fleet_client = client
+                put_succeeded = False
                 try:
-                    client.register_station(
-                        reservation.station_id,
-                        name=station_spec.name,
-                        group=spec.group,
-                    )
-                    # Once PUT succeeds, never drop the claim's station_id on abort/crash (H1).
+                    # R3 (M3): once PUT may reach the server, preserve the station_id across
+                    # Ctrl-C, 5xx, or lost responses; only a 409 conflict on a fresh reservation
+                    # proves nothing was stored and releases the claim.
                     fleet_registered = True
+                    try:
+                        client.register_station(
+                            reservation.station_id,
+                            name=station_spec.name,
+                            group=spec.group,
+                        )
+                    except fleet_client.FleetConflictError:
+                        if not reservation.is_retry:
+                            fleet_registered = False
+                        raise
+                    put_succeeded = True
                     # Revoke every prior token by ledger id AND any server-side stray token for
                     # this station_id (e.g. from a lost POST response or pre-started kill, H1/L4).
                     server_token_ids = client.list_tokens_for_station(reservation.station_id)
@@ -637,20 +671,53 @@ def write_station(
                     token_id = minted.token_id
                     token_prefix = minted.token_prefix
                     token_status = "minted"
-                except fleet_client.FleetUnavailableError:
+                except fleet_client.FleetUnavailableError as exc:
                     token_status = "pending"
+                    cause_detail = redactor.redact(str(exc))
+                    if put_succeeded:
+                        token_may_exist_on_server = True
+                        token_pending_reason = "token_request_no_answer"
+                        emit(
+                            "Station registration succeeded, but the token request failed without "
+                            f"an answer ({cause_detail}); a token may exist on the server and "
+                            "the next run will revoke it. Finishing medium without fleet.env or "
+                            "token (token: pending)."
+                        )
+                    elif exc.reason_kind == "certificate_refused":
+                        token_pending_reason = "certificate_refused"
+                        emit(
+                            f"Fleet administration server certificate refused ({cause_detail}); "
+                            "finishing medium without fleet.env or token (token: pending)."
+                        )
+                    elif exc.reason_kind == "unsupported":
+                        token_pending_reason = "no_station_registration"
+                        emit(
+                            f"Fleet administration server has no station registration on this "
+                            f"server ({cause_detail}); finishing medium without fleet.env or "
+                            "token (token: pending)."
+                        )
+                    else:
+                        token_pending_reason = "unreachable"
+                        emit(
+                            f"Fleet administration server unreachable ({cause_detail}); "
+                            "finishing medium without fleet.env or token (token: pending)."
+                        )
+            if token_status == "pending" and (
+                reservation.prior_token_ids or reservation.prior_token_may_exist_on_server
+            ):
+                if reservation.prior_token_ids:
+                    prior_list = ", ".join(reservation.prior_token_ids)
                     emit(
-                        "Fleet administration server could not be reached or does not support "
-                        "station registration; finishing medium without fleet.env or token "
-                        "(token: pending)."
+                        f"Warning: prior fleet token(s) ({prior_list}) from an interrupted run "
+                        "could not be revoked while the fleet administration server is "
+                        "unavailable; revoke them or run 'enrol' once the server is reachable."
                     )
-            if token_status == "pending" and reservation.prior_token_ids:
-                prior_list = ", ".join(reservation.prior_token_ids)
-                emit(
-                    f"Warning: prior fleet token(s) ({prior_list}) from an interrupted run "
-                    "could not be revoked while the fleet administration server is unavailable; "
-                    "revoke them or run 'enrol' once the server is reachable."
-                )
+                if reservation.prior_token_may_exist_on_server:
+                    emit(
+                        "Warning: a prior run left a token that may exist on the server and "
+                        "could not be revoked while the fleet administration server is "
+                        "unavailable; the next online run will revoke it."
+                    )
 
         # 7. Step 1 (ledger): append `started` IMMEDIATELY after registration/token minting
         #    and BEFORE staging or touching the disk (H1 / R2 / N6).
@@ -672,6 +739,8 @@ def write_station(
             token_id=token_id,
             token_prefix=token_prefix,
             token_status=token_status,
+            token_may_exist_on_server=token_may_exist_on_server,
+            token_pending_reason=token_pending_reason,
             ssh_host_key_fingerprints=None,
             redactor=redactor,
         )
@@ -680,6 +749,19 @@ def write_station(
         # 8. Stage 0700 in-memory tree, run single privileged child (which unmounts desktop
         #    automounts directly without a second sudo, L2), and record step 7 (`written`).
         del unmount_runner  # retained in signature for compatibility; unmounting runs in child.
+
+        def _cleanup_pre_write_refusal() -> None:
+            with contextlib.suppress(ledger.LedgerError):
+                ledger.mark_started_refused(
+                    ledger_path,
+                    reservation.name,
+                    started_event.timestamp,
+                    attempt_id=started_event.attempt_id,
+                )
+            if token_id is not None and active_fleet_client is not None:
+                with contextlib.suppress(Exception):
+                    active_fleet_client.revoke_token(token_id)
+
         with staging.stage_station(
             spec,
             station_spec,
@@ -728,6 +810,11 @@ def write_station(
                 unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
                 expected_sector_size=disk.logical_sector_size,
                 check_inspected_contents=True,
+                expected_children=disk.children,
+                expected_mountpoints=disk.mountpoints,
+                expected_fstype=disk.fstype,
+                expected_contents_summary=inspection.contents_summary,
+                expected_diskseq=disk.diskseq,
                 expected_has_six_labels=pre_probe.has_six_labels,
                 expected_station_id=pre_probe.station_id,
                 expected_has_recordings=pre_probe.has_recordings,
@@ -739,19 +826,9 @@ def write_station(
             try:
                 write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
             except disks.DiskRefusalError:
-                # Child refused before writing a byte (e.g. deferred station probe on a
-                # stock 0660 block device); mark this started attempt untouched so retry never
-                # warns to wipe the refused medium (M1), and revoke any freshly minted token (L1).
-                with contextlib.suppress(ledger.LedgerError):
-                    ledger.mark_started_refused(
-                        ledger_path,
-                        reservation.name,
-                        started_event.timestamp,
-                        attempt_id=started_event.attempt_id,
-                    )
-                if token_id is not None and active_fleet_client is not None:
-                    with contextlib.suppress(Exception):
-                        active_fleet_client.revoke_token(token_id)
+                # R5 (L2): every failure before the first byte is changed is a refusal;
+                # mark this started attempt untouched and revoke any freshly minted token.
+                _cleanup_pre_write_refusal()
                 raise
 
             # Step 7 (ledger): durably append `written` and clear active claim.
@@ -773,6 +850,8 @@ def write_station(
                 token_id=token_id,
                 token_prefix=token_prefix,
                 token_status=token_status,
+                token_may_exist_on_server=token_may_exist_on_server,
+                token_pending_reason=token_pending_reason,
                 ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
                 redactor=redactor,
             )
@@ -791,6 +870,7 @@ def write_station(
                 ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
                 total_bytes=write_res.total_bytes,
                 total_seconds=write_res.total_seconds,
+                token_may_exist_on_server=token_may_exist_on_server,
             )
     finally:
         if not started_written and not fleet_registered:

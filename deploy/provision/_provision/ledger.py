@@ -78,6 +78,8 @@ _ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
         "token_id",
         "token_prefix",
         "token_status",
+        "token_may_exist_on_server",
+        "token_pending_reason",
         "ssh_host_key_fingerprints",
         "timestamp",
         "attempt_id",
@@ -161,6 +163,8 @@ class LedgerEvent:
     token_id: str | None = None
     token_prefix: str | None = None
     token_status: str | None = None
+    token_may_exist_on_server: bool = False
+    token_pending_reason: str | None = None
     ssh_host_key_fingerprints: Mapping[str, str] | None = None
     timestamp: str = ""
     attempt_id: str | None = None
@@ -190,6 +194,10 @@ class LedgerEvent:
         }
         if self.attempt_id is not None:
             out["attempt_id"] = self.attempt_id
+        if self.token_may_exist_on_server:
+            out["token_may_exist_on_server"] = True
+        if self.token_pending_reason is not None:
+            out["token_pending_reason"] = self.token_pending_reason
         return out
 
     @classmethod
@@ -248,6 +256,15 @@ class LedgerEvent:
             uuid.UUID(raw_attempt_id)
             attempt_id = raw_attempt_id
 
+        raw_may_exist = data.get("token_may_exist_on_server")
+        if raw_may_exist is not None and not isinstance(raw_may_exist, bool):
+            raise ValueError("token_may_exist_on_server must be a boolean or null")
+        raw_pending_reason = data.get("token_pending_reason")
+        if raw_pending_reason is not None and (
+            not isinstance(raw_pending_reason, str) or not raw_pending_reason
+        ):
+            raise ValueError("token_pending_reason must be a non-empty string or null")
+
         return cls(
             schema_version=LEDGER_SCHEMA_VERSION,
             event=event_kind,
@@ -269,6 +286,8 @@ class LedgerEvent:
             token_status=(
                 data.get("token_status") if isinstance(data.get("token_status"), str) else None
             ),
+            token_may_exist_on_server=bool(raw_may_exist) if raw_may_exist is not None else False,
+            token_pending_reason=raw_pending_reason,
             ssh_host_key_fingerprints=fps,
             timestamp=timestamp,
             attempt_id=attempt_id,
@@ -806,6 +825,31 @@ class StationReservation:
     is_retry: bool
     prior_token_ids: tuple[str, ...]
     prior_medium_serial: str | None = None
+    prior_medium_serials: tuple[str, ...] = ()
+    prior_token_may_exist_on_server: bool = False
+
+
+def _prior_interrupted_medium_serials(
+    st_events: Sequence[LedgerEvent],
+    claim_rec: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Return every distinct non-refused ``started`` medium serial in chronological order (R6)."""
+    refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
+    refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
+    serials: list[str] = []
+    for ev in st_events:
+        if ev.event != "started":
+            continue
+        is_refused = (
+            ev.attempt_id in refused_aids
+            if ev.attempt_id is not None
+            else ev.timestamp in refused_ts
+        )
+        if is_refused:
+            continue
+        if ev.medium is not None and ev.medium.serial and ev.medium.serial.strip():
+            serials.append(ev.medium.serial.strip())
+    return tuple(dict.fromkeys(serials))
 
 
 def reserve_station_for_write(
@@ -874,29 +918,17 @@ def reserve_station_for_write(
                 prior_ids = tuple(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
+                prior_may_exist = any(ev.token_may_exist_on_server for ev in st_events)
                 claim_rec = claims.get(name, {})
-                refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
-                refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
-                prior_serial = next(
-                    (
-                        ev.medium.serial
-                        for ev in reversed(st_events)
-                        if ev.event == "started"
-                        and not (
-                            ev.attempt_id in refused_aids
-                            if ev.attempt_id is not None
-                            else ev.timestamp in refused_ts
-                        )
-                        and ev.medium is not None
-                        and ev.medium.serial
-                    ),
-                    None,
-                )
+                prior_serials = _prior_interrupted_medium_serials(st_events, claim_rec)
+                prior_serial = prior_serials[-1] if prior_serials else None
                 station_id = last.station_id
                 is_retry = True
             else:
                 prior_ids = ()
+                prior_may_exist = False
                 prior_serial = None
+                prior_serials = ()
                 claim_entry = claims.get(name)
                 claimed_sid = (
                     claim_entry.get("station_id")
@@ -918,6 +950,8 @@ def reserve_station_for_write(
                 is_retry=is_retry,
                 prior_token_ids=prior_ids,
                 prior_medium_serial=prior_serial,
+                prior_medium_serials=prior_serials,
+                prior_token_may_exist_on_server=prior_may_exist,
             )
 
         # Auto-pick mode: first resume any interrupted (dead-PID) `started` station in this batch,
@@ -933,24 +967,10 @@ def reserve_station_for_write(
                 prior_ids = tuple(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
+                prior_may_exist = any(ev.token_may_exist_on_server for ev in st_events)
                 claim_rec = claims.get(name, {})
-                refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
-                refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
-                prior_serial = next(
-                    (
-                        ev.medium.serial
-                        for ev in reversed(st_events)
-                        if ev.event == "started"
-                        and not (
-                            ev.attempt_id in refused_aids
-                            if ev.attempt_id is not None
-                            else ev.timestamp in refused_ts
-                        )
-                        and ev.medium is not None
-                        and ev.medium.serial
-                    ),
-                    None,
-                )
+                prior_serials = _prior_interrupted_medium_serials(st_events, claim_rec)
+                prior_serial = prior_serials[-1] if prior_serials else None
                 station_id = st_events[-1].station_id
                 _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
                 return StationReservation(
@@ -960,6 +980,8 @@ def reserve_station_for_write(
                     is_retry=True,
                     prior_token_ids=prior_ids,
                     prior_medium_serial=prior_serial,
+                    prior_medium_serials=prior_serials,
+                    prior_token_may_exist_on_server=prior_may_exist,
                 )
             if not st_events and host.lower() not in host_owner:
                 claim_entry = claims.get(name)
@@ -1041,6 +1063,8 @@ def record_write_started(
     token_id: str | None = None,
     token_prefix: str | None = None,
     token_status: str | None = None,
+    token_may_exist_on_server: bool = False,
+    token_pending_reason: str | None = None,
     ssh_host_key_fingerprints: Mapping[str, str] | None = None,
     redactor: SecretRedactor | None = None,
 ) -> LedgerEvent:
@@ -1057,6 +1081,8 @@ def record_write_started(
         token_id=token_id,
         token_prefix=token_prefix,
         token_status=token_status,
+        token_may_exist_on_server=token_may_exist_on_server,
+        token_pending_reason=token_pending_reason,
         ssh_host_key_fingerprints=ssh_host_key_fingerprints,
         timestamp=utc_now_iso(),
         attempt_id=generate_uuid7(),
@@ -1080,6 +1106,8 @@ def record_write_completed(
     token_id: str | None = None,
     token_prefix: str | None = None,
     token_status: str | None = None,
+    token_may_exist_on_server: bool = False,
+    token_pending_reason: str | None = None,
     ssh_host_key_fingerprints: Mapping[str, str] | None = None,
     redactor: SecretRedactor | None = None,
 ) -> LedgerEvent:
@@ -1096,6 +1124,8 @@ def record_write_completed(
         token_id=token_id,
         token_prefix=token_prefix,
         token_status=token_status,
+        token_may_exist_on_server=token_may_exist_on_server,
+        token_pending_reason=token_pending_reason,
         ssh_host_key_fingerprints=ssh_host_key_fingerprints,
         timestamp=utc_now_iso(),
     )

@@ -993,3 +993,209 @@ class TestSizeFiguresAndRpiboot:
         assert len(result) == 1
         assert result[0].desktop_mountpoints() == ("/run/media/op/SDCARD",)
         assert clock["t"] >= 3.0
+
+
+class TestProvisionUnitSafetyGuard:
+    """R11: autouse fixture blocks real privileged tools and /dev block-device opens."""
+
+    @pytest.mark.parametrize("tool", ["sudo", "umount", "udisksctl", "rpiboot", "blockdev"])
+    def test_r11_blocks_real_privileged_tool_calls(self, tool: str) -> None:
+        with pytest.raises(AssertionError, match="privileged tool"):
+            subprocess.run([f"/nonexistent/r11/{tool}", "--version"], check=False)
+
+    def test_r11_blocks_dev_block_device_opens_and_allows_safe_dev_paths(self) -> None:
+        import os
+
+        fake_blk = "/dev/silvasonic-r11-nonexistent"
+        with pytest.raises(AssertionError, match="/dev"):
+            os.open(fake_blk, os.O_RDONLY)
+        with pytest.raises(AssertionError, match="/dev"), open(fake_blk, "rb"):
+            pass
+        with pytest.raises(AssertionError, match="/dev"), Path(fake_blk).open("rb"):
+            pass
+
+        # Non-block safe /dev paths remain usable (e.g. /dev/null and /dev/shm).
+        with Path("/dev/null").open("rb") as fh:
+            assert fh.read() == b""
+        fd = os.open("/dev/null", os.O_RDONLY)
+        os.close(fd)
+
+
+class TestStationProbeFailClosedR2:
+    """R2 (M2): only ext2_lookup not-found counts as absent; any other reader error refuses."""
+
+    @staticmethod
+    def _corrupt_ext4_dir_block(disk_path: Path, dir_path: str) -> None:
+        from silvasonic_layout import table
+
+        data_part = next(p for p in table.parse_gpt(disk_path).partitions if p.label == "data")
+        offset = data_part.start_lba * 512
+        target = f"{disk_path}?offset={offset}"
+        blk_proc = subprocess.run(
+            ["debugfs", "-R", f"blocks {dir_path}", target],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        blk = int(blk_proc.stdout.split()[0])
+        stats_proc = subprocess.run(
+            ["debugfs", "-R", "stats -h", target],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        bs = int(
+            next(line for line in stats_proc.stdout.splitlines() if "Block size" in line).split()[
+                -1
+            ]
+        )
+        with disk_path.open("r+b") as fh:
+            fh.seek(offset + blk * bs)
+            fh.write(b"\xff" * bs)
+
+    def test_r2_station_with_damaged_root_directory_is_refused(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        sid = "0197a000-0000-7000-8000-000000000001"
+        disk_path = _create_station_gpt_disk(
+            tmp_path / "damaged_root.raw",
+            station_id=sid,
+            recording_file=("silvasonic/recorder/mic0/data/raw/seg.flac", b"fLaC"),
+        )
+        healthy = disks.probe_existing_station_data(disk_path)
+        assert healthy.station_id == sid
+        assert healthy.has_recordings is True
+        assert healthy.probe_error is None
+
+        self._corrupt_ext4_dir_block(disk_path, "/")
+        damaged = disks.probe_existing_station_data(disk_path)
+        assert damaged.has_six_labels is True
+        assert damaged.probe_error is not None
+
+        disk = _make_disk_info(disk_path)
+        summary = disks.summarize_disk_contents(disk, damaged)
+        assert "empty data partition" not in summary
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            disks.check_no_existing_station_data(disk)
+        assert exc_info.value.rule == disks.RULE_STATION_DATA
+
+    def test_r2_station_with_damaged_identity_directory_is_refused(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        sid = "0197a000-0000-7000-8000-000000000002"
+        disk_path = _create_station_gpt_disk(
+            tmp_path / "damaged_identity.raw",
+            station_id=sid,
+        )
+        healthy = disks.probe_existing_station_data(disk_path)
+        assert healthy.station_id == sid
+        assert healthy.probe_error is None
+
+        self._corrupt_ext4_dir_block(disk_path, "/identity")
+        damaged = disks.probe_existing_station_data(disk_path)
+        assert damaged.has_six_labels is True
+        assert damaged.probe_error is not None
+
+        disk = _make_disk_info(disk_path)
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            disks.check_no_existing_station_data(disk)
+        assert exc_info.value.rule == disks.RULE_STATION_DATA
+
+    def test_r2_station_probe_refuses_when_reader_fails_to_start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from _provision import disks
+
+        disk_path = _create_station_gpt_disk(tmp_path / "reader_fail.raw")
+        disk = _make_disk_info(disk_path)
+
+        # Healthy empty station partition has no probe_error and is accepted.
+        ok_probe = disks.probe_existing_station_data(disk_path)
+        assert ok_probe.has_six_labels is True
+        assert ok_probe.probe_error is None
+        disks.check_no_existing_station_data(disk)
+
+        # Case 1: debugfs missing from PATH -> probe_error and DiskRefusalError without --wipe.
+        monkeypatch.setattr(disks.shutil, "which", lambda _name: None)
+        missing_probe = disks.probe_existing_station_data(disk_path)
+        assert missing_probe.has_six_labels is True
+        assert missing_probe.probe_error is not None
+        with pytest.raises(disks.DiskRefusalError) as exc_missing:
+            disks.check_no_existing_station_data(disk)
+        assert exc_missing.value.rule == disks.RULE_STATION_DATA
+
+        # Case 2: debugfs binary exists but fails to start (OSError) -> probe_error + refusal.
+        monkeypatch.undo()
+
+        def _boom(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("cannot execute debugfs")
+
+        monkeypatch.setattr(disks, "run_clean_subprocess", _boom)
+        exec_probe = disks.probe_existing_station_data(disk_path)
+        assert exec_probe.has_six_labels is True
+        assert exec_probe.probe_error is not None
+        with pytest.raises(disks.DiskRefusalError) as exc_exec:
+            disks.check_no_existing_station_data(disk)
+        assert exc_exec.value.rule == disks.RULE_STATION_DATA
+
+    def test_r1_lsblk_and_sysfs_diskseq_parse_label_size_and_sequence_number(
+        self, tmp_path: Path
+    ) -> None:
+        """R1 (M1): parse_lsblk_disks extracts partition label/size and sysfs diskseq."""
+        from _provision import disks
+
+        sys_block = tmp_path / "sys_block"
+        (sys_block / "sdb").mkdir(parents=True)
+        (sys_block / "sdb" / "diskseq").write_text("42\n", encoding="ascii")
+        assert disks.read_sysfs_diskseq("/dev/sdb", sys_block_root=sys_block) == 42
+        assert disks.read_sysfs_diskseq("sdb", sys_block_root=sys_block) == 42
+        assert disks.read_sysfs_diskseq("sdc", sys_block_root=sys_block) is None
+
+        payload = json.dumps(
+            {
+                "blockdevices": [
+                    {
+                        "name": "/dev/sdb",
+                        "path": "/dev/sdb",
+                        "size": 64 * 1000**3,
+                        "tran": "usb",
+                        "rm": True,
+                        "type": "disk",
+                        "model": "USB Card Reader",
+                        "serial": "RDR-1",
+                        "mountpoints": [],
+                        "fstype": None,
+                        "log-sec": 512,
+                        "children": [
+                            {
+                                "name": "/dev/sdb1",
+                                "path": "/dev/sdb1",
+                                "size": 63 * 1000**3,
+                                "type": "part",
+                                "fstype": "exfat",
+                                "label": "HOLIDAY",
+                                "partlabel": "Microsoft basic data",
+                                "mountpoints": ["/run/media/op/HOLIDAY"],
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        parsed = disks.parse_lsblk_disks(
+            payload,
+            diskseq_fn=lambda name: disks.read_sysfs_diskseq(name, sys_block_root=sys_block),
+        )
+        assert len(parsed) == 1
+        d = parsed[0]
+        assert d.diskseq == 42
+        assert len(d.children) == 1
+        c = d.children[0]
+        assert c.fstype == "exfat"
+        assert c.label == "HOLIDAY"
+        assert c.partlabel == "Microsoft basic data"
+        assert c.size_bytes == 63 * 1000**3
+        assert c.mountpoints == ("/run/media/op/HOLIDAY",)
+        # Round-trip through to_dict / from_dict preserves diskseq, label, partlabel, size_bytes.
+        rt = disks.DiskInfo.from_dict(d.to_dict())
+        assert rt == d
