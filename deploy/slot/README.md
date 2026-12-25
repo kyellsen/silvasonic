@@ -1,6 +1,6 @@
 # Silvasonic A/B System Slot Switcher (`deploy/slot`)
 
-> **Status:** AS-IS (core switcher from ADR-0044 §5.4–§5.5; first-boot acceptance and `update/provisioned.json` mark from ADR-0057 §2.6 / package ND5; runtime `/run` status projection for the Station API stays TO-BE for package ND6).
+> **Status:** AS-IS (core switcher from ADR-0044 §5.4–§5.5; first-boot acceptance and `update/provisioned.json` mark from ADR-0057 §2.6 / package ND5; runtime `/run/silvasonic-slot/status.json` projection for the Station API from ADR-0057 §2.6 / package ND6).
 > **Specifications:** [ADR-0044 §5.4–§5.5](../../docs/adr/0044-rollout-and-updates.md#54-switching), [Slot Bundle Contract](../../docs/arch/contracts/slot_bundle.md).
 
 ## Overview (AS-IS)
@@ -10,7 +10,7 @@
 Layout inside a slot root:
 
 - `/usr/local/sbin/silvasonic-slot` — CLI entrypoint.
-- `/usr/local/libexec/silvasonic_slot/` — switcher package (`autoboot`, `boot`, `bundle`, `cli`, `confirm`, `guard`, `provisioned`, `state`, `switcher`, `units`).
+- `/usr/local/libexec/silvasonic_slot/` — switcher package (`autoboot`, `boot`, `bundle`, `cli`, `confirm`, `guard`, `provisioned`, `state`, `status_file`, `switcher`, `units`).
 - `/etc/systemd/system/silvasonic-slot-*.{service,timer}` and their `*.target.wants/` enablement symlinks.
 
 ## Systemd Units (AS-IS)
@@ -62,6 +62,16 @@ While `/data/update/provisioned.json` exists (in any state, including unreadable
    - `silvasonic-slot status` reports the state in one single-line `first_boot:` entry (and includes the structured `provisioned` object under `--json`), naming the remedy that applies:
      - When slot A is confirmed and slot B is still `written`, once the cause is fixed, `silvasonic-slot activate` completes the process (re-running slot-A acceptance first when `state` is `"pending"` or `"failed"`, then arming slot B once via `_arm_trial`).
      - When `activate` cannot run — because the inactive slot is no longer `written` (for example after a manual `autoboot.txt` switch to slot B over USB) or because `provisioned.json` is unreadable/corrupt — `status` does not recommend `activate` and instead names the remedy of ADR-0057 §2.6: **write the medium again**.
+
+## Runtime Status File: `/run/silvasonic-slot/status.json` (AS-IS)
+
+Because `/data/update/` is root-owned (`0700`), the switcher projects the current slot state into `/run/silvasonic-slot/status.json` (`status_file.py`, ADR-0057 §2.6 / ND6) for the unprivileged Station API (`GET /station` → `software.slot`, alongside `/etc/silvasonic/station-seed.yml` seeded by the Controller):
+
+- **Format (`schema_version: 1`):** `{"schema_version": 1, "slot": "a"|"b", "accepted": true|false}`.
+- **Safe atomic write:** Written to a temporary file inside a `O_DIRECTORY | O_NOFOLLOW` descriptor, `fchmod(0o644)`, `fsync`, and renamed via `os.replace`; symlinks at either `/run/silvasonic-slot` or `status.json` are refused.
+- **Writers & timing:** `silvasonic-slot guard` at every boot (before `silvasonic-api.service` starts), `silvasonic-slot first-boot` when it finishes (passed or failed), and `silvasonic-slot confirm` right after its commit and step-10 mark removal.
+- **`accepted` rule:** `false` while `/data/update/provisioned.json` exists or the current boot is an uncommitted trial; `true` otherwise (including immediately after `confirm` commits slot B and removes `provisioned.json`).
+- **Non-fatal:** Any failure to write `/run/silvasonic-slot/status.json` is logged to stderr/journal and never fails a boot, trial, commit, or acceptance check.
 
 ## Crash-Safe Write Order (AS-IS)
 
