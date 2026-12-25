@@ -60,10 +60,9 @@ FORBIDDEN_STATE_LITERALS: frozenset[str] = frozenset(
     }
 )
 
-#: ``meta.analysis`` key and counter field names that must go through ``AnalysisMeta``.
-ANALYSIS_META_LITERALS: frozenset[str] = frozenset(
+#: ``meta.analysis`` counter field names that must go through ``AnalysisMeta``.
+ANALYSIS_COUNTER_LITERALS: frozenset[str] = frozenset(
     {
-        "analysis",
         "backlog_pending",
         "total_analyzed",
         "total_detections",
@@ -75,6 +74,158 @@ ANALYSIS_META_LITERALS: frozenset[str] = frozenset(
         "windows_active",
     }
 )
+
+#: ``meta.analysis`` key and counter field names that must go through ``AnalysisMeta``.
+ANALYSIS_META_LITERALS: frozenset[str] = frozenset({"analysis"}) | ANALYSIS_COUNTER_LITERALS
+
+#: Receiver name tokens indicating a health/component mapping.
+_HEALTH_CONTAINER_TOKENS: tuple[str, ...] = ("health", "component", "parts", "beat", "status")
+
+#: Receiver name tokens indicating a heartbeat ``meta`` mapping.
+_META_CONTAINER_TOKENS: tuple[str, ...] = ("meta", "beat", "status", "payload")
+
+#: Legacy / component-health state words that must never appear in literal comparisons.
+_LEGACY_OR_IDLE_COMPARE_LITERALS: frozenset[str] = frozenset(
+    {"idle", "polling", "state: disabled", "state: outside_window"}
+)
+
+
+def _health_component_literals() -> frozenset[str]:
+    from silvasonic.core.schemas.status import HealthComponent
+
+    return frozenset(member.value for member in HealthComponent)
+
+
+def find_status_word_literal_violations(rel: Path, source: str) -> list[str]:
+    """Scan Python source AST for hardcoded status component, state, or analysis-meta literals."""
+    component_literals = _health_component_literals()
+    tree = ast.parse(source, filename=str(rel))
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else None)
+            )
+            if func_name in {"update_status", "hold_unhealthy", "report_condition"}:
+                if node.args and (lit := _str_literal(node.args[0])) is not None:
+                    violations.append(
+                        f"{rel}:{node.lineno}: literal component name {lit!r} in {func_name}()"
+                    )
+                for kw in node.keywords:
+                    if kw.arg == "component" and (lit := _str_literal(kw.value)) is not None:
+                        violations.append(
+                            f"{rel}:{node.lineno}: literal component={lit!r} in {func_name}()"
+                        )
+                    if kw.arg == "state" and (lit := _str_literal(kw.value)) is not None:
+                        violations.append(
+                            f"{rel}:{node.lineno}: literal state={lit!r} in {func_name}()"
+                        )
+                    if (
+                        kw.arg == "details"
+                        and (lit := _str_literal(kw.value)) in FORBIDDEN_STATE_LITERALS
+                    ):
+                        violations.append(
+                            f"{rel}:{node.lineno}: literal state word {lit!r} in details="
+                        )
+                if (
+                    func_name == "update_status"
+                    and len(node.args) >= 3
+                    and (lit := _str_literal(node.args[2])) in FORBIDDEN_STATE_LITERALS
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno}: literal state word {lit!r} "
+                        "as details in update_status()"
+                    )
+
+            # set_activity("idle" / "running" / ...) and _report*(..., "polling" / ...)
+            if (
+                func_name == "set_activity"
+                and node.args
+                and (lit := _str_literal(node.args[0])) in FORBIDDEN_STATE_LITERALS
+            ):
+                violations.append(
+                    f"{rel}:{node.lineno}: literal state word {lit!r} in set_activity()"
+                )
+            if func_name is not None and func_name.startswith("_report"):
+                for arg in node.args:
+                    if (lit := _str_literal(arg)) in FORBIDDEN_STATE_LITERALS:
+                        violations.append(
+                            f"{rel}:{node.lineno}: literal state word {lit!r} in {func_name}()"
+                        )
+                for kw in node.keywords:
+                    if (
+                        kw.arg in {"details", "state"}
+                        and (lit := _str_literal(kw.value)) in FORBIDDEN_STATE_LITERALS
+                    ):
+                        violations.append(
+                            f"{rel}:{node.lineno}: literal state word {lit!r} "
+                            f"for {kw.arg}= in {func_name}()"
+                        )
+
+            # Mapping .get(...) lookups on health/component/parts or meta containers
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and node.args
+                and (lit := _str_literal(node.args[0])) is not None
+            ):
+                recv = ast.unparse(node.func.value).lower()
+                if lit in component_literals and any(t in recv for t in _HEALTH_CONTAINER_TOKENS):
+                    violations.append(
+                        f"{rel}:{node.lineno}: literal component name {lit!r} in {recv}.get()"
+                    )
+                if lit in ANALYSIS_COUNTER_LITERALS or (
+                    lit == "analysis" and any(t in recv for t in _META_CONTAINER_TOKENS)
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno}: literal analysis meta key {lit!r} in {recv}.get()"
+                    )
+
+        # Subscript lookups: components["indexer"], meta["analysis"]["total_analyzed"]
+        elif isinstance(node, ast.Subscript) and (lit := _str_literal(node.slice)) is not None:
+            recv = ast.unparse(node.value).lower()
+            if lit in component_literals and any(t in recv for t in _HEALTH_CONTAINER_TOKENS):
+                violations.append(
+                    f"{rel}:{node.lineno}: literal component name {lit!r} in {recv}[...]"
+                )
+            if lit in ANALYSIS_COUNTER_LITERALS or (
+                lit == "analysis" and any(t in recv for t in _META_CONTAINER_TOKENS)
+            ):
+                violations.append(
+                    f"{rel}:{node.lineno}: literal analysis meta key {lit!r} in {recv}[...]"
+                )
+
+        # Dict literals writing meta.analysis counters in any function
+        elif isinstance(node, ast.Dict):
+            for key, val in zip(node.keys, node.values, strict=True):
+                if (lit := _str_literal(key)) is None:
+                    continue
+                if lit in ANALYSIS_COUNTER_LITERALS:
+                    violations.append(
+                        f"{rel}:{node.lineno}: literal analysis counter key {lit!r} in dict"
+                    )
+                elif lit == "analysis" and isinstance(val, ast.Dict):
+                    violations.append(
+                        f"{rel}:{node.lineno}: literal 'analysis' dict payload; use AnalysisMeta"
+                    )
+
+        # Comparisons against health details or component idle/legacy state words
+        elif isinstance(node, ast.Compare):
+            left_expr = ast.unparse(node.left).lower()
+            for comp in node.comparators:
+                if (lit := _str_literal(comp)) is None:
+                    continue
+                if ("detail" in left_expr and lit in FORBIDDEN_STATE_LITERALS) or (
+                    "state" in left_expr and lit in _LEGACY_OR_IDLE_COMPARE_LITERALS
+                ):
+                    violations.append(
+                        f"{rel}:{node.lineno}: literal state word {lit!r} compared with {left_expr}"
+                    )
+
+    return violations
 
 
 def _str_literal(node: ast.AST | None) -> str | None:
@@ -224,65 +375,9 @@ class TestNoStatusWordLiteralsInServices:
         for root in GOVERNED_TREES:
             for path in _python_files(root):
                 rel = path.relative_to(ROOT)
-                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(rel))
-                for node in ast.walk(tree):
-                    if not isinstance(node, ast.Call):
-                        continue
-                    func_name = (
-                        node.func.attr
-                        if isinstance(node.func, ast.Attribute)
-                        else (node.func.id if isinstance(node.func, ast.Name) else None)
-                    )
-                    if func_name in {"update_status", "hold_unhealthy", "report_condition"}:
-                        if node.args and (lit := _str_literal(node.args[0])) is not None:
-                            violations.append(
-                                f"{rel}:{node.lineno}: literal component name {lit!r} "
-                                f"in {func_name}()"
-                            )
-                        for kw in node.keywords:
-                            if (
-                                kw.arg == "component"
-                                and (lit := _str_literal(kw.value)) is not None
-                            ):
-                                violations.append(
-                                    f"{rel}:{node.lineno}: literal component={lit!r} "
-                                    f"in {func_name}()"
-                                )
-                            if kw.arg == "state" and (lit := _str_literal(kw.value)) is not None:
-                                violations.append(
-                                    f"{rel}:{node.lineno}: literal state={lit!r} in {func_name}()"
-                                )
-                            if (
-                                kw.arg == "details"
-                                and (lit := _str_literal(kw.value)) in FORBIDDEN_STATE_LITERALS
-                            ):
-                                violations.append(
-                                    f"{rel}:{node.lineno}: literal state word {lit!r} in details="
-                                )
-                        if (
-                            func_name == "update_status"
-                            and len(node.args) >= 3
-                            and (lit := _str_literal(node.args[2])) in FORBIDDEN_STATE_LITERALS
-                        ):
-                            violations.append(
-                                f"{rel}:{node.lineno}: literal state word {lit!r} "
-                                "as details in update_status()"
-                            )
-
-                    # No literal lookup of component names in components_of(beat).get(...)
-                    if (
-                        isinstance(node.func, ast.Attribute)
-                        and node.func.attr == "get"
-                        and isinstance(node.func.value, ast.Call)
-                        and isinstance(node.func.value.func, ast.Name)
-                        and node.func.value.func.id == "components_of"
-                        and node.args
-                        and (lit := _str_literal(node.args[0])) is not None
-                    ):
-                        violations.append(
-                            f"{rel}:{node.lineno}: literal component name {lit!r} "
-                            "in components_of().get()"
-                        )
+                violations.extend(
+                    find_status_word_literal_violations(rel, path.read_text(encoding="utf-8"))
+                )
 
         assert violations == [], "Forbidden status word literals found:\n" + "\n".join(violations)
 

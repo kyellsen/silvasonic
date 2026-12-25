@@ -373,7 +373,7 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
                     break
                 await self.on_ready(model)
                 if self._ctx.heartbeat is not None:
-                    self._ctx.heartbeat.set_activity("running")
+                    self._ctx.heartbeat.set_activity(ComponentHealthState.RUNNING.value)
 
                 await self._poll_loop(model, marker=marker)
                 if self._shutdown_event.is_set():
