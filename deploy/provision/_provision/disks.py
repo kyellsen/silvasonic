@@ -877,6 +877,16 @@ def check_no_existing_station_data(
             probe.probe_error or f"cannot read {disk.path} to inspect for existing station data",
         )
 
+    if wipe and (
+        not disk.serial.strip()
+        or confirmed_wipe_serial is None
+        or confirmed_wipe_serial.strip() != disk.serial.strip()
+    ):
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"--wipe on {disk.path} requires typing the disk serial to confirm",
+        )
+
     if not probe.has_six_labels:
         return probe
 

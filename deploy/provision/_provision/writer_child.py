@@ -782,6 +782,15 @@ def _child_reverify_plan(
             f"disk size changed since plan: plan={plan.expected_size_bytes}, "
             f"actual={disk.size_bytes}",
         )
+    if plan.wipe and (
+        not disk.serial.strip()
+        or plan.confirmed_wipe_serial is None
+        or plan.confirmed_wipe_serial.strip() != disk.serial.strip()
+    ):
+        raise disks.DiskRefusalError(
+            disks.RULE_STATION_DATA,
+            f"--wipe on {disk.path} requires matching confirmed disk serial",
+        )
 
     # First validate all non-mount rules (and desktop-only mounts if plan allows unmount).
     layout = disks.validate_target_disk(
