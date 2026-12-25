@@ -439,6 +439,44 @@ class TestDiskSafetyRefusalsN5:
             _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
         )
 
+    def test_m2_unreadable_device_and_io_error_probe_fail_closed(self, tmp_path: Path) -> None:
+        """M2: EACCES or EIO during station probe must fail closed, never pass as blank."""
+        import os
+
+        from _provision import disks
+
+        if os.geteuid() == 0:
+            pytest.skip("requires unprivileged user for chmod(0) permission test")
+
+        unreadable_path = _create_station_gpt_disk(
+            tmp_path / "unreadable.img",
+            station_id=str(uuid.uuid4()),
+            recording_file=("silvasonic/recorder/mic0/seg.flac", b"fLaC"),
+        )
+        disk = _make_disk_info(unreadable_path, serial="CARD-UNREAD-1")
+        unreadable_path.chmod(0)
+        try:
+            probe = disks.probe_existing_station_data(unreadable_path)
+            assert probe.probe_error is not None
+            with pytest.raises(disks.DiskRefusalError) as exc_perm:
+                disks.validate_target_disk(disk, [disk], _allow_sparse_file_for_tests=True)
+            assert exc_perm.value.rule == disks.RULE_STATION_DATA
+        finally:
+            unreadable_path.chmod(0o600)
+
+        # A probe raising OSError(EIO) must refuse even when wipe=True + serial is provided.
+        def _eio_probe(_p: Path) -> Any:
+            raise OSError(5, "Input/output error")
+
+        with pytest.raises(disks.DiskRefusalError) as exc_eio:
+            disks.check_no_existing_station_data(
+                disk,
+                wipe=True,
+                confirmed_wipe_serial="CARD-UNREAD-1",
+                probe_fn=_eio_probe,
+            )
+        assert exc_eio.value.rule == disks.RULE_STATION_DATA
+
     def test_refuses_empty_or_duplicate_serial_unless_device_and_size_model_confirmed(
         self, tmp_path: Path
     ) -> None:
