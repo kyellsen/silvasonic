@@ -10,6 +10,7 @@ All use INSERT ON CONFLICT DO NOTHING — existing user values are never overwri
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import os
 import stat
@@ -335,6 +336,7 @@ class ConfigSeeder:
     async def seed(self, session: AsyncSession) -> None:
         """Load ``defaults.yml`` and insert missing sections into ``settings``."""
         defaults = self._defaults
+        shipped: dict[str, Any] = {}
         if defaults is None:
             defaults_path = self._defaults_path or _get_defaults_yml()
             defaults = _load_defaults(defaults_path)
@@ -343,6 +345,7 @@ class ConfigSeeder:
                 override_path = defaults_path.with_name("defaults.override.yml")
                 overrides = _load_defaults_override(override_path)
                 if overrides is not None:
+                    shipped = copy.deepcopy(defaults)
                     _deep_update(defaults, overrides)
                     log.info("seeder.config.override_applied", keys=list(overrides.keys()))
 
@@ -366,7 +369,13 @@ class ConfigSeeder:
                         section=section,
                         errors=exc.error_count(),
                     )
-                    continue
+                    # A refused override costs the override, not the section.
+                    if section not in shipped or shipped[section] == value:
+                        continue
+                    try:
+                        value = schema(**shipped[section]).model_dump(mode="json")
+                    except ValidationError:
+                        continue
 
             # INSERT ON CONFLICT DO NOTHING
             existing = await session.get(SettingsSection, section)
