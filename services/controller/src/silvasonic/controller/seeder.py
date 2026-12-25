@@ -178,7 +178,10 @@ def _read_station_seed_file(path: Path) -> StationSeed | None:
 
     try:
         parsed = yaml.safe_load(raw_bytes.decode("utf-8"))
-    except UnicodeDecodeError, yaml.YAMLError:
+    except Exception:
+        # PyYAML constructors can raise ValueError (bad dates/times/tags/int digits),
+        # KeyError (bad !!bool tag), or RecursionError on deep nesting in addition to
+        # YAMLError; none of them may abort seeding or quote raw values in logs.
         log.warning("seeder.config.invalid_station_seed", path=str(path), reason="invalid_yaml")
         return None
 
@@ -766,11 +769,9 @@ async def run_all_seeders(
     ``ProfileMatcher`` reads ``recording.auto_enrollment`` and profiles
     during the Initial Device Scan that follows immediately after seeding.
     """
-    defaults = _load_defaults(_get_defaults_yml())
-
     # Order: recorder-critical first, then infrastructure, then optional.
     seeders: list[Seeder] = [
-        ConfigSeeder(defaults=defaults),
+        ConfigSeeder(),
         ProfileBootstrapper(),
         ModuleSeeder(),
         CloudSyncSeeder(),
