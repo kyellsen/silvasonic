@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -57,11 +59,13 @@ def _make_switcher(
     booted_slot: Literal["a", "b"] = "a",
     is_trial: bool = False,
     with_mark: bool = False,
+    data_mounted: bool = True,
     microphones_expected: int = 0,
     recorders_recording: int = 0,
     api_healthy: bool = True,
     notices: list[str] | None = None,
     run_dir: Path | None = None,
+    prune_set_aside: Callable[[], None] | None = None,
 ) -> tuple[Any, Any, Path, Path]:
     from silvasonic_slot.boot import FakeBootBackend
     from silvasonic_slot.confirm import ConfirmationEnvironment
@@ -176,7 +180,7 @@ def _make_switcher(
         rec_paths[inst] = rp
 
     env = ConfirmationEnvironment(
-        is_data_mounted=lambda: True,
+        is_data_mounted=lambda: data_mounted,
         is_identity_mounted=lambda: True,
         check_topology=lambda: (True, "ok"),
         unit_status=lambda u: ("active", "success"),
@@ -195,7 +199,7 @@ def _make_switcher(
         ),
         recorder_status_path=lambda inst: rec_paths.get(inst, tmp_path / "missing" / inst),
         recorder_config_path=lambda inst: tmp_path / "missing-cfg" / f"{inst}.json",
-        prune_set_aside=lambda: None,
+        prune_set_aside=prune_set_aside if prune_set_aside is not None else (lambda: None),
         poll_sleep=lambda: None,
     )
 
@@ -439,6 +443,132 @@ class TestSlotStatusLifecycle:
         assert not mark_c.exists()
         assert any("status.json" in msg for msg in notices_c)
         assert victim.read_text(encoding="utf-8") == "KEEP"
+
+    def test_guard_writes_accepted_false_when_data_not_mounted(self, tmp_path: Path) -> None:
+        """L1: unmounted /data leaves mark unknown, so accepted must be false."""
+        switcher, _, status_path, _ = _make_switcher(
+            tmp_path,
+            booted_slot="a",
+            is_trial=False,
+            with_mark=True,
+            data_mounted=False,
+        )
+        res = switcher.guard()
+        assert res["action"] == "no_data_plain"
+        assert json.loads(status_path.read_text(encoding="utf-8")) == {
+            "schema_version": 1,
+            "slot": "a",
+            "accepted": False,
+        }
+
+    def test_guard_writes_accepted_false_when_provisioned_mark_stat_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1: non-ENOENT error inspecting provisioned.json must not report accepted=true."""
+        switcher, _, status_path, mark_path = _make_switcher(
+            tmp_path, booted_slot="a", is_trial=False, with_mark=False
+        )
+        real_lstat = os.lstat
+
+        def _failing_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if Path(path) == mark_path:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", _failing_lstat)
+        switcher.guard()
+        assert json.loads(status_path.read_text(encoding="utf-8")) == {
+            "schema_version": 1,
+            "slot": "a",
+            "accepted": False,
+        }
+
+    def test_guard_writes_status_file_even_when_state_write_raises_enospc(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2: a failing write_state_durable inside guard still leaves status.json written."""
+        import silvasonic_slot.switcher as switcher_mod
+
+        switcher, _, status_path, _ = _make_switcher(
+            tmp_path, booted_slot="b", is_trial=True, with_mark=False
+        )
+
+        def _enospc(*_args: Any, **_kwargs: Any) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(switcher_mod, "write_state_durable", _enospc)
+        with pytest.raises(OSError) as exc_info:
+            switcher.guard()
+        assert exc_info.value.errno == errno.ENOSPC
+        assert json.loads(status_path.read_text(encoding="utf-8")) == {
+            "schema_version": 1,
+            "slot": "b",
+            "accepted": False,
+        }
+
+    def test_confirm_without_mark_writes_accepted_true_before_prune_runs(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: ordinary update trial flips accepted=true at commit before slow DB prune."""
+        observed_during_prune: list[dict[str, Any] | None] = []
+        status_holder: list[Path] = []
+
+        def _observe_prune() -> None:
+            sp = status_holder[0]
+            observed_during_prune.append(
+                json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else None
+            )
+
+        switcher, _, status_path, _ = _make_switcher(
+            tmp_path,
+            booted_slot="b",
+            is_trial=True,
+            with_mark=False,
+            prune_set_aside=_observe_prune,
+        )
+        status_holder.append(status_path)
+        switcher.guard()
+        assert json.loads(status_path.read_text(encoding="utf-8"))["accepted"] is False
+
+        res = switcher.confirm()
+        assert res["result"] == "confirmed"
+        assert observed_during_prune == [{"schema_version": 1, "slot": "b", "accepted": True}]
+
+    def test_manual_guard_or_first_boot_after_commit_keeps_accepted_true(
+        self, tmp_path: Path
+    ) -> None:
+        """L3: rerunning guard or first_boot in the same boot after commit stays accepted=true."""
+        switcher, _, status_path, _ = _make_switcher(
+            tmp_path,
+            booted_slot="b",
+            is_trial=True,
+            with_mark=True,
+            microphones_expected=0,
+            api_healthy=True,
+        )
+        switcher.guard()
+        assert json.loads(status_path.read_text(encoding="utf-8"))["accepted"] is False
+
+        assert switcher.confirm()["result"] == "confirmed"
+        assert json.loads(status_path.read_text(encoding="utf-8")) == {
+            "schema_version": 1,
+            "slot": "b",
+            "accepted": True,
+        }
+
+        switcher.guard()
+        assert json.loads(status_path.read_text(encoding="utf-8")) == {
+            "schema_version": 1,
+            "slot": "b",
+            "accepted": True,
+        }
+
+        switcher.first_boot()
+        assert json.loads(status_path.read_text(encoding="utf-8")) == {
+            "schema_version": 1,
+            "slot": "b",
+            "accepted": True,
+        }
 
 
 @pytest.mark.unit
