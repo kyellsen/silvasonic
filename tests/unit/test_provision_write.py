@@ -1346,6 +1346,39 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             assert secret not in captured_plan_text
         disk_path.unlink(missing_ok=True)
 
+    def test_m3_progress_lines_stream_live_while_sudo_child_runs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M3 (chief_1 Speed): progress lines reach operator live before child finishes."""
+        import time
+
+        from _provision import writer
+
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_sudo = fake_bin / "sudo"
+        fake_sudo.write_text(
+            "#!/bin/sh\n"
+            'echo "  [bootsel] 0.00 MiB in 0.10 s (0.0 MiB/s)" >&2\n'
+            "sleep 1.5\n"
+            'echo "  [boot-a] 1.00 MiB in 1.50 s (0.7 MiB/s)" >&2\n'
+            'echo \'{"gpt_guid": "00000000-0000-4000-8000-000000000000", '
+            '"total_bytes": 1, "total_seconds": 1.6, "steps": []}\'\n',
+            encoding="utf-8",
+        )
+        fake_sudo.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+
+        seen: list[tuple[float, str]] = []
+        t0 = time.monotonic()
+        res = writer.run_sudo_writer_child(
+            tmp_path / "plan.json",
+            progress_fn=lambda line: seen.append((time.monotonic() - t0, line)),
+        )
+        assert res.gpt_guid == "00000000-0000-4000-8000-000000000000"
+        assert len(seen) >= 2
+        assert seen[0][0] < 1.0, f"first step line arrived only after child finished: {seen}"
+
     @pytest.mark.parametrize(
         "refusal_case",
         ["system_disk", "fixed_disk", "mounted", "too_small", "existing_station"],
