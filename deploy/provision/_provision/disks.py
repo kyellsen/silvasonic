@@ -109,6 +109,9 @@ class DiskChild:
     mountpoints: tuple[str, ...]
     is_swap: bool
     children: tuple[DiskChild, ...] = ()
+    label: str = ""
+    partlabel: str = ""
+    size_bytes: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -120,11 +123,20 @@ class DiskChild:
             "mountpoints": list(self.mountpoints),
             "is_swap": self.is_swap,
             "children": [c.to_dict() for c in self.children],
+            "label": self.label,
+            "partlabel": self.partlabel,
+            "size_bytes": self.size_bytes,
         }
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> DiskChild:
         """Deserialize from a JSON dictionary."""
+        raw_size = doc.get("size_bytes", 0)
+        size_bytes = (
+            int(raw_size)
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
+            else 0
+        )
         return cls(
             path=str(doc["path"]),
             name=str(doc["name"]),
@@ -133,6 +145,9 @@ class DiskChild:
             mountpoints=tuple(str(m) for m in doc.get("mountpoints", ())),
             is_swap=bool(doc.get("is_swap", False)),
             children=tuple(cls.from_dict(c) for c in doc.get("children", ())),
+            label=str(doc.get("label", "")),
+            partlabel=str(doc.get("partlabel", "")),
+            size_bytes=size_bytes,
         )
 
 
@@ -159,6 +174,7 @@ class DiskInfo:
     is_block_device: bool = True
     is_regular_file: bool = False
     logical_sector_size: int = table.SECTOR_SIZE
+    diskseq: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -182,11 +198,16 @@ class DiskInfo:
             "is_block_device": self.is_block_device,
             "is_regular_file": self.is_regular_file,
             "logical_sector_size": self.logical_sector_size,
+            "diskseq": self.diskseq,
         }
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> DiskInfo:
         """Deserialize from a JSON dictionary."""
+        raw_diskseq = doc.get("diskseq")
+        diskseq: int | None = None
+        if raw_diskseq is not None and not isinstance(raw_diskseq, bool):
+            diskseq = int(raw_diskseq)
         return cls(
             name=str(doc["name"]),
             path=str(doc["path"]),
@@ -207,6 +228,7 @@ class DiskInfo:
             is_block_device=bool(doc.get("is_block_device", True)),
             is_regular_file=bool(doc.get("is_regular_file", False)),
             logical_sector_size=int(doc.get("logical_sector_size", table.SECTOR_SIZE)),
+            diskseq=diskseq,
         )
 
     def _walk_children(self) -> list[DiskChild]:
@@ -361,11 +383,35 @@ def _clean_mountpoints(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+def read_sysfs_diskseq(
+    disk_name: str, *, sys_block_root: Path = Path("/sys/block")
+) -> int | None:
+    """Read the kernel's ``/sys/block/<disk>/diskseq`` sequence number if offered (R1)."""
+    base = Path(disk_name).name
+    if not base:
+        return None
+    seq_path = sys_block_root / base / "diskseq"
+    try:
+        raw = seq_path.read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
 def _parse_child_node(entry: Mapping[str, Any], swaps: Collection[str]) -> DiskChild:
     path = str(entry.get("path") or f"/dev/{entry.get('name', '')}")
     name = str(entry.get("name") or "")
     node_type = str(entry.get("type") or "").lower()
-    fstype = str(entry.get("fstype") or "")
+    fstype = str(entry.get("fstype") or "").strip()
+    label = str(entry.get("label") or "").strip()
+    partlabel = str(entry.get("partlabel") or "").strip()
+    size_raw = entry.get("size")
+    size_bytes = int(size_raw) if isinstance(size_raw, (int, float)) and size_raw >= 0 else 0
     mountpoints = _clean_mountpoints(entry.get("mountpoints"))
     is_swap = "[SWAP]" in mountpoints or path in swaps
     raw_children = entry.get("children") or []
@@ -378,6 +424,9 @@ def _parse_child_node(entry: Mapping[str, Any], swaps: Collection[str]) -> DiskC
         mountpoints=mountpoints,
         is_swap=is_swap,
         children=children,
+        label=label,
+        partlabel=partlabel,
+        size_bytes=size_bytes,
     )
 
 
@@ -386,6 +435,7 @@ def parse_lsblk_disks(
     *,
     swaps: Collection[str] = (),
     stat_fn: Callable[[str], os.stat_result | None] | None = None,
+    diskseq_fn: Callable[[str], int | None] | None = None,
 ) -> list[DiskInfo]:
     """Parse ``lsblk --json --bytes --paths`` output into :class:`DiskInfo` objects."""
     try:
@@ -443,6 +493,8 @@ def parse_lsblk_disks(
         except (TypeError, ValueError):
             logical_sector_size = table.SECTOR_SIZE
 
+        diskseq = diskseq_fn(name) if diskseq_fn is not None and disk_type == "disk" else None
+
         disks.append(
             DiskInfo(
                 name=name,
@@ -464,6 +516,7 @@ def parse_lsblk_disks(
                 is_block_device=is_block,
                 is_regular_file=is_reg,
                 logical_sector_size=logical_sector_size,
+                diskseq=diskseq,
             )
         )
     return disks
@@ -481,7 +534,7 @@ def read_disk_facts(*, redactor: SecretRedactor | None = None) -> list[DiskInfo]
             "--bytes",
             "--paths",
             "-o",
-            "NAME,PATH,SIZE,TRAN,RM,TYPE,MODEL,SERIAL,MOUNTPOINTS,FSTYPE,LOG-SEC",
+            "NAME,PATH,SIZE,TRAN,RM,TYPE,MODEL,SERIAL,MOUNTPOINTS,FSTYPE,LABEL,PARTLABEL,LOG-SEC",
         ],
         redactor=redactor,
     )
@@ -501,6 +554,7 @@ def read_disk_facts(*, redactor: SecretRedactor | None = None) -> list[DiskInfo]
         proc.stdout.decode("utf-8", errors="replace"),
         swaps=swaps,
         stat_fn=_safe_stat,
+        diskseq_fn=read_sysfs_diskseq,
     )
 
 
@@ -552,6 +606,7 @@ def resolve_device_disk(
                     if st is not None
                     else disk.is_regular_file,
                     logical_sector_size=disk.logical_sector_size,
+                    diskseq=disk.diskseq,
                 )
             return disk
 
@@ -681,6 +736,11 @@ def summarize_disk_contents(disk: DiskInfo, probe: ExistingStationProbe) -> str:
         meta: list[str] = []
         if child.fstype:
             meta.append(child.fstype)
+        lbl = child.label or child.partlabel
+        if lbl:
+            meta.append(f"label={lbl}")
+        if child.size_bytes > 0:
+            meta.append(f"{child.size_bytes / table.GIB:.1f} GiB")
         if child.mountpoints:
             meta.append(f"mounted at {', '.join(child.mountpoints)}")
         if meta:
