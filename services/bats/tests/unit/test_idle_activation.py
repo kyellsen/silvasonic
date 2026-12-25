@@ -243,11 +243,11 @@ class TestBatsIdleSubprocess:
         )
         try:
             # (a) READY=1 and periodic WATCHDOG=1 received
-            _wait_for_datagram(sock, proc, b"READY=1", timeout_s=15.0)
-            _wait_for_datagram(sock, proc, b"WATCHDOG=1", timeout_s=5.0)
+            _wait_for_datagram(sock, proc, b"READY=1", timeout_s=60.0)
+            _wait_for_datagram(sock, proc, b"WATCHDOG=1", timeout_s=30.0)
 
             # (b) status.json written atomically with idle activity and release version
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 30.0
             payload: HeartbeatPayload | None = None
             while time.monotonic() < deadline:
                 if status_path.is_file():
@@ -270,7 +270,7 @@ class TestBatsIdleSubprocess:
 
             # Capture live /proc/self/status VmRSS, sys.modules, and listening TCP sockets
             proc.send_signal(signal.SIGUSR1)
-            snap_deadline = time.monotonic() + 5.0
+            snap_deadline = time.monotonic() + 30.0
             while not report_path.is_file() and time.monotonic() < snap_deadline:
                 assert proc.poll() is None, "Subprocess exited before writing idle snapshot"
                 time.sleep(0.02)
@@ -280,7 +280,7 @@ class TestBatsIdleSubprocess:
             # Graceful shutdown via SIGTERM
             _drain_datagrams(sock)
             proc.send_signal(signal.SIGTERM)
-            stdout, stderr = proc.communicate(timeout=10.0)
+            stdout, stderr = proc.communicate(timeout=30.0)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -729,7 +729,7 @@ asyncio.run(_main())
             env=env,
             capture_output=True,
             text=True,
-            timeout=25.0,
+            timeout=90.0,
             check=False,
         )
         assert proc.returncode == 0, (

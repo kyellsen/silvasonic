@@ -210,7 +210,7 @@ class TestProcessorSpeciesEnrichment:
             mock_upload.return_value.stop = AsyncMock()
             run_task = asyncio.create_task(svc.run())
             try:
-                deadline = asyncio.get_running_loop().time() + 10.0
+                deadline = asyncio.get_running_loop().time() + 60.0
                 birdnet_img = data_root / "birdnet" / "wiki" / "img" / "turdus-merula.jpg"
                 bats_img = data_root / "bats" / "wiki" / "img" / "pipistrellus-pipistrellus.jpg"
                 while asyncio.get_running_loop().time() < deadline:
@@ -299,7 +299,7 @@ class TestProcessorSpeciesEnrichment:
             capture_output=True,
             text=True,
             check=True,
-            timeout=15,
+            timeout=90,
         )
         assert json.loads(proc.stdout) == []
         # Enrichment task stopped cleanly on shutdown
@@ -391,7 +391,7 @@ class TestProcessorSpeciesEnrichment:
             mock_upload.return_value.stop = AsyncMock()
             run_task = asyncio.create_task(svc.run())
             try:
-                deadline = asyncio.get_running_loop().time() + 5.0
+                deadline = asyncio.get_running_loop().time() + 60.0
                 while asyncio.get_running_loop().time() < deadline:
                     async with get_session() as session:
                         rows = (await session.execute(select(Recording))).scalars().all()

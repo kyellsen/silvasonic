@@ -42,6 +42,11 @@ _ROOT = Path(__file__).resolve().parents[2]
 _NATIVE_DIR = _ROOT / "deploy" / "native"
 _INSTALL_SCRIPT = _NATIVE_DIR / "install.py"
 
+# A fake migration that commits first and then hangs: the timeout must leave a busy machine
+# enough time to reach the commit, and the hang must outlast the timeout.
+_COMMIT_THEN_HANG_TIMEOUT_S = 6.0
+_COMMIT_THEN_HANG_SLEEP_S = 60.0
+
 _ARCH_MAP: dict[str, tuple[str, str]] = {
     "aarch64": ("arm64", "aarch64"),
     "arm64": ("arm64", "aarch64"),
@@ -12135,13 +12140,15 @@ class TestAdr0056P2Review3Fixes:
         )
         assert rc1 == 0, out1
         st = json.loads(state.read_text(encoding="utf-8"))
-        st["post_exec_sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        st["post_exec_sleep_systemd_run"] = {
+            "silvasonic-database-migrate-pre-switch": _COMMIT_THEN_HANG_SLEEP_S
+        }
         state.write_text(json.dumps(st), encoding="utf-8")
         log.write_text("", encoding="utf-8")
 
         inst = _load_module("silvasonic_install_legacy_timeout", _INSTALL_SCRIPT)
         monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
-        monkeypatch.setattr(inst, "_DB_MIGRATE_TIMEOUT_S", 1.0)
+        monkeypatch.setattr(inst, "_DB_MIGRATE_TIMEOUT_S", _COMMIT_THEN_HANG_TIMEOUT_S)
         monkeypatch.setattr(inst, "_TRANSIENT_STOP_POLL_S", 0.02)
         rc = inst.main(["--root", str(root), "install", "--skip-models", str(tb2)])
         out = json.loads(capsys.readouterr().out)
@@ -12203,13 +12210,15 @@ class TestAdr0056P2Review3Fixes:
         )
 
         st_a = json.loads(state_a.read_text(encoding="utf-8"))
-        st_a["post_exec_sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        st_a["post_exec_sleep_systemd_run"] = {
+            "silvasonic-database-migrate-pre-switch": _COMMIT_THEN_HANG_SLEEP_S
+        }
         state_a.write_text(json.dumps(st_a), encoding="utf-8")
         log_a.write_text("", encoding="utf-8")
 
         inst_a = _load_module("silvasonic_install_r4_l2_a", _INSTALL_SCRIPT)
         monkeypatch.setenv("PATH", f"{bin_a}:{os.environ.get('PATH', '')}")
-        monkeypatch.setattr(inst_a, "_DB_MIGRATE_TIMEOUT_S", 1.0)
+        monkeypatch.setattr(inst_a, "_DB_MIGRATE_TIMEOUT_S", _COMMIT_THEN_HANG_TIMEOUT_S)
         monkeypatch.setattr(inst_a, "_TRANSIENT_STOP_POLL_S", 0.02)
         rc_a = inst_a.main(["--root", str(root_a), "install", "--skip-models", str(tb_a2)])
         out_a = json.loads(capsys.readouterr().out)
@@ -12269,13 +12278,15 @@ class TestAdr0056P2Review3Fixes:
 
         st_b = json.loads(state_b.read_text(encoding="utf-8"))
         st_b["post_exec_unlink_backups"] = True
-        st_b["post_exec_sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        st_b["post_exec_sleep_systemd_run"] = {
+            "silvasonic-database-migrate-pre-switch": _COMMIT_THEN_HANG_SLEEP_S
+        }
         state_b.write_text(json.dumps(st_b), encoding="utf-8")
         log_b.write_text("", encoding="utf-8")
 
         inst_b = _load_module("silvasonic_install_r4_l2_b", _INSTALL_SCRIPT)
         monkeypatch.setenv("PATH", f"{bin_b}:{os.environ.get('PATH', '')}")
-        monkeypatch.setattr(inst_b, "_DB_MIGRATE_TIMEOUT_S", 1.0)
+        monkeypatch.setattr(inst_b, "_DB_MIGRATE_TIMEOUT_S", _COMMIT_THEN_HANG_TIMEOUT_S)
         monkeypatch.setattr(inst_b, "_TRANSIENT_STOP_POLL_S", 0.02)
         rc_b = inst_b.main(["--root", str(root_b), "install", "--skip-models", str(tb_b2)])
         out_b = json.loads(capsys.readouterr().out)
