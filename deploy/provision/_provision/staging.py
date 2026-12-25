@@ -350,7 +350,12 @@ def _render_station_seed_yml(station: StationSpec) -> bytes:
         if value is None:
             return "null"
         if isinstance(value, str):
-            return json.dumps(value, ensure_ascii=False)
+            # Escape U+2028/U+2029 so YAML 1.1 parsers (PyYAML) never fold them as line breaks (L8).
+            return (
+                json.dumps(value, ensure_ascii=False)
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+            )
         return _format_yaml_float(value)
 
     lines = [
@@ -399,6 +404,18 @@ def _escape_glib_keyfile_string(value: str) -> str:
     return "".join(out)
 
 
+def _encode_nm_wifi_ssid(ssid: str) -> str:
+    """Encode ``[wifi] ssid`` unambiguously for NetworkManager's ``NM.keyfile_read`` (L4).
+
+    NetworkManager parses ``[wifi] ssid`` containing only digits and semicolons as a
+    decimal byte list (e.g. ``12;34;`` -> ``b'\\x0c"'``). For any such ambiguous SSID
+    we emit its explicit UTF-8 byte list so libnm reads the exact original bytes.
+    """
+    if ";" in ssid and all(ch in "0123456789;" for ch in ssid):
+        return ";".join(str(b) for b in ssid.encode("utf-8")) + ";"
+    return _escape_glib_keyfile_string(ssid)
+
+
 def _render_nm_wifi_profile(wifi: WifiSecret) -> bytes:
     """Render one NetworkManager ``.nmconnection`` profile with a fresh random UUID."""
     conn_uuid = str(uuid.uuid4())
@@ -411,7 +428,7 @@ def _render_nm_wifi_profile(wifi: WifiSecret) -> bytes:
         "",
         "[wifi]",
         "mode=infrastructure",
-        f"ssid={_escape_glib_keyfile_string(wifi.ssid)}",
+        f"ssid={_encode_nm_wifi_ssid(wifi.ssid)}",
         "",
         "[wifi-security]",
         f"key-mgmt={wifi.key_mgmt}",
