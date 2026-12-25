@@ -2514,35 +2514,59 @@ dev = [
 name = "silvasonic-analysis"
 source = { editable = "packages/analysis" }
 dependencies = [
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
     { name = "silvasonic-core" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "silvasonic-core", editable = "packages/core" }]
+requires-dist = [
+    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.0.0" },
+    { name = "silvasonic-core", editable = "packages/core" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "structlog", specifier = ">=24.0.0" },
+]
 
 [[package]]
 name = "silvasonic-api"
 source = { editable = "services/api" }
 dependencies = [
+    { name = "anyio" },
     { name = "argon2-cffi" },
     { name = "fastapi" },
     { name = "numpy" },
+    { name = "psutil" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
     { name = "pyyaml" },
+    { name = "redis", extra = ["hiredis"] },
     { name = "silvasonic-apikit" },
     { name = "silvasonic-core" },
     { name = "soundfile" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.0.0" },
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "numpy", specifier = ">=2.0" },
+    { name = "psutil", specifier = ">=5.9.0" },
+    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "pyyaml", specifier = ">=6.0" },
+    { name = "redis", extras = ["hiredis"], specifier = ">=5.0.0" },
     { name = "silvasonic-apikit", editable = "packages/apikit" },
     { name = "silvasonic-core", editable = "packages/core" },
     { name = "soundfile", specifier = ">=0.13.0" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "structlog", specifier = ">=24.0.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
 ]
 
@@ -2572,18 +2596,24 @@ source = { editable = "services/bats" }
 dependencies = [
     { name = "numpy" },
     { name = "onnxruntime" },
+    { name = "pydantic" },
     { name = "silvasonic-analysis" },
     { name = "silvasonic-core", extra = ["enrichment"] },
     { name = "soundfile" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "numpy" },
     { name = "onnxruntime" },
+    { name = "pydantic", specifier = ">=2.0.0" },
     { name = "silvasonic-analysis", editable = "packages/analysis" },
     { name = "silvasonic-core", extras = ["enrichment"], editable = "packages/core" },
     { name = "soundfile" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "structlog", specifier = ">=24.0.0" },
 ]
 
 [[package]]
@@ -2593,9 +2623,13 @@ dependencies = [
     { name = "ai-edge-litert" },
     { name = "numpy" },
     { name = "onnxruntime" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
     { name = "silvasonic-core", extra = ["enrichment"] },
     { name = "soundfile" },
     { name = "soxr" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
 ]
 
 [package.metadata]
@@ -2603,9 +2637,13 @@ requires-dist = [
     { name = "ai-edge-litert" },
     { name = "numpy" },
     { name = "onnxruntime", specifier = ">=1.32.0" },
+    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "silvasonic-core", extras = ["enrichment"], editable = "packages/core" },
     { name = "soundfile" },
     { name = "soxr", specifier = ">=1.2.0" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "structlog", specifier = ">=24.0.0" },
 ]
 
 [[package]]
@@ -2613,15 +2651,25 @@ name = "silvasonic-controller"
 source = { editable = "services/controller" }
 dependencies = [
     { name = "cryptography" },
+    { name = "psutil" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
     { name = "pyyaml" },
     { name = "silvasonic-core" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=46.0.5" },
+    { name = "psutil", specifier = ">=5.9.0" },
+    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "silvasonic-core", editable = "packages/core" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "structlog", specifier = ">=24.0.0" },
 ]
 
 [[package]]
@@ -2642,6 +2690,9 @@ dependencies = [
 enrichment = [
     { name = "httpx" },
 ]
+pretty = [
+    { name = "rich" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -2657,10 +2708,11 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "redis", extras = ["hiredis"], specifier = ">=5.0.0" },
+    { name = "rich", marker = "extra == 'pretty'", specifier = ">=13.0.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
     { name = "structlog", specifier = ">=24.0.0" },
 ]
-provides-extras = ["enrichment"]
+provides-extras = ["enrichment", "pretty"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "tenacity", specifier = ">=9.1.4" }]
@@ -2671,8 +2723,12 @@ source = { editable = "central/fleet" }
 dependencies = [
     { name = "apprise" },
     { name = "fastapi" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
     { name = "silvasonic-apikit" },
     { name = "silvasonic-core" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -2680,8 +2736,12 @@ dependencies = [
 requires-dist = [
     { name = "apprise", specifier = ">=1.9.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "silvasonic-apikit", editable = "packages/apikit" },
     { name = "silvasonic-core", editable = "packages/core" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "structlog", specifier = ">=24.0.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30.0" },
 ]
 
@@ -2690,13 +2750,19 @@ name = "silvasonic-fleet-agent"
 source = { editable = "services/fleet-agent" }
 dependencies = [
     { name = "httpx" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
     { name = "silvasonic-core" },
+    { name = "structlog" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27.0" },
+    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "silvasonic-core", editable = "packages/core" },
+    { name = "structlog", specifier = ">=24.0.0" },
 ]
 
 [[package]]
@@ -2704,13 +2770,17 @@ name = "silvasonic-network-helper"
 source = { editable = "services/network-helper" }
 dependencies = [
     { name = "dbus-fast" },
+    { name = "pydantic" },
     { name = "silvasonic-core" },
+    { name = "structlog" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "dbus-fast" },
+    { name = "pydantic", specifier = ">=2.0.0" },
     { name = "silvasonic-core", editable = "packages/core" },
+    { name = "structlog", specifier = ">=24.0.0" },
 ]
 
 [[package]]
@@ -2718,15 +2788,23 @@ name = "silvasonic-processor"
 source = { editable = "services/processor" }
 dependencies = [
     { name = "numpy" },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
     { name = "silvasonic-core", extra = ["enrichment"] },
     { name = "soundfile" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "numpy" },
+    { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "pydantic-settings", specifier = ">=2.0.0" },
     { name = "silvasonic-core", extras = ["enrichment"], editable = "packages/core" },
     { name = "soundfile", specifier = ">=0.12.0" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "structlog", specifier = ">=24.0.0" },
 ]
 
 [[package]]

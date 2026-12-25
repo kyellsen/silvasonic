@@ -9,6 +9,8 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "dbus-fast",
+    "pydantic>=2.0.0",
+    "structlog>=24.0.0",
     "silvasonic-core",
 ]
 dynamic = ["version"]
