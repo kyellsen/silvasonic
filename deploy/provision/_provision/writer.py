@@ -155,6 +155,19 @@ def run_sudo_writer_child(
         stderr_text = "\n".join(stderr_lines)
 
     if returncode != 0:
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        if stdout_text:
+            with contextlib.suppress(json.JSONDecodeError):
+                refusal_doc = json.loads(stdout_text)
+                if (
+                    isinstance(refusal_doc, dict)
+                    and isinstance(refusal_doc.get("refusal_rule"), str)
+                    and isinstance(refusal_doc.get("detail"), str)
+                ):
+                    detail_msg = refusal_doc["detail"]
+                    if redactor is not None:
+                        detail_msg = redactor.redact(detail_msg)
+                    raise disks.DiskRefusalError(refusal_doc["refusal_rule"], detail_msg)
         detail = stderr_text.strip() or f"exit status {returncode}"
         raise WriteError(f"privileged writer child failed: {detail}")
     try:
@@ -601,7 +614,7 @@ def write_station(
             serial=disk.serial or None,
             gpt_guid=None,
         )
-        ledger.record_write_started(
+        started_event = ledger.record_write_started(
             ledger_path,
             batch_id=spec.batch_id,
             station_id=reservation.station_id,
@@ -676,7 +689,12 @@ def write_station(
                 write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
             except disks.DiskRefusalError:
                 # Child refused before writing a byte (e.g. deferred station probe on a
-                # stock 0660 block device); revoke any freshly minted token right away.
+                # stock 0660 block device); mark this started attempt untouched so retry never
+                # warns to wipe the refused medium (M1), and revoke any freshly minted token (L1).
+                with contextlib.suppress(ledger.LedgerError):
+                    ledger.mark_started_refused(
+                        ledger_path, reservation.name, started_event.timestamp
+                    )
                 if token_id is not None and active_fleet_client is not None:
                     with contextlib.suppress(Exception):
                         active_fleet_client.revoke_token(token_id)

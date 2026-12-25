@@ -1253,6 +1253,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(result.to_dict(), sort_keys=True))
         return 0
+    except disks.DiskRefusalError as exc:
+        clean_detail = redactor.redact(str(exc).removeprefix(f"[{exc.rule}] "))
+        print(
+            json.dumps({"refusal_rule": exc.rule, "detail": clean_detail}, sort_keys=True),
+            flush=True,
+        )
+        print(f"writer_child error: {redactor.redact(str(exc))}", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"writer_child error: {redactor.redact(str(exc))}", file=sys.stderr)
         return 1

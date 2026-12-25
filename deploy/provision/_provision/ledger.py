@@ -354,7 +354,16 @@ def _validate_claims_mapping(claims_path: Path, doc: Any) -> dict[str, dict[str,
                     f"claims file {claims_path} has malformed claim entry for {station_name!r} "
                     "(invalid UUID 'station_id')"
                 ) from exc
-        extra_keys = set(entry) - {"pid", "starttime", "station_id"}
+        refused_ts = entry.get("refused_started_timestamps")
+        if refused_ts is not None and (
+            not isinstance(refused_ts, list)
+            or not all(isinstance(ts, str) and bool(ts) for ts in refused_ts)
+        ):
+            raise LedgerError(
+                f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                "(invalid 'refused_started_timestamps')"
+            )
+        extra_keys = set(entry) - {"pid", "starttime", "station_id", "refused_started_timestamps"}
         if extra_keys:
             raise LedgerError(
                 f"claims file {claims_path} has unexpected keys {sorted(extra_keys)} "
@@ -417,6 +426,9 @@ def _record_active_claim_unlocked(
     entry: dict[str, Any] = {"pid": pid, "starttime": _proc_starttime(pid)}
     if station_id is not None:
         entry["station_id"] = station_id
+    prior_entry = previous.get(station_name)
+    if prior_entry is not None and "refused_started_timestamps" in prior_entry:
+        entry["refused_started_timestamps"] = list(prior_entry["refused_started_timestamps"])
     claims[station_name] = entry
     _write_active_claims_unlocked(ledger_path, claims)
     return previous
@@ -828,7 +840,18 @@ def reserve_station_for_write(
                 prior_ids = tuple(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
-                prior_serial = last.medium.serial if last.medium is not None else None
+                refused_ts = set(claims.get(name, {}).get("refused_started_timestamps", ()))
+                prior_serial = next(
+                    (
+                        ev.medium.serial
+                        for ev in reversed(st_events)
+                        if ev.event == "started"
+                        and ev.timestamp not in refused_ts
+                        and ev.medium is not None
+                        and ev.medium.serial
+                    ),
+                    None,
+                )
                 station_id = last.station_id
                 is_retry = True
             else:
@@ -870,8 +893,17 @@ def reserve_station_for_write(
                 prior_ids = tuple(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
-                prior_serial = (
-                    st_events[-1].medium.serial if st_events[-1].medium is not None else None
+                refused_ts = set(claims.get(name, {}).get("refused_started_timestamps", ()))
+                prior_serial = next(
+                    (
+                        ev.medium.serial
+                        for ev in reversed(st_events)
+                        if ev.event == "started"
+                        and ev.timestamp not in refused_ts
+                        and ev.medium is not None
+                        and ev.medium.serial
+                    ),
+                    None,
                 )
                 station_id = st_events[-1].station_id
                 _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
@@ -920,6 +952,22 @@ def release_station_reservation(ledger_path: Path, station_name: str) -> None:
         if entry is not None and entry["pid"] == os.getpid():
             del claims[station_name]
             _write_active_claims_unlocked(ledger_path, claims)
+
+
+def mark_started_refused(ledger_path: Path, station_name: str, started_timestamp: str) -> None:
+    """Record that a ``started`` attempt was refused by the child before touching the medium."""
+    with _exclusive_ledger_lock(ledger_path):
+        claims = _read_active_claims_unlocked(ledger_path)
+        entry = claims.get(station_name)
+        if entry is None:
+            return
+        refused = list(entry.get("refused_started_timestamps", ()))
+        if started_timestamp not in refused:
+            refused.append(started_timestamp)
+        updated = dict(entry)
+        updated["refused_started_timestamps"] = refused
+        claims[station_name] = updated
+        _write_active_claims_unlocked(ledger_path, claims)
 
 
 def record_write_started(
