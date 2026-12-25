@@ -1153,7 +1153,7 @@ microphone_profile: null
     async def test_missing_seed_file_uses_defaults_with_no_log_above_debug(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """R2: absent seed file behaves as today and emits no warning/info/error log."""
+        """R2 / L5: absent seed file logs debug only and adds no warning/info/error."""
         yml = _make_defaults_yml(tmp_path)
         missing_seed = tmp_path / "absent-seed.yml"
         monkeypatch.setenv("SILVASONIC_STATION_SEED_PATH", str(missing_seed))
@@ -1168,8 +1168,17 @@ microphone_profile: null
 
         added = {call[0][0].section: call[0][0].value for call in session.add.call_args_list}
         assert added["station"]["name"] == "Test Station"
-        seed_logs = [entry for entry in captured if "station_seed" in str(entry.get("event", ""))]
-        assert all(entry.get("log_level") == "debug" for entry in seed_logs)
+        debug_seed_logs = [
+            entry
+            for entry in captured
+            if entry.get("event") == "seeder.config.no_station_seed_file"
+        ]
+        assert len(debug_seed_logs) == 1
+        assert debug_seed_logs[0].get("log_level") == "debug"
+        above_debug_events = {
+            entry.get("event") for entry in captured if entry.get("log_level") != "debug"
+        }
+        assert above_debug_events == {"seeder.no_defaults_file", "seeder.config.inserted"}
 
     async def test_symlink_seed_refused_with_single_warning_and_defaults(
         self, tmp_path: Path
@@ -1259,6 +1268,43 @@ microphone_profile: null
                 "station.timezone",
                 "Mars/Olympus",
             ),
+            # M1: non-YAMLError exceptions from yaml.safe_load (ValueError, KeyError, Recursion).
+            (
+                "schema_version: 1\nstation:\n  name: 2026-02-30\n",
+                None,
+                "2026-02-30",
+            ),
+            (
+                "schema_version: 1\nstation:\n  name: 'HalfApplied'\n"
+                "microphone_profile: 2026-13-01\n",
+                None,
+                "2026-13-01",
+            ),
+            (
+                "schema_version: 1\nstation:\n  name: 2026-01-01T25:00:00\n",
+                None,
+                "25:00:00",
+            ),
+            (
+                "[" * 1500 + "]" * 1500 + "\n",
+                None,
+                "[[[[[[",
+            ),
+            (
+                "schema_version: 1\nstation:\n  name: " + ("9" * 5000) + "\n",
+                None,
+                "9999999999",
+            ),
+            (
+                "schema_version: 1\nstation:\n  name: !!int secret_int_val\n",
+                None,
+                "secret_int_val",
+            ),
+            (
+                "schema_version: 1\nstation:\n  name: !!bool secret_bool_val\n",
+                None,
+                "secret_bool_val",
+            ),
         ],
     )
     async def test_bad_seed_logs_one_warning_naming_field_not_value_and_never_half_applies(
@@ -1299,3 +1345,102 @@ microphone_profile: null
             assert expected_field in warnings[0].get("fields", [])
         assert forbidden_value not in repr(captured)
         assert "HalfApplied" not in repr(captured)
+
+    async def test_run_all_seeders_survives_non_yamlerror_bad_seed_and_seeds_all_sections(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M1: bad YAML triggering ValueError/KeyError in run_all_seeders still seeds all 6."""
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "profiles").mkdir()
+        real_defaults = Path(__file__).resolve().parents[4] / "config" / "defaults.yml"
+        (cfg_dir / "defaults.yml").write_text(
+            real_defaults.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        seed_file = tmp_path / "station-seed.yml"
+        seed_file.write_text(
+            "schema_version: 1\nstation:\n  name: !!int bad_secret_42\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("SILVASONIC_CONFIG_DIR", str(cfg_dir))
+        monkeypatch.setenv("SILVASONIC_STATION_SEED_PATH", str(seed_file))
+        for var in (
+            "SILVASONIC_CLOUD_REMOTE_TYPE",
+            "SILVASONIC_CLOUD_REMOTE_URL",
+            "SILVASONIC_CLOUD_REMOTE_USER",
+            "SILVASONIC_CLOUD_REMOTE_PASS",
+            "SILVASONIC_ARCHIVE_BUDGET_BYTES",
+            "SILVASONIC_ARCHIVE_BUDGET_START",
+            "SILVASONIC_ARCHIVE_BUDGET_END",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        factory, sessions = TestRunAllSeeders._make_session_factory()
+        with structlog.testing.capture_logs() as captured:
+            failed = await run_all_seeders(factory)
+
+        assert failed == []
+        added_sections = {
+            call.args[0].section
+            for call in sessions[0].add.call_args_list
+            if hasattr(call.args[0], "section")
+        }
+        assert added_sections == {"station", "recording", "storage", "sync", "birdnet", "bats"}
+        seed_warnings = [
+            e for e in captured if e.get("event") == "seeder.config.invalid_station_seed"
+        ]
+        assert len(seed_warnings) == 1
+        assert seed_warnings[0].get("log_level") == "warning"
+        assert "bad_secret_42" not in repr(captured)
+
+    async def test_run_all_seeders_applies_override_and_station_seed_wins_over_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4: run_all_seeders merges defaults.override.yml and station-seed.yml wins over it."""
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "profiles").mkdir()
+        (cfg_dir / "defaults.yml").write_text(
+            "station:\n  name: 'Base Name'\n  latitude: null\n  longitude: null\n",
+            encoding="utf-8",
+        )
+        (cfg_dir / "defaults.override.yml").write_text(
+            "station:\n  name: 'Override Name'\n  latitude: 12.5\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("SILVASONIC_CONFIG_DIR", str(cfg_dir))
+        for var in (
+            "SILVASONIC_CLOUD_REMOTE_TYPE",
+            "SILVASONIC_CLOUD_REMOTE_URL",
+            "SILVASONIC_CLOUD_REMOTE_USER",
+            "SILVASONIC_CLOUD_REMOTE_PASS",
+            "SILVASONIC_ARCHIVE_BUDGET_BYTES",
+            "SILVASONIC_ARCHIVE_BUDGET_START",
+            "SILVASONIC_ARCHIVE_BUDGET_END",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        # Without station-seed.yml, defaults.override.yml is applied by run_all_seeders.
+        monkeypatch.setenv("SILVASONIC_STATION_SEED_PATH", str(tmp_path / "absent.yml"))
+        factory1, sessions1 = TestRunAllSeeders._make_session_factory()
+        assert await run_all_seeders(factory1) == []
+        added1 = {
+            call.args[0].section: call.args[0].value for call in sessions1[0].add.call_args_list
+        }
+        assert added1["station"]["name"] == "Override Name"
+        assert added1["station"]["latitude"] == 12.5
+
+        # With station-seed.yml, seed wins over both defaults.yml and defaults.override.yml.
+        seed_file = tmp_path / "station-seed.yml"
+        seed_file.write_text(
+            "schema_version: 1\nstation:\n  name: 'Seed Name'\n  latitude: 53.5\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("SILVASONIC_STATION_SEED_PATH", str(seed_file))
+        factory2, sessions2 = TestRunAllSeeders._make_session_factory()
+        assert await run_all_seeders(factory2) == []
+        added2 = {
+            call.args[0].section: call.args[0].value for call in sessions2[0].add.call_args_list
+        }
+        assert added2["station"]["name"] == "Seed Name"
+        assert added2["station"]["latitude"] == 53.5
