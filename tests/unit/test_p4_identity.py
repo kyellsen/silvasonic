@@ -1953,3 +1953,142 @@ class TestAbp4bR3StationIdMismatch:
         rc4, doc4, _, _ = _run_cli(["--root", str(root_match), "init-identity"])
         assert rc4 == 0, doc4
         assert sorted(p.name for p in db_dir_match.iterdir()) == ["silvasonic.db"]
+
+
+# ---------------------------------------------------------------------------
+# abp4b R4 (L4): install --dry-run names every move step and writes nothing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR4DryRunMoveActions:
+    """abp4b R4 (L4): install --dry-run lists move actions before move and none afterwards."""
+
+    @staticmethod
+    def _snapshot_tree(root: Path) -> list[tuple[str, str, bytes]]:
+        entries: list[tuple[str, str, bytes]] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(root).as_posix()
+            entries.append((rel_dir, "dir", b""))
+            for name in filenames:
+                p = cur / name
+                rel = p.relative_to(root).as_posix()
+                if p.is_symlink():
+                    entries.append((rel, "link", os.readlink(p).encode("utf-8")))
+                else:
+                    entries.append((rel, "file", p.read_bytes()))
+            for name in dirnames:
+                p = cur / name
+                if p.is_symlink():
+                    rel = p.relative_to(root).as_posix()
+                    entries.append((rel, "link", os.readlink(p).encode("utf-8")))
+        return sorted(entries)
+
+    def test_r4_dry_run_names_all_move_steps_and_writes_nothing_then_omits_after_move(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, _data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        helper = TestR4NetworkHelperEnablementMove()
+        pre_tb, _pre_id, p4_tb, _p4_id = helper._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+        p4_v2_tb, _p4_v2_id = s2._build_stage2_tarball(
+            tmp_path / "tb-p4-v2",
+            version="0.15.0",
+            commit="c" * 40,
+        )
+
+        # 1. Start on a pre-P4 station with no station-id, no marker, and a legacy helper link.
+        rc_pre, out_pre = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(pre_tb)]
+        )
+        assert rc_pre == 0, out_pre
+        sid_path = root / "etc" / "silvasonic" / "station-id"
+        if sid_path.exists():
+            sid_path.unlink()
+        marker_path = root / "etc" / "silvasonic" / "network-helper.enabled"
+        if marker_path.exists():
+            marker_path.unlink()
+        wants_dir = root / "etc" / "systemd" / "system" / "silvasonic.target.wants"
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        legacy_link = wants_dir / "silvasonic-network-helper.service"
+        legacy_link.symlink_to("/etc/systemd/system/silvasonic-network-helper.service")
+
+        before_dry = self._snapshot_tree(root)
+
+        # 2. Dry-run upgrade to P4 names all three move steps and writes nothing.
+        rc_dry, out_dry = s2._run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_dry == 0, out_dry
+        assert out_dry["dry_run"] is True
+        actions_dry: list[str] = out_dry["actions"]
+        assert any("write station-id" in a and "station-id" in a for a in actions_dry), actions_dry
+        assert any("write" in a and "network-helper.enabled" in a for a in actions_dry), actions_dry
+        assert any(
+            "remove legacy enablement link" in a and "silvasonic-network-helper.service" in a
+            for a in actions_dry
+        ), actions_dry
+        assert self._snapshot_tree(root) == before_dry
+
+        # 3. Real install executes the move.
+        rc_real, out_real = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_real == 0, out_real
+        assert sid_path.is_file()
+        assert marker_path.is_file()
+        assert not legacy_link.is_symlink()
+
+        # 4. On a station that has already moved, dry-run names NONE of the three move steps
+        #    (both for a subsequent P4 upgrade and for re-running the current P4 release).
+        after_move = self._snapshot_tree(root)
+        for tb in (p4_v2_tb, p4_tb):
+            rc_post, out_post = s2._run_installer(
+                bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(tb)]
+            )
+            assert rc_post == 0, out_post
+            post_actions: list[str] = out_post["actions"]
+            assert not any("write station-id" in a for a in post_actions), post_actions
+            assert not any("network-helper.enabled" in a for a in post_actions), post_actions
+            assert not any("remove legacy enablement link" in a for a in post_actions), post_actions
+            assert self._snapshot_tree(root) == after_move
+
+    def test_r4_dry_run_convergence_names_legacy_link_removal_when_link_remains(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, _data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        helper = TestR4NetworkHelperEnablementMove()
+        _pre_tb, _pre_id, p4_tb, _p4_id = helper._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+
+        wants_dir = root / "etc" / "systemd" / "system" / "silvasonic.target.wants"
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        legacy_link = wants_dir / "silvasonic-network-helper.service"
+        legacy_link.symlink_to("/etc/systemd/system/silvasonic-network-helper.service")
+
+        # Install with --no-start-target writes station-id & marker, leaves legacy link in place.
+        rc_ns, out_ns = s2._run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--no-start-target", str(p4_tb)],
+        )
+        assert rc_ns == 0, out_ns
+        assert legacy_link.is_symlink()
+
+        before_dry = self._snapshot_tree(root)
+        rc_dry, out_dry = s2._run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_dry == 0, out_dry
+        actions_dry: list[str] = out_dry["actions"]
+        assert any(
+            "remove legacy enablement link" in a and "silvasonic-network-helper.service" in a
+            for a in actions_dry
+        ), actions_dry
+        assert not any("write station-id" in a for a in actions_dry), actions_dry
+        assert not any("network-helper.enabled" in a for a in actions_dry), actions_dry
+        assert self._snapshot_tree(root) == before_dry
