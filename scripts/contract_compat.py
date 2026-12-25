@@ -46,6 +46,20 @@ HTTP_METHODS: tuple[str, ...] = ("get", "post", "put", "patch", "delete", "head"
 #: Operations that enforce strict compatibility even before v1.0.0 (ADR-0032).
 FLEET_STRICT_OPERATIONS: frozenset[tuple[str, str]] = frozenset({("POST", "/reports")})
 
+#: Named, version-pinned exceptions for one-time typing of previously untyped
+#: ``dict[str, Any]`` objects whose ``v0.9.6`` runtime writers already emitted
+#: conforming shapes (R1, R2, M2).  Keyed by ``(contract_name, prev_version,
+#: location)`` so every entry automatically expires once ``schema.prev.json``
+#: is refreshed beyond ``1.0.0``.
+ACCEPTED_CONTRACT_NARROWINGS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("service-status", "1.0.0", "properties.health.properties.status"),
+        ("service-status", "1.0.0", "properties.health.properties.live"),
+        ("service-status", "1.0.0", "properties.health.properties.components"),
+        ("service-status", "1.0.0", "properties.meta.properties.analysis"),
+    }
+)
+
 #: All primitive JSON Schema types.
 ALL_JSON_TYPES: frozenset[str] = frozenset(
     {"null", "boolean", "integer", "number", "string", "array", "object"}
@@ -396,6 +410,28 @@ def _check_numeric_and_length_bounds(
                 )
             )
 
+    p_mult = prev.get("multipleOf")
+    c_mult = curr.get("multipleOf")
+    if isinstance(c_mult, (int, float)) and not isinstance(c_mult, bool) and c_mult > 0:
+        if not isinstance(p_mult, (int, float)) or isinstance(p_mult, bool) or p_mult <= 0:
+            findings.append(
+                BreakingChange(
+                    location=location,
+                    kind="constraint_narrowed",
+                    detail=f"added multipleOf={c_mult}",
+                )
+            )
+        else:
+            ratio = p_mult / c_mult
+            if abs(ratio - round(ratio)) > 1e-9:
+                findings.append(
+                    BreakingChange(
+                        location=location,
+                        kind="constraint_narrowed",
+                        detail=f"multipleOf changed from {p_mult} to {c_mult}",
+                    )
+                )
+
     return findings
 
 
@@ -483,6 +519,75 @@ def _compare_single(
                     visited,
                 )
             )
+
+    # M2: When prev explicitly left an object open (``additionalProperties: true``
+    # or a schema dict), typing a newly declared key under it narrows what was
+    # previously unconstrained (or governed by prev's additionalProperties schema).
+    raw_prev_ap = prev.get("additionalProperties")
+    if direction != "response" and (raw_prev_ap is True or isinstance(raw_prev_ap, dict)):
+        prev_key_schema: dict[str, Any] = {} if raw_prev_ap is True else raw_prev_ap
+        for prop_name, curr_prop_schema in curr_props.items():
+            if prop_name in prev_props or not isinstance(curr_prop_schema, dict):
+                continue
+            prop_loc = (
+                f"{location}.properties.{prop_name}" if location else f"properties.{prop_name}"
+            )
+            findings.extend(
+                _compare_schemas(
+                    prev_key_schema,
+                    prev_res,
+                    curr_prop_schema,
+                    curr_res,
+                    prop_loc,
+                    direction,
+                    visited,
+                )
+            )
+
+    if direction != "response":
+        prev_pp = _as_dict(prev.get("patternProperties"))
+        curr_pp = _as_dict(curr.get("patternProperties"))
+        for pat, curr_pat_schema in curr_pp.items():
+            if pat not in prev_pp:
+                findings.append(
+                    BreakingChange(
+                        location=location or "<root>",
+                        kind="constraint_narrowed",
+                        detail=f"added patternProperties restriction for {pat!r}",
+                    )
+                )
+            elif isinstance(prev_pp[pat], dict) and isinstance(curr_pat_schema, dict):
+                pp_loc = (
+                    f"{location}.patternProperties[{pat}]"
+                    if location
+                    else f"patternProperties[{pat}]"
+                )
+                findings.extend(
+                    _compare_schemas(
+                        prev_pp[pat],
+                        prev_res,
+                        curr_pat_schema,
+                        curr_res,
+                        pp_loc,
+                        direction,
+                        visited,
+                    )
+                )
+
+        prev_dep = _as_dict(prev.get("dependentRequired"))
+        curr_dep = _as_dict(curr.get("dependentRequired"))
+        for trigger, curr_deps_raw in curr_dep.items():
+            curr_deps = set(_as_str_list(curr_deps_raw))
+            prev_deps = set(_as_str_list(prev_dep.get(trigger)))
+            added_deps = sorted(curr_deps - prev_deps)
+            if added_deps:
+                findings.append(
+                    BreakingChange(
+                        location=location or "<root>",
+                        kind="constraint_narrowed",
+                        detail=f"dependentRequired for {trigger!r} added {added_deps!r}",
+                    )
+                )
 
     prev_req = set(_as_str_list(prev.get("required")))
     curr_req = set(_as_str_list(curr.get("required")))
@@ -692,6 +797,8 @@ def _compare_schemas(
 def check_contract_compat(
     prev: dict[str, Any],
     curr: dict[str, Any],
+    *,
+    accepted_narrowings: frozenset[tuple[str, str, str]] = frozenset(),
 ) -> list[BreakingChange]:
     """Compare a JSON Schema contract against its previous-release baseline.
 
@@ -713,7 +820,34 @@ def check_contract_compat(
 
     prev_res = _RefResolver(prev, doc_name="prev")
     curr_res = _RefResolver(curr, doc_name="curr")
-    return _compare_schemas(prev, prev_res, curr, curr_res, "", "contract")
+    findings = _compare_schemas(prev, prev_res, curr, curr_res, "", "contract")
+
+    # Also compare shared named enum $defs directly so removing a member from an
+    # open-on-read enum (such as HealthComponent or ComponentHealthState) is
+    # still caught even when the wire field tolerates unknown strings (M1 + R3).
+    prev_defs = _as_dict(prev.get("$defs"))
+    curr_defs = _as_dict(curr.get("$defs"))
+    for def_name in sorted(set(prev_defs) & set(curr_defs)):
+        p_def = prev_defs[def_name]
+        c_def = curr_defs[def_name]
+        if (
+            isinstance(p_def, dict)
+            and isinstance(c_def, dict)
+            and ("enum" in p_def or "const" in p_def)
+        ):
+            findings.extend(
+                _compare_schemas(p_def, prev_res, c_def, curr_res, f"$defs.{def_name}", "contract")
+            )
+
+    if accepted_narrowings:
+        contract_name = str(curr.get("x-contract-name", prev.get("x-contract-name", "")))
+        prev_version = str(prev.get("x-contract-version", ""))
+        findings = [
+            item
+            for item in findings
+            if (contract_name, prev_version, item.location) not in accepted_narrowings
+        ]
+    return findings
 
 
 def _collect_parameters(
@@ -735,6 +869,49 @@ def _collect_parameters(
             if isinstance(name, str) and isinstance(loc, str):
                 params[(name, loc)] = (resolved, next_res)
     return params
+
+
+def _effective_security(doc: dict[str, Any], operation: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = operation["security"] if "security" in operation else doc.get("security", [])
+    if not isinstance(raw, list) or not raw:
+        return [{}]
+    reqs = [entry for entry in raw if isinstance(entry, dict)]
+    return reqs or [{}]
+
+
+def _security_requirement_satisfied(prev_req: dict[str, Any], curr_req: dict[str, Any]) -> bool:
+    """Return True if a client satisfying ``prev_req`` also satisfies ``curr_req``."""
+    for scheme, curr_scopes in curr_req.items():
+        if scheme not in prev_req:
+            return False
+        prev_set = set(_as_str_list(prev_req[scheme]))
+        curr_set = set(_as_str_list(curr_scopes))
+        if not curr_set <= prev_set:
+            return False
+    return True
+
+
+def _check_security_compat(
+    prev_doc: dict[str, Any],
+    prev_op: dict[str, Any],
+    curr_doc: dict[str, Any],
+    curr_op: dict[str, Any],
+    op_label: str,
+) -> list[BreakingChange]:
+    prev_reqs = _effective_security(prev_doc, prev_op)
+    curr_reqs = _effective_security(curr_doc, curr_op)
+    for prev_req in prev_reqs:
+        if not any(_security_requirement_satisfied(prev_req, c_req) for c_req in curr_reqs):
+            return [
+                BreakingChange(
+                    location=f"{op_label} security",
+                    kind="security_tightened",
+                    detail=(
+                        f"security requirement {prev_req!r} is no longer satisfied by {curr_reqs!r}"
+                    ),
+                )
+            ]
+    return []
 
 
 def check_openapi_compat(
@@ -801,6 +978,10 @@ def check_openapi_compat(
                 )
             else:
                 curr_op = curr_path_item[method]
+                # 0. Security requirements (L7)
+                op_findings.extend(
+                    _check_security_compat(prev_doc, prev_op, curr_doc, curr_op, op_label)
+                )
                 # 1. Parameters
                 prev_params = _collect_parameters(prev_path_item, prev_op, prev_res)
                 curr_params = _collect_parameters(curr_path_item, curr_op, curr_res)
@@ -1029,7 +1210,9 @@ def check_repository(root: Path = PROJECT_ROOT) -> tuple[list[str], list[str]]:
             continue
         prev = json.loads(prev_file.read_text(encoding="utf-8"))
         curr = json.loads(schema_file.read_text(encoding="utf-8"))
-        for finding in check_contract_compat(prev, curr):
+        for finding in check_contract_compat(
+            prev, curr, accepted_narrowings=ACCEPTED_CONTRACT_NARROWINGS
+        ):
             blocking.append(
                 f"contracts/{name} [{finding.kind}] {finding.location}: {finding.detail}"
             )
