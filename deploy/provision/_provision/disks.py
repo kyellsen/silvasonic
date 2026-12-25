@@ -972,6 +972,7 @@ def validate_target_disk(
 def unmount_desktop_mounts(
     disk: DiskInfo,
     *,
+    use_sudo: bool = False,
     redactor: SecretRedactor | None = None,
     runner: SubprocessRunner = run_clean_subprocess,
 ) -> list[str]:
@@ -990,8 +991,9 @@ def unmount_desktop_mounts(
     if any(mp.startswith(_DESKTOP_MOUNT_PREFIXES) for mp in disk.mountpoints):
         targets.append(disk.path)
 
+    prefix = ["sudo"] if use_sudo else []
     for dev in targets:
-        proc = runner(["sudo", "umount", "--all-targets", dev], redactor=redactor)
+        proc = runner([*prefix, "umount", "--all-targets", dev], redactor=redactor)
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise DiskError(f"failed to unmount desktop mount on {dev}: {err}")
@@ -1007,9 +1009,9 @@ def compute_size_figures(disk_bytes: int) -> SizeFigures:
     layout = table.compute_layout(disk_bytes)
     data_bytes = layout.partition_by_label("data").size_bytes(layout.sector_size)
 
-    # Ext4 overhead at -m 0 -i 65536 -b 4096: 256 B per inode + ~0.1 % group metadata + journal.
+    # Ext4 overhead at -m 0 -i 65536 -b 4096: 256 B/inode + group descriptors/bitmaps + journal.
     inode_bytes = (data_bytes // filesystems.DATA_BYTES_PER_INODE) * 256
-    group_overhead = data_bytes // 1000
+    group_overhead = (data_bytes // (128 * table.MIB)) * 28 * 1024
     if data_bytes >= 128 * table.GIB:
         journal_bytes = 1024 * table.MIB
     elif data_bytes >= 32 * table.GIB:

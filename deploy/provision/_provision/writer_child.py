@@ -149,6 +149,7 @@ class WritePlan:
     wipe: bool = False
     confirmed_wipe_serial: str | None = None
     allow_resume_station_id: str | None = None
+    unmount_desktop_mounts: bool = False
     schema_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
@@ -179,6 +180,7 @@ class WritePlan:
             "wipe": self.wipe,
             "confirmed_wipe_serial": self.confirmed_wipe_serial,
             "allow_resume_station_id": self.allow_resume_station_id,
+            "unmount_desktop_mounts": self.unmount_desktop_mounts,
         }
 
     @classmethod
@@ -241,6 +243,7 @@ class WritePlan:
             wipe=bool(doc.get("wipe", False)),
             confirmed_wipe_serial=_opt_str("confirmed_wipe_serial"),
             allow_resume_station_id=_opt_str("allow_resume_station_id"),
+            unmount_desktop_mounts=bool(doc.get("unmount_desktop_mounts", False)),
         )
 
 
@@ -683,10 +686,62 @@ def _exclusive_device_handle(
         os.close(lock_fd)
 
 
+def _clear_table_on_fd(fd: int, layout: table.DiskLayout) -> None:
+    """Zero sector 0 and both GPT areas directly through the open ``O_EXCL`` *fd* (L2)."""
+    sector_size = layout.sector_size
+    ent_sectors = table.entry_array_sectors(sector_size)
+    backup_header_lba = layout.total_sectors - 1
+    backup_entries_lba = backup_header_lba - ent_sectors
+    zero_sector = b"\x00" * sector_size
+    zero_entries = b"\x00" * (ent_sectors * sector_size)
+    steps: tuple[tuple[int, bytes], ...] = (
+        (0, zero_sector),
+        (1 * sector_size, zero_sector),
+        (2 * sector_size, zero_entries),
+        (backup_entries_lba * sector_size, zero_entries),
+        (backup_header_lba * sector_size, zero_sector),
+    )
+    for offset, payload in steps:
+        _pwrite_all(fd, payload, offset)
+        os.fsync(fd)
+
+
+def _write_gpt_on_fd(
+    fd: int,
+    layout: table.DiskLayout,
+    identifiers: table.GptIdentifiers,
+    *,
+    hook: table.WriteHook | None = None,
+) -> None:
+    """Write GPT structures directly through the open ``O_EXCL`` *fd*, sector 0 strictly last."""
+    encoded = table.encode_gpt(layout, identifiers)
+    sector_size = encoded.sector_size
+    sector0 = os.pread(fd, sector_size, 0)
+    if len(sector0) != sector_size or any(sector0):
+        raise table.InvalidLayoutError(
+            "sector 0 is not blank; clear_table must run before write_gpt"
+        )
+    steps: tuple[tuple[str, int, bytes], ...] = (
+        ("backup_entries", encoded.backup_entries_lba * sector_size, encoded.backup_entries),
+        ("backup_header", encoded.backup_header_lba * sector_size, encoded.backup_header),
+        ("primary_entries", encoded.primary_entries_lba * sector_size, encoded.primary_entries),
+        ("primary_header", encoded.primary_header_lba * sector_size, encoded.primary_header),
+        ("protective_mbr", 0, encoded.protective_mbr),
+    )
+    for name, offset, payload in steps:
+        if hook is not None:
+            hook(f"before_{name}")
+        _pwrite_all(fd, payload, offset)
+        os.fsync(fd)
+        if hook is not None:
+            hook(f"after_{name}")
+
+
 def _child_reverify_plan(
     plan: WritePlan,
     *,
     facts_reader: disks.DiskFactsReader,
+    unmount_runner: disks.SubprocessRunner,
     redactor: SecretRedactor | None,
     _allow_sparse_file_for_tests: bool,
     _skip_checks_for_tests: frozenset[str],
@@ -728,6 +783,7 @@ def _child_reverify_plan(
             f"actual={disk.size_bytes}",
         )
 
+    # First validate all non-mount rules (and desktop-only mounts if plan allows unmount).
     layout = disks.validate_target_disk(
         disk,
         all_disks,
@@ -738,11 +794,46 @@ def _child_reverify_plan(
         wipe=plan.wipe,
         confirmed_wipe_serial=plan.confirmed_wipe_serial,
         allow_resume_station_id=plan.allow_resume_station_id,
-        allow_desktop_mounts_to_unmount=False,
+        allow_desktop_mounts_to_unmount=plan.unmount_desktop_mounts,
         redactor=redactor,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         _skip_checks_for_tests=_skip_checks_for_tests,
     )
+
+    # L2: desktop automounts are unmounted directly inside this single root child (no extra sudo).
+    if (
+        plan.unmount_desktop_mounts
+        and disk.desktop_mountpoints()
+        and disks.RULE_MOUNTED not in _skip_checks_for_tests
+    ):
+        disks.unmount_desktop_mounts(
+            disk,
+            use_sudo=False,
+            redactor=redactor,
+            runner=unmount_runner,
+        )
+        all_disks = facts_reader()
+        disk = disks.resolve_device_disk(
+            Path(plan.device_path),
+            all_disks,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        )
+        layout = disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=plan.explicit_device,
+            confirmed_serial=plan.confirmed_serial,
+            confirmed_model=plan.confirmed_model,
+            confirmed_size_gib=plan.confirmed_size_gib,
+            wipe=plan.wipe,
+            confirmed_wipe_serial=plan.confirmed_wipe_serial,
+            allow_resume_station_id=plan.allow_resume_station_id,
+            allow_desktop_mounts_to_unmount=False,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=_skip_checks_for_tests,
+        )
+
     if layout is None:
         layout = table.compute_layout(
             disk.size_bytes,
@@ -755,6 +846,7 @@ def execute_write_plan(
     plan: WritePlan,
     *,
     facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
     redactor: SecretRedactor | None = None,
     progress_fn: ProgressFn | None = None,
     _allow_sparse_file_for_tests: bool = False,
@@ -777,6 +869,7 @@ def execute_write_plan(
     disk, layout = _child_reverify_plan(
         plan,
         facts_reader=facts_reader,
+        unmount_runner=unmount_runner,
         redactor=redactor,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         _skip_checks_for_tests=_skip_checks_for_tests,
@@ -819,11 +912,10 @@ def execute_write_plan(
             expected_st_ino=plan.expected_st_ino,
         )
 
-        # ── Step 1: clear sector 0 and both GPT areas, then BLKRRPART (R2, R5) ──
+        # ── Step 1: clear sector 0 and both GPT areas on O_EXCL fd, then BLKRRPART (R2, R5, L2) ──
         t0 = time.monotonic()
         _emit_step("before_clear_table")
-        with handle.yield_to_external_tool():
-            table.clear_table(real_path)
+        _clear_table_on_fd(handle.fd, layout)
         _emit_step("after_clear_table")
 
         run_blkrrpart = handle.is_blk or _force_blkrrpart_for_tests or _blkrrpart_fn is not None
@@ -1120,7 +1212,7 @@ def execute_write_plan(
         _emit_step("after_data")
         _record_step("data", rb_bytes_total + rehash_bytes, t0)
 
-        # ── Step 6: write GPT (backup first, sector 0 last) and parse again (R2, R6) ──
+        # ── Step 6: write GPT (backup first, sector 0 last) on O_EXCL fd and parse again ──
         t0 = time.monotonic()
         _emit_step("before_gpt")
         identifiers = table.generate_gpt_identifiers(len(layout.partitions))
@@ -1128,9 +1220,8 @@ def execute_write_plan(
         def _gpt_hook(point: str) -> None:
             _emit_step(f"gpt_{point}")
 
-        with handle.yield_to_external_tool():
-            table.write_gpt(real_path, layout, identifiers, hook=_gpt_hook)
-            parsed = table.parse_gpt(real_path, sector_size=layout.sector_size)
+        _write_gpt_on_fd(handle.fd, layout, identifiers, hook=_gpt_hook)
+        parsed = table.parse_gpt(real_path, sector_size=layout.sector_size)
 
         if parsed.disk_guid != identifiers.disk_guid:
             raise ReadbackError(

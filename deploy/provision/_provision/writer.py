@@ -567,17 +567,9 @@ def write_station(
         )
         started_written = True
 
-        # 8. Unmount desktop automounts only AFTER confirmation & fleet 409 check.
-        if disk.desktop_mountpoints() and disks.RULE_MOUNTED not in _skip_checks_for_tests:
-            disks.unmount_desktop_mounts(disk, redactor=redactor, runner=unmount_runner)
-            all_disks = facts_reader()
-            disk = disks.resolve_device_disk(
-                Path(disk.path),
-                all_disks,
-                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            )
-
-        # 9. Stage 0700 in-memory tree, run single privileged child, and record step 7 (`written`).
+        # 8. Stage 0700 in-memory tree, run single privileged child (which unmounts desktop
+        #    automounts directly without a second sudo, L2), and record step 7 (`written`).
+        del unmount_runner  # retained in signature for compatibility; unmounting runs in child.
         with staging.stage_station(
             spec,
             station_spec,
@@ -623,6 +615,7 @@ def write_station(
                 wipe=wipe,
                 confirmed_wipe_serial=confirmed_wipe_serial,
                 allow_resume_station_id=allow_resume_id,
+                unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
             )
             plan_path = staged.root_dir / "write-plan.json"
             save_write_plan(plan, plan_path)
