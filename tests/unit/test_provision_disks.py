@@ -32,15 +32,37 @@ def _make_sparse_file(path: Path, size_bytes: int, *, fill_prefix: bytes = b"") 
 
 
 def _disk_digest(path: Path) -> str:
-    """Hash the sparse file's non-zero regions + size cleanly for byte-for-byte refusal proof."""
+    """Exact byte-for-byte digest of a sparse file via ``SEEK_DATA`` / ``SEEK_HOLE`` (L1)."""
+    import errno
+    import os
+
     st = path.stat()
-    h = hashlib.sha256(str(st.st_size).encode("ascii"))
-    # Read first 2 MiB and last 2 MiB (covers sector 0, GPT, bootsel start, backup GPT)
-    with path.open("rb") as fh:
-        h.update(fh.read(2 * 1024 * 1024))
-        if st.st_size > 2 * 1024 * 1024:
-            fh.seek(st.st_size - 2 * 1024 * 1024)
-            h.update(fh.read(2 * 1024 * 1024))
+    size = st.st_size
+    h = hashlib.sha256(f"size={size};".encode("ascii"))
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        pos = 0
+        while pos < size:
+            try:
+                data_start = os.lseek(fd, pos, os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    break
+                raise
+            if data_start >= size:
+                break
+            data_end = min(size, os.lseek(fd, data_start, os.SEEK_HOLE))
+            h.update(f"extent={data_start}:{data_end};".encode("ascii"))
+            cur = data_start
+            while cur < data_end:
+                chunk = os.pread(fd, min(4 * 1024 * 1024, data_end - cur), cur)
+                if not chunk:
+                    break
+                h.update(chunk)
+                cur += len(chunk)
+            pos = data_end
+    finally:
+        os.close(fd)
     return h.hexdigest()
 
 
@@ -439,6 +461,42 @@ class TestDiskSafetyRefusalsN5:
             _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
         )
 
+        # M1c: resume with same station_id is STILL refused if recordings exist!
+        disk_both_path = _create_station_gpt_disk(
+            tmp_path / "st_both.img",
+            station_id=sid,
+            recording_file=("silvasonic/recorder/mic0/2026-12-25.flac", b"fLaC-audio"),
+        )
+        disk_both = _make_disk_info(disk_both_path, serial="CARD-BOTH-1")
+        with pytest.raises(disks.DiskRefusalError) as exc_resume_rec:
+            disks.validate_target_disk(
+                disk_both,
+                [disk_both],
+                allow_resume_station_id=sid,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_resume_rec.value.rule == disks.RULE_STATION_DATA
+
+        # M1c: six-label disk whose data ext4 cannot be inspected is refused fail-closed!
+        disk_corrupt_path = _create_station_gpt_disk(
+            tmp_path / "st_corrupt.img",
+            corrupt_data_fs=True,
+        )
+        disk_corrupt = _make_disk_info(disk_corrupt_path, serial="CARD-CORR-1")
+        with pytest.raises(disks.DiskRefusalError) as exc_corrupt:
+            disks.validate_target_disk(
+                disk_corrupt, [disk_corrupt], _allow_sparse_file_for_tests=True
+            )
+        assert exc_corrupt.value.rule == disks.RULE_STATION_DATA
+        # --wipe + matching serial accepts overwriting the corrupt 6-label disk.
+        disks.validate_target_disk(
+            disk_corrupt,
+            [disk_corrupt],
+            wipe=True,
+            confirmed_wipe_serial="CARD-CORR-1",
+            _allow_sparse_file_for_tests=True,
+        )
+
     def test_m2_unreadable_device_and_io_error_probe_fail_closed(self, tmp_path: Path) -> None:
         """M2: EACCES or EIO during station probe must fail closed, never pass as blank."""
         import os
@@ -517,6 +575,14 @@ class TestDiskSafetyRefusalsN5:
             _allow_sparse_file_for_tests=True,
         )
 
+        # N5 proof: skipping RULE_SERIAL alone passes without size/model override.
+        disks.validate_target_disk(
+            disk_empty,
+            [disk_empty],
+            _allow_sparse_file_for_tests=True,
+            _skip_checks_for_tests=frozenset({disks.RULE_SERIAL}),
+        )
+
     def test_refuses_partition_loop_dm_and_symlink_swap_one_each(self, tmp_path: Path) -> None:
         from _provision import disks
 
@@ -563,6 +629,28 @@ class TestDiskSafetyRefusalsN5:
             )
         assert e_sym.value.rule == disks.RULE_NODE_TYPE
         assert disk_link.is_symlink is True
+
+        # 6. Realistic lsblk partition child resolved via resolve_device_disk -> refused (M1c).
+        part_child = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="vfat",
+            mountpoints=(),
+            is_swap=False,
+        )
+        parent_disk = _make_disk_info(img, name="sdb", children=(part_child,))
+        with pytest.raises(disks.DiskRefusalError) as e_child_part:
+            disks.resolve_device_disk(Path("/dev/sdb1"), [parent_disk])
+        assert e_child_part.value.rule == disks.RULE_NODE_TYPE
+
+        # N5 proof: skipping RULE_NODE_TYPE alone passes validation for a partition node.
+        disks.validate_target_disk(
+            part,
+            [part],
+            _allow_sparse_file_for_tests=True,
+            _skip_checks_for_tests=frozenset({disks.RULE_NODE_TYPE}),
+        )
 
 
 class TestSizeFiguresAndRpiboot:
