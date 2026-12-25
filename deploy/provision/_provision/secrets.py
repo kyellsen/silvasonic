@@ -91,14 +91,20 @@ class SecretRedactor:
         self._literals: set[str] = set()
 
     def register(self, value: str | None) -> None:
-        """Register a secret literal (and its stripped form) for redaction."""
+        """Register a secret literal (plus stripped and JSON-escaped forms) for redaction (L3)."""
         if not value:
             return
-        if len(value) >= 4:
-            self._literals.add(value)
-        stripped = value.strip()
-        if len(stripped) >= 4:
-            self._literals.add(stripped)
+        candidates = (value, value.strip())
+        for cand in candidates:
+            if len(cand) < 4:
+                continue
+            self._literals.add(cand)
+            escaped_ascii = json.dumps(cand, ensure_ascii=True)[1:-1]
+            escaped_utf8 = json.dumps(cand, ensure_ascii=False)[1:-1]
+            if len(escaped_ascii) >= 4:
+                self._literals.add(escaped_ascii)
+            if len(escaped_utf8) >= 4:
+                self._literals.add(escaped_utf8)
 
     def register_many(self, values: Sequence[str | None]) -> None:
         """Register multiple secret literals at once."""
@@ -344,11 +350,11 @@ class SecretResolver:
             redactor=self.redactor,
         )
         raw_out = proc.stdout.decode("utf-8", errors="replace")
-        raw_err = proc.stderr.decode("utf-8", errors="replace")
         if proc.returncode != 0:
-            err_summary = self.redactor.redact(raw_err.strip()) or f"exit status {proc.returncode}"
+            # Never echo helper stderr into exceptions: stderr may contain an unseen secret (L2).
             raise SecretResolutionError(
-                f"secret command failed for {kind} reference {ref!r}: {err_summary}"
+                f"secret command failed for {kind} reference {ref!r} "
+                f"(exit status {proc.returncode}; stderr suppressed to avoid secret leaks)"
             )
         return raw_out.strip()
 
