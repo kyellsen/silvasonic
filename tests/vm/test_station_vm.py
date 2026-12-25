@@ -706,11 +706,16 @@ def test_case_d_recorder_boot_to_recording_ten_boot_baseline(
 #: ADR-0056 §6.1 P4: Wi-Fi AP stays down for ten minutes (> 3-minute watchdog window).
 WIFI_OUTAGE_DURATION_S: int = 600
 
-#: Review-1 H1: duration AP serves a wrong passphrase to exhaust NM's default retry budget.
+#: Review-1 H1: duration the AP serves a wrong passphrase; one failed handshake is enough to
+#: make NetworkManager drop the profile (measured 2026-12-25).
 WIFI_WRONG_PSK_DURATION_S: int = 90
 
 #: Stated upper bound for NetworkManager Wi-Fi reconnection after the AP returns (ADR-0056 P4).
 WIFI_RECOVERY_BOUND_S: int = 120
+
+#: Bound for the Wi-Fi watchdog after failed handshakes: three minutes of grace, a two-minute
+#: timer with 30 s of slack, 45 s for the activation. Measured 2026-12-25: 277 s.
+WIFI_WATCHDOG_RECOVERY_BOUND_S: int = 480
 
 
 def _vm_gateway_info_from_netns(
@@ -839,8 +844,7 @@ def _wait_for_vm_wifi_gateway(
                 return cur_ip
         time.sleep(2.0)
     raise AssertionError(
-        f"Wi-Fi did not connect and answer through Gateway within {timeout_s:.0f}s "
-        f"in {phase_label} without the watchdog"
+        f"Wi-Fi did not connect and answer through Gateway within {timeout_s:.0f}s in {phase_label}"
     )
 
 
@@ -960,17 +964,17 @@ def test_case_p4_network_lan_alone_and_wifi_boot_without_watchdog(
     )
 
 
-@pytest.mark.timeout(1500)
-def test_case_p4_network_wifi_ten_minute_outage_and_wrong_psk_without_watchdog(
+@pytest.mark.timeout(1800)
+def test_case_p4_network_wifi_outage_alone_and_wrong_psk_with_watchdog(
     station_vm: StationVm, vm_bundles: VmBundleSet
 ) -> None:
-    """ADR-0056 P4 (R6, H1, L1): 10-min AP outage + wrong-PSK handshake recovery without watchdog.
+    """ADR-0056 P4 (R6, H1, L1): 10-min AP outage without, failed handshakes with the watchdog.
 
-    Uses a default-retry NetworkManager Wi-Fi profile (no fitted retry override)
-    with ``silvasonic-wifi-watchdog`` absent. Fails naming the exact phase if
-    NetworkManager does not reconnect and answer through the Gateway within
-    ``WIFI_RECOVERY_BOUND_S`` (120 s) after ``WIFI_OUTAGE_DURATION_S`` (600 s)
-    AP absence or ``WIFI_WRONG_PSK_DURATION_S`` (90 s) failed 4-way handshakes.
+    Uses a default-retry NetworkManager Wi-Fi profile (no fitted retry override).
+    An absent AP needs no watchdog: NetworkManager reconnects by itself. After a failed
+    4-way handshake it drops the profile for good ("no-secrets"), and no
+    retry setting of the profile changes that (ADR-0056 §2.6, measured 2026-12-25);
+    the watchdog brings the station back.
     """
     gw_user, gw_pw = _provision_p4_vm_network_station(station_vm, vm_bundles)
 
@@ -1058,8 +1062,28 @@ def test_case_p4_network_wifi_ten_minute_outage_and_wrong_psk_without_watchdog(
         phase_label=f"phase 3a ({WIFI_OUTAGE_DURATION_S}s AP absence)",
     )
 
-    # 3b. Failed-handshake phase (Review-1 H1): AP serves a wrong passphrase long enough to
-    # exhaust NetworkManager's default retry budget, then returns with the real passphrase.
+    # 3b. Failed-handshake phase (Review-1 H1): the AP serves a wrong passphrase, then returns
+    # with the real one. The watchdog runs as the image build installs it.
+    wd_dir = _REPO_ROOT / "deploy" / "wifi-watchdog"
+    for name, target in (
+        ("silvasonic-wifi-watchdog.py", "/usr/local/sbin"),
+        ("silvasonic-wifi-watchdog.service", "/etc/systemd/system"),
+        ("silvasonic-wifi-watchdog.timer", "/etc/systemd/system"),
+    ):
+        station_vm.exec(
+            ["sh", "-eu", "-c", f"cat > {target}/{name}"],
+            input_text=(wd_dir / name).read_text(encoding="utf-8"),
+            check=True,
+        )
+    station_vm.exec(
+        [
+            "sh",
+            "-eu",
+            "-c",
+            "systemctl daemon-reload && systemctl enable --now silvasonic-wifi-watchdog.timer",
+        ],
+        check=True,
+    )
     station_vm.exec(
         [
             "sh",
@@ -1094,6 +1118,6 @@ def test_case_p4_network_wifi_ten_minute_outage_and_wrong_psk_without_watchdog(
         station_vm,
         gw_user=gw_user,
         gw_pw=gw_pw,
-        timeout_s=float(WIFI_RECOVERY_BOUND_S),
+        timeout_s=float(WIFI_WATCHDOG_RECOVERY_BOUND_S),
         phase_label=f"phase 3b ({WIFI_WRONG_PSK_DURATION_S}s wrong-passphrase handshake failures)",
     )
