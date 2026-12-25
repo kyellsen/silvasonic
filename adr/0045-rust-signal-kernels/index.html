@@ -3231,6 +3231,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0058-central-applications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0058: Central Applications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0059-station-services-to-rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0059: Station Services to Rust
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4810,6 +4866,7 @@
 <blockquote>
 <p><strong>Status:</strong> Amended by <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a> • <strong>Date:</strong> 2026-12-02 (accepted by Kyell on 2026-12-02)</p>
 <p><strong>Amended 2026-12-10 / 2026-12-11 (<a href="../0042-native-units-rust-first/">ADR-0042</a> B-12, <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>):</strong> The admission rule of §2 (when a building block may move to Rust) <strong>stays in force</strong>; the earlier exclusions (keeping the superseded <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> capture engine and keeping all Rust in one crate / one wheel) are replaced by <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a> (standalone native Rust Recorder binary, Rust crates where the admission rule is met, and a later Rust network helper strictly for security so no interpreter runs as root).</p>
+<p><strong>Amended 2026-12-25 (<a href="../0059-station-services-to-rust/">ADR-0059</a>):</strong> the admission rule of §2 holds for kernels inside a Python program. A whole station service moves to Rust under the conditions of ADR-0059 §2.1 instead.</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p><em>(Historical context at 2026-12-02, prior to <a href="../0042-native-units-rust-first/">ADR-0042</a> and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>:)</em> Silvasonic used Python, the external capture engine of <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>, and C++ runtimes. Rust had appeared in the records twice, both times as a "no":</p>

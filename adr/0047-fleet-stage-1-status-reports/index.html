@@ -3353,6 +3353,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0058-central-applications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0058: Central Applications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0059-station-services-to-rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0059: Station Services to Rust
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5236,6 +5292,7 @@
 </ul>
 <h3 id="27-server-and-console">2.7 Server and Console<a class="headerlink" href="#27-server-and-console" title="Permanent link">&para;</a></h3>
 <ul>
+<li><em>Amended 2026-12-25 (<a href="../0058-central-applications/">ADR-0058</a>):</em> the server is a central application and its code moves to <code>central/fleet</code>.</li>
 <li><strong>The server is a service of this repository,</strong> <code>services/fleet</code> (<a href="../../services/fleet/"><code>docs/services/fleet.md</code></a>): FastAPI on the stack of the <code>api</code> service, one container.</li>
 <li><strong>Where it runs.</strong> When this ADR was proposed on 2026-12-05, two places were weighed: a rented VM and a home machine that runs day and night, such as <code>brain</code>; the server had to fit both. On 2026-12-06 <code>brain</code> was chosen initially. <strong>Amended 2026-12-11 (AS-IS decision; live VM rollout TO-BE):</strong> stage 1 runs on a small VM under <code>fleet.silvasonic.de</code>, not on the home server:<ul>
 <li><strong>Public station paths behind Caddy:</strong> Caddy terminates TLS with a Let's Encrypt certificate for <code>fleet.silvasonic.de</code> and proxies only the public listener's station/health paths (port 8000); every other path answers <code>404</code>.</li>

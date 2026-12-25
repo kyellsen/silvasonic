@@ -3351,6 +3351,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0058-central-applications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0058: Central Applications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../adr/0059-station-services-to-rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0059: Station Services to Rust
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5416,12 +5472,12 @@ To prevent documentation drift and maintain the DRY (Don't Repeat Yourself) prin
 </tr>
 <tr>
 <td><strong>Post-MVP</strong></td>
-<td>The rest of v0.14.0 (ADR-0044 §2.4, §2.5; what its §5.1 lets wait): the update server and pull updates, channels and the staged rollout, the offline Root CA, the modes <code>auto</code> and <code>notify</code>, the update screens, the image build in CI on a tag, and RAUC decided again with them, now with operating experience of the first step; network helper in Rust (security only: no interpreter as root), any compute block meeting ADR-0045's admission rule, fleet-triggered updates</td>
+<td>The rest of v0.14.0 (ADR-0044 §2.4, §2.5; what its §5.1 lets wait): the update server and pull updates, channels and the staged rollout, the offline Root CA, the modes <code>auto</code> and <code>notify</code>, the update screens, the image build in CI on a tag, and RAUC decided again with them, now with operating experience of the first step; station services to Rust, one at a time (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0059-station-services-to-rust.md">ADR-0059</a>, accepted 2026-12-25): network helper, fleet agent, Controller, then the split Processor with deletion last, each after its interface is a contract and its tests run from outside; any compute block meeting ADR-0045's admission rule; fleet-triggered updates</td>
 <td>2027</td>
 </tr>
 </tbody>
 </table>
-<p><strong>Language split (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md#21-language-split-and-local-format-d-1-b-1-b-12">ADR-0042 §2.1</a>):</strong> Rust for the Recorder (Stage 1), bat trigger &amp; ultrasonic DSP (Stage 3), and any future compute block that meets <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0045-rust-signal-kernels.md">ADR-0045</a>'s admission rule — plus the network helper later strictly for the security reason (no interpreter as root). Python for Processor, Station API (FastAPI), BirdNET, reduced Controller, and the off-station Fleet Server (FastAPI, stays a Podman Quadlet container per ADR-0047); system-package Caddy for the Gateway; Redis removed from stations.</p>
+<p><strong>Language split (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md#21-language-split-and-local-format-d-1-b-1-b-12">ADR-0042 §2.1</a>):</strong> Rust for the Recorder (Stage 1), bat trigger &amp; ultrasonic DSP (Stage 3), and any future compute block that meets <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0045-rust-signal-kernels.md">ADR-0045</a>'s admission rule. After that the network helper, the fleet agent, the Controller and the Processor follow one at a time (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0059-station-services-to-rust.md">ADR-0059</a>); until then they stay Python. Python for the Station API (FastAPI), BirdNET, and the off-station Fleet Server (FastAPI, stays a Podman Quadlet container per ADR-0047); system-package Caddy for the Gateway; Redis removed from stations.</p>
 <p>Secure Access (<strong>v0.12.0</strong>: native HTTPS if <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0035-https-and-certificates.md">ADR-0035</a> is accepted by the owner, plus optional Tailscale) follows natively on top of v0.13.0 without throwaway container work. Rollout &amp; Updates (<strong>v0.14.0</strong>, ADR-0044): its first step, the first station on A/B system slots with updates from a signed local file, executes before 2027-01-01 (owner, 2026-12-22; Stage 2a-AB); the update server on <code>updates.silvasonic.de</code>, channels and automatic updates stay deferred until after MVP, and a general Linux host stays on the ADR-0042 tarball with <code>/opt/silvasonic/current</code>. Public multi-organisation Fleet Stage 2 (expanding <code>fleet.silvasonic.de</code> with public user sign-in, tenancy and closing the accepted stage-1 robustness points) follows after v1.0.0 (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0050-fleet-platform-identity-and-tenancy.md">ADR-0050</a>, proposed).</p>
 <p><strong>How releases are cut:</strong> a release closes the milestone in progress, is tagged, and runs on a station before its final tag (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/release_checklist.md">Release Checklist</a>). A task that does not block it moves, by name, to a later milestone. Work of later milestones may already be in the tree, switched off or marked incomplete; the release notes in the milestone document say what a station can do with the release. Version numbers follow the order of release: Fleet Stage 1 takes the next free number when it is cut, and a milestone released out of the planned order is renumbered then.</p>
 <hr />

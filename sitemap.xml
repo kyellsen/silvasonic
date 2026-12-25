@@ -249,6 +249,14 @@
          <lastmod>2026-12-25</lastmod>
     </url>
     <url>
+         <loc>https://docs.silvasonic.de/adr/0058-central-applications/</loc>
+         <lastmod>2026-12-25</lastmod>
+    </url>
+    <url>
+         <loc>https://docs.silvasonic.de/adr/0059-station-services-to-rust/</loc>
+         <lastmod>2026-12-25</lastmod>
+    </url>
+    <url>
          <loc>https://docs.silvasonic.de/adr/_template/</loc>
          <lastmod>2026-12-25</lastmod>
     </url>

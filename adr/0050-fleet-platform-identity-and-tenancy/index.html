@@ -3281,6 +3281,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0058-central-applications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0058: Central Applications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0059-station-services-to-rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0059: Station Services to Rust
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4911,6 +4967,7 @@
 <p><strong>Status:</strong> Proposed • <strong>Date:</strong> 2026-12-09 (three-role baseline <code>viewer</code> / <code>operator</code> / <code>admin</code> confirmed by Kyell on 2026-12-09; full ADR to be accepted before exposing a public fleet VM in Fleet Stage 2)
 <strong>Related:</strong> <a href="../0034-authentication-and-authorization/">ADR-0034</a>, <a href="../0035-https-and-certificates/">ADR-0035</a>, <a href="../0044-rollout-and-updates/">ADR-0044</a>, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../../deployment/fleet_server/">Fleet Server Deployment</a></p>
 </blockquote>
+<p><em>Note 2026-12-25:</em> that the platform runs in containers, lives in <code>central/</code> and shows the public an application of its own is decided in <a href="../0058-central-applications/">ADR-0058</a>. The rest of this record is still proposed.</p>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p><a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a> (Fleet Stage 1) covers Kyell's own stations on <code>brain</code> with its Console reachable from the tailnet only and no user accounts. As Silvasonic grows to external operators, research groups and agencies on a hosted Hetzner VM (<code>https://fleet.silvasonic.de</code>), four requirements arise that deliberately do not belong on a local Raspberry Pi station (<a href="../0034-authentication-and-authorization/">ADR-0034</a>):</p>
 <ol>

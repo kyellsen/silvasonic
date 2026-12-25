@@ -18,7 +18,7 @@
         <link rel="prev" href="../0056-station-state-layout-for-ab-updates/">
       
       
-        <link rel="next" href="../../development/milestones/milestone_0_1_0/">
+        <link rel="next" href="../0058-central-applications/">
       
       
         
@@ -3391,6 +3391,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0058-central-applications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0058: Central Applications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0059-station-services-to-rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0059: Station Services to Rust
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5615,9 +5671,9 @@
 <td>the same value</td>
 </tr>
 <tr>
-<td><code>identity/station-seed.yml</code>: name, location, time zone, language, microphone profile</td>
+<td><code>identity/station-seed.yml</code>: name, location, time zone, microphone profile (<code>language</code> only from a later release that adds it to <code>station</code> settings, §2.3)</td>
 <td>the device's</td>
-<td>writer, from the batch. The seeder applies it when it inserts a missing section and never afterwards (§6, ND6)</td>
+<td>writer, from the batch. When inserting a missing <code>station</code> section, the seeder applies name, location and time zone and never afterwards; <code>microphone_profile</code> is an expectation, not an instruction (§6, ND6; §7, N-11)</td>
 <td>from the batch again; what was changed in the app since is lost</td>
 </tr>
 <tr>
@@ -6122,10 +6178,10 @@
 </tr>
 <tr>
 <td>ND6</td>
-<td><strong>Seed and slot in the station's document</strong></td>
-<td><code>services/controller/**</code> (the seeder), <code>services/api/**</code>, <code>docs/api/openapi.yaml</code>, <code>packages/core/src/silvasonic/core/schemas/</code>, <code>deploy/slot/**</code> (the status file)</td>
-<td>The API's device-tree root can be set, as the switcher's default can (<code>silvasonic_slot/boot.py:59</code>); today it is a constant (<code>routes/station.py:79</code>), and the rig's injected tree does not reach it. A seeded name, location and zone on a new database and on a recreated one; a later change in the app survives a restart; <code>software.slot</code> on an image station, <code>null</code> elsewhere; <code>accepted</code> is <code>false</code> on slot A while the mark exists and <code>true</code> at once when slot B is committed</td>
-<td>unit, integration, box</td>
+<td><strong>Seed and slot in the station's document</strong> — <strong>AS-IS (built)</strong></td>
+<td><code>services/controller/**</code> (the seeder), <code>services/api/**</code>, <code>docs/api/openapi.yaml</code>, <code>packages/core/src/silvasonic/core/schemas/</code>, <code>deploy/slot/**</code> (the status file), <code>deploy/native/accept_station.py</code></td>
+<td><strong>AS-IS:</strong> The API's device-tree root is configurable (<code>SILVASONIC_SLOT_DT_ROOT</code>, default <code>/proc/device-tree</code>); a seeded name, location and time zone on a new database and on a recreated one (with bad seeds warning once without values and falling back to defaults); a later change in the app survives a restart; <code>software.slot</code> from <code>/run/silvasonic-slot/status.json</code> on an image station, <code>null</code> elsewhere; <code>accepted</code> is <code>false</code> on slot A while the mark exists or on an uncommitted trial and <code>true</code> at once when slot B is committed; <code>software.slot</code> travels in <code>StationReport</code> and older servers accept it; <code>accept_station.py</code> allows <code>station-seed.yml</code> and <code>update.env</code></td>
+<td>unit, integration (VM/box proofs follow in ND8)</td>
 <td>default</td>
 <td>P4, ND5</td>
 </tr>
@@ -6224,7 +6280,7 @@
 <tr>
 <td>N-11</td>
 <td>How a microphone gets a given profile when automatic enrolment is on (<code>config/defaults.yml:41</code>)</td>
-<td>read when ND6 is briefed; until then the batch's profile is an expectation the bench check compares</td>
+<td><strong>Settled (ND6, AS-IS):</strong> <code>microphone_profile</code> in <code>station-seed.yml</code> is an expectation for bench verification, not an instruction to the Controller. <code>ProfileMatcher</code> decides as today (exact USB VID/PID match, else <code>generic_usb</code> fallback); <code>ConfigSeeder</code> accepts the key and applies nothing for it</td>
 </tr>
 </tbody>
 </table>

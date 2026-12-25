@@ -3414,6 +3414,62 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0058-central-applications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0058: Central Applications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0059-station-services-to-rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0059: Station Services to Rust
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5177,7 +5233,8 @@
 <p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-10 • <strong>Decision:</strong> Made by the chief on the owner's direction (2026-12-10; refined by chief rulings B-1 to B-12 and B-3a/B-5a/B-6a/B-10a on 2026-12-10)
 <strong>Supersedes (for stations):</strong> <a href="../0004-use-podman/">ADR-0004</a>, <a href="../0006-bind-mounts-over-volumes/">ADR-0006</a>, <a href="../0013-tier2-container-management/">ADR-0013</a>, <a href="../0014-dual-deployment-strategy/">ADR-0014</a>, <a href="../0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>, <a href="../0029-system-worker-orchestration/">ADR-0029</a>
 <strong>Amends:</strong> <a href="../0007-rootless-os-compliance/">ADR-0007</a>, <a href="../0011-audio-recording-strategy/">ADR-0011</a>, <a href="../0020-resource-limits-qos/">ADR-0020</a>, <a href="../0022-live-log-streaming/">ADR-0022</a>, <a href="../0044-rollout-and-updates/">ADR-0044</a>, <a href="../0045-rust-signal-kernels/">ADR-0045</a>
-<strong>Carries forward:</strong> <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../0048-network-setup-wifi/">ADR-0048</a>, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a></p>
+<strong>Carries forward:</strong> <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../0048-network-setup-wifi/">ADR-0048</a>, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>
+<strong>Carries forward into:</strong> <a href="../0058-central-applications/">ADR-0058</a> (what runs centrally stays in containers), <a href="../0059-station-services-to-rust/">ADR-0059</a> (station services move to Rust one at a time; amends §2.1)</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p><strong>AS-IS (pre-ADR-0042 baseline, 2026-12-10; Stage 1 native Recorder cut-over landed with <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>):</strong> A Silvasonic station ran on a Raspberry Pi 5 (Debian 13, <code>aarch64</code>) as a stack of rootless Podman containers managed by <code>podman-compose</code> (under a systemd user unit) and a privileged Python Controller speaking to the host Podman socket (<a href="../0004-use-podman/">ADR-0004</a>, <a href="../0013-tier2-container-management/">ADR-0013</a>). Redis carries status heartbeats, live log streaming, and an unused reconcile nudge (<a href="../0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../0022-live-log-streaming/">ADR-0022</a>), while status files (originally under <code>$XDG_RUNTIME_DIR/silvasonic</code> in <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a> stage 1, now defaulting to <code>/run/silvasonic</code> to match the native Recorder unit) were introduced beside Redis for the Station API. Only the network helper already ran as a native systemd system unit (<a href="../0048-network-setup-wifi/">ADR-0048</a>).</p>
@@ -5195,6 +5252,9 @@
 <p>The off-station <strong>fleet server</strong> (<code>services/fleet</code>) is unaffected by the container exit on stations and remains a container deployed as a Podman Quadlet on its host (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</p>
 <h3 id="21-language-split-and-local-format-d-1-b-1-b-12">2.1 Language Split and Local Format (D-1, B-1, B-12)<a class="headerlink" href="#21-language-split-and-local-format-d-1-b-1-b-12" title="Permanent link">&para;</a></h3>
 <p>The admission rule of <a href="../0045-rust-signal-kernels/">ADR-0045</a> remains in force: a component moves to Rust only where the rule is met (plus the Recorder now and the root network helper later strictly for the security reason of keeping an interpreter out of a root daemon). ADR-0045's earlier exclusions (keeping the superseded Python/subprocess capture engine and keeping all Rust in one crate / one wheel) are replaced by this ADR and <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>. Together they supersede <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a> completely (direct cut-over decided 2026-12-11, no station fallback).</p>
+<blockquote>
+<p><strong>Amended 2026-12-25 (<a href="../0059-station-services-to-rust/">ADR-0059</a>):</strong> after Stage 2 the network helper, the fleet agent, the Controller and the Processor move to Rust one at a time, under the conditions of ADR-0059 §2.1. The table shows the state until then.</p>
+</blockquote>
 <table>
 <thead>
 <tr>
@@ -5220,7 +5280,7 @@
 <tr>
 <td><strong>Processor</strong> (Indexer, Janitor, Uploader, Species Portraits)</td>
 <td>Python in container</td>
-<td><strong>Python</strong> native unit (also consolidates species portrait fetching); no planned Rust rewrite unless a block meets ADR-0045's admission rule</td>
+<td><strong>Python</strong> native unit (also consolidates species portrait fetching); Rust later, in parts (<a href="../0059-station-services-to-rust/">ADR-0059</a> §2.4)</td>
 <td>Stage 2</td>
 </tr>
 <tr>
@@ -5232,7 +5292,7 @@
 <tr>
 <td><strong>Controller</strong></td>
 <td>Python managing containers</td>
-<td><strong>Python</strong>, rebuilt once natively in Stage 2: enrollment, config/module-enable file rendering, model class selection, status health (never talks to systemd, never restarts anything)</td>
+<td><strong>Python</strong>, rebuilt once natively in Stage 2: enrollment, config/module-enable file rendering, model class selection, status health (never talks to systemd, never restarts anything); Rust later (<a href="../0059-station-services-to-rust/">ADR-0059</a> §2.4)</td>
 <td>Stage 2</td>
 </tr>
 <tr>
@@ -5598,7 +5658,7 @@
 <li><strong>Rootless systemd user units (<code>systemctl --user</code>):</strong> Rejected. User managers cannot set negative <code>OOMScoreAdjust</code> (silently clamped to the session floor), Debian 13 does not delegate the <code>io</code> cgroup controller to <code>user@1000.service</code> so <code>IOWeight</code> is unavailable, <code>udev</code> cannot natively activate user template units without brittle hooks, and <code>$XDG_RUNTIME_DIR</code> depends on <code>user-runtime-dir@</code> rather than existing before user login at <code>/run/silvasonic</code>.</li>
 <li><strong>Root <code>reconcile</code> oneshot (<code>silvasonic-reconcile.path</code> / <code>.service</code>) for Recorder and worker lifecycle:</strong> Rejected (B-6, B-9). Adding custom root code to start/stop units widens the root attack surface unnecessarily. Having the Recorder wait on its own for its config file and device eliminates root lifecycle code for Recorders completely; worker activation uses systemd primitives without any root code of ours.</li>
 <li><strong>Keeping Podman containers (or Quadlets) for Python services while running only the Recorder natively:</strong> Rejected. Maintaining two runtime worlds on the same edge device preserves OCI image builds, ~13+ GB of container storage overhead on the station, UID-mapping ownership mismatches between native <code>silvasonic</code> and rootless containers, and container networking/mount plumbing — without delivering stronger isolation than systemd unit sandboxing inside a dedicated appliance OS. Containers stay only where they fit: the off-station fleet server (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</li>
-<li><strong>Rewriting the Station API or Processor in Rust now:</strong> Rejected (B-12). Both are I/O-bound (SQLite, HTTP, file/cloud operations), not compute-bound; moving a component to Rust requires meeting <a href="../0045-rust-signal-kernels/">ADR-0045</a>'s admission rule (or, for the network helper later, removing an interpreter from a root process).</li>
+<li><strong>Rewriting the Station API or Processor in Rust now:</strong> Rejected (B-12; for the Processor decided again on 2026-12-25, <a href="../0059-station-services-to-rust/">ADR-0059</a>). Both are I/O-bound (SQLite, HTTP, file/cloud operations), not compute-bound; moving a component to Rust requires meeting <a href="../0045-rust-signal-kernels/">ADR-0045</a>'s admission rule (or, for the network helper later, removing an interpreter from a root process).</li>
 <li><strong>Keeping Redis for status or live logs:</strong> Rejected. Carries forward <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>: status files already serve the API, and native system units write directly to <code>systemd-journald</code>, eliminating the broker and the Controller's log forwarder.</li>
 <li><strong>Having the Controller start Recorder units instead of udev:</strong> Rejected. Coupling Recorder startup to the Controller reintroduces the control-plane dependency that D-3 eliminates; with <code>udev</code> + self-waiting Recorders, every enrolled microphone records even when the Controller or SQLite is stopped.</li>
 <li><strong>Building Python virtual environments on stations (<code>uv sync</code> at install time):</strong> Rejected (B-8). Building environments on field devices requires network access or build toolchains on the station and creates install-time drift; CI builds the target <code>aarch64</code> Debian 13 venv once at its final path and ships it inside the release tarball.</li>
@@ -5706,6 +5766,16 @@
 <td><a href="../0048-network-setup-wifi/">ADR-0048</a></td>
 <td><strong>Carried forward</strong></td>
 <td>Network helper runs as a minimal root native systemd system unit behind <code>/run/silvasonic-network-helper/network-helper.sock</code> (<code>root:silvasonic</code>, <code>0660</code>, <code>SO_PEERCRED</code>, A-3); Rust rewrite post-MVP strictly for security (B-12).</td>
+</tr>
+<tr>
+<td><a href="../0058-central-applications/">ADR-0058</a></td>
+<td><strong>Extended by</strong></td>
+<td>Everything central runs in containers and lives in an area of its own; nothing on a station runs in one.</td>
+</tr>
+<tr>
+<td><a href="../0059-station-services-to-rust/">ADR-0059</a></td>
+<td><strong>Amended by</strong></td>
+<td>Network helper, fleet agent, Controller and Processor move to Rust one at a time, each after its interface is a contract and its tests run from outside.</td>
 </tr>
 </tbody>
 </table>
