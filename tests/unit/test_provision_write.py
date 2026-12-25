@@ -3883,3 +3883,73 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert captured["cache_dir"] == cache_arg
         assert captured["model_cache"] == models_arg
         assert captured["keyring_path"] == keyring_arg
+
+    def test_r8_sudo_inspector_has_no_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """R8 (L5): typing the sudo password for --inspect must have no time limit."""
+        from _provision import disks, writer, writer_child
+
+        fake_disk = disks.DiskInfo(
+            name="sdb",
+            path="/dev/sdb",
+            real_path="/dev/sdb",
+            size_bytes=64 * 1000**3,
+            tran="usb",
+            removable=True,
+            disk_type="disk",
+            model="USB Reader",
+            serial="SER-R8",
+        )
+        fake_inspection = writer_child.DiskInspection(
+            disk=fake_disk,
+            all_disks=(fake_disk,),
+            station_probe=disks.ExistingStationProbe(has_six_labels=False),
+            contents_summary="blank",
+        )
+        payload = json.dumps(fake_inspection.to_dict()).encode("utf-8")
+
+        seen_runner_timeouts: list[object] = []
+
+        def _fake_runner(
+            cmd: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            assert cmd[0] == "sudo"
+            assert "--inspect" in cmd
+            seen_runner_timeouts.append(kwargs.get("timeout", "MISSING"))
+            return subprocess.CompletedProcess(cmd, 0, payload, b"")
+
+        res = writer.run_sudo_inspector(Path("/dev/sdb"), runner=_fake_runner)
+        assert res.disk.serial == "SER-R8"
+        assert seen_runner_timeouts == [None]
+
+        seen_clean_timeouts: list[object] = []
+
+        def _fake_clean_subproc(
+            cmd: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[bytes]:
+            assert cmd[0] == "sudo"
+            assert "--inspect" in cmd
+            seen_clean_timeouts.append(kwargs.get("timeout", "MISSING"))
+            return subprocess.CompletedProcess(cmd, 0, payload, b"")
+
+        monkeypatch.setattr(writer, "run_clean_subprocess", _fake_clean_subproc)
+        res2 = writer.run_sudo_inspector(Path("/dev/sdb"))
+        assert res2.disk.serial == "SER-R8"
+        assert seen_clean_timeouts == [None]
+
+    def test_r9_child_script_does_not_shadow_stdlib_secrets(self) -> None:
+        """R9 (L6): writer_child drops its own dir from sys.path so import secrets gets stdlib."""
+        child = PROVISION_DIR / "_provision" / "writer_child.py"
+        code = (
+            f"import pathlib, runpy, sys\n"
+            f"script_dir = str(pathlib.Path({str(child)!r}).resolve().parent)\n"
+            f"sys.path[0] = script_dir\n"
+            f"runpy.run_path({str(child)!r}, run_name='x')\n"
+            f"assert all(pathlib.Path(p or '.').resolve() != pathlib.Path(script_dir) "
+            f"for p in sys.path), sys.path\n"
+            f"import secrets\n"
+            f"assert pathlib.Path(secrets.__file__).resolve().parent != pathlib.Path(script_dir)\n"
+            f"tok = secrets.token_hex(4)\n"
+            f"assert len(tok) == 8\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
