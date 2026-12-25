@@ -171,6 +171,7 @@ _CANONICAL_CHECK_ORDER: dict[str, int] = {
             "api",
             "gateway",
             "database",
+            "station_id",
         )
     )
 }
@@ -2553,6 +2554,102 @@ def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[st
     }
 
 
+def _read_sqlite_station_id_ro(db_path: Path) -> tuple[str | None, str | None, str | None]:
+    """Read ``settings.station.id`` read-only via ``install.py``'s SQLite child helper.
+
+    Returns ``(station_id, owner_name, error_message)``. A missing, empty, or
+    not-yet-migrated database returns ``(None, owner_name, None)``. Never opens
+    a root-owned database.
+    """
+    try:
+        st = os.lstat(db_path)
+    except FileNotFoundError:
+        return None, None, None
+    except OSError as exc:
+        return None, None, f"cannot stat station database {db_path}: {exc}"
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, None, None
+
+    db_uid = st.st_uid
+    db_gid = st.st_gid
+    try:
+        db_user = pwd.getpwuid(db_uid).pw_name
+    except KeyError:
+        db_user = str(db_uid)
+    try:
+        db_group = grp.getgrgid(db_gid).gr_name
+    except KeyError:
+        db_group = str(db_gid)
+
+    if db_uid == 0 or db_user == "root":
+        return None, db_user, None
+
+    inst = _install_mod()
+    owner_info = inst.OwnerInfo(user=db_user, group=db_group, uid=db_uid, gid=db_gid)
+    try:
+        sid = inst._read_db_station_id(
+            db_path,
+            db_owner=owner_info,
+            use_runuser=(os.geteuid() != db_uid),
+        )
+    except inst.InstallerError as exc:
+        return None, db_user, str(exc)
+    return sid, db_user, None
+
+
+def _check_station_id(*, root: Path, data_root_dir: Path) -> dict[str, Any]:
+    """A10 ``station_id``: verify ``/etc/silvasonic/station-id`` matches ``settings.station.id``."""
+    issues: list[str] = []
+    station_id_path = root / _STATION_ID_REL
+    db_path = data_root_dir / "database" / "silvasonic.db"
+
+    file_id: str | None = None
+    if station_id_path.is_file() and not station_id_path.is_symlink():
+        try:
+            raw_sid = station_id_path.read_text(encoding="utf-8").strip()
+            if raw_sid:
+                file_id = str(uuid.UUID(raw_sid))
+        except (OSError, UnicodeDecodeError, ValueError) as _exc:
+            file_id = None
+
+    db_id: str | None = None
+    match: bool | None = None
+    if file_id is not None:
+        db_id, _, read_err = _read_sqlite_station_id_ro(db_path)
+        if read_err is not None:
+            if db_id is not None:
+                issues.append(
+                    f"station-id file ({file_id}) disagrees with database "
+                    f"settings.station.id ({db_id}): {read_err}"
+                )
+                match = False
+            else:
+                issues.append(read_err)
+        elif db_id is not None:
+            if file_id.lower() != db_id.lower():
+                match = False
+                issues.append(
+                    f"station-id file ({file_id}) disagrees with "
+                    f"database settings.station.id ({db_id}); "
+                    "running services and the fleet report the database identifier — "
+                    f"verify the attached data medium or update {station_id_path} to match"
+                )
+            else:
+                match = True
+
+    return {
+        "name": "station_id",
+        "ok": not issues,
+        "issues": issues,
+        "file_path": str(station_id_path),
+        "database_path": str(db_path),
+        "file_station_id": file_id,
+        "database_station_id": db_id,
+        "match": match,
+    }
+
+
 def _verify_stage2_release(root: Path) -> tuple[str, Path, dict[str, Any]]:
     """Verify ``current`` points to a Stage 2 release or raise ``_NotStage2Error`` (exit 3)."""
     inst = _try_install_mod()
@@ -2860,6 +2957,9 @@ def _run_checks(
 
     # A9 database
     completed_checks.append(_check_database(data_root_dir=data_root_dir, manifest=manifest))
+
+    # A10 station_id (consistency between /etc/silvasonic/station-id and settings.station.id)
+    completed_checks.append(_check_station_id(root=root, data_root_dir=data_root_dir))
 
     ordered_checks = _order_checks(completed_checks)
     all_ok = all(bool(c.get("ok")) for c in ordered_checks)
