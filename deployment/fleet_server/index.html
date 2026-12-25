@@ -5225,7 +5225,7 @@
 <p><strong>AS-IS:</strong></p>
 <ul>
 <li>Outbound HTTPS to <code>https://fleet.silvasonic.de</code> (or, for a server in the house's LAN, HTTP to its address with <code>SILVASONIC_FLEET_ALLOW_HTTP=true</code>). No port forwarding and no VPN.</li>
-<li>One station token, created on the server, and the server's address, placed by hand in the station's <code>.env</code> (<code>SILVASONIC_FLEET_TOKEN</code>, <code>SILVASONIC_FLEET_URL</code>).</li>
+<li>One station token, created on the server, and the server's address: on a Stage 2 native station set via <code>sudo python3 -I /opt/silvasonic/current/deploy/native/install.py set-fleet --url &lt;url&gt;</code> (reads the <code>sft_...</code> token from a prompt or <code>--token-stdin</code>, writing <code>/etc/silvasonic/credentials/fleet-token</code> and <code>/etc/silvasonic/fleet.env</code>; pass <code>--identity-dir &lt;data&gt;/identity</code> when provisioning an offline data partition); on a legacy Stage 1 compose station placed in <code>.env</code> (<code>SILVASONIC_FLEET_TOKEN</code>, <code>SILVASONIC_FLEET_URL</code>).</li>
 <li>The compose profile <code>fleet</code>, which starts the <a href="../../services/fleet_agent/">Fleet-Agent</a>.</li>
 </ul>
 <h3 id="operator-steps-on-the-station-as-is">Operator steps on the station (AS-IS)<a class="headerlink" href="#operator-steps-on-the-station-as-is" title="Permanent link">&para;</a></h3>
