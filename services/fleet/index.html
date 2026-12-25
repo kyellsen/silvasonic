@@ -4677,7 +4677,7 @@
 <blockquote>
 <p><strong>Status:</strong> partial (fleet stage 1; the roadmap assigns the version) · <strong>Tier:</strong> none: it runs on a server, not on a station · <strong>Ports:</strong> 8000 (public: reports, info, health), 8001 (reading and administration, loopback)</p>
 </blockquote>
-<p>Accepts the status reports of stations, serves them under the <a href="../../api/#fleet-api">Fleet API contract</a> and sends a message when a station falls silent or a microphone stops recording (<a href="../../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a>). The container image, the Console and the example to run it follow in <a href="../../development/milestones/milestone_fleet_stage_1/">Milestone: Fleet Stage 1</a>.
+<p>Accepts the status reports of stations, manages pre-report station registration and lifecycle (<code>prepared</code>, <code>delivered</code>, <code>reporting</code>, <code>retired</code>), serves them under the <a href="../../api/#fleet-api">Fleet API contract</a> and sends a message when a reporting station falls silent, a microphone stops recording, two boards flip under one identity (<code>station.duplicate</code>), or a station reports a critical alert (<a href="../../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a>). The container image, the Console and the example to run it follow in <a href="../../development/milestones/milestone_fleet_stage_1/">Milestone: Fleet Stage 1</a>.
 → Full documentation: <a href="https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md">services/fleet/README.md</a></p>
 
 
