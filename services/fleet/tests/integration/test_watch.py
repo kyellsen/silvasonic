@@ -1717,6 +1717,7 @@ class TestAMessageThatDoesNotLeave:
             row = await session.get(models.Station, uuid.UUID(station.id))
             assert row is not None
             stored = copy.deepcopy(row.report)
+            assert stored is not None
             for part in ("station", "detection_timeline"):
                 stored[part]["timezone"] = "Etc/GMT+12"
             stored["microphones"][0]["recording"]["last_segment_at"] = "0001-01-01T05:00:00Z"
@@ -2019,6 +2020,7 @@ async def _store_into_report(
         row = await session.get(models.Station, uuid.UUID(station_id))
         assert row is not None
         stored = copy.deepcopy(row.report)
+        assert stored is not None
         change(stored)
         row.report = stored
         await session.commit()

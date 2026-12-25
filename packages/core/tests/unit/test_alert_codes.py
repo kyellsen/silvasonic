@@ -22,9 +22,10 @@ class TestAlertCodes:
             assert re.fullmatch(r"[a-z]+\.[a-z_]+", code.value), code
 
     def test_fleet_codes(self) -> None:
-        """The two codes the fleet server raises are here, both critical."""
+        """The three codes the fleet server raises are here, all critical."""
         assert ALERT_SEVERITY[AlertCode("recording.stalled")] == "critical"
         assert ALERT_SEVERITY[AlertCode("station.silent")] == "critical"
+        assert ALERT_SEVERITY[AlertCode("station.duplicate")] == "critical"
 
     def test_alert_id(self) -> None:
         """A fixed namespace: the same condition gets the same id everywhere."""

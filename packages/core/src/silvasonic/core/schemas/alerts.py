@@ -29,6 +29,8 @@ class AlertCode(StrEnum):
     RECORDING_STALLED = "recording.stalled"
     #: The station no longer reports to the fleet server (fleet only, no subject).
     STATION_SILENT = "station.silent"
+    #: Two boards report under the same station identity (fleet only, no subject).
+    STATION_DUPLICATE = "station.duplicate"
     #: The storage reached the retention level ``warning``.
     STORAGE_WARNING = "storage.warning"
     #: The storage reached the retention level ``critical`` or ``emergency``.
@@ -57,6 +59,7 @@ ALERT_SEVERITY: Mapping[AlertCode, Severity] = MappingProxyType(
     {
         AlertCode.RECORDING_STALLED: "critical",
         AlertCode.STATION_SILENT: "critical",
+        AlertCode.STATION_DUPLICATE: "critical",
         AlertCode.STORAGE_WARNING: "warning",
         AlertCode.STORAGE_CRITICAL: "critical",
         AlertCode.CLOCK_UNSYNCED: "warning",

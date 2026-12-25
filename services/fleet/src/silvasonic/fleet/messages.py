@@ -38,6 +38,7 @@ type Language = Literal["en", "de"]
 
 _SILENT = AlertCode.STATION_SILENT.value
 _STALLED = AlertCode.RECORDING_STALLED.value
+_DUPLICATE = AlertCode.STATION_DUPLICATE.value
 
 _EN: Mapping[str, str] = {
     "time": "%Y-%m-%d %H:%M %Z",
@@ -65,6 +66,12 @@ _EN: Mapping[str, str] = {
     ),
     "stalled.not_expected.never.body": (
         "It was switched off, removed or is no longer enrolled. It had not recorded a segment."
+    ),
+    "duplicate.raised.title": "{station} has a duplicate identity",
+    "duplicate.raised.body": "Reports alternate between board serials {serial_a} and {serial_b}.",
+    "duplicate.resolved.title": "{station} no longer has a duplicate identity",
+    "duplicate.resolved.body": (
+        "Only one board has reported since {last_flip}. The overlap lasted {duration}."
     ),
     "other.raised.title": "{station}: {code}",
     "other.raised.body": "Raised at {raised}.",
@@ -103,6 +110,14 @@ _DE: Mapping[str, str] = {
     "stalled.not_expected.never.body": (
         "Es wurde abgeschaltet, entfernt oder ist nicht mehr angemeldet. "
         "Es hatte noch kein Segment aufgenommen."
+    ),
+    "duplicate.raised.title": "{station} hat eine doppelte Identität",
+    "duplicate.raised.body": (
+        "Berichte wechseln zwischen den Seriennummern {serial_a} und {serial_b}."
+    ),
+    "duplicate.resolved.title": "{station} hat keine doppelte Identität mehr",
+    "duplicate.resolved.body": (
+        "Seit {last_flip} meldet sich nur noch ein Board. Die Überschneidung dauerte {duration}."
     ),
     "other.raised.title": "{station}: {code}",
     "other.raised.body": "Ausgelöst um {raised}.",
@@ -247,6 +262,28 @@ def _stalled(notice: Notice, words: _Words) -> tuple[str, str]:
     )
 
 
+def _duplicate(notice: Notice, words: _Words) -> tuple[str, str]:
+    params = notice.params
+    serials = sorted(
+        [
+            short_name(str(params.get("board_serial") or "unknown")),
+            short_name(str(params.get("previous_board_serial") or "unknown")),
+        ]
+    )
+    values = {
+        "station": notice.station_name,
+        "serial_a": serials[0],
+        "serial_b": serials[1],
+        "last_flip": words.time(params.get("duplicate_seen_at")),
+        "duration": words.duration(params.get("duration_s")),
+    }
+    kind = "raised" if notice.resolved_at is None else "resolved"
+    return (
+        words.text(f"duplicate.{kind}.title", **values),
+        words.text(f"duplicate.{kind}.body", **values),
+    )
+
+
 def _other(notice: Notice, words: _Words) -> tuple[str, str]:
     kind = "raised" if notice.resolved_at is None else "resolved"
     values = {
@@ -270,7 +307,7 @@ def message_for(notice: Notice, *, language: Language, public_url: str | None = 
     if isinstance(params.get("microphone_name"), str):
         params["microphone_name"] = short_name(params["microphone_name"])
     notice = replace(notice, station_name=short_name(notice.station_name), params=params)
-    build = {_SILENT: _silent, _STALLED: _stalled}.get(notice.code, _other)
+    build = {_SILENT: _silent, _STALLED: _stalled, _DUPLICATE: _duplicate}.get(notice.code, _other)
     try:
         title, body = build(notice, _Words(language, notice.timezone))
     except Exception as exc:

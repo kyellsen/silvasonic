@@ -24,7 +24,7 @@ from silvasonic.fleet.app import SERVICE_NAME, FleetServer
 from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.listeners import Listeners
 from silvasonic.fleet.settings import FleetServerSettings
-from silvasonic.fleet.tokens import create_token, revoke_token
+from silvasonic.fleet.tokens import RetiredStationError, create_token, revoke_token
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -78,6 +78,9 @@ async def run_token_command(args: argparse.Namespace, settings: FleetServerSetti
                     )
                 except LookupError:
                     print(f"no station with id {args.station}", file=sys.stderr)
+                    return 1
+                except RetiredStationError:
+                    print(f"station {args.station} is retired", file=sys.stderr)
                     return 1
                 await session.commit()
                 print(f"id:     {token.id}")

@@ -30,6 +30,8 @@ IMPLEMENTED: frozenset[Operation] = frozenset(
         ("POST", "/reports"),
         ("GET", "/stations"),
         ("GET", "/stations/{station_id}"),
+        ("PUT", "/stations/{station_id}"),
+        ("PATCH", "/stations/{station_id}"),
         ("DELETE", "/stations/{station_id}"),
         ("GET", "/stations/{station_id}/stats/detections/timeline"),
         ("GET", "/alerts"),

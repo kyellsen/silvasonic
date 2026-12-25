@@ -58,7 +58,7 @@ const healthyMicrophones: Schemas["Microphone"][] = recorded.microphones.items.m
 );
 
 /** The recorded station, reporting 40 s ago with every microphone recording. */
-export const healthy: FleetSchemas["FleetStation"] = {
+export const healthy = {
   id: recorded.station.id,
   name: recorded.station.name,
   state: "ok",
@@ -88,13 +88,13 @@ export const healthy: FleetSchemas["FleetStation"] = {
     alerts: [],
     dropped_count: 0,
   },
-};
+} satisfies FleetSchemas["FleetStation"];
 
 const silentAt = before(3 * 3600);
 const silentId = "01a24760-5b2e-7c41-9e0a-3f6d2c8b1a07";
 
 /** A station whose last report, three hours ago, said its microphone recorded. */
-export const silent: FleetSchemas["FleetStation"] = {
+export const silent = {
   id: silentId,
   name: "Teich Süd",
   state: "silent",
@@ -131,7 +131,7 @@ export const silent: FleetSchemas["FleetStation"] = {
     alerts: [],
     dropped_count: 0,
   },
-};
+} satisfies FleetSchemas["FleetStation"];
 
 /** The one active alert: the silent station. */
 export const silentAlert: FleetSchemas["FleetAlert"] = {
@@ -175,7 +175,7 @@ const degradedId = "01a24770-6c3f-7d52-8f1b-4a7e3d9c2b21";
 const degradedAt = before(90);
 
 /** A degraded station whose last report carried dropped reports and an explicit software version. */
-export const degraded: FleetSchemas["FleetStation"] = {
+export const degraded = {
   id: degradedId,
   name: "Wiese West",
   state: "degraded",
@@ -217,7 +217,7 @@ export const degraded: FleetSchemas["FleetStation"] = {
     alerts: [],
     dropped_count: 3,
   },
-};
+} satisfies FleetSchemas["FleetStation"];
 
 /** Resolved silence alert: station reported again with 3 dropped reports. */
 export const resolvedSilentAlert: FleetSchemas["FleetAlert"] = {

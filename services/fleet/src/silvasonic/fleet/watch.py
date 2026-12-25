@@ -46,6 +46,7 @@ from silvasonic.fleet import models
 from silvasonic.fleet.alerting import MAX_STATION_ALERTS_PER_HOUR, judge
 from silvasonic.fleet.deps import Clock
 from silvasonic.fleet.judgement import SilenceRule
+from silvasonic.fleet.lifecycle import Lifecycle
 from silvasonic.fleet.listening import Listening
 from silvasonic.fleet.messages import Language, Message, Notice, message_for
 from silvasonic.fleet.notify import ChannelsRestingError, Notifier, NotifyError
@@ -136,6 +137,8 @@ async def due_messages(
             .where(
                 models.Alert.resolved_at.is_(None),
                 models.Alert.raise_notified_at.is_(None),
+                not_(models.Alert.suppress_push),
+                models.Station.lifecycle == Lifecycle.REPORTING.value,
             )
             .order_by(models.Alert.raised_at, models.Alert.id)
         )
@@ -148,6 +151,8 @@ async def due_messages(
                 models.Alert.resolved_at.is_not(None),
                 models.Alert.resolve_notified_at.is_(None),
                 not_(models.Alert.push_held),
+                not_(models.Alert.suppress_push),
+                models.Station.lifecycle == Lifecycle.REPORTING.value,
             )
             .order_by(models.Alert.raised_at, models.Alert.id)
         )

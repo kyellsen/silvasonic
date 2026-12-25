@@ -22,6 +22,8 @@ from ._support import CONSOLE, PREFIX, Contract, FakeClock, Fleet, bearer, build
 #: Every operation of the admin listener that changes something.  ``{station}``
 #: and ``{token}`` are replaced by ids that exist; the alert id is any.
 WRITES = [
+    ("PUT", "/stations/{station}", {"name": "Bench One", "group": "north"}),
+    ("PATCH", "/stations/{station}", {"lifecycle": "retired"}),
     ("DELETE", "/stations/{station}", None),
     ("POST", "/alerts/0192f0a4-0000-7000-8000-000000000000/acknowledge", None),
     ("POST", "/station-tokens", {"name": "Garten Süd"}),

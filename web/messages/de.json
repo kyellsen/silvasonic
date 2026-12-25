@@ -1109,6 +1109,7 @@
   "station_state_degraded": "Eingeschränkt",
   "station_state_error": "Störung",
   "station_state_ok": "In Ordnung",
+  "station_state_pending": "Ausstehend",
   "station_state_silent": "Ohne Kontakt",
   "station_tab_diagnostics": "Diagnose",
   "station_tab_microphones": "Mikrofone",

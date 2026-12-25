@@ -10,12 +10,12 @@ import uuid
 from fastapi import APIRouter, Response
 from silvasonic.apikit.pagination import SortOrder, fetch_page
 from silvasonic.apikit.params import DEFAULT_LIMIT, Cursor, Limit
-from silvasonic.apikit.problems import not_found
+from silvasonic.apikit.problems import ApiError, not_found
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.fleet import StationToken, StationTokenCreate, StationTokenCreated
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import Now, Session, WriteSession
-from silvasonic.fleet.tokens import create_token, revoke_token
+from silvasonic.fleet.tokens import RetiredStationError, create_token, revoke_token
 from sqlalchemy import collate, select
 
 router = APIRouter(tags=["Station Tokens"])
@@ -64,6 +64,12 @@ async def create_station_token(
         token, secret = await create_token(session, body.name, now=now, station_id=body.station_id)
     except LookupError:
         raise not_found("station", body.station_id) from None
+    except RetiredStationError:
+        raise ApiError(
+            409,
+            "station_retired",
+            "A retired station cannot receive a new token.",
+        ) from None
     await session.commit()
     return StationTokenCreated(**token_of(token).model_dump(), token=secret)
 
