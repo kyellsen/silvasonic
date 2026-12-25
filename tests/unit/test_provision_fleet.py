@@ -36,7 +36,7 @@ def real_fleet_client(tmp_path: Path) -> Iterator[TestClient]:
     app = create_app(settings, engine=engine, reader=reader)
     with TestClient(
         app,
-        base_url="http://fleet-admin.example.invalid",
+        base_url="https://fleet-admin.example.invalid",
         follow_redirects=False,
     ) as tc:
         yield tc
@@ -71,7 +71,7 @@ class TestFleetAdminClientRealApp:
         caplog.set_level(logging.DEBUG)
         redactor = SecretRedactor()
         client = fleet_client.FleetAdminClient(
-            "http://fleet-admin.example.invalid",
+            "https://fleet-admin.example.invalid",
             redactor=redactor,
             transport=_asgi_transport(real_fleet_client),
         )
@@ -121,7 +121,7 @@ class TestFleetAdminClientRealApp:
         from _provision import fleet_client
 
         client = fleet_client.FleetAdminClient(
-            "http://fleet-admin.example.invalid",
+            "https://fleet-admin.example.invalid",
             transport=_asgi_transport(real_fleet_client),
         )
         sid_a = str(uuid.uuid4())
@@ -139,7 +139,7 @@ class TestFleetAdminClientRealApp:
         from _provision import fleet_client
 
         client = fleet_client.FleetAdminClient(
-            "http://fleet-admin.example.invalid",
+            "https://fleet-admin.example.invalid",
             transport=_asgi_transport(real_fleet_client),
         )
         sid1 = str(uuid.uuid4())
@@ -177,7 +177,7 @@ class TestFleetAdminClientRealApp:
             return base_transport(method, url, headers, body, timeout_s)
 
         client = fleet_client.FleetAdminClient(
-            "http://fleet-admin.example.invalid",
+            "https://fleet-admin.example.invalid",
             transport=_spy_transport,
         )
         sid = str(uuid.uuid4())

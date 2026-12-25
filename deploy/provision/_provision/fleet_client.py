@@ -11,6 +11,7 @@ registration conflicts (``409``) from unreachable or legacy servers
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 import ssl
@@ -81,6 +82,17 @@ class MintedToken:
         )
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    """Return True iff *hostname* is ``localhost`` or an IPv4/IPv6 loopback address."""
+    host = hostname.strip().lower().rstrip(".")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def resolve_fleet_admin_url(
     cli_url: str | None = None,
     *,
@@ -100,8 +112,16 @@ def resolve_fleet_admin_url(
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         raise FleetError("fleet administration URL must not contain whitespace or control chars")
     parts = urllib.parse.urlsplit(cleaned)
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
-        raise FleetError("fleet administration URL must use http:// or https:// with a valid host")
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"} or not parts.hostname:
+        raise FleetError(
+            "fleet administration URL must use https:// (or http:// for a loopback host)"
+        )
+    if scheme == "http" and not _is_loopback_host(parts.hostname):
+        raise FleetError(
+            f"fleet administration URL must use https:// for non-loopback host "
+            f"{parts.hostname!r} (http:// is accepted only for loopback hosts)"
+        )
     if parts.username is not None or parts.password is not None:
         raise FleetError("fleet administration URL must not embed credentials")
     if parts.query or parts.fragment:
