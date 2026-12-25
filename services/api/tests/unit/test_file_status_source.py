@@ -133,6 +133,45 @@ class TestFileStatusSource:
         source = _source(tmp_path, _Clock(50.0), _Clock(1_000.0))
         assert set((await source.read()).by_instance) == {"api"}
 
+    async def test_higher_contract_version_is_refused_and_logged(self, tmp_path: Path) -> None:
+        """A status file or Redis heartbeat with ``contract_version > 1`` is refused and logged."""
+        import json
+
+        from silvasonic.api.heartbeats import parse_heartbeats
+        from structlog.testing import capture_logs
+
+        v2_same_shape = json.loads(_beat("processor", "processor").model_dump_json())
+        v2_same_shape["contract_version"] = 2
+        v2_new_shape = {"contract_version": 2, "service": "api", "instance_id": "api"}
+
+        _write(tmp_path, "processor", json.dumps(v2_same_shape))
+        _write(tmp_path, "api", json.dumps(v2_new_shape))
+        _write(tmp_path, "ok-mic", _beat("recorder", "ok-mic").model_dump_json())
+        source = _source(tmp_path, _Clock(50.0), _Clock(1_000.0))
+
+        with capture_logs() as file_logs:
+            result = await source.read()
+
+        assert set(result.by_instance) == {"ok-mic"}
+        refused = [
+            entry
+            for entry in file_logs
+            if entry["event"] == "api.heartbeat_unsupported_version"
+        ]
+        assert len(refused) == 2
+        assert {entry["contract_version"] for entry in refused} == {2}
+
+        with capture_logs() as redis_logs:
+            parsed = parse_heartbeats([json.dumps(v2_same_shape), json.dumps(v2_new_shape)])
+
+        assert parsed == {}
+        redis_refused = [
+            entry
+            for entry in redis_logs
+            if entry["event"] == "api.heartbeat_unsupported_version"
+        ]
+        assert len(redis_refused) == 2
+
     async def test_missing_directory_is_unavailable_then_recovers(self, tmp_path: Path) -> None:
         """No directory: nothing is known, which is not "nothing reports"."""
         runtime = tmp_path / "rt"
