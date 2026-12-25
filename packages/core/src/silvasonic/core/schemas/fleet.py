@@ -28,6 +28,17 @@ FLEET_API_VERSION = "1.0.0-draft.1"
 #: The fleet server accepts the current version and the previous version (N and N-1).
 FLEET_PROTOCOL_VERSION = 1
 
+
+def supported_fleet_protocol_versions(
+    current: int = FLEET_PROTOCOL_VERSION,
+) -> frozenset[int]:
+    """Major ``protocol_version`` values accepted by a fleet server at version ``current``.
+
+    Per ADR-0042 / ``fleet-report`` contract, the server accepts both ``N`` and
+    ``N - 1`` (where positive) so stations and servers upgrade independently.
+    """
+    return frozenset(version for version in (current, current - 1) if version >= 1)
+
 #: What every station token starts with; ``sst_`` is a station's own API
 #: token (ADR-0034), ``sft_`` lets a station report to a fleet server.
 STATION_TOKEN_PREFIX = "sft_"

@@ -57,7 +57,9 @@ from silvasonic.core.schemas.status import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
     HEARTBEAT_TTL_MIN_S,
     HEARTBEAT_TTL_MULTIPLIER,
+    SERVICE_STATUS_SUPPORTED_MAJOR,
     HeartbeatPayload,
+    unsupported_status_contract_version,
 )
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -297,10 +299,22 @@ class StatusFilesMonitor:
         fresh_count = 0
         problems: list[str] = []
         for sf in sorted(files, key=lambda item: item.instance):
+            unsupported = unsupported_status_contract_version(sf.document)
+            if unsupported is not None:
+                problems.append(
+                    f"{sf.instance}: unsupported contract_version {unsupported}"
+                )
+                continue
             try:
                 beat = HeartbeatPayload.model_validate_json(sf.document)
             except ValidationError, UnicodeDecodeError:
                 problems.append(f"{sf.instance}: malformed")
+                continue
+
+            if beat.contract_version > SERVICE_STATUS_SUPPORTED_MAJOR:
+                problems.append(
+                    f"{sf.instance}: unsupported contract_version {beat.contract_version}"
+                )
                 continue
 
             if beat.instance_id != sf.instance:

@@ -1,6 +1,6 @@
 # Contract: `fleet-report`
 
-> **Status:** Normative (**AS-IS** wire payload & OpenAPI contract; **`protocol_version` TO-BE** in `fleet-agent` and `fleet` services) · **Version:** `1.1.0`
+> **Status:** Normative (**AS-IS** wire payload, OpenAPI contract, and `protocol_version` `N` / `N - 1` check in `fleet`) · **Version:** `1.1.0`
 > **Source Model:** `silvasonic.core.schemas.fleet.StationReport`
 > **JSON Schema:** [`contracts/fleet-report/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/fleet-report/schema.json)
 > **HTTP Contract:** [`docs/api/fleet-openapi.yaml`](../../api/fleet-openapi.yaml) · **Authority:** [ADR-0047](../../adr/0047-fleet-stage-1-status-reports.md), [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-8)

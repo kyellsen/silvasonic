@@ -32,7 +32,11 @@ import structlog
 from pydantic import ValidationError
 from redis.asyncio import Redis
 from silvasonic.core.runtime_status import Freshness, read_status_files
-from silvasonic.core.schemas.status import HeartbeatPayload
+from silvasonic.core.schemas.status import (
+    SERVICE_STATUS_SUPPORTED_MAJOR,
+    HeartbeatPayload,
+    unsupported_status_contract_version,
+)
 
 logger = structlog.get_logger()
 
@@ -96,10 +100,27 @@ def parse_heartbeats(
     for document in raw:
         if document is None:  # expired between listing and reading
             continue
+        unsupported = unsupported_status_contract_version(document)
+        if unsupported is not None:
+            logger.warning(
+                "api.heartbeat_unsupported_version",
+                contract_version=unsupported,
+                supported_major=SERVICE_STATUS_SUPPORTED_MAJOR,
+            )
+            continue
         try:
             beat = HeartbeatPayload.model_validate_json(document)
         except ValidationError as exc:
             logger.debug("api.heartbeat_unreadable", error=str(exc))
+            continue
+        if beat.contract_version > SERVICE_STATUS_SUPPORTED_MAJOR:
+            logger.warning(
+                "api.heartbeat_unsupported_version",
+                instance=beat.instance_id,
+                service=beat.service,
+                contract_version=beat.contract_version,
+                supported_major=SERVICE_STATUS_SUPPORTED_MAJOR,
+            )
             continue
         if beat.service in ignore_services:
             continue
@@ -209,10 +230,28 @@ class FileStatusSource:
         ages = self._freshness.ages(files)
         by_instance: dict[str, HeartbeatPayload] = {}
         for status in files:
+            unsupported = unsupported_status_contract_version(status.document)
+            if unsupported is not None:
+                logger.warning(
+                    "api.heartbeat_unsupported_version",
+                    instance=status.instance,
+                    contract_version=unsupported,
+                    supported_major=SERVICE_STATUS_SUPPORTED_MAJOR,
+                )
+                continue
             try:
                 beat = HeartbeatPayload.model_validate_json(status.document)
             except ValidationError as exc:
                 logger.debug("api.heartbeat_unreadable", instance=status.instance, error=str(exc))
+                continue
+            if beat.contract_version > SERVICE_STATUS_SUPPORTED_MAJOR:
+                logger.warning(
+                    "api.heartbeat_unsupported_version",
+                    instance=status.instance,
+                    service=beat.service,
+                    contract_version=beat.contract_version,
+                    supported_major=SERVICE_STATUS_SUPPORTED_MAJOR,
+                )
                 continue
             if beat.instance_id != status.instance:
                 logger.debug(

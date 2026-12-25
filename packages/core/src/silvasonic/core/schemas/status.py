@@ -7,9 +7,13 @@ One schema for every writer and reader, written atomically to
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
+
+#: Highest ``service-status`` contract major version supported by this release (ADR-0042, B-2).
+SERVICE_STATUS_SUPPORTED_MAJOR: int = 1
 
 #: Seconds between two heartbeats unless a service is told otherwise.
 DEFAULT_HEARTBEAT_INTERVAL_S: float = 10.0
@@ -181,3 +185,26 @@ class HeartbeatPayload(BaseModel):
         """Seconds without a change after which this status counts as gone."""
         interval = self.interval_s or DEFAULT_HEARTBEAT_INTERVAL_S
         return max(HEARTBEAT_TTL_MIN_S, interval * HEARTBEAT_TTL_MULTIPLIER)
+
+
+def unsupported_status_contract_version(
+    document: str | bytes,
+    *,
+    max_major: int = SERVICE_STATUS_SUPPORTED_MAJOR,
+) -> int | None:
+    """Return the document's ``contract_version`` if it exceeds ``max_major``, else ``None``.
+
+    Inspects raw JSON before full Pydantic validation so a status document from a
+    future major version with breaking fields is still recognised and refused for
+    its version (ADR-0042, B-2).
+    """
+    try:
+        parsed = json.loads(document)
+    except ValueError, TypeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    version = parsed.get("contract_version")
+    if isinstance(version, int) and not isinstance(version, bool) and version > max_major:
+        return version
+    return None
