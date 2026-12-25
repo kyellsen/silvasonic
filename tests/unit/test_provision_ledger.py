@@ -870,3 +870,44 @@ except ledger.LedgerError as exc:
         assert "host" in msg
         assert "substring" in msg or "registered secret" in msg
         assert "cause" in msg or "overlap" in msg or "matches" in msg
+
+    def test_r6_every_interrupted_medium_is_named_in_reservation(self, tmp_path: Path) -> None:
+        """R6 (L3): reservation names every distinct non-refused interrupted medium serial."""
+        from _provision import ledger
+
+        lp = tmp_path / "r6_multi.ledger.jsonl"
+        sid = ledger.generate_uuid7()
+        for serial in ("CARD-A", "CARD-B", "CARD-A"):
+            ledger.record_write_started(
+                lp,
+                batch_id="b",
+                station_id=sid,
+                name="S",
+                host="s",
+                bundle_release="1",
+                bundle_sha256="0" * 64,
+                medium=ledger.MediumRecord(serial=serial),
+            )
+        refused_ev = ledger.record_write_started(
+            lp,
+            batch_id="b",
+            station_id=sid,
+            name="S",
+            host="s",
+            bundle_release="1",
+            bundle_sha256="0" * 64,
+            medium=ledger.MediumRecord(serial="CARD-REFUSED"),
+        )
+        ledger.mark_started_refused(lp, "S", refused_ev.timestamp, attempt_id=refused_ev.attempt_id)
+
+        r_auto = ledger.reserve_station_for_write(lp, batch_id="b", candidates=[("S", "s")])
+        assert r_auto is not None
+        assert "CARD-A" in str(r_auto) and "CARD-B" in str(r_auto), r_auto
+        assert "CARD-REFUSED" not in str(r_auto), r_auto
+        assert r_auto.prior_medium_serials == ("CARD-A", "CARD-B")
+
+        r_named = ledger.reserve_station_for_write(
+            lp, batch_id="b", candidates=[("S", "s")], station_name="S"
+        )
+        assert r_named is not None
+        assert r_named.prior_medium_serials == ("CARD-A", "CARD-B")

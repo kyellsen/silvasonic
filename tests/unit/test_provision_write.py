@@ -4164,3 +4164,215 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         claims2 = json.loads(claims2_path.read_text(encoding="utf-8")) if claims2_path.exists() else {}
         assert "Taken Name" not in claims2
         p2.unlink(missing_ok=True)
+
+    def test_r5_unmount_failure_is_refusal_revokes_token_and_not_interrupted(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R5 (L2): failed unmount before first byte is a refusal, revokes token, not interrupted."""
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Busy Umount",)
+        )
+        p = _make_sparse_disk(tmp_path / "a.raw")
+        m = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=("/run/media/op/CARD",),
+            is_swap=False,
+        )
+        d = _disk_info_for_sparse(p, serial="CARD-A", children=(m,))
+        before = _sparse_disk_fingerprint(p)
+        real_tr = _asgi_transport(real_fleet_client)
+
+        def _um_fail(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(cmd, 32, b"", b"target is busy")
+
+        def _child_for(disk_obj: Any, **kw: Any) -> Any:
+            def _c(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+                return writer_child.execute_write_plan(
+                    writer_child.load_write_plan(plan_path),
+                    facts_reader=lambda: [disk_obj],
+                    _allow_sparse_file_for_tests=True,
+                    **kw,
+                )
+
+            return _c
+
+        base: dict[str, Any] = dict(
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=real_tr,
+            confirm_fn=lambda _p: "y",
+            _allow_sparse_file_for_tests=True,
+        )
+        with pytest.raises(disks.DiskRefusalError):
+            writer.write_station(
+                batch,
+                device=p,
+                facts_reader=lambda: [d],
+                child_runner=_child_for(d, unmount_runner=_um_fail),
+                **base,
+            )
+        assert _sparse_disk_fingerprint(p) == before
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+
+        p2 = _make_sparse_disk(tmp_path / "b.raw")
+        d2 = _disk_info_for_sparse(p2, serial="CARD-B")
+        msgs: list[str] = []
+        res = writer.write_station(
+            batch,
+            device=p2,
+            facts_reader=lambda: [d2],
+            child_runner=_child_for(d2),
+            progress_fn=msgs.append,
+            **base,
+        )
+        assert res.token_status == "minted"
+        assert not any("CARD-A" in msg for msg in msgs), msgs
+        p.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    def test_r5_write_protected_card_is_refusal_revokes_token_and_not_interrupted(
+        self, tmp_path: Path, real_fleet_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R5 (L2): write-protected card (EROFS) is a refusal, revokes token, not interrupted."""
+        import errno
+
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("RO Card",)
+        )
+        p = _make_sparse_disk(tmp_path / "ro.raw")
+        d = _disk_info_for_sparse(p, serial="CARD-RO")
+        before = _sparse_disk_fingerprint(p)
+        real_tr = _asgi_transport(real_fleet_client)
+
+        orig_open = os.open
+
+        def _erofs_on_rw(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if os.fspath(path) == str(p.resolve()) and (flags & os.O_RDWR):
+                raise OSError(errno.EROFS, "Read-only file system")
+            return orig_open(path, flags, *args, **kwargs)
+
+        def _child_for(disk_obj: Any) -> Any:
+            def _c(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+                return writer_child.execute_write_plan(
+                    writer_child.load_write_plan(plan_path),
+                    facts_reader=lambda: [disk_obj],
+                    _allow_sparse_file_for_tests=True,
+                )
+
+            return _c
+
+        base: dict[str, Any] = dict(
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=real_tr,
+            confirm_fn=lambda _p: "y",
+            _allow_sparse_file_for_tests=True,
+        )
+        monkeypatch.setattr(os, "open", _erofs_on_rw)
+        with pytest.raises(disks.DiskRefusalError):
+            writer.write_station(
+                batch,
+                device=p,
+                facts_reader=lambda: [d],
+                child_runner=_child_for(d),
+                **base,
+            )
+        monkeypatch.setattr(os, "open", orig_open)
+
+        assert _sparse_disk_fingerprint(p) == before
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+
+        p2 = _make_sparse_disk(tmp_path / "rw.raw")
+        d2 = _disk_info_for_sparse(p2, serial="CARD-RW")
+        msgs: list[str] = []
+        res = writer.write_station(
+            batch,
+            device=p2,
+            facts_reader=lambda: [d2],
+            child_runner=_child_for(d2),
+            progress_fn=msgs.append,
+            **base,
+        )
+        assert res.token_status == "minted"
+        assert not any("CARD-RO" in msg for msg in msgs), msgs
+        p.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    def test_r6_warning_names_every_distinct_interrupted_medium(self, tmp_path: Path) -> None:
+        """R6 (L3): after several interrupted media, write warns about every distinct one."""
+        from _provision import ledger, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Multi Warn",), with_fleet=False
+        )
+        lp = ledger.ledger_path_for_batch(batch)
+        sid = ledger.generate_uuid7()
+        for serial in ("CARD-A", "CARD-B"):
+            ledger.record_write_started(
+                lp,
+                batch_id="bench-2027",
+                station_id=sid,
+                name="Multi Warn",
+                host="silvasonic-multi-warn",
+                bundle_release=built.release,
+                bundle_sha256=built.bundle_sha256,
+                medium=ledger.MediumRecord(serial=serial),
+            )
+        refused_ev = ledger.record_write_started(
+            lp,
+            batch_id="bench-2027",
+            station_id=sid,
+            name="Multi Warn",
+            host="silvasonic-multi-warn",
+            bundle_release=built.release,
+            bundle_sha256=built.bundle_sha256,
+            medium=ledger.MediumRecord(serial="CARD-REFUSED"),
+        )
+        ledger.mark_started_refused(
+            lp, "Multi Warn", refused_ev.timestamp, attempt_id=refused_ev.attempt_id
+        )
+
+        p3 = _make_sparse_disk(tmp_path / "c.raw")
+        d3 = _disk_info_for_sparse(p3, serial="CARD-C")
+        prompts: list[str] = []
+        msgs: list[str] = []
+
+        def _confirm(text: str) -> str:
+            prompts.append(text)
+            return "y"
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d3],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        writer.write_station(
+            batch,
+            device=p3,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            facts_reader=lambda: [d3],
+            confirm_fn=_confirm,
+            child_runner=_child,
+            progress_fn=msgs.append,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert any("CARD-A" in m and "CARD-B" in m for m in msgs), msgs
+        assert "CARD-A" in prompts[0] and "CARD-B" in prompts[0], prompts[0]
+        assert "CARD-REFUSED" not in prompts[0]
+        assert not any("CARD-REFUSED" in m for m in msgs)
+        p3.unlink(missing_ok=True)
