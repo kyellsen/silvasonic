@@ -121,6 +121,16 @@ class TestLedgerAppendAndDurability:
         with pytest.raises(SecretLeakError):
             ledger.append_event(lp, bad_hash)
 
+        # L1 (B3): a registered arbitrary secret (e.g. Wi-Fi PSK with no pattern) must be refused.
+        from _provision.secrets import SecretRedactor
+
+        redactor = SecretRedactor()
+        registered_psk = "PlaintextWifiKeyWithNoPattern987"
+        redactor.register(registered_psk)
+        bad_registered = _sample_event(name=f"Site {registered_psk}")
+        with pytest.raises(SecretLeakError):
+            ledger.append_event(lp, bad_registered, redactor=redactor)
+
         assert not lp.exists() or lp.read_text(encoding="utf-8") == ""
 
     def test_ledger_accepts_real_fleet_token_prefixes_with_dash_and_underscore(
@@ -197,6 +207,24 @@ class TestLedgerTornLastLine:
 
         # File bytes were not silently truncated or overwritten.
         assert lp.read_bytes() == valid_bytes + torn_tail
+
+    def test_complete_last_line_with_unknown_event_raises_corruption_not_torn(
+        self, tmp_path: Path
+    ) -> None:
+        """L7: a complete JSON last line with an unknown event kind is schema corruption, not torn."""
+        from _provision import ledger
+
+        lp = tmp_path / "future.ledger.jsonl"
+        ev1 = _sample_event(event="written", name="Alpha", host="silvasonic-alpha")
+        ledger.append_event(lp, ev1)
+        valid_bytes = lp.read_bytes()
+        # Append a syntactically valid, newline-terminated JSON line with an unknown event kind.
+        lp.write_bytes(valid_bytes + valid_bytes.replace(b'"written"', b'"archived"'))
+
+        with pytest.raises(ledger.LedgerCorruptionError) as exc_info:
+            ledger.read_ledger(lp)
+        assert not isinstance(exc_info.value, ledger.TornLedgerError)
+        assert exc_info.value.line_number == 2
 
     def test_check_cli_reports_torn_ledger_and_already_written_station(
         self, tmp_path: Path
@@ -597,3 +625,103 @@ except ledger.LedgerError as exc:
             if res["ok"]:
                 rep_winners.append(res["station_id"])
         assert rep_winners == [station_id]
+
+    def test_replaced_station_requires_replace_flag_and_retired_is_always_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """M1 & L1 (B22): 'replaced' needs replace=True; 'retired' is refused even with replace."""
+        from _provision import ledger
+
+        lp = tmp_path / "lifecycle.ledger.jsonl"
+        sid = str(uuid.uuid4())
+        for kind in ("started", "written", "replaced"):
+            ledger.append_event(lp, _sample_event(event=kind, station_id=sid, name="One", host="h-one"))
+
+        # M1: plain claim after 'replaced' must be refused without replace=True.
+        with pytest.raises(ledger.LedgerError, match="replace"):
+            ledger.claim_station_for_retry_or_replace(
+                lp,
+                batch_id="spring-2027",
+                name="One",
+                host="h-one",
+                bundle_release="0.14.0+12345678",
+                bundle_sha256="a" * 64,
+            )
+
+        # Explicit replace=True after 'replaced' succeeds and keeps station_id.
+        ev_rep = ledger.claim_station_for_retry_or_replace(
+            lp,
+            batch_id="spring-2027",
+            name="One",
+            host="h-one",
+            bundle_release="0.14.0+12345678",
+            bundle_sha256="a" * 64,
+            replace=True,
+        )
+        assert ev_rep.station_id == sid
+
+        # L1 (B22): 'retired' is refused even with replace=True or retry_interrupted=True.
+        ledger.append_event(
+            lp, _sample_event(event="retired", station_id=sid, name="One", host="h-one")
+        )
+        with pytest.raises(ledger.LedgerError, match="retired"):
+            ledger.claim_station_for_retry_or_replace(
+                lp,
+                batch_id="spring-2027",
+                name="One",
+                host="h-one",
+                bundle_release="0.14.0+12345678",
+                bundle_sha256="a" * 64,
+                replace=True,
+            )
+
+    def test_claim_next_station_skips_host_already_in_ledger_under_other_name(
+        self, tmp_path: Path
+    ) -> None:
+        """L1 (B21): claim_next_station skips candidates whose host is already taken."""
+        from _provision import ledger
+
+        lp = tmp_path / "host_skip.ledger.jsonl"
+        ledger.append_event(
+            lp, _sample_event(event="written", name="OldStation", host="silvasonic-shared")
+        )
+        claimed = ledger.claim_next_station(
+            lp,
+            batch_id="spring-2027",
+            candidates=[
+                ("NewStationSameHost", "silvasonic-shared"),
+                ("FreshStation", "silvasonic-fresh"),
+            ],
+            bundle_release="0.14.0+12345678",
+            bundle_sha256="a" * 64,
+        )
+        assert claimed is not None
+        assert claimed.name == "FreshStation"
+        assert claimed.host == "silvasonic-fresh"
+
+    def test_corrupt_claims_file_fails_closed_on_retry(self, tmp_path: Path) -> None:
+        """L7: a damaged .claims.json must fail closed instead of dropping active claims."""
+        from _provision import ledger
+
+        lp = tmp_path / "corrupt_claims.ledger.jsonl"
+        first = ledger.claim_next_station(
+            lp,
+            batch_id="spring-2027",
+            candidates=[("One", "silvasonic-one")],
+            bundle_release="0.14.0+12345678",
+            bundle_sha256="a" * 64,
+        )
+        assert first is not None
+        claims_file = tmp_path / ".corrupt_claims.ledger.jsonl.claims.json"
+        claims_file.write_text("{damaged json", encoding="utf-8")
+
+        with pytest.raises(ledger.LedgerError, match="claims"):
+            ledger.claim_station_for_retry_or_replace(
+                lp,
+                batch_id="spring-2027",
+                name="One",
+                host="silvasonic-one",
+                bundle_release="0.14.0+12345678",
+                bundle_sha256="a" * 64,
+                retry_interrupted=True,
+            )
