@@ -8,6 +8,7 @@ the Station API and Gateway.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import dataclasses
 import datetime as dt
@@ -3585,3 +3586,24 @@ class TestAbp4bR3StationIdAcceptanceCheck:
             assert sorted(p.name for p in st_match.db_path.parent.iterdir()) == ["silvasonic.db"]
         finally:
             st_match.close()
+
+    def test_f1_python311_syntax_and_stdlib_only(self) -> None:
+        """Review-1 F1: accept_station.py and its child helpers parse on Python 3.11+."""
+        source = _STATION_SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(_STATION_SCRIPT), feature_version=(3, 11))
+        stdlib = sys.stdlib_module_names
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    assert top in stdlib, f"non-stdlib import {top!r}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".", 1)[0]
+                assert top in stdlib, f"non-stdlib import {top!r}"
+        mod = _load_station_module("silvasonic_accept_station_py311")
+        for helper_name in (
+            "_SQLITE_USER_VERSION_NO_SHM_HELPER",
+            "_SQLITE_STATION_ID_NO_SHM_HELPER",
+        ):
+            helper_src = getattr(mod, helper_name)
+            ast.parse(helper_src, filename=helper_name, feature_version=(3, 11))
