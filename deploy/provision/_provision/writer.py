@@ -617,13 +617,20 @@ def write_station(
                 )
                 active_fleet_client = client
                 try:
-                    client.register_station(
-                        reservation.station_id,
-                        name=station_spec.name,
-                        group=spec.group,
-                    )
-                    # Once PUT succeeds, never drop the claim's station_id on abort/crash (H1).
+                    # R3 (M3): once PUT may reach the server, preserve the station_id across
+                    # Ctrl-C, 5xx, or lost responses; only a 409 conflict on a fresh reservation
+                    # proves nothing was stored and releases the claim.
                     fleet_registered = True
+                    try:
+                        client.register_station(
+                            reservation.station_id,
+                            name=station_spec.name,
+                            group=spec.group,
+                        )
+                    except fleet_client.FleetConflictError:
+                        if not reservation.is_retry:
+                            fleet_registered = False
+                        raise
                     # Revoke every prior token by ledger id AND any server-side stray token for
                     # this station_id (e.g. from a lost POST response or pre-started kill, H1/L4).
                     server_token_ids = client.list_tokens_for_station(reservation.station_id)

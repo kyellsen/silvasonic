@@ -4120,7 +4120,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             cache_dir=cache,
             secret_command=[str(sec)],
             fleet_admin_url="https://fleet-admin.example.invalid",
-            fleet_transport=real,
+            fleet_transport=_tr_lost,
             facts_reader=lambda: [d],
             confirm_fn=lambda _p: "y",
             child_runner=_child,
@@ -4129,6 +4129,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert res.token_status == "minted"
         assert len(state["put_urls"]) == 2
         assert state["put_urls"][0] == state["put_urls"][1]
+        assert res.station_id == state["put_urls"][0].rsplit("/", 1)[-1]
         p.unlink(missing_ok=True)
 
         # Part 2: 409 conflict proves nothing was stored and releases the reservation.
