@@ -2128,3 +2128,218 @@ class TestAbp4bR5Docs:
         assert "10. `station_id`" in readme
         assert "disagree" in readme.lower() or "mismatch" in readme.lower()
         assert "--dry-run" in readme and "legacy enablement link" in readme.lower()
+
+
+# ---------------------------------------------------------------------------
+# Review-1 F2: O(1)-memory read of settings.station.id with non-empty WAL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bF2BoundedMemoryStationIdRead:
+    """Review-1 F2: reading station_id from a large WAL DB must not load the DB into RAM."""
+
+    @staticmethod
+    def _build_large_wal_db(
+        staging: Path, target_dir: Path, station_id: str, *, bulk_mib: int = 100
+    ) -> Path:
+        staging.mkdir(parents=True, exist_ok=True)
+        src_db = staging / "silvasonic.db"
+        con = sqlite3.connect(src_db)
+        con.execute("PRAGMA page_size = 4096")
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("CREATE TABLE bulk (id INTEGER PRIMARY KEY, pad BLOB)")
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.executemany(
+            "INSERT INTO bulk(pad) VALUES (zeroblob(?))",
+            [(1024 * 1024,) for _ in range(bulk_mib)],
+        )
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("PRAGMA wal_autocheckpoint = 0")
+
+        reader = sqlite3.connect(src_db)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM settings").fetchall()
+
+        con.execute(
+            "INSERT INTO settings(section, value) VALUES (?, ?)",
+            ("station", json.dumps({"id": station_id, "name": "Large WAL Station"})),
+        )
+        con.commit()
+
+        src_wal = staging / "silvasonic.db-wal"
+        assert src_db.stat().st_size >= bulk_mib * 1024 * 1024
+        assert src_wal.is_file() and src_wal.stat().st_size > 0
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dst_db = target_dir / "silvasonic.db"
+        dst_wal = target_dir / "silvasonic.db-wal"
+        os.link(src_db, dst_db)
+        os.link(src_wal, dst_wal)
+        reader.close()
+        con.close()
+        assert sorted(p.name for p in target_dir.iterdir()) == [
+            "silvasonic.db",
+            "silvasonic.db-wal",
+        ]
+        return dst_db
+
+    @staticmethod
+    def _measure_child_rss_kib(
+        code: str, argv: list[str], *, stdin_text: str = ""
+    ) -> tuple[int, str, str, int]:
+        wrapper = (
+            "import json, resource, subprocess, sys\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "proc = subprocess.run(\n"
+            "    [sys.executable, '-I', '-B', '-c', payload['code'], *payload['argv']],\n"
+            "    input=payload['stdin'], capture_output=True, text=True, check=False,\n"
+            ")\n"
+            "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+            "print(json.dumps({\n"
+            "    'rc': proc.returncode,\n"
+            "    'stdout': proc.stdout,\n"
+            "    'stderr': proc.stderr,\n"
+            "    'rss_kib': rss,\n"
+            "}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", wrapper],
+            input=json.dumps({"code": code, "argv": argv, "stdin": stdin_text}),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        return int(res["rc"]), str(res["stdout"]), str(res["stderr"]), int(res["rss_kib"])
+
+    def test_f2_large_wal_db_peak_rss_stays_far_below_db_size(self, tmp_path: Path) -> None:
+        expected_id = "01949999-aaaa-7bbb-8ccc-1234567890ab"
+        db_dir = tmp_path / "db"
+        db_path = self._build_large_wal_db(tmp_path / "stage", db_dir, expected_id, bulk_mib=100)
+        limit_kib = 96 * 1024  # Strictly below the 100 MiB DB file size.
+
+        inst = _load_install()
+        rc_i, out_i, err_i, rss_i = self._measure_child_rss_kib(
+            inst._READ_DB_STATION_ID_HELPER, [str(db_path)]
+        )
+        assert rc_i == 0, err_i
+        assert json.loads(out_i) == {"status": "found", "station_id": expected_id}
+        assert rss_i < limit_kib, (
+            f"install.py helper peak RSS {rss_i / 1024:.1f} MiB exceeded 96 MiB on 100 MiB DB"
+        )
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+
+        accept_spec = importlib.util.spec_from_file_location(
+            "silvasonic_accept_f2_test", _NATIVE_DIR / "accept_station.py"
+        )
+        assert accept_spec is not None and accept_spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(accept_spec)
+        sys.modules[accept_spec.name] = accept_mod
+        accept_spec.loader.exec_module(accept_mod)
+
+        # (a) accept_station.py child helper (runuser path)
+        rc_a, out_a, err_a, rss_a = self._measure_child_rss_kib(
+            accept_mod._SQLITE_STATION_ID_NO_SHM_HELPER,
+            [],
+            stdin_text=json.dumps({"db_path": str(db_path)}),
+        )
+        assert rc_a == 0, err_a
+        assert json.loads(out_a) == {"status": "found", "station_id": expected_id}
+        assert rss_a < limit_kib, (
+            f"accept_station helper peak RSS {rss_a / 1024:.1f} MiB exceeded 96 MiB on 100 MiB DB"
+        )
+
+        # (b) accept_station.py direct in-process path (same-UID path)
+        inproc_code = (
+            "import importlib.util, json, pathlib, sys\n"
+            "spec = importlib.util.spec_from_file_location('acc', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "sid, _, err = mod._read_sqlite_station_id_ro(pathlib.Path(sys.argv[2]))\n"
+            "print(json.dumps({'sid': sid, 'err': err}))\n"
+        )
+        rc_p, out_p, err_p, rss_p = self._measure_child_rss_kib(
+            inproc_code, [str(_NATIVE_DIR / "accept_station.py"), str(db_path)]
+        )
+        assert rc_p == 0, err_p
+        assert json.loads(out_p) == {"sid": expected_id, "err": None}
+        assert rss_p < limit_kib, (
+            f"accept_station.py in-process peak RSS {rss_p / 1024:.1f} MiB exceeded 96 MiB"
+        )
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+
+    def test_f2_wal_reader_handles_overflow_pages_multipage_btree_and_uncommitted_frames(
+        self, tmp_path: Path
+    ) -> None:
+        """B-tree WAL overlay handles overflow pages, interior pages, updates, and rollbacks."""
+        old_id = "01941111-1111-7111-8111-111111111111"
+        committed_id = "01942222-2222-7222-8222-222222222222"
+        uncommitted_id = "01943333-3333-7333-8333-333333333333"
+        stage = tmp_path / "stage-btree"
+        stage.mkdir()
+        src_db = stage / "silvasonic.db"
+
+        con = sqlite3.connect(src_db)
+        con.execute("PRAGMA page_size = 4096")
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        # Enough rows to force interior B-tree pages (0x05) + multiple leaf pages (0x0d).
+        for idx in range(40):
+            con.execute(
+                "INSERT INTO settings(section, value) VALUES (?, ?)",
+                (f"sec_{idx:03d}", json.dumps({"pad": "x" * 600, "idx": idx})),
+            )
+        con.execute(
+            "INSERT INTO settings(section, value) VALUES ('station', ?)",
+            (json.dumps({"id": old_id, "pad": "y" * 10000}),),
+        )
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("PRAGMA wal_autocheckpoint = 0")
+
+        reader = sqlite3.connect(src_db)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM settings").fetchall()
+
+        # Update station with a >10 KiB payload (overflow pages) in committed WAL frames.
+        con.execute(
+            "UPDATE settings SET value = ? WHERE section = 'station'",
+            (json.dumps({"id": committed_id, "notes": "z" * 12000}),),
+        )
+        con.commit()
+
+        # Start an uncommitted transaction in WAL so trailing uncommitted frames exist.
+        con.execute("BEGIN IMMEDIATE")
+        con.execute(
+            "UPDATE settings SET value = ? WHERE section = 'station'",
+            (json.dumps({"id": uncommitted_id, "notes": "w" * 12000}),),
+        )
+        # Flush uncommitted frames without committing (or keep open while copying).
+        db_dir = tmp_path / "db-btree"
+        db_dir.mkdir()
+        dst_db = db_dir / "silvasonic.db"
+        dst_wal = db_dir / "silvasonic.db-wal"
+        dst_db.write_bytes(src_db.read_bytes())
+        dst_wal.write_bytes((stage / "silvasonic.db-wal").read_bytes())
+        con.rollback()
+        reader.close()
+        con.close()
+
+        inst = _load_install()
+        assert inst._read_db_station_id(dst_db) == committed_id
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+
+        accept_spec = importlib.util.spec_from_file_location(
+            "silvasonic_accept_f2_btree", _NATIVE_DIR / "accept_station.py"
+        )
+        assert accept_spec is not None and accept_spec.loader is not None
+        accept_mod = importlib.util.module_from_spec(accept_spec)
+        sys.modules[accept_spec.name] = accept_mod
+        accept_spec.loader.exec_module(accept_mod)
+        sid, _, err = accept_mod._read_sqlite_station_id_ro(dst_db)
+        assert err is None
+        assert sid == committed_id
+        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
