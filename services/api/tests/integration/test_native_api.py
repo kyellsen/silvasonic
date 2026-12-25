@@ -211,7 +211,8 @@ while True:
 
                 async with app.router.lifespan_context(app):
                     ready_msgs = await _wait_for_datagram_async(notify_sock, b"READY=1")
-                    assert ready_msgs == [b"READY=1"]
+                    # The watchdog task runs during the startup: a slow host pings first.
+                    assert set(ready_msgs[:-1]) <= {b"WATCHDOG=1"}, ready_msgs
                     await _wait_for_datagram_async(notify_sock, b"WATCHDOG=1")
                     assert (runtime_dir / "api" / "status.json").is_file()
 
