@@ -3,8 +3,9 @@
 Writes a blank 64 GB sparse disk image through the real ``deploy/provision``
 writer using the rehearsal slot bundle, injects only the VM guest harness
 drop-in needed by the x86_64/arm64 QEMU rig, boots the written disk in
-``SlotRehearsalVm``, and proves that the freshly written medium boots slot A,
-passes first-boot recording, and records audio segments.
+``SlotRehearsalVm``, and proves that the freshly written medium passes its first
+boot on slot A, confirms slot B in one trial (ADR-0057 §2.6), records audio
+segments, and lets the operator of the batch file in.
 
 Requires KVM and prepared slot rehearsal images (``just build-vm-slots``).
 Not executed inside the headless unit-test sandbox.
@@ -23,6 +24,7 @@ from silvasonic.test_utils.station_vm import (
     PreparedSlotRehearsal,
     SlotRehearsalVm,
     inject_root_files,
+    read_ext4_file_optional,
 )
 
 pytestmark = pytest.mark.vm
@@ -149,7 +151,8 @@ else:
     parsed = table.parse_gpt(disk_path)
     assert str(parsed.disk_guid) == result.gpt_guid
 
-    # Inject only the VM device-tree drop-in so the guest can run on the x86_64/arm64 rig.
+    # Inject only what the rig needs: the device-tree drop-in and its root login. The written
+    # medium lets nobody but the batch file's operator in, as ``station``.
     dropin = _render_first_boot_vm_dropin(
         arch=slot_rehearsal.arch,
         platform=slot_rehearsal.platform,
@@ -157,10 +160,28 @@ else:
     dropin_path = "/etc/systemd/system/silvasonic-slot-first-boot.service.d/90-vm.conf"
     for root_part in ("root-a", "root-b"):
         inject_root_files(disk_path, root_part, files={dropin_path: dropin})
+    root_login = "/host/ssh/authorized_keys/root"
+    assert read_ext4_file_optional(disk_path, "data", root_login) is None
+    inject_root_files(
+        disk_path, "data", files={root_login: slot_rehearsal.ssh_public_key.read_bytes()}
+    )
 
-    # 4. Boot the written file in the VM rig and prove it boots slot A and records audio.
+    # 4. First boot: slot A passes acceptance and arms the one trial of slot B.
     vm = open_rehearsal_vm(disk_path, case_name="case-pv3-written-disk-boots-and-records")
-    plan_a = vm.start(boot_timeout=180.0, wait_systemd=True)
+    plan_a = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
     assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+    exit_a = vm.wait_for_exit(timeout=240.0)
+    assert exit_a.exit_kind == "guest_reset", exit_a
+
+    # 5. Second boot: slot B passes its trial, both slots are confirmed, and the station records.
+    plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_b.partition_index, plan_b.tryboot) == (4, True)
+    status = vm.wait_for_trial_confirmation(timeout=180.0)
+    assert status["confirmed_slot"] == "b"
+    assert status["slots"]["a"]["confirmed_once"] is True
+    assert status["slots"]["b"]["confirmed_once"] is True
+    assert "first_boot" not in status
+    vm.exec_as_user("station", ["true"], check=True)
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
     vm.shutdown(timeout=60.0)
+    assert read_ext4_file_optional(disk_path, "data", "/update/provisioned.json") is None
