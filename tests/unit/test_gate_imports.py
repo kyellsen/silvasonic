@@ -12,8 +12,11 @@ contracts of the architecture review (2026-12-06, section 7, G1):
     (``core.database``, ``sqlalchemy``, ``aiosqlite``, ``sqlite3``) through
     any chain of imports a module runs when it is loaded (the Recorder is a
     native Rust binary with no database access at all, ADR-0051);
-*   the fleet server imports neither the station's models, its settings
-    schemas nor ``core.redis``;
+*   the fleet server and any other central application (``central/``) reach,
+    directly or transitively at load time, only the closed set of shared
+    modules named in :data:`CENTRAL_ALLOWED_MODULES` (ADR-0058 §2.3); no
+    station service imports a central application, and no central application
+    imports another one;
 *   ``silvasonic.analysis`` is imported by the analyzers only (planned,
     R2: the rule holds from its first file), and ``silvasonic.apikit``
     imports neither a service nor a station model.
@@ -33,9 +36,13 @@ it is struck.
 from __future__ import annotations
 
 import ast
+import json
+import os
+import subprocess
+import sys
 import textwrap
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -47,19 +54,56 @@ ROOT = Path(__file__).resolve().parents[2]
 #: planned analysis package (R2) and HTTP kit (R3) included.
 LIBRARIES = frozenset({"analysis", "apikit", "core"})
 
-#: The services; each is a package below ``silvasonic.``.  A service that is
-#: retired strikes its line here.
+#: The station services (``services/``); each is a package below ``silvasonic.``.
+#: A service that is retired strikes its line here.
 SERVICES = frozenset(
     {
         "api",
         "bats",
         "birdnet",
         "controller",
-        "fleet",
         "fleet_agent",
         "network_helper",
         "processor",
         "weather",
+    }
+)
+
+#: Central applications (``central/``); each is a package below ``silvasonic.``.
+CENTRAL_APPS = frozenset({"fleet"})
+
+#: Closed list of shared ``silvasonic.*`` modules a central application may
+#: reach directly or transitively at load time (ADR-0058 §2.3).
+#: Adding a module here is an explicit decision with its reason.
+CENTRAL_ALLOWED_MODULES: frozenset[str] = frozenset(
+    {
+        # HTTP kit shared by the Station API and central applications
+        "silvasonic.apikit",
+        "silvasonic.apikit.pagination",
+        "silvasonic.apikit.params",
+        "silvasonic.apikit.problems",
+        "silvasonic.apikit.request_id",
+        # Package namespace / version root
+        "silvasonic.core",
+        # Contract schemas (api, fleet, alerts) and the modules their fields need
+        "silvasonic.core.schemas",
+        "silvasonic.core.schemas.alerts",
+        "silvasonic.core.schemas.api",
+        "silvasonic.core.schemas.environment",
+        "silvasonic.core.schemas.fleet",
+        "silvasonic.core.schemas.microphone_judgement",
+        "silvasonic.core.schemas.microphones",
+        "silvasonic.core.schemas.quantities",
+        "silvasonic.core.schemas.species",
+        # Shared building blocks: IDs, logging, and DB migration/type modules
+        "silvasonic.core.ids",
+        "silvasonic.core.logging",
+        "silvasonic.core.paths",
+        "silvasonic.core.database",
+        "silvasonic.core.database.location",
+        "silvasonic.core.database.migrate",
+        "silvasonic.core.database.schema",
+        "silvasonic.core.database.types",
     }
 )
 
@@ -104,16 +148,24 @@ def _package(module: str) -> str:
 RULES = (
     *(
         Rule(
-            f"the service {service} imports no other service",
+            f"the service {service} imports no other service or central application",
             (f"silvasonic.{service}",),
-            tuple(f"silvasonic.{other}" for other in sorted(SERVICES - {service})),
+            tuple(f"silvasonic.{other}" for other in sorted((SERVICES | CENTRAL_APPS) - {service})),
         )
         for service in sorted(SERVICES)
     ),
+    *(
+        Rule(
+            f"the central application {app} imports no service or other central application",
+            (f"silvasonic.{app}",),
+            tuple(f"silvasonic.{other}" for other in sorted((SERVICES | CENTRAL_APPS) - {app})),
+        )
+        for app in sorted(CENTRAL_APPS)
+    ),
     Rule(
-        "core imports no service and not the test utilities",
+        "core imports no service, central application or test utilities",
         ("silvasonic.core",),
-        tuple(f"silvasonic.{name}" for name in sorted(SERVICES | {"test_utils"})),
+        tuple(f"silvasonic.{name}" for name in sorted(SERVICES | CENTRAL_APPS | {"test_utils"})),
     ),
     Rule(
         "core.schemas imports not core.database",
@@ -143,26 +195,17 @@ RULES = (
         ("silvasonic.controller.worker_registry",),
     ),
     Rule(
-        "the fleet server imports no station model, settings schema or core.redis",
-        ("silvasonic.fleet",),
-        (
-            "silvasonic.core.database.models",
-            "silvasonic.core.schemas.settings",
-            "silvasonic.core.redis",
-        ),
-    ),
-    Rule(
         "silvasonic.analysis is imported by the analyzers only",
         ("silvasonic",),
         ("silvasonic.analysis",),
         allowed_importers=("silvasonic.analysis", "silvasonic.birdnet", "silvasonic.bats"),
     ),
     Rule(
-        "silvasonic.apikit imports no service and no station model",
+        "silvasonic.apikit imports no service, central application or station model",
         ("silvasonic.apikit",),
         (
             "silvasonic.core.database.models",
-            *(f"silvasonic.{service}" for service in sorted(SERVICES)),
+            *(f"silvasonic.{name}" for name in sorted(SERVICES | CENTRAL_APPS)),
         ),
     ),
 )
@@ -312,8 +355,78 @@ def violations(graph: Graph, rule: Rule) -> set[tuple[str, str]]:
     return found
 
 
+def central_disallowed_reaches(
+    graph: Graph,
+    central_apps: Collection[str] = CENTRAL_APPS,
+    allowed: Collection[str] = CENTRAL_ALLOWED_MODULES,
+) -> set[tuple[str, str]]:
+    """Direct or transitive load-time ``silvasonic.*`` reaches outside ``allowed``."""
+    allowed_set = set(allowed)
+    found: set[tuple[str, str]] = set()
+
+    eager: dict[str, set[str]] = {}
+    for importer, imported, _, is_eager in graph.edges():
+        if is_eager:
+            targets = eager.setdefault(importer, set())
+            targets.add(imported)
+            parts = imported.split(".")
+            targets.update(
+                ".".join(parts[:end])
+                for end in range(2, len(parts))
+                if ".".join(parts[:end]) in graph.modules
+            )
+
+    for app in sorted(central_apps):
+        own_prefix = (f"silvasonic.{app}",)
+        # 1. Direct imports (including lazy / TYPE_CHECKING)
+        for importer, imported, _, _ in graph.edges():
+            if (
+                _under(importer, own_prefix)
+                and imported.startswith("silvasonic.")
+                and not _under(imported, own_prefix)
+                and imported not in allowed_set
+            ):
+                found.add((importer, imported))
+
+        # 2. Transitive load-time chains from each module of the central app
+        app_modules = sorted(m for m in graph.modules if _under(m, own_prefix))
+        for start in app_modules:
+            previous: dict[str, str | None] = {start: None}
+            queue = deque([start])
+            while queue:
+                current = queue.popleft()
+                if (
+                    current != start
+                    and current.startswith("silvasonic.")
+                    and not _under(current, own_prefix)
+                    and current not in allowed_set
+                ):
+                    path = [current]
+                    while (step := previous[path[-1]]) is not None:
+                        path.append(step)
+                    found.add((start, " -> ".join(path[::-1][1:])))
+                    continue
+                for target in sorted(eager.get(current, ())):
+                    if target not in previous and target.startswith("silvasonic."):
+                        previous[target] = current
+                        queue.append(target)
+
+    return found
+
+
 def _excepted() -> set[tuple[str, str]]:
     return {edge for edges in EXCEPTIONS.values() for edge in edges}
+
+
+def _repo_pythonpath() -> str:
+    src_dirs = [
+        str(path)
+        for pattern in ("packages/*/src", "services/*/src", "central/*/src")
+        for path in sorted(ROOT.glob(pattern))
+        if path.is_dir()
+    ]
+    existing = os.environ.get("PYTHONPATH", "")
+    return os.pathsep.join([*src_dirs, existing] if existing else src_dirs)
 
 
 @pytest.fixture(scope="module")
@@ -333,6 +446,14 @@ class TestImportRules:
             f"{importer} imports {imported}" for importer, imported in broken
         )
 
+    def test_central_applications_reach_only_closed_allowlist(self, graph: Graph) -> None:
+        """ADR-0058 §2.3: central apps reach only CENTRAL_ALLOWED_MODULES (direct + transitive)."""
+        broken = sorted(central_disallowed_reaches(graph))
+        assert not broken, (
+            "central application reaches module outside CENTRAL_ALLOWED_MODULES:\n"
+            + "\n".join(f"{importer} reaches {target}" for importer, target in broken)
+        )
+
     def test_every_exception_still_breaks_a_rule(self, graph: Graph) -> None:
         """A group none of whose edges is left is struck; fewer edges pass."""
         broken = set().union(*(violations(graph, rule) for rule in RULES))
@@ -343,7 +464,72 @@ class TestImportRules:
         """The lists name the packages there are: a renamed one would escape the rules."""
         packages = {_package(module) for module in graph.modules if module.count(".") >= 1}
         assert not SERVICES - packages, "services without modules; strike them from SERVICES"
-        assert not packages - SERVICES - LIBRARIES, "a new package: add it to SERVICES or LIBRARIES"
+        assert not CENTRAL_APPS - packages, (
+            "central apps without modules; strike them from CENTRAL_APPS"
+        )
+        assert not packages - SERVICES - CENTRAL_APPS - LIBRARIES, (
+            "a new package: add it to SERVICES, CENTRAL_APPS or LIBRARIES"
+        )
+
+    def test_starting_fleet_server_does_not_load_station_settings_schema(
+        self, tmp_path: Path
+    ) -> None:
+        """ADR-0058 §2.3: starting the fleet server never loads station settings or models."""
+        db_path = tmp_path / "fleet.db"
+        marker = "__FLEET_MODULES__:"
+        probe = (
+            "import asyncio, json, sys\n"
+            "from pathlib import Path\n"
+            "import silvasonic.fleet.__main__\n"
+            "from silvasonic.fleet.app import FleetServer, admin_app, public_app\n"
+            "from silvasonic.fleet.settings import FleetServerSettings\n"
+            "async def boot() -> None:\n"
+            f"    server = FleetServer(FleetServerSettings(DB_PATH=Path({str(db_path)!r})))\n"
+            "    assert public_app(server) is not None and admin_app(server) is not None\n"
+            "    async with server.running():\n"
+            "        pass\n"
+            "asyncio.run(boot())\n"
+            "loaded = sorted(\n"
+            "    m for m in sys.modules if m == 'silvasonic' or m.startswith('silvasonic.')\n"
+            ")\n"
+            f"print({marker!r} + json.dumps(loaded))\n"
+        )
+        env = {**os.environ, "PYTHONPATH": _repo_pythonpath(), "PYTHONDONTWRITEBYTECODE": "1"}
+        proc = subprocess.run(
+            [sys.executable, "-c", probe],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"fleet startup probe failed:\n{proc.stderr}"
+        payload_line = next(
+            (line for line in proc.stdout.splitlines() if line.startswith(marker)),
+            None,
+        )
+        assert payload_line is not None, f"missing probe output:\n{proc.stdout}"
+        loaded = set(json.loads(payload_line.removeprefix(marker)))
+        assert "silvasonic.core.schemas.settings" not in loaded
+        assert "silvasonic.core.database.models" not in loaded
+        outside = sorted(
+            m
+            for m in loaded
+            if m != "silvasonic"
+            and not _under(m, ("silvasonic.fleet",))
+            and m not in CENTRAL_ALLOWED_MODULES
+        )
+        assert not outside, (
+            "starting fleet server loaded silvasonic modules outside CENTRAL_ALLOWED_MODULES:\n"
+            + "\n".join(outside)
+        )
+
+    def test_every_core_schemas_public_name_is_importable(self) -> None:
+        """Making core.schemas.__init__ lazy keeps every public name in __all__ importable."""
+        import silvasonic.core.schemas as schemas_pkg
+
+        assert schemas_pkg.__all__
+        for name in schemas_pkg.__all__:
+            assert getattr(schemas_pkg, name) is not None
 
 
 def _graph_of(files: dict[str, str]) -> Graph:
@@ -426,3 +612,44 @@ class TestReader:
         )
         broken = set().union(*(violations(graph, rule) for rule in RULES))
         assert ("silvasonic.controller.seeder", "silvasonic.controller.worker_registry") in broken
+
+    def test_central_closed_allowlist_catches_direct_and_transitive_reaches(self) -> None:
+        """ADR-0058 §2.3: catches both direct unlisted imports and transitive eager chains."""
+        graph = _graph_of(
+            {
+                "silvasonic.fleet/": "",
+                "silvasonic.fleet.app": (
+                    "from silvasonic.core.schemas import fleet\n"
+                    "def f():\n"
+                    "    from silvasonic.core import redis\n"
+                ),
+                "silvasonic.core/": "",
+                "silvasonic.core.redis": "",
+                "silvasonic.core.schemas/": "from . import settings\n",
+                "silvasonic.core.schemas.fleet": "",
+                "silvasonic.core.schemas.settings": "",
+            }
+        )
+        found = central_disallowed_reaches(graph)
+        assert ("silvasonic.fleet.app", "silvasonic.core.redis") in found
+        assert (
+            "silvasonic.fleet.app",
+            "silvasonic.core.schemas -> silvasonic.core.schemas.settings",
+        ) in found
+
+    def test_service_cannot_import_central_and_central_cannot_import_central(self) -> None:
+        """ADR-0058 §2.3: station services and distinct central apps stay isolated."""
+        graph = _graph_of(
+            {
+                "silvasonic.api/": "",
+                "silvasonic.api.app": "import silvasonic.fleet.app\n",
+                "silvasonic.fleet/": "",
+                "silvasonic.fleet.app": "import silvasonic.atlas.app\n",
+                "silvasonic.atlas/": "",
+                "silvasonic.atlas.app": "",
+            }
+        )
+        api_broken = set().union(*(violations(graph, rule) for rule in RULES))
+        assert ("silvasonic.api.app", "silvasonic.fleet.app") in api_broken
+        central_broken = central_disallowed_reaches(graph, central_apps={"fleet", "atlas"})
+        assert ("silvasonic.fleet.app", "silvasonic.atlas.app") in central_broken
