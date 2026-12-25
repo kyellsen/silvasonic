@@ -247,13 +247,43 @@ def _bracket_delta_outside_strings(line: str) -> int:
     return delta
 
 
+def _count_array_items_on_line(code: str) -> int:
+    """Count string-literal array elements on one line of a multi-line TOML array."""
+    in_single = False
+    in_double = False
+    escaped = False
+    count = 0
+    for ch in code:
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+                count += 1
+        elif in_single:
+            if ch == "'":
+                in_single = False
+                count += 1
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+    return count
+
+
 def _scan_toml_lines(text: str) -> dict[str, int]:
-    """Map dotted field paths (including ``stations[i].<key>``) to 1-based line numbers."""
+    """Map dotted field paths (including ``stations[i].<key>`` and array items) to line numbers."""
     line_map: dict[str, int] = {}
     current_prefix = ""
     station_index = -1
     in_multiline: str | None = None
     bracket_depth = 0
+    active_array_key: str | None = None
+    active_array_idx = 0
 
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         if in_multiline is not None:
@@ -266,9 +296,16 @@ def _scan_toml_lines(text: str) -> dict[str, int]:
             continue
 
         if bracket_depth > 0:
+            if active_array_key is not None:
+                n_items = _count_array_items_on_line(code)
+                for _ in range(n_items):
+                    line_map.setdefault(f"{active_array_key}[{active_array_idx}]", line_no)
+                    active_array_idx += 1
             bracket_depth += _bracket_delta_outside_strings(code)
-            if bracket_depth < 0:
+            if bracket_depth <= 0:
                 bracket_depth = 0
+                active_array_key = None
+                active_array_idx = 0
             continue
 
         if code.startswith("[[") and code.endswith("]]"):
@@ -307,6 +344,12 @@ def _scan_toml_lines(text: str) -> dict[str, int]:
                 delta = _bracket_delta_outside_strings(rhs_s)
                 if delta > 0:
                     bracket_depth = delta
+                    active_array_key = full_key
+                    active_array_idx = 0
+                    n_items = _count_array_items_on_line(rhs_s)
+                    for _ in range(n_items):
+                        line_map.setdefault(f"{active_array_key}[{active_array_idx}]", line_no)
+                        active_array_idx += 1
 
     return line_map
 
@@ -376,6 +419,16 @@ def _validate_https_url(
                 field,
                 "secret_in_batch",
                 "URL must not embed credentials",
+            )
+        )
+        return None
+    if _value_looks_like_secret(cleaned):
+        issues.append(
+            ValidationIssue(
+                line,
+                field,
+                "secret_in_batch",
+                "URL must not contain secret tokens or credentials",
             )
         )
         return None
@@ -632,14 +685,19 @@ def _check_table_keys(
                 issues.append(
                     ValidationIssue(key_line, field, "unknown_key", f"unknown key {key!r}")
                 )
-        elif key not in {
-            "gateway_login",
-            "wifi",
-            "fleet_url",
-            "update_url",
-            "ssh_keys",
-            "station_env",
-        } and _value_looks_like_secret(value):
+        elif (
+            prefix != ""
+            and key
+            not in {
+                "gateway_login",
+                "wifi",
+                "fleet_url",
+                "update_url",
+                "ssh_keys",
+                "station_env",
+            }
+            and _value_looks_like_secret(value)
+        ):
             issues.append(
                 ValidationIssue(
                     key_line,
@@ -839,12 +897,13 @@ def _validate_shared_fields(
             )
         else:
             resolved_keys: list[Path] = []
-            for item in raw_keys:
+            for item_idx, item in enumerate(raw_keys):
+                item_line = line_map.get(f"{prefix}.ssh_keys[{item_idx}]", ln)
                 resolved = _validate_ssh_key_file(
                     item,
                     base_dir=base_dir,
                     field=f"{prefix}.ssh_keys",
-                    line=ln,
+                    line=item_line,
                     issues=issues,
                 )
                 if resolved is not None:
@@ -896,6 +955,20 @@ def extract_bundle_reference(batch_path: Path) -> tuple[Path | None, str | None]
     raw_sha = raw_batch.get("bundle_sha256")
     sha = raw_sha if isinstance(raw_sha, str) and _SHA256_RE.fullmatch(raw_sha) else None
     return bundle_path, sha
+
+
+def extract_bundle_reference_lines(batch_path: Path) -> tuple[int, int]:
+    """Return 1-based ``(batch.bundle line, batch.bundle_sha256 line)`` for diagnostics (L8)."""
+    if not batch_path.exists() or not batch_path.is_file():
+        return 1, 1
+    try:
+        line_map = _scan_toml_lines(batch_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return 1, 1
+    batch_line = line_map.get("batch", 1)
+    bundle_line = line_map.get("batch.bundle", batch_line)
+    sha_line = line_map.get("batch.bundle_sha256", bundle_line)
+    return bundle_line, sha_line
 
 
 def parse_and_validate_batch(

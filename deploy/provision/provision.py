@@ -87,8 +87,11 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
         )
 
     all_errors: list[str] = [redactor.redact(i.format_line(batch_path)) for i in issues]
+    bundle_error_line: int | None = None
     if bundle_error is not None:
-        all_errors.append(f"{batch_path}: [bundle] {bundle_error}")
+        bundle_line, sha_line = batch.extract_bundle_reference_lines(batch_path)
+        bundle_error_line = sha_line if "SHA-256 mismatch" in bundle_error else bundle_line
+        all_errors.append(f"{batch_path}:{bundle_error_line}: [bundle] {bundle_error}")
     if ledger_error is not None:
         all_errors.append(f"{batch_path}: [ledger] {ledger_error}")
 
@@ -107,6 +110,7 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
                     for i in issues
                 ],
                 "bundle_error": bundle_error,
+                "bundle_error_line": bundle_error_line,
                 "ledger_error": ledger_error,
             }
             print(redactor.redact(json.dumps(payload, indent=2, sort_keys=True)))
