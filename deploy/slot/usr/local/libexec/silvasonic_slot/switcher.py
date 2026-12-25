@@ -77,6 +77,7 @@ from .state import (
     utc_now_iso,
     write_state_durable,
 )
+from .status_file import write_slot_status
 from .units import validate_slot_root_units
 
 #: Free-space factor matching ``silvasonic.core.database.migrate.SPACE_FACTOR`` (ADR-0039 §3).
@@ -232,6 +233,11 @@ class SwitcherConfig:
     def confirm_marker_path(self) -> Path:
         """Path to ``/run/silvasonic-slot/confirmed``."""
         return self.run_dir / "confirmed"
+
+    @property
+    def status_path(self) -> Path:
+        """Path to ``/run/silvasonic-slot/status.json`` (ADR-0057 §2.6)."""
+        return self.run_dir / "status.json"
 
 
 def _default_partition_path(label: str) -> Path:
@@ -458,7 +464,10 @@ class SlotSwitcher:
         :class:`_SlotLockTimeoutError` so a held operator lock cannot strand a trial.
         """
         lock_file = self._cfg.lock_path
-        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        if not lock_file.parent.exists() and not lock_file.parent.is_symlink():
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(lock_file.parent, 0o755)
         fd = os.open(lock_file, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         acquired = False
         try:
@@ -538,6 +547,24 @@ class SlotSwitcher:
             self._cfg.notice_sink(message)
         else:
             print(f"notice: {message}", file=sys.stderr, flush=True)
+
+    def _is_provisioned_mark_present(self) -> bool:
+        try:
+            if not self._env.is_data_mounted():
+                return False
+            return provisioned_mark_exists(self._cfg.provisioned_path)
+        except OSError:
+            return False
+
+    def _write_slot_status_safe(self, slot: SlotId, *, accepted: bool) -> None:
+        """Write ``status.json`` best-effort; log failure and never fail the caller (R4)."""
+        try:
+            write_slot_status(self._cfg.status_path, slot=slot, accepted=accepted)
+        except Exception as exc:
+            with contextlib.suppress(OSError):
+                self._emit_notice(
+                    f"failed to write slot status file {self._cfg.status_path}: {exc}"
+                )
 
     def _read_db_version_strict(self) -> int | None:
         """Read database schema version fail-closed (F8): corrupt/foreign DB refuses."""
@@ -1513,17 +1540,23 @@ class SlotSwitcher:
         """Run first-boot acceptance on slot A and arm slot B once (ADR-0057 §2.6)."""
         booted = self._boot.booted_slot()
         if booted.is_trial:
+            self._write_slot_status_safe(booted.slot, accepted=False)
             return {"result": "not_a_plain_boot", "slot": booted.slot}
         try:
             with self._acquire_lock(wait_timeout_s=self._cfg.lock_wait_timeout_s):
-                return self._first_boot_locked(booted)
+                res = self._first_boot_locked(booted)
         except _SlotLockTimeoutError as exc:
-            return {
+            res = {
                 "result": "failed",
                 "slot": booted.slot,
                 "failed_check": "slot_lock_timeout",
                 "reason": str(exc),
             }
+        self._write_slot_status_safe(
+            booted.slot,
+            accepted=not self._is_provisioned_mark_present(),
+        )
+        return res
 
     def _first_boot_locked(self, booted: Any) -> dict[str, Any]:
         if not self._env.is_data_mounted():
@@ -1745,6 +1778,10 @@ class SlotSwitcher:
             with self._acquire_lock(wait_timeout_s=self._cfg.lock_wait_timeout_s):
                 return self._guard_locked(booted)
         except _SlotLockTimeoutError as exc:
+            self._write_slot_status_safe(
+                booted.slot,
+                accepted=(not booted.is_trial) and not self._is_provisioned_mark_present(),
+            )
             if booted.is_trial:
                 self._boot.reboot_plain(force=False)
             return {
@@ -2065,6 +2102,11 @@ class SlotSwitcher:
             self._finalize_step10(state, now_iso=now_iso, by_guard=True)
             action_out = "step10_finalized_by_guard"
 
+        self._write_slot_status_safe(
+            booted.slot,
+            accepted=(not booted.is_trial) and not self._is_provisioned_mark_present(),
+        )
+
         if decision.reboot:
             self._boot.reboot_plain(force=False)
 
@@ -2232,6 +2274,10 @@ class SlotSwitcher:
         # during which the deadline timer must not reboot the station.
         self._write_confirm_marker(booted.slot)
         self._finalize_step10(state, now_iso=now_iso, by_guard=False)
+        self._write_slot_status_safe(
+            booted.slot,
+            accepted=not self._is_provisioned_mark_present(),
+        )
         return {
             "result": "confirmed",
             "slot": booted.slot,

@@ -162,6 +162,7 @@ def _build_default_switcher(args: argparse.Namespace) -> SlotSwitcher:
     cfg = SwitcherConfig(
         platform=args.platform,
         data_dir=args.data_dir,
+        run_dir=Path(os.environ.get("SILVASONIC_SLOT_RUN_DIR", "/run/silvasonic-slot")),
         keyring_path=args.keyring,
         systemd_io_runner=_default_systemd_runner if use_systemd_run else None,
         recording_timeout_s=_env_float(
