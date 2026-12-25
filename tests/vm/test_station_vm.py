@@ -812,6 +812,16 @@ ip netns exec apns dnsmasq --interface="$AP_IF" --bind-interfaces \
 """
 
 
+#: Stops the simulated AP and waits for its process: a second hostapd started while the first
+#: still holds the radio fails with "Match already configured".
+_STOP_HOSTAPD_SH = (
+    "P=$(cat /run/vm-hostapd.pid); kill $P\n"
+    "for _ in $(seq 100); do [ -d /proc/$P ] || break; sleep 0.1; done\n"
+    "[ ! -d /proc/$P ]\n"
+    "rm -f /run/vm-hostapd.pid\n"
+)
+
+
 def _read_vm_sta_ip(station_vm: StationVm) -> str:
     res = station_vm.exec(
         [
@@ -1030,7 +1040,7 @@ def test_case_p4_network_wifi_outage_alone_and_wrong_psk_with_watchdog(
 
     # 3a. Wi-Fi outage for WIFI_OUTAGE_DURATION_S (10 min > 3 min watchdog threshold) + recovery.
     station_vm.exec(
-        ["sh", "-eu", "-c", "kill $(cat /run/vm-hostapd.pid) && rm -f /run/vm-hostapd.pid"],
+        ["sh", "-eu", "-c", _STOP_HOSTAPD_SH],
         check=True,
     )
     time.sleep(WIFI_OUTAGE_DURATION_S)
@@ -1089,8 +1099,7 @@ def test_case_p4_network_wifi_outage_alone_and_wrong_psk_with_watchdog(
             "sh",
             "-eu",
             "-c",
-            "kill $(cat /run/vm-hostapd.pid) && rm -f /run/vm-hostapd.pid\n"
-            "sed 's/wpa_passphrase=SilvasonicVmWifiPass123/"
+            _STOP_HOSTAPD_SH + "sed 's/wpa_passphrase=SilvasonicVmWifiPass123/"
             "wpa_passphrase=WrongPassphraseForRetryBudget999/' "
             "/run/vm-hostapd.conf > /run/vm-hostapd-wrong.conf\n"
             "ip netns exec apns hostapd -B -P /run/vm-hostapd.pid /run/vm-hostapd-wrong.conf\n",
@@ -1109,8 +1118,8 @@ def test_case_p4_network_wifi_outage_alone_and_wrong_psk_with_watchdog(
             "sh",
             "-eu",
             "-c",
-            "kill $(cat /run/vm-hostapd.pid) && rm -f /run/vm-hostapd.pid\n"
-            "ip netns exec apns hostapd -B -P /run/vm-hostapd.pid /run/vm-hostapd.conf\n",
+            _STOP_HOSTAPD_SH
+            + "ip netns exec apns hostapd -B -P /run/vm-hostapd.pid /run/vm-hostapd.conf\n",
         ],
         check=True,
     )

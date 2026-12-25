@@ -1210,11 +1210,13 @@ def test_case_p4_shared_identity_and_delayed_etc_bind(
     1. Identity written via ``install.py`` into ``/data/identity`` (bound at
        ``/etc/silvasonic``) lets Slot A and Slot B sign in with the same Gateway
        login and report the exact same ``station-id``.
-    2. When the ``/etc/silvasonic`` bind mount is delayed by 5 s at boot, the
-       Recorder starts and records before ``/etc/silvasonic`` mounts (rule 3),
-       while Caddy, API, Controller, Processor, Fleet-Agent, and Network-Helper
-       wait for ``RequiresMountsFor=/etc/silvasonic`` and then come up with
-       their login, write switch, encryption key, fleet token, and marker.
+    2. When the ``/etc/silvasonic`` bind mount is delayed by 5 s at boot, Caddy, API,
+       Controller, Processor, Fleet-Agent, and Network-Helper wait for
+       ``RequiresMountsFor=/etc/silvasonic`` and then come up with their login, write
+       switch, encryption key, fleet token, and marker. The Recorder waits as well: every
+       bind is ordered before ``local-fs.target`` (ADR-0044 §5.3).
+    3. When the bind fails, the Recorder records all the same (rule 3), and no unit that
+       reads the identity starts on the slot's empty directory.
     """
     disk = create_case_disk(slot_rehearsal.base_disk, tmp_path / "p4-slot.raw", writable_raw=True)
     vm = open_rehearsal_vm(disk, case_name="case-p4-identity-bind")
@@ -1354,7 +1356,7 @@ def test_case_p4_shared_identity_and_delayed_etc_bind(
         state = vm.exec(["systemctl", "is-active", unit], check=True).stdout.strip()
         assert state == "active", f"{unit} not active after delayed /etc/silvasonic bind: {state}"
 
-    # Verify Recorder started BEFORE /etc/silvasonic finished mounting (ADR-0056 rule 3).
+    # The delay is real, and nothing that reads the identity started before the bind.
     timing_py = (
         "import json, subprocess\n"
         "def ts(unit, prop):\n"
@@ -1376,4 +1378,42 @@ def test_case_p4_shared_identity_and_delayed_etc_bind(
     timings = json.loads(vm.exec(["python3", "-I", "-B", "-c", timing_py], check=True).stdout)
     assert timings["etc_mount_done"] > 0 and timings["recorder_start"] > 0, timings
     assert timings["api_start"] >= timings["etc_mount_done"], timings
-    assert timings["recorder_start"] <= timings["etc_mount_done"], timings
+
+    # The bind fails: the Recorder records without it (ADR-0056 rule 3). Both roots carry the
+    # fault, so it holds whether or not the trial of Slot B was confirmed.
+    vm.shutdown()
+    for root in ("root-a", "root-b"):
+        inject_root_files(
+            disk,
+            root,
+            files={
+                "/etc/systemd/system/p4-delay-etc-silvasonic.service": (
+                    b"[Unit]\n"
+                    b"Description=P4 test failure before /etc/silvasonic bind mount\n"
+                    b"DefaultDependencies=no\n"
+                    b"Before=etc-silvasonic.mount\n"
+                    b"After=data.mount\n\n"
+                    b"[Service]\n"
+                    b"Type=oneshot\n"
+                    b"ExecStart=/bin/false\n"
+                ),
+                "/etc/systemd/system/etc-silvasonic.mount.d/99-order-delay.conf": (
+                    b"[Unit]\n"
+                    b"Requires=p4-delay-etc-silvasonic.service\n"
+                    b"After=p4-delay-etc-silvasonic.service\n"
+                ),
+            },
+        )
+    vm.start(boot_timeout=180.0, wait_systemd=True)
+    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
+    for unit in (
+        "etc-silvasonic.mount",
+        "caddy.service",
+        "silvasonic-api.service",
+        "silvasonic-controller.service",
+        "silvasonic-processor.service",
+        "silvasonic-fleet-agent.service",
+        "silvasonic-network-helper.service",
+    ):
+        state = vm.exec(["systemctl", "is-active", unit], check=False).stdout.strip()
+        assert state in ("inactive", "failed"), f"{unit} is {state} without the identity bind"
