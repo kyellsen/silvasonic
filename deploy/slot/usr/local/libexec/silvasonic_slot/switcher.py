@@ -548,13 +548,34 @@ class SlotSwitcher:
         else:
             print(f"notice: {message}", file=sys.stderr, flush=True)
 
-    def _is_provisioned_mark_present(self) -> bool:
+    def _mark_confirmed_absent(self) -> bool:
+        """Return True only when ``/data`` is mounted and ``provisioned.json`` is absent."""
         try:
             if not self._env.is_data_mounted():
                 return False
-            return provisioned_mark_exists(self._cfg.provisioned_path)
+            os.lstat(self._cfg.provisioned_path)
+            return False
+        except FileNotFoundError:
+            return True
         except OSError:
             return False
+
+    def _is_trial_committed_this_boot(self, slot: SlotId) -> bool:
+        """Return True if ``confirm`` already committed ``slot`` during this boot."""
+        marker = self._cfg.confirm_marker_path
+        try:
+            st = os.lstat(marker)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                return False
+            return marker.read_text(encoding="utf-8").strip() == slot
+        except OSError:
+            return False
+
+    def _compute_slot_accepted(self, booted: Any) -> bool:
+        """True iff the mark is confirmed absent and this boot is not an uncommitted trial."""
+        if not self._mark_confirmed_absent():
+            return False
+        return not (booted.is_trial and not self._is_trial_committed_this_boot(booted.slot))
 
     def _write_slot_status_safe(self, slot: SlotId, *, accepted: bool) -> None:
         """Write ``status.json`` best-effort; log failure and never fail the caller (R4)."""
@@ -1540,7 +1561,10 @@ class SlotSwitcher:
         """Run first-boot acceptance on slot A and arm slot B once (ADR-0057 §2.6)."""
         booted = self._boot.booted_slot()
         if booted.is_trial:
-            self._write_slot_status_safe(booted.slot, accepted=False)
+            self._write_slot_status_safe(
+                booted.slot,
+                accepted=self._compute_slot_accepted(booted),
+            )
             return {"result": "not_a_plain_boot", "slot": booted.slot}
         try:
             with self._acquire_lock(wait_timeout_s=self._cfg.lock_wait_timeout_s):
@@ -1554,7 +1578,7 @@ class SlotSwitcher:
             }
         self._write_slot_status_safe(
             booted.slot,
-            accepted=not self._is_provisioned_mark_present(),
+            accepted=self._compute_slot_accepted(booted),
         )
         return res
 
@@ -1780,7 +1804,7 @@ class SlotSwitcher:
         except _SlotLockTimeoutError as exc:
             self._write_slot_status_safe(
                 booted.slot,
-                accepted=(not booted.is_trial) and not self._is_provisioned_mark_present(),
+                accepted=self._compute_slot_accepted(booted),
             )
             if booted.is_trial:
                 self._boot.reboot_plain(force=False)
@@ -1792,6 +1816,14 @@ class SlotSwitcher:
                 "reboot": booted.is_trial,
                 "reason": str(exc),
             }
+        except SwitcherKilledError:
+            raise
+        except Exception:
+            self._write_slot_status_safe(
+                booted.slot,
+                accepted=self._compute_slot_accepted(booted),
+            )
+            raise
 
     def _guard_locked(self, booted: Any) -> dict[str, Any]:
         data_mounted = self._env.is_data_mounted()
@@ -2104,7 +2136,7 @@ class SlotSwitcher:
 
         self._write_slot_status_safe(
             booted.slot,
-            accepted=(not booted.is_trial) and not self._is_provisioned_mark_present(),
+            accepted=self._compute_slot_accepted(booted),
         )
 
         if decision.reboot:
@@ -2273,10 +2305,12 @@ class SlotSwitcher:
         # The slot is committed: the marker comes before the prune, which may take a minute and
         # during which the deadline timer must not reboot the station.
         self._write_confirm_marker(booted.slot)
+        if self._mark_confirmed_absent():
+            self._write_slot_status_safe(booted.slot, accepted=True)
         self._finalize_step10(state, now_iso=now_iso, by_guard=False)
         self._write_slot_status_safe(
             booted.slot,
-            accepted=not self._is_provisioned_mark_present(),
+            accepted=self._compute_slot_accepted(booted),
         )
         return {
             "result": "confirmed",
