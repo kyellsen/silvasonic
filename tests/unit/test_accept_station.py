@@ -8,6 +8,7 @@ the Station API and Gateway.
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import dataclasses
 import datetime as dt
@@ -1181,6 +1182,7 @@ class TestCleanStackR1:
             "api",
             "gateway",
             "database",
+            "station_id",
         ]
         assert all(c["ok"] is True for c in res.data["checks"])
         assert res.check("recorder")["result"]["ok"] is True
@@ -2103,7 +2105,7 @@ class TestReview1Findings:
             station.close()
 
         _assert_only_check_failed(res, "host_files")
-        assert len(res.data["checks"]) == 9
+        assert len(res.data["checks"]) == 10
 
     def test_f4_non_utf8_station_env_fails_host_files_only_and_runs_all_checks(
         self, tmp_path: Path
@@ -2121,7 +2123,7 @@ class TestReview1Findings:
             station.close()
 
         _assert_only_check_failed(res, "host_files")
-        assert len(res.data["checks"]) == 9
+        assert len(res.data["checks"]) == 10
 
     def test_f5_gateway_ip_literal_with_caddy_wildcard_bind_passes_listeners(
         self, tmp_path: Path
@@ -2369,7 +2371,7 @@ class TestS11cAcceptReviewFixes:
             station.close()
 
         _assert_only_check_failed(res, "units")
-        assert len(res.data["checks"]) == 9
+        assert len(res.data["checks"]) == 10
         units_issues = " ".join(res.check("units")["issues"])
         assert str(station.managed_state_path) in units_issues, units_issues
 
@@ -3407,3 +3409,257 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             _assert_only_check_failed(bad, "units")
         finally:
             st.close()
+
+
+@pytest.mark.unit
+class TestAbp4bR3StationIdAcceptanceCheck:
+    """abp4b R3 (L3): accept_station reports station-id vs DB mismatch as its own check."""
+
+    @staticmethod
+    def _seed_station_id_in_db(db_path: Path, station_id: str) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS settings (section TEXT PRIMARY KEY, value TEXT)"
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (section, value) VALUES ('station', ?)",
+                (json.dumps({"id": station_id, "name": "Test Station"}),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+
+    def test_r3_mismatch_is_own_failed_check_naming_both_without_sidecars(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+        st = _FakeStage2Station(tmp_path / "mismatch", include_recorder=False)
+        try:
+            sid_path = st.etc_dir / "station-id"
+            sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+            sid_path.chmod(0o644)
+            self._seed_station_id_in_db(st.db_path, id_db)
+            db_dir = st.db_path.parent
+            assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db"]
+
+            res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res, "station_id")
+            chk = res.check("station_id")
+            assert chk["ok"] is False
+            assert chk["file_station_id"] == id_file
+            assert chk["database_station_id"] == id_db
+            issues_text = " ".join(chk["issues"])
+            assert id_file in issues_text and id_db in issues_text, chk
+            assert "fleet" in issues_text.lower() and "medium" in issues_text.lower(), chk
+            assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db"]
+        finally:
+            st.close()
+
+    def test_r3_reads_wal_with_and_without_shm_preserving_db_and_wal(self, tmp_path: Path) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+
+        # (a) -wal with committed frames and NO -shm: SQLite may create -shm; db & -wal unchanged.
+        st = _FakeStage2Station(tmp_path / "wal", include_recorder=False)
+        try:
+            stage = tmp_path / "wal-stage"
+            stage.mkdir()
+            src_db = stage / "silvasonic.db"
+            _init_station_db(src_db, user_version=5)
+            con = sqlite3.connect(src_db)
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA wal_autocheckpoint=0")
+            con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+            con.commit()
+            reader = sqlite3.connect(src_db)
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM settings").fetchall()
+            con.execute(
+                "INSERT INTO settings (section, value) VALUES ('station', ?)",
+                (json.dumps({"id": id_db, "name": "WAL Station"}),),
+            )
+            con.commit()
+            src_wal = stage / "silvasonic.db-wal"
+            assert src_wal.is_file() and src_wal.stat().st_size > 0
+            st.db_path.write_bytes(src_db.read_bytes())
+            wal_path = Path(f"{st.db_path}-wal")
+            wal_path.write_bytes(src_wal.read_bytes())
+            reader.close()
+            con.close()
+
+            db_before = st.db_path.read_bytes()
+            wal_before = wal_path.read_bytes()
+
+            sid_path = st.etc_dir / "station-id"
+            sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+            sid_path.chmod(0o644)
+            res_bad = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_bad, "station_id")
+            issues_text = " ".join(res_bad.check("station_id")["issues"])
+            assert id_file in issues_text and id_db in issues_text
+            assert st.db_path.read_bytes() == db_before
+            assert wal_path.read_bytes() == wal_before
+
+            sid_path.write_text(f"{id_db}\n", encoding="utf-8")
+            sid_path.chmod(0o644)
+            res_ok = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res_ok.returncode == 0, res_ok.stdout
+            assert res_ok.check("station_id")["ok"] is True
+            assert res_ok.check("station_id")["match"] is True
+            assert st.db_path.read_bytes() == db_before
+            assert wal_path.read_bytes() == wal_before
+        finally:
+            st.close()
+
+        # (b) -wal WITH its -shm while a writer holds the database open.
+        st_live = _FakeStage2Station(tmp_path / "wal-live", include_recorder=False)
+        writer = sqlite3.connect(st_live.db_path)
+        live_reader = None
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+            writer.commit()
+            live_reader = sqlite3.connect(st_live.db_path)
+            live_reader.execute("BEGIN")
+            live_reader.execute("SELECT count(*) FROM settings").fetchall()
+            writer.execute(
+                "INSERT INTO settings (section, value) VALUES ('station', ?)",
+                (json.dumps({"id": id_db, "name": "Live WAL Station"}),),
+            )
+            writer.commit()
+            assert Path(f"{st_live.db_path}-wal").stat().st_size > 0
+            assert Path(f"{st_live.db_path}-shm").is_file()
+
+            sid_live = st_live.etc_dir / "station-id"
+            sid_live.write_text(f"{id_file}\n", encoding="utf-8")
+            sid_live.chmod(0o644)
+            res_lbad = st_live.run_cli(st_live.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_lbad, "station_id")
+            issues_live = " ".join(res_lbad.check("station_id")["issues"])
+            assert id_file in issues_live and id_db in issues_live
+
+            sid_live.write_text(f"{id_db}\n", encoding="utf-8")
+            sid_live.chmod(0o644)
+            res_lok = st_live.run_cli(st_live.default_argv(extra=["--skip-recorder"]))
+            assert res_lok.returncode == 0, res_lok.stdout
+            assert res_lok.check("station_id")["ok"] is True
+            assert res_lok.check("station_id")["match"] is True
+        finally:
+            if live_reader is not None:
+                live_reader.close()
+            writer.close()
+            st_live.close()
+
+    def test_r3_damaged_db_fails_station_id_check_cleanly(self, tmp_path: Path) -> None:
+        id_file = "01941234-abcd-7ef0-8000-ffffffffffff"
+        st = _FakeStage2Station(tmp_path / "damaged", include_recorder=False)
+        try:
+            sid = st.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            st.db_path.write_bytes(b"definitely not a sqlite database\n")
+            res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res.returncode == 1
+            assert len(res.data["checks"]) == 10
+            assert res.check("station_id")["ok"] is False
+            assert res.check("station_id")["issues"]
+        finally:
+            st.close()
+
+    def test_r3_missing_empty_unmigrated_or_matching_db_is_no_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-dddddddddddd"
+
+        # 1. Unmigrated DB (default _FakeStage2Station DB has no settings table) -> passes all.
+        st_unmig = _FakeStage2Station(tmp_path / "unmig", include_recorder=False)
+        try:
+            sid = st_unmig.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            res_unmig = st_unmig.run_cli(st_unmig.default_argv(extra=["--skip-recorder"]))
+            assert res_unmig.returncode == 0, res_unmig.stdout
+            chk = res_unmig.check("station_id")
+            assert chk["ok"] is True
+            assert chk["file_station_id"] == id_file
+            assert chk["database_station_id"] is None
+            assert sorted(p.name for p in st_unmig.db_path.parent.iterdir()) == ["silvasonic.db"]
+        finally:
+            st_unmig.close()
+
+        # 2. Missing DB -> station_id reports no mismatch (database check fails on missing DB).
+        st_missing = _FakeStage2Station(tmp_path / "missing", include_recorder=False)
+        try:
+            sid = st_missing.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            st_missing.db_path.unlink()
+            res_miss = st_missing.run_cli(st_missing.default_argv(extra=["--skip-recorder"]))
+            assert res_miss.check("station_id")["ok"] is True
+            assert res_miss.check("station_id")["database_station_id"] is None
+            assert list(st_missing.db_path.parent.iterdir()) == []
+        finally:
+            st_missing.close()
+
+        # 3. Empty 0-byte DB -> station_id reports no mismatch, creates no sidecars.
+        st_empty = _FakeStage2Station(tmp_path / "empty", include_recorder=False)
+        try:
+            sid = st_empty.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            st_empty.db_path.write_bytes(b"")
+            res_empty = st_empty.run_cli(st_empty.default_argv(extra=["--skip-recorder"]))
+            assert res_empty.check("station_id")["ok"] is True
+            assert res_empty.check("station_id")["database_station_id"] is None
+            assert sorted(p.name for p in st_empty.db_path.parent.iterdir()) == ["silvasonic.db"]
+        finally:
+            st_empty.close()
+
+        # 4. Matching DB -> all checks pass, match is True, no sidecars.
+        st_match = _FakeStage2Station(tmp_path / "match", include_recorder=False)
+        try:
+            sid = st_match.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            self._seed_station_id_in_db(st_match.db_path, id_file)
+            res_match = st_match.run_cli(st_match.default_argv(extra=["--skip-recorder"]))
+            assert res_match.returncode == 0, res_match.stdout
+            chk = res_match.check("station_id")
+            assert chk["ok"] is True
+            assert chk["match"] is True
+            assert sorted(p.name for p in st_match.db_path.parent.iterdir()) == ["silvasonic.db"]
+        finally:
+            st_match.close()
+
+    def test_f1_python311_syntax_and_stdlib_only(self) -> None:
+        """Review-1 F1: accept_station.py and its child helpers parse on Python 3.11+."""
+        source = _STATION_SCRIPT.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(_STATION_SCRIPT), feature_version=(3, 11))
+        stdlib = sys.stdlib_module_names
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    assert top in stdlib, f"non-stdlib import {top!r}"
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".", 1)[0]
+                assert top in stdlib, f"non-stdlib import {top!r}"
+        mod = _load_station_module("silvasonic_accept_station_py311")
+        ast.parse(
+            mod._SQLITE_USER_VERSION_NO_SHM_HELPER,
+            filename="_SQLITE_USER_VERSION_NO_SHM_HELPER",
+            feature_version=(3, 11),
+        )
+        inst_mod = mod._install_mod()
+        ast.parse(
+            inst_mod._READ_DB_STATION_ID_HELPER,
+            filename="_READ_DB_STATION_ID_HELPER",
+            feature_version=(3, 11),
+        )
