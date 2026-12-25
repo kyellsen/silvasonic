@@ -100,6 +100,7 @@
 - [ADR-0056: The State Layout of a Station for A/B Updates](adr/0056-station-state-layout-for-ab-updates.md) *(accepted)*
 - [ADR-0057: Provisioning New Stations — from a Blank Medium to a Station in the Fleet](adr/0057-provisioning-new-stations.md)
 - [ADR-0058: Central Applications — in Containers, in an Area of Their Own](adr/0058-central-applications.md)
+- [ADR-0059: Station Services Move to Rust, One at a Time](adr/0059-station-services-to-rust.md)
 
 ## Development
 
