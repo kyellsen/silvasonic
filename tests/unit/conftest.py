@@ -152,14 +152,33 @@ def _extract_cmd_tokens(args: Any) -> list[str]:
     return [os.fsdecode(item) for item in args]
 
 
-def _check_blocked_tool(args: Any, executable: Any) -> None:
-    candidates: list[str] = []
+def _is_test_fake_binary(token: str, *, env: Any, basetemp: Path) -> bool:
+    """Return True only if *token* resolves to a test-created stand-in inside *basetemp*."""
+    search_path: str | None = None
+    if isinstance(env, dict):
+        raw_path = env.get("PATH")
+        if isinstance(raw_path, str):
+            search_path = raw_path
+    resolved = token if os.sep in token else shutil.which(token, path=search_path)
+    if not resolved:
+        return False
+    try:
+        resolved_path = Path(resolved).resolve()
+        base_resolved = basetemp.resolve()
+        return resolved_path.is_file() and resolved_path.is_relative_to(base_resolved)
+    except OSError:
+        return False
+
+
+def _check_blocked_tool(args: Any, executable: Any, *, env: Any, basetemp: Path) -> None:
+    candidates: list[tuple[str, str]] = []
     if executable is not None:
-        candidates.append(Path(os.fsdecode(executable)).name)
+        exec_str = os.fsdecode(executable)
+        candidates.append((Path(exec_str).name, exec_str))
     tokens = _extract_cmd_tokens(args)
     if tokens:
         first_name = Path(tokens[0]).name
-        candidates.append(first_name)
+        candidates.append((first_name, tokens[0]))
         # Also catch wrapper invocations like `env sudo ...` or `timeout 30 rpiboot ...`.
         if first_name in {"env", "timeout"}:
             for tok in tokens[1:]:
@@ -167,10 +186,12 @@ def _check_blocked_tool(args: Any, executable: Any) -> None:
                     continue
                 if first_name == "timeout" and tok.replace(".", "", 1).isdigit():
                     continue
-                candidates.append(Path(tok).name)
+                candidates.append((Path(tok).name, tok))
                 break
-    for name in candidates:
-        if name in _BLOCKED_PROVISION_TOOLS:
+    for name, raw_tok in candidates:
+        if name in _BLOCKED_PROVISION_TOOLS and not _is_test_fake_binary(
+            raw_tok, env=env, basetemp=basetemp
+        ):
             raise AssertionError(
                 f"provision unit test attempted to start real privileged tool {name!r}: {tokens!r}"
             )
@@ -206,18 +227,21 @@ def _check_not_dev_block_device(path: Any) -> None:
 
 @pytest.fixture(autouse=True)
 def _block_real_devices_and_privileged_tools_in_provision_tests(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     """R11: fail any provision unit test that tries to run real privileged tools or open /dev."""
     if not request.path.name.startswith("test_provision_"):
         return
 
+    basetemp = tmp_path_factory.getbasetemp()
     orig_popen_init = subprocess.Popen.__init__
     orig_os_open = os.open
     orig_io_open = io.open
 
     def _guarded_popen_init(self: Any, args: Any, *pargs: Any, **kwargs: Any) -> None:
-        _check_blocked_tool(args, kwargs.get("executable"))
+        _check_blocked_tool(args, kwargs.get("executable"), env=kwargs.get("env"), basetemp=basetemp)
         orig_popen_init(self, args, *pargs, **kwargs)
 
     def _guarded_os_open(path: Any, flags: int, *pargs: Any, **kwargs: Any) -> int:
