@@ -1,0 +1,453 @@
+"""Unit tests for secret reference resolution and zero-leak guarantees (ADR-0057 §2.3, §2.9, R2)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = [pytest.mark.unit]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROVISION_DIR = REPO_ROOT / "deploy" / "provision"
+
+if str(PROVISION_DIR) not in sys.path:
+    sys.path.insert(0, str(PROVISION_DIR))
+
+CANARY_GW_HASH = "$2b$12$CANARYGWSECRET0000000uABCDEFGHIJKLMNOPQRSTUVWXYZ01234"
+CANARY_WIFI_PSK = "CANARY-WIFI-PSK-99887766"
+CANARY_FLEET_TOKEN = "sft_CANARY_FLEET_TOKEN_77665544332211"
+
+
+def _make_secret_helper(path: Path, *, record_file: Path) -> Path:
+    script = path
+    script.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+kind, ref = sys.argv[1], sys.argv[2]
+Path({str(record_file)!r}).write_text(
+    json.dumps({{"argv": sys.argv, "env": dict(os.environ)}}),
+    encoding="utf-8",
+)
+if kind == "gateway_login":
+    print(json.dumps({{"user": "stationadmin", "password_hash": {CANARY_GW_HASH!r}}}))
+elif kind == "wifi":
+    print(json.dumps({{"ssid": "BenchLabNet", "psk": {CANARY_WIFI_PSK!r}}}))
+else:
+    sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o700)
+    return script
+
+
+class TestSecretResolution:
+    """Secret references resolve via command or prompt and never leak."""
+
+    def test_resolve_via_configured_command_without_secrets_in_argv_or_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from _provision import secrets as prov_secrets
+
+        record = tmp_path / "child_capture.json"
+        helper = _make_secret_helper(tmp_path / "secret_helper.py", record_file=record)
+        redactor = prov_secrets.SecretRedactor()
+        # Plant a secret in parent env to confirm it is stripped before spawning child.
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", CANARY_FLEET_TOKEN)
+        monkeypatch.setenv("SILVASONIC_WIFI_PSK", CANARY_WIFI_PSK)
+        redactor.register(CANARY_FLEET_TOKEN)
+
+        resolver = prov_secrets.SecretResolver(
+            command=[str(helper)],
+            redactor=redactor,
+        )
+        gw = resolver.resolve_gateway_login("bench-gw")
+        assert gw.user == "stationadmin"
+        assert gw.password_hash == CANARY_GW_HASH
+
+        captured = json.loads(record.read_text(encoding="utf-8"))
+        assert captured["argv"][1:] == ["gateway_login", "bench-gw"]
+        for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
+            assert secret not in json.dumps(captured)
+
+        wifi = resolver.resolve_wifi("site-a")
+        assert wifi.ssid == "BenchLabNet"
+        assert wifi.psk == CANARY_WIFI_PSK
+        captured2 = json.loads(record.read_text(encoding="utf-8"))
+        assert captured2["argv"][1:] == ["wifi", "site-a"]
+        for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
+            assert secret not in json.dumps(captured2)
+
+    def test_resolve_via_prompt_when_no_command_configured(self) -> None:
+        from _provision import secrets as prov_secrets
+
+        redactor = prov_secrets.SecretRedactor()
+        answers = iter(["benchuser", CANARY_GW_HASH, "BenchNet", CANARY_WIFI_PSK])
+        resolver = prov_secrets.SecretResolver(
+            command=None,
+            redactor=redactor,
+            prompt_text=lambda _p: next(answers),
+            prompt_secret=lambda _p: next(answers),
+        )
+        gw = resolver.resolve_gateway_login("bench-gw")
+        assert gw.user == "benchuser"
+        assert gw.password_hash == CANARY_GW_HASH
+        wifi = resolver.resolve_wifi("site-a")
+        assert wifi.ssid == "BenchNet"
+        assert wifi.psk == CANARY_WIFI_PSK
+
+    def test_redactor_scrubs_exceptions_and_subprocesses_refuse_secrets(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import secrets as prov_secrets
+
+        redactor = prov_secrets.SecretRedactor()
+        redactor.register(CANARY_GW_HASH)
+        redactor.register(CANARY_WIFI_PSK)
+        redactor.register(CANARY_FLEET_TOKEN)
+
+        scrubbed = redactor.redact(
+            f"failed with {CANARY_GW_HASH} and {CANARY_WIFI_PSK} and {CANARY_FLEET_TOKEN}"
+        )
+        for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
+            assert secret not in scrubbed
+
+        with pytest.raises(prov_secrets.SecretLeakError) as exc_info:
+            prov_secrets.run_clean_subprocess(
+                [sys.executable, "-c", "pass", CANARY_WIFI_PSK],
+                redactor=redactor,
+            )
+        assert CANARY_WIFI_PSK not in str(exc_info.value)
+
+        bad_env = dict(os.environ)
+        bad_env["CUSTOM_VAR"] = CANARY_FLEET_TOKEN
+        with pytest.raises(prov_secrets.SecretLeakError) as exc_info2:
+            prov_secrets.run_clean_subprocess(
+                [sys.executable, "-c", "pass"],
+                env=bad_env,
+                redactor=redactor,
+            )
+        assert CANARY_FLEET_TOKEN not in str(exc_info2.value)
+        assert not list(tmp_path.iterdir())
+
+    def test_helper_failure_error_never_contains_secret(self, tmp_path: Path) -> None:
+        from _provision import secrets as prov_secrets
+
+        bad_helper = tmp_path / "bad_helper.py"
+        bad_helper.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            f"sys.stderr.write('oops ' + {CANARY_WIFI_PSK!r} + '\\n')\n"
+            f"sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        bad_helper.chmod(0o700)
+        redactor = prov_secrets.SecretRedactor()
+        redactor.register(CANARY_WIFI_PSK)
+        resolver = prov_secrets.SecretResolver(command=[str(bad_helper)], redactor=redactor)
+
+        with pytest.raises(prov_secrets.SecretResolutionError) as exc_info:
+            resolver.resolve_wifi("site-a")
+        assert CANARY_WIFI_PSK not in str(exc_info.value)
+        assert CANARY_WIFI_PSK not in repr(exc_info.value.args)
+
+    def test_cli_check_with_known_secrets_leaks_nothing_anywhere(self, tmp_path: Path) -> None:
+        """Run CLI with secret-like violations and verify zero secrets in stdout/stderr/files."""
+        batch_file = tmp_path / "leak_check.toml"
+        batch_file.write_text(
+            f"""
+[batch]
+id = "leak-test"
+bundle = "missing.tar"
+fleet_token = "{CANARY_FLEET_TOKEN}"
+
+[[stations]]
+name = "Alpha"
+gateway_login = "admin:{CANARY_GW_HASH}"
+wifi = "ssid:{CANARY_WIFI_PSK}"
+wifi_country = "DE"
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_DIR / "provision.py"),
+                "check",
+                str(batch_file),
+                "--cache-dir",
+                str(tmp_path / "cache"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        combined = proc.stdout + proc.stderr
+        assert "secret_in_batch" in combined
+        for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
+            assert secret not in proc.stdout
+            assert secret not in proc.stderr
+        # No file outside batch_file may contain any canary secret or carry it in its name.
+        for p in tmp_path.rglob("*"):
+            for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
+                assert secret not in p.name
+            if p.is_file() and p != batch_file:
+                text = p.read_text(encoding="utf-8", errors="replace")
+                for secret in (CANARY_GW_HASH, CANARY_WIFI_PSK, CANARY_FLEET_TOKEN):
+                    assert secret not in text
+
+    def test_end_to_end_check_ledger_and_staging_leak_sweep(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Exercise check, ledger, and staging with canary secrets and sweep every output."""
+        from _provision import batch, bundle_cache, ledger, staging
+        from _provision import secrets as prov_secrets
+
+        from tests.unit._provision_fixtures import build_test_slot_bundle
+
+        built = build_test_slot_bundle(tmp_path / "b")
+        cache_dir = tmp_path / "cache"
+        models_dir = cache_dir / "models"
+        for rel_path, blob in built.model_blobs.items():
+            dst = models_dir / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        batch_file = tmp_path / "sweep.toml"
+        batch_file.write_text(
+            f"""
+[batch]
+id = "sweep-batch"
+bundle = "{built.bundle_path}"
+bundle_sha256 = "{built.bundle_sha256}"
+fleet_url = "https://fleet.example.invalid"
+
+[[stations]]
+name = "Sweep Station"
+wifi = "bench-wifi"
+wifi_country = "DE"
+gateway_login = "bench-gw"
+""",
+            encoding="utf-8",
+        )
+
+        # 1. Run CLI check
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_DIR / "provision.py"),
+                "check",
+                str(batch_file),
+                "--keyring",
+                str(built.keyring_path),
+                "--cache-dir",
+                str(cache_dir),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+        # 2. Resolve secrets via helper, claim in ledger, stage in memory, write written event
+        record = tmp_path / "helper_env.json"
+        helper = _make_secret_helper(tmp_path / "helper.py", record_file=record)
+        redactor = prov_secrets.SecretRedactor()
+        redactor.register(CANARY_FLEET_TOKEN)
+        resolver = prov_secrets.SecretResolver(command=[str(helper)], redactor=redactor)
+        gw = resolver.resolve_gateway_login("bench-gw")
+        wifi = resolver.resolve_wifi("bench-wifi")
+
+        spec, issues = batch.parse_and_validate_batch(batch_file)
+        assert not issues and spec is not None
+        prepared = bundle_cache.prepare_bundle_and_models(
+            built.bundle_path,
+            expected_sha256=built.bundle_sha256,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            redactor=redactor,
+        )
+
+        lp = ledger.ledger_path_for_batch(batch_file)
+        started = ledger.claim_next_station(
+            lp,
+            batch_id=spec.batch_id,
+            candidates=[(spec.stations[0].name, spec.stations[0].host)],
+            bundle_release=prepared.bundle_manifest.release,
+            bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+            redactor=redactor,
+        )
+        assert started is not None
+
+        enc_key_canary = ""
+        ssh_priv_canary = ""
+        with staging.stage_station(
+            spec,
+            spec.stations[0],
+            prepared=prepared,
+            gateway_login=gw,
+            wifi=wifi,
+            fleet_token=CANARY_FLEET_TOKEN,
+            existing_station_id=started.station_id,
+            redactor=redactor,
+        ) as staged:
+            enc_key_canary = (
+                (staged.data_dir / "identity" / "credentials" / "encryption-key")
+                .read_text("ascii")
+                .strip()
+            )
+            ssh_priv_canary = (
+                (staged.data_dir / "host" / "ssh" / "ssh_host_ed25519_key")
+                .read_text("utf-8")
+                .strip()
+            )
+            manifest_text = json.dumps(staged.manifest.to_dict())
+            written = ledger.LedgerEvent(
+                event="written",
+                batch_id=spec.batch_id,
+                station_id=staged.station_id,
+                name=spec.stations[0].name,
+                host=spec.stations[0].host,
+                bundle_release=prepared.bundle_manifest.release,
+                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                token_prefix="sft_CANA",
+                ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+            )
+            ledger.append_event(lp, written, redactor=redactor)
+
+        captured_io = capsys.readouterr()
+        all_canaries = (
+            CANARY_GW_HASH,
+            CANARY_WIFI_PSK,
+            CANARY_FLEET_TOKEN,
+            enc_key_canary,
+            ssh_priv_canary,
+        )
+        for secret in all_canaries:
+            assert secret
+            assert secret not in proc.stdout
+            assert secret not in proc.stderr
+            assert secret not in captured_io.out
+            assert secret not in captured_io.err
+            assert secret not in manifest_text
+            assert secret not in lp.read_text("utf-8")
+
+        # Sweep every file and filename created under tmp_path (excluding our test helper script).
+        for p in tmp_path.rglob("*"):
+            for secret in all_canaries:
+                assert secret not in p.name
+            if p.is_file() and p != helper:
+                text = p.read_text(encoding="utf-8", errors="replace")
+                for secret in all_canaries:
+                    assert secret not in text
+
+        # Verify no leftover staging directories remain in /dev/shm for our PID.
+        leftovers = list(Path("/dev/shm").glob(f"silvasonic-provision-{os.getpid()}-*"))
+        assert leftovers == []
+
+    def test_operator_secret_store_env_vars_preserved_while_silvasonic_secrets_stripped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F9: keep operator store env vars (pass, vault, op) while stripping tool secrets."""
+        from _provision import secrets as prov_secrets
+
+        redactor = prov_secrets.SecretRedactor()
+        redactor.register(CANARY_WIFI_PSK)
+        monkeypatch.setenv("PASSWORD_STORE_DIR", "/home/op/.password-store")
+        monkeypatch.setenv("VAULT_TOKEN", "operator-vault-session")
+        monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "operator-op-session")
+        monkeypatch.setenv("BW_SESSION", "operator-bw-session")
+        monkeypatch.setenv("SSH_AUTH_SOCK", "/run/agent")
+        monkeypatch.setenv("SILVASONIC_FLEET_TOKEN", CANARY_FLEET_TOKEN)
+        monkeypatch.setenv("SILVASONIC_WIFI_PSK", CANARY_WIFI_PSK)
+        monkeypatch.setenv("ARBITRARY_VAR_WITH_OUR_SECRET", CANARY_WIFI_PSK)
+
+        clean = prov_secrets.sanitized_child_env(None, redactor=redactor)
+        assert clean["PASSWORD_STORE_DIR"] == "/home/op/.password-store"
+        assert clean["VAULT_TOKEN"] == "operator-vault-session"
+        assert clean["OP_SERVICE_ACCOUNT_TOKEN"] == "operator-op-session"
+        assert clean["BW_SESSION"] == "operator-bw-session"
+        assert clean["SSH_AUTH_SOCK"] == "/run/agent"
+        assert "SILVASONIC_FLEET_TOKEN" not in clean
+        assert "SILVASONIC_WIFI_PSK" not in clean
+        assert "ARBITRARY_VAR_WITH_OUR_SECRET" not in clean
+
+    def test_secret_resolver_reads_operator_env_var_and_cli_override(self, tmp_path: Path) -> None:
+        """F10: configure the secret helper via SILVASONIC_PROVISION_SECRET_CMD or CLI."""
+        from _provision import secrets as prov_secrets
+
+        record = tmp_path / "env_helper.json"
+        helper = _make_secret_helper(tmp_path / "helper.py", record_file=record)
+        redactor = prov_secrets.SecretRedactor()
+
+        resolver = prov_secrets.SecretResolver.from_environment(
+            env={"SILVASONIC_PROVISION_SECRET_CMD": str(helper)},
+            redactor=redactor,
+        )
+        assert resolver.command == (str(helper),)
+        gw = resolver.resolve_gateway_login("bench-gw")
+        assert gw.user == "stationadmin"
+        assert gw.password_hash == CANARY_GW_HASH
+
+        # CLI override takes precedence over environment variable.
+        resolver_cli = prov_secrets.SecretResolver.from_environment(
+            cli_command=f"{helper}",
+            env={"SILVASONIC_PROVISION_SECRET_CMD": "/nonexistent/helper"},
+            redactor=redactor,
+        )
+        assert resolver_cli.command == (str(helper),)
+
+        # Empty/unset falls back to interactive prompt mode (command=None).
+        resolver_none = prov_secrets.SecretResolver.from_environment(env={}, redactor=redactor)
+        assert resolver_none.command is None
+
+        # Secret embedded in command string is refused.
+        with pytest.raises(prov_secrets.SecretLeakError):
+            prov_secrets.SecretResolver.from_environment(
+                env={"SILVASONIC_PROVISION_SECRET_CMD": f"{helper} {CANARY_FLEET_TOKEN}"},
+                redactor=redactor,
+            )
+
+    def test_helper_failure_with_unregistered_secret_in_stderr_never_leaks(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: helper stderr may carry an unseen secret and must not be echoed into exceptions."""
+        from _provision import secrets as prov_secrets
+
+        unseen = "UNREGISTERED-PSK-55443322"
+        bad_helper = tmp_path / "noisy_helper.py"
+        bad_helper.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            f"sys.stderr.write('debug: psk={unseen}\\n')\n"
+            "sys.exit(3)\n",
+            encoding="utf-8",
+        )
+        bad_helper.chmod(0o700)
+        resolver = prov_secrets.SecretResolver(command=[str(bad_helper)])
+        with pytest.raises(prov_secrets.SecretResolutionError) as exc_info:
+            resolver.resolve_wifi("site-a")
+        assert unseen not in str(exc_info.value)
+        assert "exit status 3" in str(exc_info.value)
+
+    def test_redactor_scrubs_json_escaped_secrets(self) -> None:
+        """L3: secrets containing quotes, backslashes, or non-ASCII are redacted inside JSON."""
+        from _provision import secrets as prov_secrets
+
+        redactor = prov_secrets.SecretRedactor()
+        secret = 'pa"ss\\word-ÄÖ-12345'
+        redactor.register(secret)
+        dumped_ascii = json.dumps({"detail": f"failed with {secret}"})
+        dumped_utf8 = json.dumps({"detail": f"failed with {secret}"}, ensure_ascii=False)
+
+        assert redactor.contains_secret(dumped_ascii)
+        assert redactor.contains_secret(dumped_utf8)
+        assert json.loads(redactor.redact(dumped_ascii))["detail"] == "failed with [REDACTED]"
+        assert json.loads(redactor.redact(dumped_utf8))["detail"] == "failed with [REDACTED]"
