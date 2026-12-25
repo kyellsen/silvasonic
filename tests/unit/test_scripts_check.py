@@ -667,3 +667,92 @@ class TestRootConftestSlimming:
         with pytest.raises(StopIteration):
             next(gen)
         assert events == [("enter", args), ("exit", args)]
+
+
+@pytest.mark.unit
+class TestBoundaryGatesStage:
+    """R6: boundary gates run early in ``just check`` and are not duplicated in ``just ci``."""
+
+    def test_check_static_includes_boundary_gates_while_verify_and_ci_do_not(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``just check`` runs Boundary Gates; ``--verify`` and ``just ci`` skip duplicates."""
+        import ci as ci_module
+
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        static_stages: dict[str, object] = {}
+        verify_stages: dict[str, object] = {}
+
+        def capture(bucket: dict[str, object]) -> Any:
+            def fake_pipeline(all_stages: list[tuple[str, object]], **_kwargs: object) -> bool:
+                bucket.update(dict(all_stages))
+                return True
+
+            return fake_pipeline
+
+        monkeypatch.setattr(check.sys, "argv", ["scripts/check.py", "--static"])
+        with (
+            patch.object(check, "ensure_initialized"),
+            patch.object(check, "run_pipeline", side_effect=capture(static_stages)),
+        ):
+            check.main()
+
+        monkeypatch.setattr(check.sys, "argv", ["scripts/check.py", "--verify"])
+        with (
+            patch.object(check, "ensure_initialized"),
+            patch.object(check, "run_pipeline", side_effect=capture(verify_stages)),
+        ):
+            check.main()
+
+        assert "Boundary Gates" in static_stages
+        assert "Boundary Gates" in check.ALWAYS_RUN_STAGES
+        assert "Boundary Gates" not in verify_stages
+        assert "Boundary Gates" not in ci_module.ALWAYS_RUN_STAGES
+        assert "Boundary Gates" not in ci_module._PUSH_GATE_STAGES
+        ci_source = (Path(__file__).resolve().parents[2] / "scripts" / "ci.py").read_text(
+            encoding="utf-8"
+        )
+        assert '"Boundary Gates"' not in ci_source
+
+    def test_select_boundary_gates_narrows_by_changed_paths_and_fails_closed(self) -> None:
+        """Selects only matching boundary gates for Python, units, contracts, or web/ changes."""
+        select = check.select_boundary_gates
+
+        py_docs, web_docs = select(["README.md", "docs/adr/0001-something.md"])
+        assert py_docs == ()
+        assert web_docs is False
+
+        py_only, web_py = select(["services/api/src/silvasonic/api/app.py"])
+        assert "tests/unit/test_gate_imports.py" in py_only
+        assert "tests/unit/test_gate_table_writers.py" in py_only
+        assert "tests/unit/test_gate_orm_ddl.py" in py_only
+        assert "tests/unit/test_gate_central.py" in py_only
+        assert "tests/unit/test_gate_paths.py" in py_only
+        assert "tests/unit/test_contracts.py" in py_only
+        assert "packages/core/tests/unit/test_api_contract_models.py" in py_only
+        assert web_py is False
+
+        py_unit, web_unit = select(["deploy/native/stage2/systemd/silvasonic-api.service"])
+        assert "tests/unit/test_native_units.py" in py_unit
+        assert "tests/unit/test_gate_central.py" in py_unit
+        assert web_unit is False
+
+        py_contract, web_contract = select(["contracts/recorder-config/schema.json"])
+        assert "tests/unit/test_contracts.py" in py_contract
+        assert "packages/core/tests/unit/test_api_contract_models.py" in py_contract
+        assert web_contract is False
+
+        py_openapi, web_openapi = select(["docs/api/openapi.yaml"])
+        assert "tests/unit/test_contracts.py" in py_openapi
+        assert "packages/core/tests/unit/test_api_contract_models.py" in py_openapi
+        assert web_openapi is False
+
+        py_web, web_web = select(["web/src/lib/fleet/StationCard.svelte"])
+        assert py_web == ()
+        assert web_web is True
+
+        py_all, web_all = select(None)
+        assert "tests/unit/test_gate_imports.py" in py_all
+        assert "tests/unit/test_native_units.py" in py_all
+        assert "tests/unit/test_contracts.py" in py_all
+        assert web_all is True
