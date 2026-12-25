@@ -211,7 +211,7 @@ class TestLedgerTornLastLine:
     def test_complete_last_line_with_unknown_event_raises_corruption_not_torn(
         self, tmp_path: Path
     ) -> None:
-        """L7: a complete JSON last line with an unknown event kind is schema corruption, not torn."""
+        """L7: a complete JSON last line with an unknown event is schema corruption, not torn."""
         from _provision import ledger
 
         lp = tmp_path / "future.ledger.jsonl"
@@ -635,7 +635,9 @@ except ledger.LedgerError as exc:
         lp = tmp_path / "lifecycle.ledger.jsonl"
         sid = str(uuid.uuid4())
         for kind in ("started", "written", "replaced"):
-            ledger.append_event(lp, _sample_event(event=kind, station_id=sid, name="One", host="h-one"))
+            ledger.append_event(
+                lp, _sample_event(event=kind, station_id=sid, name="One", host="h-one")
+            )
 
         # M1: plain claim after 'replaced' must be refused without replace=True.
         with pytest.raises(ledger.LedgerError, match="replace"):

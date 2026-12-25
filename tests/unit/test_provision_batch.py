@@ -895,7 +895,7 @@ timezone = "No/SuchZone"
     def test_check_cli_refuses_name_already_written_under_another_host(
         self, tmp_path: Path
     ) -> None:
-        """L1 (B24): a station name already written in the ledger is refused even with a new host."""
+        """L1 (B24): a station name already written in the ledger is refused with a new host."""
         from _provision import ledger
 
         built = build_test_slot_bundle(tmp_path / "name_dup")
@@ -946,7 +946,7 @@ timezone = "No/SuchZone"
     def test_exact_lines_for_multiline_ssh_keys_url_token_and_bundle_errors(
         self, tmp_path: Path
     ) -> None:
-        """L8: multi-line ssh_keys entries, URL tokens, and bundle errors carry exact line numbers."""
+        """L8: multi-line ssh_keys, URL tokens, and bundle errors carry exact line numbers."""
         from _provision import batch
 
         garbage_bundle = tmp_path / "garbage.tar"

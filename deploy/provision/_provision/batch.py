@@ -345,11 +345,10 @@ def _scan_toml_lines(text: str) -> dict[str, int]:
                 if delta > 0:
                     bracket_depth = delta
                     active_array_key = full_key
-                    active_array_idx = 0
                     n_items = _count_array_items_on_line(rhs_s)
-                    for _ in range(n_items):
-                        line_map.setdefault(f"{active_array_key}[{active_array_idx}]", line_no)
-                        active_array_idx += 1
+                    for item_idx in range(n_items):
+                        line_map.setdefault(f"{active_array_key}[{item_idx}]", line_no)
+                    active_array_idx = n_items
 
     return line_map
 

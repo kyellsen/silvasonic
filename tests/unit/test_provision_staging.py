@@ -469,13 +469,14 @@ class TestStagedTreeAndManifest:
             assert "ssid=\\sLab;Net\n" in text
             assert "psk=pa\\\\ss\\\\nword;1 \n" in text
 
-            # When NetworkManager's libnm (gi NM 1.0) is available on the host, round-trip through it
-            # without silently swallowing reader failures (L4).
+            # When libnm (gi NM 1.0) is available on the host, round-trip through it without
+            # silently swallowing reader failures (L4).
             nm_avail = subprocess.run(
                 [
                     "/usr/bin/python3",
                     "-c",
-                    "import gi; gi.require_version('NM', '1.0'); from gi.repository import NM, GLib",
+                    "import gi; gi.require_version('NM', '1.0'); "
+                    "from gi.repository import NM, GLib",
                 ],
                 capture_output=True,
                 text=True,
@@ -491,9 +492,12 @@ class TestStagedTreeAndManifest:
                             "from gi.repository import NM, GLib; "
                             "kf = GLib.KeyFile(); "
                             "kf.load_from_file(sys.argv[1], GLib.KeyFileFlags.NONE); "
-                            "con = NM.keyfile_read(kf, '/', NM.KeyfileHandlerFlags.NONE, None, None); "
-                            "w = con.get_setting_wireless(); s = con.get_setting_wireless_security(); "
-                            "print(json.dumps({'ssid': list(w.get_ssid().get_data()), 'psk': s.get_psk()}))"
+                            "con = NM.keyfile_read(kf, '/', "
+                            "NM.KeyfileHandlerFlags.NONE, None, None); "
+                            "w = con.get_setting_wireless(); "
+                            "s = con.get_setting_wireless_security(); "
+                            "print(json.dumps({'ssid': list(w.get_ssid().get_data()), "
+                            "'psk': s.get_psk()}))"
                         ),
                         str(nm_file),
                     ],
@@ -554,8 +558,10 @@ class TestStagedTreeAndManifest:
                                 "from gi.repository import NM, GLib; "
                                 "kf = GLib.KeyFile(); "
                                 "kf.load_from_file(sys.argv[1], GLib.KeyFileFlags.NONE); "
-                                "con = NM.keyfile_read(kf, '/', NM.KeyfileHandlerFlags.NONE, None, None); "
-                                "print(json.dumps(list(con.get_setting_wireless().get_ssid().get_data())))"
+                                "con = NM.keyfile_read(kf, '/', "
+                                "NM.KeyfileHandlerFlags.NONE, None, None); "
+                                "w = con.get_setting_wireless(); "
+                                "print(json.dumps(list(w.get_ssid().get_data())))"
                             ),
                             str(nm_file),
                         ],
@@ -569,7 +575,6 @@ class TestStagedTreeAndManifest:
     def test_station_seed_survives_unicode_line_separator_u2028(self, tmp_path: Path) -> None:
         """L8: U+2028 / U+2029 in a station name must survive station-seed.yml round-trip."""
         import yaml
-
         from _provision import batch, staging
         from _provision import secrets as prov_secrets
 
