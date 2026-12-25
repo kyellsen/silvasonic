@@ -197,6 +197,7 @@ class ExistingStationProbe:
     has_recordings: bool = False
     recording_samples: tuple[str, ...] = ()
     probe_error: str | None = None
+    unreadable_io_error: bool = False
 
 
 @dataclass(frozen=True)
@@ -621,8 +622,27 @@ def probe_existing_station_data(
     """
     try:
         parsed = table.parse_gpt(disk_path)
-    except (table.TableParseError, table.InvalidLayoutError, OSError):
+    except (table.TableParseError, table.InvalidLayoutError):
         return ExistingStationProbe(has_six_labels=False)
+    except PermissionError as exc:
+        return ExistingStationProbe(
+            has_six_labels=False,
+            unreadable_io_error=True,
+            probe_error=(
+                f"cannot read {disk_path} to check for existing station data "
+                f"({exc.strerror or 'permission denied'}; operator must be able to read the "
+                "target block device, e.g. via the 'disk' group or udev ACL)"
+            ),
+        )
+    except OSError as exc:
+        return ExistingStationProbe(
+            has_six_labels=False,
+            unreadable_io_error=True,
+            probe_error=(
+                f"cannot read {disk_path} to check for existing station data "
+                f"({exc.strerror or exc})"
+            ),
+        )
 
     labels = {part.label for part in parsed.partitions}
     if labels != set(table.PARTITION_LABELS):
@@ -839,11 +859,24 @@ def check_no_existing_station_data(
     redactor: SecretRedactor | None = None,
 ) -> ExistingStationProbe:
     """Refuse an existing Silvasonic station medium with ``station-id`` or recordings."""
-    probe = (
-        probe_fn(Path(disk.real_path))
-        if probe_fn is not None
-        else probe_existing_station_data(Path(disk.real_path), redactor=redactor)
-    )
+    try:
+        probe = (
+            probe_fn(Path(disk.real_path))
+            if probe_fn is not None
+            else probe_existing_station_data(Path(disk.real_path), redactor=redactor)
+        )
+    except OSError as exc:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"cannot read {disk.path} to check for existing station data: {exc.strerror or exc}",
+        ) from exc
+
+    if probe.unreadable_io_error:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            probe.probe_error or f"cannot read {disk.path} to inspect for existing station data",
+        )
+
     if not probe.has_six_labels:
         return probe
 
