@@ -35,6 +35,7 @@ import type { Problem } from "#lib/api/problem.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/components/ConfirmDialog.svelte";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
@@ -44,7 +45,6 @@ import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { formatPercent } from "#lib/format/number.ts";
 import { formatDateTime } from "#lib/format/time.ts";
 import { i18n, problemText } from "#lib/i18n/locale.svelte.ts";
-import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import {
   type Countries,
   countryName,

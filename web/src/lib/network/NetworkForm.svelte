@@ -20,9 +20,9 @@ import ShieldAlert from "@lucide/svelte/icons/shield-alert";
 import { Dialog } from "bits-ui";
 import type { Schemas } from "#lib/api/client.ts";
 import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
+import { ARM_MS } from "#lib/components/guard.ts";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
-import { ARM_MS } from "./guard.ts";
 import { isPlain } from "./transport.ts";
 
 /** What the form is for: a new network, perhaps one found by a scan, or a known one. */

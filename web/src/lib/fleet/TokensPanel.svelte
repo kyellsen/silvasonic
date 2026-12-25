@@ -7,12 +7,12 @@ import Copy from "@lucide/svelte/icons/copy";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/components/ConfirmDialog.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { fleetProblemText, fleetWords } from "./words.ts";
 

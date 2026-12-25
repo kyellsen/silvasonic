@@ -101,7 +101,7 @@ function extractFromScript(scriptText: string, fileName: string): string[] {
       node.arguments.length > 0
     ) {
       const arg = node.arguments[0];
-      if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+      if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
         specs.push(arg.text);
       }
     } else if (
@@ -123,7 +123,9 @@ function extractSpecifiers(source: string, fileRel: string): string[] {
   if (fileRel.endsWith(".svelte")) {
     const specs: string[] = [];
     for (const match of source.matchAll(SVELTE_SCRIPT_RE)) {
-      specs.push(...extractFromScript(match[1], `${fileRel}.ts`));
+      if (match[1] !== undefined) {
+        specs.push(...extractFromScript(match[1], `${fileRel}.ts`));
+      }
     }
     return specs;
   }

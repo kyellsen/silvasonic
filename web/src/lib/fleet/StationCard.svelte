@@ -9,6 +9,7 @@
 // list could not be read again (`past`): its state is the server's last word.
 import type { FleetSchemas } from "#lib/api/fleet.ts";
 import Facts from "#lib/components/Facts.svelte";
+import { cleanupForecast } from "#lib/components/forecast.ts";
 import StateDot from "#lib/components/StateDot.svelte";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatDateTime, formatRelative } from "#lib/format/time.ts";
@@ -20,7 +21,6 @@ import {
   stationStateLabel,
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
-import { cleanupForecast } from "#lib/station/forecast.ts";
 import { detectionsToday, formatClockSummary, stateTone, zoneOf } from "./stations.ts";
 
 let {

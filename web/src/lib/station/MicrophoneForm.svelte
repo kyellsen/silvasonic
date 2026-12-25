@@ -14,11 +14,11 @@ import {
 import { Query } from "#lib/api/query.svelte.ts";
 import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/components/ConfirmDialog.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import { problemText } from "#lib/i18n/locale.svelte.ts";
 import { enrollmentLabel } from "#lib/labels.ts";
-import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { station } from "#lib/shell/station.svelte.ts";
 import {
