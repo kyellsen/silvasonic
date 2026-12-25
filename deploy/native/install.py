@@ -4111,7 +4111,9 @@ def _ensure_encryption_key_in_dir(
         )
         if needs_dir_fix:
             if actions is not None:
-                actions.append(f"tighten credentials dir {cred_dir} to 0700 root:root")
+                tighten_msg = f"tighten credentials dir {cred_dir} to 0700 root:root"
+                if tighten_msg not in actions:
+                    actions.append(tighten_msg)
             if not dry_run:
                 os.chmod(cred_dir, 0o700)
                 if os.geteuid() == 0:
@@ -4119,7 +4121,9 @@ def _ensure_encryption_key_in_dir(
         return key_path, False
 
     if actions is not None:
-        actions.append(f"generate encryption key {key_path} (mode 0600)")
+        gen_msg = f"generate encryption key {key_path} (mode 0600)"
+        if gen_msg not in actions:
+            actions.append(gen_msg)
     if dry_run:
         return key_path, True
 
@@ -10455,13 +10459,13 @@ def _cmd_install_unlocked(
                 )
             pruned_set_aside_conv: list[str] = []
             nh_link_migrated_conv = False
+            if is_stage2 and _release_uses_network_helper_marker(release_dir):
+                nh_link_migrated_conv = _remove_legacy_network_helper_link(
+                    root, dry_run=dry_run, actions=actions
+                )
             if not dry_run:
                 _clear_switch_record(root)
                 if is_stage2:
-                    if _release_uses_network_helper_marker(release_dir):
-                        nh_link_migrated_conv = _remove_legacy_network_helper_link(
-                            root, dry_run=False, actions=actions
-                        )
                     db_path_conv = under_root(root, env.data_root) / "database" / "silvasonic.db"
                     pruned_set_aside_conv = _run_set_aside_prune(
                         release_dir,
@@ -10499,13 +10503,13 @@ def _cmd_install_unlocked(
             return res
         pruned_set_aside_cur: list[str] = []
         nh_link_migrated_cur = False
+        if is_stage2 and _release_uses_network_helper_marker(release_dir):
+            nh_link_migrated_cur = _remove_legacy_network_helper_link(
+                root, dry_run=dry_run, actions=actions
+            )
         if not dry_run:
             _clear_switch_record(root)
             if is_stage2:
-                if _release_uses_network_helper_marker(release_dir):
-                    nh_link_migrated_cur = _remove_legacy_network_helper_link(
-                        root, dry_run=False, actions=actions
-                    )
                 db_path_cur = under_root(root, env.data_root) / "database" / "silvasonic.db"
                 pruned_set_aside_cur = _run_set_aside_prune(
                     release_dir,
@@ -10625,6 +10629,41 @@ def _cmd_install_unlocked(
         _atomic_symlink(root / _CURRENT_REL, f"releases/{release_id}", root=root)
 
     if dry_run:
+        target_uses_nh_marker_dry = is_stage2 and _release_uses_network_helper_marker(
+            source_files=files
+        )
+        if is_stage2:
+            db_path_dry_id = under_root(root, env.data_root) / "database" / "silvasonic.db"
+            db_owner_dry = (
+                _resolve_db_owner(db_path_dry_id, owner)
+                if root == Path("/") and os.geteuid() == 0 and db_path_dry_id.is_file()
+                else owner
+            )
+            init_identity(
+                root / "etc" / "silvasonic",
+                db_path=(
+                    db_path_dry_id
+                    if (db_path_dry_id.exists() or db_path_dry_id.is_symlink())
+                    else None
+                ),
+                db_owner=db_owner_dry,
+                use_runuser=root == Path("/"),
+                dry_run=True,
+                allow_unprivileged=True,
+                actions=actions,
+            )
+            if (
+                target_uses_nh_marker_dry
+                and _has_legacy_network_helper_link(root)
+                and not (root / _NETWORK_HELPER_MARKER_REL).exists()
+            ):
+                set_network_helper(
+                    root / "etc" / "silvasonic",
+                    enabled=True,
+                    dry_run=True,
+                    allow_unprivileged=True,
+                    actions=actions,
+                )
         dry_changes: dict[str, Any] = {}
         apply_host_files(
             root,
@@ -10672,6 +10711,8 @@ def _cmd_install_unlocked(
         active_units = _list_active_recorder_units()
         for unit in active_units:
             actions.append(f"restart {unit} and verify release {release_id}")
+        if is_stage2 and target_uses_nh_marker_dry:
+            _remove_legacy_network_helper_link(root, dry_run=True, actions=actions)
         dry_res: dict[str, Any] = {
             "ok": True,
             "command": "install",
