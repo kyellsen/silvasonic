@@ -1666,3 +1666,110 @@ class TestAbp4bR1SetFleetReportInterval:
         assert rc_fix == 0, doc_fix
         assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=240\n" in env_path.read_text(encoding="utf-8")
         assert tok_path.read_text(encoding="utf-8") == f"{new_token}\n"
+
+
+# ---------------------------------------------------------------------------
+# abp4b R2 (L2): --identity-dir refuses missing parent directory
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR2IdentityDirParent:
+    """abp4b R2 (L2): --identity-dir refuses missing parent with exit 3; --root keeps behaviour."""
+
+    def test_r2_all_four_commands_refuse_missing_parent_before_creating_anything(
+        self, tmp_path: Path
+    ) -> None:
+        unmounted_base = tmp_path / "not-mounted"
+        id_dir = unmounted_base / "data" / "identity"
+
+        cases: list[tuple[list[str], str | None]] = [
+            (["init-identity", "--identity-dir", str(id_dir)], None),
+            (
+                ["set-gateway-login", "--identity-dir", str(id_dir), "--password-stdin"],
+                "UnmountedPass-1!\n",
+            ),
+            (
+                [
+                    "set-fleet",
+                    "--identity-dir",
+                    str(id_dir),
+                    "--url",
+                    "https://fleet.example.invalid",
+                    "--token-stdin",
+                ],
+                "sft_UnmountedToken123456\n",
+            ),
+            (["set-fleet", "--identity-dir", str(id_dir), "--disable"], None),
+            (["set-network-helper", "on", "--identity-dir", str(id_dir)], None),
+            (["set-network-helper", "off", "--identity-dir", str(id_dir)], None),
+        ]
+        for argv, stdin_text in cases:
+            rc, doc, _, _ = _run_cli(argv, stdin_text=stdin_text)
+            assert rc == 3, (argv, doc)
+            assert doc.get("ok") is False
+            err_lower = doc.get("error", "").lower()
+            assert "data partition" in err_lower and "not mounted" in err_lower, (argv, doc)
+            assert not unmounted_base.exists(), (argv, "must not create missing ancestor")
+
+        # Parent that is a regular file is also refused with exit 3.
+        file_parent = tmp_path / "not-a-dir"
+        file_parent.write_text("file\n", encoding="utf-8")
+        rc_file, doc_file, _, _ = _run_cli(
+            ["init-identity", "--identity-dir", str(file_parent / "identity")]
+        )
+        assert rc_file == 3, doc_file
+        assert "not mounted" in doc_file.get("error", "").lower(), doc_file
+
+    def test_r2_missing_leaf_identity_dir_is_created_and_root_keeps_behaviour(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Existing parent with missing leaf --identity-dir succeeds for all four commands.
+        mounted = tmp_path / "mounted-data"
+        mounted.mkdir()
+
+        id_init = mounted / "id-init"
+        rc1, doc1, _, _ = _run_cli(["init-identity", "--identity-dir", str(id_init)])
+        assert rc1 == 0, doc1
+        assert (id_init / "station-id").is_file()
+
+        id_gw = mounted / "id-gw"
+        rc2, doc2, _, _ = _run_cli(
+            ["set-gateway-login", "--identity-dir", str(id_gw), "--password-stdin"],
+            stdin_text="LeafCreatePass-1!\n",
+        )
+        assert rc2 == 0, doc2
+        assert (id_gw / "gateway.env").is_file()
+
+        id_fl = mounted / "id-fl"
+        rc3, doc3, _, _ = _run_cli(
+            [
+                "set-fleet",
+                "--identity-dir",
+                str(id_fl),
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text="sft_LeafCreateToken12345\n",
+        )
+        assert rc3 == 0, doc3
+        assert (id_fl / "fleet.env").is_file()
+
+        id_nh = mounted / "id-nh"
+        rc4, doc4, _, _ = _run_cli(["set-network-helper", "on", "--identity-dir", str(id_nh)])
+        assert rc4 == 0, doc4
+        assert (id_nh / "network-helper.enabled").is_file()
+
+        # 2. --root with empty root directory (no etc/ yet) keeps creating etc/silvasonic.
+        empty_root = tmp_path / "empty-root"
+        empty_root.mkdir()
+        rc_r1, doc_r1, _, _ = _run_cli(["--root", str(empty_root), "init-identity"])
+        assert rc_r1 == 0, doc_r1
+        assert (empty_root / "etc" / "silvasonic" / "station-id").is_file()
+
+        empty_root2 = tmp_path / "empty-root-2"
+        empty_root2.mkdir()
+        rc_r2, doc_r2, _, _ = _run_cli(["--root", str(empty_root2), "set-network-helper", "on"])
+        assert rc_r2 == 0, doc_r2
+        assert (empty_root2 / "etc" / "silvasonic" / "network-helper.enabled").is_file()
