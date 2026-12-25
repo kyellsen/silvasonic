@@ -763,3 +763,86 @@ class TestSizeFiguresAndRpiboot:
             disks.boot_rpiboot_usb_disk_mode(
                 str(fake_bin), gadget, timeout_s=90, runner=_fail_runner
             )
+
+    def test_r3_l4_non_512_logical_sector_disk_refused_in_parent_and_child(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 L4: parse lsblk LOG-SEC and refuse 4096-byte logical sectors in parent/child."""
+        from _provision import disks, writer_child
+
+        payload = json.dumps(
+            {
+                "blockdevices": [
+                    {
+                        "name": "/dev/sdb",
+                        "path": "/dev/sdb",
+                        "size": 256 * 10**9,
+                        "tran": "usb",
+                        "rm": True,
+                        "type": "disk",
+                        "model": "NVMe 4Kn Enclosure",
+                        "serial": "NVME-4KN-1",
+                        "mountpoints": [],
+                        "fstype": None,
+                        "log-sec": 4096,
+                    }
+                ]
+            }
+        )
+        parsed = disks.parse_lsblk_disks(payload)
+        assert len(parsed) == 1
+        assert parsed[0].logical_sector_size == 4096
+
+        # Parent validation refuses 4096-byte logical sectors.
+        with pytest.raises(disks.DiskRefusalError, match="4096") as exc_parent:
+            disks.validate_target_disk(parsed[0], parsed)
+        assert exc_parent.value.rule == disks.RULE_NODE_TYPE
+
+        # Child independently refuses a 4096-byte logical sector disk (leaving sparse file intact).
+        sparse = _make_sparse_file(tmp_path / "disk_4kn.raw", 64 * 10**9)
+        before_fp = _disk_digest(sparse)
+        st = sparse.stat()
+        disk_4kn = disks.DiskInfo(
+            name="sdb",
+            path=str(sparse),
+            real_path=str(sparse.resolve()),
+            size_bytes=st.st_size,
+            tran="usb",
+            removable=True,
+            disk_type="disk",
+            model="NVMe 4Kn Enclosure",
+            serial="NVME-4KN-1",
+            st_rdev=st.st_rdev,
+            st_ino=st.st_ino,
+            is_block_device=False,
+            is_regular_file=True,
+            logical_sector_size=4096,
+        )
+        plan = writer_child.WritePlan(
+            device_path=str(sparse),
+            expected_real_path=str(sparse.resolve()),
+            expected_model=disk_4kn.model,
+            expected_serial=disk_4kn.serial,
+            expected_size_bytes=disk_4kn.size_bytes,
+            expected_st_rdev=disk_4kn.st_rdev,
+            expected_st_ino=disk_4kn.st_ino,
+            boot_img_path=str(tmp_path / "boot.img"),
+            boot_size_bytes=4096,
+            boot_sha256="0" * 64,
+            root_img_path=str(tmp_path / "root.img"),
+            root_size_bytes=4096,
+            root_sha256="0" * 64,
+            bootsel_dir=str(tmp_path),
+            data_dir=str(tmp_path),
+            data_manifest=(),
+            readback_files=(),
+        )
+        with pytest.raises(disks.DiskRefusalError, match="4096") as exc_child:
+            writer_child.execute_write_plan(
+                plan,
+                facts_reader=lambda: [disk_4kn],
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_child.value.rule == disks.RULE_NODE_TYPE
+        assert _disk_digest(sparse) == before_fp
+        sparse.unlink(missing_ok=True)
