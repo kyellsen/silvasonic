@@ -148,11 +148,19 @@ class Location(BaseModel):
     elevation_m: float | None = None
 
 
+class StationSlot(BaseModel):
+    """Active A/B system slot (``StationSlot``)."""
+
+    booted: Literal["a", "b"]
+    accepted: bool
+
+
 class StationSoftware(BaseModel):
     """Software the station runs (``Station.software``)."""
 
     version: str
     api_version: str
+    slot: StationSlot | None = None
 
 
 class StationHardware(BaseModel):

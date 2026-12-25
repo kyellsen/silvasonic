@@ -85,6 +85,12 @@ from .slot_bundle import (
     SlotBundleModelRef,
     SlotImageSpec,
 )
+from .station_seed import (
+    STATION_SEED_MAX_BYTES,
+    STATION_SEED_SCHEMA_VERSION,
+    StationSeed,
+    StationSeedStation,
+)
 from .status import HeartbeatPayload, RecorderState, RecorderStatus, RecorderStatusReason
 
 __all__ = [
@@ -95,6 +101,8 @@ __all__ = [
     "QUANTITY_CATALOGUE",
     "SLOT_BUNDLE_CONTRACT_VERSION",
     "SLOT_PLATFORM_PATTERN",
+    "STATION_SEED_MAX_BYTES",
+    "STATION_SEED_SCHEMA_VERSION",
     "Aggregation",
     "AlsaDeviceSelector",
     "AnalysisState",
@@ -142,6 +150,8 @@ __all__ = [
     "SlotBundleModelRef",
     "SlotImageSpec",
     "SourceKind",
+    "StationSeed",
+    "StationSeedStation",
     "StationSettings",
     "StorageSettings",
     "StreamConfig",

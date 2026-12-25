@@ -113,6 +113,8 @@ nav:
       - "ADR-0055: Agent-Native Access (MCP)": adr/0055-agent-native-access-mcp.md
       - "ADR-0056: Station State Layout for A/B Updates": adr/0056-station-state-layout-for-ab-updates.md
       - "ADR-0057: Provisioning New Stations": adr/0057-provisioning-new-stations.md
+      - "ADR-0058: Central Applications": adr/0058-central-applications.md
+      - "ADR-0059: Station Services to Rust": adr/0059-station-services-to-rust.md
   - Development:
       - "Milestone v0.1.0": development/milestones/milestone_0_1_0.md
       - "Milestone v0.2.0": development/milestones/milestone_0_2_0.md

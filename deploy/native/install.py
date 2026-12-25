@@ -3848,6 +3848,9 @@ def _main():
         has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
     except OSError:
         has_nonempty_wal = False
+    if not has_nonempty_wal and st.st_size == 0:
+        print(json.dumps({"status": "absent"}))
+        return
     query = "mode=ro" if has_nonempty_wal else "mode=ro&immutable=1"
     uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?" + query
     con = sqlite3.connect(uri, uri=True, timeout=15.0)
@@ -3949,13 +3952,30 @@ def _read_db_station_id(
     return _validate_uuid(f"database {db_path} settings.station.id", raw_sid)
 
 
+def _station_id_mismatch_message(sid_path: Path, file_id: str, db_path: Path, db_id: str) -> str:
+    """Format an actionable error message when ``station-id`` and database disagree (R3, F4)."""
+    return (
+        f"station-id file {sid_path} ({file_id}) disagrees with database {db_path} ({db_id}); "
+        "running services and the fleet report the database identifier — "
+        f"re-attach the matching data medium or replace {sid_path} with the intended "
+        "identifier before re-running"
+    )
+
+
 def _check_station_id_preflight(
     root: Path,
     env: StationEnv,
     owner: OwnerInfo | None,
-) -> None:
-    """Validate existing ``station-id`` or readable DB identity before mutating a station (M1)."""
+) -> str | None:
+    """Validate existing ``station-id`` and DB identity consistency before mutating (M1, R3, F3).
+
+    When ``station-id`` already exists as a valid UUID, a real mismatch against the database
+    is refused in preflight, while an unreadable or damaged database returns a warning message
+    naming the database so ``install`` is not blocked from repairing a release or re-applying
+    host files (F3, L3).
+    """
     sid_path = root / _STATION_ID_REL
+    existing_id: str | None = None
     if sid_path.is_symlink():
         raise InstallerError(EXIT_PRECONDITION, f"refusing symlink station-id file: {sid_path}")
     if sid_path.exists():
@@ -3969,16 +3989,30 @@ def _check_station_id_preflight(
             raise InstallerError(
                 EXIT_PRECONDITION, f"cannot read existing station-id {sid_path}: {exc}"
             ) from exc
-        _validate_uuid(str(sid_path), raw)
-        return
+        existing_id = _validate_uuid(str(sid_path), raw)
     db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
     if not db_path.exists() and not db_path.is_symlink():
-        return
+        return None
     is_live = root == Path("/")
     db_owner: OwnerInfo | None = None
     if is_live and os.geteuid() == 0 and owner is not None:
         db_owner = _resolve_db_owner(db_path, owner)
+    if existing_id is not None:
+        try:
+            db_id = _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
+        except InstallerError as exc:
+            return (
+                f"could not read database {db_path} ({exc}); "
+                "station-id and database identifiers were not compared"
+            )
+        if db_id is not None and db_id.lower() != existing_id.lower():
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                _station_id_mismatch_message(sid_path, existing_id, db_path, db_id),
+            )
+        return None
     _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
+    return None
 
 
 def _ensure_encryption_key_in_dir(
@@ -4015,7 +4049,9 @@ def _ensure_encryption_key_in_dir(
         )
         if needs_dir_fix:
             if actions is not None:
-                actions.append(f"tighten credentials dir {cred_dir} to 0700 root:root")
+                tighten_msg = f"tighten credentials dir {cred_dir} to 0700 root:root"
+                if tighten_msg not in actions:
+                    actions.append(tighten_msg)
             if not dry_run:
                 os.chmod(cred_dir, 0o700)
                 if os.geteuid() == 0:
@@ -4023,7 +4059,9 @@ def _ensure_encryption_key_in_dir(
         return key_path, False
 
     if actions is not None:
-        actions.append(f"generate encryption key {key_path} (mode 0600)")
+        gen_msg = f"generate encryption key {key_path} (mode 0600)"
+        if gen_msg not in actions:
+            actions.append(gen_msg)
     if dry_run:
         return key_path, True
 
@@ -4221,6 +4259,7 @@ def init_identity(
     use_runuser: bool = False,
     dry_run: bool = False,
     allow_unprivileged: bool = False,
+    ignore_unreadable_db: bool = False,
     actions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Ensure ``station-id`` and ``credentials/encryption-key`` in ``identity_dir`` (R1, R8).
@@ -4265,6 +4304,20 @@ def init_identity(
                 EXIT_PRECONDITION,
                 f"station-id already exists at {sid_path} ({existing_id}); "
                 "refusing to change an existing station identifier",
+            )
+        db_id: str | None = None
+        if db_path is not None:
+            try:
+                db_id = _read_db_station_id(db_path, db_owner=db_owner, use_runuser=use_runuser)
+            except InstallerError:
+                if not ignore_unreadable_db:
+                    raise
+                db_id = None
+        if db_id is not None and db_id.lower() != existing_id.lower():
+            assert db_path is not None
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                _station_id_mismatch_message(sid_path, existing_id, db_path, db_id),
             )
         resolved_id = existing_id
         station_id_source = "existing"
@@ -4427,6 +4480,47 @@ def set_gateway_login(
     return res_gw
 
 
+def _read_existing_fleet_report_interval(env_path: Path) -> float | None:
+    """Read and validate ``SILVASONIC_FLEET_REPORT_INTERVAL_S`` from an existing ``fleet.env``."""
+    if not env_path.exists():
+        return None
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"cannot read existing {env_path} to inspect SILVASONIC_FLEET_REPORT_INTERVAL_S: {exc}",
+        ) from exc
+    raw_interval: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() == "SILVASONIC_FLEET_REPORT_INTERVAL_S":
+            val = v.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1].strip()
+            raw_interval = val
+    if raw_interval is None:
+        return None
+    try:
+        parsed = float(raw_interval)
+    except ValueError as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"existing {env_path} has invalid SILVASONIC_FLEET_REPORT_INTERVAL_S "
+            "(must be a finite number >= 60)",
+        ) from exc
+    if not math.isfinite(parsed) or parsed < 60.0:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"existing {env_path} has invalid SILVASONIC_FLEET_REPORT_INTERVAL_S "
+            "(must be a finite number >= 60)",
+        )
+    return parsed
+
+
 def set_fleet(
     identity_dir: Path,
     *,
@@ -4503,13 +4597,19 @@ def set_fleet(
             "--report-interval must be a finite number >= 60",
         )
 
+    effective_interval_s = (
+        report_interval_s
+        if report_interval_s is not None
+        else _read_existing_fleet_report_interval(env_path)
+    )
+
     gid = station_gid if station_gid is not None else _read_sysusers_station_ids()[1]
     env_lines = [f"SILVASONIC_FLEET_URL={validated_url}"]
-    if report_interval_s is not None:
+    if effective_interval_s is not None:
         interval_str = (
-            str(int(report_interval_s))
-            if float(report_interval_s).is_integer()
-            else str(report_interval_s)
+            str(int(effective_interval_s))
+            if float(effective_interval_s).is_integer()
+            else str(effective_interval_s)
         )
         env_lines.append(f"SILVASONIC_FLEET_REPORT_INTERVAL_S={interval_str}")
     if allow_http:
@@ -4571,7 +4671,7 @@ def set_fleet(
         "fleet_token_path": str(tok_path),
         "fleet_url": validated_url,
         "allow_http": allow_http,
-        "report_interval_s": report_interval_s,
+        "report_interval_s": effective_interval_s,
         "service_restarted": False,
         "ownership_applied": ownership_applied,
         "actions": act,
@@ -9262,6 +9362,20 @@ def _resolve_identity_command_target(args: argparse.Namespace) -> tuple[Path, bo
                 EXIT_USAGE,
                 "--identity-dir cannot be combined with --root; pass one or the other",
             )
+        parent = identity_dir.parent
+        if parent != identity_dir:
+            if not parent.exists():
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"parent directory of --identity-dir does not exist: {parent} "
+                    "(the data partition is probably not mounted)",
+                )
+            if not parent.is_dir():
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"parent of --identity-dir is not a directory: {parent} "
+                    "(the data partition is probably not mounted)",
+                )
         return identity_dir, False
     return root / "etc" / "silvasonic", root == Path("/")
 
@@ -10024,9 +10138,10 @@ def _cmd_install_unlocked(
 
     # Stage 2 / cross-stage preflight checks (B1, B2, C1, C2, R8): enforce before any mutation.
     caddy_version: tuple[int, int, int] | None = None
+    station_id_db_warning: str | None = None
     if is_stage2:
         _check_gateway_env(root)
-        _check_station_id_preflight(root, env, owner_pre)
+        station_id_db_warning = _check_station_id_preflight(root, env, owner_pre)
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         _check_no_running_containers(
@@ -10055,6 +10170,8 @@ def _cmd_install_unlocked(
 
     pruned_backups: list[str] = []
     warnings: list[str] = []
+    if station_id_db_warning is not None:
+        warnings.append(station_id_db_warning)
 
     # Convergence check: same release already at `current` and verified on disk.
     # Re-apply host files and restart/verify any active Recorder unit not yet running release_id.
@@ -10090,6 +10207,7 @@ def _cmd_install_unlocked(
                 use_runuser=root == Path("/"),
                 dry_run=dry_run,
                 allow_unprivileged=True,
+                ignore_unreadable_db=True,
                 actions=actions,
             )
             conv_uses_nh_marker = _release_uses_network_helper_marker(release_dir)
@@ -10135,6 +10253,7 @@ def _cmd_install_unlocked(
                 "restarted_units": [],
                 "models": models_summary_conv,
                 "pruned_backups": pruned_backups,
+                **({"warnings": warnings} if warnings else {}),
                 **(
                     {"encryption_key_path": apply_changes["encryption_key_path"]}
                     if "encryption_key_path" in apply_changes
@@ -10287,13 +10406,13 @@ def _cmd_install_unlocked(
                 )
             pruned_set_aside_conv: list[str] = []
             nh_link_migrated_conv = False
+            if is_stage2 and _release_uses_network_helper_marker(release_dir):
+                nh_link_migrated_conv = _remove_legacy_network_helper_link(
+                    root, dry_run=dry_run, actions=actions
+                )
             if not dry_run:
                 _clear_switch_record(root)
                 if is_stage2:
-                    if _release_uses_network_helper_marker(release_dir):
-                        nh_link_migrated_conv = _remove_legacy_network_helper_link(
-                            root, dry_run=False, actions=actions
-                        )
                     db_path_conv = under_root(root, env.data_root) / "database" / "silvasonic.db"
                     pruned_set_aside_conv = _run_set_aside_prune(
                         release_dir,
@@ -10331,13 +10450,13 @@ def _cmd_install_unlocked(
             return res
         pruned_set_aside_cur: list[str] = []
         nh_link_migrated_cur = False
+        if is_stage2 and _release_uses_network_helper_marker(release_dir):
+            nh_link_migrated_cur = _remove_legacy_network_helper_link(
+                root, dry_run=dry_run, actions=actions
+            )
         if not dry_run:
             _clear_switch_record(root)
             if is_stage2:
-                if _release_uses_network_helper_marker(release_dir):
-                    nh_link_migrated_cur = _remove_legacy_network_helper_link(
-                        root, dry_run=False, actions=actions
-                    )
                 db_path_cur = under_root(root, env.data_root) / "database" / "silvasonic.db"
                 pruned_set_aside_cur = _run_set_aside_prune(
                     release_dir,
@@ -10457,6 +10576,42 @@ def _cmd_install_unlocked(
         _atomic_symlink(root / _CURRENT_REL, f"releases/{release_id}", root=root)
 
     if dry_run:
+        target_uses_nh_marker_dry = is_stage2 and _release_uses_network_helper_marker(
+            source_files=files
+        )
+        if is_stage2:
+            db_path_dry_id = under_root(root, env.data_root) / "database" / "silvasonic.db"
+            db_owner_dry = (
+                _resolve_db_owner(db_path_dry_id, owner)
+                if root == Path("/") and os.geteuid() == 0 and db_path_dry_id.is_file()
+                else owner
+            )
+            init_identity(
+                root / "etc" / "silvasonic",
+                db_path=(
+                    db_path_dry_id
+                    if (db_path_dry_id.exists() or db_path_dry_id.is_symlink())
+                    else None
+                ),
+                db_owner=db_owner_dry,
+                use_runuser=root == Path("/"),
+                dry_run=True,
+                allow_unprivileged=True,
+                ignore_unreadable_db=True,
+                actions=actions,
+            )
+            if (
+                target_uses_nh_marker_dry
+                and _has_legacy_network_helper_link(root)
+                and not (root / _NETWORK_HELPER_MARKER_REL).exists()
+            ):
+                set_network_helper(
+                    root / "etc" / "silvasonic",
+                    enabled=True,
+                    dry_run=True,
+                    allow_unprivileged=True,
+                    actions=actions,
+                )
         dry_changes: dict[str, Any] = {}
         apply_host_files(
             root,
@@ -10483,6 +10638,7 @@ def _cmd_install_unlocked(
                 "restarted_units": [],
                 "models": models_summary,
                 "pruned_backups": pruned_backups,
+                **({"warnings": warnings} if warnings else {}),
                 **(
                     {"encryption_key_path": dry_changes["encryption_key_path"]}
                     if "encryption_key_path" in dry_changes
@@ -10504,6 +10660,8 @@ def _cmd_install_unlocked(
         active_units = _list_active_recorder_units()
         for unit in active_units:
             actions.append(f"restart {unit} and verify release {release_id}")
+        if is_stage2 and target_uses_nh_marker_dry:
+            _remove_legacy_network_helper_link(root, dry_run=True, actions=actions)
         dry_res: dict[str, Any] = {
             "ok": True,
             "command": "install",
@@ -10519,6 +10677,8 @@ def _cmd_install_unlocked(
             dry_res["models"] = models_summary
             dry_res["pruned_backups"] = pruned_backups
             dry_res["skip_models"] = skip_models
+            if warnings:
+                dry_res["warnings"] = warnings
             if "encryption_key_path" in dry_changes:
                 dry_res["encryption_key_path"] = dry_changes["encryption_key_path"]
         return dry_res
@@ -10544,6 +10704,7 @@ def _cmd_install_unlocked(
                 use_runuser=root == Path("/"),
                 dry_run=False,
                 allow_unprivileged=True,
+                ignore_unreadable_db=True,
                 actions=actions,
             )
             # ADR-0056 §2.6 / R4: write the marker when migrating from a legacy enablement

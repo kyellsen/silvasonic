@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import grp
+import hashlib
 import importlib.util
 import json
 import os
@@ -644,6 +645,7 @@ class TestR8OfflineMountedTree:
         assert all(pair == (0, 0) for pair in chowns.values())
 
         # 2. Mounted data partition via CLI --identity-dir with empty PATH.
+        (tmp_path / "mnt-data-cli").mkdir()
         data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
         rc, doc, _, _ = _run_cli(
             [
@@ -703,6 +705,7 @@ class TestR8OfflineMountedTree:
         assert (0, 0) in owners_seen
 
         # CLI --identity-dir with empty PATH.
+        (tmp_path / "mnt-data-cli").mkdir()
         data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
         rc, doc, _, _ = _run_cli(
             [
@@ -767,6 +770,7 @@ class TestR8OfflineMountedTree:
         assert (data_identity / "fleet.env").stat().st_mode & 0o777 == 0o640
 
         # CLI --identity-dir with empty PATH.
+        (tmp_path / "mnt-data-cli").mkdir()
         data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
         rc, doc, _, _ = _run_cli(
             [
@@ -1244,6 +1248,7 @@ class TestReview2FindingsM1M2L2:
         monkeypatch.setattr(os, "fchown", lambda _fd, u, g: fchown_calls.append((u, g)))
         monkeypatch.setattr(os, "chown", lambda _p, u, g: fchown_calls.append((u, g)))
 
+        (tmp_path / "mnt-data").mkdir()
         data_identity = tmp_path / "mnt-data" / "identity"
         rc = inst.main(["init-identity", "--identity-dir", str(data_identity)])
         out = json.loads(capsys.readouterr().out)
@@ -1415,6 +1420,7 @@ class TestReview2FindingsM1M2L2:
 
         with TestR8OfflineMountedTree._forbid_subprocesses(monkeypatch):
             # (i) --identity-dir -> fixed 450 from sysusers/silvasonic.conf
+            (tmp_path / "data-part").mkdir()
             id_dir = tmp_path / "data-part" / "identity"
             args_id = parser.parse_args(
                 [
@@ -1512,3 +1518,938 @@ class TestReview2FindingsM1M2L2:
         assert rc2 == 0, doc2
         assert doc2["station_id_source"] == "database"
         assert doc2["station_id"] == expected_id
+
+
+# ---------------------------------------------------------------------------
+# abp4b R1 (L1): set-fleet preserves and validates SILVASONIC_FLEET_REPORT_INTERVAL_S
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR1SetFleetReportInterval:
+    """abp4b R1 (L1): set-fleet preserves valid interval, replaces on flag, refuses invalid."""
+
+    @pytest.mark.parametrize("mode", ["root", "identity_dir"])
+    def test_r1_preserves_and_replaces_report_interval_on_root_and_identity_dir(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        if mode == "root":
+            target = tmp_path / "root"
+            target.mkdir()
+            target_args = ["--root", str(target)]
+            env_path = target / "etc" / "silvasonic" / "fleet.env"
+            tok_path = target / "etc" / "silvasonic" / "credentials" / "fleet-token"
+        else:
+            mnt = tmp_path / "mnt-data"
+            mnt.mkdir()
+            id_dir = mnt / "identity"
+            target_args = []
+            env_path = id_dir / "fleet.env"
+            tok_path = id_dir / "credentials" / "fleet-token"
+
+        extra_target = ["--identity-dir", str(env_path.parent)] if mode == "identity_dir" else []
+
+        # 1. Initial write with --report-interval 300.
+        rc1, doc1, _, _ = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--report-interval",
+                "300",
+                "--token-stdin",
+            ],
+            stdin_text="sft_InitialToken1234567890\n",
+        )
+        assert rc1 == 0, doc1
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=300\n" in env_path.read_text(encoding="utf-8")
+
+        # 2. Rotate token WITHOUT --report-interval -> keeps SILVASONIC_FLEET_REPORT_INTERVAL_S=300.
+        rc2, doc2, _, _ = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text="sft_RotatedToken1234567890\n",
+        )
+        assert rc2 == 0, doc2
+        env_text_2 = env_path.read_text(encoding="utf-8")
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=300\n" in env_text_2, env_text_2
+        assert doc2["report_interval_s"] == 300.0
+        assert tok_path.read_text(encoding="utf-8").strip() == "sft_RotatedToken1234567890"
+
+        # 3. With --report-interval 180 -> replaces 300 with 180.
+        rc3, doc3, _, _ = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--report-interval",
+                "180",
+                "--token-stdin",
+            ],
+            stdin_text="sft_ThirdToken123456789012\n",
+        )
+        assert rc3 == 0, doc3
+        env_text_3 = env_path.read_text(encoding="utf-8")
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=180\n" in env_text_3, env_text_3
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=300" not in env_text_3
+        assert doc3["report_interval_s"] == 180.0
+
+    @pytest.mark.parametrize("mode", ["root", "identity_dir"])
+    @pytest.mark.parametrize("bad_value", ["30", "0", "-10", "not-a-number", "nan", "inf", ""])
+    def test_r1_refuses_invalid_existing_report_interval_without_writing_or_leaking_token(
+        self, tmp_path: Path, mode: str, bad_value: str
+    ) -> None:
+        if mode == "root":
+            target = tmp_path / "root"
+            target.mkdir()
+            target_args = ["--root", str(target)]
+            id_dir = target / "etc" / "silvasonic"
+            extra_target: list[str] = []
+        else:
+            mnt = tmp_path / "mnt-data"
+            mnt.mkdir()
+            id_dir = mnt / "identity"
+            target_args = []
+            extra_target = ["--identity-dir", str(id_dir)]
+
+        cred_dir = id_dir / "credentials"
+        cred_dir.mkdir(parents=True)
+        env_path = id_dir / "fleet.env"
+        tok_path = cred_dir / "fleet-token"
+        old_token = "sft_ExistingOldSecretToken999"
+        new_token = "sft_IncomingNewSecretToken888"
+        orig_env = (
+            "SILVASONIC_FLEET_URL=https://fleet.example.invalid\n"
+            f"SILVASONIC_FLEET_REPORT_INTERVAL_S={bad_value}\n"
+        )
+        env_path.write_text(orig_env, encoding="utf-8")
+        tok_path.write_text(f"{old_token}\n", encoding="utf-8")
+
+        rc, doc, stdout, stderr = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text=f"{new_token}\n",
+        )
+        assert rc == 3, (bad_value, doc)
+        assert doc.get("ok") is False
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S" in doc.get("error", ""), doc
+        assert old_token not in stdout and old_token not in stderr
+        assert new_token not in stdout and new_token not in stderr
+        # Writes nothing: both files remain byte-for-byte unchanged.
+        assert env_path.read_text(encoding="utf-8") == orig_env
+        assert tok_path.read_text(encoding="utf-8") == f"{old_token}\n"
+
+        # Passing an explicit valid --report-interval replaces the bad value cleanly.
+        rc_fix, doc_fix, _, _ = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--report-interval",
+                "240",
+                "--token-stdin",
+            ],
+            stdin_text=f"{new_token}\n",
+        )
+        assert rc_fix == 0, doc_fix
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=240\n" in env_path.read_text(encoding="utf-8")
+        assert tok_path.read_text(encoding="utf-8") == f"{new_token}\n"
+
+
+# ---------------------------------------------------------------------------
+# abp4b R2 (L2): --identity-dir refuses missing parent directory
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR2IdentityDirParent:
+    """abp4b R2 (L2): --identity-dir refuses missing parent with exit 3; --root keeps behaviour."""
+
+    def test_r2_all_four_commands_refuse_missing_parent_before_creating_anything(
+        self, tmp_path: Path
+    ) -> None:
+        unmounted_base = tmp_path / "not-mounted"
+        id_dir = unmounted_base / "data" / "identity"
+
+        cases: list[tuple[list[str], str | None]] = [
+            (["init-identity", "--identity-dir", str(id_dir)], None),
+            (
+                ["set-gateway-login", "--identity-dir", str(id_dir), "--password-stdin"],
+                "UnmountedPass-1!\n",
+            ),
+            (
+                [
+                    "set-fleet",
+                    "--identity-dir",
+                    str(id_dir),
+                    "--url",
+                    "https://fleet.example.invalid",
+                    "--token-stdin",
+                ],
+                "sft_UnmountedToken123456\n",
+            ),
+            (["set-fleet", "--identity-dir", str(id_dir), "--disable"], None),
+            (["set-network-helper", "on", "--identity-dir", str(id_dir)], None),
+            (["set-network-helper", "off", "--identity-dir", str(id_dir)], None),
+        ]
+        for argv, stdin_text in cases:
+            rc, doc, _, _ = _run_cli(argv, stdin_text=stdin_text)
+            assert rc == 3, (argv, doc)
+            assert doc.get("ok") is False
+            err_lower = doc.get("error", "").lower()
+            assert "data partition" in err_lower and "not mounted" in err_lower, (argv, doc)
+            assert not unmounted_base.exists(), (argv, "must not create missing ancestor")
+
+        # Parent that is a regular file is also refused with exit 3.
+        file_parent = tmp_path / "not-a-dir"
+        file_parent.write_text("file\n", encoding="utf-8")
+        rc_file, doc_file, _, _ = _run_cli(
+            ["init-identity", "--identity-dir", str(file_parent / "identity")]
+        )
+        assert rc_file == 3, doc_file
+        assert "not mounted" in doc_file.get("error", "").lower(), doc_file
+
+    def test_r2_missing_leaf_identity_dir_is_created_and_root_keeps_behaviour(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Existing parent with missing leaf --identity-dir succeeds for all four commands.
+        mounted = tmp_path / "mounted-data"
+        mounted.mkdir()
+
+        id_init = mounted / "id-init"
+        rc1, doc1, _, _ = _run_cli(["init-identity", "--identity-dir", str(id_init)])
+        assert rc1 == 0, doc1
+        assert (id_init / "station-id").is_file()
+
+        id_gw = mounted / "id-gw"
+        rc2, doc2, _, _ = _run_cli(
+            ["set-gateway-login", "--identity-dir", str(id_gw), "--password-stdin"],
+            stdin_text="LeafCreatePass-1!\n",
+        )
+        assert rc2 == 0, doc2
+        assert (id_gw / "gateway.env").is_file()
+
+        id_fl = mounted / "id-fl"
+        rc3, doc3, _, _ = _run_cli(
+            [
+                "set-fleet",
+                "--identity-dir",
+                str(id_fl),
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text="sft_LeafCreateToken12345\n",
+        )
+        assert rc3 == 0, doc3
+        assert (id_fl / "fleet.env").is_file()
+
+        id_nh = mounted / "id-nh"
+        rc4, doc4, _, _ = _run_cli(["set-network-helper", "on", "--identity-dir", str(id_nh)])
+        assert rc4 == 0, doc4
+        assert (id_nh / "network-helper.enabled").is_file()
+
+        # 2. --root with empty root directory (no etc/ yet) keeps creating etc/silvasonic.
+        empty_root = tmp_path / "empty-root"
+        empty_root.mkdir()
+        rc_r1, doc_r1, _, _ = _run_cli(["--root", str(empty_root), "init-identity"])
+        assert rc_r1 == 0, doc_r1
+        assert (empty_root / "etc" / "silvasonic" / "station-id").is_file()
+
+        empty_root2 = tmp_path / "empty-root-2"
+        empty_root2.mkdir()
+        rc_r2, doc_r2, _, _ = _run_cli(["--root", str(empty_root2), "set-network-helper", "on"])
+        assert rc_r2 == 0, doc_r2
+        assert (empty_root2 / "etc" / "silvasonic" / "network-helper.enabled").is_file()
+
+
+# ---------------------------------------------------------------------------
+# abp4b R3 (L3): station-id vs database mismatch detection (read-only, no sidecars)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR3StationIdMismatch:
+    """abp4b R3 (L3): init-identity refuses file vs database mismatch without mutating disk."""
+
+    @staticmethod
+    def _create_uncheckpointed_wal_without_shm(
+        staging_dir: Path, target_db_dir: Path, station_id: str
+    ) -> Path:
+        """Create a WAL-mode DB whose station row lives only in -wal, copied without -shm."""
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        src_db = staging_dir / "silvasonic.db"
+        con = sqlite3.connect(src_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA wal_autocheckpoint=0")
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+        con.commit()
+        reader = sqlite3.connect(src_db)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM settings").fetchall()
+        con.execute(
+            "INSERT INTO settings(section, value) VALUES (?, ?)",
+            ("station", json.dumps({"id": station_id, "name": "WAL Station"})),
+        )
+        con.commit()
+        src_wal = staging_dir / "silvasonic.db-wal"
+        assert src_wal.is_file() and src_wal.stat().st_size > 0
+        target_db_dir.mkdir(parents=True, exist_ok=True)
+        dst_db = target_db_dir / "silvasonic.db"
+        dst_wal = target_db_dir / "silvasonic.db-wal"
+        dst_db.write_bytes(src_db.read_bytes())
+        dst_wal.write_bytes(src_wal.read_bytes())
+        reader.close()
+        con.close()
+        assert sorted(p.name for p in target_db_dir.iterdir()) == [
+            "silvasonic.db",
+            "silvasonic.db-wal",
+        ]
+        return dst_db
+
+    @pytest.mark.parametrize("mode", ["root", "identity_dir_sibling", "identity_dir_explicit_db"])
+    def test_r3_init_identity_refuses_file_vs_database_mismatch_without_changing_anything(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+
+        if mode == "root":
+            root = tmp_path / "root"
+            id_dir = root / "etc" / "silvasonic"
+            db_dir = root / "var" / "lib" / "silvasonic" / "database"
+            argv = ["--root", str(root), "init-identity"]
+        elif mode == "identity_dir_sibling":
+            mnt = tmp_path / "mnt-data"
+            id_dir = mnt / "identity"
+            db_dir = mnt / "silvasonic" / "database"
+            argv = ["init-identity", "--identity-dir", str(id_dir)]
+        else:
+            mnt = tmp_path / "mnt-custom"
+            id_dir = mnt / "identity"
+            db_dir = tmp_path / "other-db"
+            argv = [
+                "init-identity",
+                "--identity-dir",
+                str(id_dir),
+                "--database",
+                str(db_dir / "silvasonic.db"),
+            ]
+
+        id_dir.mkdir(parents=True)
+        sid_path = id_dir / "station-id"
+        sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+        sid_path.chmod(0o644)
+        db_path = db_dir / "silvasonic.db"
+        _seed_station_db(db_path, id_db)
+        before_db_files = sorted(p.name for p in db_dir.iterdir())
+
+        rc, doc, _, _ = _run_cli(argv)
+        assert rc == 3, (mode, doc)
+        assert doc.get("ok") is False
+        err = doc.get("error", "")
+        assert id_file in err and id_db in err, (mode, doc)
+        # Changes nothing: station-id untouched, encryption-key not created, no DB sidecars.
+        assert sid_path.read_text(encoding="utf-8") == f"{id_file}\n"
+        assert not (id_dir / "credentials" / "encryption-key").exists()
+        assert sorted(p.name for p in db_dir.iterdir()) == before_db_files
+
+    def test_r3_init_identity_reads_wal_with_and_without_shm_preserving_db_and_wal(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+
+        # (a) -wal with committed frames and NO -shm: identifier found, db & -wal unchanged.
+        root = tmp_path / "root-wal"
+        id_dir = root / "etc" / "silvasonic"
+        id_dir.mkdir(parents=True)
+        sid_path = id_dir / "station-id"
+        sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+        db_dir = root / "var" / "lib" / "silvasonic" / "database"
+        db_path = self._create_uncheckpointed_wal_without_shm(tmp_path / "stage-wal", db_dir, id_db)
+        wal_path = db_dir / "silvasonic.db-wal"
+        db_before = db_path.read_bytes()
+        wal_before = wal_path.read_bytes()
+
+        rc_bad, doc_bad, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc_bad == 3, doc_bad
+        err = doc_bad.get("error", "")
+        assert id_file in err and id_db in err, doc_bad
+        assert db_path.read_bytes() == db_before
+        assert wal_path.read_bytes() == wal_before
+        assert not (id_dir / "credentials" / "encryption-key").exists()
+
+        # When station-id matches the WAL database, succeeds leaving db and -wal unchanged.
+        sid_path.write_text(f"{id_db}\n", encoding="utf-8")
+        rc_ok, doc_ok, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc_ok == 0, doc_ok
+        assert doc_ok["station_id"] == id_db
+        assert db_path.read_bytes() == db_before
+        assert wal_path.read_bytes() == wal_before
+
+        # (b) -wal WITH its -shm while a writer holds the database open.
+        root_live = tmp_path / "root-wal-live"
+        id_dir_live = root_live / "etc" / "silvasonic"
+        id_dir_live.mkdir(parents=True)
+        sid_live = id_dir_live / "station-id"
+        sid_live.write_text(f"{id_file}\n", encoding="utf-8")
+        db_dir_live = root_live / "var" / "lib" / "silvasonic" / "database"
+        db_dir_live.mkdir(parents=True)
+        db_live = db_dir_live / "silvasonic.db"
+        writer = sqlite3.connect(db_live)
+        reader = None
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+            writer.commit()
+            reader = sqlite3.connect(db_live)
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM settings").fetchall()
+            writer.execute(
+                "INSERT INTO settings(section, value) VALUES (?, ?)",
+                ("station", json.dumps({"id": id_db, "name": "Live WAL Station"})),
+            )
+            writer.commit()
+            assert (db_dir_live / "silvasonic.db-wal").stat().st_size > 0
+            assert (db_dir_live / "silvasonic.db-shm").is_file()
+
+            rc_lbad, doc_lbad, _, _ = _run_cli(["--root", str(root_live), "init-identity"])
+            assert rc_lbad == 3, doc_lbad
+            assert id_file in doc_lbad.get("error", "") and id_db in doc_lbad.get("error", "")
+
+            sid_live.write_text(f"{id_db}\n", encoding="utf-8")
+            rc_lok, doc_lok, _, _ = _run_cli(["--root", str(root_live), "init-identity"])
+            assert rc_lok == 0, doc_lok
+            assert doc_lok["station_id"] == id_db
+        finally:
+            if reader is not None:
+                reader.close()
+            writer.close()
+
+    def test_l2_init_identity_refuses_damaged_database_even_when_station_id_is_valid(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-2 L2 / chief_1: init-identity refuses a damaged DB even with valid station-id."""
+        id_file = "01941234-abcd-7ef0-8000-eeeeeeeeeeee"
+        root = tmp_path / "root-damaged"
+        id_dir = root / "etc" / "silvasonic"
+        id_dir.mkdir(parents=True)
+        sid_path = id_dir / "station-id"
+        sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+        db_dir = root / "var" / "lib" / "silvasonic" / "database"
+        db_dir.mkdir(parents=True)
+        (db_dir / "silvasonic.db").write_bytes(b"definitely not a sqlite database\n")
+
+        rc, doc, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc == 3, doc
+        assert doc.get("ok") is False
+        assert not (id_dir / "credentials" / "encryption-key").exists()
+        assert sid_path.read_text(encoding="utf-8") == f"{id_file}\n"
+
+    def test_r3_init_identity_allows_missing_empty_unmigrated_or_matching_database(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-cccccccccccc"
+
+        # 1. Missing database -> no mismatch.
+        root_missing = tmp_path / "missing"
+        (root_missing / "etc" / "silvasonic").mkdir(parents=True)
+        (root_missing / "etc" / "silvasonic" / "station-id").write_text(
+            f"{id_file}\n", encoding="utf-8"
+        )
+        rc1, doc1, _, _ = _run_cli(["--root", str(root_missing), "init-identity"])
+        assert rc1 == 0, doc1
+        assert doc1["station_id"] == id_file
+
+        # 2. Empty (0-byte) database -> no mismatch, no sidecar created.
+        root_empty = tmp_path / "empty"
+        (root_empty / "etc" / "silvasonic").mkdir(parents=True)
+        (root_empty / "etc" / "silvasonic" / "station-id").write_text(
+            f"{id_file}\n", encoding="utf-8"
+        )
+        db_dir_empty = root_empty / "var" / "lib" / "silvasonic" / "database"
+        db_dir_empty.mkdir(parents=True)
+        (db_dir_empty / "silvasonic.db").write_bytes(b"")
+        rc2, doc2, _, _ = _run_cli(["--root", str(root_empty), "init-identity"])
+        assert rc2 == 0, doc2
+        assert sorted(p.name for p in db_dir_empty.iterdir()) == ["silvasonic.db"]
+
+        # 3. Valid SQLite database with no settings table (not yet migrated) -> no mismatch.
+        root_unmig = tmp_path / "unmigrated"
+        (root_unmig / "etc" / "silvasonic").mkdir(parents=True)
+        (root_unmig / "etc" / "silvasonic" / "station-id").write_text(
+            f"{id_file}\n", encoding="utf-8"
+        )
+        db_dir_unmig = root_unmig / "var" / "lib" / "silvasonic" / "database"
+        db_dir_unmig.mkdir(parents=True)
+        con = sqlite3.connect(db_dir_unmig / "silvasonic.db")
+        con.execute("CREATE TABLE other_table (id INTEGER PRIMARY KEY)")
+        con.commit()
+        con.close()
+        rc3, doc3, _, _ = _run_cli(["--root", str(root_unmig), "init-identity"])
+        assert rc3 == 0, doc3
+        assert sorted(p.name for p in db_dir_unmig.iterdir()) == ["silvasonic.db"]
+
+        # 4. Matching database -> succeeds, no sidecar created.
+        root_match = tmp_path / "matching"
+        (root_match / "etc" / "silvasonic").mkdir(parents=True)
+        (root_match / "etc" / "silvasonic" / "station-id").write_text(
+            f"{id_file}\n", encoding="utf-8"
+        )
+        db_dir_match = root_match / "var" / "lib" / "silvasonic" / "database"
+        _seed_station_db(db_dir_match / "silvasonic.db", id_file)
+        rc4, doc4, _, _ = _run_cli(["--root", str(root_match), "init-identity"])
+        assert rc4 == 0, doc4
+        assert sorted(p.name for p in db_dir_match.iterdir()) == ["silvasonic.db"]
+
+
+# ---------------------------------------------------------------------------
+# abp4b R4 (L4): install --dry-run names every move step and writes nothing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR4DryRunMoveActions:
+    """abp4b R4 (L4): install --dry-run lists move actions before move and none afterwards."""
+
+    @staticmethod
+    def _snapshot_tree(root: Path) -> list[tuple[str, str, bytes]]:
+        entries: list[tuple[str, str, bytes]] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            filenames.sort()
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(root).as_posix()
+            entries.append((rel_dir, "dir", b""))
+            for name in filenames:
+                p = cur / name
+                rel = p.relative_to(root).as_posix()
+                if p.is_symlink():
+                    entries.append((rel, "link", os.readlink(p).encode("utf-8")))
+                else:
+                    entries.append((rel, "file", p.read_bytes()))
+            for name in dirnames:
+                p = cur / name
+                if p.is_symlink():
+                    rel = p.relative_to(root).as_posix()
+                    entries.append((rel, "link", os.readlink(p).encode("utf-8")))
+        return sorted(entries)
+
+    def test_r4_dry_run_names_all_move_steps_and_writes_nothing_then_omits_after_move(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, _data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        helper = TestR4NetworkHelperEnablementMove()
+        pre_tb, _pre_id, p4_tb, _p4_id = helper._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+        p4_v2_tb, _p4_v2_id = s2._build_stage2_tarball(
+            tmp_path / "tb-p4-v2",
+            version="0.15.0",
+            commit="c" * 40,
+        )
+
+        # 1. Start on a pre-P4 station with no station-id, no marker, and a legacy helper link.
+        rc_pre, out_pre = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(pre_tb)]
+        )
+        assert rc_pre == 0, out_pre
+        sid_path = root / "etc" / "silvasonic" / "station-id"
+        if sid_path.exists():
+            sid_path.unlink()
+        marker_path = root / "etc" / "silvasonic" / "network-helper.enabled"
+        if marker_path.exists():
+            marker_path.unlink()
+        wants_dir = root / "etc" / "systemd" / "system" / "silvasonic.target.wants"
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        legacy_link = wants_dir / "silvasonic-network-helper.service"
+        legacy_link.symlink_to("/etc/systemd/system/silvasonic-network-helper.service")
+
+        before_dry = self._snapshot_tree(root)
+
+        # 2. Dry-run upgrade to P4 names all three move steps and writes nothing.
+        rc_dry, out_dry = s2._run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_dry == 0, out_dry
+        assert out_dry["dry_run"] is True
+        actions_dry: list[str] = out_dry["actions"]
+        assert any("write station-id" in a and "station-id" in a for a in actions_dry), actions_dry
+        assert any("write" in a and "network-helper.enabled" in a for a in actions_dry), actions_dry
+        assert any(
+            "remove legacy enablement link" in a and "silvasonic-network-helper.service" in a
+            for a in actions_dry
+        ), actions_dry
+        assert self._snapshot_tree(root) == before_dry
+
+        # 3. Real install executes the move.
+        rc_real, out_real = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_real == 0, out_real
+        assert sid_path.is_file()
+        assert marker_path.is_file()
+        assert not legacy_link.is_symlink()
+
+        # 4. On a station that has already moved, dry-run names NONE of the three move steps
+        #    (both for a subsequent P4 upgrade and for re-running the current P4 release).
+        after_move = self._snapshot_tree(root)
+        for tb in (p4_v2_tb, p4_tb):
+            rc_post, out_post = s2._run_installer(
+                bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(tb)]
+            )
+            assert rc_post == 0, out_post
+            post_actions: list[str] = out_post["actions"]
+            assert not any("write station-id" in a for a in post_actions), post_actions
+            assert not any("network-helper.enabled" in a for a in post_actions), post_actions
+            assert not any("remove legacy enablement link" in a for a in post_actions), post_actions
+            assert self._snapshot_tree(root) == after_move
+
+    def test_r4_dry_run_convergence_names_legacy_link_removal_when_link_remains(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, _data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        helper = TestR4NetworkHelperEnablementMove()
+        _pre_tb, _pre_id, p4_tb, _p4_id = helper._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+
+        wants_dir = root / "etc" / "systemd" / "system" / "silvasonic.target.wants"
+        wants_dir.mkdir(parents=True, exist_ok=True)
+        legacy_link = wants_dir / "silvasonic-network-helper.service"
+        legacy_link.symlink_to("/etc/systemd/system/silvasonic-network-helper.service")
+
+        # Install with --no-start-target writes station-id & marker, leaves legacy link in place.
+        rc_ns, out_ns = s2._run_installer(
+            bin_dir,
+            ["--root", str(root), "install", "--skip-models", "--no-start-target", str(p4_tb)],
+        )
+        assert rc_ns == 0, out_ns
+        assert legacy_link.is_symlink()
+
+        before_dry = self._snapshot_tree(root)
+        rc_dry, out_dry = s2._run_installer(
+            bin_dir, ["--root", str(root), "--dry-run", "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_dry == 0, out_dry
+        actions_dry: list[str] = out_dry["actions"]
+        assert any(
+            "remove legacy enablement link" in a and "silvasonic-network-helper.service" in a
+            for a in actions_dry
+        ), actions_dry
+        assert not any("write station-id" in a for a in actions_dry), actions_dry
+        assert not any("network-helper.enabled" in a for a in actions_dry), actions_dry
+        assert self._snapshot_tree(root) == before_dry
+
+
+# ---------------------------------------------------------------------------
+# abp4b R5 (L5): ADR-0042 §2.10 and deploy/native/README.md stay aligned
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR5Docs:
+    """abp4b R5 (L5): ADR-0042 §2.10 helper activation and native README command descriptions."""
+
+    def test_r5_adr_0042_section_2_10_uses_marker_file_not_wanted_by(self) -> None:
+        adr = (_ROOT / "docs" / "adr" / "0042-native-units-rust-first.md").read_text(
+            encoding="utf-8"
+        )
+        sec = adr.split("### 2.10 Unit Layout Table", 1)[1].split(
+            "**4 GB Pi 5 steady-state memory sum", 1
+        )[0]
+        helper_rows = [
+            line
+            for line in sec.splitlines()
+            if line.startswith("| **`silvasonic-network-helper.service`**")
+        ]
+        assert len(helper_rows) == 1, helper_rows
+        row = helper_rows[0]
+        assert "WantedBy=silvasonic.target" not in row, row
+        assert "/etc/silvasonic/network-helper.enabled" in row, row
+        assert "marker" in row.lower(), row
+
+    def test_r5_native_readme_describes_r1_to_r4(self) -> None:
+        readme = (_NATIVE_DIR / "README.md").read_text(encoding="utf-8")
+
+        def _command_row(cmd_prefix: str) -> str:
+            rows = [
+                line
+                for line in readme.splitlines()
+                if line.startswith(f"| `install.py {cmd_prefix}")
+            ]
+            assert len(rows) == 1, f"expected one README row for {cmd_prefix!r}, got {rows!r}"
+            return rows[0]
+
+        # R1: set-fleet row documents SILVASONIC_FLEET_REPORT_INTERVAL_S preservation & refusal.
+        fleet_row = _command_row("set-fleet")
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S" in fleet_row
+        assert "not mounted" in fleet_row.lower()
+
+        # R2: all four identity command rows document --identity-dir missing parent refusal.
+        for cmd in ("init-identity", "set-gateway-login", "set-fleet", "set-network-helper"):
+            row = _command_row(cmd)
+            assert "--identity-dir" in row and "not mounted" in row.lower(), (cmd, row)
+
+        # R3 & F4 & L2: init-identity row covers mismatch, remedy, and damaged-DB refusal;
+        # accept_station lists check #10.
+        init_row = _command_row("init-identity")
+        assert "settings.station.id" in init_row
+        assert "disagree" in init_row.lower() and "fleet" in init_row.lower()
+        assert "damaged" in init_row.lower() or "unreadable" in init_row.lower()
+        station_id_check_lines = [
+            line for line in readme.splitlines() if line.startswith("10. `station_id`:")
+        ]
+        assert len(station_id_check_lines) == 1, station_id_check_lines
+        assert "settings.station.id" in station_id_check_lines[0]
+
+        # R4 & F3 & L3: install row documents --dry-run move actions, preflight policy, & warning.
+        install_row = _command_row("install <tarball>")
+        assert "--dry-run" in install_row
+        assert "station-id" in install_row and "network-helper.enabled" in install_row
+        assert "legacy enablement link" in install_row.lower()
+        assert "unreadable or damaged database" in install_row.lower()
+        assert "warning" in install_row.lower() and "not compared" in install_row.lower()
+
+
+# ---------------------------------------------------------------------------
+# Review-1 F2: O(1)-memory read of settings.station.id with non-empty WAL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bF2BoundedMemoryStationIdRead:
+    """Review-1 F2: reading station_id from a large WAL DB must not load the DB into RAM."""
+
+    @staticmethod
+    def _build_large_wal_db(
+        staging: Path, target_dir: Path, station_id: str, *, bulk_mib: int = 100
+    ) -> Path:
+        staging.mkdir(parents=True, exist_ok=True)
+        src_db = staging / "silvasonic.db"
+        con = sqlite3.connect(src_db)
+        con.execute("PRAGMA page_size = 4096")
+        con.execute("PRAGMA journal_mode = WAL")
+        con.execute("CREATE TABLE bulk (id INTEGER PRIMARY KEY, pad BLOB)")
+        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        con.executemany(
+            "INSERT INTO bulk(pad) VALUES (zeroblob(?))",
+            [(1024 * 1024,) for _ in range(bulk_mib)],
+        )
+        con.commit()
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("PRAGMA wal_autocheckpoint = 0")
+
+        reader = sqlite3.connect(src_db)
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM settings").fetchall()
+
+        con.execute(
+            "INSERT INTO settings(section, value) VALUES (?, ?)",
+            ("station", json.dumps({"id": station_id, "name": "Large WAL Station"})),
+        )
+        con.commit()
+
+        src_wal = staging / "silvasonic.db-wal"
+        assert src_db.stat().st_size >= bulk_mib * 1024 * 1024
+        assert src_wal.is_file() and src_wal.stat().st_size > 0
+
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dst_db = target_dir / "silvasonic.db"
+        dst_wal = target_dir / "silvasonic.db-wal"
+        os.link(src_db, dst_db)
+        os.link(src_wal, dst_wal)
+        reader.close()
+        con.close()
+        assert sorted(p.name for p in target_dir.iterdir()) == [
+            "silvasonic.db",
+            "silvasonic.db-wal",
+        ]
+        return dst_db
+
+    @staticmethod
+    def _measure_child_rss_kib(
+        code: str, argv: list[str], *, stdin_text: str = ""
+    ) -> tuple[int, str, str, int]:
+        wrapper = (
+            "import json, resource, subprocess, sys\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "proc = subprocess.run(\n"
+            "    [sys.executable, '-I', '-B', '-c', payload['code'], *payload['argv']],\n"
+            "    input=payload['stdin'], capture_output=True, text=True, check=False,\n"
+            ")\n"
+            "rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss\n"
+            "print(json.dumps({\n"
+            "    'rc': proc.returncode,\n"
+            "    'stdout': proc.stdout,\n"
+            "    'stderr': proc.stderr,\n"
+            "    'rss_kib': rss,\n"
+            "}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", wrapper],
+            input=json.dumps({"code": code, "argv": argv, "stdin": stdin_text}),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        res = json.loads(proc.stdout)
+        return int(res["rc"]), str(res["stdout"]), str(res["stderr"]), int(res["rss_kib"])
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        with path.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+
+    def test_f2_large_wal_db_peak_rss_stays_far_below_db_size(self, tmp_path: Path) -> None:
+        expected_id = "01949999-aaaa-7bbb-8ccc-1234567890ab"
+        db_dir = tmp_path / "db"
+        db_path = self._build_large_wal_db(tmp_path / "stage", db_dir, expected_id, bulk_mib=100)
+        wal_path = db_dir / "silvasonic.db-wal"
+        db_digest_before = self._sha256_file(db_path)
+        wal_digest_before = self._sha256_file(wal_path)
+        limit_kib = 96 * 1024  # Strictly below the 100 MiB DB file size.
+
+        inst = _load_install()
+        rc_i, out_i, err_i, rss_i = self._measure_child_rss_kib(
+            inst._READ_DB_STATION_ID_HELPER, [str(db_path)]
+        )
+        assert rc_i == 0, err_i
+        assert json.loads(out_i) == {"status": "found", "station_id": expected_id}
+        assert rss_i < limit_kib, (
+            f"install.py helper peak RSS {rss_i / 1024:.1f} MiB exceeded 96 MiB on 100 MiB DB"
+        )
+        assert self._sha256_file(db_path) == db_digest_before
+        assert self._sha256_file(wal_path) == wal_digest_before
+
+        # accept_station.py delegates to install.py's single child helper.
+        inproc_code = (
+            "import importlib.util, json, pathlib, sys\n"
+            "spec = importlib.util.spec_from_file_location('acc', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules[spec.name] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "sid, _, err = mod._read_sqlite_station_id_ro(pathlib.Path(sys.argv[2]))\n"
+            "print(json.dumps({'sid': sid, 'err': err}))\n"
+        )
+        rc_p, out_p, err_p, rss_p = self._measure_child_rss_kib(
+            inproc_code, [str(_NATIVE_DIR / "accept_station.py"), str(db_path)]
+        )
+        assert rc_p == 0, err_p
+        assert json.loads(out_p) == {"sid": expected_id, "err": None}
+        assert rss_p < limit_kib, (
+            f"accept_station.py peak RSS {rss_p / 1024:.1f} MiB exceeded 96 MiB"
+        )
+        assert self._sha256_file(db_path) == db_digest_before
+        assert self._sha256_file(wal_path) == wal_digest_before
+
+
+# ---------------------------------------------------------------------------
+# Review-1 F3 & F4: install on damaged vs mismatching DB + mismatch remedy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bF3F4InstallPreflightAndRemedy:
+    """Review-1 F3 & F4: install allows damaged DB with valid station-id; mismatch names remedy."""
+
+    def test_f3_install_current_release_allows_damaged_db_and_refuses_mismatch_with_remedy(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        helper = TestR4NetworkHelperEnablementMove()
+        _pre_tb, _pre_id, p4_tb, _p4_id = helper._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+
+        # 1. Install P4 so current release and valid station-id exist.
+        rc1, out1 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc1 == 0, out1
+        sid_path = root / "etc" / "silvasonic" / "station-id"
+        file_id = sid_path.read_text(encoding="utf-8").strip()
+        db_path = data_dir / "database" / "silvasonic.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # (a1) Unreadable / non-SQLite database with valid station-id -> install still succeeds
+        #      and emits a warning naming the database and noting identifiers were not compared.
+        db_path.write_bytes(b"definitely not a sqlite database\n")
+        rc_corrupt, out_corrupt = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_corrupt == 0, out_corrupt
+        corrupt_warnings = out_corrupt.get("warnings", [])
+        assert any(str(db_path) in w and "not compared" in w.lower() for w in corrupt_warnings), (
+            out_corrupt
+        )
+
+        # (a2) Non-UUID settings.station.id with valid station-id -> install still succeeds
+        #      and emits a warning naming the database and noting identifiers were not compared.
+        db_path.unlink()
+        _seed_station_db(db_path, "not-a-valid-uuid")
+        rc_bad_uuid, out_bad_uuid = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_bad_uuid == 0, out_bad_uuid
+        bad_uuid_warnings = out_bad_uuid.get("warnings", [])
+        assert any(str(db_path) in w and "not compared" in w.lower() for w in bad_uuid_warnings), (
+            out_bad_uuid
+        )
+
+        # (b) Real UUID mismatch -> install refuses in preflight (exit 3) naming both IDs & remedy.
+        other_id = (
+            "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+            if file_id != "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+            else "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        )
+        db_path.unlink()
+        _seed_station_db(db_path, other_id)
+        rc_mis, out_mis = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_mis == 3, out_mis
+        err = out_mis.get("error", "")
+        assert file_id in err and other_id in err, out_mis
+        err_lower = err.lower()
+        assert "fleet" in err_lower and "database" in err_lower, out_mis
+        assert "medium" in err_lower or "replace" in err_lower, out_mis
+
+    def test_f4_init_identity_mismatch_message_names_fleet_source_and_remedy(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+        root = tmp_path / "root-f4"
+        sid_path = root / "etc" / "silvasonic" / "station-id"
+        sid_path.parent.mkdir(parents=True)
+        sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+        _seed_station_db(root / "var" / "lib" / "silvasonic" / "database" / "silvasonic.db", id_db)
+
+        rc, doc, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc == 3, doc
+        err = doc.get("error", "")
+        assert id_file in err and id_db in err, doc
+        err_lower = err.lower()
+        assert "fleet" in err_lower and "database" in err_lower, doc
+        assert "medium" in err_lower and str(sid_path) in err, doc

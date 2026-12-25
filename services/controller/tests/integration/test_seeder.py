@@ -180,6 +180,79 @@ class TestConfigSeederIntegration:
 
         assert count == 1, f"Expected 1 row, got {count}"
 
+    async def test_station_seed_survives_rename_and_reapplies_on_recreated_db(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """R1/R2: seeded station values survive app rename on restart and return on recreated DB."""
+        yml = _make_defaults_yml(tmp_path)
+        seed_file = tmp_path / "station-seed.yml"
+        seed_file.write_text(
+            """
+schema_version: 1
+station:
+  name: "Seeded Meadow"
+  latitude: 53.55
+  longitude: 9.99
+  timezone: "Europe/Berlin"
+microphone_profile: "ultramic_384_evo"
+""",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("SILVASONIC_STATION_SEED_PATH", str(seed_file))
+
+        db1 = tmp_path / "station-1.db"
+        engine1 = create_station_engine(db1)
+        sf1 = async_sessionmaker(engine1, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf1() as session:
+                await ConfigSeeder(defaults_path=yml).seed(session)
+                await session.commit()
+
+            async with sf1() as session:
+                row = await session.get(SettingsSection, "station")
+                assert row is not None
+                assert row.value["name"] == "Seeded Meadow"
+                assert row.value["latitude"] == 53.55
+                assert row.value["longitude"] == 9.99
+                assert row.value["timezone"] == "Europe/Berlin"
+                assert "microphone_profile" not in row.value
+                # Simulate operator renaming station in the app.
+                row.value = {**row.value, "name": "Renamed In App"}
+                await session.commit()
+
+            # Controller restarts with station-seed.yml still on disk.
+            async with sf1() as session:
+                await ConfigSeeder(defaults_path=yml).seed(session)
+                await session.commit()
+
+            async with sf1() as session:
+                row_after = await session.get(SettingsSection, "station")
+                assert row_after is not None
+                assert row_after.value["name"] == "Renamed In App"
+        finally:
+            await engine1.dispose()
+
+        # Recreated database gets the seeded values again.
+        db2 = tmp_path / "station-2.db"
+        engine2 = create_station_engine(db2)
+        sf2 = async_sessionmaker(engine2, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with sf2() as session:
+                await ConfigSeeder(defaults_path=yml).seed(session)
+                await session.commit()
+
+            async with sf2() as session:
+                row2 = await session.get(SettingsSection, "station")
+                assert row2 is not None
+                assert row2.value["name"] == "Seeded Meadow"
+                assert row2.value["latitude"] == 53.55
+                assert row2.value["longitude"] == 9.99
+                assert row2.value["timezone"] == "Europe/Berlin"
+        finally:
+            await engine2.dispose()
+
 
 @pytest.mark.integration
 class TestProfileBootstrapperIntegration:

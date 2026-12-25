@@ -196,6 +196,13 @@ class ApiSettings(BaseSettings):
     #: Seconds between background auth retention pruning passes (default 1 hour).
     API_RETENTION_INTERVAL_S: float = Field(default=3600.0, gt=0, allow_inf_nan=False)
 
+    #: Runtime status file written by ``silvasonic-slot`` (ADR-0057 §2.6, ND6).
+    SLOT_STATUS_PATH: Path = Path("/run/silvasonic-slot/status.json")
+
+    #: Device-tree root read for hardware model and serial number (ADR-0057 ND6).
+    #: Shares ``SILVASONIC_SLOT_DT_ROOT`` with ``silvasonic-slot``.
+    SLOT_DT_ROOT: Path = Path("/proc/device-tree")
+
     @field_validator("RUNTIME_PATH", "API_SETUP_CODE_PATH", "API_FLEET_TOKEN_PATH", mode="before")
     @classmethod
     def _empty_optional_path_is_none(cls, value: object) -> object:
@@ -243,6 +250,22 @@ class ApiSettings(BaseSettings):
         """Treat empty ``SILVASONIC_NETWORK_HELPER_SOCKET`` as unset instead of ``Path('.')``."""
         if isinstance(value, str) and not value.strip():
             return DEFAULT_SOCKET
+        return value
+
+    @field_validator("SLOT_STATUS_PATH", mode="before")
+    @classmethod
+    def _empty_slot_status_path_uses_default(cls, value: object) -> object:
+        """Treat empty ``SILVASONIC_SLOT_STATUS_PATH`` as unset instead of ``Path('.')``."""
+        if isinstance(value, str) and not value.strip():
+            return Path("/run/silvasonic-slot/status.json")
+        return value
+
+    @field_validator("SLOT_DT_ROOT", mode="before")
+    @classmethod
+    def _empty_slot_dt_root_uses_default(cls, value: object) -> object:
+        """Treat empty ``SILVASONIC_SLOT_DT_ROOT`` as unset instead of ``Path('.')``."""
+        if isinstance(value, str) and not value.strip():
+            return Path("/proc/device-tree")
         return value
 
     @field_validator("LOG_SOURCE", mode="before")
