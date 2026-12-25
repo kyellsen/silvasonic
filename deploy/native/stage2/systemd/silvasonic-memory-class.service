@@ -54,6 +54,7 @@ MemoryDenyWriteExecute=yes
 PrivateNetwork=yes
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/run/silvasonic-network-helper -/var/lib/silvasonic/database
 
 StandardOutput=journal
 StandardError=journal

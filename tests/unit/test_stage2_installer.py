@@ -2037,6 +2037,94 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                         )
                         assert not any(p.startswith("/var/lib/silvasonic/") for p in final_rw)
 
+    @pytest.mark.parametrize(
+        "data_root",
+        ["/mnt/nvme/silvasonic", "/home/station/silvasonic-data"],
+    )
+    def test_deviating_data_root_rewrites_inaccessible_data_paths_with_leading_dash(
+        self, data_root: str
+    ) -> None:
+        """Review 2 M1: deviating data root hides DB/data subdirs via 10-silvasonic-station."""
+        inst = _load_module("silvasonic_install_m1_inacc", _INSTALL_SCRIPT)
+        owner = inst.OwnerInfo(uid=2042, gid=2042, user="station_alpha", group="station_alpha_grp")
+        env = inst.StationEnv(data_root=data_root, runtime_path="/run/silvasonic")
+
+        source_files: dict[str, bytes] = {}
+        for subdir in ("systemd", "udev", "tmpfiles", "sysusers"):
+            for src in sorted((_NATIVE_DIR / subdir).iterdir()):
+                if src.is_file():
+                    source_files[f"deploy/native/{subdir}/{src.name}"] = src.read_bytes()
+        for subdir in ("systemd", "journald"):
+            for src in sorted((_NATIVE_DIR / "stage2" / subdir).iterdir()):
+                if src.is_file():
+                    source_files[f"deploy/native/stage2/{subdir}/{src.name}"] = src.read_bytes()
+        caddy_dropin = _NATIVE_DIR / "stage2" / "caddy" / "caddy.service.d" / "silvasonic.conf"
+        source_files["deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf"] = (
+            caddy_dropin.read_bytes()
+        )
+
+        desired = inst._desired_host_files_from_mapping(source_files, env, owner, stage2=True)
+
+        expected_hidden: dict[str, set[str]] = {
+            "silvasonic-recorder@.service": {f"-{data_root}/database"},
+            "silvasonic-fleet-agent.service": {
+                f"-{data_root}/database",
+                f"-{data_root}/recorder",
+                f"-{data_root}/birdnet",
+                f"-{data_root}/bats",
+                f"-{data_root}/config",
+            },
+            "silvasonic-network-helper.service": {f"-{data_root}/database"},
+            "silvasonic-memory-class.service": {f"-{data_root}/database"},
+            "caddy.service": {f"-{data_root}/database"},
+        }
+        for unit_name, want_tokens in expected_hidden.items():
+            dropin_rel = f"etc/systemd/system/{unit_name}.d/10-silvasonic-station.conf"
+            assert dropin_rel in desired, f"missing deviating drop-in {dropin_rel}"
+            parsed = _parse_unit_text(desired[dropin_rel].decode("utf-8"))
+            raw_lines = parsed["Service"].get("InaccessiblePaths", [])
+            assert "" not in raw_lines, f"{dropin_rel} must not reset base InaccessiblePaths="
+            tokens = {tok for line in raw_lines for tok in line.split()}
+            assert tokens == want_tokens, (
+                f"{dropin_rel} InaccessiblePaths mismatch: got={sorted(tokens)} "
+                f"vs expected={sorted(want_tokens)}"
+            )
+            assert all(tok.startswith("-/") for tok in tokens)
+
+        # Direct _render_dropin() call for Recorder also hides the deviating database with '-'.
+        rec_dropin = inst._render_dropin(env, owner)
+        assert rec_dropin is not None
+        rec_parsed = _parse_unit_text(rec_dropin.decode("utf-8"))
+        rec_tokens = {
+            tok
+            for line in rec_parsed["Service"].get("InaccessiblePaths", [])
+            for tok in line.split()
+        }
+        assert rec_tokens == {f"-{data_root}/database"}
+
+        # User-only deviation with default /var/lib/silvasonic adds no extra InaccessiblePaths=.
+        default_env = inst.StationEnv(
+            data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic"
+        )
+        user_only_desired = inst._desired_host_files_from_mapping(
+            source_files, default_env, owner, stage2=True
+        )
+        assert (
+            "etc/systemd/system/silvasonic-memory-class.service.d/10-silvasonic-station.conf"
+            not in user_only_desired
+        )
+        assert (
+            "etc/systemd/system/caddy.service.d/10-silvasonic-station.conf" not in user_only_desired
+        )
+        for unit_name in (
+            "silvasonic-recorder@.service",
+            "silvasonic-fleet-agent.service",
+            "silvasonic-network-helper.service",
+        ):
+            dropin_rel = f"etc/systemd/system/{unit_name}.d/10-silvasonic-station.conf"
+            parsed = _parse_unit_text(user_only_desired[dropin_rel].decode("utf-8"))
+            assert "InaccessiblePaths" not in parsed["Service"]
+
     def test_m1_network_helper_dir_created_root_0700_never_via_station_owner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

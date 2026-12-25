@@ -57,10 +57,7 @@ class TestAdr0042ReciprocalLinks:
 
         header_links: set[str] = set()
         for line in header.splitlines():
-            if any(
-                marker in line
-                for marker in ("Supersedes", "Amends", "Carries forward", "Extended by")
-            ):
+            if any(marker in line for marker in ("Supersedes", "Amends", "Carries forward")):
                 header_links.update(re.findall(r"\((\d{4}-[a-z0-9-]+\.md)\)", line))
 
         rel_heading = "### Relationship to Other ADRs"

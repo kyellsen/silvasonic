@@ -3378,6 +3378,42 @@ def _rewrite_unit_rw_paths(raw_tokens: list[str], env: StationEnv) -> tuple[list
     return rewritten, mentions_data_root
 
 
+def _effective_service_tokens(entries: list[str]) -> list[str]:
+    """Resolve space-separated systemd list directives honoring empty reset lines."""
+    tokens: list[str] = []
+    for entry in entries:
+        if not entry.strip():
+            tokens.clear()
+        else:
+            tokens.extend(entry.split())
+    return tokens
+
+
+def _rewrite_unit_inaccessible_data_paths(
+    inacc_entries: list[str],
+    env: StationEnv,
+) -> list[str]:
+    """Rewrite ``InaccessiblePaths=`` entries under ``/var/lib/silvasonic/`` to ``env.data_root``.
+
+    Always preserves the leading ``-`` so a missing directory never blocks unit start
+    (especially the Recorder). Returns an empty list on the default data root.
+    """
+    data_base = env.data_root.rstrip("/")
+    if data_base == _DEFAULT_DATA_ROOT:
+        return []
+    rewritten: list[str] = []
+    seen: set[str] = set()
+    for token in _effective_service_tokens(inacc_entries):
+        clean = token.lstrip("-")
+        if clean.startswith("/var/lib/silvasonic/"):
+            suffix = clean[len("/var/lib/silvasonic") :]
+            mapped = f"-{data_base}{suffix}"
+            if mapped not in seen:
+                seen.add(mapped)
+                rewritten.append(mapped)
+    return rewritten
+
+
 def _is_deviating_host(env: StationEnv, owner: OwnerInfo) -> bool:
     """Return True iff user, group, data root, or runtime path differs from ADR-0042 defaults."""
     return (
@@ -3413,6 +3449,7 @@ def _render_stage2_unit_dropin(
     env_entries = svc.get("Environment", [])
     data_base = env.data_root.rstrip("/")
     custom_data_root = data_base != _DEFAULT_DATA_ROOT
+    rewritten_inacc = _rewrite_unit_inaccessible_data_paths(svc.get("InaccessiblePaths", []), env)
 
     if "silvasonic" in users or "silvasonic" in groups:
         orig_tokens: list[str] = []
@@ -3438,6 +3475,8 @@ def _render_stage2_unit_dropin(
                 lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
             lines.append("ReadWritePaths=")
             lines.append(f"ReadWritePaths={' '.join(rewritten)}")
+        if rewritten_inacc:
+            lines.append(f"InaccessiblePaths={' '.join(rewritten_inacc)}")
         lines.append("")
         return "\n".join(lines).encode("utf-8")
 
@@ -3478,7 +3517,18 @@ def _render_stage2_unit_dropin(
                 lines.append(f"ProtectHome={_protect_home_for_data_root(env.data_root)}")
             lines.append("ReadWritePaths=")
             lines.append(f"ReadWritePaths={' '.join(rewritten)}")
+        if rewritten_inacc:
+            lines.append(f"InaccessiblePaths={' '.join(rewritten_inacc)}")
         lines.append("")
+        return "\n".join(lines).encode("utf-8")
+
+    if rewritten_inacc:
+        lines = [
+            "# Managed by silvasonic deploy/native/install.py — do not edit by hand.",
+            "[Service]",
+            f"InaccessiblePaths={' '.join(rewritten_inacc)}",
+            "",
+        ]
         return "\n".join(lines).encode("utf-8")
 
     return None
@@ -4826,7 +4876,12 @@ def _restore_legacy_network_helper_link(
     return True
 
 
-def _render_dropin(env: StationEnv, owner: OwnerInfo) -> bytes | None:
+def _render_dropin(
+    env: StationEnv,
+    owner: OwnerInfo,
+    *,
+    unit_text: str | None = None,
+) -> bytes | None:
     """Render the Recorder unit drop-in on deviating hosts; ``None`` on standard hosts."""
     if not _is_deviating_host(env, owner):
         return None
@@ -4844,9 +4899,19 @@ def _render_dropin(env: StationEnv, owner: OwnerInfo) -> bytes | None:
             f"ProtectHome={protect_home}",
             "ReadWritePaths=",
             f"ReadWritePaths={env.runtime_path} {recorder_dir}",
-            "",
         ]
     )
+    if data_base != _DEFAULT_DATA_ROOT:
+        if unit_text is not None:
+            svc = _parse_service_section(unit_text)
+            rewritten_inacc = _rewrite_unit_inaccessible_data_paths(
+                svc.get("InaccessiblePaths", []), env
+            )
+        else:
+            rewritten_inacc = [f"-{data_base}/database"]
+        if rewritten_inacc:
+            lines.append(f"InaccessiblePaths={' '.join(rewritten_inacc)}")
+    lines.append("")
     return "\n".join(lines).encode("utf-8")
 
 
@@ -4955,13 +5020,29 @@ def _desired_host_files_from_mapping(
         if "/" in unit_name:
             continue
         if unit_name == "silvasonic-recorder@.service":
-            rec_dropin = _render_dropin(env, owner)
+            rec_dropin = _render_dropin(env, owner, unit_text=desired[rel].decode("utf-8"))
             if rec_dropin is not None:
                 desired[_DROPIN_FILE_REL] = rec_dropin
         elif unit_name.endswith(".service"):
             dropin = _render_stage2_unit_dropin(unit_name, desired[rel].decode("utf-8"), env, owner)
             if dropin is not None:
                 desired[f"etc/systemd/system/{unit_name}.d/10-silvasonic-station.conf"] = dropin
+
+    caddy_dropin_rel = "etc/systemd/system/caddy.service.d/silvasonic.conf"
+    if caddy_dropin_rel in desired and _is_deviating_host(env, owner):
+        caddy_svc = _parse_service_section(desired[caddy_dropin_rel].decode("utf-8"))
+        caddy_inacc = _rewrite_unit_inaccessible_data_paths(
+            caddy_svc.get("InaccessiblePaths", []), env
+        )
+        if caddy_inacc:
+            desired["etc/systemd/system/caddy.service.d/10-silvasonic-station.conf"] = "\n".join(
+                [
+                    "# Managed by silvasonic deploy/native/install.py — do not edit by hand.",
+                    "[Service]",
+                    f"InaccessiblePaths={' '.join(caddy_inacc)}",
+                    "",
+                ]
+            ).encode("utf-8")
 
     return desired
 
