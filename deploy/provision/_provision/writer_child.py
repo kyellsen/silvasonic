@@ -499,11 +499,17 @@ def write_image_to_fd(
     return copied
 
 
-def hash_fd_range(fd: int, offset: int, size: int) -> str:
-    """Drop page cache for ``[offset, offset+size)`` and return lowercase SHA-256."""
+def _drop_page_cache(fd: int, offset: int, size: int) -> None:
+    """Flush dirty pages and drop page cache over ``[offset, offset+size)`` before read-back."""
+    os.fsync(fd)
     if hasattr(os, "posix_fadvise") and size > 0:
         with contextlib.suppress(OSError):
             os.posix_fadvise(fd, offset, size, os.POSIX_FADV_DONTNEED)
+
+
+def hash_fd_range(fd: int, offset: int, size: int) -> str:
+    """Flush and drop page cache for ``[offset, offset+size)`` and return lowercase SHA-256."""
+    _drop_page_cache(fd, offset, size)
     digest = hashlib.sha256()
     remaining = size
     pos = offset
@@ -1152,6 +1158,8 @@ def execute_write_plan(
             if p_mcopy.returncode != 0:
                 err = p_mcopy.stderr.decode("utf-8", errors="replace").strip()
                 raise WriterChildError(f"mcopy autoboot.txt failed: {err}")
+        _drop_page_cache(handle.fd, bootsel_off, bootsel_size)
+        with handle.yield_to_external_tool():
             p_mtype = _run_tool(
                 ["mtype", "-i", mcopy_img, "::/autoboot.txt"],
                 redactor=redactor,
@@ -1222,6 +1230,7 @@ def execute_write_plan(
                     redactor=redactor,
                 )
 
+            _drop_page_cache(handle.fd, r_off, r_part.size_bytes(layout.sector_size))
             with handle.yield_to_external_tool():
                 actual_mid = _debugfs_cat_bytes(r_target, "/etc/machine-id", redactor=redactor)
                 if actual_mid != expected_mid_bytes:
@@ -1282,6 +1291,8 @@ def execute_write_plan(
                     redactor=redactor,
                 )
 
+        _drop_page_cache(handle.fd, data_off, data_size)
+        with handle.yield_to_external_tool():
             # e2fsck -fn read-only consistency check.
             p_fsck = _run_tool(["e2fsck", "-fn", data_target], redactor=redactor)
             if p_fsck.returncode != 0:
@@ -1367,6 +1378,13 @@ def execute_write_plan(
             _emit_step(f"gpt_{point}")
 
         _write_gpt_on_fd(handle.fd, layout, identifiers, hook=_gpt_hook)
+        ent_sectors = table.entry_array_sectors(layout.sector_size)
+        primary_table_size = (2 + ent_sectors) * layout.sector_size
+        backup_entries_lba = (layout.total_sectors - 1) - ent_sectors
+        backup_table_offset = backup_entries_lba * layout.sector_size
+        backup_table_size = (ent_sectors + 1) * layout.sector_size
+        _drop_page_cache(handle.fd, 0, primary_table_size)
+        _drop_page_cache(handle.fd, backup_table_offset, backup_table_size)
         parsed = table.parse_gpt(real_path, sector_size=layout.sector_size)
 
         if parsed.disk_guid != identifiers.disk_guid:

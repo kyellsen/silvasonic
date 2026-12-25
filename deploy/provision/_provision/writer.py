@@ -238,6 +238,7 @@ def _select_readback_files(manifest: staging.DataManifest) -> tuple[str, ...]:
             continue
         if (
             entry.rel_path.startswith("identity/")
+            or entry.rel_path.startswith("host/ssh/")
             or entry.rel_path
             in {
                 "host/machine-id",
