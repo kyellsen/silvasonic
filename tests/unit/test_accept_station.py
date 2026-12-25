@@ -3461,12 +3461,13 @@ class TestAbp4bR3StationIdAcceptanceCheck:
         finally:
             st.close()
 
-    def test_r3_reads_uncheckpointed_wal_without_creating_shm(self, tmp_path: Path) -> None:
+    def test_r3_reads_wal_with_and_without_shm_preserving_db_and_wal(self, tmp_path: Path) -> None:
         id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
         id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+
+        # (a) -wal with committed frames and NO -shm: SQLite may create -shm; db & -wal unchanged.
         st = _FakeStage2Station(tmp_path / "wal", include_recorder=False)
         try:
-            # Build a WAL DB where the station row lives strictly in -wal, then copy without -shm.
             stage = tmp_path / "wal-stage"
             stage.mkdir()
             src_db = stage / "silvasonic.db"
@@ -3487,15 +3488,13 @@ class TestAbp4bR3StationIdAcceptanceCheck:
             src_wal = stage / "silvasonic.db-wal"
             assert src_wal.is_file() and src_wal.stat().st_size > 0
             st.db_path.write_bytes(src_db.read_bytes())
-            Path(f"{st.db_path}-wal").write_bytes(src_wal.read_bytes())
+            wal_path = Path(f"{st.db_path}-wal")
+            wal_path.write_bytes(src_wal.read_bytes())
             reader.close()
             con.close()
 
-            db_dir = st.db_path.parent
-            assert sorted(p.name for p in db_dir.iterdir()) == [
-                "silvasonic.db",
-                "silvasonic.db-wal",
-            ]
+            db_before = st.db_path.read_bytes()
+            wal_before = wal_path.read_bytes()
 
             sid_path = st.etc_dir / "station-id"
             sid_path.write_text(f"{id_file}\n", encoding="utf-8")
@@ -3504,22 +3503,73 @@ class TestAbp4bR3StationIdAcceptanceCheck:
             _assert_only_check_failed(res_bad, "station_id")
             issues_text = " ".join(res_bad.check("station_id")["issues"])
             assert id_file in issues_text and id_db in issues_text
-            assert sorted(p.name for p in db_dir.iterdir()) == [
-                "silvasonic.db",
-                "silvasonic.db-wal",
-            ]
+            assert st.db_path.read_bytes() == db_before
+            assert wal_path.read_bytes() == wal_before
 
-            # Matching ID passes cleanly without creating -shm.
             sid_path.write_text(f"{id_db}\n", encoding="utf-8")
             sid_path.chmod(0o644)
             res_ok = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             assert res_ok.returncode == 0, res_ok.stdout
             assert res_ok.check("station_id")["ok"] is True
             assert res_ok.check("station_id")["match"] is True
-            assert sorted(p.name for p in db_dir.iterdir()) == [
-                "silvasonic.db",
-                "silvasonic.db-wal",
-            ]
+            assert st.db_path.read_bytes() == db_before
+            assert wal_path.read_bytes() == wal_before
+        finally:
+            st.close()
+
+        # (b) -wal WITH its -shm while a writer holds the database open.
+        st_live = _FakeStage2Station(tmp_path / "wal-live", include_recorder=False)
+        writer = sqlite3.connect(st_live.db_path)
+        live_reader = None
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+            writer.commit()
+            live_reader = sqlite3.connect(st_live.db_path)
+            live_reader.execute("BEGIN")
+            live_reader.execute("SELECT count(*) FROM settings").fetchall()
+            writer.execute(
+                "INSERT INTO settings (section, value) VALUES ('station', ?)",
+                (json.dumps({"id": id_db, "name": "Live WAL Station"}),),
+            )
+            writer.commit()
+            assert Path(f"{st_live.db_path}-wal").stat().st_size > 0
+            assert Path(f"{st_live.db_path}-shm").is_file()
+
+            sid_live = st_live.etc_dir / "station-id"
+            sid_live.write_text(f"{id_file}\n", encoding="utf-8")
+            sid_live.chmod(0o644)
+            res_lbad = st_live.run_cli(st_live.default_argv(extra=["--skip-recorder"]))
+            _assert_only_check_failed(res_lbad, "station_id")
+            issues_live = " ".join(res_lbad.check("station_id")["issues"])
+            assert id_file in issues_live and id_db in issues_live
+
+            sid_live.write_text(f"{id_db}\n", encoding="utf-8")
+            sid_live.chmod(0o644)
+            res_lok = st_live.run_cli(st_live.default_argv(extra=["--skip-recorder"]))
+            assert res_lok.returncode == 0, res_lok.stdout
+            assert res_lok.check("station_id")["ok"] is True
+            assert res_lok.check("station_id")["match"] is True
+        finally:
+            if live_reader is not None:
+                live_reader.close()
+            writer.close()
+            st_live.close()
+
+    def test_r3_damaged_db_fails_station_id_check_cleanly(self, tmp_path: Path) -> None:
+        id_file = "01941234-abcd-7ef0-8000-ffffffffffff"
+        st = _FakeStage2Station(tmp_path / "damaged", include_recorder=False)
+        try:
+            sid = st.etc_dir / "station-id"
+            sid.write_text(f"{id_file}\n", encoding="utf-8")
+            sid.chmod(0o644)
+            st.db_path.write_bytes(b"definitely not a sqlite database\n")
+            res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res.returncode == 1
+            assert len(res.data["checks"]) == 10
+            assert res.check("station_id")["ok"] is False
+            assert res.check("station_id")["issues"]
         finally:
             st.close()
 
@@ -3602,9 +3652,14 @@ class TestAbp4bR3StationIdAcceptanceCheck:
                 top = node.module.split(".", 1)[0]
                 assert top in stdlib, f"non-stdlib import {top!r}"
         mod = _load_station_module("silvasonic_accept_station_py311")
-        for helper_name in (
-            "_SQLITE_USER_VERSION_NO_SHM_HELPER",
-            "_SQLITE_STATION_ID_NO_SHM_HELPER",
-        ):
-            helper_src = getattr(mod, helper_name)
-            ast.parse(helper_src, filename=helper_name, feature_version=(3, 11))
+        ast.parse(
+            mod._SQLITE_USER_VERSION_NO_SHM_HELPER,
+            filename="_SQLITE_USER_VERSION_NO_SHM_HELPER",
+            feature_version=(3, 11),
+        )
+        inst_mod = mod._install_mod()
+        ast.parse(
+            inst_mod._READ_DB_STATION_ID_HELPER,
+            filename="_READ_DB_STATION_ID_HELPER",
+            feature_version=(3, 11),
+        )

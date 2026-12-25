@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import grp
+import hashlib
 import importlib.util
 import json
 import os
@@ -1871,32 +1872,99 @@ class TestAbp4bR3StationIdMismatch:
         assert not (id_dir / "credentials" / "encryption-key").exists()
         assert sorted(p.name for p in db_dir.iterdir()) == before_db_files
 
-    def test_r3_init_identity_reads_uncheckpointed_wal_without_creating_shm(
+    def test_r3_init_identity_reads_wal_with_and_without_shm_preserving_db_and_wal(
         self, tmp_path: Path
     ) -> None:
         id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
         id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+
+        # (a) -wal with committed frames and NO -shm: identifier found, db & -wal unchanged.
         root = tmp_path / "root-wal"
         id_dir = root / "etc" / "silvasonic"
         id_dir.mkdir(parents=True)
         sid_path = id_dir / "station-id"
         sid_path.write_text(f"{id_file}\n", encoding="utf-8")
         db_dir = root / "var" / "lib" / "silvasonic" / "database"
-        self._create_uncheckpointed_wal_without_shm(tmp_path / "stage-wal", db_dir, id_db)
+        db_path = self._create_uncheckpointed_wal_without_shm(tmp_path / "stage-wal", db_dir, id_db)
+        wal_path = db_dir / "silvasonic.db-wal"
+        db_before = db_path.read_bytes()
+        wal_before = wal_path.read_bytes()
 
         rc_bad, doc_bad, _, _ = _run_cli(["--root", str(root), "init-identity"])
         assert rc_bad == 3, doc_bad
         err = doc_bad.get("error", "")
         assert id_file in err and id_db in err, doc_bad
-        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+        assert db_path.read_bytes() == db_before
+        assert wal_path.read_bytes() == wal_before
         assert not (id_dir / "credentials" / "encryption-key").exists()
 
-        # When station-id matches the WAL database, succeeds without creating -shm.
+        # When station-id matches the WAL database, succeeds leaving db and -wal unchanged.
         sid_path.write_text(f"{id_db}\n", encoding="utf-8")
         rc_ok, doc_ok, _, _ = _run_cli(["--root", str(root), "init-identity"])
         assert rc_ok == 0, doc_ok
         assert doc_ok["station_id"] == id_db
-        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+        assert db_path.read_bytes() == db_before
+        assert wal_path.read_bytes() == wal_before
+
+        # (b) -wal WITH its -shm while a writer holds the database open.
+        root_live = tmp_path / "root-wal-live"
+        id_dir_live = root_live / "etc" / "silvasonic"
+        id_dir_live.mkdir(parents=True)
+        sid_live = id_dir_live / "station-id"
+        sid_live.write_text(f"{id_file}\n", encoding="utf-8")
+        db_dir_live = root_live / "var" / "lib" / "silvasonic" / "database"
+        db_dir_live.mkdir(parents=True)
+        db_live = db_dir_live / "silvasonic.db"
+        writer = sqlite3.connect(db_live)
+        reader = None
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT)")
+            writer.commit()
+            reader = sqlite3.connect(db_live)
+            reader.execute("BEGIN")
+            reader.execute("SELECT count(*) FROM settings").fetchall()
+            writer.execute(
+                "INSERT INTO settings(section, value) VALUES (?, ?)",
+                ("station", json.dumps({"id": id_db, "name": "Live WAL Station"})),
+            )
+            writer.commit()
+            assert (db_dir_live / "silvasonic.db-wal").stat().st_size > 0
+            assert (db_dir_live / "silvasonic.db-shm").is_file()
+
+            rc_lbad, doc_lbad, _, _ = _run_cli(["--root", str(root_live), "init-identity"])
+            assert rc_lbad == 3, doc_lbad
+            assert id_file in doc_lbad.get("error", "") and id_db in doc_lbad.get("error", "")
+
+            sid_live.write_text(f"{id_db}\n", encoding="utf-8")
+            rc_lok, doc_lok, _, _ = _run_cli(["--root", str(root_live), "init-identity"])
+            assert rc_lok == 0, doc_lok
+            assert doc_lok["station_id"] == id_db
+        finally:
+            if reader is not None:
+                reader.close()
+            writer.close()
+
+    def test_l2_init_identity_refuses_damaged_database_even_when_station_id_is_valid(
+        self, tmp_path: Path
+    ) -> None:
+        """Review-2 L2 / chief_1: init-identity refuses a damaged DB even with valid station-id."""
+        id_file = "01941234-abcd-7ef0-8000-eeeeeeeeeeee"
+        root = tmp_path / "root-damaged"
+        id_dir = root / "etc" / "silvasonic"
+        id_dir.mkdir(parents=True)
+        sid_path = id_dir / "station-id"
+        sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+        db_dir = root / "var" / "lib" / "silvasonic" / "database"
+        db_dir.mkdir(parents=True)
+        (db_dir / "silvasonic.db").write_bytes(b"definitely not a sqlite database\n")
+
+        rc, doc, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc == 3, doc
+        assert doc.get("ok") is False
+        assert not (id_dir / "credentials" / "encryption-key").exists()
+        assert sid_path.read_text(encoding="utf-8") == f"{id_file}\n"
 
     def test_r3_init_identity_allows_missing_empty_unmigrated_or_matching_database(
         self, tmp_path: Path
@@ -2143,22 +2211,25 @@ class TestAbp4bR5Docs:
             row = _command_row(cmd)
             assert "--identity-dir" in row and "not mounted" in row.lower(), (cmd, row)
 
-        # R3 & F4: init-identity row covers mismatch & remedy; accept_station lists #10.
+        # R3 & F4 & L2: init-identity row covers mismatch, remedy, and damaged-DB refusal;
+        # accept_station lists check #10.
         init_row = _command_row("init-identity")
         assert "settings.station.id" in init_row
         assert "disagree" in init_row.lower() and "fleet" in init_row.lower()
+        assert "damaged" in init_row.lower() or "unreadable" in init_row.lower()
         station_id_check_lines = [
             line for line in readme.splitlines() if line.startswith("10. `station_id`:")
         ]
         assert len(station_id_check_lines) == 1, station_id_check_lines
         assert "settings.station.id" in station_id_check_lines[0]
 
-        # R4 & F3: install row documents --dry-run move actions and preflight DB mismatch policy.
+        # R4 & F3 & L3: install row documents --dry-run move actions, preflight policy, & warning.
         install_row = _command_row("install <tarball>")
         assert "--dry-run" in install_row
         assert "station-id" in install_row and "network-helper.enabled" in install_row
         assert "legacy enablement link" in install_row.lower()
         assert "unreadable or damaged database" in install_row.lower()
+        assert "warning" in install_row.lower() and "not compared" in install_row.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -2245,10 +2316,18 @@ class TestAbp4bF2BoundedMemoryStationIdRead:
         res = json.loads(proc.stdout)
         return int(res["rc"]), str(res["stdout"]), str(res["stderr"]), int(res["rss_kib"])
 
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        with path.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+
     def test_f2_large_wal_db_peak_rss_stays_far_below_db_size(self, tmp_path: Path) -> None:
         expected_id = "01949999-aaaa-7bbb-8ccc-1234567890ab"
         db_dir = tmp_path / "db"
         db_path = self._build_large_wal_db(tmp_path / "stage", db_dir, expected_id, bulk_mib=100)
+        wal_path = db_dir / "silvasonic.db-wal"
+        db_digest_before = self._sha256_file(db_path)
+        wal_digest_before = self._sha256_file(wal_path)
         limit_kib = 96 * 1024  # Strictly below the 100 MiB DB file size.
 
         inst = _load_install()
@@ -2260,29 +2339,10 @@ class TestAbp4bF2BoundedMemoryStationIdRead:
         assert rss_i < limit_kib, (
             f"install.py helper peak RSS {rss_i / 1024:.1f} MiB exceeded 96 MiB on 100 MiB DB"
         )
-        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+        assert self._sha256_file(db_path) == db_digest_before
+        assert self._sha256_file(wal_path) == wal_digest_before
 
-        accept_spec = importlib.util.spec_from_file_location(
-            "silvasonic_accept_f2_test", _NATIVE_DIR / "accept_station.py"
-        )
-        assert accept_spec is not None and accept_spec.loader is not None
-        accept_mod = importlib.util.module_from_spec(accept_spec)
-        sys.modules[accept_spec.name] = accept_mod
-        accept_spec.loader.exec_module(accept_mod)
-
-        # (a) accept_station.py child helper (runuser path)
-        rc_a, out_a, err_a, rss_a = self._measure_child_rss_kib(
-            accept_mod._SQLITE_STATION_ID_NO_SHM_HELPER,
-            [],
-            stdin_text=json.dumps({"db_path": str(db_path)}),
-        )
-        assert rc_a == 0, err_a
-        assert json.loads(out_a) == {"status": "found", "station_id": expected_id}
-        assert rss_a < limit_kib, (
-            f"accept_station helper peak RSS {rss_a / 1024:.1f} MiB exceeded 96 MiB on 100 MiB DB"
-        )
-
-        # (b) accept_station.py direct in-process path (same-UID path)
+        # accept_station.py delegates to install.py's single child helper.
         inproc_code = (
             "import importlib.util, json, pathlib, sys\n"
             "spec = importlib.util.spec_from_file_location('acc', sys.argv[1])\n"
@@ -2298,82 +2358,10 @@ class TestAbp4bF2BoundedMemoryStationIdRead:
         assert rc_p == 0, err_p
         assert json.loads(out_p) == {"sid": expected_id, "err": None}
         assert rss_p < limit_kib, (
-            f"accept_station.py in-process peak RSS {rss_p / 1024:.1f} MiB exceeded 96 MiB"
+            f"accept_station.py peak RSS {rss_p / 1024:.1f} MiB exceeded 96 MiB"
         )
-        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
-
-    def test_f2_wal_reader_handles_overflow_pages_multipage_btree_and_uncommitted_frames(
-        self, tmp_path: Path
-    ) -> None:
-        """B-tree WAL overlay handles overflow pages, interior pages, updates, and rollbacks."""
-        old_id = "01941111-1111-7111-8111-111111111111"
-        committed_id = "01942222-2222-7222-8222-222222222222"
-        uncommitted_id = "01943333-3333-7333-8333-333333333333"
-        stage = tmp_path / "stage-btree"
-        stage.mkdir()
-        src_db = stage / "silvasonic.db"
-
-        con = sqlite3.connect(src_db)
-        con.execute("PRAGMA page_size = 4096")
-        con.execute("PRAGMA journal_mode = WAL")
-        con.execute("CREATE TABLE settings (section TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        # Enough rows to force interior B-tree pages (0x05) + multiple leaf pages (0x0d).
-        for idx in range(40):
-            con.execute(
-                "INSERT INTO settings(section, value) VALUES (?, ?)",
-                (f"sec_{idx:03d}", json.dumps({"pad": "x" * 600, "idx": idx})),
-            )
-        con.execute(
-            "INSERT INTO settings(section, value) VALUES ('station', ?)",
-            (json.dumps({"id": old_id, "pad": "y" * 10000}),),
-        )
-        con.commit()
-        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        con.execute("PRAGMA wal_autocheckpoint = 0")
-
-        reader = sqlite3.connect(src_db)
-        reader.execute("BEGIN")
-        reader.execute("SELECT count(*) FROM settings").fetchall()
-
-        # Update station with a >10 KiB payload (overflow pages) in committed WAL frames.
-        con.execute(
-            "UPDATE settings SET value = ? WHERE section = 'station'",
-            (json.dumps({"id": committed_id, "notes": "z" * 12000}),),
-        )
-        con.commit()
-
-        # Start an uncommitted transaction in WAL so trailing uncommitted frames exist.
-        con.execute("BEGIN IMMEDIATE")
-        con.execute(
-            "UPDATE settings SET value = ? WHERE section = 'station'",
-            (json.dumps({"id": uncommitted_id, "notes": "w" * 12000}),),
-        )
-        # Flush uncommitted frames without committing (or keep open while copying).
-        db_dir = tmp_path / "db-btree"
-        db_dir.mkdir()
-        dst_db = db_dir / "silvasonic.db"
-        dst_wal = db_dir / "silvasonic.db-wal"
-        dst_db.write_bytes(src_db.read_bytes())
-        dst_wal.write_bytes((stage / "silvasonic.db-wal").read_bytes())
-        con.rollback()
-        reader.close()
-        con.close()
-
-        inst = _load_install()
-        assert inst._read_db_station_id(dst_db) == committed_id
-        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
-
-        accept_spec = importlib.util.spec_from_file_location(
-            "silvasonic_accept_f2_btree", _NATIVE_DIR / "accept_station.py"
-        )
-        assert accept_spec is not None and accept_spec.loader is not None
-        accept_mod = importlib.util.module_from_spec(accept_spec)
-        sys.modules[accept_spec.name] = accept_mod
-        accept_spec.loader.exec_module(accept_mod)
-        sid, _, err = accept_mod._read_sqlite_station_id_ro(dst_db)
-        assert err is None
-        assert sid == committed_id
-        assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+        assert self._sha256_file(db_path) == db_digest_before
+        assert self._sha256_file(wal_path) == wal_digest_before
 
 
 # ---------------------------------------------------------------------------
