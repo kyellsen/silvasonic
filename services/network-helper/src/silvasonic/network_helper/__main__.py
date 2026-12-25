@@ -14,6 +14,7 @@ from pathlib import Path
 import structlog
 from silvasonic.core import sd_notify
 from silvasonic.core.logging import configure_logging
+from silvasonic.core.paths import network_helper_dir
 from silvasonic.core.schemas import network
 from silvasonic.network_helper.backend import DEFAULT_TRIAL_TIMEOUT_S, NetworkManagerBackend
 from silvasonic.network_helper.dbus_backend import DBusNetworkManagerBackend
@@ -27,7 +28,7 @@ from silvasonic.network_helper.service import NetworkHelperService
 
 log = structlog.get_logger()
 
-DEFAULT_STATE_PATH = Path("/var/lib/silvasonic/network-helper/last_trial.json")
+DEFAULT_STATE_PATH = network_helper_dir() / "last_trial.json"
 
 
 class HelperStartupError(Exception):
@@ -103,8 +104,9 @@ class HelperConfig:
             user_uids = resolve_allowed_users(allowed_users)
             allowed_uids = (allowed_uids or frozenset()) | user_uids
         allowed_gids = _parse_id_set(os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS"))
+        default_state = network_helper_dir() / "last_trial.json"
         state_path = Path(
-            os.environ.get("SILVASONIC_NETWORK_HELPER_STATE_PATH", str(DEFAULT_STATE_PATH))
+            os.environ.get("SILVASONIC_NETWORK_HELPER_STATE_PATH", str(default_state))
         )
         timeout_raw = os.environ.get(
             "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S", str(DEFAULT_TRIAL_TIMEOUT_S)

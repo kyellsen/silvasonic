@@ -31,6 +31,7 @@ CONFIG_DIR_ENV = "SILVASONIC_CONFIG_DIR"
 RECORDER_CONFIG_DIR_ENV = "SILVASONIC_RECORDER_CONFIG_DIR"
 WORKER_MARKERS_DIR_ENV = "SILVASONIC_WORKER_MARKERS_DIR"
 MODELS_DIR_ENV = "SILVASONIC_MODELS_DIR"
+NETWORK_HELPER_DIR_ENV = "SILVASONIC_NETWORK_HELPER_DIR"
 
 #: Legacy container defaults (E-5).
 DEFAULT_DB_PATH = Path("/data/database/silvasonic.db")
@@ -41,6 +42,7 @@ DEFAULT_RECORDER_CONFIG_DIR = Path("/data/config/recorder")
 DEFAULT_WORKER_MARKERS_DIR = Path("/data/config/modules")
 DEFAULT_MODELS_DIR = Path("/app/models")
 DEFAULT_DATA_DIR = Path("/data")
+DEFAULT_NETWORK_HELPER_DIR = Path("/var/lib/silvasonic/network-helper")
 
 _SAFE_ANALYZER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
@@ -152,3 +154,18 @@ def analyzer_dir(analyzer: str) -> Path:
     """
     name = _validate_analyzer(analyzer)
     return _resolve(f"SILVASONIC_{name.upper()}_DIR", Path(name), DEFAULT_DATA_DIR / name)
+
+
+def network_helper_dir() -> Path:
+    """Resolve the writable state directory for the host network helper (ADR-0048).
+
+    Precedence:
+        1. ``SILVASONIC_NETWORK_HELPER_DIR``
+        2. ``<SILVASONIC_DATA_ROOT>/network-helper``
+        3. Host default ``/var/lib/silvasonic/network-helper``
+    """
+    return _resolve(
+        NETWORK_HELPER_DIR_ENV,
+        Path("network-helper"),
+        DEFAULT_NETWORK_HELPER_DIR,
+    )

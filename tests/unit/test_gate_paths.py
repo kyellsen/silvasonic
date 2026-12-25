@@ -388,6 +388,8 @@ def scan_module_paths(
         full = ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
         if full == "silvasonic.core.worker_marker.marker_path":
             return "marker_path"
+        if full == "silvasonic.core.database.location.database_path":
+            return "database_path"
         prefix = "silvasonic.core.paths."
         if full.startswith(prefix):
             name = full.removeprefix(prefix)

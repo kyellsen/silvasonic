@@ -12,7 +12,7 @@ import importlib
 import re
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -20,6 +20,7 @@ from typing import Any, Final, Protocol
 
 import structlog
 from pydantic import SecretStr
+from silvasonic.core.paths import network_helper_dir
 from silvasonic.core.schemas import network
 from silvasonic.network_helper.backend import (
     BackendInternalError,
@@ -220,7 +221,7 @@ class CountryStore(Protocol):
 class FileCountryStore:
     """Simple file-backed regulatory country store (e.g. ``/etc/silvasonic/wifi-country``)."""
 
-    path: Path = Path("/var/lib/silvasonic/network-helper/wifi-country")
+    path: Path = field(default_factory=lambda: network_helper_dir() / "wifi-country")
 
     async def get_country(self) -> str | None:
         """Read the country code from disk if present."""
