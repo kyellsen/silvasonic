@@ -2123,11 +2123,42 @@ class TestAbp4bR5Docs:
 
     def test_r5_native_readme_describes_r1_to_r4(self) -> None:
         readme = (_NATIVE_DIR / "README.md").read_text(encoding="utf-8")
-        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S" in readme
-        assert "not mounted" in readme.lower()
-        assert "10. `station_id`" in readme
-        assert "disagree" in readme.lower() or "mismatch" in readme.lower()
-        assert "--dry-run" in readme and "legacy enablement link" in readme.lower()
+
+        def _command_row(cmd_prefix: str) -> str:
+            rows = [
+                line
+                for line in readme.splitlines()
+                if line.startswith(f"| `install.py {cmd_prefix}")
+            ]
+            assert len(rows) == 1, f"expected one README row for {cmd_prefix!r}, got {rows!r}"
+            return rows[0]
+
+        # R1: set-fleet row documents SILVASONIC_FLEET_REPORT_INTERVAL_S preservation & refusal.
+        fleet_row = _command_row("set-fleet")
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S" in fleet_row
+        assert "not mounted" in fleet_row.lower()
+
+        # R2: all four identity command rows document --identity-dir missing parent refusal.
+        for cmd in ("init-identity", "set-gateway-login", "set-fleet", "set-network-helper"):
+            row = _command_row(cmd)
+            assert "--identity-dir" in row and "not mounted" in row.lower(), (cmd, row)
+
+        # R3 & F4: init-identity row covers mismatch & remedy; accept_station lists #10.
+        init_row = _command_row("init-identity")
+        assert "settings.station.id" in init_row
+        assert "disagree" in init_row.lower() and "fleet" in init_row.lower()
+        station_id_check_lines = [
+            line for line in readme.splitlines() if line.startswith("10. `station_id`:")
+        ]
+        assert len(station_id_check_lines) == 1, station_id_check_lines
+        assert "settings.station.id" in station_id_check_lines[0]
+
+        # R4 & F3: install row documents --dry-run move actions and preflight DB mismatch policy.
+        install_row = _command_row("install <tarball>")
+        assert "--dry-run" in install_row
+        assert "station-id" in install_row and "network-helper.enabled" in install_row
+        assert "legacy enablement link" in install_row.lower()
+        assert "unreadable or damaged database" in install_row.lower()
 
 
 # ---------------------------------------------------------------------------
