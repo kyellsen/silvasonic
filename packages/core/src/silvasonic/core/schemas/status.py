@@ -8,6 +8,7 @@ One schema for every writer and reader, written atomically to
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -214,6 +215,31 @@ class AnalysisMeta(BaseModel):
         if key in type(self).model_fields:
             return getattr(self, key)
         return default
+
+    @classmethod
+    def extract_activity_counters(
+        cls, raw: Mapping[str, Any]
+    ) -> tuple[int | None, int | None, float | None]:
+        """Extract ``(total_analyzed, total_errors, avg_inference_ms)`` from a raw mapping.
+
+        Tolerates partial or mistyped entries in untyped mappings (such as legacy
+        payloads or unit tests) without depending on field ordering.
+        """
+
+        def _int_or_none(value: Any) -> int | None:
+            if isinstance(value, int | float) and not isinstance(value, bool):
+                return int(value)
+            return None
+
+        processed = _int_or_none(raw.get("total_analyzed"))
+        errors = _int_or_none(raw.get("total_errors"))
+        avg_raw = raw.get("avg_inference_ms")
+        avg = (
+            float(avg_raw)
+            if processed and isinstance(avg_raw, int | float) and not isinstance(avg_raw, bool)
+            else None
+        )
+        return processed, errors, avg
 
 
 class ServiceMeta(BaseModel):

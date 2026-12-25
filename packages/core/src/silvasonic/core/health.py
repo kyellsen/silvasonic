@@ -35,6 +35,18 @@ _conditions_lock = threading.Lock()
 _conditions: dict[str, str] = {}
 
 
+def _require_health_component(component: HealthComponent | str) -> HealthComponent:
+    """Validate that a writer's component name belongs to the closed ``HealthComponent`` enum."""
+    if isinstance(component, HealthComponent):
+        return component
+    try:
+        return HealthComponent(component)
+    except ValueError as exc:
+        allowed = ", ".join(member.value for member in HealthComponent)
+        msg = f"Unknown HealthComponent {component!r}; expected one of: {allowed}"
+        raise ValueError(msg) from exc
+
+
 def report_condition(component: HealthComponent | str, details: str | None) -> bool:
     """Report a fault of this process, or clear it.
 
@@ -51,7 +63,7 @@ def report_condition(component: HealthComponent | str, details: str | None) -> b
         Whether the call changed what is reported, so the caller can log a
         change of state once instead of every time it checks.
     """
-    key = str(component)
+    key = _require_health_component(component).value
     with _conditions_lock:
         if details is None:
             return _conditions.pop(key, None) is not None
@@ -111,6 +123,7 @@ class HealthMonitor:
                 ``ComponentHealthState.RUNNING`` when healthy and
                 ``ComponentHealthState.FAILED`` when unhealthy.
         """
+        key = _require_health_component(component).value
         resolved_state = (
             state
             if state is not None
@@ -118,7 +131,7 @@ class HealthMonitor:
         )
         resolved_details = details if details or state is None else state.value
         with self._lock:
-            self._components[str(component)] = {
+            self._components[key] = {
                 "healthy": is_healthy,
                 "details": resolved_details,
                 "required": required,

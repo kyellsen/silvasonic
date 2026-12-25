@@ -28,7 +28,9 @@ Usage::
                 ...
 
         async def run(self) -> None:
-            self.health.update_status(\"recording\", True, \"running\")
+            self.health.update_status(
+                HealthComponent.RECORDER, True, state=ComponentHealthState.RUNNING
+            )
             while not self._shutdown_event.is_set():
                 self.health.touch()   # keep watchdog happy
                 await asyncio.sleep(1)

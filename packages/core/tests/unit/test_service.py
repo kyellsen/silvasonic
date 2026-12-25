@@ -787,10 +787,10 @@ class TestHoldUnhealthy:
         svc = _make_test_service()()
         asyncio.get_running_loop().call_later(0.05, svc._shutdown_event.set)
 
-        await svc.hold_unhealthy("worker", "model file missing")
+        await svc.hold_unhealthy("service", "model file missing")
 
         assert svc._shutdown_event.is_set(), "returned before it was stopped"
-        component = svc.health.get_status()["components"]["worker"]
+        component = svc.health.get_status()["components"]["service"]
         assert component["healthy"] is False
         assert component["details"] == "model file missing"
 
@@ -803,7 +803,7 @@ class TestHoldUnhealthy:
             patch("asyncio.sleep", new=AsyncMock()) as sleep,
             patch.object(svc.health, "touch", wraps=svc.health.touch) as touch,
         ):
-            await svc.hold_unhealthy("worker", "model file missing")
+            await svc.hold_unhealthy("service", "model file missing")
 
         sleep.assert_not_awaited()
         assert touch.call_count == 1
@@ -817,7 +817,7 @@ class TestHoldUnhealthy:
             patch("silvasonic.core.service.HOLD_TOUCH_INTERVAL_S", 0.01),
             patch.object(svc.health, "touch", wraps=svc.health.touch) as touch,
         ):
-            await svc.hold_unhealthy("worker", "model file missing")
+            await svc.hold_unhealthy("service", "model file missing")
 
         assert touch.call_count >= 2
         assert svc.health.is_live()
@@ -834,7 +834,7 @@ class TestHoldUnhealthy:
         asyncio.get_running_loop().call_later(0.15, svc._shutdown_event.set)
 
         with patch("silvasonic.core.service.HOLD_TOUCH_INTERVAL_S", 0.01):
-            await svc.hold_unhealthy("worker", "model file missing")
+            await svc.hold_unhealthy("service", "model file missing")
 
         status = svc.health.get_status()
         assert (status["status"], status["live"]) == ("error", True)

@@ -86,19 +86,19 @@ class TestHealthMonitor:
     def test_update_and_get_status(self) -> None:
         """Status is updated and retrievable."""
         hm = HealthMonitor()
-        hm.update_status("recording", True, "running")
+        hm.update_status("recorder", True, "running")
         status = hm.get_status()
 
         assert status["status"] == "ok"
-        assert "recording" in status["components"]
-        assert status["components"]["recording"]["healthy"] is True
-        assert status["components"]["recording"]["details"] == "running"
+        assert "recorder" in status["components"]
+        assert status["components"]["recorder"]["healthy"] is True
+        assert status["components"]["recorder"]["details"] == "running"
 
     def test_overall_unhealthy(self) -> None:
         """Overall status is 'error' if any component is unhealthy."""
         hm = HealthMonitor()
-        hm.update_status("a", True)
-        hm.update_status("b", False, "disk full")
+        hm.update_status("main", True)
+        hm.update_status("disk_space", False, "disk full")
         status = hm.get_status()
 
         assert status["status"] == "error"
@@ -106,8 +106,8 @@ class TestHealthMonitor:
     def test_all_healthy(self) -> None:
         """Overall status is 'ok' if ALL components are healthy."""
         hm = HealthMonitor()
-        hm.update_status("a", True)
-        hm.update_status("b", True)
+        hm.update_status("main", True)
+        hm.update_status("database", True)
         status = hm.get_status()
 
         assert status["status"] == "ok"
@@ -124,12 +124,12 @@ class TestHealthMonitor:
         """An optional (required=False) unhealthy component keeps status 'ok'."""
         hm = HealthMonitor()
         hm.update_status("main", True, "running")
-        hm.update_status("podman", False, "no socket", required=False)
+        hm.update_status("upload_worker", False, "no target", required=False)
         status = hm.get_status()
 
         assert status["status"] == "ok"
-        assert status["components"]["podman"]["healthy"] is False
-        assert status["components"]["podman"]["required"] is False
+        assert status["components"]["upload_worker"]["healthy"] is False
+        assert status["components"]["upload_worker"]["required"] is False
 
     def test_required_unhealthy_causes_error(self) -> None:
         """A required (default) unhealthy component causes status 'error'."""
@@ -144,14 +144,14 @@ class TestHealthMonitor:
     def test_optional_component_included_in_output(self) -> None:
         """Optional components appear in the components dict with required=False."""
         hm = HealthMonitor()
-        hm.update_status("a", True, "ok")
-        hm.update_status("b", False, "unavailable", required=False)
+        hm.update_status("main", True, "ok")
+        hm.update_status("upload_worker", False, "unavailable", required=False)
         status = hm.get_status()
 
-        assert "b" in status["components"]
-        assert status["components"]["b"]["required"] is False
-        assert status["components"]["b"]["healthy"] is False
-        # Overall still ok because b is optional
+        assert "upload_worker" in status["components"]
+        assert status["components"]["upload_worker"]["required"] is False
+        assert status["components"]["upload_worker"]["healthy"] is False
+        # Overall still ok because upload_worker is optional
         assert status["status"] == "ok"
 
     def test_update_status_and_report_condition_reject_unknown_component_names(self) -> None:
@@ -307,7 +307,7 @@ class TestStartHealthServer:
         from silvasonic.core.health import start_health_server
 
         monitor = HealthMonitor()
-        monitor.update_status("disk", False, "disk full")
+        monitor.update_status("disk_space", False, "disk full")
 
         server = start_health_server(port=0, monitor=monitor, poll_interval=0.01)
         try:

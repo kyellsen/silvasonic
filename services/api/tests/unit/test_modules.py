@@ -24,7 +24,7 @@ class TestModules:
     def test_raw_mapping_does_not_depend_on_model_field_order(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Reading a raw meta.analysis mapping never indexes AnalysisMeta.model_fields by position."""
+        """Reading a raw meta.analysis mapping does not index model_fields by position."""
         from silvasonic.core.schemas.status import AnalysisMeta
 
         # Reversing model_fields order must not make analyzer_activity read the wrong counters.
@@ -39,12 +39,8 @@ class TestModules:
             }
         }
         act = analyzer_activity(meta, 5)
-        assert (act.pending_count, act.processed_count, act.error_count, act.average_duration_ms) == (
-            5,
-            12,
-            3,
-            42.5,
-        )
+        got = (act.pending_count, act.processed_count, act.error_count, act.average_duration_ms)
+        assert got == (5, 12, 3, 42.5)
 
     def test_categories(self) -> None:
         """The contract's modules have one; an unknown module has none."""

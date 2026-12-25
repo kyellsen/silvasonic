@@ -104,28 +104,10 @@ def analyzer_activity(
     if not isinstance(raw, Mapping):
         return v1.ModuleActivity(pending_count=pending_count)
 
-    field_names = list(AnalysisMeta.model_fields)
-    # Field order in AnalysisMeta: backlog_pending, total_analyzed, total_detections,
-    # total_errors, avg_inference_ms, ...
-    processed_key = field_names[1]
-    errors_key = field_names[3]
-    avg_key = field_names[4]
-
-    def count(key: str) -> int | None:
-        value = raw.get(key)
-        if isinstance(value, int | float) and not isinstance(value, bool):
-            return int(value)
-        return None
-
-    processed_raw = count(processed_key)
-    average_raw = raw.get(avg_key)
+    processed_raw, errors_raw, average_raw = AnalysisMeta.extract_activity_counters(raw)
     return v1.ModuleActivity(
         pending_count=pending_count,
         processed_count=processed_raw,
-        error_count=count(errors_key),
-        average_duration_ms=float(average_raw)
-        if processed_raw
-        and isinstance(average_raw, int | float)
-        and not isinstance(average_raw, bool)
-        else None,
+        error_count=errors_raw,
+        average_duration_ms=average_raw,
     )
