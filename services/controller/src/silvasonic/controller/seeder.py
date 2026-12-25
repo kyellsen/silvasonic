@@ -240,6 +240,28 @@ def _load_defaults(path: Path) -> dict[str, Any] | None:
     return raw
 
 
+def _load_defaults_override(path: Path) -> dict[str, Any] | None:
+    """Load optional ``defaults.override.yml`` without warning when absent or empty.
+
+    An absent or commented-only file returns ``None`` silently.  Unreadable,
+    malformed, non-mapping, or empty-section overrides log a single warning
+    and return ``None`` so plain ``defaults.yml`` applies without aborting.
+    """
+    if not path.exists():
+        return None
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        log.warning("seeder.config.invalid_override", path=str(path))
+        return None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or any(not isinstance(v, dict) for v in raw.values()):
+        log.warning("seeder.config.invalid_override", path=str(path))
+        return None
+    return raw
+
+
 async def _new_station_id(session: AsyncSession) -> str:
     """Return a fresh UUIDv7 (ADR-0033) for ``station.id``.
 
@@ -319,7 +341,7 @@ class ConfigSeeder:
 
             if defaults is not None:
                 override_path = defaults_path.with_name("defaults.override.yml")
-                overrides = _load_defaults(override_path)
+                overrides = _load_defaults_override(override_path)
                 if overrides is not None:
                     _deep_update(defaults, overrides)
                     log.info("seeder.config.override_applied", keys=list(overrides.keys()))
