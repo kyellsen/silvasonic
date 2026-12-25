@@ -867,6 +867,74 @@ async def test_a_refused_sync_row_stops_the_upload_loudly(
 
 
 @pytest.mark.unit
+async def test_upload_worker_disabled_and_outside_window_match_v096_reader(
+    tmp_path: Path,
+) -> None:
+    """Rolling update (R2, L1): v0.9.6 API still classifies disabled and outside_window."""
+    from silvasonic.api.station_status import part_state
+
+    # Frozen v0.9.6 classification rules (before typed ComponentHealth.state existed).
+    def v096_part_state(entry: dict[str, Any]) -> str:
+        if not entry["healthy"]:
+            return "failed"
+        detail = str(entry.get("details", "")).strip().lower()
+        if detail in {"idle", "polling", "state: outside_window"}:
+            return "idle"
+        if detail == "state: disabled":
+            return "stopped"
+        return "running"
+
+    # Case 1: disabled
+    hm_disabled = HealthMonitor()
+    w_disabled = UploadWorker(
+        MagicMock(), hm_disabled, tmp_path / "recorder", temp_dir=tmp_path / "up1"
+    )
+    with (
+        patch("silvasonic.processor.upload_worker.load_encryption_key", return_value=b"k" * 32),
+        patch.object(w_disabled, "_fetch_config", new=AsyncMock(return_value=(None, None, False))),
+        patch.object(
+            w_disabled,
+            "_sleep",
+            new=AsyncMock(side_effect=lambda _s: w_disabled._shutdown_event.set()),
+        ),
+    ):
+        await w_disabled.run()
+
+    disabled_entry = hm_disabled.get_status()["components"]["upload_worker"]
+    assert part_state(disabled_entry) == "stopped"
+    assert v096_part_state(disabled_entry) == "stopped"
+
+    # Case 2: outside_window
+    hm_window = HealthMonitor()
+    w_window = UploadWorker(
+        MagicMock(), hm_window, tmp_path / "recorder", temp_dir=tmp_path / "up2"
+    )
+    settings = SyncSettings(
+        remote_type="s3",
+        remote_path="bucket/prefix",
+        poll_interval_s=1,
+    )
+    station = MagicMock()
+    with (
+        patch("silvasonic.processor.upload_worker.load_encryption_key", return_value=b"k" * 32),
+        patch("silvasonic.processor.upload_worker.within_window", return_value=False),
+        patch.object(
+            w_window, "_fetch_config", new=AsyncMock(return_value=(station, settings, True))
+        ),
+        patch.object(
+            w_window,
+            "_sleep",
+            new=AsyncMock(side_effect=lambda _s: w_window._shutdown_event.set()),
+        ),
+    ):
+        await w_window.run()
+
+    window_entry = hm_window.get_status()["components"]["upload_worker"]
+    assert part_state(window_entry) == "idle"
+    assert v096_part_state(window_entry) == "idle"
+
+
+@pytest.mark.unit
 @patch("silvasonic.processor.upload_worker.find_pending_uploads")
 @patch("silvasonic.processor.upload_worker.encode_wav_to_flac")
 @patch("silvasonic.processor.upload_worker.RcloneClient")
