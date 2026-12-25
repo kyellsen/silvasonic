@@ -99,6 +99,7 @@
 - [ADR-0055: Agent-Native Access — MCP for the Station and the Fleet Server](adr/0055-agent-native-access-mcp.md) *(accepted: direction)*
 - [ADR-0056: The State Layout of a Station for A/B Updates](adr/0056-station-state-layout-for-ab-updates.md) *(accepted)*
 - [ADR-0057: Provisioning New Stations — from a Blank Medium to a Station in the Fleet](adr/0057-provisioning-new-stations.md)
+- [ADR-0058: Central Applications — in Containers, in an Area of Their Own](adr/0058-central-applications.md)
 
 ## Development
 
