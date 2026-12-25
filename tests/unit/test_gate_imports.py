@@ -110,6 +110,28 @@ CENTRAL_ALLOWED_MODULES: frozenset[str] = frozenset(
 #: The database as a module set: what DB-free services must not reach.
 DATABASE = ("silvasonic.core.database", "sqlalchemy", "aiosqlite", "sqlite3")
 
+#: Non-literal ``importlib.import_module`` / ``__import__`` call sites allowed
+#: in production code, keyed by ``(module, enclosing_scope)`` with the reason.
+#: Every entry must still match a call in production code (ratchet).
+DYNAMIC_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
+    (
+        "silvasonic.core.database",
+        "__getattr__",
+    ): "lazy package dispatch over _HOME (resolved statically from _HOME)",
+    (
+        "silvasonic.core.schemas",
+        "__getattr__",
+    ): "lazy package dispatch over _HOME (resolved statically from _HOME)",
+    (
+        "silvasonic.bats.service",
+        "_lazy",
+    ): "lazy ML/numeric/audio loader over _LAZY_IMPORTS (resolved statically from _LAZY_IMPORTS)",
+    (
+        "silvasonic.birdnet.service",
+        "_lazy",
+    ): "lazy ML/numeric/audio loader over _LAZY_IMPORTS (resolved statically from _LAZY_IMPORTS)",
+}
+
 #: Edges that break a rule today, ``(importing module, imported module)``,
 #: by group; each group's name says why it is there and when it falls.
 EXCEPTIONS: dict[str, frozenset[tuple[str, str]]] = {}
@@ -123,6 +145,17 @@ class Import:
     imported: str
     line: int
     eager: bool
+
+
+@dataclass(frozen=True)
+class DynamicImport:
+    """One ``importlib.import_module`` or ``__import__`` call site."""
+
+    importer: str
+    scope: str
+    line: int
+    call_name: str
+    literal_target: str | None
 
 
 @dataclass(frozen=True)
@@ -175,7 +208,7 @@ RULES = (
     Rule(
         "the Fleet Agent reaches not core.database",
         ("silvasonic.fleet_agent",),
-        ("silvasonic.core.database",),
+        DATABASE,
         transitive=True,
     ),
     Rule(
@@ -199,6 +232,19 @@ RULES = (
         ("silvasonic",),
         ("silvasonic.analysis",),
         allowed_importers=("silvasonic.analysis", "silvasonic.birdnet", "silvasonic.bats"),
+    ),
+    Rule(
+        "core.database.pull and core.database.analysis_models are imported by the analyzers and "
+        "silvasonic.analysis only",
+        ("silvasonic",),
+        ("silvasonic.core.database.pull", "silvasonic.core.database.analysis_models"),
+        allowed_importers=(
+            "silvasonic.analysis",
+            "silvasonic.bats",
+            "silvasonic.birdnet",
+            "silvasonic.core.database.pull",
+            "silvasonic.core.database.analysis_models",
+        ),
     ),
     Rule(
         "silvasonic.apikit imports no service, central application or station model",
@@ -234,18 +280,142 @@ def _is_package(path: Path) -> bool:
     return path.name == "__init__.py"
 
 
-def imports_of(tree: ast.Module, module: str, *, is_package: bool) -> list[Import]:
-    """Every name ``module`` imports, resolved to absolute names.
+def _extract_dict_literal(tree: ast.Module, target_name: str) -> dict[object, object] | None:
+    """Return a top-level literal dict assigned to ``target_name``, if any."""
+    for node in tree.body:
+        value: ast.expr | None = None
+        if (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == target_name for t in node.targets)
+        ) or (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == target_name
+        ):
+            value = node.value
+        if value is not None:
+            try:
+                parsed = ast.literal_eval(value)
+            except ValueError, SyntaxError:
+                return None
+            if isinstance(parsed, dict):
+                return parsed
+    return None
 
-    ``from a import b`` yields ``a.b``: whether that is a module or a name in
-    ``a`` is for the caller to tell, since only the caller knows the modules.
-    """
+
+def _extract_lazy_home(tree: ast.Module) -> dict[str, str]:
+    """Read a lazy package's ``_HOME: dict[str, str]`` mapping with ``ast``."""
+    raw = _extract_dict_literal(tree, "_HOME")
+    if not raw:
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _extract_lazy_table_imports(tree: ast.Module, module: str) -> list[Import]:
+    """Read ``_LAZY_IMPORTS = {name: (module_name, attr)}`` entries as lazy imports."""
+    raw = _extract_dict_literal(tree, "_LAZY_IMPORTS")
+    if not raw:
+        return []
     found: list[Import] = []
+    for spec in raw.values():
+        if isinstance(spec, tuple) and spec and isinstance(spec[0], str):
+            target = spec[0]
+            found.append(Import(module, target, 1, eager=False))
+            if len(spec) >= 2 and isinstance(spec[1], str):
+                found.append(Import(module, f"{target}.{spec[1]}", 1, eager=False))
+    return found
+
+
+def _resolve_relative_name(name: str, package: str) -> str | None:
+    """Resolve a relative module name like ``'.labels'`` against ``package``."""
+    stripped = name.lstrip(".")
+    level = len(name) - len(stripped)
+    if level == 0:
+        return name
+    if not package:
+        return None
+    anchor = package.split(".")
+    if level - 1 > len(anchor):
+        return None
+    base_parts = anchor[: len(anchor) - (level - 1)]
+    return ".".join([*base_parts, stripped] if stripped else base_parts)
+
+
+def _attr_chain(node: ast.AST) -> list[str] | None:
+    """Return dotted parts ``['a', 'b', 'c']`` for ``a.b.c``, else ``None``."""
+    parts: list[str] = []
+    cur: ast.AST = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return parts[::-1]
+    return None
+
+
+def _scan_module(
+    tree: ast.Module, module: str, *, is_package: bool
+) -> tuple[list[Import], list[DynamicImport], dict[str, str]]:
+    """Collect static imports, dynamic import calls, and ``_HOME`` mappings for ``module``."""
+    found: list[Import] = []
+    dynamic: list[DynamicImport] = []
     package = module if is_package else module.rpartition(".")[0]
+    lazy_home = _extract_lazy_home(tree) if is_package else {}
+    found.extend(_extract_lazy_table_imports(tree, module))
+
+    # Track local name -> fully qualified imported module across lexical scopes.
+    bindings_stack: list[dict[str, str]] = [{}]
+    scope_stack: list[str] = ["<module>"]
+
+    def resolve_binding(local_name: str) -> str | None:
+        for frame in reversed(bindings_stack):
+            if local_name in frame:
+                return frame[local_name]
+        return None
+
+    def current_scope() -> str:
+        return ".".join(scope_stack[1:]) if len(scope_stack) > 1 else "<module>"
+
+    def call_arg(node: ast.Call, pos: int, kw: str) -> ast.expr | None:
+        if len(node.args) > pos:
+            return node.args[pos]
+        for keyword in node.keywords:
+            if keyword.arg == kw:
+                return keyword.value
+        return None
+
+    def classify_dynamic_call(node: ast.Call) -> str | None:
+        chain = _attr_chain(node.func)
+        if not chain:
+            return None
+        if len(chain) == 1:
+            local = chain[0]
+            if local == "__import__":
+                return "__import__"
+            bound = resolve_binding(local)
+            if bound == "importlib.import_module":
+                return "importlib.import_module"
+            if bound == "builtins.__import__":
+                return "__import__"
+            return None
+        root_bound = resolve_binding(chain[0])
+        full = ".".join([root_bound, *chain[1:]]) if root_bound is not None else ".".join(chain)
+        if full == "importlib.import_module":
+            return "importlib.import_module"
+        if full == "builtins.__import__":
+            return "__import__"
+        return None
 
     def visit(node: ast.AST, *, eager: bool) -> None:
         if isinstance(node, ast.Import):
-            found.extend(Import(module, alias.name, node.lineno, eager) for alias in node.names)
+            for alias in node.names:
+                found.append(Import(module, alias.name, node.lineno, eager))
+                if alias.asname:
+                    bindings_stack[-1][alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    bindings_stack[-1][top] = top
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level:
@@ -253,12 +423,77 @@ def imports_of(tree: ast.Module, module: str, *, is_package: bool) -> list[Impor
                 anchor = anchor[: len(anchor) - (node.level - 1)]
                 base = ".".join([*anchor, base] if base else anchor)
             found.append(Import(module, base, node.lineno, eager))
-            found.extend(
-                Import(module, f"{base}.{alias.name}", node.lineno, eager)
-                for alias in node.names
-                if alias.name != "*"
-            )
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+            for alias in node.names:
+                if alias.name == "*":
+                    found.append(Import(module, f"{base}.*", node.lineno, eager))
+                else:
+                    full_target = f"{base}.{alias.name}" if base else alias.name
+                    found.append(Import(module, full_target, node.lineno, eager))
+                    local = alias.asname or alias.name
+                    bindings_stack[-1][local] = full_target
+        elif isinstance(node, ast.Call):
+            dyn_kind = classify_dynamic_call(node)
+            if dyn_kind is not None:
+                name_expr = call_arg(node, 0, "name")
+                literal_target: str | None = None
+                if isinstance(name_expr, ast.Constant) and isinstance(name_expr.value, str):
+                    raw_name = name_expr.value
+                    if raw_name.startswith("."):
+                        pkg_expr = (
+                            call_arg(node, 1, "package")
+                            if dyn_kind == "importlib.import_module"
+                            else None
+                        )
+                        if isinstance(pkg_expr, ast.Constant) and isinstance(pkg_expr.value, str):
+                            literal_target = _resolve_relative_name(raw_name, pkg_expr.value)
+                        elif isinstance(pkg_expr, ast.Name) and pkg_expr.id in {
+                            "__package__",
+                            "__name__",
+                        }:
+                            literal_target = _resolve_relative_name(raw_name, package)
+                    else:
+                        literal_target = raw_name
+                dynamic.append(
+                    DynamicImport(
+                        importer=module,
+                        scope=current_scope(),
+                        line=node.lineno,
+                        call_name=dyn_kind,
+                        literal_target=literal_target,
+                    )
+                )
+                if literal_target is not None:
+                    found.append(Import(module, literal_target, node.lineno, eager))
+            for child in ast.iter_child_nodes(node):
+                visit(child, eager=eager)
+        elif isinstance(node, ast.Attribute):
+            chain = _attr_chain(node)
+            if chain and len(chain) >= 2:
+                root_bound = resolve_binding(chain[0])
+                if root_bound is not None:
+                    full = ".".join([root_bound, *chain[1:]])
+                    if full.startswith("silvasonic."):
+                        found.append(Import(module, full, node.lineno, eager))
+            visit(node.value, eager=eager)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            bindings_stack.append({})
+            scope_stack.append(node.name)
+            try:
+                for child in ast.iter_child_nodes(node):
+                    visit(child, eager=False)
+            finally:
+                scope_stack.pop()
+                bindings_stack.pop()
+        elif isinstance(node, ast.ClassDef):
+            bindings_stack.append({})
+            scope_stack.append(node.name)
+            try:
+                for child in ast.iter_child_nodes(node):
+                    visit(child, eager=eager)
+            finally:
+                scope_stack.pop()
+                bindings_stack.pop()
+        elif isinstance(node, ast.Lambda):
             for child in ast.iter_child_nodes(node):
                 visit(child, eager=False)
         elif isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
@@ -271,6 +506,16 @@ def imports_of(tree: ast.Module, module: str, *, is_package: bool) -> list[Impor
                 visit(child, eager=eager)
 
     visit(tree, eager=True)
+    return found, dynamic, lazy_home
+
+
+def imports_of(tree: ast.Module, module: str, *, is_package: bool) -> list[Import]:
+    """Every name ``module`` imports, resolved to absolute names.
+
+    ``from a import b`` yields ``a.b``: whether that is a module or a name in
+    ``a`` is for the caller to tell, since only the caller knows the modules.
+    """
+    found, _, _ = _scan_module(tree, module, is_package=is_package)
     return found
 
 
@@ -280,23 +525,41 @@ class Graph:
 
     modules: set[str]
     imports: list[Import]
+    lazy_exports: dict[str, dict[str, str]]
+    dynamic_imports: list[DynamicImport]
 
     def resolve(self, name: str) -> str:
         """The module a name stands for: itself, or the module it is defined in."""
         if name in self.modules or not name.startswith("silvasonic."):
             return name
-        parent = name.rpartition(".")[0]
-        return parent if parent in self.modules else name
+        parts = name.split(".")
+        for end in range(len(parts) - 1, 0, -1):
+            prefix = ".".join(parts[:end])
+            attr = parts[end]
+            if prefix in self.lazy_exports and attr in self.lazy_exports[prefix]:
+                return self.lazy_exports[prefix][attr]
+            if prefix in self.modules:
+                return prefix
+        return name
+
+    def resolve_all(self, name: str) -> set[str]:
+        """Resolve ``name`` to one or more target modules (expanding lazy ``*`` imports)."""
+        if name.endswith(".*"):
+            pkg = name[:-2]
+            if pkg in self.lazy_exports:
+                return {pkg, *self.lazy_exports[pkg].values()}
+            return {pkg}
+        return {self.resolve(name)}
 
     def edges(self) -> set[tuple[str, str, int, bool]]:
         """``(importer, imported module, line, eager)``, a name resolved to its module."""
-        return {
-            (item.importer, self.resolve(item.imported), item.line, item.eager)
-            for item in self.imports
-        }
+        resolved: set[tuple[str, str, int, bool]] = set()
+        for item in self.imports:
+            for target in self.resolve_all(item.imported):
+                resolved.add((item.importer, target, item.line, item.eager))
+        return resolved
 
-    def chain(self, start: str, forbidden: tuple[str, ...]) -> list[str] | None:
-        """The shortest chain of load-time imports from ``start`` to a forbidden name."""
+    def _eager_adjacency(self) -> dict[str, set[str]]:
         eager: dict[str, set[str]] = {}
         for importer, imported, _, is_eager in self.edges():
             if is_eager:
@@ -309,16 +572,45 @@ class Graph:
                     for end in range(2, len(parts))
                     if ".".join(parts[:end]) in self.modules
                 )
+        return eager
+
+    def chain(
+        self,
+        start: str,
+        forbidden: tuple[str, ...],
+        *,
+        include_start_lazy: bool = False,
+    ) -> list[str] | None:
+        """The shortest chain from ``start`` to a forbidden name.
+
+        Follows load-time (eager) edges along the chain.  When
+        ``include_start_lazy`` is ``True``, the first hop out of ``start`` also
+        includes lazy imports (such as imports inside functions).
+        """
+        eager = self._eager_adjacency()
+        start_targets = set(eager.get(start, ()))
+        if include_start_lazy:
+            for importer, imported, _, _ in self.edges():
+                if importer == start:
+                    start_targets.add(imported)
+                    parts = imported.split(".")
+                    start_targets.update(
+                        ".".join(parts[:end])
+                        for end in range(2, len(parts))
+                        if ".".join(parts[:end]) in self.modules
+                    )
+
         previous: dict[str, str | None] = {start: None}
         queue = deque([start])
         while queue:
             current = queue.popleft()
-            if _under(current, forbidden):
+            if current != start and _under(current, forbidden):
                 path = [current]
                 while (step := previous[path[-1]]) is not None:
                     path.append(step)
                 return path[::-1]
-            for target in sorted(eager.get(current, ())):
+            neighbors = start_targets if current == start else eager.get(current, ())
+            for target in sorted(neighbors):
                 if target not in previous:
                     previous[target] = current
                     queue.append(target)
@@ -328,23 +620,25 @@ class Graph:
 def build_graph(roots: Iterable[Path]) -> Graph:
     modules: set[str] = set()
     imports: list[Import] = []
+    lazy_exports: dict[str, dict[str, str]] = {}
+    dynamic_imports: list[DynamicImport] = []
     for source_root in roots:
         for path in sorted(source_root.rglob("*.py")):
             module = _module_name(path, source_root)
             modules.add(module)
             tree = ast.parse(path.read_text(encoding="utf-8"))
-            imports.extend(imports_of(tree, module, is_package=_is_package(path)))
-    return Graph(modules, imports)
+            found, dynamic, home = _scan_module(tree, module, is_package=_is_package(path))
+            imports.extend(found)
+            dynamic_imports.extend(dynamic)
+            if home:
+                lazy_exports[module] = home
+    return Graph(modules, imports, lazy_exports, dynamic_imports)
 
 
 def violations(graph: Graph, rule: Rule) -> set[tuple[str, str]]:
     """``(importer, imported)`` edges, or the start and end of a chain, that break ``rule``."""
     found: set[tuple[str, str]] = set()
-    if rule.transitive:
-        for module in sorted(graph.modules):
-            if _under(module, rule.importers) and (chain := graph.chain(module, rule.forbidden)):
-                found.add((module, " -> ".join(chain[1:])))
-        return found
+    # Direct edges (eager and lazy — including inside functions) always count.
     for importer, imported, _, _ in graph.edges():
         if (
             _under(importer, rule.importers)
@@ -352,7 +646,48 @@ def violations(graph: Graph, rule: Rule) -> set[tuple[str, str]]:
             and _under(imported, rule.forbidden)
         ):
             found.add((importer, imported))
+    if rule.transitive:
+        for module in sorted(graph.modules):
+            if (
+                _under(module, rule.importers)
+                and not _under(module, rule.allowed_importers)
+                and (chain := graph.chain(module, rule.forbidden, include_start_lazy=True))
+            ):
+                if len(chain) > 2:
+                    found.add((module, " -> ".join(chain[1:])))
+                else:
+                    found.add((module, chain[1]))
     return found
+
+
+def dynamic_import_violations(
+    graph: Graph,
+    allowlist: dict[tuple[str, str], str] = DYNAMIC_IMPORT_ALLOWLIST,
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Report ``import_module`` / ``__import__`` with ``silvasonic.`` or unlisted non-literals.
+
+    Returns ``(violations, stale_allowlist_keys)``.
+    """
+    found: list[str] = []
+    matched: set[tuple[str, str]] = set()
+    for call in graph.dynamic_imports:
+        if call.literal_target is not None:
+            if call.literal_target == "silvasonic" or call.literal_target.startswith("silvasonic."):
+                found.append(
+                    f"{call.importer}:{call.line} ({call.scope}): {call.call_name}("
+                    f"{call.literal_target!r}) dynamically imports a silvasonic module"
+                )
+        else:
+            key = (call.importer, call.scope)
+            if key in allowlist:
+                matched.add(key)
+            else:
+                found.append(
+                    f"{call.importer}:{call.line} ({call.scope}): non-literal "
+                    f"{call.call_name}(...) outside DYNAMIC_IMPORT_ALLOWLIST"
+                )
+    stale = sorted(set(allowlist) - matched)
+    return sorted(found), stale
 
 
 def central_disallowed_reaches(
@@ -360,37 +695,25 @@ def central_disallowed_reaches(
     central_apps: Collection[str] = CENTRAL_APPS,
     allowed: Collection[str] = CENTRAL_ALLOWED_MODULES,
 ) -> set[tuple[str, str]]:
-    """Direct or transitive load-time ``silvasonic.*`` reaches outside ``allowed``."""
+    """Direct or transitive ``silvasonic.*`` reaches outside ``allowed``."""
     allowed_set = set(allowed)
     found: set[tuple[str, str]] = set()
-
-    eager: dict[str, set[str]] = {}
-    for importer, imported, _, is_eager in graph.edges():
-        if is_eager:
-            targets = eager.setdefault(importer, set())
-            targets.add(imported)
-            parts = imported.split(".")
-            targets.update(
-                ".".join(parts[:end])
-                for end in range(2, len(parts))
-                if ".".join(parts[:end]) in graph.modules
-            )
+    eager = graph._eager_adjacency()
 
     for app in sorted(central_apps):
         own_prefix = (f"silvasonic.{app}",)
-        # 1. Direct imports (including lazy / TYPE_CHECKING)
+        # 1. Direct imports (including lazy / TYPE_CHECKING and resolved _HOME targets)
+        direct_by_importer: dict[str, set[str]] = {}
         for importer, imported, _, _ in graph.edges():
-            if (
-                _under(importer, own_prefix)
-                and imported.startswith("silvasonic.")
-                and not _under(imported, own_prefix)
-                and imported not in allowed_set
-            ):
-                found.add((importer, imported))
+            if _under(importer, own_prefix) and imported.startswith("silvasonic."):
+                direct_by_importer.setdefault(importer, set()).add(imported)
+                if not _under(imported, own_prefix) and imported not in allowed_set:
+                    found.add((importer, imported))
 
-        # 2. Transitive load-time chains from each module of the central app
+        # 2. Transitive chains starting from any direct edge (eager or lazy) of the central app
         app_modules = sorted(m for m in graph.modules if _under(m, own_prefix))
         for start in app_modules:
+            start_targets = set(eager.get(start, ())) | direct_by_importer.get(start, set())
             previous: dict[str, str | None] = {start: None}
             queue = deque([start])
             while queue:
@@ -406,7 +729,8 @@ def central_disallowed_reaches(
                         path.append(step)
                     found.add((start, " -> ".join(path[::-1][1:])))
                     continue
-                for target in sorted(eager.get(current, ())):
+                neighbors = start_targets if current == start else eager.get(current, ())
+                for target in sorted(neighbors):
                     if target not in previous and target.startswith("silvasonic."):
                         previous[target] = current
                         queue.append(target)
@@ -452,6 +776,15 @@ class TestImportRules:
         assert not broken, (
             "central application reaches module outside CENTRAL_ALLOWED_MODULES:\n"
             + "\n".join(f"{importer} reaches {target}" for importer, target in broken)
+        )
+
+    def test_no_forbidden_dynamic_imports(self, graph: Graph) -> None:
+        """R1: no silvasonic.* dynamic import and no unlisted non-literal dynamic import."""
+        broken, stale = dynamic_import_violations(graph)
+        assert not broken, "forbidden dynamic import(s):\n" + "\n".join(broken)
+        assert not stale, (
+            "DYNAMIC_IMPORT_ALLOWLIST entries no longer match; strike them:\n"
+            + "\n".join(f"{mod}:{scope}" for mod, scope in stale)
         )
 
     def test_every_exception_still_breaks_a_rule(self, graph: Graph) -> None:
@@ -536,13 +869,19 @@ def _graph_of(files: dict[str, str]) -> Graph:
     """A graph of modules given as ``{module: source}``; a name ending in ``/`` is a package."""
     modules: set[str] = set()
     imports: list[Import] = []
+    lazy_exports: dict[str, dict[str, str]] = {}
+    dynamic_imports: list[DynamicImport] = []
     for name, source in files.items():
         is_package = name.endswith("/")
         module = name.rstrip("/")
         modules.add(module)
         tree = ast.parse(textwrap.dedent(source))
-        imports.extend(imports_of(tree, module, is_package=is_package))
-    return Graph(modules, imports)
+        found, dynamic, home = _scan_module(tree, module, is_package=is_package)
+        imports.extend(found)
+        dynamic_imports.extend(dynamic)
+        if home:
+            lazy_exports[module] = home
+    return Graph(modules, imports, lazy_exports, dynamic_imports)
 
 
 @pytest.mark.unit
@@ -711,6 +1050,38 @@ class TestReader:
         assert any(
             imp == "silvasonic.fleet_agent.bad" and "sqlite3" in tgt for imp, tgt in broken
         ), broken
+
+    def test_r1_dynamic_import_violations_and_allowlist_ratchet(self) -> None:
+        """R1 (seed 2): silvasonic.* literals and unlisted non-literals are reported."""
+        graph = _graph_of(
+            {
+                "silvasonic.bats/": "",
+                "silvasonic.bats.bad": (
+                    "import importlib\n"
+                    "from importlib import import_module\n"
+                    "def f(name: str):\n"
+                    "    importlib.import_module('silvasonic.birdnet.labels')\n"
+                    "    import_module('.labels', package='silvasonic.birdnet')\n"
+                    "    __import__('silvasonic.core.ids')\n"
+                    "    importlib.import_module(name)\n"
+                ),
+                "silvasonic.network_helper/": "",
+                "silvasonic.network_helper.ok": (
+                    "import importlib\n"
+                    "def connect():\n"
+                    "    importlib.import_module('dbus_fast.aio')\n"
+                ),
+            }
+        )
+        found, stale = dynamic_import_violations(
+            graph,
+            allowlist={("silvasonic.core.schemas", "__getattr__"): "stale"},
+        )
+        assert any("silvasonic.birdnet.labels" in msg for msg in found), found
+        assert any("silvasonic.core.ids" in msg for msg in found), found
+        assert any("non-literal importlib.import_module" in msg for msg in found), found
+        assert not any("network_helper.ok" in msg for msg in found), found
+        assert stale == [("silvasonic.core.schemas", "__getattr__")]
 
     def test_r3_pull_and_analysis_models_restricted_to_analyzers_and_analysis(self) -> None:
         """R3 (seed 8): only analyzers and silvasonic.analysis may import pull/analysis_models."""
