@@ -150,6 +150,7 @@ class WritePlan:
     confirmed_wipe_serial: str | None = None
     allow_resume_station_id: str | None = None
     unmount_desktop_mounts: bool = False
+    expected_sector_size: int = table.SECTOR_SIZE
     schema_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
@@ -181,6 +182,7 @@ class WritePlan:
             "confirmed_wipe_serial": self.confirmed_wipe_serial,
             "allow_resume_station_id": self.allow_resume_station_id,
             "unmount_desktop_mounts": self.unmount_desktop_mounts,
+            "expected_sector_size": self.expected_sector_size,
         }
 
     @classmethod
@@ -244,6 +246,11 @@ class WritePlan:
             confirmed_wipe_serial=_opt_str("confirmed_wipe_serial"),
             allow_resume_station_id=_opt_str("allow_resume_station_id"),
             unmount_desktop_mounts=bool(doc.get("unmount_desktop_mounts", False)),
+            expected_sector_size=(
+                _req_int("expected_sector_size")
+                if "expected_sector_size" in doc
+                else table.SECTOR_SIZE
+            ),
         )
 
 
@@ -781,6 +788,12 @@ def _child_reverify_plan(
             disks.RULE_MIN_SIZE,
             f"disk size changed since plan: plan={plan.expected_size_bytes}, "
             f"actual={disk.size_bytes}",
+        )
+    if disk.logical_sector_size != plan.expected_sector_size:
+        raise disks.DiskRefusalError(
+            disks.RULE_NODE_TYPE,
+            f"disk logical sector size mismatch: plan={plan.expected_sector_size}, "
+            f"actual={disk.logical_sector_size}",
         )
     if plan.wipe and (
         not disk.serial.strip()

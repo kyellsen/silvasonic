@@ -130,6 +130,7 @@ class DiskInfo:
     st_ino: int = 0
     is_block_device: bool = True
     is_regular_file: bool = False
+    logical_sector_size: int = table.SECTOR_SIZE
 
     def _walk_children(self) -> list[DiskChild]:
         out: list[DiskChild] = []
@@ -332,6 +333,12 @@ def parse_lsblk_disks(
             except OSError:
                 real_path = path
 
+        raw_log_sec = entry.get("log-sec")
+        try:
+            logical_sector_size = int(raw_log_sec) if raw_log_sec is not None else table.SECTOR_SIZE
+        except (TypeError, ValueError):
+            logical_sector_size = table.SECTOR_SIZE
+
         disks.append(
             DiskInfo(
                 name=name,
@@ -352,6 +359,7 @@ def parse_lsblk_disks(
                 st_ino=st_ino,
                 is_block_device=is_block,
                 is_regular_file=is_reg,
+                logical_sector_size=logical_sector_size,
             )
         )
     return disks
@@ -369,7 +377,7 @@ def read_disk_facts(*, redactor: SecretRedactor | None = None) -> list[DiskInfo]
             "--bytes",
             "--paths",
             "-o",
-            "NAME,PATH,SIZE,TRAN,RM,TYPE,MODEL,SERIAL,MOUNTPOINTS,FSTYPE",
+            "NAME,PATH,SIZE,TRAN,RM,TYPE,MODEL,SERIAL,MOUNTPOINTS,FSTYPE,LOG-SEC",
         ],
         redactor=redactor,
     )
@@ -439,6 +447,7 @@ def resolve_device_disk(
                     is_regular_file=stat.S_ISREG(st.st_mode)
                     if st is not None
                     else disk.is_regular_file,
+                    logical_sector_size=disk.logical_sector_size,
                 )
             return disk
 
@@ -723,6 +732,13 @@ def check_whole_disk_and_node_type(
     if not disk.is_block_device and not (_allow_sparse_file_for_tests and disk.is_regular_file):
         raise DiskRefusalError(
             RULE_NODE_TYPE, f"{disk.path} is not a block device; refusing to write"
+        )
+    if disk.logical_sector_size != table.SECTOR_SIZE:
+        raise DiskRefusalError(
+            RULE_NODE_TYPE,
+            f"{disk.path} has unsupported logical sector size "
+            f"{disk.logical_sector_size} bytes (only {table.SECTOR_SIZE}-byte logical "
+            "sectors are supported)",
         )
 
 

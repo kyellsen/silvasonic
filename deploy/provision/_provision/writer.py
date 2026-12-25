@@ -680,6 +680,7 @@ def write_station(
                 confirmed_wipe_serial=confirmed_wipe_serial,
                 allow_resume_station_id=allow_resume_id,
                 unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
+                expected_sector_size=disk.logical_sector_size,
             )
             plan_path = staged.root_dir / "write-plan.json"
             save_write_plan(plan, plan_path)
