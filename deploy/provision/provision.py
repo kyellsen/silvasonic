@@ -51,7 +51,7 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
             try:
                 events = ledger_mod.read_ledger(lp)
                 for ev in events:
-                    if ev.event in {"written", "enrolled", "delivered", "retired"}:
+                    if ev.event in {"written", "enrolled", "delivered", "replaced", "retired"}:
                         ledger_used_names.add(ev.name)
                         ledger_used_hosts.add(ev.host)
             except ledger_mod.LedgerError as exc:

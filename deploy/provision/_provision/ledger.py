@@ -318,13 +318,24 @@ def _pid_is_live(pid: int, starttime: str | None) -> bool:
 
 def _read_active_claims_unlocked(ledger_path: Path) -> dict[str, dict[str, Any]]:
     claims_path = _claims_path_for_ledger(ledger_path)
-    if not claims_path.is_file() or claims_path.is_symlink():
+    try:
+        st = os.lstat(claims_path)
+    except FileNotFoundError:
         return {}
+    except OSError as exc:
+        raise LedgerError(f"cannot stat claims file {claims_path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise LedgerError(f"refusing symlink or non-regular claims file {claims_path}")
     try:
         doc = json.loads(claims_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return doc if isinstance(doc, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise LedgerError(
+            f"claims file {claims_path} is unreadable or corrupt; "
+            f"refusing to ignore active station claims ({exc})"
+        ) from exc
+    if not isinstance(doc, dict):
+        raise LedgerError(f"claims file {claims_path} must contain a JSON object")
+    return doc
 
 
 def _write_active_claims_unlocked(
@@ -466,8 +477,9 @@ def _read_ledger_unlocked(ledger_path: Path) -> list[LedgerEvent]:
         try:
             events.append(LedgerEvent.from_dict(parsed))
         except ValueError as exc:
-            err_cls = TornLedgerError if is_last else LedgerCorruptionError
-            raise err_cls(ledger_path, line_number=line_no, reason=str(exc)) from exc
+            # A complete JSON object with an unsupported schema/event kind is schema corruption,
+            # not an interrupted/torn write (L7).
+            raise LedgerCorruptionError(ledger_path, line_number=line_no, reason=str(exc)) from exc
 
     return events
 
@@ -525,7 +537,7 @@ def append_event(
     """Durably append one event line to *ledger_path* under an exclusive lock."""
     with _exclusive_ledger_lock(ledger_path):
         _append_event_unlocked(ledger_path, event, redactor=redactor)
-        if event.event in {"written", "enrolled", "delivered", "retired"}:
+        if event.event in {"written", "enrolled", "delivered", "replaced", "retired"}:
             _clear_active_claim_unlocked(ledger_path, event.name)
 
 
@@ -607,7 +619,7 @@ def claim_station_for_retry_or_replace(
                 )
             if last.event == "retired":
                 raise LedgerError(f"station {name!r} is retired and cannot be replaced or retried")
-            if last.event in {"written", "enrolled", "delivered"}:
+            if last.event in {"written", "enrolled", "delivered", "replaced"}:
                 if not replace:
                     raise LedgerError(
                         f"station {name!r} is already {last.event} in the ledger; "
@@ -634,6 +646,10 @@ def claim_station_for_retry_or_replace(
                         raise LedgerError(
                             f"station {name!r} has an active claim held by live process {owner_pid}"
                         )
+            else:
+                raise LedgerError(
+                    f"station {name!r} has unrecognized ledger state {last.event!r}; refusing claim"
+                )
             station_id = last.station_id
         else:
             if replace:
