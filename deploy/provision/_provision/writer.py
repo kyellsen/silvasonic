@@ -137,9 +137,9 @@ def run_sudo_inspector(
     """Spawn the read-only root inspector via ``sudo writer_child.py --inspect`` (chief_2 #1)."""
     cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--inspect", str(device_path)]
     if runner is not None:
-        proc = runner(cmd, redactor=redactor, timeout=60.0)
+        proc = runner(cmd, redactor=redactor, timeout=None)
     else:
-        proc = run_clean_subprocess(cmd, redactor=redactor, timeout=60.0)
+        proc = run_clean_subprocess(cmd, redactor=redactor, timeout=None)
     if proc.returncode != 0:
         refusal = _parse_child_refusal_json(proc.stdout, redactor=redactor)
         if refusal is not None:

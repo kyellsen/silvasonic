@@ -33,8 +33,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-# Allow direct execution ``python3 deploy/provision/_provision/writer_child.py --plan ...``.
-_PROVISION_ROOT = Path(__file__).resolve().parents[1]
+# Allow direct execution ``python3 deploy/provision/_provision/writer_child.py --plan ...``
+# without shadowing stdlib modules (such as ``secrets``) with this script's own directory (R9).
+_SCRIPT_DIR = Path(__file__).resolve().parent
+
+
+def _is_script_dir_entry(entry: str) -> bool:
+    try:
+        return Path(entry or ".").resolve() == _SCRIPT_DIR
+    except OSError:
+        return False
+
+
+sys.path[:] = [entry for entry in sys.path if not _is_script_dir_entry(entry)]
+_PROVISION_ROOT = _SCRIPT_DIR.parent
 if str(_PROVISION_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROVISION_ROOT))
 

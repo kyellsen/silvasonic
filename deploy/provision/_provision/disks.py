@@ -1269,7 +1269,7 @@ def boot_rpiboot_usb_disk_mode(
 
     cmd = ["sudo", "timeout", str(timeout_s), rpiboot_bin, "-d", str(gadget_dir)]
     try:
-        proc = runner(cmd, redactor=redactor, timeout=float(timeout_s) + 30.0)
+        proc = runner(cmd, redactor=redactor, timeout=None)
     except FileNotFoundError as exc:
         raise RpibootError(f"required tool not found for rpiboot: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
