@@ -87,8 +87,8 @@ KNOWN: dict[str, str] = {
     "Info: fields only in the contract ['trusted_origins']": (
         "optional; the station has no sign-in yet and so no trusted origins to report"
     ),
-    "RecordingActivity: fields only in the contract ['level_dbfs', 'since']": (
-        "optional; the Recorder reports neither a level nor when its state began"
+    "RecordingActivity: fields only in the contract ['since']": (
+        "optional; the Recorder does not report when its state began"
     ),
     "SettingsSectionName: values only in the contract ['notifications', 'weather'], "
     "only in core []": "planned modules; each brings its section and model with it",

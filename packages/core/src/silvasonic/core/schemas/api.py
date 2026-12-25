@@ -386,6 +386,7 @@ class RecordingActivity(BaseModel):
     restart_count: int | None = omitted()
     restart_limit: int | None = omitted()
     failure_reason: str | None = None
+    level_dbfs: float | None = None
 
 
 class Microphone(BaseModel):

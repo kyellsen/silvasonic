@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://silvasonic.de/contracts/fleet-report/v1.schema.json",
   "x-contract-name": "fleet-report",
-  "x-contract-version": "1.0.0",
+  "x-contract-version": "1.1.0",
   "x-source-model": "silvasonic.core.schemas.fleet.StationReport",
   "x-spec-doc": "docs/arch/contracts/fleet_report.md",
   "$defs": {
@@ -529,6 +529,18 @@
           ],
           "default": null,
           "title": "Failure Reason"
+        },
+        "level_dbfs": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Level Dbfs"
         }
       },
       "required": [

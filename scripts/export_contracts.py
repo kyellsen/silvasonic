@@ -76,7 +76,7 @@ CONTRACTS: tuple[ContractSpec, ...] = (
     ),
     ContractSpec(
         name="fleet-report",
-        version="1.0.0",
+        version="1.1.0",
         model=StationReport,
         prose_doc="docs/arch/contracts/fleet_report.md",
     ),
