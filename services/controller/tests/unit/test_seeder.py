@@ -1493,3 +1493,26 @@ microphone_profile: null
             assert above_info[0].get("event") == "seeder.config.invalid_override"
         else:
             assert above_info == []
+
+    async def test_a_refused_override_value_falls_back_to_the_shipped_section(
+        self, tmp_path: Path
+    ) -> None:
+        """A bad value in the override costs the override of that section, not the section."""
+        defaults = tmp_path / "defaults.yml"
+        defaults.write_text("station:\n  name: Shipped\nstorage: {}\n", encoding="utf-8")
+        (tmp_path / "defaults.override.yml").write_text(
+            "station:\n  latitude: 999\n", encoding="utf-8"
+        )
+        factory, sessions = TestRunAllSeeders._make_session_factory()
+        async with factory() as session:
+            with structlog.testing.capture_logs() as captured:
+                await ConfigSeeder(
+                    defaults_path=defaults,
+                    station_id_path=tmp_path / "absent-id",
+                    station_seed_path=tmp_path / "absent-seed.yml",
+                ).seed(session)
+
+        added = {c.args[0].section: c.args[0].value for c in sessions[0].add.call_args_list}
+        assert added["station"]["name"] == "Shipped"
+        assert added["station"]["latitude"] is None
+        assert [e["section"] for e in captured if e["log_level"] == "error"] == ["station"]
