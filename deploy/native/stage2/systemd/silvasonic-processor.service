@@ -69,7 +69,7 @@ DevicePolicy=closed
 MemoryDenyWriteExecute=no
 # Outbound network only: Cloud-Sync (rclone) and sole species portrait fetcher.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-InaccessiblePaths=/run/dbus/system_bus_socket
+InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper
 
 ReadWritePaths=/var/lib/silvasonic/database /var/lib/silvasonic/recorder /var/lib/silvasonic/processor /var/lib/silvasonic/birdnet /var/lib/silvasonic/bats /run/silvasonic/processor
 

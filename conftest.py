@@ -2,7 +2,7 @@
 
 pytest automatically discovers this file at the project root, making the
 session-scoped fixtures available to every test in ``testpaths``
-(packages/*, services/*, tests/*) without explicit imports.
+(packages/*, services/*, central/*, tests/*) without explicit imports.
 """
 
 from collections.abc import AsyncIterator, Iterator

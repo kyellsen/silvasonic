@@ -16,8 +16,8 @@ Silvasonic is a robust, autonomous bioacoustic monitoring device (Raspberry Pi 5
 *   **Primary Directive:** Silvasonic is a recording station, not just an analytics cluster. **Data Capture Integrity** is paramount.
 *   **CRITICAL RULE:** Any operation that risks the continuity of Sound Recording is **FORBIDDEN**.
 *   **Resource Limits & QoS:** You **MUST** specify memory, CPU limits, and `oom_score_adj` for every Tier 2 container. The Recorder is the most protected service, while analysis workers are expendable. See **[ADR-0020](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0020-resource-limits-qos.md)**.
-*   **Container Runtime:** Containers run as root inside (no `USER` directive). Podman rootless maps container-root to the host user automatically. See **[ADR-0004](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0004-use-podman.md)** and **[ADR-0007](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0007-rootless-os-compliance.md)**.
-*   **Services Architecture:** **Tier 1 (Infrastructure)** and **Tier 2 (Application)**. All Tier 2 containers are **IMMUTABLE**, configured dynamically by the Controller. The Recorder has **NO database access**. See **[ADR-0013](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0013-tier2-container-management.md)** and **[VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md)**.
+*   **Container Runtime:** Stations run native systemd units with no containers, no Podman, and no Redis ([ADR-0042](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md), [ADR-0058](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md)); `compose.yml` stays only as a station development tool until the container lane removes it. Central applications (`central/`) run as rootless Podman containers (no `USER` directive inside; Quadlet in `deploy/<app>/`). See **[ADR-0004](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0004-use-podman.md)**, **[ADR-0007](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0007-rootless-os-compliance.md)**, **[ADR-0042](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md)** and **[ADR-0058](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md)**.
+*   **Services Architecture:** **Station services** (`services/`) run on a Raspberry Pi as native systemd units in **Tier 1 (Infrastructure)** and **Tier 2 (Application)** — the Recorder is a native Rust binary with **NO database access** ([ADR-0042](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md), [ADR-0051](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0051-rust-recorder-and-flac-first-storage.md)). **Central applications** (`central/`) run off-station in containers with their own database and share only interfaces and named building blocks from `packages/` ([ADR-0058](https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md)). See **[VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md)**.
 
 ## 2. Language & Domain Policy
 *   **Repository Content:** **ENGLISH ONLY** (Code, Docs, Commits, Configs).
@@ -39,6 +39,7 @@ Full details: **[ADR-0010](https://github.com/kyellsen/silvasonic/blob/main/docs
 | `ROADMAP.md`               | Milestone roadmap                 | Root              |
 | `AGENTS.md`                | Agent rules (this file, SoT)      | Root              |
 | `services/<svc>/README.md` | Implemented/partial service (SoT) | `services/<svc>/` |
+| `central/<app>/README.md`  | Central application (SoT)         | `central/<app>/`  |
 | `docs/services/<svc>.md`   | Planned service spec              | `docs/services/`  |
 | `docs/adr/`                | Architecture Decision Records     | `docs/adr/`       |
 | `docs/arch/`               | Architecture Patterns & Specs     | `docs/arch/`      |
@@ -63,7 +64,7 @@ Full details: **[ADR-0010](https://github.com/kyellsen/silvasonic/blob/main/docs
 | System   | `psutil` (process + host resource monitoring, ADR-0019)                   |
 | Web      | `fastapi` (Station API, ADR-0032) |
 | Frontend | SvelteKit (Svelte 5, TypeScript, static build), `tailwindcss` (v4), `shadcn-svelte` on `bits-ui`, Biome, Paraglide, `echarts`, `wavesurfer.js` (v7) (ADR-0036) |
-| Notify   | `apprise`, in the fleet server (`services/fleet`) only: every channel is one URL (ADR-0047) |
+| Notify   | `apprise`, in the fleet server (`central/fleet`) only: every channel is one URL (ADR-0047) |
 | Agents   | `mcp` (the official MCP Python SDK): the MCP endpoint of the Station API and the fleet server, a projection of their contracts, never its own queries (ADR-0055) |
 | Data     | `numpy`, `polars` (**no** `pandas`)                                       |
 | Audio    | `ffmpeg` (capture & resample — ADR-0024), `soundfile` (analysis services only)    |

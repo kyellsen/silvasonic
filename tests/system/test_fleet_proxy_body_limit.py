@@ -41,13 +41,7 @@ from .conftest import PODMAN_SOCKET, SOCKET_AVAILABLE
 _ROOT = Path(__file__).resolve().parents[2]
 _CADDYFILE = _ROOT / "deploy" / "fleet" / "Caddyfile"
 _REPORT_FIXTURE = (
-    _ROOT
-    / "services"
-    / "fleet"
-    / "tests"
-    / "fixtures"
-    / "reports"
-    / "report_dev_1a16ccb_least.json"
+    _ROOT / "central" / "fleet" / "tests" / "fixtures" / "reports" / "report_dev_1a16ccb_least.json"
 )
 _TIMESTAMP_RE = re.compile(r'"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z"')
 _CADDY_IMAGE = "docker.io/library/caddy:2-alpine"

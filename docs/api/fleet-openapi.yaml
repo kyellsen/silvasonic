@@ -5,7 +5,7 @@ info:
   summary: What a fleet server accepts from its stations and shows to its Console.
   description: |
     **Status: partial — stage 1** (ADR-0047, accepted on 2026-12-06). The
-    fleet server (`services/fleet`) implements every `core` operation,
+    fleet server (`central/fleet`) implements every `core` operation,
     raises and resolves the alerts and sends their messages, and its second
     listener serves the Console's static build. The Console is the Station
     app facing a fleet server: it generates a client from this contract,
@@ -53,7 +53,7 @@ info:
     nothing is removed: a required addition would make the server refuse
     every station not yet updated (`422`), and each of them would fall
     silent. A test replays a frozen report of every station version
-    (`services/fleet/tests/fixtures/reports/`) and fails on such a field.
+    (`central/fleet/tests/fixtures/reports/`) and fails on such a field.
     A part a station serves in a shape this contract does not know is left
     out of its report (`null`), not sent for the server to refuse. Stations
     only ever connect outwards (`POST /reports`). The other direction does

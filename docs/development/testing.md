@@ -37,6 +37,8 @@ Only cross-cutting tests (multi-service, stack-level) belong in root `tests/`.
 | `packages/<pkg>/tests/integration/` | `@pytest.mark.integration` |
 | `services/<svc>/tests/unit/` | `@pytest.mark.unit` |
 | `services/<svc>/tests/integration/` | `@pytest.mark.integration` |
+| `central/<app>/tests/unit/` | `@pytest.mark.unit` |
+| `central/<app>/tests/integration/` | `@pytest.mark.integration` |
 | `tests/smoke/` | `@pytest.mark.smoke` |
 | `tests/integration/` | `@pytest.mark.integration` (multi-service) |
 | `tests/system/` | `.system`, `.system_hw_auto`, `.system_hw_manual` |

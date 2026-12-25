@@ -30,13 +30,13 @@ _NODE_BASE = re.compile(
     r"^FROM\s+(?:--platform=\S+\s+)?(?:docker\.io/library/)?node:(?P<tag>\S+)", re.MULTILINE
 )
 _PNPM = re.compile(r"npm install --global pnpm@(?P<tag>\S+)")
-_SCANNED_DIRS = ("packages", "services", "tests", "scripts", "deploy", ".github")
+_SCANNED_DIRS = ("packages", "services", "central", "tests", "scripts", "deploy", ".github")
 _SCANNED_SUFFIXES = {".py", ".yml", ".yaml"}
 _SKIPPED_PARTS = {".venv", "node_modules", "__pycache__", ".tmp"}
 
 
 def _containerfiles() -> list[Path]:
-    return sorted(ROOT.glob("services/*/Containerfile"))
+    return sorted([*ROOT.glob("services/*/Containerfile"), *ROOT.glob("central/*/Containerfile")])
 
 
 def _tags(pattern: re.Pattern[str], files: list[Path]) -> dict[str, list[str]]:

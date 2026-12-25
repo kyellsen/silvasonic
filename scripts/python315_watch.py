@@ -298,8 +298,8 @@ def render_issue_body(results: list[PackageWatchResult]) -> str:
             'and `[tool.ruff]` `target-version = "py315"`',
             "- [ ] Re-resolve workspace lockfile with `uv lock -p 3.15` "
             "and verify no source builds",
-            "- [ ] Update base images in `services/*/Containerfile` from "
-            "`python:3.14-slim-trixie` to `python:3.15-slim-trixie`",
+            "- [ ] Update base images in `services/*/Containerfile` and `central/*/Containerfile` "
+            "from `python:3.14-slim-trixie` to `python:3.15-slim-trixie`",
             "- [ ] Update Python version prerequisite in `README.md`",
             "- [ ] Supersede ADR-0043 (`docs/adr/0043-python-3-14.md`) with a new ADR "
             "or status update",

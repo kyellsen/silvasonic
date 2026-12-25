@@ -25,7 +25,7 @@ The file is written by hand only while the `api` service implements a part of it
 
 ## Fleet API
 
-> **Status:** partial — the contract of [ADR-0047](../adr/0047-fleet-stage-1-status-reports.md) (*accepted* on 2026-12-06). **AS-IS:** the fleet server implements its `core` operations, raises and resolves the alerts and sends their messages; which operations, is pinned in `services/fleet/tests/unit/test_contract_coverage.py`. The Fleet-Agent delivers to it in tests; no station reports yet.
+> **Status:** partial — the contract of [ADR-0047](../adr/0047-fleet-stage-1-status-reports.md) (*accepted* on 2026-12-06). **AS-IS:** the fleet server implements its `core` operations, raises and resolves the alerts and sends their messages; which operations, is pinned in `central/fleet/tests/unit/test_contract_coverage.py`. The Fleet-Agent delivers to it in tests; no station reports yet.
 
 The Fleet API is the contract of the fleet server: stations deliver their status reports to it, and the Console reads them from it.
 

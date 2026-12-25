@@ -5,12 +5,12 @@
 import { onMount, untrack } from "svelte";
 import { api, call, isSessionEnded, type Schemas } from "#lib/api/client.ts";
 import { Query } from "#lib/api/query.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/components/ConfirmDialog.svelte";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { formatDateTime, formatRelative } from "#lib/format/time.ts";
 import { i18n, problemText } from "#lib/i18n/locale.svelte.ts";
-import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { goto } from "$app/navigation";

@@ -137,6 +137,7 @@ class TestBuildVenvCliAndPaths:
         for pyproject in (
             *(_ROOT / "packages").glob("*/pyproject.toml"),
             *(_ROOT / "services").glob("*/pyproject.toml"),
+            *(_ROOT / "central").glob("*/pyproject.toml"),
         ):
             with pyproject.open("rb") as fh:
                 data = tomllib.load(fh)
@@ -253,7 +254,7 @@ class TestBuildVenvVerification:
         errors = build_venv.verify_console_scripts(release_dir, scripts)
         assert any("silvasonic-bats" in err for err in errors)
 
-    def test_required_imports_include_station_runtime_and_conditional_dbus_fast(
+    def test_required_imports_include_station_runtime_and_unconditional_dbus_fast(
         self, tmp_path: Path
     ) -> None:
         imports_now = build_venv.required_imports(_ROOT)
@@ -279,24 +280,19 @@ class TestBuildVenvVerification:
             "uvloop",
             "cryptography",
             "argon2",
+            "dbus_fast",
         ):
             assert expected in imports_now
 
-        # Offline tree does not yet lock dbus-fast -> not required until declared.
-        assert build_venv.is_dbus_fast_declared(_ROOT) is False
-        assert "dbus_fast" not in imports_now
-
-        # Once services/network-helper/pyproject.toml declares dbus-fast, build_venv probes it.
-        fake_repo = tmp_path / "repo"
-        nh_toml = fake_repo / "services" / "network-helper" / "pyproject.toml"
+        # R7: dbus_fast is required unconditionally even when a repo omits it from pyproject.toml.
+        undeclared_repo = tmp_path / "repo_without_dbus_fast"
+        nh_toml = undeclared_repo / "services" / "network-helper" / "pyproject.toml"
         nh_toml.parent.mkdir(parents=True)
         nh_toml.write_text(
-            '[project]\nname = "silvasonic-network-helper"\n'
-            'dependencies = ["silvasonic-core", "dbus-fast>=2.24.0"]\n',
+            '[project]\nname = "silvasonic-network-helper"\ndependencies = ["silvasonic-core"]\n',
             encoding="utf-8",
         )
-        assert build_venv.is_dbus_fast_declared(fake_repo) is True
-        assert "dbus_fast" in build_venv.required_imports(fake_repo)
+        assert "dbus_fast" in build_venv.required_imports(undeclared_repo)
 
     @pytest.mark.parametrize(
         ("ver_str", "expected_ok"),

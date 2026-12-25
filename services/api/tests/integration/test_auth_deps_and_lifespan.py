@@ -2080,3 +2080,46 @@ class TestResilientLifespan:
             os.chmod(locked_dir, 0o700)
             await reader.dispose()
             await writer.dispose()
+
+
+@pytest.mark.integration
+class TestResolvePrincipalClockInjection:
+    """``resolve_principal`` honors ``app.state.utc_clock`` instead of wall-clock time."""
+
+    async def test_session_verified_against_injected_utc_clock(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "clock.db"
+        reader, writer, writers = await _init_db(db_path)
+        try:
+            user = await _add_user(writers, username="clock-admin", role="admin")
+            fixed_now = datetime(2020, 1, 1, 12, 0, 0, tzinfo=UTC)
+            async with write(writers) as db:
+                _, raw_session = create_session(db, user, now=fixed_now)
+
+            app = create_app(
+                ApiSettings(API_STORAGE_PATH=tmp_path),
+                engine=reader,
+                auth_writer=writer,
+                status_source=StaticStatus(beats=[]),
+            )
+            app.state.utc_clock = lambda: fixed_now
+
+            @app.get("/api/v1/_test/clock-whoami")
+            async def whoami(
+                principal: Principal = Depends(require_role("admin")),
+            ) -> dict[str, str]:
+                assert principal.user is not None
+                return {"username": principal.user.username}
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://station.local",
+            ) as client:
+                r = await client.get(
+                    "/api/v1/_test/clock-whoami",
+                    headers={"Cookie": f"{HTTP_SESSION_COOKIE_NAME}={raw_session}"},
+                )
+            assert r.status_code == 200, r.text
+            assert r.json() == {"username": "clock-admin"}
+        finally:
+            await reader.dispose()
+            await writer.dispose()

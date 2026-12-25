@@ -292,6 +292,7 @@ async def _record_denied_audit(
                 client_ip=client_ip_from_request(request),
                 request_id=getattr(request.state, "request_id", None),
                 changes=changes,
+                occurred_at=current_utc_time(request),
             )
     except (ApiError, SQLAlchemyError, SchemaVersionError) as exc:
         logger.warning("auth.denied_audit_write_failed", error=type(exc).__name__)

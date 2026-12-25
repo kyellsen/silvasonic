@@ -150,7 +150,7 @@ class TestLedgerAppendAndDurability:
             )
             ledger.append_event(lp, ev)
 
-        # Also check 200 real generated prefixes from services/fleet's token generator.
+        # Also check 200 real generated prefixes from central/fleet's token generator.
         for idx in range(200):
             prefix = fleet_tokens.prefix_of(fleet_tokens.new_secret())
             ev = _sample_event(

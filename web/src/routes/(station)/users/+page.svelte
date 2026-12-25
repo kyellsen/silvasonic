@@ -16,6 +16,7 @@ import {
 } from "#lib/auth/roles.ts";
 import SessionExpiredNotice from "#lib/auth/SessionExpiredNotice.svelte";
 import { auth } from "#lib/auth/session.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/components/ConfirmDialog.svelte";
 import ListFooter from "#lib/components/ListFooter.svelte";
 import PageHead from "#lib/components/PageHead.svelte";
 import Panel from "#lib/components/Panel.svelte";
@@ -23,7 +24,6 @@ import QueryView from "#lib/components/QueryView.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
 import { formatDateTime } from "#lib/format/time.ts";
 import { i18n, LANGUAGE_NAMES, problemText } from "#lib/i18n/locale.svelte.ts";
-import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 
