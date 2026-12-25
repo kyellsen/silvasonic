@@ -247,6 +247,31 @@ describe("web import boundaries (ADR-0058 §2.3)", () => {
     expect(allowed).toEqual([]);
   });
 
+  it("catches M2 Svelte markup dynamic import(), /src/ paths, import.meta.glob, and template import()", () => {
+    const seeded = findBoundaryViolations({
+      "lib/fleet/Markup.svelte":
+        '{#await import("#lib/station/MicrophoneForm.svelte") then m}<svelte:component this={m.default} />{/await}',
+      "lib/station/Markup.svelte":
+        '{#await import("#lib/fleet/StationCard.svelte") then m}<svelte:component this={m.default} />{/await}',
+      "lib/fleet/AbsSrc.ts": 'export const load = () => import("/src/lib/station/forecast.ts");\n',
+      "lib/fleet/Glob.ts": 'export const mods = import.meta.glob("../station/*.ts");\n',
+      "lib/fleet/Template.ts":
+        "export const load = (n: string) => import(`../station/$" + "{n}.ts`);\n",
+    });
+    expect(seeded).toHaveLength(5);
+  });
+
+  it("catches L3 transitive fleet -> shared -> station imports", () => {
+    const seeded = findBoundaryViolations({
+      "lib/fleet/Page.svelte":
+        '<script lang="ts">\nimport { leak } from "#lib/components/z.ts";\n</script>',
+      "lib/components/z.ts":
+        'export { cleanupForecast as leak } from "#lib/station/forecast.ts";\n',
+      "lib/station/forecast.ts": "export const cleanupForecast = () => {};\n",
+    });
+    expect(seeded.some((msg) => msg.includes("lib/fleet/Page.svelte"))).toBe(true);
+  });
+
   it("enforces fleet/station import boundaries across web/src", () => {
     const violations = findBoundaryViolations(walkSources(SRC_ROOT));
     expect(violations).toEqual([]);
