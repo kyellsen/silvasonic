@@ -644,6 +644,7 @@ class TestR8OfflineMountedTree:
         assert all(pair == (0, 0) for pair in chowns.values())
 
         # 2. Mounted data partition via CLI --identity-dir with empty PATH.
+        (tmp_path / "mnt-data-cli").mkdir()
         data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
         rc, doc, _, _ = _run_cli(
             [
@@ -703,6 +704,7 @@ class TestR8OfflineMountedTree:
         assert (0, 0) in owners_seen
 
         # CLI --identity-dir with empty PATH.
+        (tmp_path / "mnt-data-cli").mkdir()
         data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
         rc, doc, _, _ = _run_cli(
             [
@@ -767,6 +769,7 @@ class TestR8OfflineMountedTree:
         assert (data_identity / "fleet.env").stat().st_mode & 0o777 == 0o640
 
         # CLI --identity-dir with empty PATH.
+        (tmp_path / "mnt-data-cli").mkdir()
         data_identity_cli = tmp_path / "mnt-data-cli" / "identity"
         rc, doc, _, _ = _run_cli(
             [
@@ -1244,6 +1247,7 @@ class TestReview2FindingsM1M2L2:
         monkeypatch.setattr(os, "fchown", lambda _fd, u, g: fchown_calls.append((u, g)))
         monkeypatch.setattr(os, "chown", lambda _p, u, g: fchown_calls.append((u, g)))
 
+        (tmp_path / "mnt-data").mkdir()
         data_identity = tmp_path / "mnt-data" / "identity"
         rc = inst.main(["init-identity", "--identity-dir", str(data_identity)])
         out = json.loads(capsys.readouterr().out)
@@ -1415,6 +1419,7 @@ class TestReview2FindingsM1M2L2:
 
         with TestR8OfflineMountedTree._forbid_subprocesses(monkeypatch):
             # (i) --identity-dir -> fixed 450 from sysusers/silvasonic.conf
+            (tmp_path / "data-part").mkdir()
             id_dir = tmp_path / "data-part" / "identity"
             args_id = parser.parse_args(
                 [

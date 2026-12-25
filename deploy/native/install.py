@@ -9309,6 +9309,20 @@ def _resolve_identity_command_target(args: argparse.Namespace) -> tuple[Path, bo
                 EXIT_USAGE,
                 "--identity-dir cannot be combined with --root; pass one or the other",
             )
+        parent = identity_dir.parent
+        if parent != identity_dir:
+            if not parent.exists():
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"parent directory of --identity-dir does not exist: {parent} "
+                    "(the data partition is probably not mounted)",
+                )
+            if not parent.is_dir():
+                raise InstallerError(
+                    EXIT_PRECONDITION,
+                    f"parent of --identity-dir is not a directory: {parent} "
+                    "(the data partition is probably not mounted)",
+                )
         return identity_dir, False
     return root / "etc" / "silvasonic", root == Path("/")
 
