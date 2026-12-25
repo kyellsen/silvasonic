@@ -756,3 +756,49 @@ class TestBoundaryGatesStage:
         assert "tests/unit/test_native_units.py" in py_all
         assert "tests/unit/test_contracts.py" in py_all
         assert web_all is True
+
+    def test_check_boundary_gates_skips_docs_only_without_spawning_subprocesses(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with patch("check.subprocess.Popen") as popen:
+            note = check.check_boundary_gates(changed_paths=["README.md"])
+        popen.assert_not_called()
+        assert note is not None
+        assert "skipping boundary gates" in capsys.readouterr().out
+
+    def test_check_boundary_gates_runs_python_and_web_and_fails_on_red(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest_bin = _executable(tmp_path / ".venv" / "bin" / "pytest")
+        vitest_bin = _executable(tmp_path / "web" / "node_modules" / ".bin" / "vitest")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        monkeypatch.delenv(check.WEB_GATE_VAR, raising=False)
+
+        spawned: list[list[str]] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> MagicMock:
+            spawned.append(cmd)
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.communicate.return_value = ("ok\n", "")
+            return proc
+
+        with patch("check.subprocess.Popen", side_effect=fake_popen):
+            note = check.check_boundary_gates(changed_paths=None)
+
+        assert note is None
+        assert len(spawned) == 2
+        assert spawned[0][0] == str(pytest_bin)
+        assert spawned[1] == [str(vitest_bin), "run", check.WEB_BOUNDARY_TEST]
+
+        def failing_popen(cmd: list[str], **_kwargs: object) -> MagicMock:
+            proc = MagicMock()
+            proc.returncode = 1 if cmd[0] == str(vitest_bin) else 0
+            proc.communicate.return_value = ("failed\n", "")
+            return proc
+
+        with (
+            patch("check.subprocess.Popen", side_effect=failing_popen),
+            pytest.raises(SystemExit, match="1"),
+        ):
+            check.check_boundary_gates(changed_paths=None)

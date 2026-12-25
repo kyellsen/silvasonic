@@ -30,19 +30,54 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from common import configure_podman_env, configure_test_tmpdir, ensure_initialized
 from memory_cap import run_capped
-from pipeline import StageReturn, run_pipeline
+from pipeline import StageNote, StageReturn, run_pipeline
 from rust_gate import check_rust_static, run_rust_tests
 from test import cmd_unit, configure_blas_env
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# Extra tool directory searched after PATH for node/pnpm in non-login shells.
+_EXTRA_TOOL_DIRS: tuple[str, ...] = ("/home/linuxbrew/.linuxbrew/bin",)
+
+# Boundary gate test suites run early in ``just check`` (R6).
+PYTHON_BOUNDARY_GATES: tuple[str, ...] = (
+    "tests/unit/test_gate_imports.py",
+    "tests/unit/test_gate_table_writers.py",
+    "tests/unit/test_gate_orm_ddl.py",
+    "tests/unit/test_gate_central.py",
+    "tests/unit/test_gate_paths.py",
+    "tests/unit/test_contracts.py",
+    "packages/core/tests/unit/test_api_contract_models.py",
+)
+UNIT_BOUNDARY_GATES: tuple[str, ...] = (
+    "tests/unit/test_native_units.py",
+    "tests/unit/test_gate_central.py",
+)
+CONTRACT_BOUNDARY_GATES: tuple[str, ...] = (
+    "tests/unit/test_contracts.py",
+    "packages/core/tests/unit/test_api_contract_models.py",
+)
+ALL_PYTHON_BOUNDARY_GATES: tuple[str, ...] = (
+    "tests/unit/test_gate_imports.py",
+    "tests/unit/test_gate_table_writers.py",
+    "tests/unit/test_gate_orm_ddl.py",
+    "tests/unit/test_gate_central.py",
+    "tests/unit/test_gate_paths.py",
+    "tests/unit/test_contracts.py",
+    "tests/unit/test_native_units.py",
+    "packages/core/tests/unit/test_api_contract_models.py",
+)
+WEB_BOUNDARY_TEST = "src/lib/boundaries.test.ts"
+WEB_GATE_VAR = "SILVASONIC_WEB_GATE"
 
 # Stages that may fail without aborting the pipeline.
 # Their result is still shown in the summary and affects the exit code.
@@ -59,6 +94,7 @@ ALWAYS_RUN_STAGES: set[str] = {
     "Workflow Audit",
     "ty",
     "Rust Static",
+    "Boundary Gates",
 }
 
 # A mypy-style suppression comment, bare or with codes.
@@ -273,6 +309,229 @@ def check_release_consistency() -> None:
     print("version, ROADMAP.md, README.md and the milestone documents agree")
 
 
+def _normalize_rel_path(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def select_boundary_gates(changed_paths: Sequence[str] | None) -> tuple[tuple[str, ...], bool]:
+    """Return ``(python_gate_files, run_web_boundaries)`` for ``changed_paths``.
+
+    ``None`` fails closed and selects every boundary gate.  An explicit path list
+    runs only the boundary gates affected by Python, systemd units/deploy,
+    contracts/OpenAPI, or ``web/`` changes.
+    """
+    if changed_paths is None:
+        return ALL_PYTHON_BOUNDARY_GATES, True
+
+    py_selected: set[str] = set()
+    run_web = False
+
+    for raw in changed_paths:
+        norm = _normalize_rel_path(raw)
+        if not norm or norm == ".":
+            return ALL_PYTHON_BOUNDARY_GATES, True
+
+        if norm == "web" or norm.startswith("web/"):
+            run_web = True
+            if norm in {"web/src/lib/api/schema.d.ts", "web/src/lib/api/fleet-schema.d.ts"}:
+                py_selected.update(CONTRACT_BOUNDARY_GATES)
+            continue
+
+        if (
+            norm == "deploy"
+            or norm.startswith("deploy/")
+            or norm == "tests/unit/test_native_units.py"
+        ):
+            py_selected.update(UNIT_BOUNDARY_GATES)
+            if norm.endswith((".py", ".pyi")):
+                py_selected.add("tests/unit/test_gate_central.py")
+            continue
+
+        if (
+            norm == "contracts"
+            or norm.startswith("contracts/")
+            or norm == "docs/api"
+            or norm.startswith("docs/api/")
+        ):
+            py_selected.update(CONTRACT_BOUNDARY_GATES)
+            continue
+
+        if (
+            norm.endswith((".py", ".pyi", ".sql"))
+            or norm == "pyproject.toml"
+            or norm.endswith("/pyproject.toml")
+            or norm == "uv.lock"
+            or norm in {"packages", "services", "central", "scripts", "tests"}
+            or norm.startswith(("packages/", "services/", "central/", "scripts/", "tests/"))
+        ):
+            py_selected.update(PYTHON_BOUNDARY_GATES)
+            if norm == "scripts/build_venv.py":
+                py_selected.update(UNIT_BOUNDARY_GATES)
+
+    ordered = tuple(gate for gate in ALL_PYTHON_BOUNDARY_GATES if gate in py_selected)
+    return ordered, run_web
+
+
+def _changed_paths_for_boundary_gates(targets: Sequence[str]) -> list[str] | None:
+    """Resolve paths to feed into :func:`select_boundary_gates`."""
+    cleaned = [_normalize_rel_path(t) for t in targets if _normalize_rel_path(t)]
+    if cleaned and cleaned != ["."]:
+        return cleaned
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-uall"],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if status.returncode != 0:
+        return None
+    paths: list[str] = []
+    for line in status.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        entry = line[3:].strip()
+        if " -> " in entry:
+            old_p, new_p = entry.split(" -> ", 1)
+            paths.extend([old_p.strip(), new_p.strip()])
+        elif entry:
+            paths.append(entry)
+    return paths or None
+
+
+def _env_with_extra_tools() -> dict[str, str]:
+    env = dict(os.environ)
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for directory in _EXTRA_TOOL_DIRS:
+        if directory not in parts and Path(directory).is_dir():
+            parts.append(directory)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _web_boundary_cmd(env: dict[str, str]) -> list[str] | None:
+    """Return the fast command for ``boundaries.test.ts``, or ``None`` if unavailable."""
+    local_vitest = PROJECT_ROOT / "web" / "node_modules" / ".bin" / "vitest"
+    if local_vitest.is_file() and os.access(local_vitest, os.X_OK):
+        return [str(local_vitest), "run", WEB_BOUNDARY_TEST]
+    pnpm = shutil.which("pnpm", path=env.get("PATH"))
+    if pnpm and (PROJECT_ROOT / "web" / "node_modules").is_dir():
+        return [pnpm, "exec", "vitest", "run", WEB_BOUNDARY_TEST]
+    return None
+
+
+_UNSET_PATHS: tuple[str, ...] = ("<unset>",)
+
+
+def check_boundary_gates(
+    changed_paths: Sequence[str] | None = _UNSET_PATHS,
+    *,
+    targets: Sequence[str] = (".",),
+) -> StageNote | None:
+    """Run selected Python and web boundary gates early (concurrently when both apply)."""
+    resolved_paths = (
+        _changed_paths_for_boundary_gates(targets)
+        if changed_paths is _UNSET_PATHS
+        else changed_paths
+    )
+    py_gates, run_web = select_boundary_gates(resolved_paths)
+    if not py_gates and not run_web:
+        print("no Python, unit, contract, or web/ changes — skipping boundary gates")
+        return StageNote("no matching changes")
+
+    procs: list[tuple[str, list[str], subprocess.Popen[str]]] = []
+    web_skipped_note: StageNote | None = None
+
+    if py_gates:
+        py_env = {
+            **os.environ,
+            "OPENBLAS_NUM_THREADS": os.environ.get("OPENBLAS_NUM_THREADS") or "1",
+            "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS") or "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        basetemp = PROJECT_ROOT / ".tmp" / "pt-gates"
+        py_cmd = [
+            *venv_tool_cmd("pytest", *py_gates),
+            "-p",
+            "no:cov",
+            "-p",
+            "no:cacheprovider",
+            f"--basetemp={basetemp}",
+            "-q",
+        ]
+        procs.append(
+            (
+                "Python boundary gates",
+                py_cmd,
+                subprocess.Popen(
+                    py_cmd,
+                    cwd=PROJECT_ROOT,
+                    env=py_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ),
+            )
+        )
+
+    if run_web:
+        if os.environ.get(WEB_GATE_VAR, "").strip().lower() == "skip":
+            print(f"  ⚠️  {WEB_GATE_VAR}=skip: skipping web boundary gate.")
+            web_skipped_note = StageNote(f"web skipped by {WEB_GATE_VAR}=skip")
+        else:
+            web_env = _env_with_extra_tools()
+            web_cmd = _web_boundary_cmd(web_env)
+            if web_cmd is None:
+                for _, _, proc in procs:
+                    proc.wait()
+                print(
+                    "  ❌ web/node_modules (vitest) not found: run 'pnpm --dir web install' "
+                    f"or set {WEB_GATE_VAR}=skip."
+                )
+                sys.exit(1)
+            procs.append(
+                (
+                    "Web boundary gate",
+                    web_cmd,
+                    subprocess.Popen(
+                        web_cmd,
+                        cwd=PROJECT_ROOT / "web",
+                        env=web_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ),
+                )
+            )
+
+    failed_code = 0
+    for label, cmd, proc in procs:
+        stdout, stderr = proc.communicate()
+        if proc.returncode != 0:
+            failed_code = failed_code or proc.returncode
+            print(f"  ❌ {label} failed (exit {proc.returncode}): {' '.join(cmd)}")
+            if stdout.strip():
+                print(stdout, end="" if stdout.endswith("\n") else "\n")
+            if stderr.strip():
+                print(stderr, end="" if stderr.endswith("\n") else "\n")
+        else:
+            summary = next(
+                (line.strip() for line in reversed(stdout.splitlines()) if line.strip()),
+                "ok",
+            )
+            print(f"  {label}: {summary}")
+
+    if failed_code != 0:
+        sys.exit(failed_code)
+    return web_skipped_note
+
+
 #: pytest's exit code when it collected no test.
 PYTEST_NO_TESTS_COLLECTED = 5
 
@@ -369,6 +628,9 @@ def main() -> None:
             ("Rust Static", check_rust_static),
         ]
     )
+
+    if not is_verify:
+        all_stages.append(("Boundary Gates", lambda: check_boundary_gates(targets=targets)))
 
     if is_verify:
         from test import cmd_integration
