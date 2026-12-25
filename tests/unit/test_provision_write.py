@@ -20,7 +20,6 @@ from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.settings import FleetServerSettings
 
 from tests.unit._provision_fixtures import (
-    TEST_BCRYPT_HASH,
     BuiltTestBundle,
     build_test_slot_bundle,
     write_test_ssh_pubkey,
@@ -216,7 +215,7 @@ class TestWriteOrderAndKillRecoveryN6:
     ) -> None:
         from _provision import ledger, writer, writer_child
         from silvasonic_layout import table
-        from silvasonic_slot import autoboot, boot, provisioned, state, switcher
+        from silvasonic_slot import autoboot, boot, confirm, provisioned, state, switcher
 
         built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(tmp_path)
         disk_path = _make_sparse_disk(tmp_path / "card64.raw")
@@ -332,17 +331,51 @@ class TestWriteOrderAndKillRecoveryN6:
         assert loaded_mark.state == "pending"
         assert loaded_mark.microphones_expected == 1
 
+        sim_bootsel = tmp_path / "sim_bootsel"
+        sim_bootsel.mkdir()
+        (sim_bootsel / "autoboot.txt").write_bytes(ab_bytes)
         fake_boot = boot.FakeBootBackend(
+            bootsel_dir=sim_bootsel,
             booted_slot="a",
             is_trial=False,
-            autoboot_content=ab_bytes,
-            slots_present=frozenset({"a", "b"}),
+        )
+        cfg = switcher.SwitcherConfig(
+            platform="rpi5-arm64",
+            data_dir=sim_data,
+            identity_dir=sim_data / "identity",
+            run_dir=tmp_path / "sim_run",
+            keyring_path=built.keyring_path,
+            is_partition_mounted=lambda _label: False,
+            free_space_bytes=lambda _path: 100 * 1024 * 1024,
+            is_clock_synced=lambda: True,
+            running_slot_metadata=lambda: (built.release, "2026-12-24T12:00:00Z"),
+            running_slot_schema_head=lambda: 5,
+        )
+        env = confirm.ConfirmationEnvironment(
+            is_data_mounted=lambda: True,
+            is_identity_mounted=lambda: True,
+            check_topology=lambda: (True, "ok"),
+            unit_status=lambda _u: ("active", "success"),
+            failed_release_units=lambda: [],
+            read_db_schema_version=lambda: 5,
+            has_cgroup_memory_controller=lambda: True,
+            check_api_health=lambda: (True, "ok"),
+            check_gateway_health=lambda: (True, "ok"),
+            list_recorder_instances=lambda: [],
+            is_unit_active=lambda _u: False,
+            unit_main_pid=lambda _u: 0,
+            read_proc_exe=lambda _p: None,
+            exe_in_release=lambda _e, _r: False,
+            read_and_validate_status=lambda _p, _i: (None, None, "none"),
+            recorder_status_path=lambda i: tmp_path / f"status-{i}.json",
+            recorder_config_path=lambda i: tmp_path / f"cfg-{i}.json",
+            prune_set_aside=lambda: [],
+            poll_sleep=lambda: None,
         )
         sw = switcher.SlotSwitcher(
             boot_backend=fake_boot,
-            data_dir=sim_data,
-            keyring_path=built.keyring_path,
-            platform="rpi5-arm64",
+            config=cfg,
+            confirm_env=env,
         )
         guard_res = sw.guard()
         assert guard_res["action"] == "steady"
@@ -829,7 +862,7 @@ class TestFleetOfflineAndConflictR7AndParallelR8AndRpibootR9:
     def test_two_parallel_processes_on_two_sparse_files_take_two_stations_r8(
         self, tmp_path: Path
     ) -> None:
-        """R8: two concurrent OS processes write two sparse files and claim two distinct stations."""
+        """R8: two concurrent OS processes write two sparse files for two distinct stations."""
         from _provision import ledger
         from silvasonic_layout import table
 
@@ -1038,7 +1071,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         self, tmp_path: Path
     ) -> None:
         """R8 declined confirm leaves disk untouched; R3 sudo command & plan.json hold no secret."""
-        from _provision import ledger, writer, writer_child
+        from _provision import ledger, writer
 
         built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
             tmp_path, station_names=("Confirm Box",), with_fleet=False

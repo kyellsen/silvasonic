@@ -1,0 +1,633 @@
+"""Operator-side station medium writer orchestrator (ADR-0057 §2.4, R1-R9).
+
+Runs unprivileged as the operator: validates the batch and bundle, discovers
+and safety-checks the target disk, reserves the next (or named) station under
+the ledger lock, confirms once with real ADR-0057 §2.4 storage figures,
+resolves runtime secrets, registers the station and mints a bound token on the
+fleet administration listener (falling back to ``token: pending`` when
+unreachable or legacy ``404``/``405``), stages the ``0700`` in-memory tree,
+records ``started`` in the ledger, invokes the single privileged child via
+``sudo`` with a non-secret plan, and records ``written`` in the ledger.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import shutil
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from _provision import (
+    DEFAULT_KEYRING_PATH,
+    DEFAULT_PERSISTENCE_TSV,
+    batch,
+    bundle_cache,
+    disks,
+    fleet_client,
+    ledger,
+    staging,
+)
+from _provision.secrets import (
+    SecretRedactor,
+    SecretResolver,
+    run_clean_subprocess,
+)
+from _provision.writer_child import (
+    PlanManifestEntry,
+    WritePlan,
+    WriteResult,
+    save_write_plan,
+)
+
+#: Path to the single privileged child script started via ``sudo`` (R3).
+WRITER_CHILD_SCRIPT: Path = Path(__file__).resolve().parent / "writer_child.py"
+
+ConfirmFn = Callable[[str], str]
+ProgressFn = Callable[[str], None]
+ChildRunner = Callable[..., WriteResult]
+
+
+class WriteError(RuntimeError):
+    """Base error raised by the unprivileged ``write`` orchestrator."""
+
+
+class WriteAbortedError(WriteError):
+    """Raised when the operator declines confirmation before writing."""
+
+
+@dataclass(frozen=True)
+class ProvisionedMediumResult:
+    """Summary returned after a medium has been completely written and verified."""
+
+    batch_id: str
+    station_id: str
+    station_name: str
+    host: str
+    device_path: str
+    gpt_guid: str
+    bundle_release: str
+    token_id: str | None
+    token_prefix: str | None
+    token_status: str | None
+    ssh_host_key_fingerprints: dict[str, str]
+    total_bytes: int
+    total_seconds: float
+
+    @property
+    def short_id(self) -> str:
+        """Last six characters of ``station_id`` for the physical bench label (ADR-0057 §2.3)."""
+        return self.station_id[-6:]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict (zero secrets)."""
+        return {
+            "batch_id": self.batch_id,
+            "station_id": self.station_id,
+            "short_id": self.short_id,
+            "station_name": self.station_name,
+            "host": self.host,
+            "device_path": self.device_path,
+            "gpt_guid": self.gpt_guid,
+            "bundle_release": self.bundle_release,
+            "token_id": self.token_id,
+            "token_prefix": self.token_prefix,
+            "token_status": self.token_status,
+            "ssh_host_key_fingerprints": dict(self.ssh_host_key_fingerprints),
+            "total_bytes": self.total_bytes,
+            "total_seconds": round(self.total_seconds, 4),
+        }
+
+
+def run_sudo_writer_child(
+    plan_path: Path,
+    *,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    runner: disks.SubprocessRunner = run_clean_subprocess,
+) -> WriteResult:
+    """Spawn the single privileged child via ``sudo`` passing ONLY ``--plan <plan_path>``."""
+    cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--plan", str(plan_path)]
+    proc = runner(cmd, redactor=redactor, timeout=None)
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    if redactor is not None:
+        stderr_text = redactor.redact(stderr_text)
+    if progress_fn is not None and stderr_text.strip():
+        for line in stderr_text.splitlines():
+            progress_fn(line)
+    if proc.returncode != 0:
+        detail = stderr_text.strip() or f"exit status {proc.returncode}"
+        raise WriteError(f"privileged writer child failed: {detail}")
+    try:
+        doc = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WriteError(f"privileged writer child returned invalid JSON: {exc}") from exc
+    return WriteResult(
+        gpt_guid=str(doc["gpt_guid"]),
+        total_bytes=int(doc["total_bytes"]),
+        total_seconds=float(doc["total_seconds"]),
+        steps=(),
+    )
+
+
+def _select_readback_files(manifest: staging.DataManifest) -> tuple[str, ...]:
+    """Select every identity and critical file under ``data/`` whose content must be read back."""
+    selected: list[str] = []
+    for entry in manifest.entries:
+        if entry.kind != "file":
+            continue
+        if (
+            entry.rel_path.startswith("identity/")
+            or entry.rel_path
+            in {
+                "host/machine-id",
+                "host/hostname",
+                "host/wifi-country",
+                "update/state.json",
+                "update/provisioned.json",
+            }
+            or entry.rel_path.startswith("host/NetworkManager/system-connections/")
+        ):
+            selected.append(entry.rel_path)
+    return tuple(selected)
+
+
+def _discover_target_disk(
+    *,
+    device: Path | None,
+    rpiboot: bool,
+    gadget_dir: Path | None,
+    rpiboot_timeout_s: int,
+    facts_reader: disks.DiskFactsReader,
+    rpiboot_runner: disks.SubprocessRunner,
+    redactor: SecretRedactor,
+    progress_fn: ProgressFn,
+    settle_s: float,
+    poll_interval_s: float,
+    _allow_sparse_file_for_tests: bool,
+) -> tuple[disks.DiskInfo, list[disks.DiskInfo]]:
+    """Find the target disk via ``--device``, ``--rpiboot``, or newly inserted media."""
+    if device is not None and not rpiboot:
+        all_disks = facts_reader()
+        target = disks.resolve_device_disk(
+            device, all_disks, _allow_sparse_file_for_tests=_allow_sparse_file_for_tests
+        )
+        return target, all_disks
+
+    before = facts_reader()
+    if rpiboot:
+        rpiboot_bin = shutil.which("rpiboot")
+        if rpiboot_bin is None:
+            raise disks.RpibootError("rpiboot is not installed on PATH")
+        resolved_gadget = disks.find_rpiboot_gadget(Path(rpiboot_bin), gadget_dir=gadget_dir)
+        progress_fn(
+            "Unplug Pi power, hold its power button, connect USB-C to this machine, and release."
+        )
+        disks.boot_rpiboot_usb_disk_mode(
+            rpiboot_bin,
+            resolved_gadget,
+            timeout_s=rpiboot_timeout_s,
+            redactor=redactor,
+            runner=rpiboot_runner,
+        )
+        progress_fn("Waiting for the Pi's NVMe to appear over USB...")
+    else:
+        progress_fn("Insert the blank card or USB enclosure now; waiting for a new disk...")
+
+    appeared = disks.wait_for_new_disk(
+        before,
+        facts_reader=facts_reader,
+        settle_s=settle_s,
+        poll_interval_s=poll_interval_s,
+    )
+    if device is not None:
+        dev_real = str(device.resolve())
+        appeared = [d for d in appeared if d.path == str(device) or d.real_path == dev_real]
+    if not appeared:
+        raise disks.DiskError("no new target disk appeared before timeout")
+    if len(appeared) > 1:
+        listing = ", ".join(d.path for d in appeared)
+        raise disks.DiskError(
+            f"more than one new disk appeared ({listing}); pass --device <path> to choose one"
+        )
+    all_after = facts_reader()
+    return appeared[0], all_after
+
+
+def _build_confirmation_prompt(
+    disk: disks.DiskInfo,
+    station: batch.StationSpec,
+    *,
+    station_id: str,
+    batch_spec: batch.BatchSpec,
+    bundle_release: str,
+    figures: disks.SizeFigures | None,
+    needs_serial_override: bool,
+    needs_size_model_override: bool,
+    needs_wipe_serial: bool,
+) -> str:
+    lines = [
+        f"Target disk: {disk.describe()}",
+        f"Station:     {station.name} (host={station.host}, group={batch_spec.group}, "
+        f"id=...{station_id[-6:]})",
+        f"Bundle:      {bundle_release}",
+    ]
+    if figures is not None:
+        lines.append(disks.format_size_figures_table(figures))
+
+    if needs_size_model_override:
+        expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
+        lines.append(
+            f"Disk serial is empty or duplicated. Type '{expected_gib} {disk.model}' "
+            "to confirm overwriting this disk: "
+        )
+    elif needs_serial_override or needs_wipe_serial:
+        lines.append(
+            f"All data on {disk.path} will be erased. Type serial '{disk.serial}' to confirm: "
+        )
+    else:
+        lines.append(f"All data on {disk.path} will be erased. Write this medium? [y/N]: ")
+    return "\n".join(lines)
+
+
+def _needs_serial_check_override(disk: disks.DiskInfo, all_disks: Sequence[disks.DiskInfo]) -> bool:
+    serial = disk.serial.strip()
+    if not serial:
+        return True
+    return any(
+        other.real_path != disk.real_path and other.serial.strip() == serial for other in all_disks
+    )
+
+
+def write_station(
+    batch_path: Path,
+    *,
+    station_name: str | None = None,
+    device: Path | None = None,
+    wipe: bool = False,
+    rpiboot: bool = False,
+    gadget_dir: Path | None = None,
+    rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
+    keyring_path: Path = DEFAULT_KEYRING_PATH,
+    cache_dir: Path | None = None,
+    model_cache: Path | None = None,
+    secret_command: str | Sequence[str] | None = None,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    confirm_fn: ConfirmFn | None = None,
+    prompt_text: Callable[[str], str] | None = None,
+    prompt_secret: Callable[[str], str] | None = None,
+    child_runner: ChildRunner | None = None,
+    rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
+    progress_fn: ProgressFn | None = None,
+    persistence_tsv: Path = DEFAULT_PERSISTENCE_TSV,
+    required_platform: str = bundle_cache.REQUIRED_PLATFORM,
+    settle_s: float = disks.SETTLE_S,
+    poll_interval_s: float = 0.5,
+    _allow_sparse_file_for_tests: bool = False,
+    _skip_checks_for_tests: frozenset[str] = frozenset(),
+) -> ProvisionedMediumResult:
+    """Write, verify, and record one complete station medium (ADR-0057 §2.4)."""
+    redactor = SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else input
+
+    # 1. Validate batch & prepare verified bundle + models (refuses wrong bundle before disk).
+    spec0, issues0 = batch.parse_and_validate_batch(batch_path)
+    if spec0 is None or issues0:
+        formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues0)
+        raise WriteError(f"invalid batch file: {formatted}")
+
+    prepared = bundle_cache.prepare_bundle_and_models(
+        spec0.bundle_path,
+        expected_sha256=spec0.bundle_sha256,
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        model_source_cache=model_cache,
+        redactor=redactor,
+        required_platform=required_platform,
+    )
+    spec, issues = batch.parse_and_validate_batch(
+        batch_path,
+        known_profiles=prepared.profile_slugs,
+        max_microphones=prepared.max_microphones,
+    )
+    if spec is None or issues:
+        formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues)
+        raise WriteError(f"batch failed release-aware validation: {formatted}")
+
+    # 2. Discover target disk.
+    explicit_device = device is not None
+    disk, all_disks = _discover_target_disk(
+        device=device,
+        rpiboot=rpiboot,
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=rpiboot_timeout_s,
+        facts_reader=facts_reader,
+        rpiboot_runner=rpiboot_runner,
+        redactor=redactor,
+        progress_fn=emit,
+        settle_s=settle_s,
+        poll_interval_s=poll_interval_s,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+    )
+
+    # 3. Reserve station under the ledger lock (ensures parallel writes never collide).
+    ledger_path = ledger.ledger_path_for_batch(batch_path)
+    candidates = [(st.name, st.host) for st in spec.stations]
+    reservation = ledger.reserve_station_for_write(
+        ledger_path,
+        batch_id=spec.batch_id,
+        candidates=candidates,
+        station_name=station_name,
+    )
+    if reservation is None:
+        raise WriteError(f"every station in batch {spec.batch_id!r} is already claimed or written")
+
+    station_spec = next(st for st in spec.stations if st.name == reservation.name)
+    started_written = False
+    try:
+        allow_resume_id = reservation.station_id if reservation.is_retry else None
+
+        # Pre-check non-overridable disk rules and see if confirmation needs typed tokens.
+        needs_fixed_serial = (
+            explicit_device
+            and disk.tran not in disks.ALLOWED_REMOVABLE_TRANSPORTS
+            and not disk.removable
+            and disks.RULE_FIXED_DISK not in _skip_checks_for_tests
+        )
+        needs_size_model = (
+            explicit_device
+            and _needs_serial_check_override(disk, all_disks)
+            and disks.RULE_SERIAL not in _skip_checks_for_tests
+        )
+        needs_wipe_serial = wipe and disks.RULE_STATION_DATA not in _skip_checks_for_tests
+
+        # Run all disk-safety checks (allowing desktop automounts until after confirmation).
+        # If an override will be typed at the single confirmation prompt, validate everything
+        # else up front so a refused disk NEVER even asks the operator!
+        pre_skip = set(_skip_checks_for_tests)
+        if needs_fixed_serial and disk.serial.strip():
+            pre_skip.add(disks.RULE_FIXED_DISK)
+        if needs_size_model:
+            pre_skip.add(disks.RULE_SERIAL)
+        if needs_wipe_serial and disk.serial.strip():
+            pre_skip.add(disks.RULE_STATION_DATA)
+
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=explicit_device,
+            allow_resume_station_id=allow_resume_id,
+            allow_desktop_mounts_to_unmount=True,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=frozenset(pre_skip),
+        )
+
+        # Compute real storage figures (ADR-0057 §2.4) unless min_size is skipped for N5.
+        figures: disks.SizeFigures | None = None
+        if disks.RULE_MIN_SIZE not in _skip_checks_for_tests:
+            figures = disks.compute_size_figures(disk.size_bytes)
+
+        # 4. Print disk, station, and real §2.4 figures and ask ONCE (R8).
+        prompt = _build_confirmation_prompt(
+            disk,
+            station_spec,
+            station_id=reservation.station_id,
+            batch_spec=spec,
+            bundle_release=prepared.bundle_manifest.release,
+            figures=figures,
+            needs_serial_override=needs_fixed_serial,
+            needs_size_model_override=needs_size_model,
+            needs_wipe_serial=needs_wipe_serial,
+        )
+        answer = ask(prompt).strip()
+
+        confirmed_serial: str | None = None
+        confirmed_wipe_serial: str | None = None
+        confirmed_model: str | None = None
+        confirmed_size_gib: str | None = None
+
+        if needs_size_model:
+            parts = answer.split(None, 1)
+            if len(parts) == 2:
+                confirmed_size_gib, confirmed_model = parts[0], parts[1]
+        elif needs_fixed_serial or needs_wipe_serial:
+            if needs_fixed_serial:
+                confirmed_serial = answer
+            if needs_wipe_serial:
+                confirmed_wipe_serial = answer
+        else:
+            if answer.lower() not in {"y", "yes"}:
+                raise WriteAbortedError("write cancelled by operator; disk untouched")
+
+        # Validate the full disk rule set with the operator's typed confirmation.
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=explicit_device,
+            confirmed_serial=confirmed_serial,
+            confirmed_model=confirmed_model,
+            confirmed_size_gib=confirmed_size_gib,
+            wipe=wipe,
+            confirmed_wipe_serial=confirmed_wipe_serial,
+            allow_resume_station_id=allow_resume_id,
+            allow_desktop_mounts_to_unmount=True,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=_skip_checks_for_tests,
+        )
+
+        # 5. Resolve runtime secrets (never before disk validation & confirmation).
+        resolver = SecretResolver.from_environment(
+            cli_command=secret_command,
+            redactor=redactor,
+            prompt_text=prompt_text,
+            prompt_secret=prompt_secret,
+        )
+        gw_secret = resolver.resolve_gateway_login(station_spec.gateway_login)
+        wifi_secret = (
+            resolver.resolve_wifi(station_spec.wifi) if station_spec.wifi is not None else None
+        )
+
+        # 6. Fleet server registration & bound token (R7, chief_1).
+        token_secret: str | None = None
+        token_id: str | None = None
+        token_prefix: str | None = None
+        token_status: str | None = None
+
+        if spec.fleet_url is not None:
+            resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+            if resolved_admin_url is None:
+                token_status = "pending"
+                emit(
+                    "Fleet administration listener URL is not configured; finishing medium "
+                    "without fleet.env or token (token: pending)."
+                )
+            else:
+                client = fleet_client.FleetAdminClient(
+                    resolved_admin_url,
+                    redactor=redactor,
+                    transport=fleet_transport,
+                )
+                try:
+                    client.register_station(
+                        reservation.station_id,
+                        name=station_spec.name,
+                        group=spec.group,
+                    )
+                    # On retry after kill, revoke prior token(s) by id so server holds 1 (N6).
+                    for old_tid in reservation.prior_token_ids:
+                        client.revoke_token(old_tid)
+                    minted = client.create_bound_token(
+                        name=station_spec.name,
+                        station_id=reservation.station_id,
+                    )
+                    token_secret = minted.token_secret
+                    token_id = minted.token_id
+                    token_prefix = minted.token_prefix
+                    token_status = "minted"
+                except fleet_client.FleetUnavailableError:
+                    token_status = "pending"
+                    emit(
+                        "Fleet administration server could not be reached or does not support "
+                        "station registration; finishing medium without fleet.env or token "
+                        "(token: pending)."
+                    )
+
+        # 7. Unmount desktop automounts only AFTER confirmation & fleet 409 check.
+        if disk.desktop_mountpoints() and disks.RULE_MOUNTED not in _skip_checks_for_tests:
+            disks.unmount_desktop_mounts(disk, redactor=redactor, runner=unmount_runner)
+            all_disks = facts_reader()
+            disk = disks.resolve_device_disk(
+                Path(disk.path),
+                all_disks,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            )
+
+        # 8. Stage 0700 in-memory tree, record step 1 (`started`), run single privileged child,
+        #    and record step 7 (`written`).
+        with staging.stage_station(
+            spec,
+            station_spec,
+            prepared=prepared,
+            gateway_login=gw_secret,
+            wifi=wifi_secret,
+            fleet_token=token_secret,
+            existing_station_id=reservation.station_id,
+            persistence_tsv=persistence_tsv,
+            redactor=redactor,
+        ) as staged:
+            medium_start = ledger.MediumRecord(
+                model=disk.model or None,
+                size_bytes=disk.size_bytes,
+                serial=disk.serial or None,
+                gpt_guid=None,
+            )
+            # Step 1 (ledger): append `started` BEFORE touching the disk.
+            ledger.record_write_started(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=staged.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=prepared.bundle_manifest.release,
+                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                medium=medium_start,
+                token_id=token_id,
+                token_prefix=token_prefix,
+                token_status=token_status,
+                ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                redactor=redactor,
+            )
+            started_written = True
+
+            plan = WritePlan(
+                device_path=disk.path,
+                expected_real_path=disk.real_path,
+                expected_model=disk.model,
+                expected_serial=disk.serial,
+                expected_size_bytes=disk.size_bytes,
+                expected_st_rdev=disk.st_rdev,
+                expected_st_ino=disk.st_ino,
+                boot_img_path=str(prepared.boot_img_path),
+                boot_size_bytes=prepared.bundle_manifest.boot_size_bytes,
+                boot_sha256=prepared.bundle_manifest.boot_sha256,
+                root_img_path=str(prepared.root_img_path),
+                root_size_bytes=prepared.bundle_manifest.root_size_bytes,
+                root_sha256=prepared.bundle_manifest.root_sha256,
+                bootsel_dir=str(staged.bootsel_dir),
+                data_dir=str(staged.data_dir),
+                data_manifest=tuple(
+                    PlanManifestEntry(
+                        rel_path=e.rel_path,
+                        kind=e.kind,
+                        uid=e.uid,
+                        gid=e.gid,
+                        mode=e.mode,
+                    )
+                    for e in staged.manifest.entries
+                ),
+                readback_files=_select_readback_files(staged.manifest),
+                explicit_device=explicit_device,
+                confirmed_serial=confirmed_serial,
+                confirmed_model=confirmed_model,
+                confirmed_size_gib=confirmed_size_gib,
+                wipe=wipe,
+                confirmed_wipe_serial=confirmed_wipe_serial,
+                allow_resume_station_id=allow_resume_id,
+            )
+            plan_path = staged.root_dir / "write-plan.json"
+            save_write_plan(plan, plan_path)
+
+            runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
+            write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+
+            # Step 7 (ledger): durably append `written` and clear active claim.
+            medium_done = ledger.MediumRecord(
+                model=disk.model or None,
+                size_bytes=disk.size_bytes,
+                serial=disk.serial or None,
+                gpt_guid=write_res.gpt_guid,
+            )
+            ledger.record_write_completed(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=staged.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=prepared.bundle_manifest.release,
+                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                medium=medium_done,
+                token_id=token_id,
+                token_prefix=token_prefix,
+                token_status=token_status,
+                ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                redactor=redactor,
+            )
+
+            return ProvisionedMediumResult(
+                batch_id=spec.batch_id,
+                station_id=staged.station_id,
+                station_name=station_spec.name,
+                host=station_spec.host,
+                device_path=disk.path,
+                gpt_guid=write_res.gpt_guid,
+                bundle_release=prepared.bundle_manifest.release,
+                token_id=token_id,
+                token_prefix=token_prefix,
+                token_status=token_status,
+                ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
+                total_bytes=write_res.total_bytes,
+                total_seconds=write_res.total_seconds,
+            )
+    finally:
+        if not started_written:
+            with contextlib.suppress(ledger.LedgerError):
+                ledger.release_station_reservation(ledger_path, reservation.name)

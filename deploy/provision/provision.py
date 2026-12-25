@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Silvasonic workstation station-provisioning CLI (ADR-0057, package ND2).
+"""Silvasonic workstation station-provisioning CLI (ADR-0057, packages ND2 & ND3).
 
-Standard library only (Python 3.12+). Currently implements ``check <batch>``;
-disk writing (ND3) and fleet operations (ND4) build on these modules.
+Standard library only (Python 3.12+). Implements ``check <batch>`` and
+``write <batch>``; fleet lifecycle commands (ND4) build on these modules.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ _SELF_DIR = Path(__file__).resolve().parent
 if str(_SELF_DIR) not in sys.path:
     sys.path.insert(0, str(_SELF_DIR))
 
-from _provision import DEFAULT_KEYRING_PATH, batch, bundle_cache  # noqa: E402
+from _provision import DEFAULT_KEYRING_PATH, batch, bundle_cache, disks, writer  # noqa: E402
 from _provision.secrets import SecretRedactor  # noqa: E402
 
 EXIT_OK = 0
@@ -179,6 +179,40 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     return EXIT_OK
 
 
+def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    device = Path(args.device) if args.device is not None else None
+    gadget_dir = Path(args.gadget_dir) if args.gadget_dir is not None else None
+    keyring_path = Path(args.keyring) if args.keyring is not None else DEFAULT_KEYRING_PATH
+    cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
+    model_cache = Path(args.model_cache) if args.model_cache is not None else None
+
+    result = writer.write_station(
+        batch_path,
+        station_name=args.station,
+        device=device,
+        wipe=bool(args.wipe),
+        rpiboot=bool(args.rpiboot),
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=int(args.rpiboot_timeout),
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        model_cache=model_cache,
+        secret_command=args.secret_cmd,
+        fleet_admin_url=args.fleet_admin_url,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(
+            f"Label: {result.station_name} | {result.host} | {result.short_id}\n"
+            f"Medium written and verified ({result.device_path}, GPT {result.gpt_guid})."
+        )
+        for algo, fp in sorted(result.ssh_host_key_fingerprints.items()):
+            print(f"  SSH {algo}: {fp}")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``provision.py`` CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -212,6 +246,73 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+
+    p_write = sub.add_parser(
+        "write",
+        help="Write and verify a blank SD card or NVMe SSD for the next (or named) station.",
+    )
+    p_write.add_argument("batch", help="Path to the TOML batch file.")
+    p_write.add_argument(
+        "--station",
+        default=None,
+        help="Write a specific station by name instead of picking the next unclaimed station.",
+    )
+    p_write.add_argument(
+        "--device",
+        default=None,
+        help="Target whole-disk device path (e.g. /dev/sdb); skips waiting for a new disk.",
+    )
+    p_write.add_argument(
+        "--wipe",
+        action="store_true",
+        help="Allow overwriting an existing station medium (requires typing disk serial).",
+    )
+    p_write.add_argument(
+        "--rpiboot",
+        action="store_true",
+        help="Boot a Raspberry Pi 5 into USB mass-storage mode via rpiboot for NVMe writing.",
+    )
+    p_write.add_argument(
+        "--gadget-dir",
+        default=None,
+        help=f"Override directory of the {disks.RPIBOOT_GADGET} rpiboot boot image.",
+    )
+    p_write.add_argument(
+        "--rpiboot-timeout",
+        type=int,
+        default=disks.RPIBOOT_TIMEOUT_S,
+        help=f"Timeout in seconds for rpiboot (default: {disks.RPIBOOT_TIMEOUT_S}).",
+    )
+    p_write.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_write.add_argument(
+        "--secret-cmd",
+        default=None,
+        help="Override operator secret-lookup command (default: SILVASONIC_PROVISION_SECRET_CMD).",
+    )
+    p_write.add_argument(
+        "--keyring",
+        default=None,
+        help="Slot signing keyring PEM path (default: deploy/image/keyring/slot-keyring.pem).",
+    )
+    p_write.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Workstation cache directory for unpacked bundle images and models.",
+    )
+    p_write.add_argument(
+        "--model-cache",
+        default=None,
+        help="Optional local directory of pre-downloaded model files or archives.",
+    )
+    p_write.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     return parser
 
 
@@ -223,6 +324,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "check":
             return _cmd_check(args, redactor=redactor)
+        if args.command == "write":
+            return _cmd_write(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
     except Exception as exc:
         print(f"error: {redactor.redact(str(exc))}", file=sys.stderr)

@@ -748,3 +748,217 @@ def claim_station_for_retry_or_replace(
                 _write_active_claims_unlocked(ledger_path, previous_claims)
             raise
         return started
+
+
+@dataclass(frozen=True)
+class StationReservation:
+    """In-flight station reservation held in ``.claims.json`` before step 1 writes ``started``."""
+
+    name: str
+    host: str
+    station_id: str
+    is_retry: bool
+    prior_token_ids: tuple[str, ...]
+
+
+def reserve_station_for_write(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str | None = None,
+) -> StationReservation | None:
+    """Atomically reserve one station in ``.claims.json`` without appending ``started`` yet.
+
+    This prevents two parallel ``write`` processes from picking the same station while
+    ensuring an early refusal (disk safety, operator decline, or fleet 409 conflict)
+    leaves zero ledger lines behind.
+    """
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        live_claims = {
+            cname
+            for cname, centry in claims.items()
+            if centry["pid"] != os.getpid() and _pid_is_live(centry["pid"], centry.get("starttime"))
+        }
+
+        events_by_name: dict[str, list[LedgerEvent]] = {}
+        host_owner: dict[str, str] = {}
+        for ev in events:
+            events_by_name.setdefault(ev.name, []).append(ev)
+            host_owner[ev.host.lower()] = ev.name
+
+        if station_name is not None:
+            matched = [(n, h) for n, h in candidates if n == station_name]
+            if not matched:
+                raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+            name, host = matched[0]
+            if name in live_claims:
+                owner_pid = claims[name]["pid"]
+                raise LedgerError(
+                    f"station {name!r} has an active claim held by live process {owner_pid}"
+                )
+            existing_host_owner = host_owner.get(host.lower())
+            if existing_host_owner is not None and existing_host_owner != name:
+                raise LedgerError(
+                    f"host {host!r} already belongs to station {existing_host_owner!r} in ledger"
+                )
+            st_events = events_by_name.get(name, [])
+            if st_events:
+                last = st_events[-1]
+                if last.host.lower() != host.lower():
+                    raise LedgerError(
+                        f"station {name!r} is recorded with host {last.host!r}, not {host!r}"
+                    )
+                if last.event == "retired":
+                    raise LedgerError(f"station {name!r} is retired and cannot be written")
+                if last.event in {"written", "enrolled", "delivered", "replaced"}:
+                    raise LedgerError(f"station {name!r} is already {last.event} in the ledger")
+                if last.event != "started":
+                    raise LedgerError(
+                        f"station {name!r} has unexpected ledger state {last.event!r}"
+                    )
+                prior_ids = tuple(
+                    dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
+                )
+                station_id = last.station_id
+                is_retry = True
+            else:
+                prior_ids = ()
+                station_id = generate_uuid7()
+                is_retry = False
+
+            _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+            return StationReservation(
+                name=name,
+                host=host,
+                station_id=station_id,
+                is_retry=is_retry,
+                prior_token_ids=prior_ids,
+            )
+
+        # Auto-pick mode: first resume any interrupted (dead-PID) `started` station in this batch.
+        for name, host in candidates:
+            if name in live_claims:
+                continue
+            st_events = events_by_name.get(name, [])
+            if st_events and st_events[-1].event == "started":
+                if st_events[-1].host.lower() != host.lower():
+                    continue
+                prior_ids = tuple(
+                    dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
+                )
+                station_id = st_events[-1].station_id
+                _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+                return StationReservation(
+                    name=name,
+                    host=host,
+                    station_id=station_id,
+                    is_retry=True,
+                    prior_token_ids=prior_ids,
+                )
+
+        # Otherwise pick the next unclaimed station.
+        for name, host in candidates:
+            if name in live_claims or name in events_by_name or host.lower() in host_owner:
+                continue
+            station_id = generate_uuid7()
+            _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+            return StationReservation(
+                name=name,
+                host=host,
+                station_id=station_id,
+                is_retry=False,
+                prior_token_ids=(),
+            )
+        return None
+
+
+def release_station_reservation(ledger_path: Path, station_name: str) -> None:
+    """Release an active claim in ``.claims.json`` if owned by the current process."""
+    with _exclusive_ledger_lock(ledger_path):
+        claims = _read_active_claims_unlocked(ledger_path)
+        entry = claims.get(station_name)
+        if entry is not None and entry["pid"] == os.getpid():
+            del claims[station_name]
+            _write_active_claims_unlocked(ledger_path, claims)
+
+
+def record_write_started(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_id: str,
+    name: str,
+    host: str,
+    bundle_release: str,
+    bundle_sha256: str,
+    medium: MediumRecord | None = None,
+    token_id: str | None = None,
+    token_prefix: str | None = None,
+    token_status: str | None = None,
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+) -> LedgerEvent:
+    """Step 1: durably append a ``started`` event before any byte is written to disk."""
+    event = LedgerEvent(
+        event="started",
+        batch_id=batch_id,
+        station_id=station_id,
+        name=name,
+        host=host,
+        bundle_release=bundle_release,
+        bundle_sha256=bundle_sha256,
+        medium=medium,
+        token_id=token_id,
+        token_prefix=token_prefix,
+        token_status=token_status,
+        ssh_host_key_fingerprints=ssh_host_key_fingerprints,
+        timestamp=utc_now_iso(),
+    )
+    with _exclusive_ledger_lock(ledger_path):
+        _append_event_unlocked(ledger_path, event, redactor=redactor)
+        _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+    return event
+
+
+def record_write_completed(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_id: str,
+    name: str,
+    host: str,
+    bundle_release: str,
+    bundle_sha256: str,
+    medium: MediumRecord,
+    token_id: str | None = None,
+    token_prefix: str | None = None,
+    token_status: str | None = None,
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+) -> LedgerEvent:
+    """Step 7: durably append a ``written`` event and clear the active claim."""
+    event = LedgerEvent(
+        event="written",
+        batch_id=batch_id,
+        station_id=station_id,
+        name=name,
+        host=host,
+        bundle_release=bundle_release,
+        bundle_sha256=bundle_sha256,
+        medium=medium,
+        token_id=token_id,
+        token_prefix=token_prefix,
+        token_status=token_status,
+        ssh_host_key_fingerprints=ssh_host_key_fingerprints,
+        timestamp=utc_now_iso(),
+    )
+    append_event(ledger_path, event, redactor=redactor)
+    return event
