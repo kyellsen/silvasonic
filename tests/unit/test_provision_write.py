@@ -1836,18 +1836,26 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                 assert exc_rule.value.rule == want_rule
                 assert _sparse_disk_fingerprint(disk_path) == before_fp
 
-            # 3a. Pre-open symlink swap caught by child before any write.
+            # 3a. Pre-open symlink swap caught by child BEFORE facts_reader or any write.
             link_disk = _disk_info_for_sparse(link_path, model="Real Model", serial="REAL-SER-9")
             link_plan = _plan_for(link_disk, dev_path=link_path)
             link_path.unlink()
             link_path.symlink_to(other_path)
+            facts_called = 0
+
+            def _must_not_read_facts() -> list[Any]:
+                nonlocal facts_called
+                facts_called += 1
+                return [link_disk]
+
             with pytest.raises(disks.DiskRefusalError) as exc_sym1:
                 writer_child.execute_write_plan(
                     link_plan,
-                    facts_reader=lambda: [link_disk],
+                    facts_reader=_must_not_read_facts,
                     _allow_sparse_file_for_tests=True,
                 )
             assert exc_sym1.value.rule == disks.RULE_NODE_TYPE
+            assert facts_called == 0
             assert _sparse_disk_fingerprint(disk_path) == before_fp
             assert _sparse_disk_fingerprint(other_path) == before_other
 

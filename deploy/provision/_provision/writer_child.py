@@ -1127,26 +1127,32 @@ def execute_write_plan(
                 )
 
             if _seeded_fault_for_tests == "data_entry_kind":
-                # Replace regular file /host/hostname with a directory of identical uid/gid/mode
-                # so ONLY the entry-kind check in read-back catches it (e2fsck stays clean).
-                hn_entry = next(
-                    (e for e in plan.data_manifest if e.rel_path == "host/hostname"), None
+                # Replace empty directory /host/caddy (not in readback_files) with a regular file
+                # of identical uid/gid/mode so ONLY the entry-kind check in stat read-back catches
+                # it (e2fsck stays clean and readback_files never opens /host/caddy).
+                caddy_entry = next(
+                    (e for e in plan.data_manifest if e.rel_path == "host/caddy"), None
                 )
-                if hn_entry is not None:
-                    dir_mode = stat.S_IFDIR | hn_entry.mode
-                    _run_debugfs_script(
-                        data_target,
-                        [
-                            "rm /host/hostname",
-                            "mkdir /host/hostname",
-                            f"set_inode_field /host/hostname uid {hn_entry.uid}",
-                            f"set_inode_field /host/hostname gid {hn_entry.gid}",
-                            f"set_inode_field /host/hostname mode 0{dir_mode:o}",
-                        ],
-                        write=True,
-                        work_dir=work_dir,
-                        redactor=redactor,
-                    )
+                if caddy_entry is not None:
+                    empty_tmp = work_dir / ".kind-seed.tmp"
+                    empty_tmp.write_bytes(b"")
+                    file_mode = stat.S_IFREG | caddy_entry.mode
+                    try:
+                        _run_debugfs_script(
+                            data_target,
+                            [
+                                "rmdir /host/caddy",
+                                f'write "{_assert_safe_debugfs_path(str(empty_tmp))}" /host/caddy',
+                                f"set_inode_field /host/caddy uid {caddy_entry.uid}",
+                                f"set_inode_field /host/caddy gid {caddy_entry.gid}",
+                                f"set_inode_field /host/caddy mode 0{file_mode:o}",
+                            ],
+                            write=True,
+                            work_dir=work_dir,
+                            redactor=redactor,
+                        )
+                    finally:
+                        empty_tmp.unlink(missing_ok=True)
 
             if _seeded_fault_for_tests == "e2fsck_corrupt":
                 _run_debugfs_script(
