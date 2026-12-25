@@ -70,7 +70,7 @@ Because `/data/update/` is root-owned (`0700`), the switcher projects the curren
 - **Format (`schema_version: 1`):** `{"schema_version": 1, "slot": "a"|"b", "accepted": true|false}`.
 - **Safe atomic write:** Written to a temporary file inside a `O_DIRECTORY | O_NOFOLLOW` descriptor, `fchmod(0o644)`, `fsync`, and renamed via `os.replace`; symlinks at either `/run/silvasonic-slot` or `status.json` are refused.
 - **Writers & timing:** `silvasonic-slot guard` at every boot (before `silvasonic-api.service` starts), `silvasonic-slot first-boot` when it finishes (passed or failed), and `silvasonic-slot confirm` right after its commit and step-10 mark removal.
-- **`accepted` rule:** `false` while `/data/update/provisioned.json` exists or the current boot is an uncommitted trial; `true` otherwise (including immediately after `confirm` commits slot B and removes `provisioned.json`).
+- **`accepted` rule:** `false` while `/data/update/provisioned.json` exists or the current boot is an uncommitted trial, and also while `/data` is not mounted or the mark cannot be read; `true` otherwise (including immediately after `confirm` commits slot B and removes `provisioned.json`).
 - **Non-fatal:** Any failure to write `/run/silvasonic-slot/status.json` is logged to stderr/journal and never fails a boot, trial, commit, or acceptance check.
 
 ## Crash-Safe Write Order (AS-IS)
