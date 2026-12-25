@@ -3953,3 +3953,213 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         )
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         assert proc.returncode == 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}"
+
+    def test_r3_ctrl_c_during_put_keeps_station_id(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R3 (M3): Ctrl-C after PUT reaches the server keeps station_id so next run succeeds."""
+        from _provision import ledger, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Ctrl C",))
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+        real = _asgi_transport(real_fleet_client)
+        state = {"n": 0, "put_urls": []}
+
+        def _tr(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            res = real(m, u, h, b, t)
+            if m == "PUT":
+                state["put_urls"].append(u)
+                if state["n"] == 0:
+                    state["n"] = 1
+                    raise KeyboardInterrupt
+            return res
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        kw: dict[str, Any] = dict(
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_tr,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        with pytest.raises(KeyboardInterrupt):
+            writer.write_station(batch, **kw)
+
+        lp = ledger.ledger_path_for_batch(batch)
+        claims = json.loads(ledger._claims_path_for_ledger(lp).read_text(encoding="utf-8"))
+        assert "Ctrl C" in claims
+        first_sid = claims["Ctrl C"]["station_id"]
+
+        res = writer.write_station(batch, **kw)
+        assert res.token_status == "minted"
+        assert res.station_id == first_sid
+        assert len(state["put_urls"]) == 2
+        assert state["put_urls"][0] == state["put_urls"][1]
+        p.unlink(missing_ok=True)
+
+    def test_r3_server_5xx_after_commit_keeps_station_id(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R3 (M3): 5xx after PUT commits keeps station_id so next run completes."""
+        from _provision import fleet_client, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Bad Gateway",))
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+        real = _asgi_transport(real_fleet_client)
+        state = {"n": 0, "put_urls": []}
+
+        def _tr(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            res = real(m, u, h, b, t)
+            if m == "PUT":
+                state["put_urls"].append(u)
+                if state["n"] == 0:
+                    state["n"] = 1
+                    return 502, {}, b"<html>bad gateway</html>"
+            return res
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        kw: dict[str, Any] = dict(
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_tr,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        with pytest.raises(fleet_client.FleetError):
+            writer.write_station(batch, **kw)
+
+        res = writer.write_station(batch, **kw)
+        assert res.token_status == "minted"
+        assert len(state["put_urls"]) == 2
+        assert state["put_urls"][0] == state["put_urls"][1]
+        p.unlink(missing_ok=True)
+
+    def test_r3_lost_answer_keeps_station_id_and_409_releases_reservation(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R3 (M3): lost PUT answer keeps station_id; 409 conflict releases the reservation."""
+        from _provision import fleet_client, ledger, writer, writer_child
+
+        # Part 1: lost answer after server committed PUT, interrupted before `started`.
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path / "lost", station_names=("Lost",))
+        p = _make_sparse_disk(tmp_path / "lost" / "d.raw")
+        d = _disk_info_for_sparse(p)
+        real = _asgi_transport(real_fleet_client)
+        state = {"n": 0, "put_urls": []}
+
+        def _tr_lost(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            res = real(m, u, h, b, t)
+            if m == "PUT":
+                state["put_urls"].append(u)
+                if state["n"] == 0:
+                    state["n"] = 1
+                    raise fleet_client.FleetUnavailableError("connection reset after commit")
+            return res
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        def _abort_on_pending(msg: str) -> None:
+            if "pending" in msg.lower():
+                raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url="https://fleet-admin.example.invalid",
+                fleet_transport=_tr_lost,
+                facts_reader=lambda: [d],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child,
+                progress_fn=_abort_on_pending,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        res = writer.write_station(
+            batch,
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=real,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res.token_status == "minted"
+        assert len(state["put_urls"]) == 2
+        assert state["put_urls"][0] == state["put_urls"][1]
+        p.unlink(missing_ok=True)
+
+        # Part 2: 409 conflict proves nothing was stored and releases the reservation.
+        built2, cache2, batch2, sec2 = _setup_batch_and_cache(
+            tmp_path / "conflict", station_names=("Taken Name",)
+        )
+        p2 = _make_sparse_disk(tmp_path / "conflict" / "d2.raw")
+        d2 = _disk_info_for_sparse(p2)
+        other_sid = str(uuid.uuid4())
+        r_pre = real_fleet_client.put(
+            f"/api/v1/stations/{other_sid}",
+            json={"name": "Taken Name", "group": "field-north"},
+            headers={"X-Silvasonic-Csrf": "1"},
+        )
+        assert r_pre.status_code == 201
+        with pytest.raises(fleet_client.FleetConflictError):
+            writer.write_station(
+                batch2,
+                device=p2,
+                keyring_path=built2.keyring_path,
+                cache_dir=cache2,
+                secret_command=[str(sec2)],
+                fleet_admin_url="https://fleet-admin.example.invalid",
+                fleet_transport=real,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        lp2 = ledger.ledger_path_for_batch(batch2)
+        claims2_path = ledger._claims_path_for_ledger(lp2)
+        claims2 = json.loads(claims2_path.read_text(encoding="utf-8")) if claims2_path.exists() else {}
+        assert "Taken Name" not in claims2
+        p2.unlink(missing_ok=True)
