@@ -2109,8 +2109,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
             not in user_only_desired
         )
         assert (
-            "etc/systemd/system/caddy.service.d/10-silvasonic-station.conf"
-            not in user_only_desired
+            "etc/systemd/system/caddy.service.d/10-silvasonic-station.conf" not in user_only_desired
         )
         for unit_name in (
             "silvasonic-recorder@.service",

@@ -46,14 +46,37 @@ fn directive_last<'a>(sec: &'a HashMap<String, Vec<String>>, key: &str) -> Optio
 }
 
 fn directive_tokens<'a>(sec: &'a HashMap<String, Vec<String>>, key: &str) -> Vec<&'a str> {
-    sec.get(key)
-        .into_iter()
-        .flatten()
-        .flat_map(|line| line.split_whitespace())
-        .collect()
+    let mut tokens = Vec::new();
+    if let Some(lines) = sec.get(key) {
+        for line in lines {
+            if line.trim().is_empty() {
+                tokens.clear();
+            } else {
+                tokens.extend(line.split_whitespace());
+            }
+        }
+    }
+    tokens
 }
 
 fn assert_recorder_path_boundaries(svc_sec: &HashMap<String, Vec<String>>) {
+    // L1: refuse alternative systemd keys that widen write or mount access outside ReadWritePaths=.
+    for forbidden_key in [
+        "ReadWriteDirectories",
+        "StateDirectory",
+        "BindPaths",
+        "BindReadOnlyPaths",
+        "ConfigurationDirectory",
+        "CacheDirectory",
+        "LogsDirectory",
+    ] {
+        let widening = directive_tokens(svc_sec, forbidden_key);
+        assert!(
+            widening.is_empty(),
+            "forbidden access-widening directive {forbidden_key}= set: {widening:?}"
+        );
+    }
+
     // R1: ReadWritePaths must equal the exact pre-existing parent dir set (never per-instance %i).
     let rw_tokens = directive_tokens(svc_sec, "ReadWritePaths");
     assert!(

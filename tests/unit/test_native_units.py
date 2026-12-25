@@ -278,6 +278,17 @@ def _tokens(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> li
     return result
 
 
+def _effective_tokens(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> list[str]:
+    """Resolve space-separated systemd list directives honoring empty reset lines."""
+    result: list[str] = []
+    for entry in unit[section].get(key, []):
+        if not entry.strip():
+            result.clear()
+        else:
+            result.extend(entry.split())
+    return result
+
+
 def _mib(raw: str) -> int:
     """Convert a systemd memory value (e.g. ``256M``, ``1G``) to MiB."""
     match = re.fullmatch(r"(\d+)([MG])", raw)
@@ -535,6 +546,16 @@ _WHOLE_ROOTS_NEVER_HIDDEN: frozenset[str] = frozenset(
     {"/run", "/etc/silvasonic", "/var/lib/silvasonic"}
 )
 
+_FORBIDDEN_ACCESS_WIDENING_KEYS: tuple[str, ...] = (
+    "ReadWriteDirectories",
+    "StateDirectory",
+    "BindPaths",
+    "BindReadOnlyPaths",
+    "ConfigurationDirectory",
+    "CacheDirectory",
+    "LogsDirectory",
+)
+
 
 def _shipped_access_unit_texts() -> dict[str, str]:
     """Read every shipped ``*.service`` under ``deploy/native/`` plus the Caddy drop-in."""
@@ -559,7 +580,13 @@ def _assert_unit_access_table(units: Mapping[str, str]) -> None:
         spec = _UNIT_ACCESS_TABLE[unit_name]
         parsed = _parse_unit_text(units[unit_name])
 
-        rw_tokens = _tokens(parsed, "Service", "ReadWritePaths")
+        for forbidden_key in _FORBIDDEN_ACCESS_WIDENING_KEYS:
+            widening = _effective_tokens(parsed, "Service", forbidden_key)
+            assert not widening, (
+                f"{unit_name} must not widen access via {forbidden_key}=: {widening!r}"
+            )
+
+        rw_tokens = _effective_tokens(parsed, "Service", "ReadWritePaths")
         assert len(rw_tokens) == len(set(rw_tokens)), (
             f"{unit_name} has duplicate ReadWritePaths= tokens: {rw_tokens!r}"
         )
@@ -568,7 +595,7 @@ def _assert_unit_access_table(units: Mapping[str, str]) -> None:
             f"actual={sorted(rw_tokens)} vs expected={sorted(spec.read_write)}"
         )
 
-        inacc_tokens = _tokens(parsed, "Service", "InaccessiblePaths")
+        inacc_tokens = _effective_tokens(parsed, "Service", "InaccessiblePaths")
         assert len(inacc_tokens) == len(set(inacc_tokens)), (
             f"{unit_name} has duplicate InaccessiblePaths= tokens: {inacc_tokens!r}"
         )
