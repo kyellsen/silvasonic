@@ -2367,6 +2367,66 @@ class TestUnitAccessTable:
                 "remove_token:-/var/lib/silvasonic/config",
                 r"silvasonic-fleet-agent\.service InaccessiblePaths= mismatch",
             ),
+            (
+                "l1_recorder_resets_inaccessible",
+                "silvasonic-recorder@.service",
+                "append_service_end:InaccessiblePaths=",
+                r"silvasonic-recorder@\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "l1_fleet_agent_resets_inaccessible",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:InaccessiblePaths=",
+                r"silvasonic-fleet-agent\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "l1_recorder_resets_read_write",
+                "silvasonic-recorder@.service",
+                "append_service_end:ReadWritePaths=",
+                r"silvasonic-recorder@\.service ReadWritePaths= mismatch",
+            ),
+            (
+                "l1_fleet_agent_resets_read_write",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:ReadWritePaths=",
+                r"silvasonic-fleet-agent\.service ReadWritePaths= mismatch",
+            ),
+            (
+                "l1_recorder_adds_read_write_directories",
+                "silvasonic-recorder@.service",
+                "append_service_end:ReadWriteDirectories=/var/lib/silvasonic/database",
+                r"silvasonic-recorder@\.service.*ReadWriteDirectories",
+            ),
+            (
+                "l1_fleet_agent_adds_read_write_directories",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:ReadWriteDirectories=/var/lib/silvasonic/database",
+                r"silvasonic-fleet-agent\.service.*ReadWriteDirectories",
+            ),
+            (
+                "l1_recorder_adds_state_directory",
+                "silvasonic-recorder@.service",
+                "append_service_end:StateDirectory=silvasonic/database",
+                r"silvasonic-recorder@\.service.*StateDirectory",
+            ),
+            (
+                "l1_fleet_agent_adds_state_directory",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:StateDirectory=silvasonic/database",
+                r"silvasonic-fleet-agent\.service.*StateDirectory",
+            ),
+            (
+                "l1_recorder_adds_bind_paths",
+                "silvasonic-recorder@.service",
+                "append_service_end:BindPaths=/var/lib/silvasonic/database",
+                r"silvasonic-recorder@\.service.*BindPaths",
+            ),
+            (
+                "l1_fleet_agent_adds_bind_paths",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:BindPaths=/var/lib/silvasonic/database",
+                r"silvasonic-fleet-agent\.service.*BindPaths",
+            ),
         ],
     )
     def test_access_table_catches_seeded_unit_faults(
@@ -2390,6 +2450,15 @@ class TestUnitAccessTable:
             units[target_unit] = units[target_unit].replace(
                 "[Service]\n", f"[Service]\nReadWritePaths={extra}\n", 1
             )
+        elif mutation.startswith("append_service_end:"):
+            directive_line = mutation.split(":", 1)[1]
+            text = units[target_unit]
+            if "\n[Install]\n" in text:
+                units[target_unit] = text.replace(
+                    "\n[Install]\n", f"\n{directive_line}\n\n[Install]\n", 1
+                )
+            else:
+                units[target_unit] = text.rstrip("\n") + f"\n{directive_line}\n"
         elif mutation == "drop_rw":
             units[target_unit] = "\n".join(
                 line

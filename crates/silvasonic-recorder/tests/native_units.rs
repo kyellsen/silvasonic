@@ -671,6 +671,26 @@ InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper -/
                 "/var/lib/silvasonic/database",
             ),
         ),
+        (
+            "reset_inaccessible_paths",
+            format!("{valid_base}InaccessiblePaths=\n"),
+        ),
+        (
+            "reset_read_write_paths",
+            format!("{valid_base}ReadWritePaths=\n"),
+        ),
+        (
+            "read_write_directories_alias",
+            format!("{valid_base}ReadWriteDirectories=/var/lib/silvasonic/database\n"),
+        ),
+        (
+            "state_directory_bypass",
+            format!("{valid_base}StateDirectory=silvasonic/database\n"),
+        ),
+        (
+            "bind_paths_bypass",
+            format!("{valid_base}BindPaths=/var/lib/silvasonic/database\n"),
+        ),
     ];
 
     for (name, mutated) in seeded_cases {
