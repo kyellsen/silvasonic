@@ -307,9 +307,7 @@ def _scan_function_writes(
                             cur.update(src)
                             if len(cur) != before:
                                 changed = True
-            elif (isinstance(node, ast.AnnAssign) and node.value is not None) or isinstance(
-                node, ast.NamedExpr
-            ):
+            elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value is not None:
                 src = source_ids_of(node.value)
                 if src and isinstance(node.target, ast.Name):
                     cur = tainted_vars.setdefault(node.target.id, set())
