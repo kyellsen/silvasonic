@@ -1190,6 +1190,41 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         controllers = (cgroup / "cgroup.subtree_control").read_text(encoding="utf-8")
         assert controllers.split() == ["+cpu", "+memory", "+pids"]
 
+    def test_box_init_moves_an_early_exec_out_of_the_root_cgroup(self, tmp_path: Path) -> None:
+        """The harness's first exec waits for systemd: waiting for it to leave never ends."""
+        cgroup = tmp_path / "cgroup"
+        early_exec = "4242"
+        # A directory refuses the write, as the kernel does while a process sits in the root.
+        (cgroup / "cgroup.subtree_control").mkdir(parents=True)
+        (cgroup / "cgroup.controllers").write_text("cpu memory pids\n", encoding="utf-8")
+        (cgroup / "cgroup.procs").write_text(f"{early_exec}\n", encoding="utf-8")
+        tools = {
+            "mount": "",
+            "init": "",
+            "sleep": f'[ "$(cat {cgroup}/init.scope/cgroup.procs)" != {early_exec} ] || '
+            f"rmdir {cgroup}/cgroup.subtree_control",
+        }
+        for name, body in tools.items():
+            tool = tmp_path / name
+            tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            tool.chmod(0o755)
+
+        proc = subprocess.run(
+            ["sh", str(ASSETS_DIR / "box_init.sh")],
+            env={
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "BOX_CGROUP_ROOT": str(cgroup),
+                "BOX_INIT": str(tmp_path / "init"),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert proc.returncode == 0, proc.stderr
+        controllers = (cgroup / "cgroup.subtree_control").read_text(encoding="utf-8")
+        assert controllers.split() == ["+cpu", "+memory", "+pids"]
+
     def test_kill_hook_refills_missing_files_only(self, tmp_path: Path) -> None:
         kept, missing = tmp_path / "kept", tmp_path / "missing"
         kept.write_text("real", encoding="utf-8")

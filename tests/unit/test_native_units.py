@@ -19,6 +19,8 @@ import shutil
 import subprocess
 import sys
 from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -42,6 +44,7 @@ _TMPFILES_CONF = _NATIVE_DIR / "tmpfiles" / "silvasonic.conf"
 _INSTALL_PY = _NATIVE_DIR / "install.py"
 _BUILD_RELEASE_PY = _ROOT / "scripts" / "build_release.py"
 _PROTOTYPE_HELPER_UNIT = _ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
+_WIFI_WATCHDOG_UNIT = _ROOT / "deploy" / "wifi-watchdog" / "silvasonic-wifi-watchdog.service"
 _API_APP_PY = _ROOT / "services" / "api" / "src" / "silvasonic" / "api" / "app.py"
 _ADR_0042 = _ROOT / "docs" / "adr" / "0042-native-units-rust-first.md"
 
@@ -275,6 +278,17 @@ def _tokens(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> li
     return result
 
 
+def _effective_tokens(unit: dict[str, dict[str, list[str]]], section: str, key: str) -> list[str]:
+    """Resolve space-separated systemd list directives honoring empty reset lines."""
+    result: list[str] = []
+    for entry in unit[section].get(key, []):
+        if not entry.strip():
+            result.clear()
+        else:
+            result.extend(entry.split())
+    return result
+
+
 def _mib(raw: str) -> int:
     """Convert a systemd memory value (e.g. ``256M``, ``1G``) to MiB."""
     match = re.fullmatch(r"(\d+)([MG])", raw)
@@ -384,6 +398,215 @@ def _adr_0042_var_lib_rw_paths() -> dict[str, set[str]]:
         paths = set(re.findall(r"`(/var/lib/silvasonic(?:/[A-Za-z0-9._-]+)*)`", rw_part))
         rw_by_unit[unit_name] = paths
     return rw_by_unit
+
+
+def _adr_0042_all_rw_paths() -> dict[str, frozenset[str]]:
+    """Parse ADR-0042 §2.10 for every unit's full RW path set (``/var/lib``, ``/run``, ...)."""
+    text = _ADR_0042.read_text(encoding="utf-8")
+    section_start = text.index("### 2.10 Unit Layout Table")
+    section_text = text[section_start:]
+    table_end = section_text.index("\n**4 GB Pi 5 steady-state memory sum")
+    table_lines = [
+        line for line in section_text[:table_end].splitlines() if line.startswith("| **`")
+    ]
+    rw_by_unit: dict[str, frozenset[str]] = {}
+    for line in table_lines:
+        cols = [col.strip() for col in line.strip("|").split("|")]
+        unit_match = re.search(r"`([^`]+)`", cols[0])
+        assert unit_match is not None, f"Could not parse unit name from ADR-0042 row: {line}"
+        unit_name = unit_match.group(1)
+        if unit_name == "silvasonic-recorder@<instance-id>.service":
+            unit_name = "silvasonic-recorder@.service"
+        elif unit_name == "caddy.service":
+            unit_name = "caddy.service.d/silvasonic.conf"
+        reads_writes = cols[4]
+        if "**RW:**" not in reads_writes:
+            rw_by_unit[unit_name] = frozenset()
+            continue
+        rw_part = reads_writes.split("**RW:**", 1)[1]
+        if "**Dev:**" in rw_part:
+            rw_part = rw_part.split("**Dev:**", 1)[0]
+        paths = frozenset(re.findall(r"`(/[A-Za-z0-9._/-]+)`", rw_part))
+        rw_by_unit[unit_name] = paths
+    return rw_by_unit
+
+
+@dataclass(frozen=True)
+class _UnitAccessSpec:
+    """Exact ``ReadWritePaths=`` and ``InaccessiblePaths=`` contract for one shipped unit."""
+
+    read_write: frozenset[str]
+    inaccessible: frozenset[str]
+
+
+_NETWORK_HELPER_SOCKET_DIR = "/run/silvasonic-network-helper"
+_HIDDEN_HELPER_SOCKET = f"-{_NETWORK_HELPER_SOCKET_DIR}"
+_HIDDEN_DATABASE = "-/var/lib/silvasonic/database"
+_DBUS_SOCKET = "/run/dbus/system_bus_socket"
+
+# Single source of truth for "who may reach what" (R1, R3, R4, R5) across every
+# *.service under deploy/native/systemd and deploy/native/stage2/systemd plus the
+# shipped non-root Caddy drop-in.
+_UNIT_ACCESS_TABLE: dict[str, _UnitAccessSpec] = {
+    "silvasonic-recorder@.service": _UnitAccessSpec(
+        read_write=frozenset({"/run/silvasonic", "/var/lib/silvasonic/recorder"}),
+        inaccessible=frozenset({_DBUS_SOCKET, _HIDDEN_HELPER_SOCKET, _HIDDEN_DATABASE}),
+    ),
+    "silvasonic-memory-class.service": _UnitAccessSpec(
+        read_write=frozenset(),
+        inaccessible=frozenset({_HIDDEN_HELPER_SOCKET, _HIDDEN_DATABASE}),
+    ),
+    "silvasonic-database-recover.service": _UnitAccessSpec(
+        read_write=frozenset({"/var/lib/silvasonic/database"}),
+        inaccessible=frozenset({_DBUS_SOCKET, _HIDDEN_HELPER_SOCKET}),
+    ),
+    "silvasonic-database-migrate.service": _UnitAccessSpec(
+        read_write=frozenset({"/var/lib/silvasonic/database"}),
+        inaccessible=frozenset({_DBUS_SOCKET, _HIDDEN_HELPER_SOCKET}),
+    ),
+    "silvasonic-controller.service": _UnitAccessSpec(
+        read_write=frozenset(
+            {
+                "/var/lib/silvasonic/database",
+                "/var/lib/silvasonic/config",
+                "/var/lib/silvasonic/controller",
+                "/var/lib/silvasonic/recorder",
+                "/run/silvasonic/controller",
+            }
+        ),
+        inaccessible=frozenset({_DBUS_SOCKET, _HIDDEN_HELPER_SOCKET}),
+    ),
+    "silvasonic-processor.service": _UnitAccessSpec(
+        read_write=frozenset(
+            {
+                "/var/lib/silvasonic/database",
+                "/var/lib/silvasonic/recorder",
+                "/var/lib/silvasonic/processor",
+                "/var/lib/silvasonic/birdnet",
+                "/var/lib/silvasonic/bats",
+                "/run/silvasonic/processor",
+            }
+        ),
+        inaccessible=frozenset({_DBUS_SOCKET, _HIDDEN_HELPER_SOCKET}),
+    ),
+    "silvasonic-api.service": _UnitAccessSpec(
+        read_write=frozenset({"/var/lib/silvasonic/database", "/run/silvasonic/api"}),
+        inaccessible=frozenset({_DBUS_SOCKET}),
+    ),
+    "silvasonic-birdnet.service": _UnitAccessSpec(
+        read_write=frozenset(
+            {
+                "/var/lib/silvasonic/database",
+                "/var/lib/silvasonic/birdnet",
+                "/run/silvasonic/birdnet",
+            }
+        ),
+        inaccessible=frozenset({_DBUS_SOCKET, _HIDDEN_HELPER_SOCKET}),
+    ),
+    "silvasonic-bats.service": _UnitAccessSpec(
+        read_write=frozenset(
+            {
+                "/var/lib/silvasonic/database",
+                "/var/lib/silvasonic/bats",
+                "/run/silvasonic/bats",
+            }
+        ),
+        inaccessible=frozenset({_DBUS_SOCKET, _HIDDEN_HELPER_SOCKET}),
+    ),
+    "silvasonic-fleet-agent.service": _UnitAccessSpec(
+        read_write=frozenset({"/run/silvasonic/fleet-agent"}),
+        inaccessible=frozenset(
+            {
+                _DBUS_SOCKET,
+                _HIDDEN_HELPER_SOCKET,
+                _HIDDEN_DATABASE,
+                "-/var/lib/silvasonic/recorder",
+                "-/var/lib/silvasonic/birdnet",
+                "-/var/lib/silvasonic/bats",
+                "-/var/lib/silvasonic/config",
+            }
+        ),
+    ),
+    "silvasonic-network-helper.service": _UnitAccessSpec(
+        read_write=frozenset(
+            {
+                "/var/lib/silvasonic/network-helper",
+                "/run/silvasonic-network-helper",
+            }
+        ),
+        inaccessible=frozenset({_HIDDEN_DATABASE}),
+    ),
+    "caddy.service.d/silvasonic.conf": _UnitAccessSpec(
+        read_write=frozenset({"/var/lib/caddy"}),
+        inaccessible=frozenset({_DBUS_SOCKET, _HIDDEN_HELPER_SOCKET, _HIDDEN_DATABASE}),
+    ),
+}
+
+_WHOLE_ROOTS_NEVER_HIDDEN: frozenset[str] = frozenset(
+    {"/run", "/etc/silvasonic", "/var/lib/silvasonic"}
+)
+
+_FORBIDDEN_ACCESS_WIDENING_KEYS: tuple[str, ...] = (
+    "ReadWriteDirectories",
+    "StateDirectory",
+    "BindPaths",
+    "BindReadOnlyPaths",
+    "ConfigurationDirectory",
+    "CacheDirectory",
+    "LogsDirectory",
+)
+
+
+def _shipped_access_unit_texts() -> dict[str, str]:
+    """Read every shipped ``*.service`` under ``deploy/native/`` plus the Caddy drop-in."""
+    units: dict[str, str] = {
+        path.name: path.read_text(encoding="utf-8") for path in _discovered_service_units()
+    }
+    units["caddy.service.d/silvasonic.conf"] = _CADDY_DROPIN.read_text(encoding="utf-8")
+    return units
+
+
+def _assert_unit_access_table(units: Mapping[str, str]) -> None:
+    """Enforce the exact ``_UNIT_ACCESS_TABLE`` over ``units`` (R1, R3, R4, R5)."""
+    expected_names = set(_UNIT_ACCESS_TABLE)
+    actual_names = set(units)
+    assert actual_names == expected_names, (
+        "Unit set mismatch against _UNIT_ACCESS_TABLE: "
+        f"unlisted={sorted(actual_names - expected_names)}, "
+        f"missing={sorted(expected_names - actual_names)}"
+    )
+
+    for unit_name in sorted(expected_names):
+        spec = _UNIT_ACCESS_TABLE[unit_name]
+        parsed = _parse_unit_text(units[unit_name])
+
+        for forbidden_key in _FORBIDDEN_ACCESS_WIDENING_KEYS:
+            widening = _effective_tokens(parsed, "Service", forbidden_key)
+            assert not widening, (
+                f"{unit_name} must not widen access via {forbidden_key}=: {widening!r}"
+            )
+
+        rw_tokens = _effective_tokens(parsed, "Service", "ReadWritePaths")
+        assert len(rw_tokens) == len(set(rw_tokens)), (
+            f"{unit_name} has duplicate ReadWritePaths= tokens: {rw_tokens!r}"
+        )
+        assert frozenset(rw_tokens) == spec.read_write, (
+            f"{unit_name} ReadWritePaths= mismatch: "
+            f"actual={sorted(rw_tokens)} vs expected={sorted(spec.read_write)}"
+        )
+
+        inacc_tokens = _effective_tokens(parsed, "Service", "InaccessiblePaths")
+        assert len(inacc_tokens) == len(set(inacc_tokens)), (
+            f"{unit_name} has duplicate InaccessiblePaths= tokens: {inacc_tokens!r}"
+        )
+        hidden_whole_roots = {tok.lstrip("-") for tok in inacc_tokens} & _WHOLE_ROOTS_NEVER_HIDDEN
+        assert not hidden_whole_roots, (
+            f"{unit_name} must never hide whole roots {sorted(hidden_whole_roots)}"
+        )
+        assert frozenset(inacc_tokens) == spec.inaccessible, (
+            f"{unit_name} InaccessiblePaths= mismatch: "
+            f"actual={sorted(inacc_tokens)} vs expected={sorted(spec.inaccessible)}"
+        )
 
 
 @pytest.mark.unit
@@ -2014,6 +2237,277 @@ class TestTmpfilesJournaldAndReadWritePathsParity:
 
 
 @pytest.mark.unit
+class TestUnitAccessTable:
+    """R1, R3, R4, R5: one exact 'who may reach what' table with ADR-0042 parity and seed proofs."""
+
+    def test_access_table_invariants_adr_0042_parity_and_wifi_watchdog_exemption(self) -> None:
+        # R3: every unit except API and network helper hides -/run/silvasonic-network-helper.
+        helper_reachers = {"silvasonic-api.service", "silvasonic-network-helper.service"}
+        for unit_name, spec in _UNIT_ACCESS_TABLE.items():
+            if unit_name in helper_reachers:
+                assert _HIDDEN_HELPER_SOCKET not in spec.inaccessible
+                assert _NETWORK_HELPER_SOCKET_DIR not in spec.inaccessible
+            else:
+                assert _HIDDEN_HELPER_SOCKET in spec.inaccessible, (
+                    f"R3: {unit_name} must hide {_HIDDEN_HELPER_SOCKET}"
+                )
+
+            # Every hidden Silvasonic runtime/data path in InaccessiblePaths= needs leading '-'.
+            for token in spec.inaccessible:
+                if token != _DBUS_SOCKET:
+                    assert token.startswith("-/"), (
+                        f"R3/R4: {unit_name} hidden path {token!r} must carry leading '-'"
+                    )
+
+        # R4: DB-free units hide -/var/lib/silvasonic/database; fleet-agent hides data subdirs too.
+        for db_free in (
+            "silvasonic-recorder@.service",
+            "silvasonic-fleet-agent.service",
+            "silvasonic-network-helper.service",
+            "silvasonic-memory-class.service",
+            "caddy.service.d/silvasonic.conf",
+        ):
+            assert _HIDDEN_DATABASE in _UNIT_ACCESS_TABLE[db_free].inaccessible
+
+        assert {
+            "-/var/lib/silvasonic/database",
+            "-/var/lib/silvasonic/recorder",
+            "-/var/lib/silvasonic/birdnet",
+            "-/var/lib/silvasonic/bats",
+            "-/var/lib/silvasonic/config",
+        } <= _UNIT_ACCESS_TABLE["silvasonic-fleet-agent.service"].inaccessible
+
+        # R1: every unit's full ReadWritePaths= (incl. recorder and /run) matches ADR-0042 §2.10.
+        adr_rw = _adr_0042_all_rw_paths()
+        for unit_name, spec in _UNIT_ACCESS_TABLE.items():
+            assert unit_name in adr_rw, f"R1: {unit_name} missing from ADR-0042 §2.10 table"
+            assert spec.read_write == adr_rw[unit_name], (
+                f"R1: {unit_name} ReadWritePaths mismatch against ADR-0042 §2.10: "
+                f"table={sorted(spec.read_write)} vs ADR-0042={sorted(adr_rw[unit_name])}"
+            )
+
+        # R3: shipped Wi-Fi watchdog runs as root for a reason (invokes nmcli over system D-Bus);
+        # if it ever stops running as root, it must hide -/run/silvasonic-network-helper too.
+        watchdog = _parse_unit(_WIFI_WATCHDOG_UNIT)
+        if watchdog["Service"].get("User") != ["root"]:
+            assert _HIDDEN_HELPER_SOCKET in _tokens(watchdog, "Service", "InaccessiblePaths")
+
+    def test_all_shipped_units_match_access_table(self) -> None:
+        _assert_unit_access_table(_shipped_access_unit_texts())
+
+    @pytest.mark.parametrize(
+        ("seed_name", "target_unit", "mutation", "expected_match"),
+        [
+            (
+                "unlisted_unit",
+                "silvasonic-extra.service",
+                "add_unit",
+                r"unlisted=.*silvasonic-extra",
+            ),
+            (
+                "r1_recorder_adds_database_rw",
+                "silvasonic-recorder@.service",
+                "append_rw:/var/lib/silvasonic/database",
+                r"silvasonic-recorder@\.service ReadWritePaths= mismatch",
+            ),
+            (
+                "r1_birdnet_adds_controller_run_rw",
+                "silvasonic-birdnet.service",
+                "append_rw:/run/silvasonic/controller",
+                r"silvasonic-birdnet\.service ReadWritePaths= mismatch",
+            ),
+            (
+                "r1_api_adds_etc_rw",
+                "silvasonic-api.service",
+                "append_rw:/etc/silvasonic",
+                r"silvasonic-api\.service ReadWritePaths= mismatch",
+            ),
+            (
+                "r1_api_loses_rw_line",
+                "silvasonic-api.service",
+                "drop_rw",
+                r"silvasonic-api\.service ReadWritePaths= mismatch",
+            ),
+            (
+                "r3_bats_loses_helper_hide",
+                "silvasonic-bats.service",
+                "remove_token:-/run/silvasonic-network-helper",
+                r"silvasonic-bats\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r3_caddy_loses_helper_hide",
+                "caddy.service.d/silvasonic.conf",
+                "remove_token:-/run/silvasonic-network-helper",
+                r"caddy\.service\.d/silvasonic\.conf InaccessiblePaths= mismatch",
+            ),
+            (
+                "r3_recorder_drops_leading_dash_on_helper",
+                "silvasonic-recorder@.service",
+                "replace:-/run/silvasonic-network-helper:/run/silvasonic-network-helper",
+                r"silvasonic-recorder@\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r4_recorder_loses_database_hide",
+                "silvasonic-recorder@.service",
+                "remove_token:-/var/lib/silvasonic/database",
+                r"silvasonic-recorder@\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r4_recorder_drops_leading_dash_on_database",
+                "silvasonic-recorder@.service",
+                "replace:-/var/lib/silvasonic/database:/var/lib/silvasonic/database",
+                r"silvasonic-recorder@\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r4_network_helper_loses_database_hide",
+                "silvasonic-network-helper.service",
+                "remove_token:-/var/lib/silvasonic/database",
+                r"silvasonic-network-helper\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r4_fleet_agent_loses_database_hide",
+                "silvasonic-fleet-agent.service",
+                "remove_token:-/var/lib/silvasonic/database",
+                r"silvasonic-fleet-agent\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r4_fleet_agent_loses_recorder_hide",
+                "silvasonic-fleet-agent.service",
+                "remove_token:-/var/lib/silvasonic/recorder",
+                r"silvasonic-fleet-agent\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r4_fleet_agent_loses_birdnet_hide",
+                "silvasonic-fleet-agent.service",
+                "remove_token:-/var/lib/silvasonic/birdnet",
+                r"silvasonic-fleet-agent\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r4_fleet_agent_loses_bats_hide",
+                "silvasonic-fleet-agent.service",
+                "remove_token:-/var/lib/silvasonic/bats",
+                r"silvasonic-fleet-agent\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "r4_fleet_agent_loses_config_hide",
+                "silvasonic-fleet-agent.service",
+                "remove_token:-/var/lib/silvasonic/config",
+                r"silvasonic-fleet-agent\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "l1_recorder_resets_inaccessible",
+                "silvasonic-recorder@.service",
+                "append_service_end:InaccessiblePaths=",
+                r"silvasonic-recorder@\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "l1_fleet_agent_resets_inaccessible",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:InaccessiblePaths=",
+                r"silvasonic-fleet-agent\.service InaccessiblePaths= mismatch",
+            ),
+            (
+                "l1_recorder_resets_read_write",
+                "silvasonic-recorder@.service",
+                "append_service_end:ReadWritePaths=",
+                r"silvasonic-recorder@\.service ReadWritePaths= mismatch",
+            ),
+            (
+                "l1_fleet_agent_resets_read_write",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:ReadWritePaths=",
+                r"silvasonic-fleet-agent\.service ReadWritePaths= mismatch",
+            ),
+            (
+                "l1_recorder_adds_read_write_directories",
+                "silvasonic-recorder@.service",
+                "append_service_end:ReadWriteDirectories=/var/lib/silvasonic/database",
+                r"silvasonic-recorder@\.service.*ReadWriteDirectories",
+            ),
+            (
+                "l1_fleet_agent_adds_read_write_directories",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:ReadWriteDirectories=/var/lib/silvasonic/database",
+                r"silvasonic-fleet-agent\.service.*ReadWriteDirectories",
+            ),
+            (
+                "l1_recorder_adds_state_directory",
+                "silvasonic-recorder@.service",
+                "append_service_end:StateDirectory=silvasonic/database",
+                r"silvasonic-recorder@\.service.*StateDirectory",
+            ),
+            (
+                "l1_fleet_agent_adds_state_directory",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:StateDirectory=silvasonic/database",
+                r"silvasonic-fleet-agent\.service.*StateDirectory",
+            ),
+            (
+                "l1_recorder_adds_bind_paths",
+                "silvasonic-recorder@.service",
+                "append_service_end:BindPaths=/var/lib/silvasonic/database",
+                r"silvasonic-recorder@\.service.*BindPaths",
+            ),
+            (
+                "l1_fleet_agent_adds_bind_paths",
+                "silvasonic-fleet-agent.service",
+                "append_service_end:BindPaths=/var/lib/silvasonic/database",
+                r"silvasonic-fleet-agent\.service.*BindPaths",
+            ),
+        ],
+    )
+    def test_access_table_catches_seeded_unit_faults(
+        self,
+        seed_name: str,
+        target_unit: str,
+        mutation: str,
+        expected_match: str,
+    ) -> None:
+        """R5: prove each rule catches a seeded unit text (new unit, extra path, dropped line)."""
+        _ = seed_name
+        units = _shipped_access_unit_texts()
+        # Baseline must pass before applying the seeded fault so the failure is caused by the seed.
+        _assert_unit_access_table(units)
+
+        if mutation == "add_unit":
+            units[target_unit] = "[Service]\nProtectSystem=strict\n"
+        elif mutation.startswith("append_rw:"):
+            extra = mutation.split(":", 1)[1]
+            assert "[Service]\n" in units[target_unit]
+            units[target_unit] = units[target_unit].replace(
+                "[Service]\n", f"[Service]\nReadWritePaths={extra}\n", 1
+            )
+        elif mutation.startswith("append_service_end:"):
+            directive_line = mutation.split(":", 1)[1]
+            text = units[target_unit]
+            if "\n[Install]\n" in text:
+                units[target_unit] = text.replace(
+                    "\n[Install]\n", f"\n{directive_line}\n\n[Install]\n", 1
+                )
+            else:
+                units[target_unit] = text.rstrip("\n") + f"\n{directive_line}\n"
+        elif mutation == "drop_rw":
+            units[target_unit] = "\n".join(
+                line
+                for line in units[target_unit].splitlines()
+                if not line.strip().startswith("ReadWritePaths=")
+            )
+        elif mutation.startswith("remove_token:"):
+            token = mutation.split(":", 1)[1]
+            assert token in units[target_unit], f"Expected {token!r} in {target_unit}"
+            units[target_unit] = units[target_unit].replace(token, "")
+        elif mutation.startswith("replace:"):
+            _, old, new = mutation.split(":", 2)
+            assert old in units[target_unit], f"Expected {old!r} in {target_unit}"
+            units[target_unit] = units[target_unit].replace(old, new, 1)
+        else:
+            raise AssertionError(f"Unknown mutation {mutation!r}")
+
+        with pytest.raises(AssertionError, match=expected_match):
+            _assert_unit_access_table(units)
+
+
+@pytest.mark.unit
 class TestAdr0056P3SysusersTmpfilesMountsAndRecorderChain:
     """ADR-0056 P3 (R1, R2, R3, R6): sysusers.d, tmpfiles.d, RequiresMountsFor, and chain."""
 
@@ -2582,7 +3076,7 @@ class TestAdr0056P6bMemoryClassAtBoot:
         assert not (_NATIVE_DIR / "ram_dropin.py").exists(), (
             "deploy/native/ram_dropin.py must be removed"
         )
-        for search_dir in ("deploy", "scripts", "packages", "services"):
+        for search_dir in ("deploy", "scripts", "packages", "services", "central"):
             base = _ROOT / search_dir
             if not base.is_dir():
                 continue

@@ -45,7 +45,11 @@ ROOT = Path(__file__).resolve().parents[2]
 #: Where production code lives; the test utilities are not production.
 SOURCE_ROOTS = sorted(
     path
-    for pattern in ("packages/*/src/silvasonic", "services/*/src/silvasonic")
+    for pattern in (
+        "packages/*/src/silvasonic",
+        "services/*/src/silvasonic",
+        "central/*/src/silvasonic",
+    )
     for path in ROOT.glob(pattern)
     if path.parts[-3] != "test-utils"
 )

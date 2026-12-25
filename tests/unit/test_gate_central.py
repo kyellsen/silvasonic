@@ -1,0 +1,613 @@
+"""Gate rule G7: central applications run in containers, stations run none (ADR-0058 §2.1).
+
+Enforces the four structural boundaries of ADR-0058 §2.1:
+
+a. Every application in ``central/<name>/`` ships a ``Containerfile``, a
+   Quadlet unit ``deploy/<name>/*.container`` whose image is built from that
+   ``Containerfile``, and no systemd ``*.service`` unit in the repository
+   starts it.
+b. No unit, installer, or image input of a station starts or requires a
+   container engine (``deploy/native/**``, ``deploy/slot/**``,
+   ``deploy/image/**``, ``deploy/wifi-watchdog/**``,
+   ``deploy/network-helper/**``). Conversion code that recognises or removes
+   the legacy container stand of a migrated station is listed explicitly in
+   :data:`STATION_CONVERSION_ENGINE_ALLOWLIST`, which may only shrink.
+c. The packages ``scripts/build_venv.py`` excludes from a station release
+   contain every Python distribution under ``central/``, derived dynamically
+   from the ``central/`` directory rather than kept by hand.
+d. ``services/`` holds no central application: every folder with a Python
+   package there is either in a station release (``STATION_PACKAGES``) or in
+   :data:`SERVICES_NOT_IN_STATION_RELEASE` with its reason (today: ``weather``).
+"""
+
+from __future__ import annotations
+
+import io
+import re
+import sys
+import tokenize
+import tomllib
+from collections.abc import Collection, Mapping
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+_SCRIPTS = ROOT / "scripts"
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+
+import build_venv  # noqa: E402
+
+#: Station deployment trees that must not start or require a container engine.
+STATION_DEPLOY_DIRS: tuple[str, ...] = (
+    "deploy/native",
+    "deploy/slot",
+    "deploy/image",
+    "deploy/wifi-watchdog",
+    "deploy/network-helper",
+)
+
+#: Files in :data:`STATION_DEPLOY_DIRS` permitted to reference Podman strictly
+#: to recognise or remove the legacy Stage 1 container stand on a converted
+#: station.  Every entry must still match the scanner (ratchet: may only shrink).
+STATION_CONVERSION_ENGINE_ALLOWLIST: dict[str, str] = {
+    "deploy/native/install.py": (
+        "recognises residual Stage 1 Podman runtime directories and the "
+        "--legacy-containers-stopped attestation during conversion; never starts a container"
+    ),
+    "deploy/native/migrate_station.py": (
+        "stops and removes legacy Stage 1 Podman containers when converting a station "
+        "to native units and checks Stage 1 images on rollback"
+    ),
+}
+
+#: Folders under ``services/`` with a ``pyproject.toml`` that are not yet part
+#: of ``build_venv.STATION_PACKAGES``, each with its reason.  May only shrink as
+#: planned station services join the release.
+SERVICES_NOT_IN_STATION_RELEASE: dict[str, str] = {
+    "weather": (
+        "planned station environmental fetcher; joins STATION_PACKAGES with the "
+        "package that ships its fetch job (ADR-0053)"
+    ),
+}
+
+_CONTAINER_ENGINE_RE = re.compile(
+    r"(?:\b(?:podman(?:-compose)?|docker(?:-compose)?|containerd|buildah|crun|runc|conmon|quadlet)\b"
+    r"|docker\.io/)",
+    re.IGNORECASE,
+)
+_SKIPPED_DIR_NAMES = frozenset({"__pycache__", ".venv", ".tmp", "node_modules"})
+_SKIPPED_SUFFIXES = frozenset({".md", ".gpg", ".pem"})
+_SERVICE_EXEC_KEYS = frozenset({"ExecStart", "ExecStartPre", "ExecStartPost", "ExecReload"})
+
+
+def _app_dirs(parent: Path) -> list[Path]:
+    if not parent.is_dir():
+        return []
+    return sorted(
+        entry
+        for entry in parent.iterdir()
+        if (
+            entry.is_dir()
+            and not entry.name.startswith(".")
+            and entry.name not in _SKIPPED_DIR_NAMES
+        )
+    )
+
+
+def _normalize_image_repo(image_ref: str) -> str:
+    """Return the lowercased image repository basename without registry, namespace, or tag."""
+    without_digest = image_ref.strip().split("@", 1)[0]
+    last_segment = without_digest.rsplit("/", 1)[-1]
+    repo_name = last_segment.split(":", 1)[0]
+    return repo_name.lower()
+
+
+def _quadlet_images(quadlet_path: Path) -> list[str]:
+    """Return all ``Image=`` values in the ``[Container]`` section of a Quadlet file."""
+    images: list[str] = []
+    in_container = False
+    for raw_line in quadlet_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_container = line == "[Container]"
+            continue
+        if in_container and "=" in line:
+            key, value = line.split("=", 1)
+            if key.strip() == "Image" and value.strip():
+                images.append(value.strip())
+    return images
+
+
+def _canonical_app_token(value: str) -> str:
+    return re.sub(r"[-_]+", "-", value.strip().lower())
+
+
+def _build_sources_for_app(root: Path, app_name: str) -> list[Path]:
+    """Candidate build files that may link ``central/<app>/Containerfile`` to an image name."""
+    candidates: list[Path] = []
+    build_py = root / "scripts" / "build.py"
+    if build_py.is_file():
+        candidates.append(build_py)
+    workflows_dir = root / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        candidates.extend(sorted(workflows_dir.glob("*.yml")))
+        candidates.extend(sorted(workflows_dir.glob("*.yaml")))
+    deploy_compose = root / "deploy" / app_name / "compose.yml"
+    if deploy_compose.is_file():
+        candidates.append(deploy_compose)
+    return candidates
+
+
+def _image_is_built_from_containerfile(root: Path, app_name: str, image_ref: str) -> bool:
+    """Return True when ``image_ref`` belongs to ``app_name`` and builds its Containerfile."""
+    expected_repo = _canonical_app_token(f"silvasonic-{app_name}")
+    actual_repo = _canonical_app_token(_normalize_image_repo(image_ref))
+    if actual_repo != expected_repo:
+        return False
+
+    containerfile_rel = f"central/{app_name}/Containerfile"
+    image_repo_variants = {
+        _normalize_image_repo(image_ref),
+        f"silvasonic-{app_name}",
+        f"silvasonic_{app_name}",
+    }
+    for source in _build_sources_for_app(root, app_name):
+        text = source.read_text(encoding="utf-8")
+        if containerfile_rel not in text:
+            continue
+        if image_ref in text or any(variant in text for variant in image_repo_variants):
+            return True
+    return False
+
+
+def _central_app_identifiers(app_dir: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(unit_names, python_modules, console_scripts)`` for one central app."""
+    name = app_dir.name
+    unit_names = {
+        f"silvasonic-{name}.service",
+        f"silvasonic-{name}@.service",
+        f"{name}.service",
+        f"{name}@.service",
+    }
+    python_modules: set[str] = {f"silvasonic.{name.replace('-', '_')}"}
+    console_scripts: set[str] = {f"silvasonic-{name}"}
+
+    src_pkg_root = app_dir / "src" / "silvasonic"
+    if src_pkg_root.is_dir():
+        for child in src_pkg_root.iterdir():
+            if child.is_dir() and not child.name.startswith(".") and child.name != "__pycache__":
+                python_modules.add(f"silvasonic.{child.name}")
+
+    pyproject = app_dir / "pyproject.toml"
+    if pyproject.is_file():
+        with pyproject.open("rb") as handle:
+            data = tomllib.load(handle)
+        project = data.get("project", {})
+        dist_name = project.get("name")
+        if isinstance(dist_name, str) and dist_name.strip():
+            console_scripts.add(dist_name.strip())
+            unit_names.add(f"{dist_name.strip()}.service")
+            unit_names.add(f"{dist_name.strip()}@.service")
+        scripts = project.get("scripts", {})
+        if isinstance(scripts, dict):
+            console_scripts.update(str(script) for script in scripts)
+
+    return unit_names, python_modules, console_scripts
+
+
+def _service_starts_app(
+    service_path: Path,
+    unit_names: set[str],
+    python_modules: set[str],
+    console_scripts: set[str],
+) -> bool:
+    """Return True if systemd ``*.service`` file ``service_path`` starts this central app."""
+    if service_path.name in unit_names:
+        return True
+
+    text = service_path.read_text(encoding="utf-8")
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")) or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() not in _SERVICE_EXEC_KEYS:
+            continue
+        for module in python_modules:
+            if re.search(rf"(?<![A-Za-z0-9_.]){re.escape(module)}(?![A-Za-z0-9_])", value):
+                return True
+        for script in console_scripts:
+            if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(script)}(?![A-Za-z0-9_-])", value):
+                return True
+    return False
+
+
+def central_container_violations(root: Path) -> list[str]:
+    """Check ADR-0058 §2.1 rule (a) over ``root`` and return human-readable violations."""
+    violations: list[str] = []
+    central_root = root / "central"
+    apps = _app_dirs(central_root)
+    if not apps:
+        return ["central/ contains no central applications"]
+
+    all_services = sorted(
+        path
+        for path in root.rglob("*.service")
+        if path.is_file() and not _SKIPPED_DIR_NAMES.intersection(path.relative_to(root).parts)
+    )
+
+    for app_dir in apps:
+        app_name = app_dir.name
+        containerfile = app_dir / "Containerfile"
+        if not containerfile.is_file():
+            violations.append(f"central/{app_name}: missing Containerfile")
+
+        deploy_dir = root / "deploy" / app_name
+        quadlets = sorted(deploy_dir.glob("*.container")) if deploy_dir.is_dir() else []
+        if not quadlets:
+            violations.append(f"central/{app_name}: missing deploy/{app_name}/*.container Quadlet")
+        else:
+            matched_built_image = False
+            for quadlet in quadlets:
+                images = _quadlet_images(quadlet)
+                if not images:
+                    violations.append(
+                        f"{quadlet.relative_to(root).as_posix()}: missing [Container] Image="
+                    )
+                    continue
+                if any(_image_is_built_from_containerfile(root, app_name, img) for img in images):
+                    matched_built_image = True
+            if not matched_built_image:
+                violations.append(
+                    f"central/{app_name}: no deploy/{app_name}/*.container Image= is built from "
+                    f"central/{app_name}/Containerfile"
+                )
+
+        unit_names, python_modules, console_scripts = _central_app_identifiers(app_dir)
+        for service_path in all_services:
+            if _service_starts_app(service_path, unit_names, python_modules, console_scripts):
+                violations.append(
+                    f"{service_path.relative_to(root).as_posix()}: systemd .service starts "
+                    f"central application {app_name}"
+                )
+
+    return violations
+
+
+def _active_text(path: Path) -> str:
+    """Return executable/non-comment text of ``path`` for container-engine scanning."""
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix == ".py":
+        tokens: list[str] = []
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(raw).readline):
+                if tok.type in {
+                    tokenize.COMMENT,
+                    tokenize.NL,
+                    tokenize.NEWLINE,
+                    tokenize.ENCODING,
+                    tokenize.ENDMARKER,
+                }:
+                    continue
+                tokens.append(tok.string)
+        except tokenize.TokenError:
+            return raw
+        return " ".join(tokens)
+    if path.suffix in {".json", ".lock"}:
+        return raw
+    return "\n".join(
+        line
+        for line in raw.splitlines()
+        if line.strip() and not line.lstrip().startswith(("#", ";"))
+    )
+
+
+def station_container_engine_violations(
+    root: Path,
+    allowlist: Mapping[str, str] = STATION_CONVERSION_ENGINE_ALLOWLIST,
+) -> tuple[list[str], list[str]]:
+    """Check ADR-0058 §2.1 rule (b) over ``root``.
+
+    Returns ``(violations, stale_allowlist_entries)``.
+    """
+    violations: list[str] = []
+    matched_allowed: set[str] = set()
+
+    for rel_dir in STATION_DEPLOY_DIRS:
+        base = root / rel_dir
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or _SKIPPED_DIR_NAMES.intersection(path.relative_to(root).parts):
+                continue
+            rel = path.relative_to(root).as_posix()
+            if (
+                path.suffix == ".container"
+                or path.name == "Containerfile"
+                or path.name.startswith("Containerfile.")
+                or ("compose" in path.name.lower() and path.suffix in {".yml", ".yaml"})
+            ):
+                violations.append(f"{rel}: container definition in station deployment tree")
+                continue
+            if path.suffix in _SKIPPED_SUFFIXES:
+                continue
+
+            active = _active_text(path)
+            match = _CONTAINER_ENGINE_RE.search(active)
+            if match is None:
+                continue
+            if rel in allowlist:
+                matched_allowed.add(rel)
+            else:
+                violations.append(f"{rel}: references container engine {match.group(0)!r}")
+
+    stale = sorted(set(allowlist) - matched_allowed)
+    return violations, stale
+
+
+def central_distributions(root: Path) -> set[str]:
+    """Read every ``[project].name`` declared under ``root/central/*/pyproject.toml``."""
+    names: set[str] = set()
+    central_root = root / "central"
+    if not central_root.is_dir():
+        return names
+    for pyproject in sorted(central_root.glob("*/pyproject.toml")):
+        with pyproject.open("rb") as handle:
+            data = tomllib.load(handle)
+        name = data.get("project", {}).get("name")
+        if isinstance(name, str) and name.strip():
+            names.add(name.strip())
+    return names
+
+
+def central_exclusion_violations(
+    root: Path,
+    excluded: Collection[str],
+    station: Collection[str],
+) -> list[str]:
+    """Check ADR-0058 §2.1 rule (c): every ``central/`` distribution is excluded from stations."""
+    violations: list[str] = []
+    central_dists = central_distributions(root)
+    if not central_dists:
+        return ["central/ contains no Python distribution"]
+    excluded_set = set(excluded)
+    station_set = set(station)
+    for dist in sorted(central_dists):
+        if dist not in excluded_set:
+            violations.append(f"{dist}: central distribution missing from station exclusions")
+        if dist in station_set:
+            violations.append(f"{dist}: central distribution listed in STATION_PACKAGES")
+    return violations
+
+
+def services_central_violations(
+    root: Path,
+    station_packages: Collection[str],
+    allowed_non_station: Mapping[str, str] = SERVICES_NOT_IN_STATION_RELEASE,
+) -> tuple[list[str], list[str]]:
+    """Check ADR-0058 §2.1 rule (d): every Python package in ``services/`` is station or listed.
+
+    Returns ``(violations, stale_allowlist_entries)``.
+    """
+    violations: list[str] = []
+    station_set = set(station_packages)
+    used_exceptions: set[str] = set()
+
+    for svc_dir in _app_dirs(root / "services"):
+        pyproject = svc_dir / "pyproject.toml"
+        if not pyproject.is_file():
+            continue
+        with pyproject.open("rb") as handle:
+            data = tomllib.load(handle)
+        dist = data.get("project", {}).get("name")
+        if not isinstance(dist, str) or not dist.strip():
+            violations.append(f"services/{svc_dir.name}/pyproject.toml: missing [project].name")
+            continue
+        dist = dist.strip()
+        if dist in station_set:
+            continue
+        if svc_dir.name in allowed_non_station:
+            used_exceptions.add(svc_dir.name)
+        else:
+            violations.append(
+                f"services/{svc_dir.name} ({dist}): Python package not in STATION_PACKAGES "
+                "and not in SERVICES_NOT_IN_STATION_RELEASE"
+            )
+
+    stale = sorted(set(allowed_non_station) - used_exceptions)
+    return violations, stale
+
+
+def _write(root: Path, rel: str, content: str) -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _make_valid_central_tree(root: Path, app: str = "atlas") -> None:
+    """Create a minimal valid central application tree for seeded-violation tests."""
+    _write(root, f"central/{app}/Containerfile", "FROM python:3.14-slim-trixie\n")
+    _write(
+        root,
+        f"central/{app}/pyproject.toml",
+        f'[project]\nname = "silvasonic-{app}"\nversion = "0.1.0"\n',
+    )
+    _write(
+        root,
+        f"deploy/{app}/silvasonic-{app}.container",
+        f"[Container]\nImage=localhost/silvasonic_{app}:latest\n",
+    )
+    _write(
+        root,
+        f"deploy/{app}/compose.yml",
+        f"# podman build -t localhost/silvasonic_{app}:latest -f central/{app}/Containerfile .\n"
+        f"services:\n  {app}:\n    image: localhost/silvasonic_{app}:latest\n",
+    )
+
+
+@pytest.mark.unit
+class TestCentralApplicationsInRepo:
+    """ADR-0058 §2.1 holds on the real repository."""
+
+    def test_a_central_apps_ship_containerfile_quadlet_and_no_service_unit(self) -> None:
+        violations = central_container_violations(ROOT)
+        assert not violations, "\n".join(violations)
+
+    def test_b_station_deploy_trees_require_no_container_engine(self) -> None:
+        violations, stale = station_container_engine_violations(ROOT)
+        assert not violations, "\n".join(violations)
+        assert not stale, (
+            "STATION_CONVERSION_ENGINE_ALLOWLIST entries no longer reference a container engine; "
+            "strike them:\n" + "\n".join(stale)
+        )
+
+    def test_c_build_venv_excludes_every_central_distribution_from_folder(
+        self, tmp_path: Path
+    ) -> None:
+        violations = central_exclusion_violations(
+            ROOT,
+            excluded=build_venv.EXCLUDED_PACKAGES,
+            station=build_venv.STATION_PACKAGES,
+        )
+        assert not violations, "\n".join(violations)
+
+        # Derive dynamically: adding a new folder under central/ excludes it without editing code.
+        _write(
+            tmp_path,
+            "central/atlas/pyproject.toml",
+            '[project]\nname = "silvasonic-atlas"\nversion = "0.1.0"\n',
+        )
+        derived = build_venv.excluded_packages(tmp_path)
+        assert "silvasonic-atlas" in derived
+        assert "silvasonic-fleet" not in derived
+        assert build_venv.excluded_packages(ROOT) == build_venv.EXCLUDED_PACKAGES
+
+    def test_d_services_holds_no_central_application(self) -> None:
+        violations, stale = services_central_violations(
+            ROOT,
+            station_packages=build_venv.STATION_PACKAGES,
+        )
+        assert not violations, "\n".join(violations)
+        assert not stale, (
+            "SERVICES_NOT_IN_STATION_RELEASE entries no longer needed; strike them:\n"
+            + "\n".join(stale)
+        )
+
+
+@pytest.mark.unit
+class TestSeededViolations:
+    """Every rule in ADR-0058 §2.1 catches a seeded violation on a fabricated tree."""
+
+    def test_a_catches_missing_containerfile(self, tmp_path: Path) -> None:
+        _make_valid_central_tree(tmp_path)
+        assert central_container_violations(tmp_path) == []
+
+        (tmp_path / "central/atlas/Containerfile").unlink()
+        found = central_container_violations(tmp_path)
+        assert any("missing Containerfile" in msg for msg in found), found
+
+    def test_a_catches_missing_quadlet(self, tmp_path: Path) -> None:
+        _make_valid_central_tree(tmp_path)
+        (tmp_path / "deploy/atlas/silvasonic-atlas.container").unlink()
+        found = central_container_violations(tmp_path)
+        assert any("missing deploy/atlas/*.container" in msg for msg in found), found
+
+    def test_a_catches_quadlet_image_not_built_from_containerfile(self, tmp_path: Path) -> None:
+        _make_valid_central_tree(tmp_path)
+        _write(
+            tmp_path,
+            "deploy/atlas/silvasonic-atlas.container",
+            "[Container]\nImage=docker.io/library/nginx:latest\n",
+        )
+        found = central_container_violations(tmp_path)
+        assert any("not" in msg or "no deploy/atlas/*.container Image=" in msg for msg in found), (
+            found
+        )
+
+    def test_a_catches_systemd_service_starting_central_app(self, tmp_path: Path) -> None:
+        _make_valid_central_tree(tmp_path)
+        _write(
+            tmp_path,
+            "deploy/native/stage2/systemd/silvasonic-extra.service",
+            "[Service]\nExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.atlas\n",
+        )
+        found = central_container_violations(tmp_path)
+        assert any("systemd .service starts central application atlas" in msg for msg in found), (
+            found
+        )
+
+    def test_b_catches_container_engine_in_station_unit_and_image_packages(
+        self, tmp_path: Path
+    ) -> None:
+        _write(
+            tmp_path,
+            "deploy/native/stage2/systemd/silvasonic-api.service",
+            "[Unit]\nRequires=podman.socket\n[Service]\nExecStart=/usr/bin/silvasonic-api\n",
+        )
+        _write(
+            tmp_path,
+            "deploy/image/packages.txt",
+            "# excluded: podman\nsystemd\npodman\n",
+        )
+        _write(
+            tmp_path,
+            "deploy/slot/usr/local/libexec/silvasonic_slot/check.py",
+            'CMD = ["docker", "ps"]\n',
+        )
+        _write(
+            tmp_path,
+            "deploy/network-helper/silvasonic-network-helper.container",
+            "[Container]\nImage=localhost/nh:latest\n",
+        )
+        violations, stale = station_container_engine_violations(tmp_path, allowlist={})
+        assert len(violations) == 4, violations
+        assert stale == []
+
+    def test_b_catches_stale_allowlist_entry(self, tmp_path: Path) -> None:
+        _write(tmp_path, "deploy/native/install.py", "def main() -> None:\n    pass\n")
+        violations, stale = station_container_engine_violations(
+            tmp_path,
+            allowlist={"deploy/native/install.py": "legacy conversion"},
+        )
+        assert violations == []
+        assert stale == ["deploy/native/install.py"]
+
+    def test_c_catches_unexcluded_central_distribution(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            "central/atlas/pyproject.toml",
+            '[project]\nname = "silvasonic-atlas"\nversion = "0.1.0"\n',
+        )
+        found = central_exclusion_violations(
+            tmp_path,
+            excluded=("silvasonic-test-utils",),
+            station=("silvasonic-atlas",),
+        )
+        assert any("missing from station exclusions" in msg for msg in found), found
+        assert any("listed in STATION_PACKAGES" in msg for msg in found), found
+
+    def test_d_catches_central_package_left_in_services_and_stale_exception(
+        self, tmp_path: Path
+    ) -> None:
+        _write(
+            tmp_path,
+            "services/atlas/pyproject.toml",
+            '[project]\nname = "silvasonic-atlas"\nversion = "0.1.0"\n',
+        )
+        _write(
+            tmp_path,
+            "services/api/pyproject.toml",
+            '[project]\nname = "silvasonic-api"\nversion = "0.1.0"\n',
+        )
+        violations, stale = services_central_violations(
+            tmp_path,
+            station_packages=("silvasonic-api",),
+            allowed_non_station={"weather": "planned"},
+        )
+        assert any("services/atlas (silvasonic-atlas)" in msg for msg in violations), violations
+        assert stale == ["weather"]

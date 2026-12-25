@@ -5,7 +5,7 @@ Without positional image references, discovers every external image the CI
 pipeline needs from its single source of truth:
 
 - Every external image named in a ``FROM`` or ``COPY --from=`` instruction of
-  any ``Containerfile`` under ``services/`` or ``deploy/``.
+  any ``Containerfile`` under ``services/``, ``central/`` or ``deploy/``.
 - The test-service images declared in their test modules (Redis, MinIO, SFTP).
 - The pinned Playwright browser image in ``web/scripts/e2e-container.mjs``
   (omitted with ``--no-browser``).
@@ -34,7 +34,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 #: Directories scanned recursively for ``Containerfile``s.
-CONTAINERFILE_ROOTS: tuple[str, ...] = ("services", "deploy")
+CONTAINERFILE_ROOTS: tuple[str, ...] = ("services", "central", "deploy")
 _SKIPPED_DIRS: frozenset[str] = frozenset({".venv", "node_modules", "__pycache__", ".tmp", ".git"})
 
 #: Single-source Python constants naming external images started by tests.
@@ -191,7 +191,7 @@ def containerfile_external_images(path: Path) -> list[str]:
 
 
 def iter_containerfiles(root: Path = PROJECT_ROOT) -> list[Path]:
-    """Return every ``Containerfile`` under ``services/`` and ``deploy/`` in sorted order."""
+    """Return every ``Containerfile`` under ``services/``, ``central/`` and ``deploy/``."""
     found: list[Path] = []
     for subdir in CONTAINERFILE_ROOTS:
         base = root / subdir

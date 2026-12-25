@@ -505,9 +505,14 @@ class TestRealPathTable:
             assert not missing, f"{rel_path} missed {sorted(missing)} (got {sorted(selected)})"
 
     def test_every_containerfile_copy_source_triggers_image_build(self) -> None:
-        """Every non-stage ``COPY`` source in ``services/*/Containerfile`` triggers image builds."""
+        """Every non-stage ``COPY`` in ``{services,central}/*/Containerfile`` triggers images."""
         cfg = tiers.load_tiers_config(_ROOT)
-        containerfiles = sorted(_ROOT.glob("services/*/Containerfile"))
+        containerfiles = sorted(
+            [
+                *_ROOT.glob("services/*/Containerfile"),
+                *_ROOT.glob("central/*/Containerfile"),
+            ]
+        )
         assert containerfiles, "Expected at least one service Containerfile"
 
         checked_sources: list[str] = []
@@ -591,6 +596,7 @@ class TestRealPathTable:
             "tests/smoke/**/*.py",
             "tests/e2e/**/*.py",
             "services/*/tests/integration/**/*.py",
+            "central/*/tests/integration/**/*.py",
             "packages/*/tests/integration/**/*.py",
             "packages/test-utils/src/**/*.py",
         ):
@@ -623,7 +629,12 @@ class TestRealPathTable:
                     )
 
         # 3. Containerfile COPY sources under docs/ or ending in .md
-        for cf in sorted(_ROOT.glob("services/*/Containerfile")):
+        for cf in sorted(
+            [
+                *_ROOT.glob("services/*/Containerfile"),
+                *_ROOT.glob("central/*/Containerfile"),
+            ]
+        ):
             rel_reader = cf.relative_to(_ROOT).as_posix()
             for raw_line in cf.read_text(encoding="utf-8").splitlines():
                 parts = raw_line.strip().split()
@@ -689,9 +700,15 @@ class TestRealPathTable:
                     )
 
         # 3. M1: Any non-unit test reading built `web/build` OR testing a web-embedding image
-        #    (`services/*/Containerfile` with `COPY web/`) must have its tier selected by `web/**`.
+        #    (`{services,central}/*/Containerfile` with `COPY web/`) must have its tier
+        #    selected by `web/**`.
         web_image_services: set[str] = set()
-        for cf in sorted(_ROOT.glob("services/*/Containerfile")):
+        for cf in sorted(
+            [
+                *_ROOT.glob("services/*/Containerfile"),
+                *_ROOT.glob("central/*/Containerfile"),
+            ]
+        ):
             for line in cf.read_text(encoding="utf-8").splitlines():
                 parts = line.strip().split()
                 if (
@@ -706,6 +723,7 @@ class TestRealPathTable:
         tier_globs: list[tuple[str, str]] = [
             ("integration", "tests/integration/**/*.py"),
             ("integration", "services/*/tests/integration/**/*.py"),
+            ("integration", "central/*/tests/integration/**/*.py"),
             ("integration", "packages/*/tests/integration/**/*.py"),
             ("system", "tests/system/**/*.py"),
             ("smoke", "tests/smoke/**/*.py"),

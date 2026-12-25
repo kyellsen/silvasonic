@@ -271,3 +271,19 @@ class TestCheckDatabaseConnection:
         for worker in workers:
             await asyncio.to_thread(worker.join, 5)
         assert not any(worker.is_alive() for worker in workers)
+
+    async def test_transaction_end_hook_tolerates_invalidated_connection(
+        self, tmp_path: Path
+    ) -> None:
+        """Rollback on an invalidated connection must preserve ``CancelledError``."""
+        engine = create_station_engine(tmp_path / "invalidated.db")
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                async with engine.begin() as conn:
+                    await conn.execute(text("SELECT 1"))
+                    # Simulate mid-transaction cancellation invalidating the DBAPI
+                    # connection before rollback fires the ``_end`` listener.
+                    await conn.invalidate()
+                    raise asyncio.CancelledError
+        finally:
+            await engine.dispose()

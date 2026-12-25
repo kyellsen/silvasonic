@@ -15,6 +15,7 @@ import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Listing } from "#lib/api/listing.svelte.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import { auth } from "#lib/auth/session.svelte.ts";
+import ConfirmDialog, { type Question } from "#lib/components/ConfirmDialog.svelte";
 import DetectionRow from "#lib/components/DetectionRow.svelte";
 import ListFooter from "#lib/components/ListFooter.svelte";
 import Panel from "#lib/components/Panel.svelte";
@@ -49,7 +50,6 @@ import {
 } from "#lib/discover/filters.ts";
 import UnvalidatedNotice from "#lib/discover/UnvalidatedNotice.svelte";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import ConfirmDialog, { type Question } from "#lib/network/ConfirmDialog.svelte";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import BulkReviewBar, { type BulkNotice } from "#lib/review/BulkReviewBar.svelte";

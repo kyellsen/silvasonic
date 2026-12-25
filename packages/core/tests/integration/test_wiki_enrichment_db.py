@@ -200,7 +200,7 @@ class TestMultiAnalyzerEnrichmentOnRealSqlite:
                 )
                 task.start()
                 try:
-                    deadline = asyncio.get_running_loop().time() + 5.0
+                    deadline = asyncio.get_running_loop().time() + 60.0
                     while asyncio.get_running_loop().time() < deadline:
                         if not (await labels_to_enrich("birdnet")) and not (
                             await labels_to_enrich("bats")

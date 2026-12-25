@@ -19,7 +19,7 @@ The goal is to make dense multi-node bird monitoring grids (e.g., multiple garde
 
 ### Non-Goals
 - **No ultrasonic / bat recording (384 kHz):** Continuous 384 kHz capture produces 66.4 GB/day raw (~33–43 GB/day FLAC, 3.1–6.1 Mbit/s). Sustained uploads at that rate over single-antenna 2.4 GHz Wi-Fi without Ethernet or PoE are brittle outdoors, an SD ring buffer holds under two days, and saving ~€50 on the board is marginal next to a €100–220 ultrasonic microphone. Ultrasonic stations stay on the Raspberry Pi 5 ([ADR-0049](../adr/0049-reference-hardware-media-and-platforms.md)).
-- **No raw audio to the fleet server:** The fleet server (`services/fleet`) remains a lightweight metadata and alerting service ([ADR-0047](../adr/0047-fleet-stage-1-status-reports.md)) and never receives audio streams or recordings.
+- **No raw audio to the fleet server:** The fleet server (`central/fleet`) remains a lightweight metadata and alerting service ([ADR-0047](../adr/0047-fleet-stage-1-status-reports.md)) and never receives audio streams or recordings.
 - **No live-only streaming (RTSP without local buffer):** Dropping local storage violates the Core Directive (Data Capture Integrity).
 
 ---
@@ -35,7 +35,7 @@ Podman, compose, and Redis do not fit comfortably in 512 MB RAM alongside record
 | --- | --- | --- |
 | `silvasonic-recorder@<hardware_id>.service` | udev-started native host unit (`OOMScoreAdjust=-999`), native Rust binary ([ADR-0051](../adr/0051-rust-recorder-and-flac-first-storage.md)) 48 kHz mono FLAC capture into local SD ring buffer | Enabled |
 | `processor` | Indexes segments, manages local SD retention (Janitor), and uploads completed FLAC segments via Store & Forward | Enabled |
-| `fleet-agent` *(or hub-proxied reporting)* | Reports station health and upload backlog to `services/fleet` (exact mechanism TBD below) | Optional |
+| `fleet-agent` *(or hub-proxied reporting)* | Reports station health and upload backlog to `central/fleet` (exact mechanism TBD below) | Optional |
 | `birdnet`, `bats` | On-device inference workers | Disabled |
 | `web-interface`, `gateway`, `icecast` | Local UI and streaming | Disabled |
 
@@ -62,7 +62,7 @@ None of the items below have been measured or decided yet; an ADR will formalize
 
 1. **Pi Zero 2 W bench trial:** Measure memory usage (RSS + page cache), CPU load of FLAC encoding (levels 1–5 at 48 kHz), SD write latency, and 2.4 GHz Wi-Fi upload stability over ≥24 hours under native v0.13.0 systemd units.
 2. **Hub ingest contract:** Define how a central Silvasonic Hub receives satellite segments (e.g., authenticated HTTP ingest or shared archive drop-zone) while preserving `station_id`, `microphone_id`, segment timestamps, and clock-sync provenance ([ADR-0033](../adr/0033-unified-naming-and-global-identifiers.md)).
-3. **Health reporting without full API:** Decide whether a Lite node runs a minimal status reporter directly to `services/fleet` (reading ADR-0041 status files instead of a full Station API process) or lets the Hub report satellite liveness.
+3. **Health reporting without full API:** Decide whether a Lite node runs a minimal status reporter directly to `central/fleet` (reading ADR-0041 status files instead of a full Station API process) or lets the Hub report satellite liveness.
 4. **OS image & rollout:** Check whether the read-only A/B OS image of [v0.14.0](../development/milestones/milestone_0_14_0.md) can ship one shared arm64 image for both Pi 5 and Pi Zero 2 W or needs a dedicated Zero 2 W image variant.
 5. **Controller footprint:** Verify whether the native Controller (udev/profile matching without Podman) fits the 512 MB RAM budget or whether Lite nodes use static per-microphone configuration files written at provisioning time.
 

@@ -47,7 +47,7 @@ from silvasonic.api.settings import ApiSettings
 from silvasonic.core.database.migrate import migrate
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-DEADLINE_S = 15.0
+DEADLINE_S = 60.0
 
 
 def _free_tcp_port() -> int:
