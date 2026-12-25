@@ -415,3 +415,39 @@ gateway_login = "bench-gw"
                 env={"SILVASONIC_PROVISION_SECRET_CMD": f"{helper} {CANARY_FLEET_TOKEN}"},
                 redactor=redactor,
             )
+
+    def test_helper_failure_with_unregistered_secret_in_stderr_never_leaks(
+        self, tmp_path: Path
+    ) -> None:
+        """L2: helper stderr may carry an unseen secret and must not be echoed into exceptions."""
+        from _provision import secrets as prov_secrets
+
+        unseen = "UNREGISTERED-PSK-55443322"
+        bad_helper = tmp_path / "noisy_helper.py"
+        bad_helper.write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            f"sys.stderr.write('debug: psk={unseen}\\n')\n"
+            "sys.exit(3)\n",
+            encoding="utf-8",
+        )
+        bad_helper.chmod(0o700)
+        resolver = prov_secrets.SecretResolver(command=[str(bad_helper)])
+        with pytest.raises(prov_secrets.SecretResolutionError) as exc_info:
+            resolver.resolve_wifi("site-a")
+        assert unseen not in str(exc_info.value)
+        assert "exit status 3" in str(exc_info.value)
+
+    def test_redactor_scrubs_json_escaped_secrets(self) -> None:
+        """L3: secrets containing quotes, backslashes, or non-ASCII are redacted inside JSON."""
+        from _provision import secrets as prov_secrets
+
+        redactor = prov_secrets.SecretRedactor()
+        secret = 'pa"ss\\word-ÄÖ-12345'
+        redactor.register(secret)
+        dumped_ascii = json.dumps({"detail": f"failed with {secret}"})
+        dumped_utf8 = json.dumps({"detail": f"failed with {secret}"}, ensure_ascii=False)
+
+        assert redactor.contains_secret(dumped_ascii)
+        assert redactor.contains_secret(dumped_utf8)
+        assert json.loads(redactor.redact(dumped_ascii))["detail"] == "failed with [REDACTED]"
+        assert json.loads(redactor.redact(dumped_utf8))["detail"] == "failed with [REDACTED]"
