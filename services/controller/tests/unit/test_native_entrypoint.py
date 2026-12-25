@@ -758,18 +758,21 @@ class TestNativeMonitorDatabase:
                 "healthy": True,
                 "details": "Connected",
                 "required": True,
+                "state": "running",
             }
             await svc._maybe_check_database()
             assert svc.health.get_status()["components"]["database"] == {
                 "healthy": False,
                 "details": "Connection failed",
                 "required": True,
+                "state": "failed",
             }
             await svc._maybe_check_database()
             assert svc.health.get_status()["components"]["database"] == {
                 "healthy": True,
                 "details": "Connected",
                 "required": True,
+                "state": "running",
             }
 
         assert [e["event"] for e in logs] == [

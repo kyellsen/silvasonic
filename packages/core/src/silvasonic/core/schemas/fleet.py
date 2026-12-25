@@ -39,6 +39,7 @@ def supported_fleet_protocol_versions(
     """
     return frozenset(version for version in (current, current - 1) if version >= 1)
 
+
 #: What every station token starts with; ``sst_`` is a station's own API
 #: token (ADR-0034), ``sft_`` lets a station report to a fleet server.
 STATION_TOKEN_PREFIX = "sft_"

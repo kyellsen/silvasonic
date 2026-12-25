@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 import structlog
 from silvasonic.core.ids import uuid7
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 from silvasonic.core.service import SilvaService
 from silvasonic.fleet_agent.agent import Agent
 from silvasonic.fleet_agent.collect import Collector
@@ -67,10 +68,11 @@ class FleetAgentService(SilvaService):
         if self._settings is None:
             # Record degraded config before _setup() writes the initial status.json and READY=1.
             self.health.update_status(
-                "fleet",
+                HealthComponent.FLEET,
                 False,
                 f"not configured: {self._refused}",
                 required=False,
+                state=ComponentHealthState.FAILED,
             )
 
     async def _sleep(self, seconds: float) -> None:
@@ -88,11 +90,17 @@ class FleetAgentService(SilvaService):
     async def run(self) -> None:
         """Report until shutdown; without usable settings, wait for it."""
         settings = self._settings
-        self.health.update_status("main", True, "running")
+        self.health.update_status(HealthComponent.MAIN, True, state=ComponentHealthState.RUNNING)
         if settings is None:
             reason = f"not configured: {self._refused}"
             logger.error("fleet_agent.not_configured", reason=self._refused)
-            self.health.update_status("fleet", False, reason, required=False)
+            self.health.update_status(
+                HealthComponent.FLEET,
+                False,
+                reason,
+                required=False,
+                state=ComponentHealthState.FAILED,
+            )
             while not self._shutdown_event.is_set():
                 await self._sleep(3600)
             return
@@ -119,11 +127,21 @@ class FleetAgentService(SilvaService):
                     logger.exception("fleet_agent.turn_failed")
                     delay = settings.REPORT_INTERVAL_S
                 last = agent.last
+                delivered = last is not None and last.delivered
                 self.health.update_status(
-                    "fleet",
-                    last is not None and last.delivered,
-                    last.reason if last else "starting",
+                    HealthComponent.FLEET,
+                    delivered,
+                    last.reason if last else "",
                     required=False,
+                    state=(
+                        ComponentHealthState.RUNNING
+                        if delivered
+                        else (
+                            ComponentHealthState.FAILED
+                            if last is not None
+                            else ComponentHealthState.STARTING
+                        )
+                    ),
                 )
                 await self._sleep(delay)
 

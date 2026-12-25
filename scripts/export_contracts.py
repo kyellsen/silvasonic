@@ -58,7 +58,7 @@ CONTRACTS: tuple[ContractSpec, ...] = (
     ),
     ContractSpec(
         name="service-status",
-        version="1.0.0",
+        version="1.1.0",
         model=HeartbeatPayload,
         prose_doc="docs/arch/contracts/service_status.md",
     ),

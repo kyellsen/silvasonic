@@ -1,0 +1,20 @@
+{
+  "contract_version": 1,
+  "service": "processor",
+  "instance_id": "processor",
+  "timestamp": 1798785000.0,
+  "health": {
+    "status": "ok",
+    "live": true,
+    "components": {
+      "indexer": {
+        "healthy": true,
+        "details": "",
+        "required": true,
+        "state": "bogus_state"
+      }
+    }
+  },
+  "activity": "running",
+  "meta": {}
+}

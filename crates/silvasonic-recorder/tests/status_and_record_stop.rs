@@ -77,7 +77,7 @@ fn assert_status_invariants(doc: &silvasonic_recorder::contracts::ServiceStatusD
     assert_eq!(doc.activity, rec.state.as_str());
 
     // Invariant 2: health.live == (state != stopped)
-    let live = doc.health["live"].as_bool().unwrap();
+    let live = doc.health.live.unwrap();
     assert_eq!(live, rec.state != RecorderState::Stopped);
 
     // Invariant 3: meta.recording.active == (state == recording), NO forbidden or retired keys,
@@ -117,15 +117,15 @@ fn assert_status_invariants(doc: &silvasonic_recorder::contracts::ServiceStatusD
             let reason = rec.reason.expect("standby must carry reason");
             if reason == RecorderStatusReason::NoConfig {
                 assert!(rec.config_revision.is_none());
-                assert_eq!(doc.health["status"].as_str(), Some("ok"));
+                assert_eq!(doc.health.status.as_str(), "ok");
             } else {
-                assert_eq!(doc.health["status"].as_str(), Some("error"));
+                assert_eq!(doc.health.status.as_str(), "error");
             }
         }
         RecorderState::Recording => {
             assert!(rec.config_revision.is_some());
             assert!(rec.profile_slug.is_some());
-            assert_eq!(doc.health["status"].as_str(), Some("ok"));
+            assert_eq!(doc.health.status.as_str(), "ok");
         }
         RecorderState::Stopped => {
             assert!(rec.reason.is_some());
@@ -262,7 +262,7 @@ fn g1_status_snapshot_is_atomic_across_status_and_promotion_updates() {
                 last_seg.is_some(),
                 "torn promotion snapshot: last_promoted_age_s={age:?} vs last_segment_at={last_seg:?}"
             );
-            assert_eq!(doc.health["live"].as_bool(), Some(true));
+            assert_eq!(doc.health.live, Some(true));
             match rec.state {
                 RecorderState::Standby => {
                     assert_eq!(rec_meta["active"].as_bool(), Some(false));

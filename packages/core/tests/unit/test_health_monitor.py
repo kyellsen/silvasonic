@@ -38,6 +38,7 @@ class TestProcessConditions:
                 "healthy": False,
                 "details": "version 2, expected 1",
                 "required": True,
+                "state": "failed",
             }
         assert first.get_status()["components"]["main"]["healthy"] is True
 

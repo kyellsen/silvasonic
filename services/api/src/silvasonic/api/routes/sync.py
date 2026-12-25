@@ -71,6 +71,7 @@ from silvasonic.core.schemas.cloud_sync import (
     TARGET_FULL_KIND,
 )
 from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings
+from silvasonic.core.schemas.status import HealthComponent
 from sqlalchemy import Integer, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -194,9 +195,9 @@ def target_of(settings: SyncSettings) -> v1.SyncTarget | None:
 def worker_problem(heartbeats: Heartbeats) -> str | None:
     """What the Upload Worker reports as wrong in the Processor's heartbeat."""
     for beat in heartbeats.of_service("processor"):
-        worker = components_of(beat).get("upload_worker")
-        if worker is not None and worker.get("healthy") is False:
-            return str(worker.get("details") or "unhealthy")
+        worker = components_of(beat).get(HealthComponent.UPLOAD_WORKER)
+        if worker is not None and not worker.healthy:
+            return worker.details or "unhealthy"
     return None
 
 

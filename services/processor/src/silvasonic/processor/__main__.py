@@ -29,6 +29,7 @@ from silvasonic.core.enrichment.enrichment_task import (
 from silvasonic.core.enrichment.enrichment_task import EnrichmentTask
 from silvasonic.core.paths import analyzer_dir
 from silvasonic.core.schemas.settings import StorageSettings, valid_section
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 from silvasonic.core.service import SilvaService
 from silvasonic.processor import database_maintenance, indexer, janitor, reconciliation
 from silvasonic.processor.indexer import IndexerState
@@ -223,10 +224,20 @@ class ProcessorService(SilvaService):
                     self._recordings_dir,
                     on_progress=self._touch_main_loop,
                 )
-            self.health.update_status("indexer", True, "reconciliation_complete")
+            self.health.update_status(
+                HealthComponent.INDEXER,
+                True,
+                "reconciliation_complete",
+                state=ComponentHealthState.RUNNING,
+            )
         except Exception:
             log.exception("processor.reconciliation_failed")
-            self.health.update_status("indexer", False, "reconciliation_failed")
+            self.health.update_status(
+                HealthComponent.INDEXER,
+                False,
+                "reconciliation_failed",
+                state=ComponentHealthState.FAILED,
+            )
         self._touch_main_loop()
 
     async def _run_indexer_cycle(self, stats: IndexerStats) -> None:
@@ -244,14 +255,29 @@ class ProcessorService(SilvaService):
                 self._last_indexed_at = datetime.now(UTC)
             if result.database_error is not None:
                 self.health.update_status(
-                    "indexer", False, f"database error: {result.database_error}"
+                    HealthComponent.INDEXER,
+                    False,
+                    f"database error: {result.database_error}",
+                    state=ComponentHealthState.FAILED,
                 )
             elif result.new > 0:
-                self.health.update_status("indexer", True, f"indexed {result.new} new")
+                self.health.update_status(
+                    HealthComponent.INDEXER,
+                    True,
+                    f"indexed {result.new} new",
+                    state=ComponentHealthState.RUNNING,
+                )
             elif result.errors > 0:
-                self.health.update_status("indexer", False, f"{result.errors} errors")
+                self.health.update_status(
+                    HealthComponent.INDEXER,
+                    False,
+                    f"{result.errors} errors",
+                    state=ComponentHealthState.FAILED,
+                )
             else:
-                self.health.update_status("indexer", True, "idle")
+                self.health.update_status(
+                    HealthComponent.INDEXER, True, state=ComponentHealthState.IDLE
+                )
             # Broken files are skipped from now on; log when the list grows
             if result.error_details:
                 log.info(
@@ -260,7 +286,9 @@ class ProcessorService(SilvaService):
                 )
         except Exception:
             log.exception("processor.indexer_error")
-            self.health.update_status("indexer", False, "error")
+            self.health.update_status(
+                HealthComponent.INDEXER, False, "error", state=ComponentHealthState.FAILED
+            )
 
     async def _run_journal_pruning(self) -> None:
         """Prune closed past-day segment journals past the 7-day forensic buffer (E-3)."""
@@ -296,10 +324,17 @@ class ProcessorService(SilvaService):
                 detail += f", {jr.errors} errors"
             if jr.filesystem_fallback is not None:
                 detail += f", filesystem fallback: {jr.filesystem_fallback}"
-            self.health.update_status("janitor", healthy, detail)
+            self.health.update_status(
+                HealthComponent.JANITOR,
+                healthy,
+                detail,
+                state=ComponentHealthState.RUNNING if healthy else ComponentHealthState.FAILED,
+            )
         except Exception:
             log.exception("processor.janitor_error")
-            self.health.update_status("janitor", False, "error")
+            self.health.update_status(
+                HealthComponent.JANITOR, False, "error", state=ComponentHealthState.FAILED
+            )
         await self._run_journal_pruning()
         await self._run_detection_retention(stats)
 
@@ -420,7 +455,9 @@ class ProcessorService(SilvaService):
         self._maintenance_stalled = False
         if self._indexer_state.on_progress is None:
             self._indexer_state.on_progress = self._touch_main_loop
-        self.health.update_status("processor", True, "running")
+        self.health.update_status(
+            HealthComponent.PROCESSOR, True, state=ComponentHealthState.RUNNING
+        )
         self._touch_main_loop()
 
         # Initialize Upload Worker

@@ -51,6 +51,11 @@ from silvasonic.core.schemas.microphone_judgement import (
     MicrophoneJudgement,
     judge_microphone,
 )
+from silvasonic.core.schemas.status import (
+    ComponentHealth,
+    ComponentHealthState,
+    HealthComponent,
+)
 
 #: ``message`` of an expected component without a heartbeat.
 NO_HEARTBEAT = "no_heartbeat"
@@ -61,16 +66,32 @@ NO_LOCATION = "no_location"
 #: Analyzers that narrow their species by the station's location.
 LOCATION_ANALYZERS = frozenset({"birdnet"})
 
-#: Health details that mean a sub-system waits for work.
-_IDLE_DETAILS = frozenset({"idle", "polling", "state: outside_window"})
+#: Release that may remove the legacy ``details`` text fallback below (R2).
+#: Kept during rolling updates while services from <= v0.9.6 still emit status
+#: files without ``ComponentHealth.state``.
+LEGACY_DETAILS_REMOVE_IN = "v0.11.0"
 
-#: Health details that mean a sub-system is switched off.
-_STOPPED_DETAILS = frozenset({"state: disabled"})
+#: Legacy health details (<= v0.9.6, removable in :data:`LEGACY_DETAILS_REMOVE_IN`)
+#: that mean a sub-system waits for work.
+_LEGACY_IDLE_DETAILS = frozenset({"idle", "polling", "state: outside_window"})
+
+#: Legacy health details (<= v0.9.6, removable in :data:`LEGACY_DETAILS_REMOVE_IN`)
+#: that mean a sub-system is switched off.
+_LEGACY_STOPPED_DETAILS = frozenset({"state: disabled"})
+
+#: Typed ``ComponentHealthState`` mapped to the Station API's ``ComponentState``.
+_TYPED_STATES: Mapping[ComponentHealthState, v1.ComponentState] = {
+    ComponentHealthState.RUNNING: "running",
+    ComponentHealthState.IDLE: "idle",
+    ComponentHealthState.STARTING: "starting",
+    ComponentHealthState.STOPPED: "stopped",
+    ComponentHealthState.FAILED: "failed",
+}
 
 #: The Processor's sub-systems: health component -> (component id, kind).
-PROCESSOR_PARTS: Mapping[str, tuple[str, str]] = {
-    "indexer": ("indexing", "indexing"),
-    "janitor": ("retention", "retention"),
+PROCESSOR_PARTS: Mapping[HealthComponent, tuple[str, str]] = {
+    HealthComponent.INDEXER: ("indexing", "indexing"),
+    HealthComponent.JANITOR: ("retention", "retention"),
 }
 
 #: An activity state as a component state.
@@ -91,19 +112,44 @@ class MicrophoneRow:
     last_segment_at: datetime | None
 
 
-def part_state(component: Mapping[str, Any]) -> v1.ComponentState:
-    """The state of one health component of a heartbeat."""
-    if component.get("healthy") is False:
-        return "failed"
-    details = str(component.get("details") or "")
-    if details in _IDLE_DETAILS:
+def part_state(component: ComponentHealth | Mapping[str, Any]) -> v1.ComponentState:
+    """The state of one health component of a heartbeat.
+
+    Reads the typed ``state`` enumeration first (service-status >= 1.1.0).
+    Falls back to legacy ``details`` text for status files written by releases
+    <= v0.9.6 (removable in :data:`LEGACY_DETAILS_REMOVE_IN`).
+    """
+    if isinstance(component, ComponentHealth):
+        if not component.healthy:
+            return "failed"
+        if component.state is not None:
+            return _TYPED_STATES[component.state]
+        details = component.details
+    else:
+        if component.get("healthy") is False:
+            return "failed"
+        raw_state = component.get("state")
+        if isinstance(raw_state, ComponentHealthState):
+            return _TYPED_STATES[raw_state]
+        if isinstance(raw_state, str):
+            try:
+                return _TYPED_STATES[ComponentHealthState(raw_state)]
+            except ValueError:
+                pass
+        details = str(component.get("details") or "")
+
+    # Legacy fallback for status files without ``state`` (<= v0.9.6);
+    # removable in LEGACY_DETAILS_REMOVE_IN.
+    if details in _LEGACY_IDLE_DETAILS:
         return "idle"
-    if details in _STOPPED_DETAILS:
+    if details in _LEGACY_STOPPED_DETAILS:
         return "stopped"
     return "running"
 
 
-def _message(component: Mapping[str, Any]) -> str | None:
+def _message(component: ComponentHealth | Mapping[str, Any]) -> str | None:
+    if isinstance(component, ComponentHealth):
+        return component.details or None
     details = component.get("details")
     return str(details) if details else None
 
@@ -130,7 +176,10 @@ def missing(
 
 
 def service_component(
-    component_id: str, kind: str, beat: HeartbeatPayload, main: str | None = None
+    component_id: str,
+    kind: str,
+    beat: HeartbeatPayload,
+    main: HealthComponent | None = None,
 ) -> v1.ComponentStatus:
     """A whole service as one component; ``main`` names its health component, if any."""
     part = components_of(beat).get(main) if main else None
@@ -216,7 +265,7 @@ def processor_components(
             )
         )
 
-    worker = parts.get("upload_worker")
+    worker = parts.get(HealthComponent.UPLOAD_WORKER)
     if sync_state == "disabled":
         result.append(v1.ComponentStatus(id="sync", kind="sync", state="stopped", updated_at=now))
     elif beat is not None and worker is not None:
@@ -250,7 +299,11 @@ def analyzer_components(
     for analyzer in sorted(analyzers):
         beats = heartbeats.of_service(analyzer)
         if beats:
-            component = service_component(analyzer, "analysis", beats[0], main=analyzer)
+            try:
+                main_component: HealthComponent | None = HealthComponent(analyzer)
+            except ValueError:
+                main_component = None
+            component = service_component(analyzer, "analysis", beats[0], main=main_component)
         else:
             expected = analyzer in switched_on
             component = missing(analyzer, "analysis", heartbeats, now, expected=expected)
@@ -270,7 +323,12 @@ def controller_component(heartbeats: Heartbeats, now: datetime) -> v1.ComponentS
     beats = heartbeats.of_service("controller")
     if not beats:
         return missing("controller", "orchestration", heartbeats, now)
-    return service_component("controller", "orchestration", beats[0], main="controller")
+    return service_component(
+        "controller",
+        "orchestration",
+        beats[0],
+        main=HealthComponent.CONTROLLER,
+    )
 
 
 def overall_state(

@@ -31,6 +31,12 @@ from silvasonic.core.schemas.analysis import CLAIM_LEASE, REASON_SAMPLE_RATE_UNS
 from silvasonic.core.schemas.analysis_models import AnalysisModelInfo
 from silvasonic.core.schemas.bats import BatsAnalysisState, BatsSettings
 from silvasonic.core.schemas.settings import valid_section
+from silvasonic.core.schemas.status import (
+    ANALYSIS_META_KEY,
+    AnalysisMeta,
+    ComponentHealthState,
+    HealthComponent,
+)
 from silvasonic.core.service import HOLD_TOUCH_INTERVAL_S
 from sqlalchemy import ColumnElement, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -171,18 +177,19 @@ class BatsService(AnalysisWorker["Classifier", BatsStats]):
     def get_extra_meta(self) -> dict[str, Any]:
         """Add backlog, counters and the model's provenance to the heartbeat."""
         analyzed = max(1, self.stats.total_analyzed)
+        counters = AnalysisMeta(
+            backlog_pending=self._backlog_pending,
+            total_analyzed=self.stats.total_analyzed,
+            total_detections=self.stats.total_hits,
+            total_errors=self.stats.total_errors,
+            avg_inference_ms=round(self.stats.total_duration_s / analyzed * 1000, 1),
+            total_silent=self.stats.total_silent,
+            total_skipped=self.stats.total_skipped,
+            windows_total=self.stats.total_windows,
+            windows_active=self.stats.total_windows_active,
+        )
         return {
-            "analysis": {
-                "backlog_pending": self._backlog_pending,
-                "total_analyzed": self.stats.total_analyzed,
-                "total_detections": self.stats.total_hits,
-                "total_errors": self.stats.total_errors,
-                "avg_inference_ms": round(self.stats.total_duration_s / analyzed * 1000, 1),
-                "total_silent": self.stats.total_silent,
-                "total_skipped": self.stats.total_skipped,
-                "windows_total": self.stats.total_windows,
-                "windows_active": self.stats.total_windows_active,
-            },
+            ANALYSIS_META_KEY: counters.model_dump(exclude_none=True),
             "model": model_meta(self._provenance) if self._provenance else None,
         }
 
@@ -401,7 +408,12 @@ class BatsService(AnalysisWorker["Classifier", BatsStats]):
                 if self._shutdown_event.is_set():
                     raise
                 log.warning("bats.model_registration_retry", error=str(exc))
-                self.health.update_status("bats", False, "database_unavailable")
+                self.health.update_status(
+                    HealthComponent.BATS,
+                    False,
+                    "database_unavailable",
+                    state=ComponentHealthState.FAILED,
+                )
                 self.health.touch()
                 await self._wait_or_stop(self.env_settings.DB_RETRY_INTERVAL_S)
                 if self._shutdown_event.is_set():
@@ -427,7 +439,12 @@ class BatsService(AnalysisWorker["Classifier", BatsStats]):
             await self._refresh_config()
         permanent_errors = _permanent_init_errors()
         while True:
-            self.health.update_status("bats", True, "loading model")
+            self.health.update_status(
+                HealthComponent.BATS,
+                True,
+                "loading model",
+                state=ComponentHealthState.STARTING,
+            )
             model: Classifier | None = None
             permanent = False
             try:
@@ -448,9 +465,11 @@ class BatsService(AnalysisWorker["Classifier", BatsStats]):
             del model
             self._model = None
             if permanent:
-                await self.hold_unhealthy("bats", reason)
+                await self.hold_unhealthy(HealthComponent.BATS, reason)
                 return None
-            self.health.update_status("bats", False, reason)
+            self.health.update_status(
+                HealthComponent.BATS, False, reason, state=ComponentHealthState.FAILED
+            )
             await self._wait_or_stop(INIT_RETRY_INTERVAL_S)
             if self._shutdown_event.is_set():
                 return None

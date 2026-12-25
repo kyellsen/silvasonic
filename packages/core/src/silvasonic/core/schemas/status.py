@@ -8,12 +8,16 @@ One schema for every writer and reader, written atomically to
 from __future__ import annotations
 
 import json
+from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 #: Highest ``service-status`` contract major version supported by this release (ADR-0042, B-2).
 SERVICE_STATUS_SUPPORTED_MAJOR: int = 1
+
+#: Key inside ``HeartbeatPayload.meta`` holding :class:`AnalysisMeta`.
+ANALYSIS_META_KEY: str = "analysis"
 
 #: Seconds between two heartbeats unless a service is told otherwise.
 DEFAULT_HEARTBEAT_INTERVAL_S: float = 10.0
@@ -23,6 +27,233 @@ HEARTBEAT_TTL_MULTIPLIER: int = 3
 
 #: The shortest span after which a status counts as gone, in seconds.
 HEARTBEAT_TTL_MIN_S: float = 30.0
+
+
+class HealthComponent(StrEnum):
+    """Closed vocabulary of health component names reported in ``service-status``."""
+
+    INIT = "init"
+    MAIN = "main"
+    SERVICE = "service"
+    DATABASE = "database"
+    DATABASE_SCHEMA = "database_schema"
+    RECORDER = "recorder"
+    DISK_SPACE = "disk_space"
+    CONTROLLER = "controller"
+    RECONCILER = "reconciler"
+    RECORDERS = "recorders"
+    DEVICE_SCAN = "device_scan"
+    WORKER_MARKERS = "worker_markers"
+    STATUS_FILES = "status_files"
+    PROCESSOR = "processor"
+    INDEXER = "indexer"
+    JANITOR = "janitor"
+    UPLOAD_WORKER = "upload_worker"
+    BIRDNET = "birdnet"
+    BATS = "bats"
+    FLEET = "fleet"
+
+
+class ComponentHealthState(StrEnum):
+    """Closed lifecycle state reported per component in ``health.components``."""
+
+    RUNNING = "running"
+    IDLE = "idle"
+    STARTING = "starting"
+    STOPPED = "stopped"
+    FAILED = "failed"
+
+
+class ComponentHealth(BaseModel):
+    """Health entry for one named component inside ``health.components``."""
+
+    healthy: bool = Field(description="Whether this component is currently healthy")
+    details: str = Field(
+        default="",
+        description=(
+            "Human-readable detail text for operators and logs; readers use 'state' "
+            "for lifecycle classification (service-status >= 1.1.0)"
+        ),
+    )
+    required: bool = Field(
+        default=True,
+        description="Whether an unhealthy component causes overall health.status to be 'error'",
+    )
+    state: ComponentHealthState | None = Field(
+        default=None,
+        description=(
+            "Typed component lifecycle state (added in service-status 1.1.0); "
+            "omitted or null in documents written by earlier v1 releases"
+        ),
+    )
+
+    def __getitem__(self, key: str) -> Any:
+        """Return a field value by name for dict-style compatibility."""
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether *key* is a declared field name."""
+        return isinstance(key, str) and key in type(self).model_fields
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Return a field value by name, or *default* when absent."""
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        return default
+
+
+class ServiceHealth(BaseModel):
+    """Typed ``health`` object emitted by ``HealthMonitor.get_status()``."""
+
+    model_config = ConfigDict(extra="allow")
+
+    status: Literal["ok", "error"] = Field(
+        default="ok",
+        description=(
+            "Aggregated service health: 'ok' when all required components are healthy and live"
+        ),
+    )
+    live: bool | None = Field(
+        default=None,
+        description="Whether the service's liveness watchdog is fresh",
+    )
+    components: dict[HealthComponent, ComponentHealth] = Field(
+        default_factory=dict,
+        description="Per-component health entries keyed by closed HealthComponent name",
+    )
+
+    def __getitem__(self, key: str) -> Any:
+        """Return a field or extra value by key for dict-style compatibility."""
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        if self.model_extra and key in self.model_extra:
+            return self.model_extra[key]
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether *key* is a declared field or extra key."""
+        if not isinstance(key, str):
+            return False
+        if key in type(self).model_fields:
+            return True
+        return bool(self.model_extra and key in self.model_extra)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Return a field or extra value by key, or *default* when absent."""
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        if self.model_extra and key in self.model_extra:
+            return self.model_extra[key]
+        return default
+
+
+class AnalysisMeta(BaseModel):
+    """Typed operational counters reported under ``meta.analysis`` by analysis workers."""
+
+    backlog_pending: int = Field(
+        default=0,
+        ge=0,
+        description="Number of recordings currently awaiting analysis by this worker",
+    )
+    total_analyzed: int = Field(
+        default=0,
+        ge=0,
+        description="Total recordings analysed since this worker process started",
+    )
+    total_detections: int = Field(
+        default=0,
+        ge=0,
+        description="Total detections emitted since this worker process started",
+    )
+    total_errors: int = Field(
+        default=0,
+        ge=0,
+        description="Total analysis errors since this worker process started",
+    )
+    avg_inference_ms: float = Field(
+        default=0.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Mean inference duration per analysed recording in milliseconds",
+    )
+    total_silent: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional count of recordings judged silent by an ultrasonic trigger",
+    )
+    total_skipped: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional count of recordings skipped by this worker",
+    )
+    windows_total: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional total spectrogram windows evaluated by this worker",
+    )
+    windows_active: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional spectrogram windows exceeding the activity trigger",
+    )
+
+    def __getitem__(self, key: str) -> Any:
+        """Return a counter value by field name for dict-style compatibility."""
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether *key* is a declared counter field name."""
+        return isinstance(key, str) and key in type(self).model_fields
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Return a counter value by field name, or *default* when absent."""
+        if key in type(self).model_fields:
+            return getattr(self, key)
+        return default
+
+
+class ServiceMeta(BaseModel):
+    """Open telemetry map under ``meta`` with typed ``analysis`` counters."""
+
+    model_config = ConfigDict(extra="allow")
+
+    analysis: AnalysisMeta | None = Field(
+        default=None,
+        description="Typed operational counters reported by analysis workers (BirdNET, bats)",
+    )
+
+    def __getitem__(self, key: str) -> Any:
+        """Return a populated field or extra key for dict-style compatibility."""
+        if key in type(self).model_fields:
+            value = getattr(self, key)
+            if value is not None:
+                return value
+            raise KeyError(key)
+        if self.model_extra and key in self.model_extra:
+            return self.model_extra[key]
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether *key* is a populated field or extra key."""
+        if not isinstance(key, str):
+            return False
+        if key in type(self).model_fields:
+            return getattr(self, key) is not None
+        return bool(self.model_extra and key in self.model_extra)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Return a populated field or extra value, or *default* when absent."""
+        if key in type(self).model_fields:
+            value = getattr(self, key)
+            return default if value is None else value
+        if self.model_extra and key in self.model_extra:
+            return self.model_extra[key]
+        return default
+
 
 #: Lifecycle state reported by the native Recorder (ADR-0042, B-5).
 RecorderState = Literal["standby", "recording", "stopped"]
@@ -138,11 +369,11 @@ class HeartbeatPayload(BaseModel):
         allow_inf_nan=False,
         description="Unix epoch timestamp in seconds when this status document was written",
     )
-    health: dict[str, Any] = Field(
+    health: ServiceHealth = Field(
         description=(
             "Service health object emitted by HealthMonitor.get_status(): 'status' "
             "('ok' or 'error'), 'live' (bool), and per-component entries under "
-            "'components' ({'healthy': bool, 'details': str, 'required': bool})"
+            "'components' ({'healthy': bool, 'details': str, 'required': bool, 'state'?: enum})"
         ),
     )
     activity: str = Field(
@@ -150,10 +381,10 @@ class HeartbeatPayload(BaseModel):
             "Current high-level activity label (e.g. 'recording', 'standby', 'stopped', 'running')"
         ),
     )
-    meta: dict[str, Any] = Field(
+    meta: ServiceMeta = Field(
         description=(
-            "Open telemetry map; conventionally includes 'resources' and optional "
-            "service-specific sections"
+            "Open telemetry map; conventionally includes 'resources', typed 'analysis' "
+            "counters for analysis workers, and optional service-specific sections"
         ),
     )
     #: Seconds until the next heartbeat; ``None`` from a writer older than

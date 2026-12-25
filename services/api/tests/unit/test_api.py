@@ -154,7 +154,11 @@ class TestApp:
         assert factory.call_args.kwargs["service_name"] == "api"
         assert factory.call_args.kwargs["service_port"] == 8999
         assert factory.call_args.kwargs["skip_health_server"] is True
-        context.health.update_status.assert_called_once_with("main", True, "serving")
+        from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
+
+        context.health.update_status.assert_called_once_with(
+            HealthComponent.MAIN, True, "serving", state=ComponentHealthState.RUNNING
+        )
         assert engine_factory.call_count == 2
         assert engine_factory.call_args_list[0].kwargs.get("read_only") is True
         assert engine_factory.call_args_list[1].kwargs.get("read_only", False) is False

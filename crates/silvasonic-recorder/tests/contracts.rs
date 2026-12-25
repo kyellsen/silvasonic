@@ -4,10 +4,11 @@ use serde_json::Value;
 use silvasonic_recorder::contracts::{
     format_segment_filename, format_segment_stem, parse_recorder_config, parse_segment_filename,
     parse_segment_journal_entry, parse_segment_stem, parse_service_status, AlsaDeviceSelector,
-    ClockReanchor, DeviceSelector, OutputFormatKind, ParsedSegmentName, RecorderAudioConfig,
-    RecorderConfigDoc, RecorderProcessingConfig, RecorderState, RecorderStatus,
-    RecorderStatusReason, RecorderStreamConfig, SegmentFileEntry, SegmentFiles,
-    SegmentJournalEntry, ServiceStatusDoc, UsbPortSelector, UsbSerialSelector,
+    AnalysisMeta, ClockReanchor, ComponentHealth, ComponentHealthState, DeviceSelector,
+    HealthComponent, OutputFormatKind, ParsedSegmentName, RecorderAudioConfig, RecorderConfigDoc,
+    RecorderProcessingConfig, RecorderState, RecorderStatus, RecorderStatusReason,
+    RecorderStreamConfig, SegmentFileEntry, SegmentFiles, SegmentJournalEntry, ServiceHealth,
+    ServiceMeta, ServiceStatusDoc, UsbPortSelector, UsbSerialSelector,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -168,14 +169,53 @@ fn schema_property_parity_service_status() {
     let schema = read_json(&repo_root().join("contracts/service-status/schema.json"));
     let defs = schema["$defs"].as_object().expect("$defs object");
 
-    let expected_defs: BTreeSet<String> =
-        ["RecorderStatus"].into_iter().map(String::from).collect();
+    let expected_defs: BTreeSet<String> = [
+        "AnalysisMeta",
+        "ComponentHealth",
+        "ComponentHealthState",
+        "HealthComponent",
+        "RecorderStatus",
+        "ServiceHealth",
+        "ServiceMeta",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let actual_defs: BTreeSet<String> = defs.keys().cloned().collect();
     assert_eq!(
         actual_defs, expected_defs,
         "service-status $defs changed; update contracts.rs parity check"
     );
 
+    let full_component = ComponentHealth {
+        healthy: true,
+        details: "recording".to_string(),
+        required: true,
+        state: Some(ComponentHealthState::Running),
+    };
+    let mut components = BTreeMap::new();
+    components.insert(HealthComponent::Recorder, full_component.clone());
+    let full_health = ServiceHealth {
+        status: "ok".to_string(),
+        live: Some(true),
+        components,
+        extra: BTreeMap::new(),
+    };
+    let full_analysis = AnalysisMeta {
+        backlog_pending: 2,
+        total_analyzed: 10,
+        total_detections: 4,
+        total_errors: 0,
+        avg_inference_ms: 120.5,
+        total_silent: Some(3),
+        total_skipped: Some(1),
+        windows_total: Some(50),
+        windows_active: Some(7),
+    };
+    let full_meta = ServiceMeta {
+        analysis: Some(full_analysis.clone()),
+        extra: BTreeMap::new(),
+    };
     let full_recorder = RecorderStatus {
         state: RecorderState::Recording,
         reason: Some(RecorderStatusReason::ConfigRejected),
@@ -194,9 +234,9 @@ fn schema_property_parity_service_status() {
         service: "recorder".to_string(),
         instance_id: "0869-0389-00000000CAFE".to_string(),
         timestamp: 1798785000.0,
-        health: BTreeMap::new(),
+        health: full_health.clone(),
         activity: "recording".to_string(),
-        meta: BTreeMap::new(),
+        meta: full_meta.clone(),
         interval_s: Some(10.0),
         version: Some("0.13.0+01234567".to_string()),
         recorder: Some(full_recorder.clone()),
@@ -208,10 +248,54 @@ fn schema_property_parity_service_status() {
         "ServiceStatusDoc properties must match schema.json"
     );
     assert_eq!(
+        object_keys(&serde_json::to_value(&full_health).unwrap()),
+        schema_property_keys(&defs["ServiceHealth"]),
+        "ServiceHealth properties must match schema.json"
+    );
+    assert_eq!(
+        object_keys(&serde_json::to_value(&full_component).unwrap()),
+        schema_property_keys(&defs["ComponentHealth"]),
+        "ComponentHealth properties must match schema.json"
+    );
+    assert_eq!(
+        object_keys(&serde_json::to_value(&full_meta).unwrap()),
+        schema_property_keys(&defs["ServiceMeta"]),
+        "ServiceMeta properties must match schema.json"
+    );
+    assert_eq!(
+        object_keys(&serde_json::to_value(&full_analysis).unwrap()),
+        schema_property_keys(&defs["AnalysisMeta"]),
+        "AnalysisMeta properties must match schema.json"
+    );
+    assert_eq!(
         object_keys(&serde_json::to_value(&full_recorder).unwrap()),
         schema_property_keys(&defs["RecorderStatus"]),
         "RecorderStatus properties must match schema.json"
     );
+
+    let schema_components: BTreeSet<String> = defs["HealthComponent"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let rust_components: BTreeSet<String> = HealthComponent::ALL
+        .iter()
+        .map(|c| c.as_str().to_string())
+        .collect();
+    assert_eq!(rust_components, schema_components);
+
+    let schema_comp_states: BTreeSet<String> = defs["ComponentHealthState"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let rust_comp_states: BTreeSet<String> = ComponentHealthState::ALL
+        .iter()
+        .map(|s| s.as_str().to_string())
+        .collect();
+    assert_eq!(rust_comp_states, schema_comp_states);
 
     let schema_states: BTreeSet<String> = defs["RecorderStatus"]["properties"]["state"]["enum"]
         .as_array()

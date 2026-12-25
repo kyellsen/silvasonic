@@ -178,7 +178,7 @@ class TestHeartbeats:
             status="error",
             components={
                 "indexer": {"healthy": True},
-                "optional": {"healthy": False, "required": False},
+                "reconciler": {"healthy": False, "required": False},
                 "janitor": {"healthy": False, "details": "disk full"},
                 "upload_worker": {"healthy": False},
             },

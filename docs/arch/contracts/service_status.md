@@ -1,7 +1,7 @@
 # Contract: `service-status`
 
-> **Status:** Normative (**AS-IS** envelope & API reader; **TO-BE** typed `RecorderStatus`, `version`, and `stopped` semantics in Stage 1–2) · **Version:** `1.0.0`
-> **Source Model:** `silvasonic.core.schemas.status.HeartbeatPayload` (with nested `RecorderStatus`)
+> **Status:** Normative (**AS-IS** envelope, typed health components/states, `AnalysisMeta`, typed `RecorderStatus`, `version`, and `stopped` semantics) · **Version:** `1.1.0`
+> **Source Model:** `silvasonic.core.schemas.status.HeartbeatPayload` (with `ServiceHealth`, `ComponentHealth`, `HealthComponent`, `ComponentHealthState`, `ServiceMeta`, `AnalysisMeta`, `RecorderStatus`)
 > **JSON Schema:** [`contracts/service-status/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/service-status/schema.json)
 > **Authority:** [ADR-0041](../../adr/0041-service-status-and-logs-without-redis.md), [ADR-0042](../../adr/0042-native-units-rust-first.md) (D-4, D-5, D-8, B-2, B-3, B-3a, B-5, B-5a)
 
@@ -30,11 +30,26 @@ Readers never rely on comparing `timestamp` against the wall clock, because a st
 
 Top-level fields on `HeartbeatPayload`:
 
-*   **`contract_version`** (optional integer `>= 1`, default `1`): Contract major version (absent means `1`). Readers refuse only `contract_version > 1`.
-*   **`service`, `instance_id`, `timestamp`, `health`, `activity`, `meta`** (required): Base status envelope emitted by every station service.
+*   **`contract_version`** (optional integer `>= 1`, default `1`): Contract major version (absent means `1`). Readers (`silvasonic.api.heartbeats`, `silvasonic.controller.recorder_health`, `StatusFilesMonitor`, and the Rust Recorder parser) refuse any document with `contract_version > 1` before full schema validation and log the refused version.
+*   **`service`, `instance_id`, `timestamp`, `activity`** (required): Base status envelope emitted by every station service.
+*   **`health`** (required, [`ServiceHealth`](#41-typed-servicehealth-and-component-states-v110)): Typed service health object carrying `status` (`"ok"` or `"error"`), optional `live` (`bool`), and `components` keyed by the closed `HealthComponent` enum.
+*   **`meta`** (required, [`ServiceMeta`](#42-typed-analysismeta-v110)): Open telemetry map carrying optional `resources`, typed `analysis` counters (`AnalysisMeta`) for analysis workers, and optional service-specific sections.
 *   **`interval_s`** (optional float `> 0`, default `10.0` when absent/null): Expected seconds until the next status update.
 *   **`version`** (optional non-empty string, B-5, B-5a): For the native Recorder, **one version source** compiled in at build time from `SILVASONIC_RELEASE_VERSION` (`<version>+<short_sha>`, matching `<manifest.version>+<manifest.commit[:8]>` and the release directory basename `/opt/silvasonic/releases/<version>+<sha>/`), or `<crate>-dev` otherwise (e.g. `"0.13.0-dev"`). `--version` and `status.json` `version` report this exact string; the installer refuses any binary naming another release and verifies `status.version == <manifest.version>+<manifest.commit[:8]>` during rolling restarts and acceptance (B-5a, B-8). Optional for every service.
-*   **`recorder`** (optional [`RecorderStatus`](#5-typed-recorderstatus-model-b-5)): Typed status block emitted by native Recorder instances. Keeping `recorder` as its own typed top-level field (rather than tightening `meta: dict[str, Any]`) exports `$defs.RecorderStatus` directly from Pydantic while keeping `HeartbeatPayload` 100 % backward-compatible with legacy Python Recorder `meta.recording` dicts during the Stage 1 transition.
+*   **`recorder`** (optional [`RecorderStatus`](#5-typed-recorderstatus-model-b-5)): Typed status block emitted by native Recorder instances. Keeping `recorder` as its own typed top-level field (rather than tightening `meta`) exports `$defs.RecorderStatus` directly from Pydantic while keeping `HeartbeatPayload` 100 % backward-compatible with legacy Python Recorder `meta.recording` dicts during the Stage 1 transition.
+
+### 4.1 Typed `ServiceHealth` and Component States (v1.1.0)
+
+Within major version `1`, `health` (`ServiceHealth`) and each entry in `health.components` (`ComponentHealth`) are typed in `silvasonic.core.schemas.status` and exported into `contracts/service-status/schema.json`:
+
+*   **`HealthComponent`** (closed string enum): `init`, `main`, `service`, `database`, `database_schema`, `recorder`, `disk_space`, `controller`, `reconciler`, `recorders`, `device_scan`, `worker_markers`, `status_files`, `processor`, `indexer`, `janitor`, `upload_worker`, `birdnet`, `bats`, `fleet`.
+*   **`ComponentHealthState`** (closed string enum): `running`, `idle`, `starting`, `stopped`, `failed`.
+*   **`ComponentHealth`**: `healthy` (required `bool`), `details` (optional `str`, default `""`), `required` (optional `bool`, default `true`), and `state` (optional `ComponentHealthState | null`, default `null`).
+*   **Rolling-update compatibility (v1.0.0 → v1.1.0):** `state` is optional so readers accept status files written by services of the previous release (`<= v0.9.6`) that still encode idle/stopped states in `details` (`"idle"`, `"polling"`, `"state: outside_window"`, `"state: disabled"`). When `state` is present, readers use `state` directly and treat `details` as operator-facing prose; the legacy `details` fallback in `silvasonic.api.station_status` is marked with `LEGACY_DETAILS_REMOVE_IN = "v0.11.0"`.
+
+### 4.2 Typed `AnalysisMeta` (v1.1.0)
+
+Analysis workers (BirdNET, bats) emit their operational counters under `meta.analysis` using the typed `AnalysisMeta` model (`backlog_pending`, `total_analyzed`, `total_detections`, `total_errors`, `avg_inference_ms`, plus optional `total_silent`, `total_skipped`, `windows_total`, `windows_active`). `ServiceMeta` remains open (`additionalProperties: true`) for other telemetry sections (`resources`, `host_resources`, `recording`, `indexer`, `janitor`, `cloud_sync`, `model`, etc.).
 
 ## 5. Typed `RecorderStatus` Model (B-5)
 

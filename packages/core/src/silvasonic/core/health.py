@@ -29,11 +29,13 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
+
 _conditions_lock = threading.Lock()
 _conditions: dict[str, str] = {}
 
 
-def report_condition(component: str, details: str | None) -> bool:
+def report_condition(component: HealthComponent | str, details: str | None) -> bool:
     """Report a fault of this process, or clear it.
 
     The service keeps running; its health endpoint answers ``503`` and its
@@ -49,11 +51,12 @@ def report_condition(component: str, details: str | None) -> bool:
         Whether the call changed what is reported, so the caller can log a
         change of state once instead of every time it checks.
     """
+    key = str(component)
     with _conditions_lock:
         if details is None:
-            return _conditions.pop(component, None) is not None
-        changed = _conditions.get(component) != details
-        _conditions[component] = details
+            return _conditions.pop(key, None) is not None
+        changed = _conditions.get(key) != details
+        _conditions[key] = details
         return changed
 
 
@@ -86,16 +89,17 @@ class HealthMonitor:
 
     def update_status(
         self,
-        component: str,
+        component: HealthComponent | str,
         is_healthy: bool,
         details: str = "",
         *,
         required: bool = True,
+        state: ComponentHealthState | None = None,
     ) -> None:
         """Update the health status of a component.
 
         Args:
-            component: Name of the component (e.g. ``"database"``).
+            component: Name of the component (e.g. ``HealthComponent.DATABASE``).
             is_healthy: Whether the component is currently healthy.
             details: Human-readable details string.
             required: If ``False``, this component is **optional** and
@@ -103,12 +107,22 @@ class HealthMonitor:
                 this for external dependencies that may be unavailable
                 in certain environments (e.g. Podman socket in smoke
                 tests).  Default: ``True``.
+            state: Typed lifecycle state of this component. Defaults to
+                ``ComponentHealthState.RUNNING`` when healthy and
+                ``ComponentHealthState.FAILED`` when unhealthy.
         """
+        resolved_state = (
+            state
+            if state is not None
+            else (ComponentHealthState.RUNNING if is_healthy else ComponentHealthState.FAILED)
+        )
+        resolved_details = details if details or state is None else state.value
         with self._lock:
-            self._components[component] = {
+            self._components[str(component)] = {
                 "healthy": is_healthy,
-                "details": details,
+                "details": resolved_details,
                 "required": required,
+                "state": resolved_state.value,
             }
 
     def touch(self) -> None:
@@ -146,7 +160,12 @@ class HealthMonitor:
         with self._lock:
             components = self._components.copy()
         for component, details in process_conditions().items():
-            components[component] = {"healthy": False, "details": details, "required": True}
+            components[component] = {
+                "healthy": False,
+                "details": details,
+                "required": True,
+                "state": ComponentHealthState.FAILED.value,
+            }
 
         live = self.is_live()
         required = [c for c in components.values() if c.get("required", True)]

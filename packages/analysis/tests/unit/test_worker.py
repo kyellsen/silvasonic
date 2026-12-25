@@ -748,6 +748,7 @@ class TestMarkerGatedLifecycle:
                 "healthy": False,
                 "details": "model file not the pinned one",
                 "required": True,
+                "state": "failed",
             }
 
             # Removing the marker must interrupt hold_unhealthy, call release_model(), and go idle.
@@ -761,6 +762,7 @@ class TestMarkerGatedLifecycle:
                 "healthy": True,
                 "details": "idle",
                 "required": True,
+                "state": "idle",
             }
 
             # Re-creating the marker retries ready_model() and activates normally.

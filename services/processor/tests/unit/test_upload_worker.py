@@ -11,6 +11,7 @@ import pytest
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import SyncSettings
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 from silvasonic.processor.modules.path_builder import build_remote_path
 from silvasonic.processor.modules.rclone_client import RcloneResult
 from silvasonic.processor.modules.work_poller import PendingRecording
@@ -571,7 +572,11 @@ async def test_no_upload_without_a_station_id(worker: UploadWorker) -> None:
     assert batches == []
     health = cast("MagicMock", worker.health)
     health.update_status.assert_called_with(
-        "upload_worker", False, "error: no_station_id", required=False
+        HealthComponent.UPLOAD_WORKER,
+        False,
+        "error: no_station_id",
+        required=False,
+        state=ComponentHealthState.FAILED,
     )
     assert [e["event"] for e in logs if e["log_level"] == "warning"] == [
         "upload_worker.no_station_id"
@@ -642,7 +647,11 @@ async def test_module_switch_gates_uploads(
     if not enabled:
         health = cast("MagicMock", worker.health)
         health.update_status.assert_any_call(
-            "upload_worker", True, "state: disabled", required=False
+            HealthComponent.UPLOAD_WORKER,
+            True,
+            "",
+            required=False,
+            state=ComponentHealthState.STOPPED,
         )
 
 
@@ -675,7 +684,11 @@ async def test_crash_health_status_omits_exception_text(worker: UploadWorker) ->
 
     health = cast("MagicMock", worker.health)
     health.update_status.assert_called_once_with(
-        "upload_worker", False, "crash: ValueError", required=False
+        HealthComponent.UPLOAD_WORKER,
+        False,
+        "crash: ValueError",
+        required=False,
+        state=ComponentHealthState.FAILED,
     )
     assert all(secret not in str(c) for c in health.update_status.call_args_list)
 
@@ -813,11 +826,14 @@ async def test_invalid_sync_settings_are_logged_without_their_values(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("enabled", "details", "healthy"),
-    [(True, "error: config_invalid", False), (False, "state: disabled", True)],
+    ("enabled", "details", "healthy", "state"),
+    [
+        (True, "error: config_invalid", False, "failed"),
+        (False, "stopped", True, "stopped"),
+    ],
 )
 async def test_a_refused_sync_row_stops_the_upload_loudly(
-    tmp_path: Path, enabled: bool, details: str, healthy: bool
+    tmp_path: Path, enabled: bool, details: str, healthy: bool, state: str
 ) -> None:
     """A refused row uploads nothing and says so; the Processor itself stays healthy.
 
@@ -845,6 +861,7 @@ async def test_a_refused_sync_row_stops_the_upload_loudly(
         "healthy": healthy,
         "details": details,
         "required": False,
+        "state": state,
     }
     assert status["status"] == "ok"
 
