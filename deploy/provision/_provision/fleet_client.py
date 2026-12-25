@@ -48,7 +48,12 @@ class FleetError(RuntimeError):
 
 
 class FleetUnavailableError(FleetError):
-    """Raised when the fleet server cannot be reached or lacks station registration (404/405)."""
+    """Raised when the fleet server is unreachable, fails TLS, or lacks registration (404/405)."""
+
+    def __init__(self, message: str, *, reason_kind: str = "unreachable") -> None:
+        """Record the coarse unavailability category (*reason_kind*) and message."""
+        self.reason_kind = reason_kind
+        super().__init__(message)
 
 
 class FleetRedirectError(FleetError):
@@ -165,9 +170,16 @@ def _stdlib_http_transport(
         resp_body = resp.read()
         resp_headers = dict(resp.getheaders())
         return resp.status, resp_headers, resp_body
+    except ssl.SSLError as exc:
+        raise FleetUnavailableError(
+            f"fleet administration listener TLS certificate refused ({exc.__class__.__name__}: "
+            f"{exc})",
+            reason_kind="certificate_refused",
+        ) from exc
     except (OSError, http.client.HTTPException, TimeoutError) as exc:
         raise FleetUnavailableError(
-            f"fleet administration listener unreachable ({exc.__class__.__name__}: {exc})"
+            f"fleet administration listener unreachable ({exc.__class__.__name__}: {exc})",
+            reason_kind="unreachable",
         ) from exc
     finally:
         conn.close()
@@ -281,7 +293,8 @@ class FleetAdminClient:
 
         if status in {404, 405}:
             raise FleetUnavailableError(
-                f"fleet server does not support PUT /stations/{{station_id}} (HTTP {status})"
+                f"no station registration on this server (HTTP {status})",
+                reason_kind="unsupported",
             )
 
         code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)

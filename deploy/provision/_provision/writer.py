@@ -82,6 +82,7 @@ class ProvisionedMediumResult:
     ssh_host_key_fingerprints: dict[str, str]
     total_bytes: int
     total_seconds: float
+    token_may_exist_on_server: bool = False
 
     @property
     def short_id(self) -> str:
@@ -90,7 +91,7 @@ class ProvisionedMediumResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict (zero secrets)."""
-        return {
+        out: dict[str, Any] = {
             "batch_id": self.batch_id,
             "station_id": self.station_id,
             "short_id": self.short_id,
@@ -106,6 +107,9 @@ class ProvisionedMediumResult:
             "total_bytes": self.total_bytes,
             "total_seconds": round(self.total_seconds, 4),
         }
+        if self.token_may_exist_on_server:
+            out["token_may_exist_on_server"] = True
+        return out
 
 
 def _parse_child_refusal_json(
@@ -616,12 +620,15 @@ def write_station(
         token_id: str | None = None
         token_prefix: str | None = None
         token_status: str | None = None
+        token_may_exist_on_server = False
+        token_pending_reason: str | None = None
         active_fleet_client: fleet_client.FleetAdminClient | None = None
 
         if spec.fleet_url is not None:
             resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
             if resolved_admin_url is None:
                 token_status = "pending"
+                token_pending_reason = "not_configured"
                 emit(
                     "Fleet administration listener URL is not configured; finishing medium "
                     "without fleet.env or token (token: pending)."
@@ -633,6 +640,7 @@ def write_station(
                     transport=fleet_transport,
                 )
                 active_fleet_client = client
+                put_succeeded = False
                 try:
                     # R3 (M3): once PUT may reach the server, preserve the station_id across
                     # Ctrl-C, 5xx, or lost responses; only a 409 conflict on a fresh reservation
@@ -648,6 +656,7 @@ def write_station(
                         if not reservation.is_retry:
                             fleet_registered = False
                         raise
+                    put_succeeded = True
                     # Revoke every prior token by ledger id AND any server-side stray token for
                     # this station_id (e.g. from a lost POST response or pre-started kill, H1/L4).
                     server_token_ids = client.list_tokens_for_station(reservation.station_id)
@@ -661,20 +670,53 @@ def write_station(
                     token_id = minted.token_id
                     token_prefix = minted.token_prefix
                     token_status = "minted"
-                except fleet_client.FleetUnavailableError:
+                except fleet_client.FleetUnavailableError as exc:
                     token_status = "pending"
+                    cause_detail = redactor.redact(str(exc))
+                    if put_succeeded:
+                        token_may_exist_on_server = True
+                        token_pending_reason = "token_request_no_answer"
+                        emit(
+                            "Station registration succeeded, but the token request failed without "
+                            f"an answer ({cause_detail}); a token may exist on the server and "
+                            "the next run will revoke it. Finishing medium without fleet.env or "
+                            "token (token: pending)."
+                        )
+                    elif exc.reason_kind == "certificate_refused":
+                        token_pending_reason = "certificate_refused"
+                        emit(
+                            f"Fleet administration server certificate refused ({cause_detail}); "
+                            "finishing medium without fleet.env or token (token: pending)."
+                        )
+                    elif exc.reason_kind == "unsupported":
+                        token_pending_reason = "no_station_registration"
+                        emit(
+                            f"Fleet administration server has no station registration on this "
+                            f"server ({cause_detail}); finishing medium without fleet.env or "
+                            "token (token: pending)."
+                        )
+                    else:
+                        token_pending_reason = "unreachable"
+                        emit(
+                            f"Fleet administration server unreachable ({cause_detail}); "
+                            "finishing medium without fleet.env or token (token: pending)."
+                        )
+            if token_status == "pending" and (
+                reservation.prior_token_ids or reservation.prior_token_may_exist_on_server
+            ):
+                if reservation.prior_token_ids:
+                    prior_list = ", ".join(reservation.prior_token_ids)
                     emit(
-                        "Fleet administration server could not be reached or does not support "
-                        "station registration; finishing medium without fleet.env or token "
-                        "(token: pending)."
+                        f"Warning: prior fleet token(s) ({prior_list}) from an interrupted run "
+                        "could not be revoked while the fleet administration server is "
+                        "unavailable; revoke them or run 'enrol' once the server is reachable."
                     )
-            if token_status == "pending" and reservation.prior_token_ids:
-                prior_list = ", ".join(reservation.prior_token_ids)
-                emit(
-                    f"Warning: prior fleet token(s) ({prior_list}) from an interrupted run "
-                    "could not be revoked while the fleet administration server is unavailable; "
-                    "revoke them or run 'enrol' once the server is reachable."
-                )
+                if reservation.prior_token_may_exist_on_server:
+                    emit(
+                        "Warning: a prior run left a token that may exist on the server and "
+                        "could not be revoked while the fleet administration server is "
+                        "unavailable; the next online run will revoke it."
+                    )
 
         # 7. Step 1 (ledger): append `started` IMMEDIATELY after registration/token minting
         #    and BEFORE staging or touching the disk (H1 / R2 / N6).
@@ -696,6 +738,8 @@ def write_station(
             token_id=token_id,
             token_prefix=token_prefix,
             token_status=token_status,
+            token_may_exist_on_server=token_may_exist_on_server,
+            token_pending_reason=token_pending_reason,
             ssh_host_key_fingerprints=None,
             redactor=redactor,
         )
@@ -803,6 +847,8 @@ def write_station(
                     token_id=token_id,
                     token_prefix=token_prefix,
                     token_status=token_status,
+                    token_may_exist_on_server=token_may_exist_on_server,
+                    token_pending_reason=token_pending_reason,
                     ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
                     redactor=redactor,
                 )
@@ -821,6 +867,7 @@ def write_station(
                     ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
                     total_bytes=write_res.total_bytes,
                     total_seconds=write_res.total_seconds,
+                    token_may_exist_on_server=token_may_exist_on_server,
                 )
         except Exception:
             if not child_started:
