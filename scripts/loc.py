@@ -105,7 +105,7 @@ def categorize(filepath: str) -> str:
 def get_service_name(filepath: str) -> str:
     """Return the module/service name for the breakdown table.
 
-    Classifies into svc:name, pkg:name, or sys:name to cover 100% of the repo.
+    Classifies into svc:name, central:name, pkg:name, or sys:name to cover 100% of the repo.
     """
     parts = Path(filepath).parts
     if not parts:
@@ -115,6 +115,8 @@ def get_service_name(filepath: str) -> str:
 
     if top_dir == "services" and len(parts) >= 2:
         return f"svc:{parts[1]}"
+    elif top_dir == "central" and len(parts) >= 2:
+        return f"central:{parts[1]}"
     elif top_dir == "packages" and len(parts) >= 2:
         return f"pkg:{parts[1]}"
     elif top_dir in ("scripts", "docs"):

@@ -21,7 +21,7 @@ dependencies = [
 
 [tool.uv.workspace]
 # UV automatically discovers all Python packages in these directories
-members = ["services/*", "packages/*"]
+members = ["services/*", "central/*", "packages/*"]
 exclude = [
     "services/database",
     "packages/tests",
@@ -163,7 +163,7 @@ mypy-init-return = true
 # call is checked for missing, unknown and aliased fields, frozen models and
 # (in pydantic's lax mode) the argument types.
 [tool.ty.src]
-include = ["conftest.py", "deploy/layout", "deploy/provision", "deploy/slot/usr/local/libexec", "packages", "scripts", "services", "tests"]
+include = ["central", "conftest.py", "deploy/layout", "deploy/provision", "deploy/slot/usr/local/libexec", "packages", "scripts", "services", "tests"]
 
 [tool.ty.environment]
 # scripts/ import their siblings by bare name (`from common import ...`), as
@@ -205,7 +205,7 @@ timeout = 120  # catches a hang; a busy workstation takes a slow test past 30 s
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 # testpaths searches these directories recursively for test_*.py
-testpaths = ["tests", "services", "packages"]
+testpaths = ["tests", "services", "central", "packages"]
 python_files = ["test_*.py"]
 addopts = "-v --durations=10 --import-mode=importlib"
 # An ini option, not in addopts: the test scripts replace addopts (scripts/test.py).

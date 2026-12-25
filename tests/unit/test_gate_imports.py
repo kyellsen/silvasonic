@@ -171,7 +171,11 @@ RULES = (
 def _source_roots() -> list[Path]:
     return sorted(
         path
-        for pattern in ("packages/*/src/silvasonic", "services/*/src/silvasonic")
+        for pattern in (
+            "packages/*/src/silvasonic",
+            "services/*/src/silvasonic",
+            "central/*/src/silvasonic",
+        )
         for path in ROOT.glob(pattern)
     )
 

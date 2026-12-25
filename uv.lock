@@ -2444,7 +2444,7 @@ requires-dist = [
     { name = "silvasonic-birdnet", editable = "services/birdnet" },
     { name = "silvasonic-controller", editable = "services/controller" },
     { name = "silvasonic-core", editable = "packages/core" },
-    { name = "silvasonic-fleet", editable = "services/fleet" },
+    { name = "silvasonic-fleet", editable = "central/fleet" },
     { name = "silvasonic-fleet-agent", editable = "services/fleet-agent" },
     { name = "silvasonic-network-helper", editable = "services/network-helper" },
     { name = "silvasonic-processor", editable = "services/processor" },
@@ -2645,7 +2645,7 @@ dev = [{ name = "tenacity", specifier = ">=9.1.4" }]
 
 [[package]]
 name = "silvasonic-fleet"
-source = { editable = "services/fleet" }
+source = { editable = "central/fleet" }
 dependencies = [
     { name = "apprise" },
     { name = "fastapi" },

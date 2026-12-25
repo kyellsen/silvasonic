@@ -7,7 +7,7 @@ The agent itself cannot report that often (its interval is at least 60
 seconds); ``test_fleet_reporting.py`` runs it against the server.
 
 The reports are the frozen report of a station version
-(``services/fleet/tests/fixtures/reports``) with fresh ids and times. Both
+(``central/fleet/tests/fixtures/reports``) with fresh ids and times. Both
 stations carry the same name, as two stations left at their default would:
 the server tells them apart by their ids.
 """
@@ -55,7 +55,7 @@ STATION_NAME = "Fleet Station"
 
 _REPORT = (
     Path(__file__).resolve().parents[2]
-    / "services/fleet/tests/fixtures/reports/report_dev_1a16ccb_least.json"
+    / "central/fleet/tests/fixtures/reports/report_dev_1a16ccb_least.json"
 )
 _TIMESTAMP = re.compile(r'"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z"')
 _RETRY_AFTER = re.compile(r"^retry-after:\s*(\d+)\s*$", re.IGNORECASE | re.MULTILINE)

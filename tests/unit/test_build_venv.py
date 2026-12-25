@@ -137,6 +137,7 @@ class TestBuildVenvCliAndPaths:
         for pyproject in (
             *(_ROOT / "packages").glob("*/pyproject.toml"),
             *(_ROOT / "services").glob("*/pyproject.toml"),
+            *(_ROOT / "central").glob("*/pyproject.toml"),
         ):
             with pyproject.open("rb") as fh:
                 data = tomllib.load(fh)

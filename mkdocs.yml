@@ -53,6 +53,7 @@ nav:
       - Bats Service: services/bats.md
       - Tailscale Service: services/tailscale.md
       - Fleet-Agent Service: services/fleet_agent.md
+  - Central Applications:
       - Fleet Server: services/fleet.md
   - Deployment:
       - Overview: deployment/README.md

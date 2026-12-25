@@ -58,7 +58,7 @@ FLEET_SERVER = "fleet"
 FLEET_AGENT = "fleet-agent"
 FLEET_PROFILE = "fleet"
 FLEET_SERVER_IMAGE = f"localhost/silvasonic_{FLEET_SERVER}:latest"
-FLEET_SERVER_CONTAINERFILE = "services/fleet/Containerfile"
+FLEET_SERVER_CONTAINERFILE = "central/fleet/Containerfile"
 
 
 def services_to_build(*, fleet: bool, ci: bool = False) -> list[str]:

@@ -2582,7 +2582,7 @@ class TestAdr0056P6bMemoryClassAtBoot:
         assert not (_NATIVE_DIR / "ram_dropin.py").exists(), (
             "deploy/native/ram_dropin.py must be removed"
         )
-        for search_dir in ("deploy", "scripts", "packages", "services"):
+        for search_dir in ("deploy", "scripts", "packages", "services", "central"):
             base = _ROOT / search_dir
             if not base.is_dir():
                 continue

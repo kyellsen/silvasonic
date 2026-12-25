@@ -39,10 +39,10 @@ def _done(
 
 
 def _independent_expected_images(root: Path) -> set[str]:
-    """Independently scan Containerfiles under services/ and deploy/ plus test homes."""
+    """Independently scan Containerfiles under services/, central/ and deploy/ plus test homes."""
     expected: set[str] = set()
 
-    for base_name in ("services", "deploy"):
+    for base_name in ("services", "central", "deploy"):
         base_dir = root / base_name
         if not base_dir.is_dir():
             continue

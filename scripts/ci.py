@@ -296,7 +296,12 @@ def _stage_containerfile_lint() -> StageNote | None:
         print("  Install: https://github.com/hadolint/hadolint#install")
         missing.append("hadolint")
     else:
-        containerfiles = sorted(PROJECT_ROOT.glob("services/*/Containerfile"))
+        containerfiles = sorted(
+            [
+                *PROJECT_ROOT.glob("services/*/Containerfile"),
+                *PROJECT_ROOT.glob("central/*/Containerfile"),
+            ]
+        )
         if not containerfiles:
             print("  No Containerfiles found.")
         else:

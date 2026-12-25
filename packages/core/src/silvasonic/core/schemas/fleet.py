@@ -7,7 +7,7 @@ of the schema it implements there, and every field the contract's name
 A station's report is an envelope around documents the Station API serves,
 so the station shapes come from :mod:`silvasonic.core.schemas.api` and are
 not defined a second time.  The ``fleet-agent`` on the station builds a
-:class:`StationReport`; the fleet server (``services/fleet``) validates one
+:class:`StationReport`; the fleet server (``central/fleet``) validates one
 and answers with the remaining models.
 """
 

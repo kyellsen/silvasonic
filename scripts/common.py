@@ -479,7 +479,7 @@ def fmt_duration(seconds: float) -> str:
 def discover_cov_args() -> list[str]:
     """Dynamically discover all measurable packages for pytest --cov flags.
 
-    Scans services/*/src/ and packages/*/src/ for Python packages.
+    Scans services/*/src/, central/*/src/ and packages/*/src/ for Python packages.
     Handles namespace packages (e.g. src/silvasonic/controller/) where
     the intermediate `silvasonic/` directory has no __init__.py.
 
@@ -488,7 +488,7 @@ def discover_cov_args() -> list[str]:
     """
     cov_args: list[str] = []
 
-    for parent_dir in ("services", "packages"):
+    for parent_dir in ("services", "central", "packages"):
         parent = _PROJECT_ROOT / parent_dir
         if not parent.is_dir():
             continue
