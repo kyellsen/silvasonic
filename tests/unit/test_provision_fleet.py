@@ -114,9 +114,7 @@ class TestFleetAdminClientRealApp:
         assert items[0]["id"] == tok2.token_id
         assert items[0]["station_id"] == station_id
 
-    def test_put_409_conflict_stops_with_server_reason(
-        self, real_fleet_client: TestClient
-    ) -> None:
+    def test_put_409_conflict_stops_with_server_reason(self, real_fleet_client: TestClient) -> None:
         from _provision import fleet_client
 
         client = fleet_client.FleetAdminClient(
