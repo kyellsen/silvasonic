@@ -11,6 +11,7 @@ Every contract lives under `contracts/<name>/`:
 ```text
 contracts/<name>/
 ├── schema.json          # Generated from packages/core — NEVER edit by hand
+├── schema.prev.json     # Schema of the last release (refreshed by the release author in the release commit)
 └── examples/
     ├── valid_*.json     # Payloads every implementation MUST accept
     ├── invalid_*.json   # Payloads every implementation MUST reject
@@ -64,6 +65,7 @@ Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.P
     *   Within a major version, **nothing is removed**, renamed, or narrowed in type/enum, and no new required field is added.
 *   **MAJOR (`x.0.0`):** Breaking changes (removing/renaming a field, making a field required, narrowing a type or enum).
     *   For `fleet-report`, the wire `protocol_version` integer tracks major versions and the fleet server **must accept both the current (`N`) and previous (`N - 1`) protocol version** so stations and servers can upgrade independently.
+*   **Automated breaking-change gate:** Every contract ships the previous release's `schema.prev.json` beside `schema.json` (and `docs/api/openapi.prev.yaml` and `docs/api/fleet-openapi.prev.yaml` sit beside the OpenAPI documents). `tests/unit/test_contract_compat.py` and `scripts/contract_compat.py --check` fail when a property disappears, becomes required, narrows its type or bounds, or loses an allowed enum value without a new major version (with OpenAPI documents governed by ADR-0032). The release author refreshes all `*.prev.*` baselines in the release commit via `uv run python scripts/contract_compat.py --refresh-baseline` ([release checklist §1](../docs/development/release_checklist.md)).
 
 ## How to Change a Contract
 
@@ -76,4 +78,4 @@ Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.P
    ```
 5. Add or update `examples/valid_*.json` and `examples/invalid_*.json` to cover the new behaviour — **never weaken or delete a historical valid example** within the same major version.
 6. Update the prose specification in `docs/arch/contracts/`.
-7. Run the contract unit tests (`tests/unit/test_contracts.py`) and the Rust contract test suite before committing.
+7. Run the contract unit tests (`tests/unit/test_contracts.py` and `tests/unit/test_contract_compat.py`) and the Rust contract test suite before committing.

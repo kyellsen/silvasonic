@@ -24,10 +24,10 @@ contracts/<name>/schema.json                     (Checked-in Draft 2020-12 JSON 
 | Contract | File / Transport | Producer → Consumer | Status | Spec |
 | --- | --- | --- | --- | --- |
 | `recorder-config` | `<data_root>/config/recorder/<instance_id>.json` | Controller → Recorder | **TO-BE** | [Recorder Config](recorder_config.md) |
-| `service-status` | `<runtime_path>/<instance_id>/status.json` | Every service → API, Controller | **AS-IS** (`RecorderStatus` **TO-BE**) | [Service Status](service_status.md) |
+| `service-status` | `<runtime_path>/<instance_id>/status.json` | Every service → API, Controller | **AS-IS** | [Service Status](service_status.md) |
 | `segment-journal` | `<data_root>/recorder/<workspace_name>/journal/segments-YYYY-MM-DD.jsonl` | Recorder → Processor Indexer | **TO-BE** | [Segment Journal](segment_journal.md) |
 | `release-manifest` | `/opt/silvasonic/releases/<version>+<sha>/manifest.json` | CI → Station installer / Fleet | **TO-BE** | [Release Manifest](release_manifest.md) |
-| `fleet-report` | Outbound HTTPS `POST /api/v1/reports` | Fleet-Agent → Fleet Server | **AS-IS** (`protocol_version` **TO-BE** in services) | [Fleet Report](fleet_report.md) |
+| `fleet-report` | Outbound HTTPS `POST /api/v1/reports` | Fleet-Agent → Fleet Server | **AS-IS** | [Fleet Report](fleet_report.md) |
 | `migration-journal` | `<data_root>/database/migration-journal.json` | Database Migrate ↔ Database Recover | **AS-IS** | [Migration Journal](migration_journal.md) |
 | `slot-bundle` | `manifest.json` inside `<release>-<platform>.slot.tar` | Slot Bundle Builder → `silvasonic-slot` | **AS-IS** | [Slot Bundle](slot_bundle.md) |
 
