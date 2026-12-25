@@ -2558,7 +2558,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
     def test_m1_r2_stock_workstation_permission_denied_defers_to_root_child_while_eio_fails_closed(
         self, tmp_path: Path, real_fleet_client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Review 2 M1: chmod 0 defers to root child while real EIO still fails closed."""
+        """chief_2 #1: root --inspect reads 0660 disks before prompt; EIO fails closed."""
         import errno
         import stat
 
@@ -2574,11 +2574,20 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             tmp_path, station_names=("Blank Stock", "Station Stock")
         )
 
-        # 1. Blank disk unreadable by operator (chmod 0), readable by root child: MUST write!
+        # 1. Blank chmod-0 disk readable by root --inspect & child: writes cleanly!
         blank_path = _make_sparse_disk(tmp_path / "stock_blank.raw")
         blank_disk = _disk_info_for_sparse(blank_path, serial="STOCK-BLANK-1")
         blank_path.chmod(0)
         prompts_blank: list[str] = []
+
+        def _root_inspect_blank(dev: Path, **_kw: Any) -> writer_child.DiskInspection:
+            blank_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            try:
+                return writer_child.inspect_target_disk(
+                    dev, facts_reader=lambda: [blank_disk], _allow_sparse_file_for_tests=True
+                )
+            finally:
+                blank_path.chmod(0)
 
         def _root_child_blank(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
             blank_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
@@ -2598,22 +2607,23 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                 fleet_admin_url="http://fleet-admin.example.invalid",
                 fleet_transport=_asgi_transport(real_fleet_client),
                 facts_reader=lambda: [blank_disk],
+                inspector_runner=_root_inspect_blank,
                 confirm_fn=lambda p: (prompts_blank.append(p), "y")[1],
                 child_runner=_root_child_blank,
                 _allow_sparse_file_for_tests=True,
             )
             assert res_blank.station_name == "Blank Stock"
             assert len(prompts_blank) == 1
-            assert "permission denied" in prompts_blank[0].lower()
-            assert "root writer child" in prompts_blank[0].lower()
+            assert "Contents:" in prompts_blank[0]
+            assert "blank" in prompts_blank[0].lower()
             parsed = table.parse_gpt(blank_path)
             assert str(parsed.disk_guid) == res_blank.gpt_guid
         finally:
             blank_path.chmod(0o600)
             blank_path.unlink(missing_ok=True)
 
-        # 2. Existing station disk unreadable by operator, readable by root child:
-        #    parent notifies in prompt, root child refuses untouched and minted token is revoked!
+        # 2. Existing station disk unreadable by operator: root --inspect refuses BEFORE prompt,
+        #    fleet registration, token minting, or ledger!
         st_path = _create_station_gpt_disk(
             tmp_path / "stock_station.raw",
             station_id=str(uuid.uuid4()),
@@ -2624,6 +2634,15 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         st_path.chmod(0)
         prompts_st: list[str] = []
         child_ran = False
+
+        def _root_inspect_station(dev: Path, **_kw: Any) -> writer_child.DiskInspection:
+            st_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            try:
+                return writer_child.inspect_target_disk(
+                    dev, facts_reader=lambda: [st_disk], _allow_sparse_file_for_tests=True
+                )
+            finally:
+                st_path.chmod(0)
 
         def _root_child_station(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
             nonlocal child_ran
@@ -2646,24 +2665,23 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                     fleet_admin_url="http://fleet-admin.example.invalid",
                     fleet_transport=_asgi_transport(real_fleet_client),
                     facts_reader=lambda: [st_disk],
+                    inspector_runner=_root_inspect_station,
                     confirm_fn=lambda p: (prompts_st.append(p), "y")[1],
                     child_runner=_root_child_station,
                     _allow_sparse_file_for_tests=True,
                 )
             assert exc_st.value.rule == disks.RULE_STATION_DATA
-            assert child_ran is True
-            assert len(prompts_st) == 1
-            assert "permission denied" in prompts_st[0].lower()
+            assert child_ran is False
+            assert prompts_st == []
             st_path.chmod(0o600)
             assert _sparse_disk_fingerprint(st_path) == before_st_fp
-            # Token minted for Station Stock was revoked when the root child refused!
             toks = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
             assert [t["station_id"] for t in toks] == [res_blank.station_id]
         finally:
             st_path.chmod(0o600)
             st_path.unlink(missing_ok=True)
 
-        # 3. Non-permission EIO in parent still fails closed BEFORE prompt, fleet, or ledger!
+        # 3. Non-permission EIO fails closed BEFORE prompt, fleet, or ledger!
         eio_path = _make_sparse_disk(tmp_path / "eio_disk.raw")
         eio_disk = _disk_info_for_sparse(eio_path, serial="STOCK-EIO-3")
         asked_eio: list[str] = []
@@ -3103,8 +3121,6 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         self, tmp_path: Path
     ) -> None:
         """Review 3 M1: a medium refused untouched by root child is never named as prior medium."""
-        import stat
-
         from _provision import disks, writer, writer_child
 
         from tests.unit.test_provision_disks import _create_station_gpt_disk
@@ -3122,10 +3138,18 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         )
         before_st = _sparse_disk_fingerprint(st_path)
         st_disk = _disk_info_for_sparse(st_path, serial="OLD-STATION-SSD")
-        st_path.chmod(0)
+
+        def _stale_blank_inspector(_dev: Path, **_kw: Any) -> writer_child.DiskInspection:
+            # Simulate a TOCTOU swap: --inspect saw blank, then the writing child sees the
+            # existing station medium and refuses AFTER `started` was written!
+            return writer_child.DiskInspection(
+                disk=st_disk,
+                all_disks=(st_disk,),
+                station_probe=disks.ExistingStationProbe(has_six_labels=False),
+                contents_summary="blank",
+            )
 
         def _root_child_st(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
-            st_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
             plan = writer_child.load_write_plan(plan_path)
             return writer_child.execute_write_plan(
                 plan, facts_reader=lambda: [st_disk], _allow_sparse_file_for_tests=True
@@ -3137,20 +3161,18 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             "secret_command": [str(secret_helper)],
             "_allow_sparse_file_for_tests": True,
         }
-        try:
-            with pytest.raises(disks.DiskRefusalError) as exc_st:
-                writer.write_station(
-                    batch_file,
-                    station_name="Bench One",
-                    device=st_path,
-                    facts_reader=lambda: [st_disk],
-                    confirm_fn=lambda _p: "y",
-                    child_runner=_root_child_st,
-                    **common,
-                )
-            assert exc_st.value.rule == disks.RULE_STATION_DATA
-        finally:
-            st_path.chmod(0o600)
+        with pytest.raises(disks.DiskRefusalError) as exc_st:
+            writer.write_station(
+                batch_file,
+                station_name="Bench One",
+                device=st_path,
+                facts_reader=lambda: [st_disk],
+                inspector_runner=_stale_blank_inspector,
+                confirm_fn=lambda _p: "y",
+                child_runner=_root_child_st,
+                **common,
+            )
+        assert exc_st.value.rule == disks.RULE_STATION_DATA
         assert _sparse_disk_fingerprint(st_path) == before_st
 
         # Retry Bench One on a blank disk -> MUST NOT warn about OLD-STATION-SSD!
@@ -3210,20 +3232,17 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                 **common,
             )
 
-        st_path.chmod(0)
-        try:
-            with pytest.raises(disks.DiskRefusalError):
-                writer.write_station(
-                    batch_file,
-                    station_name="Bench Two",
-                    device=st_path,
-                    facts_reader=lambda: [st_disk],
-                    confirm_fn=lambda _p: "y",
-                    child_runner=_root_child_st,
-                    **common,
-                )
-        finally:
-            st_path.chmod(0o600)
+        with pytest.raises(disks.DiskRefusalError):
+            writer.write_station(
+                batch_file,
+                station_name="Bench Two",
+                device=st_path,
+                facts_reader=lambda: [st_disk],
+                inspector_runner=_stale_blank_inspector,
+                confirm_fn=lambda _p: "y",
+                child_runner=_root_child_st,
+                **common,
+            )
 
         blank2_path = _make_sparse_disk(tmp_path / "blank_two.raw")
         blank2_disk = _disk_info_for_sparse(blank2_path, serial="BLANK-TWO-2")

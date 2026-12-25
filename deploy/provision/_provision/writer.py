@@ -40,9 +40,11 @@ from _provision.secrets import (
     run_clean_subprocess,
 )
 from _provision.writer_child import (
+    DiskInspection,
     PlanManifestEntry,
     WritePlan,
     WriteResult,
+    inspect_target_disk,
     save_write_plan,
 )
 
@@ -52,6 +54,7 @@ WRITER_CHILD_SCRIPT: Path = Path(__file__).resolve().parent / "writer_child.py"
 ConfirmFn = Callable[[str], str]
 ProgressFn = Callable[[str], None]
 ChildRunner = Callable[..., WriteResult]
+InspectorRunner = Callable[..., DiskInspection]
 
 
 class WriteError(RuntimeError):
@@ -105,6 +108,57 @@ class ProvisionedMediumResult:
         }
 
 
+def _parse_child_refusal_json(
+    stdout_bytes: bytes, *, redactor: SecretRedactor | None
+) -> disks.DiskRefusalError | None:
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    if not stdout_text:
+        return None
+    with contextlib.suppress(json.JSONDecodeError):
+        refusal_doc = json.loads(stdout_text)
+        if (
+            isinstance(refusal_doc, dict)
+            and isinstance(refusal_doc.get("refusal_rule"), str)
+            and isinstance(refusal_doc.get("detail"), str)
+        ):
+            detail_msg = refusal_doc["detail"]
+            if redactor is not None:
+                detail_msg = redactor.redact(detail_msg)
+            return disks.DiskRefusalError(refusal_doc["refusal_rule"], detail_msg)
+    return None
+
+
+def run_sudo_inspector(
+    device_path: Path,
+    *,
+    redactor: SecretRedactor | None = None,
+    runner: disks.SubprocessRunner | None = None,
+) -> DiskInspection:
+    """Spawn the read-only root inspector via ``sudo writer_child.py --inspect`` (chief_2 #1)."""
+    cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--inspect", str(device_path)]
+    if runner is not None:
+        proc = runner(cmd, redactor=redactor, timeout=60.0)
+    else:
+        proc = run_clean_subprocess(cmd, redactor=redactor, timeout=60.0)
+    if proc.returncode != 0:
+        refusal = _parse_child_refusal_json(proc.stdout, redactor=redactor)
+        if refusal is not None:
+            raise refusal
+        stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+        if redactor is not None:
+            stderr_text = redactor.redact(stderr_text)
+        raise WriteError(
+            f"privileged disk inspection failed: {stderr_text or f'exit status {proc.returncode}'}"
+        )
+    try:
+        doc = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WriteError(f"privileged disk inspector returned invalid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise WriteError("privileged disk inspector returned non-object JSON")
+    return DiskInspection.from_dict(doc)
+
+
 def run_sudo_writer_child(
     plan_path: Path,
     *,
@@ -155,19 +209,9 @@ def run_sudo_writer_child(
         stderr_text = "\n".join(stderr_lines)
 
     if returncode != 0:
-        stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-        if stdout_text:
-            with contextlib.suppress(json.JSONDecodeError):
-                refusal_doc = json.loads(stdout_text)
-                if (
-                    isinstance(refusal_doc, dict)
-                    and isinstance(refusal_doc.get("refusal_rule"), str)
-                    and isinstance(refusal_doc.get("detail"), str)
-                ):
-                    detail_msg = refusal_doc["detail"]
-                    if redactor is not None:
-                        detail_msg = redactor.redact(detail_msg)
-                    raise disks.DiskRefusalError(refusal_doc["refusal_rule"], detail_msg)
+        refusal = _parse_child_refusal_json(stdout_bytes, redactor=redactor)
+        if refusal is not None:
+            raise refusal
         detail = stderr_text.strip() or f"exit status {returncode}"
         raise WriteError(f"privileged writer child failed: {detail}")
     try:
@@ -277,7 +321,7 @@ def _build_confirmation_prompt(
     needs_serial_override: bool,
     needs_size_model_override: bool,
     needs_wipe_serial: bool,
-    station_probe_deferred: bool = False,
+    contents_summary: str | None = None,
     prior_medium_warning: str | None = None,
 ) -> str:
     lines = [
@@ -286,16 +330,12 @@ def _build_confirmation_prompt(
         f"id=...{station_id[-6:]})",
         f"Bundle:      {bundle_release}",
     ]
+    if contents_summary is not None:
+        lines.append(f"Contents:    {contents_summary}")
     if figures is not None:
         lines.append(disks.format_size_figures_table(figures))
     if prior_medium_warning is not None:
         lines.append(prior_medium_warning)
-    if station_probe_deferred:
-        lines.append(
-            f"Note: cannot inspect {disk.path} for existing station data as operator "
-            "(permission denied); the root writer child will inspect it before writing "
-            "and refuse any existing station medium unless --wipe and its serial are given."
-        )
 
     if needs_size_model_override:
         expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
@@ -340,6 +380,7 @@ def write_station(
     confirm_fn: ConfirmFn | None = None,
     prompt_text: Callable[[str], str] | None = None,
     prompt_secret: Callable[[str], str] | None = None,
+    inspector_runner: InspectorRunner | None = None,
     child_runner: ChildRunner | None = None,
     rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
     unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
@@ -380,9 +421,9 @@ def write_station(
         formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues)
         raise WriteError(f"batch failed release-aware validation: {formatted}")
 
-    # 2. Discover target disk.
+    # 2. Discover target disk, then inspect it read-only via the root child (--inspect, chief_2 #1).
     explicit_device = device is not None
-    disk, all_disks = _discover_target_disk(
+    discovered_disk, _discovered_all = _discover_target_disk(
         device=device,
         rpiboot=rpiboot,
         gadget_dir=gadget_dir,
@@ -395,6 +436,20 @@ def write_station(
         poll_interval_s=poll_interval_s,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
     )
+    if inspector_runner is not None:
+        inspection = inspector_runner(Path(discovered_disk.path), redactor=redactor)
+    elif _allow_sparse_file_for_tests:
+        inspection = inspect_target_disk(
+            Path(discovered_disk.path),
+            facts_reader=facts_reader,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=True,
+        )
+    else:
+        inspection = run_sudo_inspector(Path(discovered_disk.path), redactor=redactor)
+    disk = inspection.disk
+    all_disks = list(inspection.all_disks)
+    pre_probe = inspection.station_probe
 
     # 3. Reserve station under the ledger lock (ensures parallel writes never collide).
     ledger_path = ledger.ledger_path_for_batch(batch_path)
@@ -439,14 +494,7 @@ def write_station(
         if needs_wipe_serial and disk.serial.strip():
             pre_skip.add(disks.RULE_STATION_DATA)
 
-        pre_probe: disks.ExistingStationProbe | None = None
-        station_probe_deferred = False
-        if disks.RULE_STATION_DATA not in _skip_checks_for_tests:
-            pre_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
-            station_probe_deferred = bool(pre_probe.permission_denied)
-
         def _pre_probe_fn(_p: Path) -> disks.ExistingStationProbe:
-            assert pre_probe is not None
             return pre_probe
 
         disks.validate_target_disk(
@@ -455,8 +503,7 @@ def write_station(
             explicit_device=explicit_device,
             allow_resume_station_id=allow_resume_id,
             allow_desktop_mounts_to_unmount=True,
-            defer_permission_error=True,
-            probe_fn=_pre_probe_fn if pre_probe is not None else None,
+            probe_fn=_pre_probe_fn,
             redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             _skip_checks_for_tests=frozenset(pre_skip),
@@ -483,7 +530,7 @@ def write_station(
             )
             emit(prior_medium_warning)
 
-        # 4. Print disk, station, and real §2.4 figures and ask ONCE (R8).
+        # 4. Print disk, contents, station, and §2.4 figures and ask ONCE (R8, chief_2 #1).
         prompt = _build_confirmation_prompt(
             disk,
             station_spec,
@@ -494,7 +541,7 @@ def write_station(
             needs_serial_override=needs_fixed_serial,
             needs_size_model_override=needs_size_model,
             needs_wipe_serial=needs_wipe_serial,
-            station_probe_deferred=station_probe_deferred,
+            contents_summary=inspection.contents_summary,
             prior_medium_warning=prior_medium_warning,
         )
         answer = ask(prompt).strip()
@@ -529,8 +576,7 @@ def write_station(
             confirmed_wipe_serial=confirmed_wipe_serial,
             allow_resume_station_id=allow_resume_id,
             allow_desktop_mounts_to_unmount=True,
-            defer_permission_error=True,
-            probe_fn=_pre_probe_fn if pre_probe is not None else None,
+            probe_fn=_pre_probe_fn,
             redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             _skip_checks_for_tests=_skip_checks_for_tests,
@@ -681,6 +727,10 @@ def write_station(
                 allow_resume_station_id=allow_resume_id,
                 unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
                 expected_sector_size=disk.logical_sector_size,
+                check_inspected_contents=True,
+                expected_has_six_labels=pre_probe.has_six_labels,
+                expected_station_id=pre_probe.station_id,
+                expected_has_recordings=pre_probe.has_recordings,
             )
             plan_path = staged.root_dir / "write-plan.json"
             save_write_plan(plan, plan_path)

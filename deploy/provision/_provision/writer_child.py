@@ -151,6 +151,10 @@ class WritePlan:
     allow_resume_station_id: str | None = None
     unmount_desktop_mounts: bool = False
     expected_sector_size: int = table.SECTOR_SIZE
+    check_inspected_contents: bool = False
+    expected_has_six_labels: bool = False
+    expected_station_id: str | None = None
+    expected_has_recordings: bool = False
     schema_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
@@ -183,6 +187,10 @@ class WritePlan:
             "allow_resume_station_id": self.allow_resume_station_id,
             "unmount_desktop_mounts": self.unmount_desktop_mounts,
             "expected_sector_size": self.expected_sector_size,
+            "check_inspected_contents": self.check_inspected_contents,
+            "expected_has_six_labels": self.expected_has_six_labels,
+            "expected_station_id": self.expected_station_id,
+            "expected_has_recordings": self.expected_has_recordings,
         }
 
     @classmethod
@@ -251,7 +259,91 @@ class WritePlan:
                 if "expected_sector_size" in doc
                 else table.SECTOR_SIZE
             ),
+            check_inspected_contents=bool(doc.get("check_inspected_contents", False)),
+            expected_has_six_labels=bool(doc.get("expected_has_six_labels", False)),
+            expected_station_id=_opt_str("expected_station_id"),
+            expected_has_recordings=bool(doc.get("expected_has_recordings", False)),
         )
+
+
+@dataclass(frozen=True)
+class DiskInspection:
+    """Read-only root inspection result returned by ``writer_child.py --inspect`` (chief_2 #1)."""
+
+    disk: disks.DiskInfo
+    all_disks: tuple[disks.DiskInfo, ...]
+    station_probe: disks.ExistingStationProbe
+    contents_summary: str
+    schema_version: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to one JSON-compatible document (zero secret material)."""
+        return {
+            "schema_version": self.schema_version,
+            "disk": self.disk.to_dict(),
+            "all_disks": [d.to_dict() for d in self.all_disks],
+            "station_probe": self.station_probe.to_dict(),
+            "contents_summary": self.contents_summary,
+        }
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> DiskInspection:
+        """Validate and deserialize a :class:`DiskInspection`."""
+        if doc.get("schema_version") != 1:
+            raise WriterChildError(
+                f"unsupported inspection schema_version: {doc.get('schema_version')!r}"
+            )
+        raw_disk = doc.get("disk")
+        raw_all = doc.get("all_disks")
+        raw_probe = doc.get("station_probe")
+        contents = doc.get("contents_summary")
+        if (
+            not isinstance(raw_disk, Mapping)
+            or not isinstance(raw_all, list)
+            or not isinstance(raw_probe, Mapping)
+            or not isinstance(contents, str)
+        ):
+            raise WriterChildError("malformed disk inspection JSON document")
+        return cls(
+            schema_version=1,
+            disk=disks.DiskInfo.from_dict(raw_disk),
+            all_disks=tuple(disks.DiskInfo.from_dict(item) for item in raw_all),
+            station_probe=disks.ExistingStationProbe.from_dict(raw_probe),
+            contents_summary=contents,
+        )
+
+
+def inspect_target_disk(
+    device_path: Path,
+    *,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    redactor: SecretRedactor | None = None,
+    _allow_sparse_file_for_tests: bool = False,
+) -> DiskInspection:
+    """Read-only inspection of *device_path* (opens read-only, writes nothing, chief_2 #1)."""
+    all_disks = facts_reader()
+    disk = disks.resolve_device_disk(
+        device_path,
+        all_disks,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+    )
+    if not disk.is_block_device and not (_allow_sparse_file_for_tests and disk.is_regular_file):
+        raise disks.DiskRefusalError(
+            disks.RULE_NODE_TYPE,
+            f"{disk.path} is not a block device; refusing to inspect",
+        )
+    if disk.disk_type == "disk":
+        station_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
+        contents_summary = disks.summarize_disk_contents(disk, station_probe)
+    else:
+        station_probe = disks.ExistingStationProbe(has_six_labels=False)
+        contents_summary = f"non-disk node ({disk.disk_type})"
+    return DiskInspection(
+        disk=disk,
+        all_disks=tuple(all_disks),
+        station_probe=station_probe,
+        contents_summary=contents_summary,
+    )
 
 
 @dataclass(frozen=True)
@@ -805,6 +897,30 @@ def _child_reverify_plan(
             f"--wipe on {disk.path} requires matching confirmed disk serial",
         )
 
+    # Re-verify inspected medium contents if the plan came from --inspect (chief_2 #1).
+    if plan.check_inspected_contents and disks.RULE_STATION_DATA not in _skip_checks_for_tests:
+        fresh_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
+        if fresh_probe.unreadable_io_error:
+            raise disks.DiskRefusalError(
+                disks.RULE_STATION_DATA,
+                fresh_probe.probe_error or f"cannot read {disk.path} in writer child",
+            )
+        if (
+            fresh_probe.has_six_labels != plan.expected_has_six_labels
+            or fresh_probe.station_id != plan.expected_station_id
+            or fresh_probe.has_recordings != plan.expected_has_recordings
+        ):
+            raise disks.DiskRefusalError(
+                disks.RULE_STATION_DATA,
+                f"contents of {disk.path} changed since inspection "
+                f"(expected six_labels={plan.expected_has_six_labels}, "
+                f"station_id={plan.expected_station_id!r}, "
+                f"recordings={plan.expected_has_recordings}; "
+                f"got six_labels={fresh_probe.has_six_labels}, "
+                f"station_id={fresh_probe.station_id!r}, "
+                f"recordings={fresh_probe.has_recordings})",
+            )
+
     # First validate all non-mount rules (and desktop-only mounts if plan allows unmount).
     layout = disks.validate_target_disk(
         disk,
@@ -1239,24 +1355,36 @@ def execute_write_plan(
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="writer_child.py",
-        description="Privileged Silvasonic disk-writer child (invoked via sudo with --plan).",
+        description="Privileged Silvasonic disk inspector and writer child (invoked via sudo).",
     )
-    parser.add_argument(
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
         "--plan",
-        required=True,
         help="Path to the non-secret WritePlan JSON file inside the 0700 RAM staging directory.",
+    )
+    group.add_argument(
+        "--inspect",
+        help="Device path to inspect read-only before confirmation (writes nothing).",
     )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for ``sudo python3 writer_child.py --plan <plan.json>``.
+    """CLI entrypoint for ``sudo python3 writer_child.py (--inspect <dev> | --plan <plan.json>)``.
 
     Always enforces real block-device mode (``_allow_sparse_file_for_tests=False``).
     """
     args = _build_cli_parser().parse_args(argv)
     redactor = SecretRedactor()
     try:
+        if args.inspect is not None:
+            inspection = inspect_target_disk(
+                Path(args.inspect),
+                redactor=redactor,
+                _allow_sparse_file_for_tests=False,
+            )
+            print(json.dumps(inspection.to_dict(), sort_keys=True))
+            return 0
         plan = load_write_plan(Path(args.plan))
         result = execute_write_plan(
             plan,

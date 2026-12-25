@@ -107,6 +107,31 @@ class DiskChild:
     is_swap: bool
     children: tuple[DiskChild, ...] = ()
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        return {
+            "path": self.path,
+            "name": self.name,
+            "node_type": self.node_type,
+            "fstype": self.fstype,
+            "mountpoints": list(self.mountpoints),
+            "is_swap": self.is_swap,
+            "children": [c.to_dict() for c in self.children],
+        }
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> DiskChild:
+        """Deserialize from a JSON dictionary."""
+        return cls(
+            path=str(doc["path"]),
+            name=str(doc["name"]),
+            node_type=str(doc["node_type"]),
+            fstype=str(doc.get("fstype", "")),
+            mountpoints=tuple(str(m) for m in doc.get("mountpoints", ())),
+            is_swap=bool(doc.get("is_swap", False)),
+            children=tuple(cls.from_dict(c) for c in doc.get("children", ())),
+        )
+
 
 @dataclass(frozen=True)
 class DiskInfo:
@@ -131,6 +156,55 @@ class DiskInfo:
     is_block_device: bool = True
     is_regular_file: bool = False
     logical_sector_size: int = table.SECTOR_SIZE
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        return {
+            "name": self.name,
+            "path": self.path,
+            "real_path": self.real_path,
+            "size_bytes": self.size_bytes,
+            "tran": self.tran,
+            "removable": self.removable,
+            "disk_type": self.disk_type,
+            "model": self.model,
+            "serial": self.serial,
+            "mountpoints": list(self.mountpoints),
+            "fstype": self.fstype,
+            "is_swap": self.is_swap,
+            "children": [c.to_dict() for c in self.children],
+            "is_symlink": self.is_symlink,
+            "st_rdev": self.st_rdev,
+            "st_ino": self.st_ino,
+            "is_block_device": self.is_block_device,
+            "is_regular_file": self.is_regular_file,
+            "logical_sector_size": self.logical_sector_size,
+        }
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> DiskInfo:
+        """Deserialize from a JSON dictionary."""
+        return cls(
+            name=str(doc["name"]),
+            path=str(doc["path"]),
+            real_path=str(doc["real_path"]),
+            size_bytes=int(doc["size_bytes"]),
+            tran=str(doc.get("tran", "")),
+            removable=bool(doc.get("removable", False)),
+            disk_type=str(doc["disk_type"]),
+            model=str(doc.get("model", "")),
+            serial=str(doc.get("serial", "")),
+            mountpoints=tuple(str(m) for m in doc.get("mountpoints", ())),
+            fstype=str(doc.get("fstype", "")),
+            is_swap=bool(doc.get("is_swap", False)),
+            children=tuple(DiskChild.from_dict(c) for c in doc.get("children", ())),
+            is_symlink=bool(doc.get("is_symlink", False)),
+            st_rdev=int(doc.get("st_rdev", 0)),
+            st_ino=int(doc.get("st_ino", 0)),
+            is_block_device=bool(doc.get("is_block_device", True)),
+            is_regular_file=bool(doc.get("is_regular_file", False)),
+            logical_sector_size=int(doc.get("logical_sector_size", table.SECTOR_SIZE)),
+        )
 
     def _walk_children(self) -> list[DiskChild]:
         out: list[DiskChild] = []
@@ -200,6 +274,33 @@ class ExistingStationProbe:
     probe_error: str | None = None
     unreadable_io_error: bool = False
     permission_denied: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        return {
+            "has_six_labels": self.has_six_labels,
+            "station_id": self.station_id,
+            "has_recordings": self.has_recordings,
+            "recording_samples": list(self.recording_samples),
+            "probe_error": self.probe_error,
+            "unreadable_io_error": self.unreadable_io_error,
+            "permission_denied": self.permission_denied,
+        }
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> ExistingStationProbe:
+        """Deserialize from a JSON dictionary."""
+        sid = doc.get("station_id")
+        perr = doc.get("probe_error")
+        return cls(
+            has_six_labels=bool(doc.get("has_six_labels", False)),
+            station_id=str(sid) if isinstance(sid, str) else None,
+            has_recordings=bool(doc.get("has_recordings", False)),
+            recording_samples=tuple(str(s) for s in doc.get("recording_samples", ())),
+            probe_error=str(perr) if isinstance(perr, str) else None,
+            unreadable_io_error=bool(doc.get("unreadable_io_error", False)),
+            permission_denied=bool(doc.get("permission_denied", False)),
+        )
 
 
 @dataclass(frozen=True)
@@ -511,8 +612,11 @@ def verify_symlink_unchanged(
 
 
 def find_new_disks(before: Sequence[DiskInfo], after: Sequence[DiskInfo]) -> list[DiskInfo]:
-    """Return whole disks with non-zero size present in *after* that were absent in *before*."""
-    before_keys = {d.real_path for d in before} | {d.name for d in before}
+    """Return whole disks with non-zero size present in *after* that held no medium in *before*."""
+    # Only disks that held a medium (size_bytes > 0) count as present before start (L1):
+    # an attached empty USB card reader slot has size 0 until a card is inserted.
+    before_with_media = [d for d in before if d.size_bytes > 0]
+    before_keys = {d.real_path for d in before_with_media} | {d.name for d in before_with_media}
     return [
         d
         for d in sorted(after, key=lambda item: item.name)
@@ -533,7 +637,7 @@ def wait_for_new_disk(
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[DiskInfo]:
-    """Poll *facts_reader* until newly inserted disk(s) appear and stabilize."""
+    """Poll *facts_reader* until newly inserted disk(s) appear and stabilize; return latest poll."""
     deadline = monotonic() + timeout_s
     seen_names: list[str] = []
     seen_disks: list[DiskInfo] = []
@@ -546,10 +650,55 @@ def wait_for_new_disk(
             seen_names = current_names
             seen_disks = current
             stable_since = monotonic()
-        elif seen_disks and (monotonic() - stable_since) >= settle_s:
-            return seen_disks
+        else:
+            seen_disks = current
+            if seen_disks and (monotonic() - stable_since) >= settle_s:
+                return seen_disks
         sleep_fn(poll_interval_s)
     return seen_disks
+
+
+def summarize_disk_contents(disk: DiskInfo, probe: ExistingStationProbe) -> str:
+    """Return a concise human summary of what is currently on *disk* (read-only)."""
+    if probe.unreadable_io_error:
+        return f"unreadable ({probe.probe_error or 'read error'})"
+    if probe.has_six_labels:
+        parts: list[str] = []
+        if probe.station_id:
+            parts.append(f"station-id={probe.station_id}")
+        if probe.has_recordings:
+            parts.append("recordings present")
+        if probe.probe_error:
+            parts.append(probe.probe_error)
+        detail = ", ".join(parts) if parts else "empty data partition"
+        return f"existing Silvasonic station medium ({detail})"
+    child_parts: list[str] = []
+    for child in disk._walk_children():
+        desc = child.path
+        meta: list[str] = []
+        if child.fstype:
+            meta.append(child.fstype)
+        if child.mountpoints:
+            meta.append(f"mounted at {', '.join(child.mountpoints)}")
+        if meta:
+            desc = f"{desc} ({'; '.join(meta)})"
+        child_parts.append(desc)
+    if child_parts:
+        return f"existing partitions: {', '.join(child_parts)}"
+    if disk.fstype or disk.mountpoints:
+        meta = [m for m in (disk.fstype, ", ".join(disk.mountpoints)) if m]
+        return f"existing filesystem ({'; '.join(meta)})"
+    try:
+        fd = os.open(disk.real_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            sector0 = os.pread(fd, table.SECTOR_SIZE, 0)
+        finally:
+            os.close(fd)
+        if any(sector0):
+            return "existing data (non-Silvasonic)"
+    except OSError:
+        return "existing data (could not read sector 0)"
+    return "blank"
 
 
 def _run_debugfs_ro(
@@ -874,7 +1023,6 @@ def check_no_existing_station_data(
     allow_resume_station_id: str | None = None,
     probe_fn: Callable[[Path], ExistingStationProbe] | None = None,
     redactor: SecretRedactor | None = None,
-    defer_permission_error: bool = False,
 ) -> ExistingStationProbe:
     """Refuse an existing Silvasonic station medium with ``station-id`` or recordings."""
     try:
@@ -883,29 +1031,13 @@ def check_no_existing_station_data(
             if probe_fn is not None
             else probe_existing_station_data(Path(disk.real_path), redactor=redactor)
         )
-    except PermissionError as exc:
-        if not defer_permission_error:
-            raise DiskRefusalError(
-                RULE_STATION_DATA,
-                f"cannot read {disk.path} to check for existing station data: "
-                f"{exc.strerror or 'permission denied'}",
-            ) from exc
-        probe = ExistingStationProbe(
-            has_six_labels=False,
-            unreadable_io_error=True,
-            permission_denied=True,
-            probe_error=(
-                f"cannot read {disk.path} to check for existing station data "
-                f"({exc.strerror or 'permission denied'})"
-            ),
-        )
     except OSError as exc:
         raise DiskRefusalError(
             RULE_STATION_DATA,
             f"cannot read {disk.path} to check for existing station data: {exc.strerror or exc}",
         ) from exc
 
-    if probe.unreadable_io_error and not (defer_permission_error and probe.permission_denied):
+    if probe.unreadable_io_error:
         raise DiskRefusalError(
             RULE_STATION_DATA,
             probe.probe_error or f"cannot read {disk.path} to inspect for existing station data",
@@ -920,9 +1052,6 @@ def check_no_existing_station_data(
             RULE_STATION_DATA,
             f"--wipe on {disk.path} requires typing the disk serial to confirm",
         )
-
-    if probe.unreadable_io_error and defer_permission_error and probe.permission_denied:
-        return probe
 
     if not probe.has_six_labels:
         return probe
@@ -973,7 +1102,6 @@ def validate_target_disk(
     confirmed_wipe_serial: str | None = None,
     allow_resume_station_id: str | None = None,
     allow_desktop_mounts_to_unmount: bool = False,
-    defer_permission_error: bool = False,
     probe_fn: Callable[[Path], ExistingStationProbe] | None = None,
     redactor: SecretRedactor | None = None,
     _allow_sparse_file_for_tests: bool = False,
@@ -1013,7 +1141,6 @@ def validate_target_disk(
             allow_resume_station_id=allow_resume_station_id,
             probe_fn=probe_fn,
             redactor=redactor,
-            defer_permission_error=defer_permission_error,
         )
     return layout
 
