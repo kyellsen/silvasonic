@@ -3834,47 +3834,137 @@ def _validate_uuid(label: str, raw: str) -> str:
 
 
 _READ_DB_STATION_ID_HELPER = """
-import json, os, sqlite3, stat, sys, urllib.parse
+import json, os, sqlite3, stat, struct, sys, urllib.parse
+
+def _wal_checksum(data, s0, s1, big_endian):
+    fmt = ">2I" if big_endian else "<2I"
+    for x0, x1 in struct.iter_unpack(fmt, data):
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+def _read_wal_committed_pages(wal_path):
+    try:
+        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None, {}, 0
+    try:
+        wst = os.fstat(fd)
+        if not stat.S_ISREG(wst.st_mode):
+            raise RuntimeError(f"database WAL path is not a regular file: {wal_path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            wal = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(wal) < 32:
+        return None, {}, 0
+    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", wal[:32])
+    if magic not in (0x377F0682, 0x377F0683) or fmt_ver != 3007000 or page_size < 512:
+        return None, {}, 0
+    big_endian = magic == 0x377F0683
+    s0, s1 = _wal_checksum(wal[:24], 0, 0, big_endian)
+    if (s0, s1) != (hdr_s0, hdr_s1):
+        return None, {}, 0
+    frame_size = 24 + page_size
+    offset = 32
+    committed = {}
+    pending = {}
+    committed_db_size = 0
+    while offset + frame_size <= len(wal):
+        fhdr = wal[offset : offset + 24]
+        page = wal[offset + 24 : offset + frame_size]
+        pgno, db_size, fs1, fs2, f_s0, f_s1 = struct.unpack(">6I", fhdr)
+        if (fs1, fs2) != (salt1, salt2):
+            break
+        s0, s1 = _wal_checksum(fhdr[:8], s0, s1, big_endian)
+        s0, s1 = _wal_checksum(page, s0, s1, big_endian)
+        if (s0, s1) != (f_s0, f_s1):
+            break
+        pending[pgno] = page
+        if db_size != 0:
+            committed.update(pending)
+            pending.clear()
+            committed_db_size = db_size
+            for stale_pgno in [k for k in committed if k > committed_db_size]:
+                del committed[stale_pgno]
+        offset += frame_size
+    return page_size, committed, committed_db_size
+
+def _query_station_id(con):
+    con.execute("PRAGMA query_only = ON")
+    tbl = con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='settings'"
+    ).fetchone()
+    if tbl is None:
+        return {"status": "absent"}
+    row = con.execute("SELECT value FROM settings WHERE section='station'").fetchone()
+    if row is None or row[0] is None:
+        return {"status": "absent"}
+    doc = json.loads(row[0])
+    if not isinstance(doc, dict):
+        raise ValueError("settings.station row is not a JSON object")
+    sid = doc.get("id")
+    if sid is None or (isinstance(sid, str) and not sid.strip()):
+        return {"status": "absent"}
+    if not isinstance(sid, str):
+        raise ValueError(f"settings.station.id must be a string, got {type(sid).__name__}")
+    return {"status": "found", "station_id": sid.strip()}
+
+def _open_merged_wal_connection(db_path, page_size, committed, committed_db_size):
+    fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_db = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    target_size = committed_db_size * page_size if committed_db_size > 0 else len(raw_db)
+    buf = bytearray(raw_db[:target_size])
+    if len(buf) < target_size:
+        buf.extend(b"\\x00" * (target_size - len(buf)))
+    for pgno, page_bytes in committed.items():
+        if 1 <= pgno <= committed_db_size:
+            start = (pgno - 1) * page_size
+            buf[start : start + page_size] = page_bytes
+    if len(buf) >= 100 and buf[:16] == b"SQLite format 3\\x00":
+        buf[18] = 1
+        buf[19] = 1
+    con = sqlite3.connect(":memory:")
+    con.deserialize(bytes(buf))
+    return con
 
 def _main():
     db_path = sys.argv[1]
     st = os.lstat(db_path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RuntimeError(f"database path is not a regular file: {db_path}")
-    wal_path = db_path + "-wal"
-    has_nonempty_wal = False
-    try:
-        wst = os.lstat(wal_path)
-        has_nonempty_wal = stat.S_ISREG(wst.st_mode) and wst.st_size > 0
-    except OSError:
-        has_nonempty_wal = False
-    query = "mode=ro" if has_nonempty_wal else "mode=ro&immutable=1"
-    uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?" + query
-    con = sqlite3.connect(uri, uri=True, timeout=15.0)
-    try:
-        con.execute("PRAGMA query_only = ON")
-        tbl = con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='settings'"
-        ).fetchone()
-        if tbl is None:
+    for attempt in range(2):
+        page_size, committed, committed_db_size = _read_wal_committed_pages(db_path + "-wal")
+        if committed and page_size is not None:
+            try:
+                con = _open_merged_wal_connection(db_path, page_size, committed, committed_db_size)
+                try:
+                    print(json.dumps(_query_station_id(con)))
+                    return
+                finally:
+                    con.close()
+            except sqlite3.DatabaseError:
+                if attempt == 0:
+                    continue
+                raise
+        if st.st_size == 0:
             print(json.dumps({"status": "absent"}))
             return
-        row = con.execute("SELECT value FROM settings WHERE section='station'").fetchone()
-        if row is None or row[0] is None:
-            print(json.dumps({"status": "absent"}))
+        uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro&immutable=1"
+        con = sqlite3.connect(uri, uri=True, timeout=15.0)
+        try:
+            print(json.dumps(_query_station_id(con)))
             return
-        doc = json.loads(row[0])
-        if not isinstance(doc, dict):
-            raise ValueError("settings.station row is not a JSON object")
-        sid = doc.get("id")
-        if sid is None or (isinstance(sid, str) and not sid.strip()):
-            print(json.dumps({"status": "absent"}))
-            return
-        if not isinstance(sid, str):
-            raise ValueError(f"settings.station.id must be a string, got {type(sid).__name__}")
-        print(json.dumps({"status": "found", "station_id": sid.strip()}))
-    finally:
-        con.close()
+        finally:
+            con.close()
 
 try:
     _main()
@@ -3954,8 +4044,9 @@ def _check_station_id_preflight(
     env: StationEnv,
     owner: OwnerInfo | None,
 ) -> None:
-    """Validate existing ``station-id`` or readable DB identity before mutating a station (M1)."""
+    """Validate existing ``station-id`` and DB identity consistency before mutating (M1, R3)."""
     sid_path = root / _STATION_ID_REL
+    existing_id: str | None = None
     if sid_path.is_symlink():
         raise InstallerError(EXIT_PRECONDITION, f"refusing symlink station-id file: {sid_path}")
     if sid_path.exists():
@@ -3969,8 +4060,7 @@ def _check_station_id_preflight(
             raise InstallerError(
                 EXIT_PRECONDITION, f"cannot read existing station-id {sid_path}: {exc}"
             ) from exc
-        _validate_uuid(str(sid_path), raw)
-        return
+        existing_id = _validate_uuid(str(sid_path), raw)
     db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
     if not db_path.exists() and not db_path.is_symlink():
         return
@@ -3978,7 +4068,13 @@ def _check_station_id_preflight(
     db_owner: OwnerInfo | None = None
     if is_live and os.geteuid() == 0 and owner is not None:
         db_owner = _resolve_db_owner(db_path, owner)
-    _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
+    db_id = _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
+    if existing_id is not None and db_id is not None and db_id.lower() != existing_id.lower():
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"station-id file {sid_path} ({existing_id}) disagrees with "
+            f"database {db_path} ({db_id}); refusing to continue",
+        )
 
 
 def _ensure_encryption_key_in_dir(
@@ -4265,6 +4361,17 @@ def init_identity(
                 EXIT_PRECONDITION,
                 f"station-id already exists at {sid_path} ({existing_id}); "
                 "refusing to change an existing station identifier",
+            )
+        db_id = (
+            _read_db_station_id(db_path, db_owner=db_owner, use_runuser=use_runuser)
+            if db_path is not None
+            else None
+        )
+        if db_id is not None and db_id.lower() != existing_id.lower():
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                f"station-id file {sid_path} ({existing_id}) disagrees with "
+                f"database {db_path} ({db_id}); refusing to continue",
             )
         resolved_id = existing_id
         station_id_source = "existing"

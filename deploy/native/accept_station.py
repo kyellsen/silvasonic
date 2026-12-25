@@ -171,9 +171,151 @@ _CANONICAL_CHECK_ORDER: dict[str, int] = {
             "api",
             "gateway",
             "database",
+            "station_id",
         )
     )
 }
+
+_SQLITE_STATION_ID_NO_SHM_HELPER = """
+import json, os, sqlite3, stat, struct, sys, urllib.parse
+
+def _wal_checksum(data, s0, s1, big_endian):
+    fmt = ">2I" if big_endian else "<2I"
+    for x0, x1 in struct.iter_unpack(fmt, data):
+        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+def _read_wal_committed_pages(wal_path):
+    try:
+        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None, {}, 0
+    try:
+        wst = os.fstat(fd)
+        if not stat.S_ISREG(wst.st_mode):
+            raise RuntimeError(f"database WAL path is not a regular file: {wal_path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            wal = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(wal) < 32:
+        return None, {}, 0
+    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", wal[:32])
+    if magic not in (0x377F0682, 0x377F0683) or fmt_ver != 3007000 or page_size < 512:
+        return None, {}, 0
+    big_endian = magic == 0x377F0683
+    s0, s1 = _wal_checksum(wal[:24], 0, 0, big_endian)
+    if (s0, s1) != (hdr_s0, hdr_s1):
+        return None, {}, 0
+    frame_size = 24 + page_size
+    offset = 32
+    committed = {}
+    pending = {}
+    committed_db_size = 0
+    while offset + frame_size <= len(wal):
+        fhdr = wal[offset : offset + 24]
+        page = wal[offset + 24 : offset + frame_size]
+        pgno, db_size, fs1, fs2, f_s0, f_s1 = struct.unpack(">6I", fhdr)
+        if (fs1, fs2) != (salt1, salt2):
+            break
+        s0, s1 = _wal_checksum(fhdr[:8], s0, s1, big_endian)
+        s0, s1 = _wal_checksum(page, s0, s1, big_endian)
+        if (s0, s1) != (f_s0, f_s1):
+            break
+        pending[pgno] = page
+        if db_size != 0:
+            committed.update(pending)
+            pending.clear()
+            committed_db_size = db_size
+            for stale_pgno in [k for k in committed if k > committed_db_size]:
+                del committed[stale_pgno]
+        offset += frame_size
+    return page_size, committed, committed_db_size
+
+def _query_station_id(con):
+    con.execute("PRAGMA query_only = ON")
+    tbl = con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='settings'"
+    ).fetchone()
+    if tbl is None:
+        return {"status": "absent"}
+    row = con.execute("SELECT value FROM settings WHERE section='station'").fetchone()
+    if row is None or row[0] is None:
+        return {"status": "absent"}
+    doc = json.loads(row[0])
+    if not isinstance(doc, dict):
+        raise ValueError("settings.station row is not a JSON object")
+    sid = doc.get("id")
+    if sid is None or (isinstance(sid, str) and not sid.strip()):
+        return {"status": "absent"}
+    if not isinstance(sid, str):
+        raise ValueError(f"settings.station.id must be a string, got {type(sid).__name__}")
+    return {"status": "found", "station_id": sid.strip()}
+
+def _open_merged_wal_connection(db_path, page_size, committed, committed_db_size):
+    fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw_db = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    target_size = committed_db_size * page_size if committed_db_size > 0 else len(raw_db)
+    buf = bytearray(raw_db[:target_size])
+    if len(buf) < target_size:
+        buf.extend(b"\\x00" * (target_size - len(buf)))
+    for pgno, page_bytes in committed.items():
+        if 1 <= pgno <= committed_db_size:
+            start = (pgno - 1) * page_size
+            buf[start : start + page_size] = page_bytes
+    if len(buf) >= 100 and buf[:16] == b"SQLite format 3\\x00":
+        buf[18] = 1
+        buf[19] = 1
+    con = sqlite3.connect(":memory:")
+    con.deserialize(bytes(buf))
+    return con
+
+def _main():
+    req = json.loads(sys.stdin.read())
+    db_path = req["db_path"]
+    st = os.lstat(db_path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"database path is not a regular file: {db_path}")
+    for attempt in range(2):
+        page_size, committed, committed_db_size = _read_wal_committed_pages(db_path + "-wal")
+        if committed and page_size is not None:
+            try:
+                con = _open_merged_wal_connection(db_path, page_size, committed, committed_db_size)
+                try:
+                    print(json.dumps(_query_station_id(con)))
+                    return
+                finally:
+                    con.close()
+            except sqlite3.DatabaseError:
+                if attempt == 0:
+                    continue
+                raise
+        if st.st_size == 0:
+            print(json.dumps({"status": "absent"}))
+            return
+        uri = "file:" + urllib.parse.quote(db_path, safe="/") + "?mode=ro&immutable=1"
+        con = sqlite3.connect(uri, uri=True, timeout=15.0)
+        try:
+            print(json.dumps(_query_station_id(con)))
+            return
+        finally:
+            con.close()
+
+try:
+    _main()
+except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+    sys.stderr.write(f"{exc}\\n")
+    sys.exit(1)
+"""
 
 _SQLITE_USER_VERSION_NO_SHM_HELPER = """
 import json, os, sqlite3, stat, struct, sys, urllib.parse
@@ -2553,6 +2695,247 @@ def _check_database(*, data_root_dir: Path, manifest: dict[str, Any]) -> dict[st
     }
 
 
+def _read_wal_committed_pages(wal_path: Path) -> tuple[int | None, dict[int, bytes], int]:
+    """Scan committed SQLite WAL frames without creating ``-shm``."""
+    try:
+        fd = os.open(wal_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None, {}, 0
+    try:
+        wst = os.fstat(fd)
+        if not stat.S_ISREG(wst.st_mode):
+            raise OSError(f"database WAL path is not a regular file: {wal_path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            wal = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(wal) < 32:
+        return None, {}, 0
+    magic, fmt_ver, page_size, _ckpt, salt1, salt2, hdr_s0, hdr_s1 = struct.unpack(">8I", wal[:32])
+    if magic not in (0x377F0682, 0x377F0683) or fmt_ver != 3007000 or page_size < 512:
+        return None, {}, 0
+    big_endian = magic == 0x377F0683
+    s0, s1 = _wal_checksum(wal[:24], 0, 0, big_endian)
+    if (s0, s1) != (hdr_s0, hdr_s1):
+        return None, {}, 0
+    frame_size = 24 + page_size
+    offset = 32
+    committed: dict[int, bytes] = {}
+    pending: dict[int, bytes] = {}
+    committed_db_size = 0
+    while offset + frame_size <= len(wal):
+        fhdr = wal[offset : offset + 24]
+        page = wal[offset + 24 : offset + frame_size]
+        pgno, db_size, fs1, fs2, f_s0, f_s1 = struct.unpack(">6I", fhdr)
+        if (fs1, fs2) != (salt1, salt2):
+            break
+        s0, s1 = _wal_checksum(fhdr[:8], s0, s1, big_endian)
+        s0, s1 = _wal_checksum(page, s0, s1, big_endian)
+        if (s0, s1) != (f_s0, f_s1):
+            break
+        pending[pgno] = page
+        if db_size != 0:
+            committed.update(pending)
+            pending.clear()
+            committed_db_size = db_size
+            for stale_pgno in [k for k in committed if k > committed_db_size]:
+                del committed[stale_pgno]
+        offset += frame_size
+    return page_size, committed, committed_db_size
+
+
+def _query_station_id_from_conn(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
+    """Return ``(raw_station_id, error_message)`` from an open read-only SQLite connection."""
+    conn.execute("PRAGMA query_only = ON")
+    tbl = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='settings'"
+    ).fetchone()
+    if tbl is None:
+        return None, None
+    row = conn.execute("SELECT value FROM settings WHERE section='station'").fetchone()
+    if row is None or row[0] is None:
+        return None, None
+    doc = json.loads(row[0])
+    if not isinstance(doc, dict):
+        return None, "settings.station row is not a JSON object"
+    sid = doc.get("id")
+    if sid is None or (isinstance(sid, str) and not sid.strip()):
+        return None, None
+    if not isinstance(sid, str):
+        return repr(sid), f"settings.station.id must be a string, got {type(sid).__name__}"
+    return sid.strip(), None
+
+
+def _read_sqlite_station_id_ro(db_path: Path) -> tuple[str | None, str | None, str | None]:
+    """Read ``settings.station.id`` strictly read-only without creating sidecars.
+
+    Returns ``(station_id, owner_name, error_message)``. A missing, empty, or
+    not-yet-migrated database returns ``(None, owner_name, None)``. Never opens
+    a root-owned database.
+    """
+    try:
+        st = os.lstat(db_path)
+    except FileNotFoundError:
+        return None, None, None
+    except OSError as exc:
+        return None, None, f"cannot stat station database {db_path}: {exc}"
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, None, None
+
+    db_uid = st.st_uid
+    try:
+        db_user = pwd.getpwuid(db_uid).pw_name
+    except KeyError:
+        db_user = str(db_uid)
+
+    if db_uid == 0 or db_user == "root":
+        return None, db_user, None
+
+    raw_sid: str | None = None
+    if os.geteuid() != db_uid:
+        rec = _recorder_mod()
+        payload = json.dumps({"db_path": str(db_path)})
+        try:
+            proc = rec._run_as_owner(
+                db_uid,
+                db_user,
+                [sys.executable, "-I", "-B", "-c", _SQLITE_STATION_ID_NO_SHM_HELPER],
+                payload,
+                timeout=15.0,
+            )
+        except subprocess.TimeoutExpired:
+            return None, db_user, f"timed out reading station id from {db_path} as {db_user}"
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            return None, db_user, f"failed to read station id from {db_path} as {db_user}: {detail}"
+        try:
+            doc = json.loads(proc.stdout.strip())
+        except json.JSONDecodeError as exc:
+            return None, db_user, f"malformed station id helper output for {db_path}: {exc}"
+        if not isinstance(doc, dict):
+            return None, db_user, f"unexpected station id helper output for {db_path}"
+        if doc.get("status") == "absent":
+            return None, db_user, None
+        raw_sid_val = doc.get("station_id")
+        if not isinstance(raw_sid_val, str):
+            return None, db_user, f"database {db_path} returned non-string station id"
+        raw_sid = raw_sid_val.strip()
+    else:
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            for attempt in range(2):
+                page_size, committed, committed_db_size = _read_wal_committed_pages(wal_path)
+                if committed and page_size is not None:
+                    try:
+                        fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                        try:
+                            with os.fdopen(fd, "rb") as fh:
+                                fd = -1
+                                raw_db = fh.read()
+                        finally:
+                            if fd >= 0:
+                                os.close(fd)
+                        target_size = (
+                            committed_db_size * page_size if committed_db_size > 0 else len(raw_db)
+                        )
+                        buf = bytearray(raw_db[:target_size])
+                        if len(buf) < target_size:
+                            buf.extend(b"\x00" * (target_size - len(buf)))
+                        for pgno, page_bytes in committed.items():
+                            if 1 <= pgno <= committed_db_size:
+                                start = (pgno - 1) * page_size
+                                buf[start : start + page_size] = page_bytes
+                        if len(buf) >= 100 and buf[:16] == b"SQLite format 3\x00":
+                            buf[18] = 1
+                            buf[19] = 1
+                        conn = sqlite3.connect(":memory:")
+                        try:
+                            conn.deserialize(bytes(buf))
+                            raw_sid, q_err = _query_station_id_from_conn(conn)
+                        finally:
+                            conn.close()
+                        if q_err is not None:
+                            return raw_sid, db_user, q_err
+                        break
+                    except sqlite3.DatabaseError:
+                        if attempt == 0:
+                            continue
+                        raise
+                if st.st_size == 0:
+                    return None, db_user, None
+                uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro&immutable=1"
+                conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+                try:
+                    raw_sid, q_err = _query_station_id_from_conn(conn)
+                finally:
+                    conn.close()
+                if q_err is not None:
+                    return raw_sid, db_user, q_err
+                break
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            return None, db_user, f"failed to read station id from {db_path}: {exc}"
+
+    if raw_sid is None:
+        return None, db_user, None
+    try:
+        return str(uuid.UUID(raw_sid)), db_user, None
+    except ValueError:
+        return raw_sid, db_user, f"database settings.station.id is not a valid UUID: {raw_sid!r}"
+
+
+def _check_station_id(*, root: Path, data_root_dir: Path) -> dict[str, Any]:
+    """A10 ``station_id``: verify ``/etc/silvasonic/station-id`` matches ``settings.station.id``."""
+    issues: list[str] = []
+    station_id_path = root / _STATION_ID_REL
+    db_path = data_root_dir / "database" / "silvasonic.db"
+
+    file_id: str | None = None
+    if station_id_path.is_file() and not station_id_path.is_symlink():
+        try:
+            raw_sid = station_id_path.read_text(encoding="utf-8").strip()
+            if raw_sid:
+                file_id = str(uuid.UUID(raw_sid))
+        except OSError, UnicodeDecodeError, ValueError:
+            file_id = None
+
+    db_id: str | None = None
+    match: bool | None = None
+    if file_id is not None:
+        db_id, _, read_err = _read_sqlite_station_id_ro(db_path)
+        if read_err is not None:
+            if db_id is not None:
+                issues.append(
+                    f"station-id file ({file_id}) disagrees with database "
+                    f"settings.station.id ({db_id}): {read_err}"
+                )
+                match = False
+            else:
+                issues.append(read_err)
+        elif db_id is not None:
+            if file_id.lower() != db_id.lower():
+                match = False
+                issues.append(
+                    f"station-id file ({file_id}) disagrees with "
+                    f"database settings.station.id ({db_id})"
+                )
+            else:
+                match = True
+
+    return {
+        "name": "station_id",
+        "ok": not issues,
+        "issues": issues,
+        "file_path": str(station_id_path),
+        "database_path": str(db_path),
+        "file_station_id": file_id,
+        "database_station_id": db_id,
+        "match": match,
+    }
+
+
 def _verify_stage2_release(root: Path) -> tuple[str, Path, dict[str, Any]]:
     """Verify ``current`` points to a Stage 2 release or raise ``_NotStage2Error`` (exit 3)."""
     inst = _try_install_mod()
@@ -2860,6 +3243,9 @@ def _run_checks(
 
     # A9 database
     completed_checks.append(_check_database(data_root_dir=data_root_dir, manifest=manifest))
+
+    # A10 station_id (consistency between /etc/silvasonic/station-id and settings.station.id)
+    completed_checks.append(_check_station_id(root=root, data_root_dir=data_root_dir))
 
     ordered_checks = _order_checks(completed_checks)
     all_ok = all(bool(c.get("ok")) for c in ordered_checks)

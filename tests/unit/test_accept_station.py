@@ -1181,6 +1181,7 @@ class TestCleanStackR1:
             "api",
             "gateway",
             "database",
+            "station_id",
         ]
         assert all(c["ok"] is True for c in res.data["checks"])
         assert res.check("recorder")["result"]["ok"] is True
@@ -2103,7 +2104,7 @@ class TestReview1Findings:
             station.close()
 
         _assert_only_check_failed(res, "host_files")
-        assert len(res.data["checks"]) == 9
+        assert len(res.data["checks"]) == 10
 
     def test_f4_non_utf8_station_env_fails_host_files_only_and_runs_all_checks(
         self, tmp_path: Path
@@ -2121,7 +2122,7 @@ class TestReview1Findings:
             station.close()
 
         _assert_only_check_failed(res, "host_files")
-        assert len(res.data["checks"]) == 9
+        assert len(res.data["checks"]) == 10
 
     def test_f5_gateway_ip_literal_with_caddy_wildcard_bind_passes_listeners(
         self, tmp_path: Path
@@ -2369,7 +2370,7 @@ class TestS11cAcceptReviewFixes:
             station.close()
 
         _assert_only_check_failed(res, "units")
-        assert len(res.data["checks"]) == 9
+        assert len(res.data["checks"]) == 10
         units_issues = " ".join(res.check("units")["issues"])
         assert str(station.managed_state_path) in units_issues, units_issues
 
