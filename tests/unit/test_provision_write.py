@@ -4774,3 +4774,333 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         ):
             assert expected_rel in rb, f"missing {expected_rel} in readback_files"
         p.unlink(missing_ok=True)
+
+    def test_r1_card_swapped_in_reader_between_prompt_and_child_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """R1 (M1): card swapped in same reader (blank -> exFAT) is refused; bytes untouched."""
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Swap",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        shown = _disk_info_for_sparse(p)
+        photo = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=(),
+            is_swap=False,
+        )
+        other = _disk_info_for_sparse(p, children=(photo,))
+        state = {"swapped": False}
+        prompts: list[str] = []
+
+        def _facts() -> list[Any]:
+            return [other if state["swapped"] else shown]
+
+        def _confirm(text: str) -> str:
+            prompts.append(text)
+            state["swapped"] = True
+            with p.open("r+b") as fh:
+                fh.seek(200 * 1024**2)
+                fh.write(b"HOLIDAY PHOTOS")
+            return "y"
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=_facts,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        with pytest.raises(disks.DiskRefusalError, match="changed since it was shown"):
+            writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=_facts,
+                confirm_fn=_confirm,
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert "Contents:    blank" in prompts[0]
+        with p.open("rb") as fh:
+            fh.seek(200 * 1024**2)
+            assert fh.read(14) == b"HOLIDAY PHOTOS"
+        p.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize(
+        ("shown_seq", "child_seq", "expect_refusal"),
+        [
+            (11, 12, True),
+            (None, 12, True),
+            (11, None, True),
+            (None, None, False),
+            (11, 11, False),
+        ],
+    )
+    def test_r1_blank_cards_differing_only_in_diskseq(
+        self,
+        tmp_path: Path,
+        shown_seq: int | None,
+        child_seq: int | None,
+        expect_refusal: bool,
+    ) -> None:
+        """R1 (M1): two blank cards differing only in diskseq (or missing on one side) refuse."""
+        from dataclasses import replace
+
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Seq Test",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        before = _sparse_disk_fingerprint(p)
+        base_d = _disk_info_for_sparse(p)
+        shown = replace(base_d, diskseq=shown_seq)
+        after = replace(base_d, diskseq=child_seq)
+        state = {"swapped": False}
+
+        def _facts() -> list[Any]:
+            return [after if state["swapped"] else shown]
+
+        def _confirm(_text: str) -> str:
+            state["swapped"] = True
+            return "y"
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=_facts,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        if expect_refusal:
+            with pytest.raises(disks.DiskRefusalError, match="changed since it was shown"):
+                writer.write_station(
+                    batch,
+                    device=p,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    facts_reader=_facts,
+                    confirm_fn=_confirm,
+                    child_runner=_child,
+                    _allow_sparse_file_for_tests=True,
+                )
+            assert _sparse_disk_fingerprint(p) == before
+        else:
+            res = writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=_facts,
+                confirm_fn=_confirm,
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res.station_name == "Seq Test"
+        p.unlink(missing_ok=True)
+
+    def test_r1_wipe_confirmed_for_one_station_refuses_another_station_in_same_reader(
+        self, tmp_path: Path
+    ) -> None:
+        """R1 (M1): --wipe confirmed for station A refuses when station B is found in child."""
+        from _provision import disks, writer, writer_child
+
+        from tests.unit.test_provision_disks import _create_station_gpt_disk
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Wipe Swap",), with_fleet=False
+        )
+        sid_a = "0197a000-0000-7000-8000-00000000000a"
+        sid_b = "0197a000-0000-7000-8000-00000000000b"
+        p = _create_station_gpt_disk(tmp_path / "slot.raw", station_id=sid_a)
+        # Pre-create station B image contents to swap into the same file (same reader/inode/serial).
+        p_b = _create_station_gpt_disk(
+            tmp_path / "station_b.raw",
+            station_id=sid_b,
+            recording_file=("silvasonic/recorder/mic0/data/raw/clip.flac", b"fLaC-B"),
+        )
+        d = _disk_info_for_sparse(p, serial="READER-WIPE-1")
+        prompts: list[str] = []
+        swapped_fp = {"fp": ""}
+
+        def _confirm(text: str) -> str:
+            prompts.append(text)
+            # Replace disk contents in place (same inode/device node/model/serial/size).
+            shutil.copyfile(p_b, p)
+            swapped_fp["fp"] = _sparse_disk_fingerprint(p)
+            return "READER-WIPE-1"
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        with pytest.raises(disks.DiskRefusalError, match="changed since it was shown"):
+            writer.write_station(
+                batch,
+                device=p,
+                wipe=True,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=lambda: [d],
+                confirm_fn=_confirm,
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert sid_a in prompts[0]
+        assert _sparse_disk_fingerprint(p) == swapped_fp["fp"]
+        p.unlink(missing_ok=True)
+        p_b.unlink(missing_ok=True)
+
+    def test_r1_comparison_runs_after_exclusive_open_and_before_unmount(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R1 (M1): child opens exclusively, compares medium BEFORE unmounting, refuses on swap."""
+        from _provision import disks, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Order Check",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "mounted.raw")
+        before = _sparse_disk_fingerprint(p)
+
+        # Case 1: mounted card A swapped for mounted card B (different label/size/mountpoint)
+        # -> refused BEFORE umount is ever called!
+        child_a = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=("/run/media/op/CARD_A",),
+            is_swap=False,
+            label="CARD_A",
+            size_bytes=63 * 1000**3,
+        )
+        child_b = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=("/run/media/op/PHOTOS",),
+            is_swap=False,
+            label="PHOTOS",
+            size_bytes=62 * 1000**3,
+        )
+        disk_a = _disk_info_for_sparse(p, children=(child_a,))
+        disk_b = _disk_info_for_sparse(p, children=(child_b,))
+        state = {"swapped": False}
+        unmount_calls: list[list[str]] = []
+
+        def _facts_swap() -> list[Any]:
+            return [disk_b if state["swapped"] else disk_a]
+
+        def _confirm_swap(_text: str) -> str:
+            state["swapped"] = True
+            return "y"
+
+        def _spy_umount(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            unmount_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        def _child_swap(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=_facts_swap,
+                unmount_runner=_spy_umount,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        with pytest.raises(disks.DiskRefusalError, match="changed since it was shown"):
+            writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=_facts_swap,
+                confirm_fn=_confirm_swap,
+                child_runner=_child_swap,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert unmount_calls == [], f"umount ran before comparison: {unmount_calls}"
+        assert _sparse_disk_fingerprint(p) == before
+
+        # Case 2: unswapped mounted card -> verify exact call order inside child:
+        # O_EXCL open -> medium comparison (probe/facts) -> umount!
+        p2 = _make_sparse_disk(tmp_path / "order.raw")
+        d2_mounted = _disk_info_for_sparse(p2, children=(child_a,))
+        d2_unmounted = _disk_info_for_sparse(p2, children=())
+        order_log: list[str] = []
+        in_child = {"active": False}
+        unmounted = {"done": False}
+        orig_open = os.open
+        orig_probe = disks.probe_existing_station_data
+
+        def _trace_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if (
+                in_child["active"]
+                and os.fspath(path) == str(p2.resolve())
+                and (flags & os.O_EXCL)
+                and (flags & os.O_RDWR)
+            ):
+                order_log.append("o_excl_open")
+            return orig_open(path, flags, *args, **kwargs)
+
+        def _trace_probe(path: Path, **kwargs: Any) -> Any:
+            if in_child["active"] and str(path) == str(p2.resolve()):
+                order_log.append("medium_probe")
+            return orig_probe(path, **kwargs)
+
+        def _facts_ok() -> list[Any]:
+            return [d2_unmounted] if unmounted["done"] else [d2_mounted]
+
+        def _trace_umount(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            order_log.append("umount")
+            unmounted["done"] = True
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        def _child_ok(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            in_child["active"] = True
+            try:
+                return writer_child.execute_write_plan(
+                    writer_child.load_write_plan(plan_path),
+                    facts_reader=_facts_ok,
+                    unmount_runner=_trace_umount,
+                    _allow_sparse_file_for_tests=True,
+                )
+            finally:
+                in_child["active"] = False
+
+        monkeypatch.setattr(os, "open", _trace_open)
+        monkeypatch.setattr(disks, "probe_existing_station_data", _trace_probe)
+        writer.write_station(
+            batch,
+            device=p2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            facts_reader=_facts_ok,
+            confirm_fn=lambda _p: "y",
+            child_runner=_child_ok,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert "o_excl_open" in order_log
+        assert "medium_probe" in order_log
+        assert "umount" in order_log
+        assert order_log.index("o_excl_open") < order_log.index("medium_probe"), order_log
+        assert order_log.index("medium_probe") < order_log.index("umount"), order_log
+        p.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)

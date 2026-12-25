@@ -1137,3 +1137,65 @@ class TestStationProbeFailClosedR2:
         with pytest.raises(disks.DiskRefusalError) as exc_exec:
             disks.check_no_existing_station_data(disk)
         assert exc_exec.value.rule == disks.RULE_STATION_DATA
+
+    def test_r1_lsblk_and_sysfs_diskseq_parse_label_size_and_sequence_number(
+        self, tmp_path: Path
+    ) -> None:
+        """R1 (M1): parse_lsblk_disks extracts partition label/size and sysfs diskseq."""
+        from _provision import disks
+
+        sys_block = tmp_path / "sys_block"
+        (sys_block / "sdb").mkdir(parents=True)
+        (sys_block / "sdb" / "diskseq").write_text("42\n", encoding="ascii")
+        assert disks.read_sysfs_diskseq("/dev/sdb", sys_block_root=sys_block) == 42
+        assert disks.read_sysfs_diskseq("sdb", sys_block_root=sys_block) == 42
+        assert disks.read_sysfs_diskseq("sdc", sys_block_root=sys_block) is None
+
+        payload = json.dumps(
+            {
+                "blockdevices": [
+                    {
+                        "name": "/dev/sdb",
+                        "path": "/dev/sdb",
+                        "size": 64 * 1000**3,
+                        "tran": "usb",
+                        "rm": True,
+                        "type": "disk",
+                        "model": "USB Card Reader",
+                        "serial": "RDR-1",
+                        "mountpoints": [],
+                        "fstype": None,
+                        "log-sec": 512,
+                        "children": [
+                            {
+                                "name": "/dev/sdb1",
+                                "path": "/dev/sdb1",
+                                "size": 63 * 1000**3,
+                                "type": "part",
+                                "fstype": "exfat",
+                                "label": "HOLIDAY",
+                                "partlabel": "Microsoft basic data",
+                                "mountpoints": ["/run/media/op/HOLIDAY"],
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        parsed = disks.parse_lsblk_disks(
+            payload,
+            diskseq_fn=lambda name: disks.read_sysfs_diskseq(name, sys_block_root=sys_block),
+        )
+        assert len(parsed) == 1
+        d = parsed[0]
+        assert d.diskseq == 42
+        assert len(d.children) == 1
+        c = d.children[0]
+        assert c.fstype == "exfat"
+        assert c.label == "HOLIDAY"
+        assert c.partlabel == "Microsoft basic data"
+        assert c.size_bytes == 63 * 1000**3
+        assert c.mountpoints == ("/run/media/op/HOLIDAY",)
+        # Round-trip through to_dict / from_dict preserves diskseq, label, partlabel, size_bytes.
+        rt = disks.DiskInfo.from_dict(d.to_dict())
+        assert rt == d
