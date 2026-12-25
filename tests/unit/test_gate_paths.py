@@ -610,12 +610,28 @@ def evaluate_path_ownership(
     )
 
 
+_PATH_SCAN_NEEDLES: tuple[str, ...] = (
+    "core.paths",
+    "core import paths",
+    "marker_path",
+    "database_path",
+    "data_root",
+    "DEFAULT_DATA_DIR",
+    "SILVASONIC_DATA_ROOT",
+    "/var/lib/silvasonic",
+    "/data",
+)
+
+
 def _repo_sources(root: Path = ROOT) -> list[tuple[str, ast.Module]]:
     items: list[tuple[str, ast.Module]] = []
     for source_root in _source_roots(root):
         for path in sorted(source_root.rglob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            if not any(needle in text for needle in _PATH_SCAN_NEEDLES):
+                continue
             module = _module_name(path, source_root)
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            tree = ast.parse(text)
             items.append((module, tree))
     return items
 

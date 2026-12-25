@@ -3082,6 +3082,8 @@ class TestAdr0056P6bMemoryClassAtBoot:
                 continue
             for py_file in sorted(base.rglob("*.py")):
                 source = py_file.read_text(encoding="utf-8")
+                if "ram_dropin" not in source:
+                    continue
                 tree = ast.parse(source, filename=str(py_file))
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Import):

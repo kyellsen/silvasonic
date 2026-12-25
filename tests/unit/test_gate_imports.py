@@ -36,6 +36,7 @@ it is struck.
 from __future__ import annotations
 
 import ast
+import functools
 import importlib.metadata
 import json
 import os
@@ -776,20 +777,30 @@ def _declared_distributions(pyproject_path: Path) -> set[str]:
     return {name for req in raw if (name := _requirement_dist_name(req))}
 
 
+@functools.lru_cache(maxsize=1)
+def _cached_packages_distributions() -> Mapping[str, Sequence[str]]:
+    return importlib.metadata.packages_distributions()
+
+
 def undeclared_dependency_violations(
     root: Path = ROOT,
     *,
+    graph: Graph | None = None,
     reexported: Mapping[str, Collection[str]] = REEXPORTED_MODULES,
     packages_to_dists: Mapping[str, Sequence[str]] | None = None,
 ) -> list[str]:
     """Report third-party modules imported by a package without declaring them in pyproject.toml."""
     pkg_dist_map = (
-        importlib.metadata.packages_distributions()
-        if packages_to_dists is None
-        else packages_to_dists
+        _cached_packages_distributions() if packages_to_dists is None else packages_to_dists
     )
     stdlib = sys.stdlib_module_names
     found: list[str] = []
+
+    imports_by_module: dict[str, list[Import]] | None = None
+    if graph is not None:
+        imports_by_module = {}
+        for item in graph.imports:
+            imports_by_module.setdefault(item.importer, []).append(item)
 
     pkg_dirs = sorted(
         path
@@ -812,8 +823,11 @@ def undeclared_dependency_violations(
         seen_missing: set[tuple[str, str]] = set()
         for path in sorted(src_root.rglob("*.py")):
             module = _module_name(path, src_root)
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            imports, _, _ = _scan_module(tree, module, is_package=_is_package(path))
+            if imports_by_module is not None:
+                imports = imports_by_module.get(module, [])
+            else:
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                imports, _, _ = _scan_module(tree, module, is_package=_is_package(path))
             for item in imports:
                 top = item.imported.split(".", 1)[0]
                 if not top or top == "silvasonic" or top in stdlib:
@@ -885,9 +899,9 @@ class TestImportRules:
             + "\n".join(f"{mod}:{scope}" for mod, scope in stale)
         )
 
-    def test_every_package_declares_its_third_party_imports(self) -> None:
+    def test_every_package_declares_its_third_party_imports(self, graph: Graph) -> None:
         """R2: every package declares every third-party module it imports in its pyproject.toml."""
-        broken = undeclared_dependency_violations(ROOT)
+        broken = undeclared_dependency_violations(ROOT, graph=graph)
         assert not broken, (
             "package imports third-party module not declared in its own pyproject.toml:\n"
             + "\n".join(broken)
