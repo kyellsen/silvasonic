@@ -1770,6 +1770,10 @@ export interface components {
                 code: string;
                 detail?: string;
             }[];
+            /** @description Analyzer whose models conflicted on `/stats/*` (`422` on `model_id`) */
+            analyzer?: string;
+            /** @description Model identifiers (`AnalysisModel.id`) present in the requested `/stats/*` window for `analyzer` */
+            model_ids?: string[];
         };
         Info: {
             /**

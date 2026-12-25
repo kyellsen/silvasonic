@@ -115,6 +115,8 @@ class Problem(BaseModel):
     instance: str | None = None
     request_id: str | None = None
     errors: list[ProblemFieldError] | None = None
+    analyzer: str | None = None
+    model_ids: list[str] | None = None
 
 
 # --- Meta ----------------------------------------------------------------------
