@@ -469,28 +469,158 @@ class TestStagedTreeAndManifest:
             assert "ssid=\\sLab;Net\n" in text
             assert "psk=pa\\\\ss\\\\nword;1 \n" in text
 
-            # When GLib (NetworkManager's keyfile parser) is present on the host, round-trip it.
-            glib_probe = subprocess.run(
+            # When NetworkManager's libnm (gi NM 1.0) is available on the host, round-trip through it
+            # without silently swallowing reader failures (L4).
+            nm_avail = subprocess.run(
                 [
                     "/usr/bin/python3",
                     "-c",
-                    (
-                        "import json, sys; from gi.repository import GLib; "
-                        "kf = GLib.KeyFile(); "
-                        "kf.load_from_file(sys.argv[1], GLib.KeyFileFlags.NONE); "
-                        "print(json.dumps({'ssid': kf.get_string('wifi', 'ssid'), "
-                        "'psk': kf.get_string('wifi-security', 'psk')}))"
-                    ),
-                    str(nm_file),
+                    "import gi; gi.require_version('NM', '1.0'); from gi.repository import NM, GLib",
                 ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if glib_probe.returncode == 0:
-                parsed = json.loads(glib_probe.stdout)
-                assert parsed["ssid"] == raw_ssid
+            if nm_avail.returncode == 0:
+                nm_probe = subprocess.run(
+                    [
+                        "/usr/bin/python3",
+                        "-c",
+                        (
+                            "import json, sys, gi; gi.require_version('NM', '1.0'); "
+                            "from gi.repository import NM, GLib; "
+                            "kf = GLib.KeyFile(); "
+                            "kf.load_from_file(sys.argv[1], GLib.KeyFileFlags.NONE); "
+                            "con = NM.keyfile_read(kf, '/', NM.KeyfileHandlerFlags.NONE, None, None); "
+                            "w = con.get_setting_wireless(); s = con.get_setting_wireless_security(); "
+                            "print(json.dumps({'ssid': list(w.get_ssid().get_data()), 'psk': s.get_psk()}))"
+                        ),
+                        str(nm_file),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert nm_probe.returncode == 0, nm_probe.stderr
+                parsed = json.loads(nm_probe.stdout)
+                assert bytes(parsed["ssid"]) == raw_ssid.encode("utf-8")
                 assert parsed["psk"] == raw_psk
+
+    def test_wifi_profile_encodes_ambiguous_numeric_semicolon_ssid_for_libnm(
+        self, tmp_path: Path
+    ) -> None:
+        """L4: SSIDs matching NM's byte-list syntax (e.g. '12;34;') must encode unambiguously."""
+        from _provision import secrets as prov_secrets
+        from _provision import staging
+
+        built, prepared = _build_prepared(tmp_path)
+        spec = _make_batch_spec(tmp_path, built, with_wifi=True, with_fleet=False)
+        gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
+
+        nm_avail = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-c",
+                "import gi; gi.require_version('NM', '1.0'); from gi.repository import NM, GLib",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        for raw_ssid, expected_line in (
+            ("12;34;", "ssid=49;50;59;51;52;59;\n"),
+            ("12;34", "ssid=49;50;59;51;52;\n"),
+        ):
+            wifi = prov_secrets.WifiSecret(ssid=raw_ssid, psk="passphrase-123")
+            with staging.stage_station(
+                spec,
+                spec.stations[0],
+                prepared=prepared,
+                gateway_login=gw,
+                wifi=wifi,
+            ) as staged:
+                nm_file = next(
+                    (staged.data_dir / "host" / "NetworkManager" / "system-connections").iterdir()
+                )
+                assert expected_line in nm_file.read_text(encoding="utf-8")
+                if nm_avail.returncode == 0:
+                    nm_probe = subprocess.run(
+                        [
+                            "/usr/bin/python3",
+                            "-c",
+                            (
+                                "import json, sys, gi; gi.require_version('NM', '1.0'); "
+                                "from gi.repository import NM, GLib; "
+                                "kf = GLib.KeyFile(); "
+                                "kf.load_from_file(sys.argv[1], GLib.KeyFileFlags.NONE); "
+                                "con = NM.keyfile_read(kf, '/', NM.KeyfileHandlerFlags.NONE, None, None); "
+                                "print(json.dumps(list(con.get_setting_wireless().get_ssid().get_data())))"
+                            ),
+                            str(nm_file),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    assert nm_probe.returncode == 0, nm_probe.stderr
+                    assert bytes(json.loads(nm_probe.stdout)) == raw_ssid.encode("utf-8")
+
+    def test_station_seed_survives_unicode_line_separator_u2028(self, tmp_path: Path) -> None:
+        """L8: U+2028 / U+2029 in a station name must survive station-seed.yml round-trip."""
+        import yaml
+
+        from _provision import batch, staging
+        from _provision import secrets as prov_secrets
+
+        built, prepared = _build_prepared(tmp_path)
+        tricky_name = "Site \u2028 North"
+        bf = tmp_path / "u2028.toml"
+        bf.write_text(
+            f'[batch]\nid = "u"\nbundle = "{built.bundle_path}"\n\n'
+            f'[[stations]]\nname = {json.dumps(tricky_name)}\ngateway_login = "gw"\n',
+            encoding="utf-8",
+        )
+        spec, issues = batch.parse_and_validate_batch(bf)
+        assert not issues and spec is not None
+        gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
+
+        with staging.stage_station(
+            spec,
+            spec.stations[0],
+            prepared=prepared,
+            gateway_login=gw,
+        ) as staged:
+            seed_text = (staged.data_dir / "identity" / "station-seed.yml").read_text("utf-8")
+            doc = yaml.safe_load(seed_text)
+            assert doc["station"]["name"] == tricky_name
+
+    def test_staging_refuses_corrupted_cached_model_same_size(self, tmp_path: Path) -> None:
+        """L1 (B12): staging re-hashes cached models and refuses same-size corruption."""
+        from _provision import secrets as prov_secrets
+        from _provision import staging
+
+        built, prepared = _build_prepared(tmp_path)
+        spec = _make_batch_spec(tmp_path, built, with_wifi=False, with_fleet=False)
+        gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash=TEST_BCRYPT_HASH)
+
+        # Flip one byte in a cached model while preserving exact byte size.
+        rel_path = next(iter(built.model_blobs))
+        cached_model = prepared.models_dir / rel_path
+        orig = bytearray(cached_model.read_bytes())
+        orig[0] ^= 0xFF
+        cached_model.write_bytes(bytes(orig))
+
+        with (
+            pytest.raises(staging.StagingError, match="SHA-256 mismatch"),
+            staging.stage_station(
+                spec,
+                spec.stations[0],
+                prepared=prepared,
+                gateway_login=gw,
+            ),
+        ):
+            pass
 
     def test_small_coordinates_near_zero_parse_as_yaml_floats(self, tmp_path: Path) -> None:
         """F12: coordinates < 1e-4 must not render as YAML 1.1 scientific-notation strings."""
@@ -653,6 +783,47 @@ with staging.stage_station(spec, spec.stations[0], prepared=prepared, gateway_lo
 
             shutil.rmtree(stale_dir, ignore_errors=True)
             shutil.rmtree(live_dir, ignore_errors=True)
+
+    def test_staged_tree_removed_on_atexit_when_context_not_exited(self, tmp_path: Path) -> None:
+        """Direct proof of atexit cleanup if a caller exits without calling __exit__."""
+        built, _ = _build_prepared(tmp_path)
+        cache_dir = tmp_path / "cache_b"
+        helper_code = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import batch, bundle_cache, secrets as prov_secrets, staging
+
+prepared = bundle_cache.prepare_bundle_and_models(
+    Path({str(built.bundle_path)!r}),
+    expected_sha256={built.bundle_sha256!r},
+    keyring_path=Path({str(built.keyring_path)!r}),
+    cache_dir=Path({str(cache_dir)!r}),
+)
+bf = Path({str(tmp_path / "atexit_batch.toml")!r})
+bf.write_text(
+    '[batch]\\nid = "ax"\\nbundle = "{built.bundle_path}"\\n\\n'
+    '[[stations]]\\nname = "AxOne"\\ngateway_login = "gw"\\n',
+    encoding="utf-8",
+)
+spec, issues = batch.parse_and_validate_batch(bf)
+assert not issues and spec is not None
+gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash={TEST_BCRYPT_HASH!r})
+ctx = staging.stage_station(spec, spec.stations[0], prepared=prepared, gateway_login=gw)
+st = ctx.__enter__()
+print(str(st.root_dir), flush=True)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", helper_code],
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        staged_path = Path(proc.stdout.strip())
+        assert staged_path.name.startswith("silvasonic-provision-")
+        assert not staged_path.exists()
 
 
 class TestAbp4GuardsAndImports:
