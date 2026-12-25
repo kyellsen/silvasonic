@@ -911,7 +911,6 @@ async def test_upload_worker_disabled_and_outside_window_match_v096_reader(
     )
     settings = SyncSettings(
         remote_type="s3",
-        remote_path="bucket/prefix",
         poll_interval_s=1,
     )
     station = MagicMock()

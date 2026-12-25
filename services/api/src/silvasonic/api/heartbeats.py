@@ -287,7 +287,7 @@ def healthy(beat: HeartbeatPayload) -> bool:
     return beat.health.status == "ok"
 
 
-def components_of(beat: HeartbeatPayload) -> Mapping[HealthComponent, ComponentHealth]:
+def components_of(beat: HeartbeatPayload) -> Mapping[HealthComponent | str, ComponentHealth]:
     """The named sub-systems of a heartbeat's health (``HealthMonitor``)."""
     return beat.health.components
 
