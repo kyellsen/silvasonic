@@ -321,3 +321,40 @@ class TestFleetClientEdgeCasesAndTransport:
             fleet_client.resolve_fleet_admin_url("ftp://admin.example.invalid", env={})
         with pytest.raises(fleet_client.FleetError):
             fleet_client.resolve_fleet_admin_url("https://user:pass@admin.example.invalid", env={})
+
+    def test_l4_create_bound_token_refuses_mismatched_station_id(self) -> None:
+        """Review 4 L4 (F04): refuse a 201 token response bound to a different station_id."""
+        import json
+
+        from _provision import fleet_client
+        from _provision.secrets import SecretRedactor
+
+        requested_sid = str(uuid.uuid4())
+        wrong_sid = str(uuid.uuid4())
+        secret = "sft_MISMATCH_CANARY_TOKEN_0123456789"
+        redactor = SecretRedactor()
+
+        def _mismatch_transport(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+            timeout_s: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            del method, url, headers, body, timeout_s
+            payload = {
+                "id": str(uuid.uuid4()),
+                "token_prefix": "sft_MISM",
+                "station_id": wrong_sid,
+                "token": secret,
+            }
+            return 201, {"Content-Type": "application/json"}, json.dumps(payload).encode()
+
+        client = fleet_client.FleetAdminClient(
+            "https://fleet-admin.example.invalid",
+            redactor=redactor,
+            transport=_mismatch_transport,
+        )
+        with pytest.raises(fleet_client.FleetError) as exc_info:
+            client.create_bound_token(name="Station A", station_id=requested_sid)
+        assert secret not in str(exc_info.value)

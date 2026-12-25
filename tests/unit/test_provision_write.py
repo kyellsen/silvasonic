@@ -287,7 +287,7 @@ class TestWriteOrderAndKillRecoveryN6:
         assert "MB/s" in joined_prog or "MiB/s" in joined_prog
         assert "Total:" in joined_prog
 
-        # R2: exact step ordering 1..6 (bootsel -> slots -> machine-id -> data -> gpt).
+        # R2 & L2: exact step ordering 1..6 and 5-step GPT write order (sector 0 strictly last).
         expected_order = [
             "after_clear_table",
             "after_blkrrpart",
@@ -299,11 +299,23 @@ class TestWriteOrderAndKillRecoveryN6:
             "after_machine_id_root-a",
             "after_machine_id_root-b",
             "after_data",
+            "gpt_after_backup_entries",
+            "gpt_after_backup_header",
+            "gpt_after_primary_entries",
+            "gpt_after_primary_header",
             "gpt_after_protective_mbr",
             "after_gpt",
         ]
         positions = [steps_seen.index(marker) for marker in expected_order]
         assert positions == sorted(positions), steps_seen
+        gpt_after_hooks = [s for s in steps_seen if s.startswith("gpt_after_")]
+        assert gpt_after_hooks == [
+            "gpt_after_backup_entries",
+            "gpt_after_backup_header",
+            "gpt_after_primary_entries",
+            "gpt_after_primary_header",
+            "gpt_after_protective_mbr",
+        ], gpt_after_hooks
 
         # R5 & R6: GPT parsed by parse_gpt, bootsel starts at sector 2048 and fits its partition.
         import struct
@@ -449,6 +461,7 @@ class TestWriteOrderAndKillRecoveryN6:
             "after_machine_id_root-a",
             "after_data",
             "gpt_before_protective_mbr",
+            "gpt_after_primary_header",
             "after_gpt",
         ],
     )
@@ -496,11 +509,13 @@ class TestWriteOrderAndKillRecoveryN6:
                 _allow_sparse_file_for_tests=True,
             )
 
-        # Before step 6 protective_mbr: disk has NO valid GPT (blank to firmware)!
+        # Before step 6 protective_mbr: disk has NO valid GPT and sector 0 is still blank!
         # After step 6 (after_gpt, before step 7): GPT exists and retry resumes without --wipe.
         if kill_point == "after_gpt":
             table.parse_gpt(disk_path)
         else:
+            with disk_path.open("rb") as fh:
+                assert fh.read(512) == b"\x00" * 512
             with pytest.raises(table.TableParseError):
                 table.parse_gpt(disk_path)
 
@@ -3590,3 +3605,281 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert not any("CARD-OF-OTHER-STATION" in p for p in prompts), prompts
         card1.unlink(missing_ok=True)
         card2.unlink(missing_ok=True)
+
+    def test_l2_step1_clear_table_zeros_sector0_primary_and_backup_gpt(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 4 L2 (C24): step 1 clears sector 0, primary GPT, AND backup GPT areas."""
+        from _provision import writer, writer_child
+        from silvasonic_layout import table
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Clear Box",), with_fleet=False
+        )
+        disk_path = _make_sparse_disk(tmp_path / "clear_check.raw")
+        disk = _disk_info_for_sparse(disk_path, serial="CLR-SER-1")
+
+        layout = table.compute_layout(disk.size_bytes)
+        ss = layout.sector_size
+        ent_sectors = table.entry_array_sectors(ss)
+        backup_header_lba = layout.total_sectors - 1
+        backup_entries_lba = backup_header_lba - ent_sectors
+
+        regions: list[tuple[str, int, int]] = [
+            ("sector0", 0, ss),
+            ("primary_header", 1 * ss, ss),
+            ("primary_entries", 2 * ss, ent_sectors * ss),
+            ("backup_entries", backup_entries_lba * ss, ent_sectors * ss),
+            ("backup_header", backup_header_lba * ss, ss),
+        ]
+        # Pre-fill every GPT region with non-zero bytes (not a valid Silvasonic 6-label table).
+        fd = os.open(str(disk_path), os.O_RDWR)
+        try:
+            for _name, off, length in regions:
+                os.pwrite(fd, b"\xab" * length, off)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        class _StopAfterClear(BaseException):
+            pass
+
+        checked_at_clear: dict[str, bool] = {}
+
+        def _hook(step: str) -> None:
+            if step == "after_clear_table":
+                with disk_path.open("rb") as fh:
+                    for name, off, length in regions:
+                        fh.seek(off)
+                        checked_at_clear[name] = fh.read(length) == b"\x00" * length
+                raise _StopAfterClear("checked step 1")
+
+        def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=lambda: [disk],
+                _allow_sparse_file_for_tests=True,
+                _step_hook=_hook,
+            )
+
+        with pytest.raises(_StopAfterClear):
+            writer.write_station(
+                batch_file,
+                device=disk_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        assert set(checked_at_clear) == {name for name, _, _ in regions}
+        for name, is_zeroed in checked_at_clear.items():
+            assert is_zeroed, f"step 1 did not zero {name}"
+        disk_path.unlink(missing_ok=True)
+
+    def test_l4_discover_refuses_multiple_new_disks_and_rpiboot_filters_by_device(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 4 L4 (W04b, W18): >1 new disk refuses; --rpiboot --device picks named disk."""
+        from _provision import disks, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Dual Target",), with_fleet=False
+        )
+        d1_path = _make_sparse_disk(tmp_path / "aaa_card.raw")
+        d2_path = _make_sparse_disk(tmp_path / "zzz_nvme.raw")
+        d1 = _disk_info_for_sparse(d1_path, name="sdb", serial="SER-DISK-1")
+        d2 = _disk_info_for_sparse(d2_path, name="sdc", serial="SER-DISK-2")
+        before_d1 = _sparse_disk_fingerprint(d1_path)
+        before_d2 = _sparse_disk_fingerprint(d2_path)
+
+        # W04b: two new disks appear without --device -> refused, neither disk touched.
+        polls = {"n": 0}
+
+        def _two_appear_facts() -> list[disks.DiskInfo]:
+            polls["n"] += 1
+            return [] if polls["n"] == 1 else [d1, d2]
+
+        with pytest.raises(disks.DiskError, match="more than one new disk"):
+            writer.write_station(
+                batch_file,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=_two_appear_facts,
+                confirm_fn=lambda _p: "y",
+                settle_s=0.0,
+                poll_interval_s=0.0,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert _sparse_disk_fingerprint(d1_path) == before_d1
+        assert _sparse_disk_fingerprint(d2_path) == before_d2
+
+        # W18: --rpiboot + --device <d2> when [d1, d2] appear -> writes d2, leaves d1 untouched.
+        import shutil
+
+        gadget_dir = tmp_path / "mass-storage-gadget64"
+        gadget_dir.mkdir()
+        (gadget_dir / "boot.img").write_bytes(b"img")
+
+        # Keep real shutil.which for non-rpiboot tools (debugfs, mkfs.vfat, mke2fs, etc.).
+        real_which = shutil.which
+        monkeypatch.setattr(
+            writer.shutil,
+            "which",
+            lambda cmd: "/usr/bin/rpiboot" if cmd == "rpiboot" else real_which(cmd),
+        )
+
+        rpiboot_polls = {"n": 0}
+
+        def _rpiboot_facts() -> list[disks.DiskInfo]:
+            rpiboot_polls["n"] += 1
+            return [] if rpiboot_polls["n"] == 1 else [d1, d2]
+
+        def _fake_rpiboot(cmd: Any, **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(list(cmd), 0, b"ok", b"")
+
+        def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [d1, d2], _allow_sparse_file_for_tests=True
+            )
+
+        res = writer.write_station(
+            batch_file,
+            device=d2_path,
+            rpiboot=True,
+            gadget_dir=gadget_dir,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            facts_reader=_rpiboot_facts,
+            rpiboot_runner=_fake_rpiboot,
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            settle_s=0.0,
+            poll_interval_s=0.0,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res.device_path == str(d2_path)
+        assert _sparse_disk_fingerprint(d1_path) == before_d1
+        assert _sparse_disk_fingerprint(d2_path) != before_d2
+        d1_path.unlink(missing_ok=True)
+        d2_path.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize("bad_answer", ["59.6", "128.0 Twin Reader", "59.6 Wrong Reader"])
+    def test_l4_size_model_override_rejects_partial_or_wrong_answers_end_to_end(
+        self, tmp_path: Path, bad_answer: str
+    ) -> None:
+        """Review 4 L4 (W12, D05b, D06b): empty-serial override refuses wrong size/model/1-token."""
+        from _provision import disks, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("NoSer Box",), with_fleet=False
+        )
+        disk_path = _make_sparse_disk(tmp_path / "noser.raw")
+        before_fp = _sparse_disk_fingerprint(disk_path)
+        disk = _disk_info_for_sparse(disk_path, model="Twin Reader", serial="")
+
+        def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+            )
+
+        with pytest.raises(disks.DiskRefusalError) as exc_bad:
+            writer.write_station(
+                batch_file,
+                device=disk_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: bad_answer,
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_bad.value.rule == disks.RULE_SERIAL
+        assert _sparse_disk_fingerprint(disk_path) == before_fp
+        disk_path.unlink(missing_ok=True)
+
+    def test_l4_cli_write_forwards_all_options_to_write_station(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 4 L4 (X01-X04): provision.py write forwards every CLI option to write_station."""
+        import provision
+        from _provision import writer
+
+        captured: dict[str, Any] = {}
+        fake_result = writer.ProvisionedMediumResult(
+            batch_id="spring-2027",
+            station_id="01950000-0000-7000-8000-000000abcdef",
+            station_name="Alpha",
+            host="silvasonic-alpha",
+            device_path="/dev/sdb",
+            gpt_guid="11111111-2222-4333-8444-555555555555",
+            bundle_release="0.14.0+12345678",
+            token_id=None,
+            token_prefix=None,
+            token_status="pending",
+            ssh_host_key_fingerprints={"ed25519": "SHA256:fakefp"},
+            total_bytes=4096,
+            total_seconds=1.0,
+        )
+
+        def _spy_write(batch_path: Path, **kwargs: Any) -> writer.ProvisionedMediumResult:
+            captured["batch_path"] = batch_path
+            captured.update(kwargs)
+            return fake_result
+
+        monkeypatch.setattr(writer, "write_station", _spy_write)
+
+        batch_arg = tmp_path / "batch.toml"
+        gadget_arg = tmp_path / "gadget"
+        cache_arg = tmp_path / "cache"
+        models_arg = tmp_path / "models"
+        keyring_arg = tmp_path / "keyring.pem"
+
+        rc = provision.main(
+            [
+                "write",
+                str(batch_arg),
+                "--station",
+                "Alpha",
+                "--device",
+                "/dev/sdb",
+                "--wipe",
+                "--rpiboot",
+                "--gadget-dir",
+                str(gadget_arg),
+                "--rpiboot-timeout",
+                "45",
+                "--fleet-admin-url",
+                "https://admin.example.invalid",
+                "--secret-cmd",
+                "/usr/local/bin/sec",
+                "--cache-dir",
+                str(cache_arg),
+                "--model-cache",
+                str(models_arg),
+                "--keyring",
+                str(keyring_arg),
+            ]
+        )
+        assert rc == 0
+        assert captured["batch_path"] == batch_arg
+        assert captured["station_name"] == "Alpha"
+        assert captured["device"] == Path("/dev/sdb")
+        assert captured["wipe"] is True
+        assert captured["rpiboot"] is True
+        assert captured["gadget_dir"] == gadget_arg
+        assert captured["rpiboot_timeout_s"] == 45
+        assert captured["fleet_admin_url"] == "https://admin.example.invalid"
+        assert captured["secret_command"] == "/usr/local/bin/sec"
+        assert captured["cache_dir"] == cache_arg
+        assert captured["model_cache"] == models_arg
+        assert captured["keyring_path"] == keyring_arg

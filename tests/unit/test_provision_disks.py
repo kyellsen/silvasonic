@@ -497,11 +497,15 @@ class TestDiskSafetyRefusalsN5:
             _allow_sparse_file_for_tests=True,
         )
 
-    def test_m2_unreadable_device_and_io_error_probe_fail_closed(self, tmp_path: Path) -> None:
-        """M2: EACCES or EIO during station probe must fail closed, never pass as blank."""
+    def test_m2_unreadable_device_and_io_error_probe_fail_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M2 & L4 (D17b): EACCES or EIO in probe_existing_station_data fails closed."""
+        import errno
         import os
 
         from _provision import disks
+        from silvasonic_layout import table
 
         if os.geteuid() == 0:
             pytest.skip("requires unprivileged user for chmod(0) permission test")
@@ -522,7 +526,27 @@ class TestDiskSafetyRefusalsN5:
         finally:
             unreadable_path.chmod(0o600)
 
-        # A probe raising OSError(EIO) must refuse even when wipe=True + serial is provided.
+        # D17b: real probe_existing_station_data catching OSError(EIO) must set
+        # unreadable_io_error=True (never pass as blank) and refuse even with wipe=True.
+        def _raise_eio(*_a: Any, **_kw: Any) -> Any:
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr(table, "parse_gpt", _raise_eio)
+        eio_probe = disks.probe_existing_station_data(unreadable_path)
+        assert eio_probe.has_six_labels is False
+        assert eio_probe.unreadable_io_error is True
+        assert eio_probe.permission_denied is False
+        assert eio_probe.probe_error is not None
+        with pytest.raises(disks.DiskRefusalError) as exc_real_eio:
+            disks.check_no_existing_station_data(
+                disk,
+                wipe=True,
+                confirmed_wipe_serial="CARD-UNREAD-1",
+                probe_fn=disks.probe_existing_station_data,
+            )
+        assert exc_real_eio.value.rule == disks.RULE_STATION_DATA
+
+        # A probe raising OSError(EIO) directly must also refuse even when wipe=True + serial.
         def _eio_probe(_p: Path) -> Any:
             raise OSError(5, "Input/output error")
 
@@ -535,6 +559,25 @@ class TestDiskSafetyRefusalsN5:
             )
         assert exc_eio.value.rule == disks.RULE_STATION_DATA
 
+    def test_l4_probe_finds_recording_nested_under_recorder_data_raw(self, tmp_path: Path) -> None:
+        """Review 4 L4 (D21): probe recurses to silvasonic/recorder/<mic>/data/raw/."""
+        from _provision import disks
+
+        disk_path = _create_station_gpt_disk(
+            tmp_path / "st_deep_rec.img",
+            station_id=None,
+            recording_file=("silvasonic/recorder/mic0/data/raw/seg.flac", b"fLaC"),
+        )
+        disk = _make_disk_info(disk_path, serial="CARD-DEEP-1")
+        probe = disks.probe_existing_station_data(disk_path)
+        assert probe.has_six_labels is True
+        assert probe.station_id is None
+        assert probe.has_recordings is True
+        assert any(p.endswith("/mic0/data/raw/seg.flac") for p in probe.recording_samples)
+        with pytest.raises(disks.DiskRefusalError) as exc_deep:
+            disks.validate_target_disk(disk, [disk], _allow_sparse_file_for_tests=True)
+        assert exc_deep.value.rule == disks.RULE_STATION_DATA
+
     def test_refuses_empty_or_duplicate_serial_unless_device_and_size_model_confirmed(
         self, tmp_path: Path
     ) -> None:
@@ -546,6 +589,29 @@ class TestDiskSafetyRefusalsN5:
         with pytest.raises(disks.DiskRefusalError) as exc_empty:
             disks.validate_target_disk(disk_empty, [disk_empty], _allow_sparse_file_for_tests=True)
         assert exc_empty.value.rule == disks.RULE_SERIAL
+
+        # D05b, D06b: wrong size + right model OR right size + wrong model must both refuse.
+        with pytest.raises(disks.DiskRefusalError) as exc_bad_size:
+            disks.validate_target_disk(
+                disk_empty,
+                [disk_empty],
+                explicit_device=True,
+                confirmed_model="Generic Reader",
+                confirmed_size_gib="128.0",
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_bad_size.value.rule == disks.RULE_SERIAL
+
+        with pytest.raises(disks.DiskRefusalError) as exc_bad_model:
+            disks.validate_target_disk(
+                disk_empty,
+                [disk_empty],
+                explicit_device=True,
+                confirmed_model="Wrong Reader",
+                confirmed_size_gib="59.6",
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_bad_model.value.rule == disks.RULE_SERIAL
 
         # --device + typed size & model accepts.
         disks.validate_target_disk(
