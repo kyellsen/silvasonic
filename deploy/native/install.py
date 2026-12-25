@@ -4269,12 +4269,27 @@ def _read_db_station_id(
     return _validate_uuid(f"database {db_path} settings.station.id", raw_sid)
 
 
+def _station_id_mismatch_message(sid_path: Path, file_id: str, db_path: Path, db_id: str) -> str:
+    """Format an actionable error message when ``station-id`` and database disagree (R3, F4)."""
+    return (
+        f"station-id file {sid_path} ({file_id}) disagrees with database {db_path} ({db_id}); "
+        "running services and the fleet report the database identifier — "
+        f"re-attach the matching data medium or replace {sid_path} with the intended "
+        "identifier before re-running"
+    )
+
+
 def _check_station_id_preflight(
     root: Path,
     env: StationEnv,
     owner: OwnerInfo | None,
 ) -> None:
-    """Validate existing ``station-id`` and DB identity consistency before mutating (M1, R3)."""
+    """Validate existing ``station-id`` and DB identity consistency before mutating (M1, R3, F3).
+
+    When ``station-id`` already exists as a valid UUID, a real mismatch against the database
+    is refused in preflight, while an unreadable or damaged database does not block ``install``
+    from repairing a release directory or re-applying host files.
+    """
     sid_path = root / _STATION_ID_REL
     existing_id: str | None = None
     if sid_path.is_symlink():
@@ -4298,13 +4313,18 @@ def _check_station_id_preflight(
     db_owner: OwnerInfo | None = None
     if is_live and os.geteuid() == 0 and owner is not None:
         db_owner = _resolve_db_owner(db_path, owner)
-    db_id = _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
-    if existing_id is not None and db_id is not None and db_id.lower() != existing_id.lower():
-        raise InstallerError(
-            EXIT_PRECONDITION,
-            f"station-id file {sid_path} ({existing_id}) disagrees with "
-            f"database {db_path} ({db_id}); refusing to continue",
-        )
+    if existing_id is not None:
+        try:
+            db_id = _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
+        except InstallerError:
+            return
+        if db_id is not None and db_id.lower() != existing_id.lower():
+            raise InstallerError(
+                EXIT_PRECONDITION,
+                _station_id_mismatch_message(sid_path, existing_id, db_path, db_id),
+            )
+        return
+    _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
 
 
 def _ensure_encryption_key_in_dir(
@@ -4551,6 +4571,7 @@ def init_identity(
     use_runuser: bool = False,
     dry_run: bool = False,
     allow_unprivileged: bool = False,
+    ignore_unreadable_db: bool = False,
     actions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Ensure ``station-id`` and ``credentials/encryption-key`` in ``identity_dir`` (R1, R8).
@@ -4596,16 +4617,19 @@ def init_identity(
                 f"station-id already exists at {sid_path} ({existing_id}); "
                 "refusing to change an existing station identifier",
             )
-        db_id = (
-            _read_db_station_id(db_path, db_owner=db_owner, use_runuser=use_runuser)
-            if db_path is not None
-            else None
-        )
+        db_id: str | None = None
+        if db_path is not None:
+            try:
+                db_id = _read_db_station_id(db_path, db_owner=db_owner, use_runuser=use_runuser)
+            except InstallerError:
+                if not ignore_unreadable_db:
+                    raise
+                db_id = None
         if db_id is not None and db_id.lower() != existing_id.lower():
+            assert db_path is not None
             raise InstallerError(
                 EXIT_PRECONDITION,
-                f"station-id file {sid_path} ({existing_id}) disagrees with "
-                f"database {db_path} ({db_id}); refusing to continue",
+                _station_id_mismatch_message(sid_path, existing_id, db_path, db_id),
             )
         resolved_id = existing_id
         station_id_source = "existing"
@@ -10492,6 +10516,7 @@ def _cmd_install_unlocked(
                 use_runuser=root == Path("/"),
                 dry_run=dry_run,
                 allow_unprivileged=True,
+                ignore_unreadable_db=True,
                 actions=actions,
             )
             conv_uses_nh_marker = _release_uses_network_helper_marker(release_dir)
@@ -10880,6 +10905,7 @@ def _cmd_install_unlocked(
                 use_runuser=root == Path("/"),
                 dry_run=True,
                 allow_unprivileged=True,
+                ignore_unreadable_db=True,
                 actions=actions,
             )
             if (
@@ -10983,6 +11009,7 @@ def _cmd_install_unlocked(
                 use_runuser=root == Path("/"),
                 dry_run=False,
                 allow_unprivileged=True,
+                ignore_unreadable_db=True,
                 actions=actions,
             )
             # ADR-0056 §2.6 / R4: write the marker when migrating from a legacy enablement

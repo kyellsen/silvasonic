@@ -3401,7 +3401,9 @@ def _check_station_id(*, root: Path, data_root_dir: Path) -> dict[str, Any]:
                 match = False
                 issues.append(
                     f"station-id file ({file_id}) disagrees with "
-                    f"database settings.station.id ({db_id})"
+                    f"database settings.station.id ({db_id}); "
+                    "running services and the fleet report the database identifier — "
+                    f"verify the attached data medium or update {station_id_path} to match"
                 )
             else:
                 match = True
