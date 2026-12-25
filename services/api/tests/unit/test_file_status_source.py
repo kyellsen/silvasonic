@@ -168,6 +168,34 @@ class TestFileStatusSource:
         ]
         assert len(redis_refused) == 2
 
+    async def test_unknown_component_and_state_within_v1_are_tolerated(
+        self, tmp_path: Path
+    ) -> None:
+        """Forward tolerance (M1, B-2): unknown v1.x component and state do not drop status."""
+        import json
+
+        from silvasonic.api.heartbeats import parse_heartbeats
+        from silvasonic.api.station_status import part_state
+
+        doc = json.loads(_beat("processor", "processor").model_dump_json())
+        doc["health"]["components"] = {
+            "indexer": {"healthy": True, "details": "ok", "required": True, "state": "degraded"},
+            "weather": {"healthy": True, "details": "warm", "required": False, "state": "new_mode"},
+        }
+        raw = json.dumps(doc)
+        _write(tmp_path, "processor", raw)
+
+        source = _source(tmp_path, _Clock(50.0), _Clock(1_000.0))
+        file_result = await source.read()
+        assert "processor" in file_result.by_instance
+        parsed_beat = file_result.by_instance["processor"]
+        assert parsed_beat.health.components["indexer"].state is None
+        assert "weather" in parsed_beat.health.components
+        assert part_state(parsed_beat.health.components["indexer"]) == "running"
+
+        redis_result = parse_heartbeats([raw])
+        assert "processor" in redis_result
+
     async def test_missing_directory_is_unavailable_then_recovers(self, tmp_path: Path) -> None:
         """No directory: nothing is known, which is not "nothing reports"."""
         runtime = tmp_path / "rt"

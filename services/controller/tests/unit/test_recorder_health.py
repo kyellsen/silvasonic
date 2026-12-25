@@ -179,6 +179,22 @@ class TestRecorderHealthMonitor:
         assert len(malformed_logs) == 2
         assert all("contract_version" in str(entry.get("detail", "")) for entry in malformed_logs)
 
+    def test_unknown_component_and_state_within_v1_remain_healthy(self, tmp_path: Path) -> None:
+        """Forward tolerance (M1, B-2): newer v1.x component/state stays healthy, not malformed."""
+        raw_doc = json.loads(_status_payload(INSTANCE_A))
+        raw_doc["health"]["components"] = {
+            "recorder": {"healthy": True, "details": "ok", "required": True, "state": "degraded"},
+            "weather": {"healthy": True, "details": "warm", "required": False, "state": "new_mode"},
+        }
+        _write_status(tmp_path, INSTANCE_A, json.dumps(raw_doc), mtime_s=1_000.0)
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+
+        obs = monitor.check([INSTANCE_A])
+        item = obs[INSTANCE_A]
+        assert item.healthy is True
+        assert item.status == "recording"
+
     @pytest.mark.parametrize(
         ("label", "raw"),
         [
