@@ -82,6 +82,29 @@ class TestAcceptingReports:
         assert response.status_code == 204
         assert (await _station(sessions)).report == report
 
+    async def test_station_software_slot_arrives_at_server_and_returns_on_get(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """R6: station.software.slot travels in POST /reports and returns on GET /stations/{id}."""
+        report = build_report(example, clock())
+        report["station"]["software"]["slot"] = {"booted": "b", "accepted": True}
+        response = await client.post(REPORTS, json=report, headers=bearer(secret))
+        assert response.status_code == 204
+
+        get_resp = await client.get(f"{PREFIX}/stations/{report['station']['id']}")
+        assert get_resp.status_code == 200
+        contract.assert_conforms(get_resp)
+        assert get_resp.json()["report"]["station"]["software"]["slot"] == {
+            "booted": "b",
+            "accepted": True,
+        }
+
     async def test_the_first_report_binds_the_token(
         self,
         client: httpx.AsyncClient,
