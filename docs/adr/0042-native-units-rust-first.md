@@ -4,6 +4,7 @@
 > **Supersedes (for stations):** [ADR-0004](0004-use-podman.md), [ADR-0006](0006-bind-mounts-over-volumes.md), [ADR-0013](0013-tier2-container-management.md), [ADR-0014](0014-dual-deployment-strategy.md), [ADR-0019](0019-unified-service-infrastructure.md), [ADR-0024](0024-ffmpeg-audio-engine.md), [ADR-0029](0029-system-worker-orchestration.md)
 > **Amends:** [ADR-0007](0007-rootless-os-compliance.md), [ADR-0011](0011-audio-recording-strategy.md), [ADR-0020](0020-resource-limits-qos.md), [ADR-0022](0022-live-log-streaming.md), [ADR-0044](0044-rollout-and-updates.md), [ADR-0045](0045-rust-signal-kernels.md)
 > **Carries forward:** [ADR-0041](0041-service-status-and-logs-without-redis.md), [ADR-0047](0047-fleet-stage-1-status-reports.md), [ADR-0048](0048-network-setup-wifi.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md)
+> **Extended by:** [ADR-0058](0058-central-applications.md)
 
 ## 1. Context & Problem
 
@@ -252,6 +253,7 @@ All units run as systemd **system units**. Unit files themselves are authored in
 | [ADR-0044](0044-rollout-and-updates.md) | **Amended** | Read-only A/B OS image (RAUC) is deferred until after MVP to be decided again with operating experience; the `/opt/silvasonic/releases/<version>+<sha>/` tarball with `current` is the MVP update path (B-8, B-12). |
 | [ADR-0045](0045-rust-signal-kernels.md) | **Amended** | The Rust admission rule stays in force; the earlier exclusions (keeping the superseded Python capture engine and one crate / one wheel) are replaced by ADR-0042 and [ADR-0051](0051-rust-recorder-and-flac-first-storage.md) (B-12). |
 | [ADR-0048](0048-network-setup-wifi.md) | **Carried forward** | Network helper runs as a minimal root native systemd system unit behind `/run/silvasonic-network-helper/network-helper.sock` (`root:silvasonic`, `0660`, `SO_PEERCRED`, A-3); Rust rewrite post-MVP strictly for security (B-12). |
+| [ADR-0058](0058-central-applications.md) | **Extends §2** | Places all central applications (starting with the fleet server) in `central/` as containers and closes the import and deployment boundary against stations. |
 
 ---
 
