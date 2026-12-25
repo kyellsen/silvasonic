@@ -2899,3 +2899,142 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         """Review 2 L2: root-privileged writer_child.py carries no _seeded_fault_for_tests."""
         wc_src = (PROVISION_DIR / "_provision" / "writer_child.py").read_text(encoding="utf-8")
         assert "_seeded_fault_for_tests" not in wc_src
+
+    def test_l1_r2_retry_on_different_medium_warns_about_prior_serial(self, tmp_path: Path) -> None:
+        """Review 2 L1: retrying a started station onto a different medium warns clearly."""
+        from _provision import writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Twin Guard",), with_fleet=False
+        )
+        c1_path = _make_sparse_disk(tmp_path / "l1_c1.raw")
+        c2_path = _make_sparse_disk(tmp_path / "l1_c2.raw")
+        d1 = _disk_info_for_sparse(c1_path, serial="CARD-FIRST-1")
+        d2 = _disk_info_for_sparse(c2_path, serial="CARD-SECOND-2")
+
+        class _KillAfterGpt(BaseException):
+            pass
+
+        def _kill_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=lambda: [d1],
+                _allow_sparse_file_for_tests=True,
+                _step_hook=lambda pt: (
+                    (_ for _ in ()).throw(_KillAfterGpt(pt)) if pt == "after_gpt" else None
+                ),
+            )
+
+        def _ok_child_d2(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [d2], _allow_sparse_file_for_tests=True
+            )
+
+        with pytest.raises(_KillAfterGpt):
+            writer.write_station(
+                batch_file,
+                device=c1_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=lambda: [d1],
+                confirm_fn=lambda _p: "y",
+                child_runner=_kill_child,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        prompts: list[str] = []
+        progress: list[str] = []
+        writer.write_station(
+            batch_file,
+            device=c2_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda p: (prompts.append(p), "y")[1],
+            progress_fn=progress.append,
+            child_runner=_ok_child_d2,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert len(prompts) == 1
+        assert "CARD-FIRST-1" in prompts[0]
+        assert "CARD-SECOND-2" in prompts[0]
+        assert any("CARD-FIRST-1" in line for line in progress)
+        c1_path.unlink(missing_ok=True)
+        c2_path.unlink(missing_ok=True)
+
+    def test_l3_r2_offline_retry_after_minted_token_warns_about_unrevoked_token(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """Review 2 L3: offline retry after minted token warns naming the unrevoked token ID."""
+        from _provision import fleet_client, ledger, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Offline Retry",)
+        )
+        disk_path = _make_sparse_disk(tmp_path / "l3_retry.raw")
+        disk = _disk_info_for_sparse(disk_path, serial="L3-SER-1")
+
+        class _KillEarly(BaseException):
+            pass
+
+        def _kill_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=lambda: [disk],
+                _allow_sparse_file_for_tests=True,
+                _step_hook=lambda pt: (
+                    (_ for _ in ()).throw(_KillEarly(pt)) if pt == "after_clear_table" else None
+                ),
+            )
+
+        def _ok_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+            )
+
+        with pytest.raises(_KillEarly):
+            writer.write_station(
+                batch_file,
+                device=disk_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_transport=_asgi_transport(real_fleet_client),
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_kill_child,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        first_events = ledger.read_ledger(ledger.ledger_path_for_batch(batch_file))
+        prior_tid = first_events[0].token_id
+        assert prior_tid is not None
+
+        def _down_transport(*_a: Any, **_k: Any) -> Any:
+            raise fleet_client.FleetUnavailableError("connection refused")
+
+        progress: list[str] = []
+        res2 = writer.write_station(
+            batch_file,
+            device=disk_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            fleet_admin_url="http://fleet-admin.example.invalid",
+            fleet_transport=_down_transport,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            progress_fn=progress.append,
+            child_runner=_ok_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res2.token_status == "pending"
+        assert any(prior_tid in line and "revoke" in line.lower() for line in progress)
+        disk_path.unlink(missing_ok=True)
