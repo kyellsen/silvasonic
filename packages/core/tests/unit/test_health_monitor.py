@@ -154,6 +154,15 @@ class TestHealthMonitor:
         # Overall still ok because b is optional
         assert status["status"] == "ok"
 
+    def test_update_status_and_report_condition_reject_unknown_component_names(self) -> None:
+        """Writers fail fast on component names outside the closed HealthComponent set (L4)."""
+        hm = HealthMonitor()
+        with pytest.raises(ValueError, match="HealthComponent"):
+            hm.update_status("recording", True)
+
+        with pytest.raises(ValueError, match="HealthComponent"):
+            report_condition("unknown_component", "failed")
+
 
 @pytest.mark.unit
 class TestHealthMonitorLiveness:
