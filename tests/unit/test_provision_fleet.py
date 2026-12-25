@@ -1,4 +1,4 @@
-"""Unit tests for the fleet administration client against real ``services/fleet`` (R7, N6)."""
+"""Unit tests for the fleet administration client against real ``central/fleet`` (R7, N6)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ if str(PROVISION_DIR) not in sys.path:
 
 @pytest.fixture
 def real_fleet_client(tmp_path: Path) -> Iterator[TestClient]:
-    """Run the real ``services/fleet`` admin FastAPI app in-process on a fresh SQLite DB."""
+    """Run the real ``central/fleet`` admin FastAPI app in-process on a fresh SQLite DB."""
     db_path = tmp_path / "fleet.db"
     settings = FleetServerSettings(
         DB_PATH=db_path,
@@ -60,7 +60,7 @@ def _asgi_transport(tc: TestClient) -> Any:
 
 
 class TestFleetAdminClientRealApp:
-    """R7: real ``services/fleet`` in-process tests for register, bound token, revoke, 409."""
+    """R7: real ``central/fleet`` in-process tests for register, bound token, revoke, 409."""
 
     def test_register_and_mint_bound_token_then_revoke_on_retry_leaves_exactly_one_token(
         self, real_fleet_client: TestClient, caplog: pytest.LogCaptureFixture

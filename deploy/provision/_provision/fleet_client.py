@@ -26,7 +26,7 @@ from _provision.secrets import SecretRedactor
 #: Environment variable holding the fleet administration listener base URL (never in batch TOML).
 FLEET_ADMIN_URL_ENV_VAR: str = "SILVASONIC_FLEET_ADMIN_URL"
 
-#: CSRF header required by ``services/fleet`` on every changing administration request.
+#: CSRF header required by ``central/fleet`` on every changing administration request.
 CSRF_HEADER_NAME: str = "X-Silvasonic-Csrf"
 CSRF_HEADER_VALUE: str = "1"
 

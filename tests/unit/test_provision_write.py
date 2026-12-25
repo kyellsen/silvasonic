@@ -179,7 +179,7 @@ else:
 
 @pytest.fixture
 def real_fleet_client(tmp_path: Path) -> Iterator[TestClient]:
-    """Real ``services/fleet`` FastAPI admin app in-process on SQLite."""
+    """Real ``central/fleet`` FastAPI admin app in-process on SQLite."""
     db_path = tmp_path / "fleet.db"
     settings = FleetServerSettings(
         DB_PATH=db_path,
