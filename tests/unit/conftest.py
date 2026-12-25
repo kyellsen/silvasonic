@@ -6,11 +6,16 @@ can be imported directly in tests without relative path gymnastics.
 This runs before any test module import via the pytest conftest mechanism.
 """
 
+import builtins
+import io
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -112,3 +117,118 @@ def _no_pause_before_conversion_reboots(monkeypatch: pytest.MonkeyPatch) -> None
     common = sys.modules.get("_convert.common")
     if common is not None:
         monkeypatch.setattr(common, "REBOOT_NOTICE_S", 0.0)
+
+
+_BLOCKED_PROVISION_TOOLS: frozenset[str] = frozenset(
+    {"sudo", "umount", "udisksctl", "rpiboot", "blockdev"}
+)
+_SAFE_DEV_EXACT: frozenset[str] = frozenset(
+    {
+        "/dev/null",
+        "/dev/zero",
+        "/dev/urandom",
+        "/dev/random",
+        "/dev/full",
+        "/dev/tty",
+        "/dev/ptmx",
+        "/dev/stdin",
+        "/dev/stdout",
+        "/dev/stderr",
+        "/dev/shm",
+    }
+)
+_SAFE_DEV_PREFIXES: tuple[str, ...] = ("/dev/shm/", "/dev/fd/", "/dev/pts/")
+
+
+def _extract_cmd_tokens(args: Any) -> list[str]:
+    if isinstance(args, (str, bytes)):
+        text = os.fsdecode(args)
+        try:
+            return shlex.split(text)
+        except ValueError:
+            return text.split()
+    if isinstance(args, os.PathLike):
+        return [os.fsdecode(args)]
+    return [os.fsdecode(item) for item in args]
+
+
+def _check_blocked_tool(args: Any, executable: Any) -> None:
+    candidates: list[str] = []
+    if executable is not None:
+        candidates.append(Path(os.fsdecode(executable)).name)
+    tokens = _extract_cmd_tokens(args)
+    if tokens:
+        first_name = Path(tokens[0]).name
+        candidates.append(first_name)
+        # Also catch wrapper invocations like `env sudo ...` or `timeout 30 rpiboot ...`.
+        if first_name in {"env", "timeout"}:
+            for tok in tokens[1:]:
+                if tok.startswith("-") or "=" in tok:
+                    continue
+                if first_name == "timeout" and tok.replace(".", "", 1).isdigit():
+                    continue
+                candidates.append(Path(tok).name)
+                break
+    for name in candidates:
+        if name in _BLOCKED_PROVISION_TOOLS:
+            raise AssertionError(
+                f"provision unit test attempted to start real privileged tool {name!r}: {tokens!r}"
+            )
+
+
+def _check_not_dev_block_device(path: Any) -> None:
+    if isinstance(path, int):
+        return
+    raw = os.fsdecode(path)
+    try:
+        st = os.stat(raw)
+    except OSError:
+        st = None
+    if st is not None and stat.S_ISBLK(st.st_mode):
+        raise AssertionError(
+            f"provision unit test attempted to open block device below /dev: {raw!r}"
+        )
+    try:
+        resolved = os.path.realpath(raw)
+    except OSError:
+        resolved = raw
+    for candidate in (raw, resolved):
+        if not candidate.startswith("/dev/"):
+            continue
+        if candidate in _SAFE_DEV_EXACT or candidate.startswith(_SAFE_DEV_PREFIXES):
+            continue
+        if st is not None and not stat.S_ISBLK(st.st_mode):
+            continue
+        raise AssertionError(
+            f"provision unit test attempted to open block device below /dev: {raw!r}"
+        )
+
+
+@pytest.fixture(autouse=True)
+def _block_real_devices_and_privileged_tools_in_provision_tests(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R11: fail any provision unit test that tries to run real privileged tools or open /dev."""
+    if not request.path.name.startswith("test_provision_"):
+        return
+
+    orig_popen_init = subprocess.Popen.__init__
+    orig_os_open = os.open
+    orig_io_open = io.open
+
+    def _guarded_popen_init(self: Any, args: Any, *pargs: Any, **kwargs: Any) -> None:
+        _check_blocked_tool(args, kwargs.get("executable"))
+        orig_popen_init(self, args, *pargs, **kwargs)
+
+    def _guarded_os_open(path: Any, flags: int, *pargs: Any, **kwargs: Any) -> int:
+        _check_not_dev_block_device(path)
+        return orig_os_open(path, flags, *pargs, **kwargs)
+
+    def _guarded_open(file: Any, *pargs: Any, **kwargs: Any) -> Any:
+        _check_not_dev_block_device(file)
+        return orig_io_open(file, *pargs, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", _guarded_popen_init)
+    monkeypatch.setattr(os, "open", _guarded_os_open)
+    monkeypatch.setattr(io, "open", _guarded_open)
+    monkeypatch.setattr(builtins, "open", _guarded_open)
