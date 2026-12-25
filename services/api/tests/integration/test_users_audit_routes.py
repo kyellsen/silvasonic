@@ -67,9 +67,7 @@ class _FakeClock:
 
     def __init__(self, *, start_mono: float = 1000.0, start_utc: datetime | None = None) -> None:
         self._mono = start_mono
-        self._utc = (start_utc or datetime(2026, 12, 11, 12, 0, 0, tzinfo=UTC)).replace(
-            microsecond=0
-        )
+        self._utc = (start_utc or datetime.now(UTC)).replace(microsecond=0)
 
     def monotonic(self) -> float:
         return self._mono
