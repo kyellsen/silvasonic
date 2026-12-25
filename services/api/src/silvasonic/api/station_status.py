@@ -52,9 +52,14 @@ from silvasonic.core.schemas.microphone_judgement import (
     judge_microphone,
 )
 from silvasonic.core.schemas.status import (
+    LEGACY_DETAIL_DISABLED,
+    LEGACY_DETAIL_OUTSIDE_WINDOW,
     ComponentHealth,
     ComponentHealthState,
     HealthComponent,
+)
+from silvasonic.core.schemas.status import (
+    LEGACY_DETAILS_REMOVE_IN as LEGACY_DETAILS_REMOVE_IN,
 )
 
 #: ``message`` of an expected component without a heartbeat.
@@ -66,18 +71,13 @@ NO_LOCATION = "no_location"
 #: Analyzers that narrow their species by the station's location.
 LOCATION_ANALYZERS = frozenset({"birdnet"})
 
-#: Release that may remove the legacy ``details`` text fallback below (R2).
-#: Kept during rolling updates while services from <= v0.9.6 still emit status
-#: files without ``ComponentHealth.state``.
-LEGACY_DETAILS_REMOVE_IN = "v0.11.0"
-
 #: Legacy health details (<= v0.9.6, removable in :data:`LEGACY_DETAILS_REMOVE_IN`)
 #: that mean a sub-system waits for work.
-_LEGACY_IDLE_DETAILS = frozenset({"idle", "polling", "state: outside_window"})
+_LEGACY_IDLE_DETAILS = frozenset({"idle", "polling", LEGACY_DETAIL_OUTSIDE_WINDOW})
 
 #: Legacy health details (<= v0.9.6, removable in :data:`LEGACY_DETAILS_REMOVE_IN`)
 #: that mean a sub-system is switched off.
-_LEGACY_STOPPED_DETAILS = frozenset({"state: disabled"})
+_LEGACY_STOPPED_DETAILS = frozenset({LEGACY_DETAIL_DISABLED})
 
 #: Typed ``ComponentHealthState`` mapped to the Station API's ``ComponentState``.
 _TYPED_STATES: Mapping[ComponentHealthState, v1.ComponentState] = {

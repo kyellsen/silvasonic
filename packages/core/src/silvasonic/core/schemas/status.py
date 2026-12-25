@@ -20,6 +20,15 @@ SERVICE_STATUS_SUPPORTED_MAJOR: int = 1
 #: Key inside ``HeartbeatPayload.meta`` holding :class:`AnalysisMeta`.
 ANALYSIS_META_KEY: str = "analysis"
 
+#: Release that may remove the legacy ``details`` state-word compatibility layer (R2).
+LEGACY_DETAILS_REMOVE_IN: str = "v0.11.0"
+
+#: Legacy ``details`` strings kept alongside typed ``ComponentHealth.state`` until
+#: :data:`LEGACY_DETAILS_REMOVE_IN` so ``v0.9.6`` readers classify staggered restarts
+#: accurately (R2).
+LEGACY_DETAIL_DISABLED: str = "state: disabled"
+LEGACY_DETAIL_OUTSIDE_WINDOW: str = "state: outside_window"
+
 #: Seconds between two heartbeats unless a service is told otherwise.
 DEFAULT_HEARTBEAT_INTERVAL_S: float = 10.0
 

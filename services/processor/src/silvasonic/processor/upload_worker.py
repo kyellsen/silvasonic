@@ -31,7 +31,12 @@ from silvasonic.core.crypto import load_encryption_key
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings
-from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
+from silvasonic.core.schemas.status import (
+    LEGACY_DETAIL_DISABLED,
+    LEGACY_DETAIL_OUTSIDE_WINDOW,
+    ComponentHealthState,
+    HealthComponent,
+)
 from silvasonic.processor.modules.archive_selection import FileChoice, select_files
 from silvasonic.processor.modules.audit_logger import (
     log_upload_attempt,
@@ -482,7 +487,7 @@ class UploadWorker:
                     continue
 
                 if not settings or not enabled:
-                    self._report(True, state=ComponentHealthState.STOPPED)
+                    self._report(True, LEGACY_DETAIL_DISABLED, state=ComponentHealthState.STOPPED)
                     await self._sleep(60)  # Default sleep if inactive
                     continue
 
@@ -499,7 +504,9 @@ class UploadWorker:
                     continue
 
                 if not within_window(settings.window, self.zone, datetime.now(UTC)):
-                    self._report(True, "outside_window", state=ComponentHealthState.IDLE)
+                    self._report(
+                        True, LEGACY_DETAIL_OUTSIDE_WINDOW, state=ComponentHealthState.IDLE
+                    )
                     await self._sleep(settings.poll_interval_s)
                     continue
 

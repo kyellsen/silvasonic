@@ -649,7 +649,7 @@ async def test_module_switch_gates_uploads(
         health.update_status.assert_any_call(
             HealthComponent.UPLOAD_WORKER,
             True,
-            "",
+            "state: disabled",
             required=False,
             state=ComponentHealthState.STOPPED,
         )
@@ -829,7 +829,7 @@ async def test_invalid_sync_settings_are_logged_without_their_values(
     ("enabled", "details", "healthy", "state"),
     [
         (True, "error: config_invalid", False, "failed"),
-        (False, "stopped", True, "stopped"),
+        (False, "state: disabled", True, "stopped"),
     ],
 )
 async def test_a_refused_sync_row_stops_the_upload_loudly(
