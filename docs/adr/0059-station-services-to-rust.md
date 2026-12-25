@@ -1,7 +1,7 @@
 # ADR-0059: Station Services Move to Rust, One at a Time
 
-> **Status:** Proposed • **Date:** 2026-12-25 • the direction is the owner's: the station's services move to Rust one after the other, Processor and Controller included. To be confirmed: the conditions (§2.1) and the order (§2.4)
-> **Would amend:** [ADR-0042](0042-native-units-rust-first.md) §2.1 (Controller and Processor "Python"), [ADR-0045](0045-rust-signal-kernels.md) §2 (the admission rule, for whole station services)
+> **Status:** Accepted • **Date:** 2026-12-25 • **Decision:** the owner's, with the conditions (§2.1) and the order (§2.4). Nothing of it is built yet (TO-BE)
+> **Amends:** [ADR-0042](0042-native-units-rust-first.md) §2.1 (Controller and Processor "Python"), [ADR-0045](0045-rust-signal-kernels.md) §2 (the admission rule, for whole station services)
 > **Related:** [ADR-0037](0037-sqlite-station-database.md), [ADR-0039](0039-schema-migrations.md), [ADR-0051](0051-rust-recorder-and-flac-first-storage.md), [ADR-0056](0056-station-state-layout-for-ab-updates.md)
 
 ## 1. Context & Problem
@@ -20,7 +20,7 @@ Four things stand in the way, and none of them is the language itself: rules tha
 
 ## 2. Decision
 
-**We propose:** a service may move to Rust as a whole when its boundary no longer knows its language. Making that boundary is work of its own, comes first, and pays off even if the service stays in Python.
+**We decided:** a service may move to Rust as a whole when its boundary no longer knows its language. Making that boundary is work of its own, comes first, and pays off even if the service stays in Python.
 
 ### 2.1 Three conditions before the first line of Rust
 
@@ -55,7 +55,7 @@ The admission rule of [ADR-0045](0045-rust-signal-kernels.md) stays for kernels 
 | 5 | **Processor, split first:** Indexer | the only consumer of the journal; its input is already a contract |
 | 6 | **Processor:** Janitor, then uploads | deletion last, after its time beside the old one |
 
-The Station API and the analyzers are not part of this decision. Inference runs in native libraries already, and two versions of the claim on one table are to be avoided while one analyzer stays in Python.
+The Station API, BirdNET and the rest of the bat worker are not part of this decision. Inference runs in native libraries already, and two versions of the claim on one table are to be avoided while one analyzer stays in Python.
 
 The split of the Processor needs no Rust. Indexer, Janitor, uploads and species portraits become parts with their own tests in Python first; whether they also become units of their own is decided then, against the memory each unit costs.
 
@@ -70,4 +70,4 @@ The split of the Processor needs no Rust. Indexer, Janitor, uploads and species 
 
 *   **Positive:** each step ends in something usable. The contracts and the outside tests make every service exchangeable, in any language. No Python in the root process after step 1.
 *   **Negative:** two languages on one schema for some time, held together by the cases. Every step but the third moves a service that works. The gain in memory is modest and has to be measured: on 2026-12-24 the Controller peaked at 72 MiB and the Processor at 241 MiB, part of it page cache.
-*   **When this is accepted:** [ADR-0042](0042-native-units-rust-first.md) §2.1 and [ADR-0045](0045-rust-signal-kernels.md) get a note, and the roadmap gets the steps after the work that is under way.
+*   **No date is set.** The steps start after the work that is under way for 2027-01-01 ([roadmap](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)).
