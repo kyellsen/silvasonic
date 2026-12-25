@@ -10,9 +10,19 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    WrapValidator,
+)
+from pydantic.json_schema import GetJsonSchemaHandler, JsonSchemaValue
+from pydantic_core import CoreSchema
 
 #: Highest ``service-status`` contract major version supported by this release (ADR-0042, B-2).
 SERVICE_STATUS_SUPPORTED_MAJOR: int = 1
@@ -74,6 +84,98 @@ class ComponentHealthState(StrEnum):
     FAILED = "failed"
 
 
+def _coerce_open_component_state(value: Any) -> Any:
+    """Accept known ``ComponentHealthState`` values and read unknown non-empty strings as absent.
+
+    Within major version 1 (B-2), a newer minor release may add a state word.
+    Writers use the closed :class:`ComponentHealthState` enum; readers coerce an
+    unknown non-empty string to ``None`` rather than dropping the status file,
+    while still rejecting empty strings and non-string types.
+    """
+    if value is None or isinstance(value, ComponentHealthState):
+        return value
+    if isinstance(value, str):
+        if not value:
+            raise ValueError("ComponentHealth.state must not be an empty string")
+        try:
+            return ComponentHealthState(value)
+        except ValueError:
+            return None
+    return value
+
+
+class _OpenComponentStateSchema:
+    """Export ``ComponentHealth.state`` as open-on-read referencing ``ComponentHealthState``."""
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls,
+        core_schema: CoreSchema,
+        handler: GetJsonSchemaHandler,
+    ) -> JsonSchemaValue:
+        json_schema = handler(core_schema)
+        any_of = json_schema.get("anyOf")
+        if isinstance(any_of, list):
+            any_of.insert(1, {"minLength": 1, "type": "string"})
+        return json_schema
+
+
+OpenComponentHealthState = Annotated[
+    ComponentHealthState | None,
+    BeforeValidator(_coerce_open_component_state),
+    _OpenComponentStateSchema,
+]
+
+
+def _validate_open_components(
+    value: Any,
+    handler: Any,
+) -> dict[HealthComponent | str, ComponentHealth]:
+    """Validate ``health.components`` while tolerating unknown non-empty v1.x component keys."""
+    if not isinstance(value, Mapping):
+        result: dict[HealthComponent | str, ComponentHealth] = handler(value)
+        return result
+    validated: dict[HealthComponent | str, ComponentHealth] = {}
+    for raw_key, raw_entry in value.items():
+        if not isinstance(raw_key, str) or not raw_key:
+            raise ValueError("health.components keys must be non-empty strings")
+        try:
+            key: HealthComponent | str = HealthComponent(raw_key)
+        except ValueError:
+            key = raw_key
+        entry = (
+            raw_entry
+            if isinstance(raw_entry, ComponentHealth)
+            else ComponentHealth.model_validate(raw_entry)
+        )
+        validated[key] = entry
+    return validated
+
+
+class _OpenHealthComponentsSchema:
+    """Export ``ServiceHealth.components`` as open-on-read referencing ``$defs.HealthComponent``."""
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls,
+        core_schema: CoreSchema,
+        handler: GetJsonSchemaHandler,
+    ) -> JsonSchemaValue:
+        from pydantic_core import core_schema as cs
+
+        json_schema = handler(core_schema)
+        hc_schema = TypeAdapter(HealthComponent).core_schema
+        ref = hc_schema.get("ref")
+        if isinstance(ref, str):
+            enum_ref = handler(
+                cs.definitions_schema(cs.definition_reference_schema(ref), [hc_schema])
+            )
+        else:
+            enum_ref = handler(hc_schema)
+        json_schema["propertyNames"] = {"anyOf": [enum_ref, {"minLength": 1, "type": "string"}]}
+        return json_schema
+
+
 class ComponentHealth(BaseModel):
     """Health entry for one named component inside ``health.components``."""
 
@@ -89,11 +191,12 @@ class ComponentHealth(BaseModel):
         default=True,
         description="Whether an unhealthy component causes overall health.status to be 'error'",
     )
-    state: ComponentHealthState | None = Field(
+    state: OpenComponentHealthState = Field(
         default=None,
         description=(
             "Typed component lifecycle state (added in service-status 1.1.0); "
-            "omitted or null in documents written by earlier v1 releases"
+            "omitted, null, or an unknown non-empty string from a newer v1 minor "
+            "release is read as absent"
         ),
     )
 
@@ -129,9 +232,16 @@ class ServiceHealth(BaseModel):
         default=None,
         description="Whether the service's liveness watchdog is fresh",
     )
-    components: dict[HealthComponent, ComponentHealth] = Field(
+    components: Annotated[
+        dict[HealthComponent | str, ComponentHealth],
+        WrapValidator(_validate_open_components),
+        _OpenHealthComponentsSchema,
+    ] = Field(
         default_factory=dict,
-        description="Per-component health entries keyed by closed HealthComponent name",
+        description=(
+            "Per-component health entries keyed by HealthComponent (open-on-read for "
+            "non-empty string keys from newer v1 minor releases)"
+        ),
     )
 
     def __getitem__(self, key: str) -> Any:

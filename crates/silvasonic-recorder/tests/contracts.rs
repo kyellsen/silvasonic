@@ -193,14 +193,13 @@ fn schema_property_parity_service_status() {
         required: true,
         state: Some(ComponentHealthState::Running),
     };
-    let mut components = BTreeMap::new();
-    components.insert(HealthComponent::Recorder, full_component.clone());
-    let full_health = ServiceHealth {
+    let mut full_health = ServiceHealth {
         status: "ok".to_string(),
         live: Some(true),
-        components,
+        components: BTreeMap::new(),
         extra: BTreeMap::new(),
     };
+    full_health.insert_component(HealthComponent::Recorder, full_component.clone());
     let full_analysis = AnalysisMeta {
         backlog_pending: 2,
         total_analyzed: 10,

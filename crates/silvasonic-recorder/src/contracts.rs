@@ -402,6 +402,31 @@ impl ComponentHealthState {
     }
 }
 
+fn deserialize_tolerant_component_state<'de, D>(
+    deserializer: D,
+) -> Result<Option<ComponentHealthState>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(text) if text.is_empty() => Err(serde::de::Error::custom(
+            "ComponentHealth.state must not be an empty string",
+        )),
+        Some(text) => match text.as_str() {
+            "running" => Ok(Some(ComponentHealthState::Running)),
+            "idle" => Ok(Some(ComponentHealthState::Idle)),
+            "starting" => Ok(Some(ComponentHealthState::Starting)),
+            "stopped" => Ok(Some(ComponentHealthState::Stopped)),
+            "failed" => Ok(Some(ComponentHealthState::Failed)),
+            // Forward-tolerant reading within major version 1 (B-2): unknown
+            // non-empty state words from a newer v1 minor release read as None.
+            _ => Ok(None),
+        },
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentHealth {
     pub healthy: bool,
@@ -409,7 +434,11 @@ pub struct ComponentHealth {
     pub details: String,
     #[serde(default = "default_true")]
     pub required: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tolerant_component_state"
+    )]
     pub state: Option<ComponentHealthState>,
 }
 
@@ -420,9 +449,16 @@ pub struct ServiceHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
     #[serde(default)]
-    pub components: BTreeMap<HealthComponent, ComponentHealth>,
+    pub components: BTreeMap<String, ComponentHealth>,
     #[serde(flatten, default)]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl ServiceHealth {
+    pub fn insert_component(&mut self, component: HealthComponent, entry: ComponentHealth) {
+        self.components
+            .insert(component.as_str().to_string(), entry);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -907,6 +943,11 @@ pub fn validate_service_status(doc: &ServiceStatusDoc) -> Result<(), ContractErr
             "health.status must be 'ok' or 'error', got '{}'",
             doc.health.status
         )));
+    }
+    if doc.health.components.keys().any(|k| k.is_empty()) {
+        return Err(ContractError::new(
+            "health.components keys must be non-empty",
+        ));
     }
     if let Some(analysis) = &doc.meta.analysis {
         if !analysis.avg_inference_ms.is_finite() || analysis.avg_inference_ms < 0.0 {

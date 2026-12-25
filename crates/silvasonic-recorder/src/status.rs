@@ -469,8 +469,13 @@ impl StatusTracker {
             }
         };
 
-        let mut components = BTreeMap::new();
-        components.insert(
+        let mut health = ServiceHealth {
+            status: if healthy { "ok" } else { "error" }.to_string(),
+            live: Some(live),
+            components: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        health.insert_component(
             HealthComponent::Recorder,
             ComponentHealth {
                 healthy,
@@ -479,12 +484,6 @@ impl StatusTracker {
                 state: Some(component_state),
             },
         );
-        let health = ServiceHealth {
-            status: if healthy { "ok" } else { "error" }.to_string(),
-            live: Some(live),
-            components,
-            extra: BTreeMap::new(),
-        };
 
         let mut recording_meta = Map::new();
         recording_meta.insert("engine".to_string(), json!("rust"));
@@ -851,8 +850,13 @@ pub fn record_stop_with_invocation(
     } else {
         ComponentHealthState::Failed
     };
-    let mut components = BTreeMap::new();
-    components.insert(
+    let mut health = ServiceHealth {
+        status: if healthy { "ok" } else { "error" }.to_string(),
+        live: Some(false),
+        components: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    };
+    health.insert_component(
         HealthComponent::Recorder,
         ComponentHealth {
             healthy,
@@ -861,12 +865,6 @@ pub fn record_stop_with_invocation(
             state: Some(component_state),
         },
     );
-    let health = ServiceHealth {
-        status: if healthy { "ok" } else { "error" }.to_string(),
-        live: Some(false),
-        components,
-        extra: BTreeMap::new(),
-    };
 
     let mut meta = ServiceMeta::default();
     meta.insert(

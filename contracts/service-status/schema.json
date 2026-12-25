@@ -130,11 +130,15 @@
               "$ref": "#/$defs/ComponentHealthState"
             },
             {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
               "type": "null"
             }
           ],
           "default": null,
-          "description": "Typed component lifecycle state (added in service-status 1.1.0); omitted or null in documents written by earlier v1 releases"
+          "description": "Typed component lifecycle state (added in service-status 1.1.0); omitted, null, or an unknown non-empty string from a newer v1 minor release is read as absent"
         }
       },
       "required": [
@@ -358,9 +362,17 @@
           "additionalProperties": {
             "$ref": "#/$defs/ComponentHealth"
           },
-          "description": "Per-component health entries keyed by closed HealthComponent name",
+          "description": "Per-component health entries keyed by HealthComponent (open-on-read for non-empty string keys from newer v1 minor releases)",
           "propertyNames": {
-            "$ref": "#/$defs/HealthComponent"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/HealthComponent"
+              },
+              {
+                "minLength": 1,
+                "type": "string"
+              }
+            ]
           },
           "title": "Components",
           "type": "object"
