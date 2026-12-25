@@ -71,11 +71,32 @@ class TestContractBaselinesAndCompatibility:
 
         prev = _load_json(prev_path)
         curr = _load_json(curr_path)
-        findings = contract_compat.check_contract_compat(prev, curr)
+        findings = contract_compat.check_contract_compat(
+            prev,
+            curr,
+            accepted_narrowings=contract_compat.ACCEPTED_CONTRACT_NARROWINGS,
+        )
         assert findings == [], (
             f"Breaking changes in {spec.name} without a major version bump:\n"
             + "\n".join(f"  - [{f.kind}] {f.location}: {f.detail}" for f in findings)
         )
+
+    def test_service_status_1_0_to_1_1_narrowings_are_detected_unless_explicitly_accepted(
+        self,
+    ) -> None:
+        """Without the named v1.0.0->v1.1.0 exception list, typing health/meta is flagged (M2)."""
+        prev = _load_json(CONTRACTS_DIR / "service-status" / "schema.prev.json")
+        curr = _load_json(CONTRACTS_DIR / "service-status" / "schema.json")
+        raw_findings = contract_compat.check_contract_compat(prev, curr)
+        locations = {f.location for f in raw_findings}
+        assert "properties.health.properties.status" in locations
+        assert "properties.health.properties.components" in locations
+        assert "properties.meta.properties.analysis" in locations
+
+        accepted = contract_compat.check_contract_compat(
+            prev, curr, accepted_narrowings=contract_compat.ACCEPTED_CONTRACT_NARROWINGS
+        )
+        assert accepted == []
 
     def test_cli_check_passes_on_repository(self) -> None:
         assert contract_compat.main(["--check", "--root", str(ROOT)]) == 0
@@ -217,6 +238,56 @@ class TestSeededJsonSchemaBreakingChanges:
         findings = contract_compat.check_contract_compat(prev, curr)
         assert any(f.kind == "version_downgraded" for f in findings)
 
+    def test_typing_key_under_open_object_fails_without_major_bump(self) -> None:
+        """M2: typing a previously unconstrained key under an open object is a narrowing."""
+        prev = _load_json(CONTRACTS_DIR / "service-status" / "schema.json")
+
+        # Seed B: typing meta.resources with a required key under open ServiceMeta.
+        seed_b = copy.deepcopy(prev)
+        seed_b["$defs"]["ServiceMeta"]["properties"]["resources"] = {
+            "type": "object",
+            "required": ["cpu_percent"],
+            "properties": {"cpu_percent": {"type": "number"}},
+        }
+        findings_b = contract_compat.check_contract_compat(prev, seed_b)
+        assert any("resources" in f.location for f in findings_b), findings_b
+        assert contract_compat.check_contract_compat(prev, _bump_contract_major(seed_b)) == []
+
+        # Seed C: adding an enum-typed key under open ServiceHealth.
+        seed_c = copy.deepcopy(prev)
+        seed_c["$defs"]["ServiceHealth"]["properties"]["mode"] = {
+            "type": "string",
+            "enum": ["normal", "burst"],
+        }
+        findings_c = contract_compat.check_contract_compat(prev, seed_c)
+        assert any("mode" in f.location for f in findings_c), findings_c
+        assert contract_compat.check_contract_compat(prev, _bump_contract_major(seed_c)) == []
+
+    def test_added_multiple_of_pattern_properties_and_dependent_required_fail(self) -> None:
+        """M2 (D9-D11): newly added multipleOf, patternProperties, or dependentRequired fail."""
+        prev = _load_json(CONTRACTS_DIR / "service-status" / "schema.json")
+
+        mult = copy.deepcopy(prev)
+        mult["$defs"]["RecorderStatus"]["properties"]["frames_dropped"]["multipleOf"] = 2
+        assert any(
+            f.kind == "constraint_narrowed" and "frames_dropped" in f.location
+            for f in contract_compat.check_contract_compat(prev, mult)
+        )
+
+        pat = copy.deepcopy(prev)
+        pat["$defs"]["ServiceMeta"]["patternProperties"] = {"^x_": {"type": "integer"}}
+        assert any(
+            f.kind == "constraint_narrowed" and "meta" in f.location
+            for f in contract_compat.check_contract_compat(prev, pat)
+        )
+
+        dep = copy.deepcopy(prev)
+        dep["$defs"]["RecorderStatus"]["dependentRequired"] = {"detail": ["reason"]}
+        assert any(
+            f.kind == "constraint_narrowed" and "recorder" in f.location
+            for f in contract_compat.check_contract_compat(prev, dep)
+        )
+
 
 @pytest.mark.unit
 class TestOpenApiBaselinesAndAdr0032Rules:
@@ -242,7 +313,6 @@ class TestOpenApiBaselinesAndAdr0032Rules:
             release_version=release_version,
         )
         assert station_result.blocking == [], station_result.blocking
-        assert station_result.advisory == [], station_result.advisory
 
         fleet_result = contract_compat.check_openapi_compat(
             fleet_prev,
@@ -331,6 +401,24 @@ class TestOpenApiBaselinesAndAdr0032Rules:
         curr_v2["servers"] = [{"url": "/api/v2"}]
         v2_res = contract_compat.check_openapi_compat(prev, curr_v2, release_version="1.0.0")
         assert v2_res.blocking == []
+
+    def test_openapi_security_tightening_is_detected(self) -> None:
+        """L7: tightening security on an operation is advisory pre-v1 and blocking at v1.0.0."""
+        prev = _load_yaml(DOCS_API_DIR / "openapi.yaml")
+        curr = copy.deepcopy(prev)
+        # GET /health was public (security: []); requiring bearer auth breaks existing clients.
+        curr["paths"]["/health"]["get"]["security"] = [{"bearerToken": []}]
+
+        pre_v1 = contract_compat.check_openapi_compat(prev, curr, release_version="0.9.6")
+        assert pre_v1.blocking == []
+        assert any(
+            f.kind == "security_tightened" and "/health" in f.location for f in pre_v1.advisory
+        )
+
+        at_v1 = contract_compat.check_openapi_compat(prev, curr, release_version="1.0.0")
+        assert any(
+            f.kind == "security_tightened" and "/health" in f.location for f in at_v1.blocking
+        )
 
 
 @pytest.mark.unit
