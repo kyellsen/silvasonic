@@ -323,6 +323,44 @@ class FleetAdminClient:
             token_secret=raw_secret,
         )
 
+    def list_tokens_for_station(self, station_id: str) -> list[str]:
+        """Return every token UUID currently bound to *station_id* on the server (L4)."""
+        uuid.UUID(station_id)
+        found: list[str] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(1000):
+            path = "/station-tokens"
+            if cursor is not None:
+                path = f"{path}?cursor={urllib.parse.quote(cursor, safe='')}"
+            status, resp_body = self._request("GET", path)
+            if status != 200:
+                code, reason = _extract_problem_reason(
+                    resp_body, status=status, redactor=self.redactor
+                )
+                raise FleetError(
+                    f"fleet token listing failed (HTTP {status} {code or ''}): {reason}".strip()
+                )
+            try:
+                doc = json.loads(resp_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise FleetError("fleet server returned invalid JSON for token listing") from exc
+            if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+                raise FleetError("fleet server returned malformed token listing response")
+            for item in doc["items"]:
+                if (
+                    isinstance(item, dict)
+                    and item.get("station_id") == station_id
+                    and isinstance(item.get("id"), str)
+                ):
+                    found.append(item["id"])
+            next_cursor = doc.get("next_cursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return found
+
     def revoke_token(self, token_id: str) -> bool:
         """Revoke *token_id* via ``DELETE /station-tokens/{id}`` (True if deleted, False if 404)."""
         uuid.UUID(token_id)

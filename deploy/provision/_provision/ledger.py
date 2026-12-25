@@ -831,8 +831,18 @@ def reserve_station_for_write(
                 is_retry = True
             else:
                 prior_ids = ()
-                station_id = generate_uuid7()
-                is_retry = False
+                claim_entry = claims.get(name)
+                claimed_sid = (
+                    claim_entry.get("station_id")
+                    if claim_entry is not None and isinstance(claim_entry.get("station_id"), str)
+                    else None
+                )
+                if claimed_sid is not None:
+                    station_id = claimed_sid
+                    is_retry = True
+                else:
+                    station_id = generate_uuid7()
+                    is_retry = False
 
             _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
             return StationReservation(
@@ -843,7 +853,9 @@ def reserve_station_for_write(
                 prior_token_ids=prior_ids,
             )
 
-        # Auto-pick mode: first resume any interrupted (dead-PID) `started` station in this batch.
+        # Auto-pick mode: first resume any interrupted (dead-PID) `started` station in this batch,
+        # or any station whose `.claims.json` holds a persisted `station_id` from a pre-`started`
+        # registration before crash (H1).
         for name, host in candidates:
             if name in live_claims:
                 continue
@@ -863,6 +875,18 @@ def reserve_station_for_write(
                     is_retry=True,
                     prior_token_ids=prior_ids,
                 )
+            if not st_events and host.lower() not in host_owner:
+                claim_entry = claims.get(name)
+                if claim_entry is not None and isinstance(claim_entry.get("station_id"), str):
+                    station_id = claim_entry["station_id"]
+                    _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+                    return StationReservation(
+                        name=name,
+                        host=host,
+                        station_id=station_id,
+                        is_retry=True,
+                        prior_token_ids=(),
+                    )
 
         # Otherwise pick the next unclaimed station.
         for name, host in candidates:

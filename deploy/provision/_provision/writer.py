@@ -351,6 +351,7 @@ def write_station(
 
     station_spec = next(st for st in spec.stations if st.name == reservation.name)
     started_written = False
+    fleet_registered = False
     try:
         allow_resume_id = reservation.station_id if reservation.is_retry else None
 
@@ -482,8 +483,12 @@ def write_station(
                         name=station_spec.name,
                         group=spec.group,
                     )
-                    # On retry after kill, revoke prior token(s) by id so server holds 1 (N6).
-                    for old_tid in reservation.prior_token_ids:
+                    # Once PUT succeeds, never drop the claim's station_id on abort/crash (H1).
+                    fleet_registered = True
+                    # Revoke every prior token by ledger id AND any server-side stray token for
+                    # this station_id (e.g. from a lost POST response or pre-started kill, H1/L4).
+                    server_token_ids = client.list_tokens_for_station(reservation.station_id)
+                    for old_tid in dict.fromkeys((*reservation.prior_token_ids, *server_token_ids)):
                         client.revoke_token(old_tid)
                     minted = client.create_bound_token(
                         name=station_spec.name,
@@ -501,7 +506,32 @@ def write_station(
                         "(token: pending)."
                     )
 
-        # 7. Unmount desktop automounts only AFTER confirmation & fleet 409 check.
+        # 7. Step 1 (ledger): append `started` IMMEDIATELY after registration/token minting
+        #    and BEFORE staging or touching the disk (H1 / R2 / N6).
+        medium_start = ledger.MediumRecord(
+            model=disk.model or None,
+            size_bytes=disk.size_bytes,
+            serial=disk.serial or None,
+            gpt_guid=None,
+        )
+        ledger.record_write_started(
+            ledger_path,
+            batch_id=spec.batch_id,
+            station_id=reservation.station_id,
+            name=station_spec.name,
+            host=station_spec.host,
+            bundle_release=prepared.bundle_manifest.release,
+            bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+            medium=medium_start,
+            token_id=token_id,
+            token_prefix=token_prefix,
+            token_status=token_status,
+            ssh_host_key_fingerprints=None,
+            redactor=redactor,
+        )
+        started_written = True
+
+        # 8. Unmount desktop automounts only AFTER confirmation & fleet 409 check.
         if disk.desktop_mountpoints() and disks.RULE_MOUNTED not in _skip_checks_for_tests:
             disks.unmount_desktop_mounts(disk, redactor=redactor, runner=unmount_runner)
             all_disks = facts_reader()
@@ -511,8 +541,7 @@ def write_station(
                 _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             )
 
-        # 8. Stage 0700 in-memory tree, record step 1 (`started`), run single privileged child,
-        #    and record step 7 (`written`).
+        # 9. Stage 0700 in-memory tree, run single privileged child, and record step 7 (`written`).
         with staging.stage_station(
             spec,
             station_spec,
@@ -524,30 +553,6 @@ def write_station(
             persistence_tsv=persistence_tsv,
             redactor=redactor,
         ) as staged:
-            medium_start = ledger.MediumRecord(
-                model=disk.model or None,
-                size_bytes=disk.size_bytes,
-                serial=disk.serial or None,
-                gpt_guid=None,
-            )
-            # Step 1 (ledger): append `started` BEFORE touching the disk.
-            ledger.record_write_started(
-                ledger_path,
-                batch_id=spec.batch_id,
-                station_id=staged.station_id,
-                name=station_spec.name,
-                host=station_spec.host,
-                bundle_release=prepared.bundle_manifest.release,
-                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-                medium=medium_start,
-                token_id=token_id,
-                token_prefix=token_prefix,
-                token_status=token_status,
-                ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
-                redactor=redactor,
-            )
-            started_written = True
-
             plan = WritePlan(
                 device_path=disk.path,
                 expected_real_path=disk.real_path,
@@ -628,6 +633,6 @@ def write_station(
                 total_seconds=write_res.total_seconds,
             )
     finally:
-        if not started_written:
+        if not started_written and not fleet_registered:
             with contextlib.suppress(ledger.LedgerError):
                 ledger.release_station_reservation(ledger_path, reservation.name)
