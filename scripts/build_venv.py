@@ -52,14 +52,41 @@ STATION_PACKAGES: tuple[str, ...] = (
     "silvasonic-network-helper",
 )
 
-#: Workspace packages intentionally excluded from station release venvs.
+#: Non-central workspace packages intentionally excluded from station release venvs.
 #: (``silvasonic-recorder`` is a native Rust crate; its Python package was deleted in Stage 1.)
-EXCLUDED_PACKAGES: tuple[str, ...] = (
-    "silvasonic-fleet",
+STATIC_EXCLUDED_PACKAGES: tuple[str, ...] = (
     "silvasonic-test-utils",
     # Joins STATION_PACKAGES with the package that ships its fetch job (ADR-0053).
     "silvasonic-weather",
 )
+
+
+def central_packages(repo_root: Path = PROJECT_ROOT) -> tuple[str, ...]:
+    """Return every Python distribution declared under ``central/*/pyproject.toml``."""
+    central_dir = repo_root / "central"
+    if not central_dir.is_dir():
+        return ()
+    names: set[str] = set()
+    for pyproject in sorted(central_dir.glob("*/pyproject.toml")):
+        with pyproject.open("rb") as handle:
+            data = tomllib.load(handle)
+        name = data.get("project", {}).get("name")
+        if isinstance(name, str) and name.strip():
+            names.add(name.strip())
+    return tuple(sorted(names))
+
+
+def excluded_packages(repo_root: Path = PROJECT_ROOT) -> tuple[str, ...]:
+    """Return every workspace package excluded from station release venvs (ADR-0058 §2.1).
+
+    Derives central-application distributions from ``central/*/pyproject.toml``
+    instead of keeping a hand-maintained list.
+    """
+    return tuple(sorted({*central_packages(repo_root), *STATIC_EXCLUDED_PACKAGES}))
+
+
+#: Workspace packages excluded from station release venvs for this checkout.
+EXCLUDED_PACKAGES: tuple[str, ...] = excluded_packages(PROJECT_ROOT)
 
 #: Always-checked runtime imports in the station venv (``argon2`` replaced ``bcrypt`` per ADR-0034).
 BASE_REQUIRED_IMPORTS: tuple[str, ...] = (
@@ -1218,11 +1245,16 @@ def verify_release_venv(
     if script_errors:
         raise VenvBuildError("console script check failed: " + "; ".join(script_errors))
 
+    excluded = (
+        EXCLUDED_PACKAGES
+        if repo_root.resolve() == PROJECT_ROOT.resolve()
+        else excluded_packages(repo_root)
+    )
     imports = required_imports(repo_root)
     probe_result = run_import_probe(
         release_dir=paths.release_dir,
         required_modules=imports,
-        excluded_packages=EXCLUDED_PACKAGES,
+        excluded_packages=excluded,
         station_packages=STATION_PACKAGES,
     )
 
@@ -1249,7 +1281,7 @@ def verify_release_venv(
         "venv_python": str(paths.venv_dir / "bin" / "python"),
         "python_version": probe_result["python_version"],
         "station_packages": list(STATION_PACKAGES),
-        "excluded_packages": list(EXCLUDED_PACKAGES),
+        "excluded_packages": list(excluded),
         "console_scripts_checked": list(scripts),
         "imports_checked": len(imports),
         "dbus_fast_checked": is_dbus_fast_declared(repo_root),
