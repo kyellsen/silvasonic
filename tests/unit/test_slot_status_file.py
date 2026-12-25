@@ -191,9 +191,7 @@ def _make_switcher(
         read_proc_exe=lambda pid: f"/opt/silvasonic/releases/{release}/bin/silvasonic-recorder",
         exe_in_release=lambda exe, rel: bool(exe and rel in exe),
         read_and_validate_status=lambda path, inst: (
-            (rec_docs[inst], os.lstat(path), None)
-            if inst in rec_docs
-            else (None, None, "missing")
+            (rec_docs[inst], os.lstat(path), None) if inst in rec_docs else (None, None, "missing")
         ),
         recorder_status_path=lambda inst: rec_paths.get(inst, tmp_path / "missing" / inst),
         recorder_config_path=lambda inst: tmp_path / "missing-cfg" / f"{inst}.json",
@@ -218,7 +216,12 @@ def _make_switcher(
         confirm_timeout_s=0.01,
     )
     switcher = SlotSwitcher(boot_backend=backend, config=cfg, confirm_env=env)
-    return switcher, backend, effective_run_dir / "status.json", data_dir / "update" / "provisioned.json"
+    return (
+        switcher,
+        backend,
+        effective_run_dir / "status.json",
+        data_dir / "update" / "provisioned.json",
+    )
 
 
 @pytest.mark.unit
@@ -248,9 +251,7 @@ class TestSlotStatusFileWriter:
         assert SLOT_STATUS_SCHEMA_VERSION == 1
         assert list(status_path.parent.glob("*.tmp*")) == []
 
-    def test_refuses_symlink_at_status_path_and_never_touches_target(
-        self, tmp_path: Path
-    ) -> None:
+    def test_refuses_symlink_at_status_path_and_never_touches_target(self, tmp_path: Path) -> None:
         from silvasonic_slot.status_file import write_slot_status
 
         run_dir = tmp_path / "run-slot"
@@ -297,9 +298,7 @@ class TestSlotStatusLifecycle:
         }
         assert stat.S_IMODE(os.lstat(status_path).st_mode) == 0o644
 
-    def test_guard_writes_accepted_false_when_provisioned_mark_exists(
-        self, tmp_path: Path
-    ) -> None:
+    def test_guard_writes_accepted_false_when_provisioned_mark_exists(self, tmp_path: Path) -> None:
         switcher, _, status_path, _ = _make_switcher(
             tmp_path, booted_slot="a", is_trial=False, with_mark=True
         )

@@ -206,9 +206,7 @@ def _location(settings: StationSettings) -> v1.Location | None:
 
 
 @router.get("/station", response_model=v1.Station)
-async def get_station(
-    session: Session, settings: Settings, response: Response
-) -> v1.Station:
+async def get_station(session: Session, settings: Settings, response: Response) -> v1.Station:
     """Identity, location and software of the station, with its ``ETag``."""
     row = await session.get(SettingsSection, "station")
     settings_row = _identity(row)

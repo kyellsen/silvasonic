@@ -117,7 +117,7 @@ def _get_station_id_path() -> Path:
 
 
 def _get_station_seed_path() -> Path:
-    """Resolve seed path: ``SILVASONIC_STATION_SEED_PATH`` > ``/etc/silvasonic/station-seed.yml``."""
+    """Resolve seed path from ``SILVASONIC_STATION_SEED_PATH`` or default path."""
     env_path = os.environ.get(STATION_SEED_PATH_ENV, "").strip()
     if env_path:
         return Path(env_path)

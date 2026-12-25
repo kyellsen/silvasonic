@@ -3181,7 +3181,7 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
     def test_nd6_etc_silvasonic_allows_station_seed_yml_and_update_env(
         self, tmp_path: Path
     ) -> None:
-        """ADR-0057 §2.5 / ND6 R8: station-seed.yml and update.env are known /etc/silvasonic entries."""
+        """ADR-0057 §2.5 / ND6 R8: station-seed.yml and update.env are allowed."""
         st = _FakeStage2Station(tmp_path / "nd6-etc", include_recorder=False)
         try:
             seed = st.etc_dir / "station-seed.yml"

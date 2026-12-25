@@ -96,23 +96,23 @@ class TestDeviceTreeAndSlotStatusSettings:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         monkeypatch.delenv("SILVASONIC_SLOT_DT_ROOT", raising=False)
-        assert ApiSettings().SLOT_DT_ROOT == Path("/proc/device-tree")
+        assert Path("/proc/device-tree") == ApiSettings().SLOT_DT_ROOT
 
         monkeypatch.setenv("SILVASONIC_SLOT_DT_ROOT", "   ")
-        assert ApiSettings().SLOT_DT_ROOT == Path("/proc/device-tree")
+        assert Path("/proc/device-tree") == ApiSettings().SLOT_DT_ROOT
 
         monkeypatch.setenv("SILVASONIC_SLOT_DT_ROOT", str(tmp_path))
-        assert ApiSettings().SLOT_DT_ROOT == tmp_path
+        assert tmp_path == ApiSettings().SLOT_DT_ROOT
 
     def test_slot_status_path_defaults_and_honors_env(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         monkeypatch.delenv("SILVASONIC_SLOT_STATUS_PATH", raising=False)
-        assert ApiSettings().SLOT_STATUS_PATH == Path("/run/silvasonic-slot/status.json")
+        assert Path("/run/silvasonic-slot/status.json") == ApiSettings().SLOT_STATUS_PATH
 
         monkeypatch.setenv("SILVASONIC_SLOT_STATUS_PATH", "   ")
-        assert ApiSettings().SLOT_STATUS_PATH == Path("/run/silvasonic-slot/status.json")
+        assert Path("/run/silvasonic-slot/status.json") == ApiSettings().SLOT_STATUS_PATH
 
         custom = tmp_path / "status.json"
         monkeypatch.setenv("SILVASONIC_SLOT_STATUS_PATH", str(custom))
-        assert ApiSettings().SLOT_STATUS_PATH == custom
+        assert custom == ApiSettings().SLOT_STATUS_PATH

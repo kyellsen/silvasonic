@@ -1244,7 +1244,8 @@ microphone_profile: null
                 "HalfApplied",
             ),
             (
-                "schema_version: 1\nstation:\n  name: 'HalfApplied'\nunknown_secret_key: 'tok123'\n",
+                "schema_version: 1\nstation:\n  name: 'HalfApplied'\n"
+                "unknown_secret_key: 'tok123'\n",
                 "unknown_secret_key",
                 "tok123",
             ),
@@ -1267,7 +1268,7 @@ microphone_profile: null
         expected_field: str | None,
         forbidden_value: str,
     ) -> None:
-        """R2: bad YAML, schema_version, unknown key, or bad value logs one warning and falls back."""
+        """R2: bad YAML, version, unknown key, or bad value logs one warning and falls back."""
         yml = _make_defaults_yml(tmp_path)
         seed_file = tmp_path / "station-seed.yml"
         seed_file.write_text(content, encoding="utf-8")
