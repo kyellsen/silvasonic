@@ -517,7 +517,7 @@ def _redact_obj(obj: Any, *, root: Path | None) -> Any:
 
 
 def _order_checks(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Order completed checks into canonical A1..A9 order while preserving unknown items."""
+    """Order completed checks into canonical A1..A10 order while preserving unknown items."""
     return sorted(
         checks,
         key=lambda item: _CANONICAL_CHECK_ORDER.get(str(item.get("name", "")), 999),
@@ -2618,14 +2618,7 @@ def _check_station_id(*, root: Path, data_root_dir: Path) -> dict[str, Any]:
     if file_id is not None:
         db_id, _, read_err = _read_sqlite_station_id_ro(db_path)
         if read_err is not None:
-            if db_id is not None:
-                issues.append(
-                    f"station-id file ({file_id}) disagrees with database "
-                    f"settings.station.id ({db_id}): {read_err}"
-                )
-                match = False
-            else:
-                issues.append(read_err)
+            issues.append(read_err)
         elif db_id is not None:
             if file_id.lower() != db_id.lower():
                 match = False
@@ -2802,7 +2795,7 @@ def _run_checks(
     manifest: dict[str, Any],
     completed_checks: list[dict[str, Any]],
 ) -> int:
-    """Execute A1..A9 in order, appending each finished check to ``completed_checks``."""
+    """Execute A1..A10 in order, appending each finished check to ``completed_checks``."""
     root: Path = args.root
     data_root_dir, runtime_dir = _resolve_station_paths(root)
     fleet_enabled = (root / _FLEET_ENV_REL).is_file()
