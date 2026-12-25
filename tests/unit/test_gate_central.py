@@ -541,6 +541,87 @@ class TestSeededViolations:
             found
         )
 
+    def test_a_catches_l1_continuation_exec_condition_underscore_image_dropin_and_wants(
+        self, tmp_path: Path
+    ) -> None:
+        """R8 L1: catches backslash continuations, ExecCondition, _ image names, drop-ins, Wants."""
+        cases = {
+            "continuation": (
+                "deploy/native/stage2/systemd/a.service",
+                "[Service]\nExecStart=/opt/silvasonic/current/venv/bin/python \\\n"
+                "  -m silvasonic.atlas\n",
+            ),
+            "exec_condition": (
+                "deploy/native/stage2/systemd/b.service",
+                "[Service]\nExecCondition=/usr/bin/silvasonic-atlas --check\n",
+            ),
+            "underscore_image": (
+                "deploy/native/stage2/systemd/c.service",
+                "[Service]\nExecStart=/usr/bin/podman run localhost/silvasonic_atlas\n",
+            ),
+            "dropin": (
+                "deploy/native/stage2/systemd/silvasonic-api.service.d/extra.conf",
+                "[Service]\nExecStartPost=/usr/bin/silvasonic-atlas\n",
+            ),
+            "wants": (
+                "deploy/native/stage2/systemd/d.service",
+                "[Unit]\nWants=silvasonic-atlas.service\n[Service]\nExecStart=/bin/true\n",
+            ),
+            "requires": (
+                "deploy/native/stage2/systemd/e.service",
+                "[Unit]\nRequires=silvasonic-atlas.service\n[Service]\nExecStart=/bin/true\n",
+            ),
+            "binds_to": (
+                "deploy/native/stage2/systemd/f.service",
+                "[Unit]\nBindsTo=silvasonic-atlas.service\n[Service]\nExecStart=/bin/true\n",
+            ),
+        }
+        for label, (rel, content) in cases.items():
+            case_root = tmp_path / label
+            _make_valid_central_tree(case_root)
+            _write(case_root, rel, content)
+            found = central_container_violations(case_root)
+            assert any(rel in msg for msg in found), f"{label} missed: {found}"
+
+    def test_b_catches_l2_underscored_identifiers_container_files_and_engines(
+        self, tmp_path: Path
+    ) -> None:
+        """R8 L2: catches podman_socket, DOCKER_HOST, Dockerfile, *.Containerfile, *.kube, etc."""
+        cases = {
+            "podman_socket": ("deploy/native/check.py", "path = '/run/podman_socket'\n"),
+            "docker_host": ("deploy/native/env.py", "KEY = 'DOCKER_HOST'\n"),
+            "dockerfile": ("deploy/native/Dockerfile", "FROM scratch\n"),
+            "containerfile_ext": ("deploy/native/atlas.Containerfile", "FROM scratch\n"),
+            "kube_file": ("deploy/native/app.kube", "[Kube]\nYaml=app.yaml\n"),
+            "moby_engine": ("deploy/image/packages.txt", "moby-engine\n"),
+            "nerdctl": ("deploy/slot/check.sh", "nerdctl ps\n"),
+            "systemd_nspawn": ("deploy/native/run.sh", "systemd-nspawn -D /srv\n"),
+        }
+        for label, (rel, content) in cases.items():
+            case_root = tmp_path / label
+            _write(case_root, rel, content)
+            found, _ = station_container_engine_violations(case_root, allowlist={})
+            assert any(rel in msg for msg in found), f"{label} missed: {found}"
+
+    def test_b_catches_m3_podman_run_added_to_exempt_installer_or_migrator(
+        self, tmp_path: Path
+    ) -> None:
+        """R8 M3: appending podman run to install.py or migrate_station.py fails the gate."""
+        install_src = (ROOT / "deploy/native/install.py").read_text(encoding="utf-8")
+        seed_fn = (
+            "\ndef _rogue_start_redis() -> None:\n"
+            '    subprocess.run(["podman", "run", "-d", "docker.io/library/redis"], check=True)\n'
+        )
+        _write(tmp_path, "deploy/native/install.py", install_src + seed_fn)
+        found_install, _ = station_container_engine_violations(tmp_path)
+        assert any("deploy/native/install.py" in msg for msg in found_install), found_install
+
+        mig_root = tmp_path / "mig"
+        mig_src = (ROOT / "deploy/native/migrate_station.py").read_text(encoding="utf-8")
+        _write(mig_root, "deploy/native/migrate_station.py", mig_src + seed_fn)
+        found_mig, _ = station_container_engine_violations(mig_root)
+        assert any("deploy/native/migrate_station.py" in msg for msg in found_mig), found_mig
+
     def test_b_catches_container_engine_in_station_unit_and_image_packages(
         self, tmp_path: Path
     ) -> None:
