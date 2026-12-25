@@ -70,7 +70,7 @@ MemoryDenyWriteExecute=yes
 PrivateNetwork=yes
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
-InaccessiblePaths=/run/dbus/system_bus_socket
+InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper
 
 ReadWritePaths=/var/lib/silvasonic/database /var/lib/silvasonic/config /var/lib/silvasonic/controller /var/lib/silvasonic/recorder /run/silvasonic/controller
 

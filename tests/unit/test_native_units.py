@@ -2386,7 +2386,10 @@ class TestUnitAccessTable:
             units[target_unit] = "[Service]\nProtectSystem=strict\n"
         elif mutation.startswith("append_rw:"):
             extra = mutation.split(":", 1)[1]
-            units[target_unit] = units[target_unit] + f"\nReadWritePaths={extra}\n"
+            assert "[Service]\n" in units[target_unit]
+            units[target_unit] = units[target_unit].replace(
+                "[Service]\n", f"[Service]\nReadWritePaths={extra}\n", 1
+            )
         elif mutation == "drop_rw":
             units[target_unit] = "\n".join(
                 line

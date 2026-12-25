@@ -69,7 +69,8 @@ AmbientCapabilities=
 DevicePolicy=closed
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-InaccessiblePaths=/run/dbus/system_bus_socket
+InaccessiblePaths=/run/dbus/system_bus_socket -/run/silvasonic-network-helper
+InaccessiblePaths=-/var/lib/silvasonic/database -/var/lib/silvasonic/recorder -/var/lib/silvasonic/birdnet -/var/lib/silvasonic/bats -/var/lib/silvasonic/config
 
 ReadWritePaths=/run/silvasonic/fleet-agent
 

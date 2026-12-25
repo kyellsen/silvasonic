@@ -249,29 +249,10 @@ def resolve_commit(repo_root: Path, commit: str | None) -> str:
     return sha
 
 
-def _canonical_dep_name(requirement: str) -> str:
-    raw_name = re.split(r"[<>=!~;\[\s@]", requirement.strip(), maxsplit=1)[0]
-    return re.sub(r"[-_.]+", "-", raw_name).lower()
-
-
-def is_dbus_fast_declared(repo_root: Path) -> bool:
-    """Return True when ``services/network-helper/pyproject.toml`` declares ``dbus-fast``."""
-    pyproject = repo_root / "services" / "network-helper" / "pyproject.toml"
-    if not pyproject.is_file():
-        return False
-    with pyproject.open("rb") as handle:
-        data = tomllib.load(handle)
-    deps = data.get("project", {}).get("dependencies", [])
-    if not isinstance(deps, list):
-        return False
-    return any(isinstance(dep, str) and _canonical_dep_name(dep) == "dbus-fast" for dep in deps)
-
-
 def required_imports(repo_root: Path) -> tuple[str, ...]:
     """Return every module the verification probe must import in the target venv."""
-    if is_dbus_fast_declared(repo_root):
-        return (*BASE_REQUIRED_IMPORTS, "dbus_fast")
-    return BASE_REQUIRED_IMPORTS
+    _ = repo_root
+    return (*BASE_REQUIRED_IMPORTS, "dbus_fast")
 
 
 def required_console_scripts(repo_root: Path) -> tuple[str, ...]:
@@ -1252,7 +1233,7 @@ def verify_release_venv(
         "excluded_packages": list(EXCLUDED_PACKAGES),
         "console_scripts_checked": list(scripts),
         "imports_checked": len(imports),
-        "dbus_fast_checked": is_dbus_fast_declared(repo_root),
+        "dbus_fast_checked": "dbus_fast" in imports,
         "bytecode_verification": bytecode_result,
         "elf_files_checked": elf_count,
     }
