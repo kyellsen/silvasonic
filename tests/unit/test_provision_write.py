@@ -797,12 +797,15 @@ class TestChildSelfChecksAndReadbackFaultsR3R4R5:
             "corrupt_slot_after_data_root-a",
             "corrupt_slot_after_data_root-b",
             "gpt_corrupt_guid",
+            "gpt_corrupt_partition",
         ],
     )
     def test_seeded_debugfs_and_overrun_failures_caught_by_readback_r4_r5(
-        self, tmp_path: Path, fault_name: str
+        self, tmp_path: Path, fault_name: str, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """R4 & R5: each seeded silent failure is caught by read-back before completion."""
+        """R4, R5, M2c, L2: each test-side seeded fault is caught by read-back."""
+        import stat
+
         from _provision import writer, writer_child
         from silvasonic_layout import table
 
@@ -811,15 +814,210 @@ class TestChildSelfChecksAndReadbackFaultsR3R4R5:
         )
         disk_path = _make_sparse_disk(tmp_path / f"fault_{fault_name}.raw")
         disk = _disk_info_for_sparse(disk_path)
+        layout = table.compute_layout(disk.size_bytes)
+        part_off = {p.label: p.offset_bytes(layout.sector_size) for p in layout.partitions}
+
+        orig_run_tool = writer_child._run_tool
+        orig_write_img = writer_child.write_image_to_fd
+        orig_debugfs_script = writer_child._run_debugfs_script
+        orig_write_gpt = writer_child._write_gpt_on_fd
 
         def _faulty_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
             plan = writer_child.load_write_plan(plan_path)
-            return writer_child.execute_write_plan(
-                plan,
-                facts_reader=lambda: [disk],
-                _allow_sparse_file_for_tests=True,
-                _seeded_fault_for_tests=fault_name,
-            )
+            with monkeypatch.context() as mp:
+                if fault_name == "bootsel_autoboot":
+
+                    def _wrap_mcopy(cmd: Any, **kw: Any) -> Any:
+                        res = orig_run_tool(cmd, **kw)
+                        if cmd and cmd[0] == "mcopy":
+                            bad_ab = tmp_path / "bad_autoboot.txt"
+                            bad_ab.write_bytes(b"[all]\nboot_partition=9\n")
+                            orig_run_tool(
+                                ["mcopy", "-o", "-i", cmd[2], str(bad_ab), "::/autoboot.txt"],
+                                **kw,
+                            )
+                        return res
+
+                    mp.setattr(writer_child, "_run_tool", _wrap_mcopy)
+
+                elif fault_name.startswith("image_"):
+                    target_label = fault_name.removeprefix("image_")
+                    target_off = part_off[target_label]
+
+                    def _wrap_write_img(
+                        src_path: Path, dst_fd: int, dst_offset: int, expected_size: int, **kw: Any
+                    ) -> int:
+                        n = orig_write_img(src_path, dst_fd, dst_offset, expected_size, **kw)
+                        if dst_offset == target_off:
+                            orig_b = os.pread(dst_fd, 1, dst_offset)
+                            os.pwrite(dst_fd, bytes([orig_b[0] ^ 0xFF]), dst_offset)
+                            os.fsync(dst_fd)
+                        return n
+
+                    mp.setattr(writer_child, "write_image_to_fd", _wrap_write_img)
+
+                elif fault_name in {
+                    "machine_id_root-a",
+                    "machine_id_root-b",
+                    "machine_id_mode",
+                    "data_chown_uid",
+                    "data_chown_gid",
+                    "data_chmod_mode",
+                    "data_entry_kind",
+                    "e2fsck_corrupt",
+                    "corrupt_identity_file",
+                }:
+                    data_off = part_off["data"]
+                    root_a_off = part_off["root-a"]
+                    root_b_off = part_off["root-b"]
+
+                    def _wrap_debugfs(
+                        ext4_target: str, commands: Any, *, write: bool, work_dir: Path, **kw: Any
+                    ) -> Any:
+                        cmds = list(commands)
+                        if write and fault_name in {"machine_id_root-a", "machine_id_root-b"}:
+                            want_off = (
+                                root_a_off if fault_name == "machine_id_root-a" else root_b_off
+                            )
+                            if ext4_target.endswith(f"?offset={want_off}"):
+                                # Write WRONG 32-hex content with exact expected uid=0/gid=0/0444
+                                # so ONLY the content comparison catches it (kills A08)!
+                                bad_mid = work_dir / ".bad-mid.tmp"
+                                bad_mid.write_bytes(b"f" * 32 + b"\n")
+                                cmds = [
+                                    f'write "{bad_mid}" /etc/machine-id'
+                                    if c.startswith("write ") and c.endswith("/etc/machine-id")
+                                    else c
+                                    for c in cmds
+                                ]
+                        elif write and fault_name == "machine_id_mode":
+                            if ext4_target.endswith(f"?offset={root_a_off}"):
+                                cmds = [
+                                    c.replace(
+                                        f"0{stat.S_IFREG | 0o444:o}",
+                                        f"0{stat.S_IFREG | 0o644:o}",
+                                    )
+                                    for c in cmds
+                                ]
+                        elif write and ext4_target.endswith(f"?offset={data_off}"):
+                            if fault_name == "data_chown_uid":
+                                cmds = [
+                                    'set_inode_field "/silvasonic" uid 0'
+                                    if c.startswith('set_inode_field "/silvasonic" uid ')
+                                    else c
+                                    for c in cmds
+                                ]
+                            elif fault_name == "data_chown_gid":
+                                cmds = [
+                                    'set_inode_field "/host/journal" gid 0'
+                                    if c.startswith('set_inode_field "/host/journal" gid ')
+                                    else c
+                                    for c in cmds
+                                ]
+                            elif fault_name == "data_chmod_mode":
+                                cmds = [
+                                    f'set_inode_field "/identity/gateway.env" mode '
+                                    f"0{stat.S_IFREG | 0o644:o}"
+                                    if c.startswith('set_inode_field "/identity/gateway.env" mode ')
+                                    else c
+                                    for c in cmds
+                                ]
+
+                        out = orig_debugfs_script(
+                            ext4_target, cmds, write=write, work_dir=work_dir, **kw
+                        )
+
+                        if write and ext4_target.endswith(f"?offset={data_off}"):
+                            if fault_name == "data_entry_kind":
+                                caddy = next(
+                                    e for e in plan.data_manifest if e.rel_path == "host/caddy"
+                                )
+                                empty_f = work_dir / ".kind-seed.tmp"
+                                empty_f.write_bytes(b"")
+                                fmode = stat.S_IFREG | caddy.mode
+                                orig_debugfs_script(
+                                    ext4_target,
+                                    [
+                                        "rmdir /host/caddy",
+                                        f'write "{empty_f}" /host/caddy',
+                                        f"set_inode_field /host/caddy uid {caddy.uid}",
+                                        f"set_inode_field /host/caddy gid {caddy.gid}",
+                                        f"set_inode_field /host/caddy mode 0{fmode:o}",
+                                    ],
+                                    write=True,
+                                    work_dir=work_dir,
+                                    **kw,
+                                )
+                            elif fault_name == "e2fsck_corrupt":
+                                orig_debugfs_script(
+                                    ext4_target,
+                                    ["set_inode_field / links_count 99"],
+                                    write=True,
+                                    work_dir=work_dir,
+                                    **kw,
+                                )
+                            elif fault_name == "corrupt_identity_file":
+                                bad_id = work_dir / ".corrupt-id.tmp"
+                                bad_id.write_bytes(b"CORRUPTED\n")
+                                orig_debugfs_script(
+                                    ext4_target,
+                                    [
+                                        "rm /identity/station-id",
+                                        f'write "{bad_id}" /identity/station-id',
+                                        "set_inode_field /identity/station-id uid 0",
+                                        "set_inode_field /identity/station-id gid 0",
+                                        f"set_inode_field /identity/station-id mode "
+                                        f"0{stat.S_IFREG | 0o644:o}",
+                                    ],
+                                    write=True,
+                                    work_dir=work_dir,
+                                    **kw,
+                                )
+                        return out
+
+                    mp.setattr(writer_child, "_run_debugfs_script", _wrap_debugfs)
+
+                elif fault_name.startswith("corrupt_slot_after_data_"):
+                    slot_label = fault_name.removeprefix("corrupt_slot_after_data_")
+                    slot_off = part_off[slot_label]
+
+                    def _wrap_e2fsck(cmd: Any, **kw: Any) -> Any:
+                        res = orig_run_tool(cmd, **kw)
+                        if cmd and cmd[0] == "e2fsck":
+                            fd = os.open(str(disk_path), os.O_RDWR)
+                            try:
+                                orig_b = os.pread(fd, 1, slot_off)
+                                os.pwrite(fd, bytes([orig_b[0] ^ 0xFF]), slot_off)
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                        return res
+
+                    mp.setattr(writer_child, "_run_tool", _wrap_e2fsck)
+
+                elif fault_name in {"gpt_corrupt_guid", "gpt_corrupt_partition"}:
+
+                    def _wrap_gpt(fd: int, lay: Any, identifiers: Any, *, hook: Any = None) -> None:
+                        alt = table.generate_gpt_identifiers(len(lay.partitions))
+                        if fault_name == "gpt_corrupt_guid":
+                            bad_ids = table.GptIdentifiers(
+                                disk_guid=alt.disk_guid,
+                                partition_guids=identifiers.partition_guids,
+                            )
+                        else:
+                            bad_ids = table.GptIdentifiers(
+                                disk_guid=identifiers.disk_guid,
+                                partition_guids=alt.partition_guids,
+                            )
+                        orig_write_gpt(fd, lay, bad_ids, hook=hook)
+
+                    mp.setattr(writer_child, "_write_gpt_on_fd", _wrap_gpt)
+
+                return writer_child.execute_write_plan(
+                    plan,
+                    facts_reader=lambda: [disk],
+                    _allow_sparse_file_for_tests=True,
+                )
 
         with pytest.raises(writer_child.ReadbackError):
             writer.write_station(
@@ -835,7 +1033,7 @@ class TestChildSelfChecksAndReadbackFaultsR3R4R5:
             )
 
         # Crucially: every pre-GPT read-back failure stops BEFORE step 6, so no GPT exists!
-        if fault_name != "gpt_corrupt_guid":
+        if fault_name not in {"gpt_corrupt_guid", "gpt_corrupt_partition"}:
             with pytest.raises(table.TableParseError):
                 table.parse_gpt(disk_path)
         disk_path.unlink(missing_ok=True)
@@ -1226,40 +1424,46 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
     def test_sparse_aware_root_write_writes_all_bytes_when_target_not_guaranteed_zero(
         self, tmp_path: Path
     ) -> None:
-        """chief_1 Speed: sparse-aware only when target reads zeros; else writes every byte."""
+        """chief_1 Speed (M2b): zero chunk overwritten on dirty target, skipped on clean sparse."""
         from _provision import writer_child
 
-        # Create a 4 MiB source image with a 1 MiB all-zero hole in the middle.
+        chunk = writer_child._CHUNK_BYTES
+        img_size = 3 * chunk
+        dst_off = 512 * 1024
+        disk_size = dst_off + img_size + 512 * 1024
+
+        # 3-chunk image (12 MiB): chunk 0 = 0xAA, chunk 1 = full all-zero chunk, chunk 2 = 0xBB.
         src = tmp_path / "root_sparse.img"
         with src.open("wb") as fh:
-            fh.write(b"A" * (1024 * 1024))
-            fh.seek(2 * 1024 * 1024)
-            fh.write(b"B" * (1024 * 1024))
-            fh.truncate(4 * 1024 * 1024)
+            fh.write(b"\xaa" * chunk)
+            fh.seek(2 * chunk)
+            fh.write(b"\xbb" * chunk)
+            fh.truncate(img_size)
         expected_sha = hashlib.sha256(src.read_bytes()).hexdigest()
 
-        # Target filled with 0xFF (dirty previous card contents) -> MUST overwrite zeros!
+        # Dirty target filled with 0xFF -> MUST write the middle zero chunk (kills A14)!
         dirty_target = tmp_path / "dirty_disk.raw"
-        dirty_target.write_bytes(b"\xff" * (5 * 1024 * 1024))
+        dirty_target.write_bytes(b"\xff" * disk_size)
         fd = os.open(str(dirty_target), os.O_RDWR)
         try:
-            assert writer_child.is_sparse_target_zero(fd, 512 * 1024, 4 * 1024 * 1024) is False
-            writer_child.write_image_to_fd(src, fd, 512 * 1024, 4 * 1024 * 1024)
-            actual_sha = writer_child.hash_fd_range(fd, 512 * 1024, 4 * 1024 * 1024)
-            assert actual_sha == expected_sha
+            assert writer_child.is_sparse_target_zero(fd, dst_off, img_size) is False
+            writer_child.write_image_to_fd(src, fd, dst_off, img_size, allow_sparse_skip=True)
+            assert os.pread(fd, chunk, dst_off + chunk) == b"\x00" * chunk
+            assert writer_child.hash_fd_range(fd, dst_off, img_size) == expected_sha
         finally:
             os.close(fd)
 
-        # Fresh sparse target (guaranteed zeros via SEEK_DATA) -> sparse-aware AND exact hash!
+        # Fresh sparse target (guaranteed zeros via SEEK_DATA) -> skips middle zero chunk!
         clean_target = tmp_path / "clean_disk.raw"
         with clean_target.open("wb") as fh:
-            fh.truncate(5 * 1024 * 1024)
+            fh.truncate(disk_size)
         fd2 = os.open(str(clean_target), os.O_RDWR)
         try:
-            assert writer_child.is_sparse_target_zero(fd2, 512 * 1024, 4 * 1024 * 1024) is True
-            writer_child.write_image_to_fd(src, fd2, 512 * 1024, 4 * 1024 * 1024)
-            actual_sha2 = writer_child.hash_fd_range(fd2, 512 * 1024, 4 * 1024 * 1024)
-            assert actual_sha2 == expected_sha
+            assert writer_child.is_sparse_target_zero(fd2, dst_off, img_size) is True
+            writer_child.write_image_to_fd(src, fd2, dst_off, img_size, allow_sparse_skip=True)
+            assert writer_child.hash_fd_range(fd2, dst_off, img_size) == expected_sha
+            # Middle zero chunk was genuinely skipped (allocated bytes < full 12 MiB).
+            assert clean_target.stat().st_blocks * 512 < img_size
         finally:
             os.close(fd2)
 
@@ -2475,3 +2679,223 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         lp = ledger.ledger_path_for_batch(batch_file)
         assert [e.name for e in ledger.read_ledger(lp) if e.event == "written"] == ["Blank Stock"]
         eio_path.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize("named", [False, True])
+    @pytest.mark.parametrize("dead_pid", [False, True])
+    def test_m2a_stop_inside_record_write_started_recovers_with_one_token(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        named: bool,
+        dead_pid: bool,
+    ) -> None:
+        """Review 2 M2a: crash inside record_write_started (after PUT/POST) recovers via claim."""
+        from _provision import ledger, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Window Box",)
+        )
+        disk_path = _make_sparse_disk(tmp_path / f"h1w_{named}_{dead_pid}.raw")
+        disk = _disk_info_for_sparse(disk_path, serial="WIN-SER-1")
+
+        class _KillBeforeStarted(BaseException):
+            pass
+
+        def _boom(*_a: Any, **_k: Any) -> Any:
+            raise _KillBeforeStarted("killed before started line")
+
+        def _ok_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+            )
+
+        common: dict[str, Any] = {
+            "device": disk_path,
+            "station_name": "Window Box" if named else None,
+            "keyring_path": built.keyring_path,
+            "cache_dir": cache_dir,
+            "secret_command": [str(secret_helper)],
+            "fleet_admin_url": "http://fleet-admin.example.invalid",
+            "fleet_transport": _asgi_transport(real_fleet_client),
+            "facts_reader": lambda: [disk],
+            "confirm_fn": lambda _p: "y",
+            "child_runner": _ok_child,
+            "_allow_sparse_file_for_tests": True,
+        }
+        with monkeypatch.context() as mp:
+            mp.setattr(ledger, "record_write_started", _boom)
+            with pytest.raises(_KillBeforeStarted):
+                writer.write_station(batch_file, **common)
+
+        lp = ledger.ledger_path_for_batch(batch_file)
+        assert not lp.exists() or ledger.read_ledger(lp) == []
+        toks1 = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(toks1) == 1
+        sid1 = toks1[0]["station_id"]
+
+        claims_file = ledger._claims_path_for_ledger(lp)
+        claims = json.loads(claims_file.read_text(encoding="utf-8"))
+        assert claims["Window Box"]["station_id"] == sid1
+        if dead_pid:
+            short = subprocess.Popen([sys.executable, "-c", "pass"])
+            short.wait(timeout=10)
+            claims["Window Box"]["pid"] = short.pid
+            claims["Window Box"]["starttime"] = None
+            claims_file.write_text(json.dumps(claims), encoding="utf-8")
+
+        res2 = writer.write_station(batch_file, **common)
+        assert res2.station_id == sid1
+        toks2 = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(toks2) == 1 and toks2[0]["id"] == res2.token_id
+        disk_path.unlink(missing_ok=True)
+
+    def test_m2d_child_revalidates_unmount_rejects_oversized_image_releases_claim_and_redacts(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 M2d: kills A07 (lingering mount), A16 (claim release), A21 (oversize), A23."""
+        from _provision import disks, ledger, writer, writer_child
+        from _provision import secrets as prov_secrets
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Check Box",), with_fleet=False
+        )
+        disk_path = _make_sparse_disk(tmp_path / "m2d.raw")
+        before_fp = _sparse_disk_fingerprint(disk_path)
+        disk = _disk_info_for_sparse(disk_path, serial="M2D-SER-1")
+
+        # 1. A16: declined confirmation releases the claim in .claims.json!
+        with pytest.raises(writer.WriteAbortedError):
+            writer.write_station(
+                batch_file,
+                device=disk_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "n",
+                _allow_sparse_file_for_tests=True,
+            )
+        lp = ledger.ledger_path_for_batch(batch_file)
+        claims_file = ledger._claims_path_for_ledger(lp)
+        if claims_file.exists():
+            assert json.loads(claims_file.read_text(encoding="utf-8")) == {}
+
+        # 2. A07: desktop mount still present after umount MUST be refused by child!
+        mounted_disk = _disk_info_for_sparse(
+            disk_path,
+            serial="M2D-SER-1",
+            children=(
+                disks.DiskChild(
+                    name="sdb1",
+                    path="/dev/sdb1",
+                    node_type="part",
+                    fstype="vfat",
+                    is_swap=False,
+                    mountpoints=("/run/media/op/STUCK",),
+                ),
+            ),
+        )
+        unmount_calls: list[list[str]] = []
+
+        def _noop_umount(cmd: Any, **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+            unmount_calls.append(list(cmd))
+            return subprocess.CompletedProcess(list(cmd), 0, b"", b"")
+
+        plan_mounted = writer_child.WritePlan(
+            device_path=str(disk_path),
+            expected_real_path=str(disk_path.resolve()),
+            expected_model=mounted_disk.model,
+            expected_serial=mounted_disk.serial,
+            expected_size_bytes=mounted_disk.size_bytes,
+            expected_st_rdev=mounted_disk.st_rdev,
+            expected_st_ino=mounted_disk.st_ino,
+            boot_img_path=str(tmp_path / "boot.img"),
+            boot_size_bytes=4096,
+            boot_sha256="0" * 64,
+            root_img_path=str(tmp_path / "root.img"),
+            root_size_bytes=4096,
+            root_sha256="0" * 64,
+            bootsel_dir=str(tmp_path),
+            data_dir=str(tmp_path),
+            data_manifest=(),
+            readback_files=(),
+            unmount_desktop_mounts=True,
+        )
+        with pytest.raises(disks.DiskRefusalError) as exc_stuck:
+            writer_child.execute_write_plan(
+                plan_mounted,
+                facts_reader=lambda: [mounted_disk],
+                unmount_runner=_noop_umount,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_stuck.value.rule == disks.RULE_MOUNTED
+        assert unmount_calls
+        assert _sparse_disk_fingerprint(disk_path) == before_fp
+
+        # 3. A21: slot image larger than its partition is refused by child!
+        ab_dir = tmp_path / "ab"
+        ab_dir.mkdir()
+        (ab_dir / "autoboot.txt").write_bytes(b"[all]\nboot_partition=3\n")
+        oversize_plan = writer_child.WritePlan(
+            device_path=str(disk_path),
+            expected_real_path=str(disk_path.resolve()),
+            expected_model=disk.model,
+            expected_serial=disk.serial,
+            expected_size_bytes=disk.size_bytes,
+            expected_st_rdev=disk.st_rdev,
+            expected_st_ino=disk.st_ino,
+            boot_img_path=str(tmp_path / "boot.img"),
+            boot_size_bytes=600 * 1024 * 1024,  # exceeds 512 MiB boot-a partition
+            boot_sha256="0" * 64,
+            root_img_path=str(tmp_path / "root.img"),
+            root_size_bytes=4096,
+            root_sha256="0" * 64,
+            bootsel_dir=str(ab_dir),
+            data_dir=str(tmp_path),
+            data_manifest=(),
+            readback_files=(),
+        )
+        with pytest.raises(writer_child.WriterChildError, match="exceeds partition"):
+            writer_child.execute_write_plan(
+                oversize_plan,
+                facts_reader=lambda: [disk],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # 4. A23: redactor handed to record_write_started refuses a secret substring in host!
+        secret_host_helper = tmp_path / "secret-host.py"
+        secret_host_helper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "kind = sys.argv[1]\n"
+            "if kind == 'gateway_login':\n"
+            "    print(json.dumps({'user': 'op', 'password_hash': "
+            f"{CANARY_GW_HASH!r}}}))\n"
+            "else:\n"
+            "    print(json.dumps({'ssid': 'net', 'psk': 'check-box'}))\n",
+            encoding="utf-8",
+        )
+        secret_host_helper.chmod(0o755)
+        fresh_disk = _make_sparse_disk(tmp_path / "m2d_redact.raw")
+        fresh_info = _disk_info_for_sparse(fresh_disk, serial="M2D-SER-2")
+        with pytest.raises(prov_secrets.SecretLeakError, match="secret"):
+            writer.write_station(
+                batch_file,
+                device=fresh_disk,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_host_helper)],
+                facts_reader=lambda: [fresh_info],
+                confirm_fn=lambda _p: "y",
+                _allow_sparse_file_for_tests=True,
+            )
+
+        disk_path.unlink(missing_ok=True)
+        fresh_disk.unlink(missing_ok=True)
+
+    def test_l2_writer_child_contains_no_test_fault_injection(self) -> None:
+        """Review 2 L2: root-privileged writer_child.py carries no _seeded_fault_for_tests."""
+        wc_src = (PROVISION_DIR / "_provision" / "writer_child.py").read_text(encoding="utf-8")
+        assert "_seeded_fault_for_tests" not in wc_src
