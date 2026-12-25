@@ -3463,3 +3463,129 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         finally:
             blank_path.chmod(0o600)
             blank_path.unlink(missing_ok=True)
+
+    def test_p5_refused_attempt_is_told_apart_from_an_interrupted_one_in_the_same_second(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 4 M2 (Probe P5): attempt_id separates same-second attempts; legacy ts fallback."""
+        from _provision import ledger
+
+        monkeypatch.setattr(ledger, "utc_now_iso", lambda now=None: "2027-01-01T00:00:00Z")
+        self.test_r3_m1_retry_after_refused_station_disk_does_not_warn_to_wipe_it(tmp_path)
+
+        # Verify every newly written `started` line carries a valid UUID attempt_id.
+        lp = tmp_path / "batch.ledger.jsonl"
+        events = ledger.read_ledger(lp)
+        started_events = [e for e in events if e.event == "started"]
+        assert started_events
+        for ev in started_events:
+            assert ev.attempt_id is not None
+            uuid.UUID(ev.attempt_id)
+
+        # Legacy compatibility: a `started` line written by an earlier build without attempt_id
+        # is still recognized as refused via refused_started_timestamps.
+        legacy_dir = tmp_path / "legacy_ts"
+        legacy_dir.mkdir()
+        legacy_lp = legacy_dir / "legacy.ledger.jsonl"
+        legacy_sid = ledger.generate_uuid7()
+        legacy_line = {
+            "event": "started",
+            "batch_id": "legacy-batch",
+            "station_id": legacy_sid,
+            "name": "Legacy One",
+            "host": "silvasonic-legacy-one",
+            "bundle_release": "0.14.0+12345678",
+            "bundle_sha256": "0" * 64,
+            "medium": {"model": "SD", "size_bytes": 64 * 10**9, "serial": "LEGACY-SER-1"},
+            "timestamp": "2026-12-01T12:00:00Z",
+        }
+        legacy_lp.write_text(json.dumps(legacy_line) + "\n", encoding="utf-8")
+        claims_path = ledger._claims_path_for_ledger(legacy_lp)
+        claims_path.write_text(
+            json.dumps(
+                {
+                    "Legacy One": {
+                        "pid": 999999,
+                        "starttime": None,
+                        "station_id": legacy_sid,
+                        "refused_started_timestamps": ["2026-12-01T12:00:00Z"],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = ledger.reserve_station_for_write(
+            legacy_lp,
+            batch_id="legacy-batch",
+            candidates=[("Legacy One", "silvasonic-legacy-one")],
+            station_name="Legacy One",
+        )
+        assert res is not None
+        assert res.station_id == legacy_sid
+        assert res.prior_medium_serial is None
+
+    def test_p3_busy_disk_of_another_station_is_not_named_as_medium_to_wipe(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 4 L3 (Probe P3): busy before first write is a refusal, not a prior medium."""
+        import fcntl
+
+        from _provision import disks, ledger, writer, writer_child
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Second Box",), with_fleet=False
+        )
+        card1 = _make_sparse_disk(tmp_path / "card1.raw")
+        card2 = _make_sparse_disk(tmp_path / "card2.raw")
+        d1 = _disk_info_for_sparse(card1, serial="CARD-OF-OTHER-STATION")
+        d2 = _disk_info_for_sparse(card2, serial="CARD-TWO")
+
+        def _child_for(disk: Any) -> Any:
+            def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+                plan = writer_child.load_write_plan(plan_path)
+                return writer_child.execute_write_plan(
+                    plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+                )
+
+            return _child
+
+        other_writer_fd = os.open(str(card1), os.O_RDONLY)
+        fcntl.flock(other_writer_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(disks.DiskRefusalError, match="busy") as exc_busy:
+                writer.write_station(
+                    batch_file,
+                    device=card1,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache_dir,
+                    secret_command=[str(secret_helper)],
+                    facts_reader=lambda: [d1],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_child_for(d1),
+                    _allow_sparse_file_for_tests=True,
+                )
+            assert exc_busy.value.rule == disks.RULE_BUSY
+        finally:
+            fcntl.flock(other_writer_fd, fcntl.LOCK_UN)
+            os.close(other_writer_fd)
+
+        events = ledger.read_ledger(ledger.ledger_path_for_batch(batch_file))
+        assert [e.event for e in events] == ["started"]
+        messages: list[str] = []
+        prompts: list[str] = []
+        writer.write_station(
+            batch_file,
+            device=card2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache_dir,
+            secret_command=[str(secret_helper)],
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda p: (prompts.append(p), "y")[1],
+            child_runner=_child_for(d2),
+            progress_fn=messages.append,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert not any("CARD-OF-OTHER-STATION" in m for m in messages), messages
+        assert not any("CARD-OF-OTHER-STATION" in p for p in prompts), prompts
+        card1.unlink(missing_ok=True)
+        card2.unlink(missing_ok=True)
