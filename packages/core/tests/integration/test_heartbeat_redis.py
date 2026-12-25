@@ -27,6 +27,7 @@ from silvasonic.core.heartbeat import (
     HeartbeatPublisher,
 )
 from silvasonic.core.redis import get_redis_connection
+from silvasonic.core.schemas.status import HealthComponent
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.test_utils.helpers import build_redis_url
 from testcontainers.community.redis import RedisContainer
@@ -67,7 +68,7 @@ class TestHeartbeatPublishRedis:
 
         # Wire up a real health monitor
         hm = HealthMonitor()
-        hm.update_status("test", True, "ok")
+        hm.update_status(HealthComponent.MAIN, True, "ok")
         pub.set_health_provider(hm.get_status)
 
         # Publish a single heartbeat
