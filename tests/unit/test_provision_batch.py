@@ -683,6 +683,12 @@ class TestCheckCliAndBundleModels:
 
     def test_check_cli_reports_multiple_errors_with_lines_at_once(self, tmp_path: Path) -> None:
         built = build_test_slot_bundle(tmp_path / "b")
+        cache_dir = tmp_path / "cache"
+        # L9: seed local model cache so this unit test never attempts an outbound network fetch.
+        for rel_path, blob in built.model_blobs.items():
+            dst = cache_dir / "models" / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
         batch_file = _write_batch(
             tmp_path / "bad.toml",
             f"""
@@ -707,7 +713,7 @@ timezone = "No/SuchZone"
                 "--keyring",
                 str(built.keyring_path),
                 "--cache-dir",
-                str(tmp_path / "cache"),
+                str(cache_dir),
             ],
             capture_output=True,
             text=True,
@@ -885,3 +891,99 @@ timezone = "No/SuchZone"
         combined = proc.stdout + proc.stderr
         assert "stations[0].host" in combined
         assert "already_written" in combined
+
+    def test_check_cli_refuses_name_already_written_under_another_host(
+        self, tmp_path: Path
+    ) -> None:
+        """L1 (B24): a station name already written in the ledger is refused even with a new host."""
+        from _provision import ledger
+
+        built = build_test_slot_bundle(tmp_path / "name_dup")
+        cache_dir = tmp_path / "cache"
+        for rel_path, blob in built.model_blobs.items():
+            dst = cache_dir / "models" / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(blob)
+
+        batch_file = _write_batch(
+            tmp_path / "name_dup.toml",
+            f'[batch]\nid = "b1"\nbundle = "{built.bundle_path}"\n\n'
+            '[[stations]]\nname = "Meadow North"\nhost = "silvasonic-fresh-host"\n'
+            'gateway_login = "gw"\n',
+        )
+        lp = ledger.ledger_path_for_batch(batch_file)
+        ledger.append_event(
+            lp,
+            ledger.LedgerEvent(
+                event="written",
+                batch_id="b1",
+                station_id=str(uuid.uuid4()),
+                name="Meadow North",
+                host="silvasonic-different-host",
+            ),
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_SCRIPT),
+                "check",
+                str(batch_file),
+                "--keyring",
+                str(built.keyring_path),
+                "--cache-dir",
+                str(cache_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        combined = proc.stdout + proc.stderr
+        assert "stations[0].name" in combined
+        assert "already_written" in combined
+        assert "stations[0].host" not in combined
+
+    def test_exact_lines_for_multiline_ssh_keys_url_token_and_bundle_errors(
+        self, tmp_path: Path
+    ) -> None:
+        """L8: multi-line ssh_keys entries, URL tokens, and bundle errors carry exact line numbers."""
+        from _provision import batch
+
+        garbage_bundle = tmp_path / "garbage.tar"
+        garbage_bundle.write_bytes(b"not a tar archive" * 10)
+        batch_file = _write_batch(
+            tmp_path / "lines_l8.toml",
+            f'[batch]\nid = "b1"\nbundle = "{garbage_bundle}"\n'
+            'fleet_url = "https://fleet.example.invalid/?t=sft_ABCDEFGHIJKLMNOPQRSTUVWX"\n\n'
+            '[[stations]]\nname = "Alpha"\ngateway_login = "gw"\n'
+            'ssh_keys = [\n  "missing-a.pub",\n  "missing-b.pub",\n]\n',
+        )
+        _, issues = batch.parse_and_validate_batch(batch_file)
+        # URL token is reported on batch.fleet_url line 4 (not field 'batch' at line 1).
+        assert any(
+            i.field == "batch.fleet_url" and i.code == "secret_in_batch" and i.line == 4
+            for i in issues
+        ), issues
+        assert not any(i.field == "batch" and i.code == "secret_in_batch" for i in issues), issues
+
+        # Each missing file in a multi-line ssh_keys array carries its own line (10 and 11).
+        ssh_issues = [i for i in issues if i.field == "stations[0].ssh_keys"]
+        assert {i.line for i in ssh_issues} == {10, 11}, ssh_issues
+
+        # CLI bundle error carries the exact line of batch.bundle (line 3).
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(PROVISION_SCRIPT),
+                "check",
+                str(batch_file),
+                "--cache-dir",
+                str(tmp_path / "cache"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        combined = proc.stdout + proc.stderr
+        assert f"{batch_file}:3: [bundle]" in combined
