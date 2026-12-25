@@ -358,3 +358,39 @@ class TestFleetClientEdgeCasesAndTransport:
         with pytest.raises(fleet_client.FleetError) as exc_info:
             client.create_bound_token(name="Station A", station_id=requested_sid)
         assert secret not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "http://fleet.example.com",
+            "http://fleet-admin.example.invalid",
+            "http://192.168.1.10:8001",
+            "http://0.0.0.0:8001",
+            "http://localhost.example.invalid",
+        ],
+    )
+    def test_r10_plain_http_refused_for_non_loopback_hosts(self, bad_url: str) -> None:
+        """R10 (L7): administration URL must use https:// except on loopback hosts."""
+        from _provision import fleet_client
+
+        with pytest.raises(fleet_client.FleetError, match="https"):
+            fleet_client.resolve_fleet_admin_url(bad_url, env={})
+        with pytest.raises(fleet_client.FleetError, match="https"):
+            fleet_client.FleetAdminClient(bad_url)
+
+    @pytest.mark.parametrize(
+        "ok_url",
+        [
+            "https://fleet.example.com",
+            "https://fleet-admin.example.invalid:8443",
+            "http://localhost:8001",
+            "http://127.0.0.1:8001",
+            "http://127.0.0.2:8001",
+            "http://[::1]:8001",
+        ],
+    )
+    def test_r10_https_and_loopback_http_accepted(self, ok_url: str) -> None:
+        """R10 (L7): https:// everywhere and http:// on loopback hosts are accepted."""
+        from _provision import fleet_client
+
+        assert fleet_client.resolve_fleet_admin_url(ok_url, env={}) == ok_url.rstrip("/")
