@@ -961,6 +961,16 @@ def execute_write_plan(
             if p_mcopy.returncode != 0:
                 err = p_mcopy.stderr.decode("utf-8", errors="replace").strip()
                 raise WriterChildError(f"mcopy autoboot.txt failed: {err}")
+            if _seeded_fault_for_tests == "bootsel_autoboot":
+                bad_ab = work_dir / ".bad-autoboot.tmp"
+                bad_ab.write_bytes(b"[all]\nboot_partition=9\n")
+                try:
+                    _run_tool(
+                        ["mcopy", "-o", "-i", mcopy_img, str(bad_ab), "::/autoboot.txt"],
+                        redactor=redactor,
+                    )
+                finally:
+                    bad_ab.unlink(missing_ok=True)
             p_mtype = _run_tool(
                 ["mtype", "-i", mcopy_img, "::/autoboot.txt"],
                 redactor=redactor,
@@ -994,6 +1004,10 @@ def execute_write_plan(
                 img_size,
                 allow_sparse_skip=allow_sparse,
             )
+            if _seeded_fault_for_tests == f"image_{label}":
+                orig = os.pread(handle.fd, 1, off)
+                _pwrite_all(handle.fd, bytes([orig[0] ^ 0xFF]), off)
+                os.fsync(handle.fd)
             actual_sha = hash_fd_range(handle.fd, off, img_size)
             if actual_sha != expected_sha:
                 raise ReadbackError(
@@ -1017,6 +1031,11 @@ def execute_write_plan(
 
             if _seeded_fault_for_tests != f"machine_id_{root_label}":
                 safe_src = _assert_safe_debugfs_path(str(mid_src))
+                mid_mode = (
+                    0o644
+                    if _seeded_fault_for_tests == "machine_id_mode" and root_label == "root-a"
+                    else 0o444
+                )
                 with handle.yield_to_external_tool():
                     _run_debugfs_script(
                         r_target,
@@ -1025,7 +1044,7 @@ def execute_write_plan(
                             f'write "{safe_src}" /etc/machine-id',
                             "set_inode_field /etc/machine-id uid 0",
                             "set_inode_field /etc/machine-id gid 0",
-                            f"set_inode_field /etc/machine-id mode 0{stat.S_IFREG | 0o444:o}",
+                            f"set_inode_field /etc/machine-id mode 0{stat.S_IFREG | mid_mode:o}",
                         ],
                         write=True,
                         work_dir=work_dir,
@@ -1107,6 +1126,37 @@ def execute_write_plan(
                     redactor=redactor,
                 )
 
+            if _seeded_fault_for_tests == "data_entry_kind":
+                # Replace regular file /host/hostname with a directory of identical uid/gid/mode
+                # so ONLY the entry-kind check in read-back catches it (e2fsck stays clean).
+                hn_entry = next(
+                    (e for e in plan.data_manifest if e.rel_path == "host/hostname"), None
+                )
+                if hn_entry is not None:
+                    dir_mode = stat.S_IFDIR | hn_entry.mode
+                    _run_debugfs_script(
+                        data_target,
+                        [
+                            "rm /host/hostname",
+                            "mkdir /host/hostname",
+                            f"set_inode_field /host/hostname uid {hn_entry.uid}",
+                            f"set_inode_field /host/hostname gid {hn_entry.gid}",
+                            f"set_inode_field /host/hostname mode 0{dir_mode:o}",
+                        ],
+                        write=True,
+                        work_dir=work_dir,
+                        redactor=redactor,
+                    )
+
+            if _seeded_fault_for_tests == "e2fsck_corrupt":
+                _run_debugfs_script(
+                    data_target,
+                    ["set_inode_field / links_count 99"],
+                    write=True,
+                    work_dir=work_dir,
+                    redactor=redactor,
+                )
+
             if _seeded_fault_for_tests == "corrupt_identity_file":
                 corrupt_tmp = work_dir / ".corrupt-seed.tmp"
                 corrupt_tmp.write_bytes(b"CORRUPTED\n")
@@ -1183,12 +1233,22 @@ def execute_write_plan(
                     )
                 rb_bytes_total += len(actual_bytes)
 
-        if _seeded_fault_for_tests == "corrupt_slot_after_data":
-            # Seed a simulated overrun into boot-a's first sector to prove R5 catches it.
-            boot_a_off = layout.partition_by_label("boot-a").offset_bytes(layout.sector_size)
-            orig = os.pread(handle.fd, 1, boot_a_off)
+        slot_corrupt_map = {
+            "corrupt_slot_after_data": "boot-a",
+            "corrupt_slot_after_data_boot-a": "boot-a",
+            "corrupt_slot_after_data_boot-b": "boot-b",
+            "corrupt_slot_after_data_root-a": "root-a",
+            "corrupt_slot_after_data_root-b": "root-b",
+        }
+        corrupt_slot_label = slot_corrupt_map.get(_seeded_fault_for_tests or "")
+        if corrupt_slot_label is not None:
+            # Seed a simulated overrun into the named slot's first sector to prove R5 catches it.
+            slot_off = layout.partition_by_label(corrupt_slot_label).offset_bytes(
+                layout.sector_size
+            )
+            orig = os.pread(handle.fd, 1, slot_off)
             flipped = bytes([orig[0] ^ 0xFF])
-            _pwrite_all(handle.fd, flipped, boot_a_off)
+            _pwrite_all(handle.fd, flipped, slot_off)
             os.fsync(handle.fd)
 
         # Re-hash all four slot partitions after data creation (R5).
@@ -1221,6 +1281,14 @@ def execute_write_plan(
             _emit_step(f"gpt_{point}")
 
         _write_gpt_on_fd(handle.fd, layout, identifiers, hook=_gpt_hook)
+        if _seeded_fault_for_tests == "gpt_corrupt_guid":
+            alt_ids = table.generate_gpt_identifiers(len(layout.partitions))
+            bad_ids = table.GptIdentifiers(
+                disk_guid=alt_ids.disk_guid,
+                partition_guids=identifiers.partition_guids,
+            )
+            _clear_table_on_fd(handle.fd, layout)
+            _write_gpt_on_fd(handle.fd, layout, bad_ids)
         parsed = table.parse_gpt(real_path, sector_size=layout.sector_size)
 
         if parsed.disk_guid != identifiers.disk_guid:
