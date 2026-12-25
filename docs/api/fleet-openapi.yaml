@@ -209,12 +209,13 @@ paths:
     get:
       tags: [Stations]
       operationId: listStations
-      summary: Every station that has reported, with its last report
-      description: Ordered by name. A station appears with its first report; a token that has not reported yet is in `/station-tokens`.
+      summary: Stations known to the fleet server, with their last report
+      description: Ordered by name. Without `lifecycle`, returns only stations that have reported so readers of the initial contract never see a station without a report. With `lifecycle`, returns stations in those lifecycle states, including registered stations that have not reported yet.
       x-maturity: core
       x-required-role: viewer
       parameters:
         - {name: state, in: query, schema: {type: array, items: {$ref: '#/components/schemas/FleetStationState'}}, style: form, explode: false}
+        - {name: lifecycle, in: query, schema: {type: array, items: {$ref: '#/components/schemas/StationLifecycle'}}, style: form, explode: false}
         - {$ref: 'openapi.yaml#/components/parameters/Limit'}
         - {$ref: 'openapi.yaml#/components/parameters/Cursor'}
       responses:
@@ -231,6 +232,47 @@ paths:
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/FleetStation'}}}}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+    put:
+      tags: [Stations]
+      operationId: registerFleetStation
+      summary: Register an expected station before its first report
+      description: |
+        Registers a station in lifecycle `prepared` before its medium boots
+        (ADR-0057 §2.7), so a bound token can be created with `POST /station-tokens`
+        ahead of its first report. Answers `201` for a new station, `200` for
+        the same `name` and `group` on a `prepared` or `delivered` station that
+        has not reported yet, and `409` if the identifier has already reported,
+        is `retired`, carries another name or group, or if another station was
+        registered with or last reported that name.
+      x-maturity: core
+      x-required-role: admin
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/StationRegister'}}}}
+      responses:
+        '200': {description: Already registered with the same name and group, content: {application/json: {schema: {$ref: '#/components/schemas/FleetStation'}}}}
+        '201': {description: Registered, content: {application/json: {schema: {$ref: '#/components/schemas/FleetStation'}}}}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
+        '409': {$ref: 'openapi.yaml#/components/responses/Conflict'}
+        '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
+        default: {$ref: 'openapi.yaml#/components/responses/Problem'}
+    patch:
+      tags: [Stations]
+      operationId: updateFleetStationLifecycle
+      summary: Advance a station's lifecycle
+      description: |
+        Sets `lifecycle` to `delivered` (from `prepared` only; refused with
+        `409` if the station reported within the last five minutes) or
+        `retired` (final; revokes all station tokens in the same transaction).
+        Any transition not in ADR-0057 §2.7 is refused with `409`.
+      x-maturity: core
+      x-required-role: admin
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/StationLifecycleUpdate'}}}}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/FleetStation'}}}}
+        '403': {$ref: '#/components/responses/CsrfRejected'}
+        '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        '409': {$ref: 'openapi.yaml#/components/responses/Conflict'}
+        '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
     delete:
       tags: [Stations]
@@ -335,7 +377,7 @@ paths:
       tags: [Station Tokens]
       operationId: createStationToken
       summary: Create a token for one station
-      description: The secret is in this response and nowhere else. Without `station_id` the token belongs to no station until its first report, and that report must bring a station the server does not know; with `station_id` it is bound to that station from the start, which is how a station gets a second token before the first is revoked.
+      description: The secret is in this response and nowhere else. Without `station_id` the token belongs to no station until its first report, and that report must bring a station the server does not know; with `station_id` it is bound to that station from the start (including a `prepared` station before its first report), and refused with `409` if the station is `retired`.
       x-maturity: core
       x-required-role: admin
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreate'}}}}
@@ -343,6 +385,7 @@ paths:
         '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/StationTokenCreated'}}}}
         '403': {$ref: '#/components/responses/CsrfRejected'}
         '404': {$ref: 'openapi.yaml#/components/responses/NotFound'}
+        '409': {$ref: 'openapi.yaml#/components/responses/Conflict'}
         '422': {$ref: 'openapi.yaml#/components/responses/ValidationFailed'}
         default: {$ref: 'openapi.yaml#/components/responses/Problem'}
   /station-tokens/{token_id}:
@@ -422,16 +465,30 @@ components:
     # ───── what the fleet server makes of it ─────
     FleetStationState:
       type: string
-      enum: [ok, degraded, error, silent]
+      enum: [ok, degraded, error, silent, pending]
       description: |
         Open enum; the server's judgement of the last report.
-        `silent`: no report within the silence period. `error`: a connected,
-        enrolled, enabled microphone does not record (or is stalled), or the
-        station calls itself `error`. `degraded`: an enabled, enrolled
-        microphone is disconnected (`microphone_not_connected`, raising no
-        critical alert), the station calls itself `degraded`, a part of the
+        `pending`: a registered station that has not reported yet.
+        `silent`: no report within the silence period (for `reporting` stations).
+        `error`: a connected, enrolled, enabled microphone does not record (or is
+        stalled), or the station calls itself `error`. `degraded`: an enabled,
+        enrolled microphone is disconnected (`microphone_not_connected`, raising
+        no critical alert), the station calls itself `degraded`, a part of the
         report is `null`, the clock is not synchronised or off by more than
         30 s, or the disk is at retention level `critical` or above.
+    StationLifecycle:
+      type: string
+      enum: [prepared, delivered, reporting, retired]
+      description: |
+        Where a station stands in its life (ADR-0057 §2.7).
+        `prepared`: registered before delivery; reports from the bench are taken
+        and shown, no silence alarm, critical conditions shown and not sent.
+        `delivered`: handed over; no silence alarm, critical conditions shown and
+        not sent; the first report transitions to `reporting`.
+        `reporting`: active in the field; silence and critical conditions raise
+        and send alarms.
+        `retired`: final; tokens are revoked, reports, registrations and new
+        tokens are refused, and its name stays taken until deleted.
     AlertCounts:
       type: object
       required: [critical_count, warning_count]
@@ -443,20 +500,48 @@ components:
       required: [id, name, state, first_report_at, last_report_at, silent_since, clock_offset_s, alerts, report]
       properties:
         id: {$ref: 'openapi.yaml#/components/schemas/Uuid', description: The station's own identifier}
-        name: {type: string, description: As the last report named the station, examples: [Garten Nord]}
+        name: {type: string, description: 'As the last report named the station, or the registered name until the first report', examples: [Garten Nord]}
         state: {$ref: '#/components/schemas/FleetStationState'}
         degraded_reasons:
           type: array
           items: {type: string}
           description: Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise
-        first_report_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: Server clock}
-        last_report_at: {$ref: 'openapi.yaml#/components/schemas/Timestamp', description: Server clock; the last contact}
+        first_report_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: 'Server clock; `null` until the first report'}
+        last_report_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: 'Server clock; the last contact, or `null` until the first report'}
         silent_since: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: The last contact of a station that is `silent`; `null` otherwise}
         clock_offset_s:
           type: [number, 'null']
           description: Server time at arrival minus `sent_at` of the last report. Positive when the station clock is behind. It includes the time the report travelled.
         alerts: {$ref: '#/components/schemas/AlertCounts', description: Active alerts of this station}
-        report: {$ref: '#/components/schemas/StationReport', description: 'The last report, as received'}
+        lifecycle: {$ref: '#/components/schemas/StationLifecycle'}
+        group:
+          type: [string, 'null']
+          description: 'Operator group label for filtering and update waves; `null` for stations created by report without registration'
+        prepared_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: 'Server clock when the station was registered; `null` for stations created by report'}
+        registered_name:
+          type: [string, 'null']
+          description: 'The name given at registration; kept beside `name` as the last report names the station'
+        previous_board_serial:
+          type: [string, 'null']
+          description: 'Board serial seen before the current one, when a station changed boards; shown without sending an alarm when it changes once and stays'
+        board_serial_changed_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: 'Server clock when the reported board serial last changed; `null` if it has never changed'}
+        report:
+          anyOf: [{$ref: '#/components/schemas/StationReport'}, {type: 'null'}]
+          description: 'The last report, as received, or `null` until the first report'
+    StationRegister:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 100}
+        group: {type: string, pattern: '^[a-z0-9-]{1,40}$', description: 'Operator group label; defaults to `default` (ADR-0057 §2.3)'}
+    StationLifecycleUpdate:
+      type: object
+      required: [lifecycle]
+      properties:
+        lifecycle:
+          type: string
+          enum: [delivered, retired]
+          description: '`delivered` (from `prepared`, refused within five minutes of a report) or `retired` (final; revokes all tokens in the same transaction)'
     FleetStationPage:
       type: object
       required: [items, next_cursor]
@@ -493,8 +578,10 @@ components:
     FleetAlert:
       description: |
         The station contract's `Alert`, with the station it concerns. Stage 1
-        raises two codes: `station.silent` (no subject) and
-        `recording.stalled` (the subject is the microphone).
+        raises three codes of its own: `station.silent` (no subject),
+        `recording.stalled` (the subject is the microphone) and
+        `station.duplicate` (no subject; two boards reporting under one
+        identity, ADR-0057 §2.3).
 
         An alert is one occurrence: a condition that returns is a new alert
         with a new `id`, and a resolved one stays in the list. The list is
@@ -502,12 +589,14 @@ components:
 
         `params` holds, for `station.silent`, `last_report_at`; for
         `recording.stalled`, `microphone_name` (on one line, without control or
-        format characters, at most 80 characters) and `last_segment_at`. A
-        resolved alert adds `resolution` (`reported`: the station reported
-        again; `recording`: a newer segment; `not_expected`: the microphone
-        was disabled, unenrolled or removed, or is no longer among those the
-        server judges) and `duration_s`, the seconds
-        the condition lasted, where it can be measured. A resolved
+        format characters, at most 80 characters) and `last_segment_at`; for
+        `station.duplicate`, `board_serial`, `previous_board_serial` and
+        `duplicate_seen_at`. A resolved alert adds `resolution` (`reported`:
+        the station reported again; `recording`: a newer segment;
+        `not_expected`: the microphone was disabled, unenrolled or removed, or
+        is no longer among those the server judges; `cleared`: the condition
+        ended; `retired`: the station was retired) and `duration_s`, the
+        seconds the condition lasted, where it can be measured. A resolved
         `station.silent` adds `uptime_s` and `dropped_count` of the report
         that ended it: a station up for longer than it was silent kept
         running.

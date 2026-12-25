@@ -18,7 +18,7 @@ type FleetStation = FleetSchemas["FleetStation"];
 function station(
   name: string,
   state: string,
-  report: Partial<FleetStation["report"]> = {},
+  report: Partial<NonNullable<FleetStation["report"]>> = {},
   extra: Partial<FleetStation> = {},
 ) {
   return {

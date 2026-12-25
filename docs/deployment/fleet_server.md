@@ -117,6 +117,8 @@ The six faults the review of 2026-12-05 found first. Each fix of these tables is
 
 ### Operator steps on the station (AS-IS)
 
+For a station registered before its first boot on the admin listener (`PUT /api/v1/stations/{station_id}` with `name` and `group`, followed by `POST /api/v1/station-tokens` with `station_id` and `PATCH /api/v1/stations/{station_id}` to `delivered` once switched off for at least five minutes after benching), the server holds the station in `prepared` and then `delivered` without raising silence alarms or pushing bench alerts until the first field report moves it to `reporting`. For retiring a lost station, rotating tokens on a replaced medium, or handling a replaced board, see [services/fleet/README.md §8](https://github.com/kyellsen/silvasonic/blob/main/services/fleet/README.md#8-implementation-details-domain-specific).
+
 1.  **Check reachability and version order first.** Update the fleet server before its stations. From the station, confirm the public endpoint answers HTTP `200` (`{"status":"ok"}`):
     ```bash
     curl -fsS https://fleet.silvasonic.de/api/v1/health

@@ -30,9 +30,10 @@ SILENT = "silent"
 ERROR = "error"
 DEGRADED = "degraded"
 OK = "ok"
+PENDING = "pending"
 
 #: Every value of ``FleetStationState``.
-STATES = (OK, DEGRADED, ERROR, SILENT)
+STATES = (OK, DEGRADED, ERROR, SILENT, PENDING)
 
 #: Seconds between the station's clock and the server's from which a station is degraded.
 CLOCK_OFFSET_LIMIT_S = 30.0

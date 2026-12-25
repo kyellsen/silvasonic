@@ -219,7 +219,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
       {@const dropped = droppedReportsCount(station)}
       {@const droppedTone = droppedReportsTone(dropped, past)}
       {@const forecast =
-        report.storage?.retention_level === "normal" &&
+        report?.storage?.retention_level === "normal" &&
         report.storage.days_until_cleanup !== null &&
         report.storage.days_until_cleanup !== undefined
           ? cleanupForecast(
@@ -228,7 +228,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
               i18n.locale,
             )
           : null}
-      {@const resources = report.status?.resources ?? null}
+      {@const resources = report?.status?.resources ?? null}
 
       <div class="space-y-4" data-testid="fleet-station-detail" data-state={station.state}>
         <header class="flex items-start gap-3">
@@ -236,8 +236,8 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           <div class="min-w-0 flex-1">
             <h1 class="truncate text-[1.75rem] leading-tight font-semibold">{station.name}</h1>
             <p class="text-sm text-muted-foreground">
-              {reportedLabel(stationStateLabel(station.state), past)} · {m.fleet_last_contact()}:
-              {formatRelative(new Date(station.last_report_at), now, i18n.locale)}
+              {reportedLabel(stationStateLabel(station.state), past)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}:
+                {formatRelative(new Date(station.last_report_at), now, i18n.locale)}{/if}
             </p>
           </div>
           {#if station.alerts.critical_count > 0 || station.alerts.warning_count > 0}
@@ -286,11 +286,15 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                 rows={[
                   {
                     term: m.fleet_last_contact(),
-                    value: formatDateTime(new Date(station.last_report_at), i18n.locale, zone),
+                    value: station.last_report_at
+                      ? formatDateTime(new Date(station.last_report_at), i18n.locale, zone)
+                      : null,
                   },
                   {
                     term: m.fleet_first_contact(),
-                    value: formatDateTime(new Date(station.first_report_at), i18n.locale, zone),
+                    value: station.first_report_at
+                      ? formatDateTime(new Date(station.first_report_at), i18n.locale, zone)
+                      : null,
                   },
                   { term: m.fleet_clock(), value: clockText },
                   {
@@ -305,15 +309,15 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                   {
                     term: m.diagnostics_uptime(),
                     value:
-                      report.status?.uptime_s !== undefined && report.status?.uptime_s !== null
+                      report?.status?.uptime_s !== undefined && report?.status?.uptime_s !== null
                         ? formatDuration(report.status.uptime_s, i18n.locale)
                         : null,
                   },
                   {
                     term: m.status_upload(),
                     value:
-                      report.status?.sync?.pending_count !== undefined &&
-                      report.status?.sync?.pending_count !== null
+                      report?.status?.sync?.pending_count !== undefined &&
+                      report?.status?.sync?.pending_count !== null
                         ? m.status_upload_pending({ count: report.status.sync.pending_count })
                         : null,
                   },
@@ -342,8 +346,8 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                         : null,
                   },
                   { term: m.identity_software(), value: softwareVersionOf(station) },
-                  { term: m.identity_hardware(), value: report.station.hardware?.model ?? null },
-                  { term: m.identity_timezone(), value: report.station.timezone },
+                  { term: m.identity_hardware(), value: report?.station.hardware?.model ?? null },
+                  { term: m.identity_timezone(), value: report?.station.timezone ?? null },
                 ]}
               />
               <dl class="border-t text-sm">
@@ -377,7 +381,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
 
           <Panel title={m.status_microphones()} follows="now">
             <div data-testid="fleet-detail-microphones">
-              {#if report.microphones && report.microphones.length > 0}
+              {#if report?.microphones && report.microphones.length > 0}
                 <ul class="divide-y text-sm">
                   {#each report.microphones as microphone (microphone.id)}
                     {@const activity = microphone.recording}
@@ -403,7 +407,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                     </li>
                   {/each}
                 </ul>
-              {:else if report.microphones === null}
+              {:else if !report || report.microphones === null}
                 <p class="text-sm text-muted-foreground">{m.fleet_microphones_unreported()}</p>
               {:else}
                 <p class="text-sm text-muted-foreground">{m.fleet_microphones_none()}</p>
@@ -414,7 +418,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
 
         <div class="grid gap-4 lg:grid-cols-2">
           <div data-testid="fleet-detail-storage">
-            {#if report.storage}
+            {#if report?.storage}
               <StorageCard
                 state={storageState(report.storage)}
                 archived={report.storage.held_for_archive_bytes > 0}

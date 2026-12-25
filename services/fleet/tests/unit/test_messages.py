@@ -47,6 +47,45 @@ def _stalled(*, resolved: bool = False, **params: Any) -> Notice:
 
 
 @pytest.mark.unit
+class TestDuplicateStation:
+    def _duplicate(self, *, resolved: bool = False, **params: Any) -> Notice:
+        return Notice(
+            station_name="Garten Nord",
+            timezone="Europe/Berlin",
+            code="station.duplicate",
+            params={
+                "board_serial": "10000000aaaa1111",
+                "previous_board_serial": "10000000bbbb2222",
+                "duplicate_seen_at": "2027-01-01T06:45:02Z",
+                **params,
+            },
+            raised_at=RAISED,
+            resolved_at=RAISED + timedelta(minutes=25) if resolved else None,
+        )
+
+    def test_raise_names_both_serials_in_english_and_german(self) -> None:
+        en = message_for(self._duplicate(), language="en")
+        de = message_for(self._duplicate(), language="de")
+
+        assert en.urgent is True
+        assert de.urgent is True
+        assert "Garten Nord" in en.title
+        assert "10000000aaaa1111" in en.body and "10000000bbbb2222" in en.body
+        assert "Garten Nord" in de.title
+        assert "10000000aaaa1111" in de.body and "10000000bbbb2222" in de.body
+
+    def test_resolve_mentions_duration_in_english_and_german(self) -> None:
+        notice = self._duplicate(resolved=True, resolution="cleared", duration_s=900)
+        en = message_for(notice, language="en")
+        de = message_for(notice, language="de")
+
+        assert en.urgent is False
+        assert de.urgent is False
+        assert "15 min" in en.body
+        assert "15 min" in de.body
+
+
+@pytest.mark.unit
 class TestSpan:
     @pytest.mark.parametrize(
         ("seconds", "text"),

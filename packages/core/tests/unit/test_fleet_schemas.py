@@ -28,6 +28,8 @@ MODELS: dict[type[BaseModel], str] = {
     fleet.StationReport: "StationReport",
     fleet.AlertCounts: "AlertCounts",
     fleet.FleetStation: "FleetStation",
+    fleet.StationRegister: "StationRegister",
+    fleet.StationLifecycleUpdate: "StationLifecycleUpdate",
     fleet.ReportSample: "ReportSample",
     fleet.StationToken: "StationToken",
     fleet.StationTokenCreate: "StationTokenCreate",
@@ -302,3 +304,78 @@ class TestFleetSchemas:
         assert (
             fleet.FleetAlert.model_fields[name].annotation == v1.Alert.model_fields[name].annotation
         )
+
+    def test_a_prepared_station_without_report_conforms_to_the_contract(
+        self, documents: dict[str, dict[str, Any]], registry: Registry
+    ) -> None:
+        """Before its first report, a prepared station has null report fields and state pending."""
+        report = fleet.StationReport.model_validate(_example_report(documents))
+        station = fleet.FleetStation(
+            id=report.station.id,
+            name="Bench Station",
+            state="pending",
+            first_report_at=None,
+            last_report_at=None,
+            silent_since=None,
+            clock_offset_s=None,
+            alerts=fleet.AlertCounts(critical_count=0, warning_count=0),
+            report=None,
+            lifecycle="prepared",
+            group="north-ridge",
+            prepared_at=report.sent_at,
+            registered_name="Bench Station",
+        )
+        written = json.loads(station.model_dump_json())
+        assert list(_validator(registry, "FleetStation").iter_errors(written)) == []
+
+    def test_legacy_fleet_station_fixture_without_new_optional_fields_still_validates(
+        self, documents: dict[str, dict[str, Any]], registry: Registry
+    ) -> None:
+        """R7: a response shaped like today's contract (no new fields) remains valid."""
+        example = _example_report(documents)
+        legacy = {
+            "id": example["station"]["id"],
+            "name": example["station"]["name"],
+            "state": "ok",
+            "first_report_at": example["sent_at"],
+            "last_report_at": example["sent_at"],
+            "silent_since": None,
+            "clock_offset_s": 0.4,
+            "alerts": {"critical_count": 0, "warning_count": 0},
+            "report": example,
+        }
+        assert list(_validator(registry, "FleetStation").iter_errors(legacy)) == []
+        parsed = fleet.FleetStation.model_validate(legacy)
+        assert parsed.lifecycle == "reporting"
+        assert parsed.group is None
+        assert parsed.prepared_at is None
+        assert parsed.registered_name is None
+
+    def test_station_register_validates_name_and_group(
+        self, documents: dict[str, dict[str, Any]], registry: Registry
+    ) -> None:
+        """StationRegister accepts valid name and group (defaulting group to 'default')."""
+        default_group = fleet.StationRegister(name="Meadow 1")
+        assert default_group.group == "default"
+        written = json.loads(default_group.model_dump_json())
+        assert list(_validator(registry, "StationRegister").iter_errors(written)) == []
+
+        with pytest.raises(ValidationError):
+            fleet.StationRegister(name="")
+        with pytest.raises(ValidationError):
+            fleet.StationRegister(name="x" * 101)
+        for bad_group in ("", "North", "with space", "bad_under", "a" * 41):
+            with pytest.raises(ValidationError):
+                fleet.StationRegister(name="Meadow 1", group=bad_group)
+
+    def test_station_lifecycle_update_allows_only_delivered_and_retired(
+        self, documents: dict[str, dict[str, Any]], registry: Registry
+    ) -> None:
+        """PATCH /stations/{id} accepts only 'delivered' or 'retired'."""
+        for target in ("delivered", "retired"):
+            model = fleet.StationLifecycleUpdate(lifecycle=target)
+            written = json.loads(model.model_dump_json())
+            assert list(_validator(registry, "StationLifecycleUpdate").iter_errors(written)) == []
+        for disallowed in ("prepared", "reporting", "active", ""):
+            with pytest.raises(ValidationError):
+                fleet.StationLifecycleUpdate.model_validate({"lifecycle": disallowed})

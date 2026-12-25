@@ -15,6 +15,7 @@ from silvasonic.core.schemas.api import TimelineBucket
 from silvasonic.core.schemas.fleet import TIMELINE_DAYS, StationReport
 from silvasonic.fleet import models
 from silvasonic.fleet.judgement import report_state
+from silvasonic.fleet.lifecycle import DUPLICATE_FLIP_WINDOW, Lifecycle
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,8 +28,10 @@ TIMELINE_BEFORE = timedelta(days=TIMELINE_DAYS + 1)
 TIMELINE_AFTER = timedelta(days=1)
 
 
-def timezone_of(document: dict[str, Any]) -> str:
+def timezone_of(document: dict[str, Any] | None) -> str:
     """The time zone whose days a station counts in, as a stored report names it."""
+    if document is None:
+        return "UTC"
     for part in ("detection_timeline", "station"):
         value = document.get(part)
         if isinstance(value, dict) and isinstance(value.get("timezone"), str):
@@ -149,6 +152,35 @@ def rate_limited(wait_s: float) -> ApiError:
     )
 
 
+def _update_board_serial(station: models.Station, serial: str | None, *, now: datetime) -> None:
+    """Track reported board serials and note flips on the station row (ADR-0057 §2.3).
+
+    A report without a serial changes nothing.  A report bringing back the
+    serial before the last within :data:`DUPLICATE_FLIP_WINDOW` of that change
+    is a flip and updates ``duplicate_seen_at``.  Intake writes the station
+    row only; alerting judges ``station.duplicate`` from these columns.
+    """
+    if serial is None:
+        return
+    cleaned = serial.strip()
+    if not cleaned:
+        return
+    if station.board_serial is None:
+        station.board_serial = cleaned
+        return
+    if cleaned == station.board_serial:
+        return
+    if (
+        station.previous_board_serial == cleaned
+        and station.board_serial_changed_at is not None
+        and timedelta(0) <= now - station.board_serial_changed_at <= DUPLICATE_FLIP_WINDOW
+    ):
+        station.duplicate_seen_at = now
+    station.previous_board_serial = station.board_serial
+    station.board_serial = cleaned
+    station.board_serial_changed_at = now
+
+
 async def accept_report(
     session: AsyncSession,
     token: models.Token,
@@ -194,6 +226,12 @@ async def accept_report(
             "station_mismatch",
             "This station is known to the server; a token for it is created with its id.",
         )
+    if station is not None and station.lifecycle == Lifecycle.RETIRED.value:
+        raise ApiError(
+            409,
+            "station_retired",
+            "This station is retired and no longer accepts reports.",
+        )
     replay = await session.execute(
         select(models.Sample.id).where(
             models.Sample.station_id == station_id, models.Sample.id == report.id
@@ -208,15 +246,24 @@ async def accept_report(
     state = report_state(report, clock_offset_s=clock_offset_s, stalled_after=stalled_after)
     is_new_station = station is None
     if is_new_station:
-        station = models.Station(id=station_id, first_report_at=now)
+        station = models.Station(
+            id=station_id,
+            first_report_at=now,
+            lifecycle=Lifecycle.REPORTING.value,
+        )
         session.add(station)
     assert station is not None
+    if station.first_report_at is None:
+        station.first_report_at = now
+    if station.lifecycle == Lifecycle.DELIVERED.value:
+        station.lifecycle = Lifecycle.REPORTING.value
     station.name = report.station.name
     station.last_report_at = now
     station.last_sent_at = report.sent_at
     station.clock_offset_s = clock_offset_s
     station.report_state = state
     station.report = document
+    _update_board_serial(station, report.station.hardware.serial_number, now=now)
     if is_new_station:
         # The station row must exist before the rows that refer to it.
         await session.flush()

@@ -1109,6 +1109,7 @@
   "station_state_degraded": "Degraded",
   "station_state_error": "Fault",
   "station_state_ok": "In order",
+  "station_state_pending": "Pending",
   "station_state_silent": "No contact",
   "station_tab_diagnostics": "Diagnostics",
   "station_tab_microphones": "Microphones",
