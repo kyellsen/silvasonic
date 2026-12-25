@@ -459,7 +459,7 @@ gateway_login = "bench-gw"
         from _provision import secrets as prov_secrets
 
         missing = prov_secrets.SecretResolver(command=[str(tmp_path / "no-such-helper")])
-        with pytest.raises(prov_secrets.SecretResolutionError, match="not found|cannot execute"):
+        with pytest.raises(prov_secrets.SecretResolutionError, match=r"not found|cannot execute"):
             missing.resolve_gateway_login("bench-gw")
 
         slow_helper = tmp_path / "slow_helper.py"

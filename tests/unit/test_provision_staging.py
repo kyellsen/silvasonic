@@ -282,7 +282,7 @@ class TestStagedTreeAndManifest:
             nm_files = list((data / "host" / "NetworkManager" / "system-connections").iterdir())
             assert len(nm_files) == 1
             nm_text = nm_files[0].read_text("utf-8")
-            assert "ssid=BenchNet" in nm_text
+            assert "ssid=66;101;110;99;104;78;101;116;" in nm_text
             assert "psk=TestWifiPassphrase123" in nm_text
             assert (
                 manifest_map[f"host/NetworkManager/system-connections/{nm_files[0].name}"].mode
@@ -466,7 +466,7 @@ class TestStagedTreeAndManifest:
                 (staged.data_dir / "host" / "NetworkManager" / "system-connections").iterdir()
             )
             text = nm_file.read_text(encoding="utf-8")
-            assert "ssid=\\sLab;Net\n" in text
+            assert "ssid=32;76;97;98;59;78;101;116;\n" in text
             assert "psk=pa\\\\ss\\\\nword;1 \n" in text
 
             # When libnm (gi NM 1.0) is available on the host, round-trip through it without

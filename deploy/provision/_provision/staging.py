@@ -405,15 +405,13 @@ def _escape_glib_keyfile_string(value: str) -> str:
 
 
 def _encode_nm_wifi_ssid(ssid: str) -> str:
-    r"""Encode ``[wifi] ssid`` unambiguously for NetworkManager's ``NM.keyfile_read`` (L4).
+    r"""Encode ``[wifi] ssid`` unambiguously as a UTF-8 byte list for libnm (R0/L3).
 
-    NetworkManager parses ``[wifi] ssid`` containing only digits and semicolons as a
-    decimal byte list (e.g. ``12;34;`` -> ``b'\x0c"'``). For any such ambiguous SSID
-    we emit its explicit UTF-8 byte list so libnm reads the exact original bytes.
+    NetworkManager's keyfile parser interprets some strings (digits/semicolons/spaces
+    or backslash-semicolon sequences) differently from GLib keyfile strings. Always
+    emitting the decimal UTF-8 byte list closes the entire ambiguity class.
     """
-    if ";" in ssid and all(ch in "0123456789;" for ch in ssid):
-        return ";".join(str(b) for b in ssid.encode("utf-8")) + ";"
-    return _escape_glib_keyfile_string(ssid)
+    return ";".join(str(b) for b in ssid.encode("utf-8")) + ";"
 
 
 def _render_nm_wifi_profile(wifi: WifiSecret) -> bytes:
