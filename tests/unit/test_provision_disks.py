@@ -1,0 +1,601 @@
+"""Unit tests for disk discovery, safety refusals (N5), size figures, and rpiboot (R1, R9)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytestmark = [pytest.mark.unit]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROVISION_DIR = REPO_ROOT / "deploy" / "provision"
+LAYOUT_DIR = REPO_ROOT / "deploy" / "layout"
+for _p in (PROVISION_DIR, LAYOUT_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+
+def _make_sparse_file(path: Path, size_bytes: int, *, fill_prefix: bytes = b"") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as fh:
+        if fill_prefix:
+            fh.write(fill_prefix)
+        fh.truncate(size_bytes)
+    return path
+
+
+def _disk_digest(path: Path) -> str:
+    """Hash the sparse file's non-zero regions + size cleanly for byte-for-byte refusal proof."""
+    st = path.stat()
+    h = hashlib.sha256(str(st.st_size).encode("ascii"))
+    # Read first 2 MiB and last 2 MiB (covers sector 0, GPT, bootsel start, backup GPT)
+    with path.open("rb") as fh:
+        h.update(fh.read(2 * 1024 * 1024))
+        if st.st_size > 2 * 1024 * 1024:
+            fh.seek(st.st_size - 2 * 1024 * 1024)
+            h.update(fh.read(2 * 1024 * 1024))
+    return h.hexdigest()
+
+
+def _make_disk_info(
+    path: Path,
+    *,
+    name: str = "sdb",
+    size_bytes: int = 64 * 1000**3,
+    tran: str = "usb",
+    removable: bool = True,
+    disk_type: str = "disk",
+    model: str = "Test USB Reader",
+    serial: str = "SER-0001",
+    mountpoints: tuple[str, ...] = (),
+    fstype: str = "",
+    is_swap: bool = False,
+    children: tuple[Any, ...] = (),
+    is_symlink: bool = False,
+    real_path: Path | None = None,
+    is_block_device: bool = False,
+    is_regular_file: bool = True,
+) -> Any:
+    from _provision import disks
+
+    rp = real_path if real_path is not None else path.resolve()
+    st = rp.stat() if rp.exists() else None
+    return disks.DiskInfo(
+        name=name,
+        path=str(path),
+        real_path=str(rp),
+        size_bytes=size_bytes,
+        tran=tran,
+        removable=removable,
+        disk_type=disk_type,
+        model=model,
+        serial=serial,
+        mountpoints=mountpoints,
+        fstype=fstype,
+        is_swap=is_swap,
+        children=children,
+        is_symlink=is_symlink,
+        st_rdev=st.st_rdev if st is not None else 0,
+        st_ino=st.st_ino if st is not None else 0,
+        is_block_device=is_block_device,
+        is_regular_file=is_regular_file,
+    )
+
+
+def _create_station_gpt_disk(
+    path: Path,
+    *,
+    station_id: str | None = None,
+    recording_file: tuple[str, bytes] | None = None,
+    corrupt_data_fs: bool = False,
+) -> Path:
+    """Create a 64 GB sparse file with the 6 Silvasonic GPT labels and an ext4 data partition."""
+    from silvasonic_layout import filesystems, table
+
+    size_bytes = 64 * 1000**3
+    _make_sparse_file(path, size_bytes)
+    layout = table.compute_layout(size_bytes)
+    data_part = layout.partition_by_label("data")
+
+    if corrupt_data_fs:
+        with path.open("r+b") as fh:
+            fh.seek(data_part.offset_bytes())
+            fh.write(b"\xff" * 8192)
+    else:
+        src = path.parent / f"src_{path.stem}"
+        src.mkdir(parents=True, exist_ok=True)
+        if station_id is not None:
+            (src / "identity").mkdir(parents=True, exist_ok=True)
+            (src / "identity" / "station-id").write_text(f"{station_id}\n", encoding="utf-8")
+        if recording_file is not None:
+            rel, content = recording_file
+            dst = src / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+        # Format only a 16 MiB ext4 at data's offset (fast, valid ext4 readable by debugfs)
+        args = filesystems.mke2fs_data_args(
+            path,
+            source_dir=src,
+            offset_bytes=data_part.offset_bytes(),
+            size_bytes=16 * 1024 * 1024,
+        )
+        subprocess.run(args, check=True, capture_output=True)
+
+    table.write_gpt(path, layout, table.generate_gpt_identifiers())
+    return path
+
+
+class TestLsblkParsingAndDiscovery:
+    """Parsing lsblk JSON, discovering newly appeared disks, never opening real devices."""
+
+    def test_parse_lsblk_disks_extracts_all_fields_and_children(self) -> None:
+        from _provision import disks
+
+        sample = json.dumps(
+            {
+                "blockdevices": [
+                    {
+                        "name": "nvme0n1",
+                        "path": "/dev/nvme0n1",
+                        "size": 1000204886016,
+                        "tran": "nvme",
+                        "rm": False,
+                        "type": "disk",
+                        "model": "Host System SSD  ",
+                        "serial": "HOST-001",
+                        "mountpoints": [None],
+                        "fstype": None,
+                        "children": [
+                            {
+                                "name": "nvme0n1p1",
+                                "path": "/dev/nvme0n1p1",
+                                "type": "part",
+                                "fstype": "crypto_LUKS",
+                                "mountpoints": [None],
+                                "children": [
+                                    {
+                                        "name": "luks-root",
+                                        "path": "/dev/mapper/luks-root",
+                                        "type": "crypt",
+                                        "fstype": "btrfs",
+                                        "mountpoints": ["/"],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "name": "sdb",
+                        "path": "/dev/sdb",
+                        "size": 64000000000,
+                        "tran": "usb",
+                        "rm": True,
+                        "type": "disk",
+                        "model": "Card Reader",
+                        "serial": "CARD-999",
+                        "mountpoints": [None],
+                        "fstype": None,
+                        "children": [
+                            {
+                                "name": "sdb1",
+                                "path": "/dev/sdb1",
+                                "type": "part",
+                                "fstype": "vfat",
+                                "mountpoints": ["/run/media/op/BOOTSEL"],
+                            }
+                        ],
+                    },
+                ]
+            }
+        )
+        parsed = disks.parse_lsblk_disks(sample, swaps={"/dev/nvme0n1p2"})
+        by_name = {d.name: d for d in parsed}
+        assert set(by_name) == {"nvme0n1", "sdb"}
+        assert by_name["nvme0n1"].has_dm_crypt_lvm_holder() is True
+        assert by_name["nvme0n1"].system_mountpoints() == ("/",)
+        assert by_name["sdb"].tran == "usb"
+        assert by_name["sdb"].removable is True
+        assert by_name["sdb"].model == "Card Reader"
+        assert by_name["sdb"].serial == "CARD-999"
+        assert by_name["sdb"].desktop_mountpoints() == ("/run/media/op/BOOTSEL",)
+        assert by_name["sdb"].system_mountpoints() == ()
+
+    def test_find_new_disks_returns_only_newly_appeared_disks(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        d1 = _make_disk_info(
+            _make_sparse_file(tmp_path / "sda.img", 64 * 1000**3),
+            name="sda",
+            serial="S1",
+        )
+        d2 = _make_disk_info(
+            _make_sparse_file(tmp_path / "sdb.img", 64 * 1000**3),
+            name="sdb",
+            serial="S2",
+        )
+        appeared = disks.find_new_disks([d1], [d1, d2])
+        assert [d.name for d in appeared] == ["sdb"]
+
+
+class TestDiskSafetyRefusalsN5:
+    """R1 & chief_1: every refusal row is its own check with one test and skip-check proof (N5)."""
+
+    def test_refuses_system_disk_mounted_swap_and_crypt_lvm(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        for case_name, child in (
+            (
+                "system_mount",
+                disks.DiskChild(
+                    path="/dev/sda1",
+                    name="sda1",
+                    node_type="part",
+                    fstype="ext4",
+                    mountpoints=("/",),
+                    is_swap=False,
+                ),
+            ),
+            (
+                "swap",
+                disks.DiskChild(
+                    path="/dev/sda2",
+                    name="sda2",
+                    node_type="part",
+                    fstype="swap",
+                    mountpoints=("[SWAP]",),
+                    is_swap=True,
+                ),
+            ),
+            (
+                "crypt_lvm",
+                disks.DiskChild(
+                    path="/dev/sda3",
+                    name="sda3",
+                    node_type="part",
+                    fstype="crypto_LUKS",
+                    mountpoints=(),
+                    is_swap=False,
+                    children=(
+                        disks.DiskChild(
+                            path="/dev/mapper/root",
+                            name="root",
+                            node_type="crypt",
+                            fstype="ext4",
+                            mountpoints=(),
+                            is_swap=False,
+                        ),
+                    ),
+                ),
+            ),
+        ):
+            img = _make_sparse_file(tmp_path / f"{case_name}.img", 64 * 1000**3)
+            before = _disk_digest(img)
+            disk = _make_disk_info(img, children=(child,))
+            with pytest.raises(disks.DiskRefusalError) as exc_info:
+                disks.validate_target_disk(
+                    disk, [disk], _allow_sparse_file_for_tests=True
+                )
+            assert exc_info.value.rule == disks.RULE_SYSTEM_DISK
+            assert _disk_digest(img) == before
+
+            # N5 proof: skipping this single check (+ mounted when system_mount) lets validation pass
+            skip = (
+                frozenset({disks.RULE_SYSTEM_DISK, disks.RULE_MOUNTED})
+                if case_name == "system_mount"
+                else frozenset({disks.RULE_SYSTEM_DISK})
+            )
+            disks.validate_target_disk(
+                disk, [disk], _allow_sparse_file_for_tests=True, _skip_checks_for_tests=skip
+            )
+
+    def test_refuses_fixed_disk_unless_explicit_device_with_serial(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        img = _make_sparse_file(tmp_path / "fixed.img", 64 * 1000**3)
+        before = _disk_digest(img)
+        disk = _make_disk_info(img, tran="sata", removable=False, serial="FIXED-SN-42")
+
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            disks.validate_target_disk(disk, [disk], _allow_sparse_file_for_tests=True)
+        assert exc_info.value.rule == disks.RULE_FIXED_DISK
+        assert _disk_digest(img) == before
+
+        # --device alone (without typed serial) still refuses.
+        with pytest.raises(disks.DiskRefusalError) as exc_info2:
+            disks.validate_target_disk(
+                disk, [disk], explicit_device=True, _allow_sparse_file_for_tests=True
+            )
+        assert exc_info2.value.rule == disks.RULE_FIXED_DISK
+
+        # Wrong serial still refuses.
+        with pytest.raises(disks.DiskRefusalError) as exc_info3:
+            disks.validate_target_disk(
+                disk,
+                [disk],
+                explicit_device=True,
+                confirmed_serial="WRONG",
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_info3.value.rule == disks.RULE_FIXED_DISK
+
+        # --device + matching serial overrides fixed_disk only.
+        disks.validate_target_disk(
+            disk,
+            [disk],
+            explicit_device=True,
+            confirmed_serial="FIXED-SN-42",
+            _allow_sparse_file_for_tests=True,
+        )
+
+        # N5 proof: skipping fixed_disk passes without override.
+        disks.validate_target_disk(
+            disk,
+            [disk],
+            _allow_sparse_file_for_tests=True,
+            _skip_checks_for_tests=frozenset({disks.RULE_FIXED_DISK}),
+        )
+
+    def test_refuses_mounted_disk(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        img = _make_sparse_file(tmp_path / "mounted.img", 64 * 1000**3)
+        before = _disk_digest(img)
+        child = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="vfat",
+            mountpoints=("/run/media/op/CARD",),
+            is_swap=False,
+        )
+        disk = _make_disk_info(img, children=(child,))
+
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            disks.validate_target_disk(disk, [disk], _allow_sparse_file_for_tests=True)
+        assert exc_info.value.rule == disks.RULE_MOUNTED
+        assert _disk_digest(img) == before
+
+        # N5 proof: skipping mounted passes.
+        disks.validate_target_disk(
+            disk,
+            [disk],
+            _allow_sparse_file_for_tests=True,
+            _skip_checks_for_tests=frozenset({disks.RULE_MOUNTED}),
+        )
+
+    def test_refuses_too_small_32gb_disk(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        img = _make_sparse_file(tmp_path / "small32.img", 32 * 1000**3)
+        before = _disk_digest(img)
+        disk = _make_disk_info(img, size_bytes=32 * 1000**3)
+
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            disks.validate_target_disk(disk, [disk], _allow_sparse_file_for_tests=True)
+        assert exc_info.value.rule == disks.RULE_MIN_SIZE
+        assert _disk_digest(img) == before
+
+        # N5 proof: skipping min_size passes validation.
+        disks.validate_target_disk(
+            disk,
+            [disk],
+            _allow_sparse_file_for_tests=True,
+            _skip_checks_for_tests=frozenset({disks.RULE_MIN_SIZE}),
+        )
+
+    def test_refuses_existing_station_with_station_id_or_recordings_unless_wipe_and_serial(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import disks
+
+        sid = str(uuid.uuid4())
+        disk_id_path = _create_station_gpt_disk(tmp_path / "st_id.img", station_id=sid)
+        before_id = _disk_digest(disk_id_path)
+        disk_id = _make_disk_info(disk_id_path, serial="CARD-ID-1")
+
+        with pytest.raises(disks.DiskRefusalError) as exc_id:
+            disks.validate_target_disk(disk_id, [disk_id], _allow_sparse_file_for_tests=True)
+        assert exc_id.value.rule == disks.RULE_STATION_DATA
+        assert _disk_digest(disk_id_path) == before_id
+
+        # --wipe without matching serial still refuses.
+        with pytest.raises(disks.DiskRefusalError) as exc_no_ser:
+            disks.validate_target_disk(
+                disk_id, [disk_id], wipe=True, _allow_sparse_file_for_tests=True
+            )
+        assert exc_no_ser.value.rule == disks.RULE_STATION_DATA
+
+        # --wipe + matching serial accepts.
+        disks.validate_target_disk(
+            disk_id,
+            [disk_id],
+            wipe=True,
+            confirmed_wipe_serial="CARD-ID-1",
+            _allow_sparse_file_for_tests=True,
+        )
+
+        # Recordings alone (without station-id) also refused!
+        disk_rec_path = _create_station_gpt_disk(
+            tmp_path / "st_rec.img",
+            recording_file=("silvasonic/recorder/mic0/2026-12-25.flac", b"fLaC-fake-audio"),
+        )
+        before_rec = _disk_digest(disk_rec_path)
+        disk_rec = _make_disk_info(disk_rec_path, serial="CARD-REC-1")
+        with pytest.raises(disks.DiskRefusalError) as exc_rec:
+            disks.validate_target_disk(disk_rec, [disk_rec], _allow_sparse_file_for_tests=True)
+        assert exc_rec.value.rule == disks.RULE_STATION_DATA
+        assert _disk_digest(disk_rec_path) == before_rec
+
+        # N5 proof: skipping station_data passes.
+        disks.validate_target_disk(
+            disk_rec,
+            [disk_rec],
+            _allow_sparse_file_for_tests=True,
+            _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
+        )
+
+    def test_refuses_empty_or_duplicate_serial_unless_device_and_size_model_confirmed(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import disks
+
+        img1 = _make_sparse_file(tmp_path / "noser.img", 64 * 1000**3)
+        disk_empty = _make_disk_info(img1, model="Generic Reader", serial="")
+
+        with pytest.raises(disks.DiskRefusalError) as exc_empty:
+            disks.validate_target_disk(disk_empty, [disk_empty], _allow_sparse_file_for_tests=True)
+        assert exc_empty.value.rule == disks.RULE_SERIAL
+
+        # --device + typed size & model accepts.
+        disks.validate_target_disk(
+            disk_empty,
+            [disk_empty],
+            explicit_device=True,
+            confirmed_model="Generic Reader",
+            confirmed_size_gib="59.6",
+            _allow_sparse_file_for_tests=True,
+        )
+
+        # Duplicate serial across two present disks also refused unless --device + size & model.
+        img2 = _make_sparse_file(tmp_path / "dup1.img", 64 * 1000**3)
+        img3 = _make_sparse_file(tmp_path / "dup2.img", 64 * 1000**3)
+        d_a = _make_disk_info(img2, name="sdb", model="Dual Reader", serial="SAME-SER")
+        d_b = _make_disk_info(img3, name="sdc", model="Dual Reader", serial="SAME-SER")
+        with pytest.raises(disks.DiskRefusalError) as exc_dup:
+            disks.validate_target_disk(d_a, [d_a, d_b], _allow_sparse_file_for_tests=True)
+        assert exc_dup.value.rule == disks.RULE_SERIAL
+
+        disks.validate_target_disk(
+            d_a,
+            [d_a, d_b],
+            explicit_device=True,
+            confirmed_model="Dual Reader",
+            confirmed_size_gib="59.6",
+            _allow_sparse_file_for_tests=True,
+        )
+
+    def test_refuses_partition_loop_dm_and_symlink_swap_one_each(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        img = _make_sparse_file(tmp_path / "target.img", 64 * 1000**3)
+
+        # 1. Partition node
+        part = _make_disk_info(img, name="sdb1", disk_type="part")
+        with pytest.raises(disks.DiskRefusalError) as e_part:
+            disks.validate_target_disk(part, [part], _allow_sparse_file_for_tests=True)
+        assert e_part.value.rule == disks.RULE_NODE_TYPE
+
+        # 2. Loop device (refused outside tests' sparse switch; also refused as loop type!)
+        loop = _make_disk_info(img, name="loop0", disk_type="loop")
+        with pytest.raises(disks.DiskRefusalError) as e_loop:
+            disks.validate_target_disk(loop, [loop], _allow_sparse_file_for_tests=False)
+        assert e_loop.value.rule == disks.RULE_NODE_TYPE
+        with pytest.raises(disks.DiskRefusalError) as e_loop2:
+            disks.validate_target_disk(loop, [loop], _allow_sparse_file_for_tests=True)
+        assert e_loop2.value.rule == disks.RULE_NODE_TYPE
+
+        # 3. Device-mapper node
+        dm = _make_disk_info(img, name="dm-0", disk_type="dm")
+        with pytest.raises(disks.DiskRefusalError) as e_dm:
+            disks.validate_target_disk(dm, [dm], _allow_sparse_file_for_tests=True)
+        assert e_dm.value.rule == disks.RULE_NODE_TYPE
+
+        # 4. Regular sparse file refused when _allow_sparse_file_for_tests=False
+        reg = _make_disk_info(img, name="sdb", disk_type="disk", is_block_device=False)
+        with pytest.raises(disks.DiskRefusalError) as e_reg:
+            disks.validate_target_disk(reg, [reg], _allow_sparse_file_for_tests=False)
+        assert e_reg.value.rule == disks.RULE_NODE_TYPE
+
+        # 5. Symlink changing target between check and open
+        other = _make_sparse_file(tmp_path / "other.img", 64 * 1000**3)
+        link = tmp_path / "dev-link"
+        link.symlink_to(img)
+        disk_link = _make_disk_info(link, real_path=img, is_symlink=True)
+        # Swap symlink to point to a different file!
+        link.unlink()
+        link.symlink_to(other)
+        with pytest.raises(disks.DiskRefusalError) as e_sym:
+            disks.verify_symlink_unchanged(
+                link, expected_real_path=str(img.resolve()), expected_st_ino=img.stat().st_ino
+            )
+        assert e_sym.value.rule == disks.RULE_NODE_TYPE
+        assert disk_link.is_symlink is True
+
+
+class TestSizeFiguresAndRpiboot:
+    """ADR-0057 §2.4 real size figures and R9 rpiboot call."""
+
+    def test_size_figures_match_adr_0057_table(self) -> None:
+        from _provision import disks
+
+        # 64 GB, 128 GB, 256 GB, 1 TB nominal sizes from ADR-0057 §2.4
+        expected = [
+            (64 * 1000**3, 59.6, 34.1, 2.5, 3.4),
+            (128 * 1000**3, 119.2, 93.7, 7.9, 10.3),
+            (256 * 1000**3, 238.4, 212.9, 18.6, 24.1),
+            (1000 * 1000**3, 931.3, 905.8, 81.1, 104.4),
+        ]
+        for size_bytes, med_gib, data_gib, mono_70, mono_90 in expected:
+            figs = disks.compute_size_figures(size_bytes)
+            assert figs.medium_gib == pytest.approx(med_gib, abs=0.15)
+            assert figs.data_gib == pytest.approx(data_gib, abs=0.15)
+            assert figs.mono_48k.days_70 == pytest.approx(mono_70, abs=0.25)
+            assert figs.mono_48k.days_90 == pytest.approx(mono_90, abs=0.25)
+            rendered = disks.format_size_figures_table(figs)
+            assert "48 kHz mono" in rendered
+            assert "Ultrasonic" in rendered
+
+    def test_rpiboot_gadget_discovery_and_invocation(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        fake_bin = tmp_path / "prefix" / "bin" / "rpiboot"
+        fake_bin.parent.mkdir(parents=True)
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        gadget = tmp_path / "prefix" / "share" / "rpiboot" / disks.RPIBOOT_GADGET
+        gadget.mkdir(parents=True)
+
+        assert disks.find_rpiboot_gadget(fake_bin) == gadget
+
+        # Missing gadget raises RpibootError
+        missing_bin = tmp_path / "empty" / "bin" / "rpiboot"
+        missing_bin.parent.mkdir(parents=True)
+        missing_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        with pytest.raises(disks.RpibootError):
+            disks.find_rpiboot_gadget(missing_bin)
+
+        # Successful invocation passes exact sudo timeout rpiboot -d <gadget>
+        seen_cmds: list[list[str]] = []
+
+        def _ok_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        disks.boot_rpiboot_usb_disk_mode(
+            str(fake_bin), gadget, timeout_s=90, runner=_ok_runner
+        )
+        assert seen_cmds == [["sudo", "timeout", "90", str(fake_bin), "-d", str(gadget)]]
+
+        # Timeout (exit 124) raises clear RpibootError
+        def _timeout_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(cmd, 124, b"", b"")
+
+        with pytest.raises(disks.RpibootError, match="USB-C|did not finish"):
+            disks.boot_rpiboot_usb_disk_mode(
+                str(fake_bin), gadget, timeout_s=90, runner=_timeout_runner
+            )
+
+        # Non-zero exit raises RpibootError
+        def _fail_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(cmd, 2, b"", b"boom")
+
+        with pytest.raises(disks.RpibootError, match="exit code 2"):
+            disks.boot_rpiboot_usb_disk_mode(
+                str(fake_bin), gadget, timeout_s=90, runner=_fail_runner
+            )
