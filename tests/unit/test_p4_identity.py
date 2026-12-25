@@ -2343,3 +2343,84 @@ class TestAbp4bF2BoundedMemoryStationIdRead:
         assert err is None
         assert sid == committed_id
         assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db", "silvasonic.db-wal"]
+
+
+# ---------------------------------------------------------------------------
+# Review-1 F3 & F4: install on damaged vs mismatching DB + mismatch remedy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bF3F4InstallPreflightAndRemedy:
+    """Review-1 F3 & F4: install allows damaged DB with valid station-id; mismatch names remedy."""
+
+    def test_f3_install_current_release_allows_damaged_db_and_refuses_mismatch_with_remedy(
+        self, tmp_path: Path
+    ) -> None:
+        s2 = _load_stage2_helpers()
+        root, data_dir = s2._setup_station_root(tmp_path)
+        bin_dir, _log_file, _state_file = s2._install_fake_tools(tmp_path, root=root)
+        helper = TestR4NetworkHelperEnablementMove()
+        _pre_tb, _pre_id, p4_tb, _p4_id = helper._build_pre_p4_and_p4_tarballs(s2, tmp_path)
+
+        # 1. Install P4 so current release and valid station-id exist.
+        rc1, out1 = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc1 == 0, out1
+        sid_path = root / "etc" / "silvasonic" / "station-id"
+        file_id = sid_path.read_text(encoding="utf-8").strip()
+        db_path = data_dir / "database" / "silvasonic.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # (a1) Unreadable / non-SQLite database with valid station-id -> install still succeeds.
+        db_path.write_bytes(b"definitely not a sqlite database\n")
+        rc_corrupt, out_corrupt = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_corrupt == 0, out_corrupt
+
+        # (a2) Non-UUID settings.station.id with valid station-id -> install still succeeds.
+        db_path.unlink()
+        _seed_station_db(db_path, "not-a-valid-uuid")
+        rc_bad_uuid, out_bad_uuid = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_bad_uuid == 0, out_bad_uuid
+
+        # (b) Real UUID mismatch -> install refuses in preflight (exit 3) naming both IDs & remedy.
+        other_id = (
+            "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+            if file_id != "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+            else "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        )
+        db_path.unlink()
+        _seed_station_db(db_path, other_id)
+        rc_mis, out_mis = s2._run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(p4_tb)]
+        )
+        assert rc_mis == 3, out_mis
+        err = out_mis.get("error", "")
+        assert file_id in err and other_id in err, out_mis
+        err_lower = err.lower()
+        assert "fleet" in err_lower and "database" in err_lower, out_mis
+        assert "medium" in err_lower or "replace" in err_lower, out_mis
+
+    def test_f4_init_identity_mismatch_message_names_fleet_source_and_remedy(
+        self, tmp_path: Path
+    ) -> None:
+        id_file = "01941234-abcd-7ef0-8000-bbbbbbbbbbbb"
+        id_db = "01941234-abcd-7ef0-8000-aaaaaaaaaaaa"
+        root = tmp_path / "root-f4"
+        sid_path = root / "etc" / "silvasonic" / "station-id"
+        sid_path.parent.mkdir(parents=True)
+        sid_path.write_text(f"{id_file}\n", encoding="utf-8")
+        _seed_station_db(root / "var" / "lib" / "silvasonic" / "database" / "silvasonic.db", id_db)
+
+        rc, doc, _, _ = _run_cli(["--root", str(root), "init-identity"])
+        assert rc == 3, doc
+        err = doc.get("error", "")
+        assert id_file in err and id_db in err, doc
+        err_lower = err.lower()
+        assert "fleet" in err_lower and "database" in err_lower, doc
+        assert "medium" in err_lower and str(sid_path) in err, doc

@@ -3456,6 +3456,7 @@ class TestAbp4bR3StationIdAcceptanceCheck:
             assert chk["database_station_id"] == id_db
             issues_text = " ".join(chk["issues"])
             assert id_file in issues_text and id_db in issues_text, chk
+            assert "fleet" in issues_text.lower() and "medium" in issues_text.lower(), chk
             assert sorted(p.name for p in db_dir.iterdir()) == ["silvasonic.db"]
         finally:
             st.close()
