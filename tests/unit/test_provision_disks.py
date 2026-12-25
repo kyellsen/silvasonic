@@ -279,13 +279,11 @@ class TestDiskSafetyRefusalsN5:
             before = _disk_digest(img)
             disk = _make_disk_info(img, children=(child,))
             with pytest.raises(disks.DiskRefusalError) as exc_info:
-                disks.validate_target_disk(
-                    disk, [disk], _allow_sparse_file_for_tests=True
-                )
+                disks.validate_target_disk(disk, [disk], _allow_sparse_file_for_tests=True)
             assert exc_info.value.rule == disks.RULE_SYSTEM_DISK
             assert _disk_digest(img) == before
 
-            # N5 proof: skipping this single check (+ mounted when system_mount) lets validation pass
+            # N5 proof: skipping this single check (+ mounted for system_mount) lets validation pass
             skip = (
                 frozenset({disks.RULE_SYSTEM_DISK, disks.RULE_MOUNTED})
                 if case_name == "system_mount"
@@ -577,16 +575,14 @@ class TestSizeFiguresAndRpiboot:
             seen_cmds.append(list(cmd))
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-        disks.boot_rpiboot_usb_disk_mode(
-            str(fake_bin), gadget, timeout_s=90, runner=_ok_runner
-        )
+        disks.boot_rpiboot_usb_disk_mode(str(fake_bin), gadget, timeout_s=90, runner=_ok_runner)
         assert seen_cmds == [["sudo", "timeout", "90", str(fake_bin), "-d", str(gadget)]]
 
         # Timeout (exit 124) raises clear RpibootError
         def _timeout_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             return subprocess.CompletedProcess(cmd, 124, b"", b"")
 
-        with pytest.raises(disks.RpibootError, match="USB-C|did not finish"):
+        with pytest.raises(disks.RpibootError, match=r"USB-C|did not finish"):
             disks.boot_rpiboot_usb_disk_mode(
                 str(fake_bin), gadget, timeout_s=90, runner=_timeout_runner
             )
