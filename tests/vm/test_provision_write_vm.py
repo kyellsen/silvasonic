@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from silvasonic.test_utils.station_box.bundle import create_standin_models_cache
 from silvasonic.test_utils.station_vm import (
     PreparedSlotRehearsal,
     SlotRehearsalVm,
@@ -128,12 +129,16 @@ else:
             _allow_sparse_file_for_tests=True,
         )
 
+    # The rehearsal releases pin stand-in models whose URLs answer nowhere.
+    _models, model_cache = create_standin_models_cache(tmp_path / "model-source-cache")
+
     # 3. Write and verify the blank sparse disk via the real provisioning writer.
     result = writer.write_station(
         batch_file,
         device=disk_path,
         keyring_path=slot_rehearsal.signing_cert,
         cache_dir=tmp_path / "cache",
+        model_cache=model_cache,
         secret_command=[str(secret_helper)],
         facts_reader=lambda: [disk],
         confirm_fn=lambda _prompt: "y",

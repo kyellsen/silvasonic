@@ -42,6 +42,9 @@ CONTRACT_VERSION = 1
 #: Default target platform identifier (ADR-0044 §5.4).
 DEFAULT_PLATFORM = "rpi5-arm64"
 
+#: Manifest of the release inside the root image; it names the pinned models.
+RELEASE_MANIFEST_PATH = "/opt/silvasonic/current/manifest.json"
+
 _CHUNK_BYTES = 1024 * 1024
 
 _SEMVER_NUMERIC = r"(?:0|[1-9][0-9]*)"
@@ -96,6 +99,40 @@ def _load_models(models_path: Path | None) -> list[dict[str, Any]]:
         raw = json.loads(models_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SlotBundleBuildError(f"cannot read models JSON {models_path}: {exc}") from exc
+    return _validate_models(raw)
+
+
+def _read_root_image_models(root_image: Path) -> list[dict[str, Any]]:
+    """Read the model references of the release that ``root_image`` holds.
+
+    A bundle that names other models than its release is refused when a station disk is
+    written, and lets an installed station switch to a slot whose models are missing.
+    """
+    debugfs = shutil.which("debugfs", path=f"{os.environ.get('PATH', '')}:/usr/sbin:/sbin")
+    if debugfs is None:
+        raise SlotBundleBuildError("debugfs (e2fsprogs) is required to read the root image")
+    proc = subprocess.run(
+        [debugfs, "-R", f"cat {RELEASE_MANIFEST_PATH}", str(root_image)],
+        capture_output=True,
+        check=False,
+    )
+    # debugfs exits 0 on a missing file and prints nothing to stdout.
+    if proc.returncode != 0 or not proc.stdout:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise SlotBundleBuildError(f"cannot read {RELEASE_MANIFEST_PATH} in {root_image}: {detail}")
+    try:
+        doc = json.loads(proc.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SlotBundleBuildError(
+            f"invalid {RELEASE_MANIFEST_PATH} in {root_image}: {exc}"
+        ) from exc
+    if not isinstance(doc, dict) or "models" not in doc:
+        raise SlotBundleBuildError(f"{RELEASE_MANIFEST_PATH} in {root_image} has no models list")
+    return _validate_models(doc["models"])
+
+
+def _validate_models(raw: object) -> list[dict[str, Any]]:
+    """Validate model references and keep the fields the slot-bundle contract has."""
     if not isinstance(raw, list):
         raise SlotBundleBuildError("models JSON must be a list of model objects")
 
@@ -248,6 +285,7 @@ def build_slot_bundle(
     cert_path: Path,
     output_path: Path,
     models_path: Path | None = None,
+    models_from_root_image: bool = False,
     certfile_path: Path | None = None,
     built_at: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -261,7 +299,9 @@ def build_slot_bundle(
 
     boot_size, boot_sha256 = _validate_regular_nonempty_file(boot_image, "boot image")
     root_size, root_sha256 = _validate_regular_nonempty_file(root_image, "root image")
-    models = _load_models(models_path)
+    models = (
+        _read_root_image_models(root_image) if models_from_root_image else _load_models(models_path)
+    )
 
     ts = built_at.astimezone(dt.UTC) if built_at is not None else dt.datetime.now(dt.UTC)
     built_at_iso = ts.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -343,7 +383,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--models-json",
         type=Path,
         default=None,
-        help="Optional path to JSON list of pinned model references",
+        help="JSON list of pinned model references, for a root image that holds no release "
+        "(default: read from the release in the root image)",
     )
     parser.add_argument("--key", type=Path, required=True, help="Path to PEM signing private key")
     parser.add_argument(
@@ -374,6 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cert_path=args.cert,
             output_path=args.output,
             models_path=args.models_json,
+            models_from_root_image=args.models_json is None,
             certfile_path=args.certfile,
         )
     except SlotBundleBuildError as exc:
