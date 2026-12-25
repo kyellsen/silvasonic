@@ -319,3 +319,21 @@ class TestNoStatusWordLiteralsInServices:
         from silvasonic.core.schemas.status import HealthComponent
 
         assert all(isinstance(key, HealthComponent) for key in station_status.PROCESSOR_PARTS)
+
+    def test_guard_catches_all_seeded_bypass_patterns(self) -> None:
+        """L2: AST guard catches every literal read/write shape, not only three call names."""
+        seeded_cases = {
+            "parts_get": 'x = parts.get("upload_worker")\n',
+            "components_subscript": 'x = beat.health.components["indexer"]\n',
+            "details_compare": 'ok = details == "state: disabled"\n',
+            "state_compare": 'ok = state == "idle"\n',
+            "meta_analysis_subscript": 'n = meta["analysis"]["total_analyzed"]\n',
+            "set_activity_literal": 'hb.set_activity("idle")\n',
+            "report_helper_literal": 'self._report(True, "polling")\n',
+            "other_fn_analysis_dict": (
+                'def build_payload():\n    return {"analysis": {"total_analyzed": 1}}\n'
+            ),
+        }
+        for label, snippet in seeded_cases.items():
+            hits = find_status_word_literal_violations(Path("services/example/src/mod.py"), snippet)
+            assert hits, f"Guard failed to catch seeded bypass {label!r}: {snippet.strip()}"
