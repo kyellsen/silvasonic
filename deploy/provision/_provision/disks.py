@@ -198,6 +198,7 @@ class ExistingStationProbe:
     recording_samples: tuple[str, ...] = ()
     probe_error: str | None = None
     unreadable_io_error: bool = False
+    permission_denied: bool = False
 
 
 @dataclass(frozen=True)
@@ -628,10 +629,10 @@ def probe_existing_station_data(
         return ExistingStationProbe(
             has_six_labels=False,
             unreadable_io_error=True,
+            permission_denied=True,
             probe_error=(
                 f"cannot read {disk_path} to check for existing station data "
-                f"({exc.strerror or 'permission denied'}; operator must be able to read the "
-                "target block device, e.g. via the 'disk' group or udev ACL)"
+                f"({exc.strerror or 'permission denied'})"
             ),
         )
     except OSError as exc:
@@ -857,6 +858,7 @@ def check_no_existing_station_data(
     allow_resume_station_id: str | None = None,
     probe_fn: Callable[[Path], ExistingStationProbe] | None = None,
     redactor: SecretRedactor | None = None,
+    defer_permission_error: bool = False,
 ) -> ExistingStationProbe:
     """Refuse an existing Silvasonic station medium with ``station-id`` or recordings."""
     try:
@@ -865,13 +867,29 @@ def check_no_existing_station_data(
             if probe_fn is not None
             else probe_existing_station_data(Path(disk.real_path), redactor=redactor)
         )
+    except PermissionError as exc:
+        if not defer_permission_error:
+            raise DiskRefusalError(
+                RULE_STATION_DATA,
+                f"cannot read {disk.path} to check for existing station data: "
+                f"{exc.strerror or 'permission denied'}",
+            ) from exc
+        probe = ExistingStationProbe(
+            has_six_labels=False,
+            unreadable_io_error=True,
+            permission_denied=True,
+            probe_error=(
+                f"cannot read {disk.path} to check for existing station data "
+                f"({exc.strerror or 'permission denied'})"
+            ),
+        )
     except OSError as exc:
         raise DiskRefusalError(
             RULE_STATION_DATA,
             f"cannot read {disk.path} to check for existing station data: {exc.strerror or exc}",
         ) from exc
 
-    if probe.unreadable_io_error:
+    if probe.unreadable_io_error and not (defer_permission_error and probe.permission_denied):
         raise DiskRefusalError(
             RULE_STATION_DATA,
             probe.probe_error or f"cannot read {disk.path} to inspect for existing station data",
@@ -886,6 +904,9 @@ def check_no_existing_station_data(
             RULE_STATION_DATA,
             f"--wipe on {disk.path} requires typing the disk serial to confirm",
         )
+
+    if probe.unreadable_io_error and defer_permission_error and probe.permission_denied:
+        return probe
 
     if not probe.has_six_labels:
         return probe
@@ -936,6 +957,7 @@ def validate_target_disk(
     confirmed_wipe_serial: str | None = None,
     allow_resume_station_id: str | None = None,
     allow_desktop_mounts_to_unmount: bool = False,
+    defer_permission_error: bool = False,
     probe_fn: Callable[[Path], ExistingStationProbe] | None = None,
     redactor: SecretRedactor | None = None,
     _allow_sparse_file_for_tests: bool = False,
@@ -975,6 +997,7 @@ def validate_target_disk(
             allow_resume_station_id=allow_resume_station_id,
             probe_fn=probe_fn,
             redactor=redactor,
+            defer_permission_error=defer_permission_error,
         )
     return layout
 

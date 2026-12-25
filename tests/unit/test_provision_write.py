@@ -974,17 +974,12 @@ class TestFleetOfflineAndConflictR7AndParallelR8AndRpibootR9:
         disk_path.unlink(missing_ok=True)
 
     def test_m2_unreadable_station_device_refused_before_confirm_register_and_token(
-        self, tmp_path: Path, real_fleet_client: TestClient
+        self, tmp_path: Path, real_fleet_client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """M2: unreadable target refuses BEFORE confirmation, fleet registration, or ledger."""
-        import stat
-
+        """M2: I/O error refuses before prompt/fleet/ledger; child fails closed on EACCES too."""
         from _provision import disks, ledger, writer, writer_child
 
         from tests.unit.test_provision_disks import _create_station_gpt_disk
-
-        if os.geteuid() == 0:
-            pytest.skip("requires unprivileged user")
 
         built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
             tmp_path, station_names=("Station One",)
@@ -995,36 +990,67 @@ class TestFleetOfflineAndConflictR7AndParallelR8AndRpibootR9:
             recording_file=("silvasonic/recorder/mic0/seg.flac", b"fLaC"),
         )
         disk = _disk_info_for_sparse(disk_path)
-        disk_path.chmod(0)
         asked: list[str] = []
 
-        def _root_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
-            disk_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
-            plan = writer_child.load_write_plan(plan_path)
-            return writer_child.execute_write_plan(
-                plan, facts_reader=lambda: [disk], _allow_sparse_file_for_tests=True
+        def _io_error_probe(_p: Path, **_kw: Any) -> disks.ExistingStationProbe:
+            return disks.ExistingStationProbe(
+                has_six_labels=False,
+                unreadable_io_error=True,
+                permission_denied=False,
+                probe_error=f"cannot read {disk_path} (Input/output error)",
             )
 
         try:
-            with pytest.raises(disks.DiskRefusalError) as exc:
-                writer.write_station(
-                    batch_file,
-                    device=disk_path,
-                    keyring_path=built.keyring_path,
-                    cache_dir=cache_dir,
-                    secret_command=[str(secret_helper)],
-                    fleet_admin_url="http://fleet-admin.example.invalid",
-                    fleet_transport=_asgi_transport(real_fleet_client),
-                    facts_reader=lambda: [disk],
-                    confirm_fn=lambda p: (asked.append(p), "y")[1],
-                    child_runner=_root_child,
-                    _allow_sparse_file_for_tests=True,
-                )
+            with monkeypatch.context() as mp:
+                mp.setattr(disks, "probe_existing_station_data", _io_error_probe)
+                with pytest.raises(disks.DiskRefusalError) as exc:
+                    writer.write_station(
+                        batch_file,
+                        device=disk_path,
+                        keyring_path=built.keyring_path,
+                        cache_dir=cache_dir,
+                        secret_command=[str(secret_helper)],
+                        fleet_admin_url="http://fleet-admin.example.invalid",
+                        fleet_transport=_asgi_transport(real_fleet_client),
+                        facts_reader=lambda: [disk],
+                        confirm_fn=lambda p: (asked.append(p), "y")[1],
+                        _allow_sparse_file_for_tests=True,
+                    )
             assert exc.value.rule == disks.RULE_STATION_DATA
             assert asked == []
             lp = ledger.ledger_path_for_batch(batch_file)
             assert not lp.exists() or ledger.read_ledger(lp) == []
             assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+
+            # Root child (defer_permission_error=False) fails closed on PermissionError too.
+            if os.geteuid() != 0:
+                disk_path.chmod(0)
+                plan = writer_child.WritePlan(
+                    device_path=str(disk_path),
+                    expected_real_path=str(disk_path.resolve()),
+                    expected_model=disk.model,
+                    expected_serial=disk.serial,
+                    expected_size_bytes=disk.size_bytes,
+                    expected_st_rdev=disk.st_rdev,
+                    expected_st_ino=disk.st_ino,
+                    boot_img_path=str(tmp_path / "boot.img"),
+                    boot_size_bytes=4096,
+                    boot_sha256="0" * 64,
+                    root_img_path=str(tmp_path / "root.img"),
+                    root_size_bytes=4096,
+                    root_sha256="0" * 64,
+                    bootsel_dir=str(tmp_path),
+                    data_dir=str(tmp_path),
+                    data_manifest=(),
+                    readback_files=(),
+                )
+                with pytest.raises(disks.DiskRefusalError) as exc_child:
+                    writer_child.execute_write_plan(
+                        plan,
+                        facts_reader=lambda: [disk],
+                        _allow_sparse_file_for_tests=True,
+                    )
+                assert exc_child.value.rule == disks.RULE_STATION_DATA
         finally:
             disk_path.chmod(0o600)
             disk_path.unlink(missing_ok=True)

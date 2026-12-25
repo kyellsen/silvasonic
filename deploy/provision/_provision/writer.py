@@ -264,6 +264,7 @@ def _build_confirmation_prompt(
     needs_serial_override: bool,
     needs_size_model_override: bool,
     needs_wipe_serial: bool,
+    station_probe_deferred: bool = False,
 ) -> str:
     lines = [
         f"Target disk: {disk.describe()}",
@@ -273,6 +274,12 @@ def _build_confirmation_prompt(
     ]
     if figures is not None:
         lines.append(disks.format_size_figures_table(figures))
+    if station_probe_deferred:
+        lines.append(
+            f"Note: cannot inspect {disk.path} for existing station data as operator "
+            "(permission denied); the root writer child will inspect it before writing "
+            "and refuse any existing station medium unless --wipe and its serial are given."
+        )
 
     if needs_size_model_override:
         expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
@@ -416,12 +423,24 @@ def write_station(
         if needs_wipe_serial and disk.serial.strip():
             pre_skip.add(disks.RULE_STATION_DATA)
 
+        pre_probe: disks.ExistingStationProbe | None = None
+        station_probe_deferred = False
+        if disks.RULE_STATION_DATA not in _skip_checks_for_tests:
+            pre_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
+            station_probe_deferred = bool(pre_probe.permission_denied)
+
+        def _pre_probe_fn(_p: Path) -> disks.ExistingStationProbe:
+            assert pre_probe is not None
+            return pre_probe
+
         disks.validate_target_disk(
             disk,
             all_disks,
             explicit_device=explicit_device,
             allow_resume_station_id=allow_resume_id,
             allow_desktop_mounts_to_unmount=True,
+            defer_permission_error=True,
+            probe_fn=_pre_probe_fn if pre_probe is not None else None,
             redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             _skip_checks_for_tests=frozenset(pre_skip),
@@ -443,6 +462,7 @@ def write_station(
             needs_serial_override=needs_fixed_serial,
             needs_size_model_override=needs_size_model,
             needs_wipe_serial=needs_wipe_serial,
+            station_probe_deferred=station_probe_deferred,
         )
         answer = ask(prompt).strip()
 
@@ -476,6 +496,8 @@ def write_station(
             confirmed_wipe_serial=confirmed_wipe_serial,
             allow_resume_station_id=allow_resume_id,
             allow_desktop_mounts_to_unmount=True,
+            defer_permission_error=True,
+            probe_fn=_pre_probe_fn if pre_probe is not None else None,
             redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             _skip_checks_for_tests=_skip_checks_for_tests,
@@ -498,6 +520,7 @@ def write_station(
         token_id: str | None = None
         token_prefix: str | None = None
         token_status: str | None = None
+        active_fleet_client: fleet_client.FleetAdminClient | None = None
 
         if spec.fleet_url is not None:
             resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
@@ -513,6 +536,7 @@ def write_station(
                     redactor=redactor,
                     transport=fleet_transport,
                 )
+                active_fleet_client = client
                 try:
                     client.register_station(
                         reservation.station_id,
@@ -621,7 +645,15 @@ def write_station(
             save_write_plan(plan, plan_path)
 
             runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
-            write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+            try:
+                write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+            except disks.DiskRefusalError:
+                # Child refused before writing a byte (e.g. deferred station probe on a
+                # stock 0660 block device); revoke any freshly minted token right away.
+                if token_id is not None and active_fleet_client is not None:
+                    with contextlib.suppress(Exception):
+                        active_fleet_client.revoke_token(token_id)
+                raise
 
             # Step 7 (ledger): durably append `written` and clear active claim.
             medium_done = ledger.MediumRecord(
