@@ -570,6 +570,48 @@ class TestSlotStatusLifecycle:
             "accepted": True,
         }
 
+    @pytest.mark.parametrize("op", ["guard", "first_boot"])
+    def test_garbage_confirm_marker_never_fails_guard_or_first_boot(
+        self, tmp_path: Path, op: str
+    ) -> None:
+        """F2: non-UTF-8 /run/silvasonic-slot/confirmed must never fail guard or first_boot."""
+        switcher, _, status_path, _ = _make_switcher(
+            tmp_path, booted_slot="b", is_trial=True, with_mark=False
+        )
+        marker = status_path.parent / "confirmed"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_bytes(b"\xff\xfe\xfd")
+
+        if op == "guard":
+            res = switcher.guard()
+            assert res["booted_slot"] == "b"
+        else:
+            res = switcher.first_boot()
+            assert res["result"] == "not_a_plain_boot"
+
+        assert json.loads(status_path.read_text(encoding="utf-8")) == {
+            "schema_version": 1,
+            "slot": "b",
+            "accepted": False,
+        }
+
+    def test_error_computing_accepted_is_caught_inside_status_writer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """F2: any exception while computing accepted is logged and never fails guard."""
+        notices: list[str] = []
+        switcher, _, _, _ = _make_switcher(
+            tmp_path, booted_slot="a", is_trial=False, notices=notices
+        )
+        monkeypatch.setattr(
+            switcher,
+            "_compute_slot_accepted",
+            lambda _booted: (_ for _ in ()).throw(RuntimeError("probe boom")),
+        )
+        res = switcher.guard()
+        assert res["action"] == "steady"
+        assert any("status.json" in msg for msg in notices)
+
 
 @pytest.mark.unit
 class TestSystemdUnitsReadVisibility:
