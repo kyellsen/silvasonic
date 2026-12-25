@@ -4578,3 +4578,199 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert items_after[0]["id"] == r2.token_id
         assert items_after[0]["id"] != stray_token_id
         p2.unlink(missing_ok=True)
+
+    def test_r4_every_readback_flushes_and_drops_page_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R4 (L1): fsync + POSIX_FADV_DONTNEED run over every partition and both GPT areas."""
+        from _provision import writer, writer_child
+        from silvasonic_layout import table
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("Cache Drop",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+
+        events: list[tuple[Any, ...]] = []
+        orig_fsync = os.fsync
+        orig_fadvise = os.posix_fadvise
+        orig_run_tool = writer_child._run_tool
+        orig_parse_gpt = table.parse_gpt
+
+        def _spy_fsync(fd: int) -> None:
+            events.append(("fsync", fd))
+            orig_fsync(fd)
+
+        def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+            events.append(("fadvise", fd, offset, length, advice))
+            orig_fadvise(fd, offset, length, advice)
+
+        def _spy_run_tool(cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            tool = Path(cmd[0]).name if cmd else ""
+            if tool == "mtype":
+                events.append(("readback_bootsel",))
+            elif tool == "e2fsck":
+                events.append(("readback_data_fsck",))
+            elif tool == "debugfs" and "-R" in cmd and "cat" in str(cmd):
+                if "/etc/machine-id" in str(cmd):
+                    events.append(("readback_machine_id", str(cmd[-1])))
+            return orig_run_tool(cmd, **kwargs)
+
+        def _spy_parse_gpt(target: Path, **kwargs: Any) -> Any:
+            events.append(("readback_gpt", str(target)))
+            return orig_parse_gpt(target, **kwargs)
+
+        monkeypatch.setattr(os, "fsync", _spy_fsync)
+        monkeypatch.setattr(os, "posix_fadvise", _spy_fadvise)
+        monkeypatch.setattr(writer_child, "_run_tool", _spy_run_tool)
+        monkeypatch.setattr(table, "parse_gpt", _spy_parse_gpt)
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        writer.write_station(
+            batch,
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            _allow_sparse_file_for_tests=True,
+        )
+
+        # Collect every (index, offset, length) fadvise that was immediately preceded by fsync
+        # on the same fd and used POSIX_FADV_DONTNEED.
+        drops: list[tuple[int, int, int]] = []
+        for idx, ev in enumerate(events):
+            if ev[0] == "fadvise":
+                _, fd, off, length, advice = ev
+                assert advice == os.POSIX_FADV_DONTNEED
+                assert idx > 0 and events[idx - 1] == ("fsync", fd), (
+                    f"fadvise at ({off}, {length}) was not preceded by os.fsync"
+                )
+                drops.append((idx, off, length))
+
+        parsed = orig_parse_gpt(p)
+        by_label = {part.label: part for part in parsed.partitions}
+
+        # 1. bootsel drop must happen BEFORE mtype read-back.
+        bootsel = by_label["bootsel"]
+        b_off = bootsel.start_lba * 512
+        b_size = bootsel.size_sectors * 512
+        mtype_idx = next(i for i, e in enumerate(events) if e[0] == "readback_bootsel")
+        assert any(
+            i < mtype_idx and off == b_off and length >= b_size for i, off, length in drops
+        ), "missing fsync+DONTNEED drop for bootsel before mtype"
+
+        # 2. All 4 slot partitions dropped for step 3 AND again after data creation.
+        for label in ("boot-a", "boot-b"):
+            part = by_label[label]
+            p_off = part.start_lba * 512
+            matching = [d_ev for d_ev in drops if d_ev[1] == p_off and d_ev[2] > 0]
+            assert len(matching) >= 2, f"expected >=2 drops for {label}, got {matching}"
+
+        # 3. root-a and root-b: step 3 image read-back + step 4 machine-id read-back (before
+        #    debugfs cat /etc/machine-id) + step 4 post-mid hash + step 5 re-hash.
+        mid_indices = [i for i, e in enumerate(events) if e[0] == "readback_machine_id"]
+        assert len(mid_indices) == 2
+        for root_label, mid_idx in zip(("root-a", "root-b"), mid_indices, strict=True):
+            part = by_label[root_label]
+            r_off = part.start_lba * 512
+            r_size = part.size_sectors * 512
+            assert any(
+                i < mid_idx and off == r_off and length >= r_size for i, off, length in drops
+            ), f"missing full-partition fsync+DONTNEED drop for {root_label} before machine-id cat"
+            matching = [d_ev for d_ev in drops if d_ev[1] == r_off and d_ev[2] > 0]
+            assert len(matching) >= 4, f"expected >=4 drops for {root_label}, got {matching}"
+
+        # 4. data partition dropped BEFORE e2fsck -fn / debugfs read-back.
+        data_p = by_label["data"]
+        d_off = data_p.start_lba * 512
+        d_size = data_p.size_sectors * 512
+        fsck_idx = next(i for i, e in enumerate(events) if e[0] == "readback_data_fsck")
+        assert any(
+            i < fsck_idx and off == d_off and length >= d_size for i, off, length in drops
+        ), "missing fsync+DONTNEED drop for data before e2fsck/debugfs read-back"
+
+        # 5. Both GPT table areas (primary at LBA 0 and backup at end of disk) dropped BEFORE
+        #    table.parse_gpt read-back.
+        ent_sectors = table.entry_array_sectors(512)
+        primary_size = (2 + ent_sectors) * 512
+        total_sectors = p.stat().st_size // 512
+        backup_off = ((total_sectors - 1) - ent_sectors) * 512
+        backup_size = (ent_sectors + 1) * 512
+        gpt_idx = max(i for i, e in enumerate(events) if e[0] == "readback_gpt")
+        assert any(
+            i < gpt_idx and off == 0 and length >= primary_size for i, off, length in drops
+        ), "missing fsync+DONTNEED drop for primary GPT area before parse_gpt"
+        assert any(
+            i < gpt_idx and off == backup_off and length >= backup_size
+            for i, off, length in drops
+        ), "missing fsync+DONTNEED drop for backup GPT area before parse_gpt"
+        p.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize(
+        "corrupt_path",
+        ["/host/ssh/ssh_host_ed25519_key", "/host/ssh/authorized_keys/station"],
+    )
+    def test_r4_ssh_host_keys_and_authorized_keys_in_content_readback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt_path: str
+    ) -> None:
+        """R4 (L1): SSH host keys and authorized_keys are in readback_files and mismatch fails."""
+        from _provision import writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path, station_names=("SSH Readback",), with_fleet=False
+        )
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+        seen_plans: list[writer_child.WritePlan] = []
+        orig_cat = writer_child._debugfs_cat_bytes
+
+        def _corrupt_cat(ext4_target: str, inner_path: str, **kwargs: Any) -> bytes:
+            data = orig_cat(ext4_target, inner_path, **kwargs)
+            if inner_path == corrupt_path:
+                return data + b"CORRUPTED"
+            return data
+
+        monkeypatch.setattr(writer_child, "_debugfs_cat_bytes", _corrupt_cat)
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            seen_plans.append(plan)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [d], _allow_sparse_file_for_tests=True
+            )
+
+        with pytest.raises(writer_child.ReadbackError, match=corrupt_path.lstrip("/")):
+            writer.write_station(
+                batch,
+                device=p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=lambda: [d],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert len(seen_plans) == 1
+        rb = set(seen_plans[0].readback_files)
+        for expected_rel in (
+            "host/ssh/ssh_host_ed25519_key",
+            "host/ssh/ssh_host_ed25519_key.pub",
+            "host/ssh/ssh_host_ecdsa_key",
+            "host/ssh/ssh_host_ecdsa_key.pub",
+            "host/ssh/ssh_host_rsa_key",
+            "host/ssh/ssh_host_rsa_key.pub",
+            "host/ssh/authorized_keys/station",
+        ):
+            assert expected_rel in rb, f"missing {expected_rel} in readback_files"
+        p.unlink(missing_ok=True)
