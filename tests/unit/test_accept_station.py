@@ -916,21 +916,6 @@ class _FakeStage2Station:
         os.utime(path, (now, now))
         return path
 
-    def refresh_service_statuses(self, *, age_s: float = 1.0) -> None:
-        """Refresh existing status.json timestamps to simulate live heartbeats.
-
-        Multi-invocation unit tests under heavy parallel load can spend more
-        than ``3 * interval_s`` (30 s) across sequential ``run_cli`` calls.
-        Calling this between invocations keeps the fake station's heartbeats
-        fresh without weakening ``accept_station.py``'s staleness check.
-        """
-        now = time.time() - age_s
-        for path in sorted(self.runtime_dir.glob("*/status.json")):
-            doc = json.loads(path.read_text(encoding="utf-8"))
-            doc["timestamp"] = round(now, 3)
-            path.write_text(json.dumps(doc), encoding="utf-8")
-            os.utime(path, (now, now))
-
     def save_systemctl_state(self) -> None:
         self.systemctl_state_path.write_text(
             json.dumps(self.systemctl_state, indent=2), encoding="utf-8"
@@ -1703,7 +1688,6 @@ class TestReadOnlyAndSecretFreeR3:
             )
             station.gateway_env_path.chmod(0o644)
             station.gateway_state.root_status = 200
-            station.refresh_service_statuses()
             res_fail = station.run_cli()
             assert res_fail.returncode == 1
             for m in markers:
@@ -1719,7 +1703,6 @@ class TestReadOnlyAndSecretFreeR3:
                 )
 
             monkeypatch.setattr(mod, "_check_gateway", _boom)
-            station.refresh_service_statuses()
             res_exc = station.run_inprocess(monkeypatch, mod)
             assert res_exc.returncode == 1
             assert res_exc.data["ok"] is False
@@ -2039,15 +2022,13 @@ class TestReview1Findings:
                 return st
 
             monkeypatch.setattr(os, "lstat", _fake_lstat)
-            station.refresh_service_statuses()
-            before_root = _hash_tree(station.root)
             res_root = station.run_inprocess(
                 monkeypatch, mod, station.default_argv(extra=["--skip-recorder"])
             )
             assert res_root.returncode == 0, f"stdout={res_root.stdout}\nstderr={res_root.stderr}"
             assert res_root.check("database")["user_version"] == 5
             assert not shm_path.exists()
-            assert _hash_tree(station.root) == before_root
+            assert _hash_tree(station.root) == before
         finally:
             station.close()
 
@@ -2259,7 +2240,6 @@ class TestReview1Findings:
             # to SQLite), fails indexed cleanly, and creates zero -wal/-shm sidecars.
             dead_api_url = station.api_server.url
             station.api_server.close()
-            station.refresh_service_statuses()
             before_down = _hash_tree(station.root)
             res_down = station.run_cli(
                 [
@@ -2502,7 +2482,6 @@ class TestS11cAcceptReviewFixes:
             #    once the manifest head matches 6, acceptance passes cleanly without sidecars.
             before_post = sorted(p.name for p in db_dir.iterdir())
             assert before_post == ["silvasonic.db"]
-            station.refresh_service_statuses()
             res_mismatch = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_mismatch, "database")
             assert res_mismatch.check("database")["user_version"] == 6
@@ -2513,7 +2492,6 @@ class TestS11cAcceptReviewFixes:
             mf["min_schema_version"] = 6
             mf_path.write_text(json.dumps(mf, indent=2), encoding="utf-8")
 
-            station.refresh_service_statuses()
             res_post = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
             after_post = sorted(p.name for p in db_dir.iterdir())
             assert res_post.returncode == 0, res_post.stdout
@@ -2998,7 +2976,6 @@ class TestAdr0056P2AcceptStation:
                 + "\n",
                 encoding="utf-8",
             )
-            station.refresh_service_statuses()
             res_old_boot = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
         finally:
             station.close()
@@ -3020,7 +2997,6 @@ class TestAdr0056P2AcceptStation:
 
             # Loose mode on /var/lib/silvasonic-install fails host_files only.
             state_dir.chmod(0o755)
-            station.refresh_service_statuses()
             res_mode = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_mode, "host_files")
             assert any(
@@ -3032,7 +3008,6 @@ class TestAdr0056P2AcceptStation:
             state_dir.chmod(0o700)
             stray = station.root / "opt" / "silvasonic" / "last-migration.json"
             stray.write_text("{}\n", encoding="utf-8")
-            station.refresh_service_statuses()
             res_stray = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_stray, "host_files")
             assert any(
@@ -3127,7 +3102,6 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
                 "active"
             )
             st.save_systemctl_state()
-            st.refresh_service_statuses()
             res_bad = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_bad, "units")
         finally:
@@ -3169,7 +3143,6 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
                 "inactive"
             )
             st.save_systemctl_state()
-            st.refresh_service_statuses()
             res_bad = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_bad, "units")
         finally:
@@ -3192,7 +3165,6 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
             # Stray file under /etc/silvasonic fails host_files only.
             stray = st.etc_dir / "stray-state.json"
             stray.write_text("{}\n", encoding="utf-8")
-            st.refresh_service_statuses()
             res_stray = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_stray, "host_files")
             extra_etc = res_stray.check("host_files")["etc_layout"]["extra_entries"]
@@ -3201,7 +3173,6 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
 
             # Invalid UUID in station-id fails host_files only.
             sid.write_text("not-a-uuid\n", encoding="utf-8")
-            st.refresh_service_statuses()
             res_bad_id = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_bad_id, "host_files")
         finally:
@@ -3291,7 +3262,6 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             self._set_worker_limits(
                 st, birdnet=(1024 * _MIB, 1152 * _MIB), bats=(448 * _MIB, 512 * _MIB)
             )
-            st.refresh_service_statuses()
             bad_b = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(bad_b, "resources")
 
@@ -3299,7 +3269,6 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             self._set_worker_limits(
                 st, birdnet=(448 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
             )
-            st.refresh_service_statuses()
             bad_t = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(bad_t, "resources")
         finally:
@@ -3323,7 +3292,6 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             self._set_worker_limits(
                 st, birdnet=(448 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
             )
-            st.refresh_service_statuses()
             _assert_only_check_failed(
                 st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
             )
@@ -3332,7 +3300,6 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             self._set_worker_limits(
                 st, birdnet=(1024 * _MIB, 1152 * _MIB), bats=(448 * _MIB, 512 * _MIB)
             )
-            st.refresh_service_statuses()
             _assert_only_check_failed(
                 st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
             )
@@ -3341,7 +3308,6 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             self._set_worker_limits(
                 st, birdnet=(1024 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
             )
-            st.refresh_service_statuses()
             _assert_only_check_failed(
                 st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
             )
@@ -3350,7 +3316,6 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             self._set_worker_limits(
                 st, birdnet=(1024 * _MIB, "infinity"), bats=(512 * _MIB, 640 * _MIB)
             )
-            st.refresh_service_statuses()
             _assert_only_check_failed(
                 st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
             )
@@ -3375,14 +3340,12 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             self._set_worker_limits(
                 st, birdnet=(1024 * _MIB, 1152 * _MIB), bats=(512 * _MIB, 640 * _MIB)
             )
-            st.refresh_service_statuses()
             _assert_only_check_failed(
                 st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
             )
 
             # Missing <root>/proc/meminfo fails resources only (never falls back to host).
             self._set_host_mem(st, None)
-            st.refresh_service_statuses()
             _assert_only_check_failed(
                 st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
             )
@@ -3442,7 +3405,6 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
                 "User": "root",
             }
             st.save_systemctl_state()
-            st.refresh_service_statuses()
             bad = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(bad, "units")
         finally:
@@ -3546,7 +3508,6 @@ class TestAbp4bR3StationIdAcceptanceCheck:
 
             sid_path.write_text(f"{id_db}\n", encoding="utf-8")
             sid_path.chmod(0o644)
-            st.refresh_service_statuses()
             res_ok = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             assert res_ok.returncode == 0, res_ok.stdout
             assert res_ok.check("station_id")["ok"] is True
@@ -3586,7 +3547,6 @@ class TestAbp4bR3StationIdAcceptanceCheck:
 
             sid_live.write_text(f"{id_db}\n", encoding="utf-8")
             sid_live.chmod(0o644)
-            st_live.refresh_service_statuses()
             res_lok = st_live.run_cli(st_live.default_argv(extra=["--skip-recorder"]))
             assert res_lok.returncode == 0, res_lok.stdout
             assert res_lok.check("station_id")["ok"] is True
