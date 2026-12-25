@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import structlog
 from fastapi import APIRouter, Depends, Request, Response
-from silvasonic.api.auth.deps import require_csrf
+from silvasonic.api.auth.deps import current_utc_time, require_csrf
 from silvasonic.api.auth.middleware import (
     client_ip_from_request,
     is_https_request,
@@ -34,7 +34,6 @@ from silvasonic.api.auth.throttle import (
 )
 from silvasonic.api.deps import Settings
 from silvasonic.api.routes.auth import (
-    current_utc_time,
     record_failed_auth_audit,
     request_id_from_request,
     session_to_schema,
