@@ -379,3 +379,60 @@ class TestFleetSchemas:
         for disallowed in ("prepared", "reporting", "active", ""):
             with pytest.raises(ValidationError):
                 fleet.StationLifecycleUpdate.model_validate({"lifecycle": disallowed})
+
+    def test_station_software_slot_travels_in_report_and_older_server_accepts_it(
+        self, documents: dict[str, dict[str, Any]], registry: Registry
+    ) -> None:
+        """R6: software.slot validates in StationReport and is ignored cleanly by base-era model."""
+        import copy
+        import uuid as _uuid
+
+        from pydantic import AwareDatetime
+
+        with_slot = copy.deepcopy(_example_report(documents))
+        with_slot["station"]["software"]["slot"] = {"booted": "b", "accepted": True}
+
+        # 1. Newer contract & model accept software.slot and preserve it.
+        assert list(_validator(registry, "StationReport").iter_errors(with_slot)) == []
+        parsed = fleet.StationReport.model_validate(with_slot)
+        assert parsed.station.software.slot == v1.StationSlot(booted="b", accepted=True)
+
+        # 2. Older station without software.slot still validates on newer model.
+        without_slot = copy.deepcopy(_example_report(documents))
+        without_slot["station"]["software"].pop("slot", None)
+        assert list(_validator(registry, "StationReport").iter_errors(without_slot)) == []
+        parsed_old = fleet.StationReport.model_validate(without_slot)
+        assert parsed_old.station.software.slot is None
+
+        # 3. Older server (base commit StationSoftware without `slot`) accepts reports with `slot`.
+        class BaseStationSoftware(BaseModel):
+            version: str
+            api_version: str
+
+        class BaseStation(BaseModel):
+            id: _uuid.UUID
+            name: str
+            location: v1.Location | None
+            timezone: str | None
+            language: str
+            software: BaseStationSoftware
+            hardware: v1.StationHardware
+            created_at: AwareDatetime
+
+        class BaseStationReport(BaseModel):
+            protocol_version: int = 1
+            id: _uuid.UUID
+            sent_at: AwareDatetime
+            station: BaseStation
+            status: v1.StationStatus | None
+            microphones: list[v1.Microphone] | None
+            storage: v1.Storage | None
+            detection_timeline: v1.DetectionTimeline | None
+            alerts: list[v1.Alert] | None = None
+            dropped_count: int
+
+        accepted = BaseStationReport.model_validate(with_slot)
+        assert accepted.station.software.version == with_slot["station"]["software"]["version"]
+        with_null_slot = copy.deepcopy(with_slot)
+        with_null_slot["station"]["software"]["slot"] = None
+        assert BaseStationReport.model_validate(with_null_slot).station.id == accepted.station.id

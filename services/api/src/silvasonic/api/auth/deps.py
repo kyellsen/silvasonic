@@ -172,6 +172,12 @@ async def _touch_session_opportunistically(
         logger.debug("auth.touch_session_skipped", error=type(exc).__name__)
 
 
+def current_utc_time(request: Request) -> datetime:
+    """Return the current UTC time, honoring an injected ``app.state.utc_clock`` in tests."""
+    clock: Callable[[], datetime] | None = getattr(request.app.state, "utc_clock", None)
+    return clock() if clock is not None else datetime.now(UTC)
+
+
 async def resolve_principal(request: Request) -> Principal:
     """Authenticate *request* without pinning a request-scoped database session (R2).
 
@@ -186,7 +192,7 @@ async def resolve_principal(request: Request) -> Principal:
         ``last_used_at`` write and before returning :class:`Principal`.
     """
     sessions: async_sessionmaker[AsyncSession] = request.app.state.sessions
-    now = datetime.now(UTC)
+    now = current_utc_time(request)
 
     bearer_token = extract_bearer_token(request)
     if bearer_token is not None:

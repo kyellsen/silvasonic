@@ -3,6 +3,8 @@
 > **Status:** Proposed • **Date:** 2026-12-09 (three-role baseline `viewer` / `operator` / `admin` confirmed by Kyell on 2026-12-09; full ADR to be accepted before exposing a public fleet VM in Fleet Stage 2)
 > **Related:** [ADR-0034](0034-authentication-and-authorization.md), [ADR-0035](0035-https-and-certificates.md), [ADR-0044](0044-rollout-and-updates.md), [ADR-0047](0047-fleet-stage-1-status-reports.md), [Fleet Server Deployment](../deployment/fleet_server.md)
 
+*Note 2026-12-25:* that the platform runs in containers, lives in `central/` and shows the public an application of its own is decided in [ADR-0058](0058-central-applications.md). The rest of this record is still proposed.
+
 ## 1. Context & Problem
 
 [ADR-0047](0047-fleet-stage-1-status-reports.md) (Fleet Stage 1) covers Kyell's own stations on `brain` with its Console reachable from the tailnet only and no user accounts. As Silvasonic grows to external operators, research groups and agencies on a hosted Hetzner VM (`https://fleet.silvasonic.de`), four requirements arise that deliberately do not belong on a local Raspberry Pi station ([ADR-0034](0034-authentication-and-authorization.md)):

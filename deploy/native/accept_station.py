@@ -74,8 +74,10 @@ _ETC_ALLOWED_ENTRIES: frozenset[str] = frozenset(
     {
         "station.env",
         "station-id",
+        "station-seed.yml",
         "gateway.env",
         "fleet.env",
+        "update.env",
         "network-helper.enabled",
         "credentials",
         "stage2-migration",
