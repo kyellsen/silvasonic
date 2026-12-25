@@ -1189,8 +1189,8 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
     station_box.prepare_empty_station_root()
     cache = station_box.stage_models_cache(box_bundles.models_cache)
 
-    # Build two pre-P2 releases carrying the real v0.9.5 installer, acceptance script, and
-    # migrate unit (without the P2 recover unit) from the Git tag (L3 / D2).
+    # Build two pre-P2 releases carrying the real v0.9.5 installer, acceptance script, target,
+    # migrate and network helper units (without the P2 recover unit) from the Git tag (L3 / D2).
     legacy_files = {
         "deploy/native/install.py": _git_show_tag_file(
             LEGACY_PRE_P2_TAG, "deploy/native/install.py"
@@ -1202,6 +1202,15 @@ def test_case_p2_rollback_across_record_move_and_older_installer_update(
             LEGACY_PRE_P2_TAG,
             "deploy/native/stage2/systemd/silvasonic-database-migrate.service",
         ),
+        # Before P4 the target does not want the network helper: its acceptance expects every
+        # unit the target wants to be active.
+        **{
+            rel: _git_show_tag_file(LEGACY_PRE_P2_TAG, rel)
+            for rel in (
+                "deploy/native/stage2/systemd/silvasonic.target",
+                "deploy/native/stage2/systemd/silvasonic-network-helper.service",
+            )
+        },
     }
     legacy_drops = frozenset(
         {
