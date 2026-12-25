@@ -394,3 +394,40 @@ class TestFleetClientEdgeCasesAndTransport:
         from _provision import fleet_client
 
         assert fleet_client.resolve_fleet_admin_url(ok_url, env={}) == ok_url.rstrip("/")
+
+    def test_r7_unavailable_error_distinguishes_cert_unreachable_and_unsupported(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R7 (L4): FleetUnavailableError records certificate_refused, unreachable, unsupported."""
+        import http.client
+        import ssl
+
+        from _provision import fleet_client
+
+        def _cert_boom(self: Any, *_a: Any, **_kw: Any) -> None:
+            raise ssl.SSLCertVerificationError("certificate has expired")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "request", _cert_boom)
+        c1 = fleet_client.FleetAdminClient("https://fleet-admin.example.invalid")
+        with pytest.raises(fleet_client.FleetUnavailableError) as exc_cert:
+            c1.register_station(str(uuid.uuid4()), name="Cert", group="default")
+        assert exc_cert.value.reason_kind == "certificate_refused"
+        assert "certificate" in str(exc_cert.value).lower()
+
+        def _net_boom(self: Any, *_a: Any, **_kw: Any) -> None:
+            raise ConnectionRefusedError("connection refused")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "request", _net_boom)
+        with pytest.raises(fleet_client.FleetUnavailableError) as exc_net:
+            c1.register_station(str(uuid.uuid4()), name="Down", group="default")
+        assert exc_net.value.reason_kind == "unreachable"
+        assert "unreachable" in str(exc_net.value).lower()
+
+        c2 = fleet_client.FleetAdminClient(
+            "https://fleet-admin.example.invalid",
+            transport=lambda *_a: (404, {}, b'{"detail":"not found"}'),
+        )
+        with pytest.raises(fleet_client.FleetUnavailableError) as exc_404:
+            c2.register_station(str(uuid.uuid4()), name="Old", group="default")
+        assert exc_404.value.reason_kind == "unsupported"
+        assert "no station registration" in str(exc_404.value).lower()

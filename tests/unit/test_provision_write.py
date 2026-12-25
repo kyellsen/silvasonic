@@ -4376,3 +4376,205 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert "CARD-REFUSED" not in prompts[0]
         assert not any("CARD-REFUSED" in m for m in msgs)
         p3.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize(
+        ("case", "expected_phrase"),
+        [
+            ("certificate_refused", "certificate"),
+            ("unreachable", "unreachable"),
+            ("unsupported", "no station registration"),
+        ],
+    )
+    def test_r7_token_pending_names_redacted_cause(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+        expected_phrase: str,
+    ) -> None:
+        """R7 (L4): token: pending explains why (cert/unreachable/no registration), redacted."""
+        import http.client
+        import ssl
+
+        from _provision import ledger, writer, writer_child
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Pending",))
+        p = _make_sparse_disk(tmp_path / "d.raw")
+        d = _disk_info_for_sparse(p)
+        msgs: list[str] = []
+        transport: Any = None
+
+        if case == "certificate_refused":
+
+            def _cert_boom(self: Any, *_a: Any, **_kw: Any) -> None:
+                raise ssl.SSLCertVerificationError(f"certificate expired ({CANARY_WIFI_PSK})")
+
+            monkeypatch.setattr(http.client.HTTPSConnection, "request", _cert_boom)
+        elif case == "unreachable":
+
+            def _net_boom(self: Any, *_a: Any, **_kw: Any) -> None:
+                raise ConnectionRefusedError(f"dial failed ({CANARY_WIFI_PSK})")
+
+            monkeypatch.setattr(http.client.HTTPSConnection, "request", _net_boom)
+        else:
+
+            def _old_tr(*_a: Any) -> tuple[int, Mapping[str, str], bytes]:
+                return 404, {}, b'{"detail":"not found"}'
+
+            transport = _old_tr
+
+        def _child(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+            return writer_child.execute_write_plan(
+                writer_child.load_write_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        res = writer.write_station(
+            batch,
+            device=p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=transport,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child,
+            progress_fn=msgs.append,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res.token_status == "pending"
+        assert res.token_may_exist_on_server is False
+        assert any(expected_phrase in m.lower() for m in msgs), msgs
+        joined = "\n".join(msgs)
+        assert CANARY_WIFI_PSK not in joined
+        if case in {"certificate_refused", "unreachable"}:
+            assert "[REDACTED]" in joined
+        events = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert events[-1].token_status == "pending"
+        assert events[-1].token_may_exist_on_server is False
+        p.unlink(missing_ok=True)
+
+    def test_r7_lost_post_response_marks_possible_server_token_and_next_run_revokes_it(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R7 (L4): lost POST answer notes possible server token in msg+ledger; next run revokes."""
+        from _provision import fleet_client, ledger, writer, writer_child
+
+        real_tr = _asgi_transport(real_fleet_client)
+
+        # Part 1: completed write after lost POST response -> message & ledger say token may exist.
+        built1, cache1, batch1, sec1 = _setup_batch_and_cache(
+            tmp_path / "p1", station_names=("Lost Post Done",)
+        )
+        p1 = _make_sparse_disk(tmp_path / "p1" / "d.raw")
+        d1 = _disk_info_for_sparse(p1)
+        msgs1: list[str] = []
+
+        def _tr_lose_post(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            res = real_tr(m, u, h, b, t)
+            if m == "POST":
+                raise fleet_client.FleetUnavailableError("response timeout after POST")
+            return res
+
+        def _child_for(disk_obj: Any, **kw: Any) -> Any:
+            def _c(plan_path: Path, **_k: Any) -> writer_child.WriteResult:
+                return writer_child.execute_write_plan(
+                    writer_child.load_write_plan(plan_path),
+                    facts_reader=lambda: [disk_obj],
+                    _allow_sparse_file_for_tests=True,
+                    **kw,
+                )
+
+            return _c
+
+        r1 = writer.write_station(
+            batch1,
+            device=p1,
+            keyring_path=built1.keyring_path,
+            cache_dir=cache1,
+            secret_command=[str(sec1)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_tr_lose_post,
+            facts_reader=lambda: [d1],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child_for(d1),
+            progress_fn=msgs1.append,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert r1.token_status == "pending"
+        assert r1.token_may_exist_on_server is True
+        assert any("token may exist on the server" in m.lower() for m in msgs1), msgs1
+        ev1 = ledger.read_ledger(ledger.ledger_path_for_batch(batch1))
+        assert [e.event for e in ev1] == ["started", "written"]
+        assert all(e.token_may_exist_on_server is True for e in ev1)
+        p1.unlink(missing_ok=True)
+
+        # Part 2: lost POST response + interrupted write -> next run revokes the stray token.
+        built2, cache2, batch2, sec2 = _setup_batch_and_cache(
+            tmp_path / "p2", station_names=("Lost Post Retry",)
+        )
+        p2 = _make_sparse_disk(tmp_path / "p2" / "d.raw")
+        d2 = _disk_info_for_sparse(p2)
+        msgs2: list[str] = []
+
+        def _kill_before_clear(point: str) -> None:
+            if point == "before_clear_table":
+                raise RuntimeError("simulated crash after lost POST")
+
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            writer.write_station(
+                batch2,
+                device=p2,
+                keyring_path=built2.keyring_path,
+                cache_dir=cache2,
+                secret_command=[str(sec2)],
+                fleet_admin_url="https://fleet-admin.example.invalid",
+                fleet_transport=_tr_lose_post,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_child_for(d2, _step_hook=_kill_before_clear),
+                progress_fn=msgs2.append,
+                _allow_sparse_file_for_tests=True,
+            )
+        ev2_before = ledger.read_ledger(ledger.ledger_path_for_batch(batch2))
+        assert ev2_before[-1].event == "started"
+        assert ev2_before[-1].token_may_exist_on_server is True
+        sid2 = ev2_before[-1].station_id
+
+        items_before = [
+            it
+            for it in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+            if it["station_id"] == sid2
+        ]
+        assert len(items_before) == 1
+        stray_token_id = items_before[0]["id"]
+
+        r2 = writer.write_station(
+            batch2,
+            device=p2,
+            keyring_path=built2.keyring_path,
+            cache_dir=cache2,
+            secret_command=[str(sec2)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=real_tr,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            child_runner=_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert r2.station_id == sid2
+        assert r2.token_status == "minted"
+        assert r2.token_may_exist_on_server is False
+        items_after = [
+            it
+            for it in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+            if it["station_id"] == sid2
+        ]
+        assert len(items_after) == 1
+        assert items_after[0]["id"] == r2.token_id
+        assert items_after[0]["id"] != stray_token_id
+        p2.unlink(missing_ok=True)
