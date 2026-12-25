@@ -1019,3 +1019,121 @@ class TestProvisionUnitSafetyGuard:
             assert fh.read() == b""
         fd = os.open("/dev/null", os.O_RDONLY)
         os.close(fd)
+
+
+class TestStationProbeFailClosedR2:
+    """R2 (M2): only ext2_lookup not-found counts as absent; any other reader error refuses."""
+
+    @staticmethod
+    def _corrupt_ext4_dir_block(disk_path: Path, dir_path: str) -> None:
+        from silvasonic_layout import table
+
+        data_part = next(p for p in table.parse_gpt(disk_path).partitions if p.label == "data")
+        offset = data_part.start_lba * 512
+        target = f"{disk_path}?offset={offset}"
+        blk_proc = subprocess.run(
+            ["debugfs", "-R", f"blocks {dir_path}", target],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        blk = int(blk_proc.stdout.split()[0])
+        stats_proc = subprocess.run(
+            ["debugfs", "-R", "stats -h", target],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        bs = int(
+            next(line for line in stats_proc.stdout.splitlines() if "Block size" in line).split()[
+                -1
+            ]
+        )
+        with disk_path.open("r+b") as fh:
+            fh.seek(offset + blk * bs)
+            fh.write(b"\xff" * bs)
+
+    def test_r2_station_with_damaged_root_directory_is_refused(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        sid = "0197a000-0000-7000-8000-000000000001"
+        disk_path = _create_station_gpt_disk(
+            tmp_path / "damaged_root.raw",
+            station_id=sid,
+            recording_file=("silvasonic/recorder/mic0/data/raw/seg.flac", b"fLaC"),
+        )
+        healthy = disks.probe_existing_station_data(disk_path)
+        assert healthy.station_id == sid
+        assert healthy.has_recordings is True
+        assert healthy.probe_error is None
+
+        self._corrupt_ext4_dir_block(disk_path, "/")
+        damaged = disks.probe_existing_station_data(disk_path)
+        assert damaged.has_six_labels is True
+        assert damaged.probe_error is not None
+
+        disk = _make_disk_info(disk_path)
+        summary = disks.summarize_disk_contents(disk, damaged)
+        assert "empty data partition" not in summary
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            disks.check_no_existing_station_data(disk)
+        assert exc_info.value.rule == disks.RULE_STATION_DATA
+
+    def test_r2_station_with_damaged_identity_directory_is_refused(self, tmp_path: Path) -> None:
+        from _provision import disks
+
+        sid = "0197a000-0000-7000-8000-000000000002"
+        disk_path = _create_station_gpt_disk(
+            tmp_path / "damaged_identity.raw",
+            station_id=sid,
+        )
+        healthy = disks.probe_existing_station_data(disk_path)
+        assert healthy.station_id == sid
+        assert healthy.probe_error is None
+
+        self._corrupt_ext4_dir_block(disk_path, "/identity")
+        damaged = disks.probe_existing_station_data(disk_path)
+        assert damaged.has_six_labels is True
+        assert damaged.probe_error is not None
+
+        disk = _make_disk_info(disk_path)
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            disks.check_no_existing_station_data(disk)
+        assert exc_info.value.rule == disks.RULE_STATION_DATA
+
+    def test_r2_station_probe_refuses_when_reader_fails_to_start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from _provision import disks
+
+        disk_path = _create_station_gpt_disk(tmp_path / "reader_fail.raw")
+        disk = _make_disk_info(disk_path)
+
+        # Healthy empty station partition has no probe_error and is accepted.
+        ok_probe = disks.probe_existing_station_data(disk_path)
+        assert ok_probe.has_six_labels is True
+        assert ok_probe.probe_error is None
+        disks.check_no_existing_station_data(disk)
+
+        # Case 1: debugfs missing from PATH -> probe_error and DiskRefusalError without --wipe.
+        monkeypatch.setattr(disks.shutil, "which", lambda _name: None)
+        missing_probe = disks.probe_existing_station_data(disk_path)
+        assert missing_probe.has_six_labels is True
+        assert missing_probe.probe_error is not None
+        with pytest.raises(disks.DiskRefusalError) as exc_missing:
+            disks.check_no_existing_station_data(disk)
+        assert exc_missing.value.rule == disks.RULE_STATION_DATA
+
+        # Case 2: debugfs binary exists but fails to start (OSError) -> probe_error + refusal.
+        monkeypatch.undo()
+
+        def _boom(*_a: Any, **_kw: Any) -> Any:
+            raise OSError("cannot execute debugfs")
+
+        monkeypatch.setattr(disks, "run_clean_subprocess", _boom)
+        exec_probe = disks.probe_existing_station_data(disk_path)
+        assert exec_probe.has_six_labels is True
+        assert exec_probe.probe_error is not None
+        with pytest.raises(disks.DiskRefusalError) as exc_exec:
+            disks.check_no_existing_station_data(disk)
+        assert exc_exec.value.rule == disks.RULE_STATION_DATA
