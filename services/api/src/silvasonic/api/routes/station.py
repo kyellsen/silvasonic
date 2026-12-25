@@ -9,14 +9,18 @@ takes effect without a restart.  Each changed field logs one ``api.write``
 line.
 """
 
+import contextlib
+import json
+import os
 import platform
+import stat
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import structlog
 from fastapi import APIRouter, Header, Response
@@ -77,6 +81,8 @@ router = APIRouter(tags=["Station"])
 logger = structlog.get_logger()
 
 _DEVICE_TREE = Path("/proc/device-tree")
+_SLOT_STATUS_SCHEMA_VERSION = 1
+_SLOT_STATUS_MAX_BYTES = 4096
 
 
 def _read_text(path: Path) -> str | None:
@@ -85,6 +91,62 @@ def _read_text(path: Path) -> str | None:
     except OSError:
         return None
     return text or None
+
+
+def read_slot_status(path: Path) -> v1.StationSlot | None:
+    """Read ``/run/silvasonic-slot/status.json`` uncached, returning ``None`` if absent or invalid.
+
+    Refuses symlinks, non-regular files, oversized files, malformed JSON,
+    unsupported ``schema_version`` values, and unexpected field types so a bad
+    or missing status file never fails ``GET /station``.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd: int | None = None
+    try:
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _SLOT_STATUS_MAX_BYTES:
+            return None
+        chunks: list[bytes] = []
+        remaining = _SLOT_STATUS_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    raw = b"".join(chunks)
+    if len(raw) > _SLOT_STATUS_MAX_BYTES:
+        return None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+
+    version = doc.get("schema_version")
+    if isinstance(version, bool) or version != _SLOT_STATUS_SCHEMA_VERSION:
+        return None
+    slot = doc.get("slot")
+    booted: Literal["a", "b"]
+    if slot == "a":
+        booted = "a"
+    elif slot == "b":
+        booted = "b"
+    else:
+        return None
+    accepted = doc.get("accepted")
+    if not isinstance(accepted, bool):
+        return None
+    return v1.StationSlot(booted=booted, accepted=accepted)
 
 
 @cache
@@ -144,22 +206,28 @@ def _location(settings: StationSettings) -> v1.Location | None:
 
 
 @router.get("/station", response_model=v1.Station)
-async def get_station(session: Session, response: Response) -> v1.Station:
+async def get_station(
+    session: Session, settings: Settings, response: Response
+) -> v1.Station:
     """Identity, location and software of the station, with its ``ETag``."""
     row = await session.get(SettingsSection, "station")
-    settings = _identity(row)
-    assert row is not None and settings.id is not None  # _identity refused both
+    settings_row = _identity(row)
+    assert row is not None and settings_row.id is not None  # _identity refused both
     response.headers["ETag"] = _etag(row)
-    location = _location(settings)
+    location = _location(settings_row)
     return v1.Station(
-        id=settings.id,
-        name=settings.name,
+        id=settings_row.id,
+        name=settings_row.name,
         location=location,
-        timezone=settings.timezone,
+        timezone=settings_row.timezone,
         language=STATION_LANGUAGE,
-        software=v1.StationSoftware(version=__version__, api_version=v1.API_VERSION),
-        hardware=read_hardware(),
-        created_at=created_at(settings.id, row.updated_at),
+        software=v1.StationSoftware(
+            version=__version__,
+            api_version=v1.API_VERSION,
+            slot=read_slot_status(settings.SLOT_STATUS_PATH),
+        ),
+        hardware=read_hardware(settings.SLOT_DT_ROOT),
+        created_at=created_at(settings_row.id, row.updated_at),
     )
 
 
@@ -168,6 +236,7 @@ async def update_station(
     update: v1.StationUpdate,
     writers: Writers,
     session: Session,
+    settings: Settings,
     response: Response,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> v1.Station:
@@ -188,7 +257,7 @@ async def update_station(
     for field, value in sorted(changes.items()):
         audit("station", str(stored.id), field, old[field], value, now)
     # The read session has not read yet: its snapshot holds the change.
-    return await get_station(session, response)
+    return await get_station(session, settings, response)
 
 
 _STARTED_US = type_coerce(Recording.started_at, Integer())
