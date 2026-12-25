@@ -4427,6 +4427,47 @@ def set_gateway_login(
     return res_gw
 
 
+def _read_existing_fleet_report_interval(env_path: Path) -> float | None:
+    """Read and validate ``SILVASONIC_FLEET_REPORT_INTERVAL_S`` from an existing ``fleet.env``."""
+    if not env_path.exists():
+        return None
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"cannot read existing {env_path} to inspect SILVASONIC_FLEET_REPORT_INTERVAL_S: {exc}",
+        ) from exc
+    raw_interval: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k.strip() == "SILVASONIC_FLEET_REPORT_INTERVAL_S":
+            val = v.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1].strip()
+            raw_interval = val
+    if raw_interval is None:
+        return None
+    try:
+        parsed = float(raw_interval)
+    except ValueError as exc:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"existing {env_path} has invalid SILVASONIC_FLEET_REPORT_INTERVAL_S "
+            "(must be a finite number >= 60)",
+        ) from exc
+    if not math.isfinite(parsed) or parsed < 60.0:
+        raise InstallerError(
+            EXIT_PRECONDITION,
+            f"existing {env_path} has invalid SILVASONIC_FLEET_REPORT_INTERVAL_S "
+            "(must be a finite number >= 60)",
+        )
+    return parsed
+
+
 def set_fleet(
     identity_dir: Path,
     *,
@@ -4503,13 +4544,19 @@ def set_fleet(
             "--report-interval must be a finite number >= 60",
         )
 
+    effective_interval_s = (
+        report_interval_s
+        if report_interval_s is not None
+        else _read_existing_fleet_report_interval(env_path)
+    )
+
     gid = station_gid if station_gid is not None else _read_sysusers_station_ids()[1]
     env_lines = [f"SILVASONIC_FLEET_URL={validated_url}"]
-    if report_interval_s is not None:
+    if effective_interval_s is not None:
         interval_str = (
-            str(int(report_interval_s))
-            if float(report_interval_s).is_integer()
-            else str(report_interval_s)
+            str(int(effective_interval_s))
+            if float(effective_interval_s).is_integer()
+            else str(effective_interval_s)
         )
         env_lines.append(f"SILVASONIC_FLEET_REPORT_INTERVAL_S={interval_str}")
     if allow_http:
@@ -4571,7 +4618,7 @@ def set_fleet(
         "fleet_token_path": str(tok_path),
         "fleet_url": validated_url,
         "allow_http": allow_http,
-        "report_interval_s": report_interval_s,
+        "report_interval_s": effective_interval_s,
         "service_restarted": False,
         "ownership_applied": ownership_applied,
         "actions": act,
