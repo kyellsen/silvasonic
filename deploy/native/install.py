@@ -4283,12 +4283,13 @@ def _check_station_id_preflight(
     root: Path,
     env: StationEnv,
     owner: OwnerInfo | None,
-) -> None:
+) -> str | None:
     """Validate existing ``station-id`` and DB identity consistency before mutating (M1, R3, F3).
 
     When ``station-id`` already exists as a valid UUID, a real mismatch against the database
-    is refused in preflight, while an unreadable or damaged database does not block ``install``
-    from repairing a release directory or re-applying host files.
+    is refused in preflight, while an unreadable or damaged database returns a warning message
+    naming the database so ``install`` is not blocked from repairing a release or re-applying
+    host files (F3, L3).
     """
     sid_path = root / _STATION_ID_REL
     existing_id: str | None = None
@@ -4308,7 +4309,7 @@ def _check_station_id_preflight(
         existing_id = _validate_uuid(str(sid_path), raw)
     db_path = under_root(root, env.data_root) / "database" / "silvasonic.db"
     if not db_path.exists() and not db_path.is_symlink():
-        return
+        return None
     is_live = root == Path("/")
     db_owner: OwnerInfo | None = None
     if is_live and os.geteuid() == 0 and owner is not None:
@@ -4316,15 +4317,19 @@ def _check_station_id_preflight(
     if existing_id is not None:
         try:
             db_id = _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
-        except InstallerError:
-            return
+        except InstallerError as exc:
+            return (
+                f"could not read database {db_path} ({exc}); "
+                "station-id and database identifiers were not compared"
+            )
         if db_id is not None and db_id.lower() != existing_id.lower():
             raise InstallerError(
                 EXIT_PRECONDITION,
                 _station_id_mismatch_message(sid_path, existing_id, db_path, db_id),
             )
-        return
+        return None
     _read_db_station_id(db_path, db_owner=db_owner, use_runuser=is_live)
+    return None
 
 
 def _ensure_encryption_key_in_dir(
@@ -10450,9 +10455,10 @@ def _cmd_install_unlocked(
 
     # Stage 2 / cross-stage preflight checks (B1, B2, C1, C2, R8): enforce before any mutation.
     caddy_version: tuple[int, int, int] | None = None
+    station_id_db_warning: str | None = None
     if is_stage2:
         _check_gateway_env(root)
-        _check_station_id_preflight(root, env, owner_pre)
+        station_id_db_warning = _check_station_id_preflight(root, env, owner_pre)
         caddy_exec_path = _resolve_caddy_binary_path_from_mapping(files, root=root)
         caddy_version, _ = _check_caddy_version(root, caddy_exec_path)
         _check_no_running_containers(
@@ -10481,6 +10487,8 @@ def _cmd_install_unlocked(
 
     pruned_backups: list[str] = []
     warnings: list[str] = []
+    if station_id_db_warning is not None:
+        warnings.append(station_id_db_warning)
 
     # Convergence check: same release already at `current` and verified on disk.
     # Re-apply host files and restart/verify any active Recorder unit not yet running release_id.
@@ -10562,6 +10570,7 @@ def _cmd_install_unlocked(
                 "restarted_units": [],
                 "models": models_summary_conv,
                 "pruned_backups": pruned_backups,
+                **({"warnings": warnings} if warnings else {}),
                 **(
                     {"encryption_key_path": apply_changes["encryption_key_path"]}
                     if "encryption_key_path" in apply_changes
@@ -10946,6 +10955,7 @@ def _cmd_install_unlocked(
                 "restarted_units": [],
                 "models": models_summary,
                 "pruned_backups": pruned_backups,
+                **({"warnings": warnings} if warnings else {}),
                 **(
                     {"encryption_key_path": dry_changes["encryption_key_path"]}
                     if "encryption_key_path" in dry_changes
@@ -10984,6 +10994,8 @@ def _cmd_install_unlocked(
             dry_res["models"] = models_summary
             dry_res["pruned_backups"] = pruned_backups
             dry_res["skip_models"] = skip_models
+            if warnings:
+                dry_res["warnings"] = warnings
             if "encryption_key_path" in dry_changes:
                 dry_res["encryption_key_path"] = dry_changes["encryption_key_path"]
         return dry_res
