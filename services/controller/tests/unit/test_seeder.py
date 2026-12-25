@@ -1194,8 +1194,13 @@ microphone_profile: null
 
         added = {call[0][0].section: call[0][0].value for call in session.add.call_args_list}
         assert added["station"]["name"] == "Test Station"
-        warnings = [e for e in captured if e.get("log_level") == "warning"]
+        warnings = [
+            e
+            for e in captured
+            if e.get("log_level") == "warning" and e.get("event") != "seeder.no_defaults_file"
+        ]
         assert len(warnings) == 1
+        assert warnings[0].get("event") == "seeder.config.invalid_station_seed"
         assert "From Symlink" not in repr(captured)
 
     async def test_oversized_seed_refused_with_single_warning_and_defaults(
@@ -1220,8 +1225,13 @@ microphone_profile: null
 
         added = {call[0][0].section: call[0][0].value for call in session.add.call_args_list}
         assert added["station"]["name"] == "Test Station"
-        warnings = [e for e in captured if e.get("log_level") == "warning"]
+        warnings = [
+            e
+            for e in captured
+            if e.get("log_level") == "warning" and e.get("event") != "seeder.no_defaults_file"
+        ]
         assert len(warnings) == 1
+        assert warnings[0].get("event") == "seeder.config.invalid_station_seed"
 
     @pytest.mark.parametrize(
         ("content", "expected_field", "forbidden_value"),
@@ -1277,8 +1287,13 @@ microphone_profile: null
         assert added["station"]["longitude"] is None
         assert added["station"]["timezone"] is None
 
-        warnings = [e for e in captured if e.get("log_level") == "warning"]
+        warnings = [
+            e
+            for e in captured
+            if e.get("log_level") == "warning" and e.get("event") != "seeder.no_defaults_file"
+        ]
         assert len(warnings) == 1
+        assert warnings[0].get("event") == "seeder.config.invalid_station_seed"
         if expected_field is not None:
             assert expected_field in warnings[0].get("fields", [])
         assert forbidden_value not in repr(captured)
