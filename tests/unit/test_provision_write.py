@@ -369,7 +369,7 @@ class TestWriteOrderAndKillRecoveryN6:
             read_and_validate_status=lambda _p, _i: (None, None, "none"),
             recorder_status_path=lambda i: tmp_path / f"status-{i}.json",
             recorder_config_path=lambda i: tmp_path / f"cfg-{i}.json",
-            prune_set_aside=lambda: [],
+            prune_set_aside=lambda: None,
             poll_sleep=lambda: None,
         )
         sw = switcher.SlotSwitcher(
