@@ -1929,6 +1929,12 @@ export interface components {
             longitude: number;
             elevation_m?: number | null;
         };
+        /** @description Active A/B system slot reported by the slot switcher (ADR-0057 §2.6). */
+        StationSlot: {
+            /** @enum {string} */
+            booted: "a" | "b";
+            accepted: boolean;
+        };
         Station: {
             id: components["schemas"]["Uuid"];
             /** @example Garten Nord */
@@ -1943,6 +1949,8 @@ export interface components {
             software: {
                 version: string;
                 api_version: string;
+                /** @description Active A/B system slot and whether it is accepted (`null` on a station without A/B slots, or while the runtime status file is absent or unreadable). */
+                slot?: components["schemas"]["StationSlot"] | null;
             };
             hardware?: {
                 /** @example Raspberry Pi 5 Model B Rev 1.0 */

@@ -50,6 +50,7 @@ from silvasonic.api.auth.deps import (
     DENIED_AUDIT_TARGET_MAX_LEN,
     OPPORTUNISTIC_TOUCH_BUSY_TIMEOUT_MS,
     DeniedAuditLimiter,
+    current_utc_time,
     require_csrf,
     require_role,
 )
@@ -176,12 +177,6 @@ def get_failed_auth_audit_limiter(request: Request) -> FailedAuthAuditLimiter:
         limiter = FailedAuthAuditLimiter(monotonic=clock or time.monotonic)
         request.app.state.failed_auth_audit_limiter = limiter
     return limiter
-
-
-def current_utc_time(request: Request) -> datetime:
-    """Return the current UTC time, honoring an injected ``app.state.utc_clock`` in tests."""
-    clock: Callable[[], datetime] | None = getattr(request.app.state, "utc_clock", None)
-    return clock() if clock is not None else datetime.now(UTC)
 
 
 def user_agent_from_request(request: Request) -> str | None:

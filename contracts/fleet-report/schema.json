@@ -744,6 +744,29 @@
       "title": "StationResources",
       "type": "object"
     },
+    "StationSlot": {
+      "description": "Active A/B system slot (``StationSlot``).",
+      "properties": {
+        "booted": {
+          "enum": [
+            "a",
+            "b"
+          ],
+          "title": "Booted",
+          "type": "string"
+        },
+        "accepted": {
+          "title": "Accepted",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "booted",
+        "accepted"
+      ],
+      "title": "StationSlot",
+      "type": "object"
+    },
     "StationSoftware": {
       "description": "Software the station runs (``Station.software``).",
       "properties": {
@@ -754,6 +777,17 @@
         "api_version": {
           "title": "Api Version",
           "type": "string"
+        },
+        "slot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StationSlot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [

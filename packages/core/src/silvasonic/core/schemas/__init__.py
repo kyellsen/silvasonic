@@ -94,6 +94,12 @@ if TYPE_CHECKING:
         SlotBundleModelRef,
         SlotImageSpec,
     )
+    from .station_seed import (
+        STATION_SEED_MAX_BYTES,
+        STATION_SEED_SCHEMA_VERSION,
+        StationSeed,
+        StationSeedStation,
+    )
     from .status import HeartbeatPayload, RecorderState, RecorderStatus, RecorderStatusReason
 
 __all__ = [
@@ -104,6 +110,8 @@ __all__ = [
     "QUANTITY_CATALOGUE",
     "SLOT_BUNDLE_CONTRACT_VERSION",
     "SLOT_PLATFORM_PATTERN",
+    "STATION_SEED_MAX_BYTES",
+    "STATION_SEED_SCHEMA_VERSION",
     "Aggregation",
     "AlsaDeviceSelector",
     "AnalysisState",
@@ -151,6 +159,8 @@ __all__ = [
     "SlotBundleModelRef",
     "SlotImageSpec",
     "SourceKind",
+    "StationSeed",
+    "StationSeedStation",
     "StationSettings",
     "StorageSettings",
     "StreamConfig",
@@ -228,6 +238,10 @@ _HOME: dict[str, str] = {
     "SlotBundleManifest": "silvasonic.core.schemas.slot_bundle",
     "SlotBundleModelRef": "silvasonic.core.schemas.slot_bundle",
     "SlotImageSpec": "silvasonic.core.schemas.slot_bundle",
+    "STATION_SEED_MAX_BYTES": "silvasonic.core.schemas.station_seed",
+    "STATION_SEED_SCHEMA_VERSION": "silvasonic.core.schemas.station_seed",
+    "StationSeed": "silvasonic.core.schemas.station_seed",
+    "StationSeedStation": "silvasonic.core.schemas.station_seed",
     "HeartbeatPayload": "silvasonic.core.schemas.status",
     "RecorderState": "silvasonic.core.schemas.status",
     "RecorderStatus": "silvasonic.core.schemas.status",

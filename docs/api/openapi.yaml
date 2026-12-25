@@ -2182,6 +2182,13 @@ components:
         latitude: {type: number, minimum: -90, maximum: 90}
         longitude: {type: number, minimum: -180, maximum: 180}
         elevation_m: {type: [number, 'null']}
+    StationSlot:
+      type: object
+      required: [booted, accepted]
+      description: Active A/B system slot reported by the slot switcher (ADR-0057 §2.6).
+      properties:
+        booted: {type: string, enum: [a, b]}
+        accepted: {type: boolean}
     Station:
       type: object
       required: [id, name, timezone, language, software, created_at]
@@ -2203,6 +2210,12 @@ components:
           properties:
             version: {type: string}
             api_version: {type: string}
+            slot:
+              anyOf: [{$ref: '#/components/schemas/StationSlot'}, {type: 'null'}]
+              description: >-
+                Active A/B system slot and whether it is accepted (`null` on a
+                station without A/B slots, or while the runtime status file is
+                absent or unreadable).
         hardware:
           type: object
           properties:

@@ -4,6 +4,7 @@ import sqlite3
 import uuid
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -138,3 +139,68 @@ class TestStation:
         assert response.status_code == 503
         assert response.json()["code"] == "station_not_initialized"
         assert response.headers["retry-after"] == "5"
+
+    async def test_station_software_slot_reads_live_status_without_restart_and_dt_root(
+        self, station: Station, status: Any, workspace: Path, tmp_path: Path
+    ) -> None:
+        """R5 & R7: software.slot tracks /run/silvasonic-slot/status.json live, DT root works."""
+        import json
+
+        from silvasonic.api.app import create_app
+        from silvasonic.api.settings import ApiSettings
+        from silvasonic.core.database.session import create_station_engine
+
+        await station.identity(latitude=53.55, longitude=9.99)
+        dt_root = tmp_path / "injected-dt"
+        dt_root.mkdir()
+        (dt_root / "model").write_bytes(b"Raspberry Pi 5 Model B Rev 1.0\x00")
+        (dt_root / "serial-number").write_bytes(b"10000000feedface\x00")
+        slot_status = tmp_path / "slot-status.json"
+
+        reader = create_station_engine(tmp_path / "silvasonic.db", read_only=True)
+        try:
+            settings = ApiSettings(
+                API_STORAGE_PATH=tmp_path,
+                API_RECORDINGS_PATH=workspace / "recorder",
+                API_ANALYZER_WORKSPACES_PATH=workspace,
+                API_ANALYSIS_REFRESH_S=0,
+                SLOT_STATUS_PATH=slot_status,
+                SLOT_DT_ROOT=dt_root,
+            )
+            app = create_app(settings, engine=reader, status_source=status)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://station"
+            ) as http:
+                # 1. File absent -> software.slot is null; injected DT supplies hardware.
+                r0 = await http.get("/api/v1/station")
+                assert r0.status_code == 200
+                body0 = r0.json()
+                assert body0["software"]["slot"] is None
+                assert body0["hardware"]["model"] == "Raspberry Pi 5 Model B Rev 1.0"
+                assert body0["hardware"]["serial_number"] == "10000000feedface"
+
+                # 2. First boot / trial -> slot a, accepted=false.
+                slot_status.write_text(
+                    json.dumps({"schema_version": 1, "slot": "a", "accepted": False}),
+                    encoding="utf-8",
+                )
+                r1 = await http.get("/api/v1/station")
+                assert r1.status_code == 200
+                assert r1.json()["software"]["slot"] == {"booted": "a", "accepted": False}
+
+                # 3. Commit flips accepted to true without restarting the API.
+                slot_status.write_text(
+                    json.dumps({"schema_version": 1, "slot": "b", "accepted": True}),
+                    encoding="utf-8",
+                )
+                r2 = await http.get("/api/v1/station")
+                assert r2.status_code == 200
+                assert r2.json()["software"]["slot"] == {"booted": "b", "accepted": True}
+
+                # 4. Malformed file -> null, never 500.
+                slot_status.write_text("{broken", encoding="utf-8")
+                r3 = await http.get("/api/v1/station")
+                assert r3.status_code == 200
+                assert r3.json()["software"]["slot"] is None
+        finally:
+            await reader.dispose()

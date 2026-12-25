@@ -33,7 +33,7 @@ from fastapi import APIRouter, Body, Depends, Request, Response
 from silvasonic.api.auth.audit import record_audit, record_audit_sync
 from silvasonic.api.auth.credentials import reset_user_password
 from silvasonic.api.auth.crypto import hash_password, validate_password_policy
-from silvasonic.api.auth.deps import require_role
+from silvasonic.api.auth.deps import current_utc_time, require_role
 from silvasonic.api.auth.middleware import (
     clear_session_cookie,
     client_ip_from_request,
@@ -50,7 +50,6 @@ from silvasonic.api.auth.setup import active_admin_count, usable_admin_clause
 from silvasonic.api.auth.throttle import revoke_user_trusted_devices
 from silvasonic.api.auth.tokens import revoke_user_tokens
 from silvasonic.api.routes.auth import (
-    current_utc_time,
     request_id_from_request,
     user_to_schema,
 )

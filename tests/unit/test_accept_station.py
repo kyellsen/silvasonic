@@ -361,6 +361,7 @@ class _FakeStage2Station:
         auto_emit_segment: bool = True,
     ) -> None:
         self.tmp_path = tmp_path
+        self._status_written: dict[Path, tuple[str, float]] = {}
         self.root = tmp_path / "root"
         self.root.mkdir(parents=True, exist_ok=True)
         self.release_id = release_id
@@ -854,6 +855,24 @@ class _FakeStage2Station:
                 encoding="utf-8",
             )
 
+    def hold_status_ages(self) -> None:
+        """Give each status file the age its test asked for, however long the setup took.
+
+        A file the test has removed or rewritten by hand is left as it is. A run does this by
+        itself; a test that compares the tree around a run does it before its first hash and
+        runs with ``hold_ages=False``.
+        """
+        for path, (text, age_s) in list(self._status_written.items()):
+            if not path.is_file() or path.read_text(encoding="utf-8") != text:
+                continue
+            now = time.time() - age_s
+            doc = json.loads(text)
+            doc["timestamp"] = round(now, 3)
+            held = json.dumps(doc)
+            path.write_text(held, encoding="utf-8")
+            os.utime(path, (now, now))
+            self._status_written[path] = (held, age_s)
+
     def write_service_status(
         self,
         service_id: str,
@@ -877,8 +896,10 @@ class _FakeStage2Station:
             "interval_s": interval_s,
             "version": version,
         }
-        path.write_text(json.dumps(doc), encoding="utf-8")
+        text = json.dumps(doc)
+        path.write_text(text, encoding="utf-8")
         os.utime(path, (now, now))
+        self._status_written[path] = (text, age_s)
         return path
 
     def write_recorder_status(
@@ -912,8 +933,10 @@ class _FakeStage2Station:
                 "clock_synchronized": True,
             },
         }
-        path.write_text(json.dumps(doc), encoding="utf-8")
+        text = json.dumps(doc)
+        path.write_text(text, encoding="utf-8")
         os.utime(path, (now, now))
+        self._status_written[path] = (text, age_s)
         return path
 
     def save_systemctl_state(self) -> None:
@@ -1105,8 +1128,11 @@ class _FakeStage2Station:
         argv: list[str] | None = None,
         *,
         isolated: bool = False,
+        hold_ages: bool = True,
     ) -> _RunResult:
         cmd_argv = self.default_argv() if argv is None else argv
+        if hold_ages:
+            self.hold_status_ages()
         env = {
             **os.environ,
             "PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
@@ -1135,8 +1161,12 @@ class _FakeStage2Station:
         monkeypatch: pytest.MonkeyPatch,
         mod: Any,
         argv: list[str] | None = None,
+        *,
+        hold_ages: bool = True,
     ) -> _RunResult:
         cmd_argv = self.default_argv() if argv is None else argv
+        if hold_ages:
+            self.hold_status_ages()
         monkeypatch.setenv("PATH", f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
         out_buf = io.StringIO()
         err_buf = io.StringIO()
@@ -1616,8 +1646,11 @@ class TestReadOnlyAndSecretFreeR3:
             auto_emit_segment=False,
         )
         try:
+            station_ok.hold_status_ages()
             before_ok = _hash_tree(station_ok.root)
-            res_ok = station_ok.run_cli(station_ok.default_argv(extra=["--skip-recorder"]))
+            res_ok = station_ok.run_cli(
+                station_ok.default_argv(extra=["--skip-recorder"]), hold_ages=False
+            )
             after_ok = _hash_tree(station_ok.root)
         finally:
             station_ok.close()
@@ -1637,8 +1670,9 @@ class TestReadOnlyAndSecretFreeR3:
         )
         try:
             station_fail.gateway_state.root_status = 200
+            station_fail.hold_status_ages()
             before_fail = _hash_tree(station_fail.root)
-            res_fail = station_fail.run_cli()
+            res_fail = station_fail.run_cli(hold_ages=False)
             after_fail = _hash_tree(station_fail.root)
         finally:
             station_fail.close()
@@ -1991,8 +2025,9 @@ class TestReview1Findings:
             if shm_path.exists():
                 shm_path.unlink()
 
+            station.hold_status_ages()
             before = _hash_tree(station.root)
-            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]))
+            res = station.run_cli(station.default_argv(extra=["--skip-recorder"]), hold_ages=False)
             after = _hash_tree(station.root)
             assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
             assert res.check("database")["user_version"] == 5
@@ -2023,7 +2058,7 @@ class TestReview1Findings:
 
             monkeypatch.setattr(os, "lstat", _fake_lstat)
             res_root = station.run_inprocess(
-                monkeypatch, mod, station.default_argv(extra=["--skip-recorder"])
+                monkeypatch, mod, station.default_argv(extra=["--skip-recorder"]), hold_ages=False
             )
             assert res_root.returncode == 0, f"stdout={res_root.stdout}\nstderr={res_root.stderr}"
             assert res_root.check("database")["user_version"] == 5
@@ -2225,8 +2260,9 @@ class TestReview1Findings:
             assert not shm_path.exists()
 
             # 1. With API up: child uses source="api", indexed passes, zero sidecars created.
+            station.hold_status_ages()
             before_up = _hash_tree(station.root)
-            res_up = station.run_cli()
+            res_up = station.run_cli(hold_ages=False)
             after_up = _hash_tree(station.root)
             assert after_up == before_up
             assert not wal_path.exists()
@@ -2240,6 +2276,7 @@ class TestReview1Findings:
             # to SQLite), fails indexed cleanly, and creates zero -wal/-shm sidecars.
             dead_api_url = station.api_server.url
             station.api_server.close()
+            station.hold_status_ages()
             before_down = _hash_tree(station.root)
             res_down = station.run_cli(
                 [
@@ -2253,7 +2290,8 @@ class TestReview1Findings:
                     dead_api_url,
                     "--gateway-url",
                     station.gateway_server.url,
-                ]
+                ],
+                hold_ages=False,
             )
             after_down = _hash_tree(station.root)
             assert res_down.returncode == 1
@@ -3175,6 +3213,30 @@ class TestAdr0056P4NetworkHelperMarkerAndEtcAllowlist:
             sid.write_text("not-a-uuid\n", encoding="utf-8")
             res_bad_id = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(res_bad_id, "host_files")
+        finally:
+            st.close()
+
+    def test_nd6_etc_silvasonic_allows_station_seed_yml_and_update_env(
+        self, tmp_path: Path
+    ) -> None:
+        """ADR-0057 §2.5 / ND6 R8: station-seed.yml and update.env are allowed."""
+        st = _FakeStage2Station(tmp_path / "nd6-etc", include_recorder=False)
+        try:
+            seed = st.etc_dir / "station-seed.yml"
+            seed.write_text(
+                "schema_version: 1\nstation:\n  name: Meadow\n",
+                encoding="utf-8",
+            )
+            seed.chmod(0o644)
+            upd = st.etc_dir / "update.env"
+            upd.write_text("SILVASONIC_UPDATE_CHANNEL=stable\n", encoding="utf-8")
+            upd.chmod(0o644)
+
+            res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
+            assert res.returncode == 0, res.stdout
+            etc_layout = res.check("host_files")["etc_layout"]
+            assert etc_layout["ok"] is True
+            assert etc_layout["extra_entries"] == []
         finally:
             st.close()
 

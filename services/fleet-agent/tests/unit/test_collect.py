@@ -82,6 +82,17 @@ class TestParts:
 
         assert parts is not None and parts["storage"]["newer_field"] == 7
 
+    async def test_station_software_slot_passes_through_collector(
+        self, station_api: StationApi
+    ) -> None:
+        """R6: station.software.slot from GET /station travels intact in the collected report."""
+        station_api.documents["station"]["software"]["slot"] = {"booted": "b", "accepted": True}
+
+        parts = await _collect(station_api)
+
+        assert parts is not None
+        assert parts["station"]["software"]["slot"] == {"booted": "b", "accepted": True}
+
     async def test_microphones_on_several_pages_are_read_whole(
         self, station_api: StationApi, example: dict[str, Any]
     ) -> None:

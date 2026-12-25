@@ -9,7 +9,11 @@ All use INSERT ON CONFLICT DO NOTHING — existing user values are never overwri
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import errno
 import os
+import stat
 import uuid
 from datetime import UTC, date, datetime
 from functools import cache
@@ -28,8 +32,10 @@ from silvasonic.core.schemas.microphones import MicrophoneProfile as MicProfileS
 from silvasonic.core.schemas.settings import (
     SETTINGS_SECTIONS,
     ArchiveSettings,
+    StationSettings,
     SyncSettings,
 )
+from silvasonic.core.schemas.station_seed import STATION_SEED_MAX_BYTES, StationSeed
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -39,6 +45,15 @@ STATION_ID_PATH_ENV = "SILVASONIC_STATION_ID_PATH"
 
 #: Default path holding the persistent station identifier (ADR-0056 §2.2, §2.6).
 DEFAULT_STATION_ID_PATH = Path("/etc/silvasonic/station-id")
+
+#: Environment variable overriding the path to the initial station seed file.
+STATION_SEED_PATH_ENV = "SILVASONIC_STATION_SEED_PATH"
+
+#: Default path holding the provisioned station metadata seed (ADR-0057 §2.5).
+DEFAULT_STATION_SEED_PATH = Path("/etc/silvasonic/station-seed.yml")
+
+#: Station fields copied from ``station-seed.yml`` when inserting a missing section.
+_STATION_SEED_FIELDS: tuple[str, ...] = ("name", "latitude", "longitude", "timezone")
 
 #: Module implemented by the Processor's upload worker, not a standalone worker unit.
 CLOUD_SYNC_MODULE = "cloud_sync"
@@ -102,6 +117,91 @@ def _get_station_id_path() -> Path:
     return DEFAULT_STATION_ID_PATH
 
 
+def _get_station_seed_path() -> Path:
+    """Resolve seed path from ``SILVASONIC_STATION_SEED_PATH`` or default path."""
+    env_path = os.environ.get(STATION_SEED_PATH_ENV, "").strip()
+    if env_path:
+        return Path(env_path)
+    return DEFAULT_STATION_SEED_PATH
+
+
+def _read_station_seed_file(path: Path) -> StationSeed | None:
+    """Read and validate ``station-seed.yml`` safely, returning ``None`` on absence or fault.
+
+    Missing files log at debug only.  Symlinks, non-regular files, files larger
+    than :data:`STATION_SEED_MAX_BYTES`, unreadable or non-YAML content, and
+    validation failures log a single warning naming the reason/fields (never the
+    values) so a bad seed never stops the Controller or half-applies settings.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd: int | None = None
+    try:
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            log.warning(
+                "seeder.config.invalid_station_seed",
+                path=str(path),
+                reason="not_regular_file",
+            )
+            return None
+        if info.st_size > STATION_SEED_MAX_BYTES:
+            log.warning(
+                "seeder.config.invalid_station_seed",
+                path=str(path),
+                reason="too_large",
+            )
+            return None
+        chunks: list[bytes] = []
+        remaining = STATION_SEED_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except FileNotFoundError:
+        log.debug("seeder.config.no_station_seed_file", path=str(path))
+        return None
+    except OSError as exc:
+        reason = "symlink" if exc.errno == errno.ELOOP else "unreadable"
+        log.warning("seeder.config.invalid_station_seed", path=str(path), reason=reason)
+        return None
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    raw_bytes = b"".join(chunks)
+    if len(raw_bytes) > STATION_SEED_MAX_BYTES:
+        log.warning("seeder.config.invalid_station_seed", path=str(path), reason="too_large")
+        return None
+
+    try:
+        parsed = yaml.safe_load(raw_bytes.decode("utf-8"))
+    except Exception:
+        # PyYAML constructors can raise ValueError (bad dates/times/tags/int digits),
+        # KeyError (bad !!bool tag), or RecursionError on deep nesting in addition to
+        # YAMLError; none of them may abort seeding or quote raw values in logs.
+        log.warning("seeder.config.invalid_station_seed", path=str(path), reason="invalid_yaml")
+        return None
+
+    if not isinstance(parsed, dict):
+        log.warning("seeder.config.invalid_station_seed", path=str(path), reason="invalid_yaml")
+        return None
+
+    try:
+        return StationSeed.model_validate(parsed)
+    except ValidationError as exc:
+        log.warning(
+            "seeder.config.invalid_station_seed",
+            path=str(path),
+            reason="validation_failed",
+            fields=_error_fields(exc),
+        )
+        return None
+
+
 def _read_station_id_file(path: Path) -> str | None:
     """Read and validate a UUID from *path*, returning ``None`` when absent or invalid."""
     if not path.exists():
@@ -137,6 +237,28 @@ def _load_defaults(path: Path) -> dict[str, Any] | None:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         log.error("seeder.invalid_yaml", path=str(path))
+        return None
+    return raw
+
+
+def _load_defaults_override(path: Path) -> dict[str, Any] | None:
+    """Load optional ``defaults.override.yml`` without warning when absent or empty.
+
+    An absent or commented-only file returns ``None`` silently.  Unreadable,
+    malformed, non-mapping, or empty-section overrides log a single warning
+    and return ``None`` so plain ``defaults.yml`` applies without aborting.
+    """
+    if not path.exists():
+        return None
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        log.warning("seeder.config.invalid_override", path=str(path))
+        return None
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or any(not isinstance(v, dict) for v in raw.values()):
+        log.warning("seeder.config.invalid_override", path=str(path))
         return None
     return raw
 
@@ -196,6 +318,7 @@ class ConfigSeeder:
         defaults_path: Path | None = None,
         defaults: dict[str, Any] | None = None,
         station_id_path: Path | None = None,
+        station_seed_path: Path | None = None,
     ) -> None:
         """Initialize with path to defaults YAML file.
 
@@ -203,22 +326,26 @@ class ConfigSeeder:
             defaults_path: Path to defaults.yml (lazy-loaded when *defaults* is ``None``).
             defaults: Pre-loaded defaults dict.  Takes precedence over *defaults_path*.
             station_id_path: Optional override path for the ``station-id`` identity file.
+            station_seed_path: Optional override path for the ``station-seed.yml`` file.
         """
         self._defaults_path = defaults_path
         self._defaults = defaults
         self._station_id_path = station_id_path
+        self._station_seed_path = station_seed_path
 
     async def seed(self, session: AsyncSession) -> None:
         """Load ``defaults.yml`` and insert missing sections into ``settings``."""
         defaults = self._defaults
+        shipped: dict[str, Any] = {}
         if defaults is None:
             defaults_path = self._defaults_path or _get_defaults_yml()
             defaults = _load_defaults(defaults_path)
 
             if defaults is not None:
                 override_path = defaults_path.with_name("defaults.override.yml")
-                overrides = _load_defaults(override_path)
+                overrides = _load_defaults_override(override_path)
                 if overrides is not None:
+                    shipped = copy.deepcopy(defaults)
                     _deep_update(defaults, overrides)
                     log.info("seeder.config.override_applied", keys=list(overrides.keys()))
 
@@ -242,12 +369,36 @@ class ConfigSeeder:
                         section=section,
                         errors=exc.error_count(),
                     )
-                    continue
+                    # A refused override costs the override, not the section.
+                    if section not in shipped or shipped[section] == value:
+                        continue
+                    try:
+                        value = schema(**shipped[section]).model_dump(mode="json")
+                    except ValidationError:
+                        continue
 
             # INSERT ON CONFLICT DO NOTHING
             existing = await session.get(SettingsSection, section)
             if existing is None:
                 if section == "station":
+                    seed_path = self._station_seed_path or _get_station_seed_path()
+                    seed = _read_station_seed_file(seed_path)
+                    if seed is not None:
+                        seed_updates = {
+                            field: getattr(seed.station, field)
+                            for field in _STATION_SEED_FIELDS
+                            if field in seed.station.model_fields_set
+                        }
+                        try:
+                            validated_seed = StationSettings(**{**value, **seed_updates})
+                            value = validated_seed.model_dump(mode="json")
+                        except ValidationError as exc:
+                            log.warning(
+                                "seeder.config.invalid_station_seed",
+                                path=str(seed_path),
+                                reason="validation_failed",
+                                fields=_error_fields(exc),
+                            )
                     file_id = _read_station_id_file(self._station_id_path or _get_station_id_path())
                     station_id = file_id if file_id is not None else await _new_station_id(session)
                     value = {**value, "id": station_id}
@@ -649,11 +800,9 @@ async def run_all_seeders(
     ``ProfileMatcher`` reads ``recording.auto_enrollment`` and profiles
     during the Initial Device Scan that follows immediately after seeding.
     """
-    defaults = _load_defaults(_get_defaults_yml())
-
     # Order: recorder-critical first, then infrastructure, then optional.
     seeders: list[Seeder] = [
-        ConfigSeeder(defaults=defaults),
+        ConfigSeeder(),
         ProfileBootstrapper(),
         ModuleSeeder(),
         CloudSyncSeeder(),
