@@ -33,7 +33,11 @@
 ### Planned
 - [Web-Interface](services/web_interface.md) · [Icecast](services/icecast.md)
 - [Weather](services/weather.md) · [Tailscale](services/tailscale.md)
-- [Fleet-Agent](services/fleet_agent.md) · [Fleet Server](services/fleet.md)
+- [Fleet-Agent](services/fleet_agent.md)
+
+## Central Applications (`central/`)
+
+- [Fleet Server](services/fleet.md) *(partial)*
 
 ## Deployment
 
