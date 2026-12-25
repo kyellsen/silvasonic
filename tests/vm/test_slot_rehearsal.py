@@ -248,7 +248,7 @@ def _install_and_activate_bundle(
 ) -> None:
     remote = f"/data/update/bundles/{remote_name}"
     vm.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
-    vm.vm.copy_in(bundle_path, remote)
+    vm.vm.copy_in(bundle_path, remote, durable=True)
     vm.slot_cmd("install", remote, timeout=600.0, check=True)
     vm.slot_cmd("activate", timeout=180.0, check=True)
     rec = vm.wait_for_exit(timeout=120.0)
@@ -702,16 +702,8 @@ def test_case_03_signed_local_update_and_schema_migration(
     assert db_after["user_version"] == slot_rehearsal.image_b_schema.schema_head
     assert db_after["user_version"] > db_before["user_version"]
 
-    # Older set-aside databases pruned: none of the seeded timestamps survive (L6).
-    remaining_sa = vm.exec(
-        [
-            "sh",
-            "-c",
-            "ls -1 /var/lib/silvasonic/database/silvasonic.db.rollback-* 2>/dev/null "
-            "| grep -vE '-(wal|shm)$' || true",
-        ],
-        check=True,
-    ).stdout.split()
+    # Older set-aside databases pruned, the newest one stays for a rollback (L6, LX5).
+    remaining_sa = vm.list_set_aside_dbs()
     seeded_ts = ("20260101T000001Z", "20260101T000002Z", "20260101T000003Z")
     prune_findings = evaluate_case3_pruned_set_asides(remaining_sa, seeded_timestamps=seeded_ts)
     assert prune_findings == [], prune_findings
@@ -734,7 +726,9 @@ def test_case_03_signed_local_update_and_schema_migration(
     vm_ctrl.start(boot_timeout=180.0, wait_systemd=True)
     vm_ctrl.wait_for_recorder_segment_after_boot(timeout=120.0)
     vm_ctrl.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
-    vm_ctrl.vm.copy_in(slot_rehearsal.bundle_b_schema, "/data/update/bundles/update.slot")
+    vm_ctrl.vm.copy_in(
+        slot_rehearsal.bundle_b_schema, "/data/update/bundles/update.slot", durable=True
+    )
     vm_ctrl.slot_cmd("install", "/data/update/bundles/update.slot", timeout=600.0, check=True)
     vm_ctrl.shutdown(timeout=60.0)
 
@@ -783,10 +777,18 @@ def test_case_07_signature_and_tamper_refusal(
     vm_stage.wait_for_recorder_segment_after_boot(timeout=120.0)
 
     vm_stage.exec(["mkdir", "-p", "/data/update/bundles"], check=True)
-    vm_stage.vm.copy_in(slot_rehearsal.bundle_unsigned, "/data/update/bundles/unsigned.slot")
-    vm_stage.vm.copy_in(slot_rehearsal.bundle_foreign, "/data/update/bundles/foreign.slot")
-    vm_stage.vm.copy_in(slot_rehearsal.bundle_tampered, "/data/update/bundles/tampered.slot")
-    vm_stage.vm.copy_in(slot_rehearsal.foreign_cert, "/data/update/bundles/foreign-cert.pem")
+    vm_stage.vm.copy_in(
+        slot_rehearsal.bundle_unsigned, "/data/update/bundles/unsigned.slot", durable=True
+    )
+    vm_stage.vm.copy_in(
+        slot_rehearsal.bundle_foreign, "/data/update/bundles/foreign.slot", durable=True
+    )
+    vm_stage.vm.copy_in(
+        slot_rehearsal.bundle_tampered, "/data/update/bundles/tampered.slot", durable=True
+    )
+    vm_stage.vm.copy_in(
+        slot_rehearsal.foreign_cert, "/data/update/bundles/foreign-cert.pem", durable=True
+    )
     vm_stage.exec(["sync"], check=True)
     vm_stage.shutdown(timeout=60.0)
 

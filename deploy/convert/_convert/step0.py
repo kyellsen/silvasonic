@@ -11,6 +11,7 @@ import re
 import stat
 import struct
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,8 +25,10 @@ from _convert.common import (
     PreconditionError,
     StateStore,
     atomic_write_bytes,
+    find_unknown_top_level_entries,
     fingerprint_from_table,
     new_initial_state,
+    resolve_keep_paths,
     under_root,
     utc_now_iso,
 )
@@ -566,6 +569,8 @@ def run_step0(
     boot_part_path: Path | None = None,
     boot_fs_uuid: str | None = None,
     station_user: str = "silvasonic",
+    keep_paths: Sequence[Path] = (),
+    data_root_rel: str = "var/lib/silvasonic",
     min_memory_mib: int = DEFAULT_MIN_MEMORY_MIB,
     boot_slot_bytes: int = gpt.BOOT_SLOT_SIZE_BYTES,
     root_slot_bytes: int = gpt.ROOT_SLOT_SIZE_BYTES,
@@ -667,6 +672,32 @@ def run_step0(
     nvme_awun = _read_nvme_atomic_write_unit(root, disk_path)
     changed_pkg_files = _read_changed_package_files(root)
 
+    # LF17/LF18/LF19: Validate --keep entries (recordings + external top-level dirs) and
+    # report any non-Debian top-level entries on the root filesystem on day 1.
+    recorder_dir = under_root(root, f"{data_root_rel}/recorder")
+    resolved_keeps = resolve_keep_paths(keep_paths, root_dir=root, recorder_dir=recorder_dir)
+    state_exempt: set[str] = set()
+    root_res = root.resolve()
+    state_res = state_dir.resolve(strict=False)
+    if state_res != root_res and state_res.is_relative_to(root_res):
+        state_exempt.add(state_res.relative_to(root_res).parts[0])
+    unknown_top = find_unknown_top_level_entries(
+        root, exempt_names=state_exempt | set(resolved_keeps.external_dir_names)
+    )
+    if unknown_top:
+        print(
+            "Non-Debian top-level entries found on root (step 11 will refuse unless kept/removed):"
+        )
+        for item in unknown_top:
+            print(f"  /{item['name']} ({item['file_count']} file(s), {item['total_bytes']} bytes)")
+    if resolved_keeps.external_dirs:
+        print("Kept external directories recorded by step 0:")
+        for ext_d in resolved_keeps.external_dirs:
+            print(
+                f"  {ext_d['abs_path']} ({ext_d['file_count']} file(s), "
+                f"{ext_d['total_bytes']} bytes)"
+            )
+
     lbs_raw = nvme_awun.get("logical_block_size")
     if isinstance(lbs_raw, str) and lbs_raw.isdigit():
         logical_sector_bytes = int(lbs_raw)
@@ -731,6 +762,8 @@ def run_step0(
         "nvme_atomic_write_unit": nvme_awun,
         "changed_package_files_count": len(changed_pkg_files),
         "changed_package_files": changed_pkg_files,
+        "unknown_top_level_entries": unknown_top,
+        "kept_spec": resolved_keeps.to_state_spec(),
     }
 
     if blockers:
@@ -775,6 +808,13 @@ def run_step0(
                 station_user=user_info,
                 mbr_id_files=mbr_refs["rewritable"],
             )
+        # L2: re-running step0 --apply without --keep preserves an existing non-empty kept_spec.
+        prev_spec = state.get("kept_spec")
+        has_prev_keeps = isinstance(prev_spec, dict) and bool(
+            prev_spec.get("recordings") or prev_spec.get("external_dirs")
+        )
+        if keep_paths or not has_prev_keeps:
+            state["kept_spec"] = resolved_keeps.to_state_spec()
         state["steps"]["0"] = {
             "status": status,
             "completed_at": utc_now_iso(),

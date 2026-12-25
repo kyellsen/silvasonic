@@ -69,6 +69,7 @@ from silvasonic.test_utils.station_vm.vm import (
     detect_kvm,
     parse_usernet_hostfwd_port,
     qemu_binary_for_arch,
+    sync_and_verify_guest_file,
 )
 
 _VALID_DISK_CACHES: frozenset[str] = frozenset(
@@ -991,8 +992,15 @@ class FirmwareStationVm:
             text=True,
         )
 
-    def copy_in(self, local_path: Path, remote_path: str, *, recursive: bool = False) -> None:
-        """Copy ``local_path`` into the running VM over loopback SCP."""
+    def copy_in(
+        self,
+        local_path: Path,
+        remote_path: str,
+        *,
+        recursive: bool = False,
+        durable: bool = False,
+    ) -> None:
+        """Copy ``local_path`` into the running VM over loopback SCP (LX1 durable option)."""
         argv = build_scp_to_cmd(
             port=self.ssh_port,
             key_path=self.ssh_key,
@@ -1003,6 +1011,11 @@ class FirmwareStationVm:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=180.0, check=False)
         if proc.returncode != 0:
             raise VmError(f"scp {local_path} -> {remote_path} failed: {proc.stderr.strip()}")
+        if durable:
+            if recursive:
+                self.exec(["sync"], check=True)
+            else:
+                sync_and_verify_guest_file(self.exec, local_path, remote_path)
 
     def write_file(
         self,

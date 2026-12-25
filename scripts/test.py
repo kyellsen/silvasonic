@@ -14,9 +14,10 @@ Usage:
     python3 scripts/test.py smoke         # native station + fleet server smoke tests
     python3 scripts/test.py e2e           # Playwright browser tests
     python3 scripts/test.py box           # station-in-a-box (Debian 13 + systemd)
-    python3 scripts/test.py vm            # station VM (Debian 13 under QEMU)
-    python3 scripts/test.py vm-slots      # real-image A/B slot rehearsal (parallel, KVM)
-    python3 scripts/test.py all           # all non-HW tests (unit+rust+int+system+smoke+e2e)
+    python3 scripts/test.py vm               # station VM (Debian 13 under QEMU)
+    python3 scripts/test.py vm-slots         # real-image A/B slot rehearsal (parallel, KVM)
+    python3 scripts/test.py vm-slots-faults  # slot fault rehearsal (cases 4, 5, 6, 10, 11)
+    python3 scripts/test.py all              # all non-HW tests (unit+rust+int+system+smoke+e2e)
 """
 
 from __future__ import annotations
@@ -340,6 +341,8 @@ def cmd_vm() -> list[str]:
         "pytest",
         *tier_dirs("vm"),
         "--ignore=tests/vm/test_slot_rehearsal.py",
+        "--ignore=tests/vm/test_slot_first_boot.py",
+        "--ignore=tests/vm/test_slot_rehearsal_faults.py",
         "-m",
         "vm",
         "-p",
@@ -416,6 +419,7 @@ def cmd_vm_slots() -> list[str]:
         "--no-sync",
         "pytest",
         "tests/vm/test_slot_rehearsal.py",
+        "tests/vm/test_slot_first_boot.py",
         "-m",
         "vm",
         "-p",
@@ -426,6 +430,34 @@ def cmd_vm_slots() -> list[str]:
         "timeout=600",
         "--durations=10",
         "--tb=short",
+        "-v",
+    ]
+    if workers > 1:
+        cmd.extend(["-n", str(workers)])
+    return cmd
+
+
+def cmd_vm_slots_faults() -> list[str]:
+    """Build pytest command for A/B slot fault rehearsal (cases 4, 5, 6, 10, 11; offline)."""
+    workers = _vm_slot_workers()
+    cmd = [
+        "uv",
+        "run",
+        "--offline",
+        "--no-sync",
+        "pytest",
+        "tests/vm/test_slot_rehearsal_faults.py",
+        "-m",
+        "vm",
+        "-p",
+        "no:cov",
+        "--override-ini",
+        'addopts="--import-mode=importlib"',
+        "--override-ini",
+        "timeout=1500",
+        "--durations=10",
+        "--tb=short",
+        "-rfEP",
         "-v",
     ]
     if workers > 1:
@@ -820,11 +852,11 @@ def run_vm() -> int:
 
 def run_vm_slots() -> int:
     """Run real-image A/B slot rehearsal offline against images from ``just build-vm-slots``."""
-    raw_budget = os.environ.get("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "600").strip()
+    raw_budget = os.environ.get("SILVASONIC_VM_SLOT_MAX_TOTAL_S", "900").strip()
     try:
-        max_total_s = float(raw_budget) if raw_budget else 600.0
+        max_total_s = float(raw_budget) if raw_budget else 900.0
     except ValueError:
-        max_total_s = 600.0
+        max_total_s = 900.0
     start = time.monotonic()
     rc = _pytest(
         "VM-Slots",
@@ -836,6 +868,29 @@ def run_vm_slots() -> int:
         print_error(
             f"VM-Slots took {elapsed:.1f}s, exceeding the R9 wall-clock budget of "
             f"{max_total_s:.0f}s (set SILVASONIC_VM_SLOT_MAX_TOTAL_S=0 to disable for TCG)."
+        )
+        return 1
+    return rc
+
+
+def run_vm_slots_faults() -> int:
+    """Run real-image A/B slot fault rehearsal (cases 4, 5, 6, 10, 11) under 30-min budget."""
+    raw_budget = os.environ.get("SILVASONIC_VM_SLOT_FAULTS_MAX_TOTAL_S", "1800").strip()
+    try:
+        max_total_s = float(raw_budget) if raw_budget else 1800.0
+    except ValueError:
+        max_total_s = 1800.0
+    start = time.monotonic()
+    rc = _pytest(
+        "VM-Slots-Faults",
+        cmd_vm_slots_faults(),
+        memory_limit=memory_max(default=VM_SLOTS_DEFAULT_MEMORY_MAX),
+    )
+    elapsed = time.monotonic() - start
+    if rc == 0 and max_total_s > 0 and elapsed > max_total_s:
+        print_error(
+            f"VM-Slots-Faults took {elapsed:.1f}s, exceeding the R7 wall-clock budget of "
+            f"{max_total_s:.0f}s (set SILVASONIC_VM_SLOT_FAULTS_MAX_TOTAL_S=0 to disable for TCG)."
         )
         return 1
     return rc
@@ -930,6 +985,7 @@ SUITES: dict[str, Callable[[], int]] = {
     "box": run_box,
     "vm": run_vm,
     "vm-slots": run_vm_slots,
+    "vm-slots-faults": run_vm_slots_faults,
     "test": run_test,
     "all": run_all,
     "cov-all": run_cov_all,
@@ -964,7 +1020,7 @@ def main() -> None:
     # Box and VM tests run inside isolated Debian 13 guests and must not trigger
     # scripts/setup.py implicitly (D5: avoids printing generated .env credentials
     # or creating ~/workspaces inside a fresh clone).
-    if suite not in ("box", "vm", "vm-slots"):
+    if suite not in ("box", "vm", "vm-slots", "vm-slots-faults"):
         ensure_initialized()
     configure_podman_env()
     configure_blas_env()

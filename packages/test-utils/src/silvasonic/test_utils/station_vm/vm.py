@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -359,6 +360,47 @@ def _create_qcow2_overlay(backing_image: Path, overlay_path: Path) -> Path:
     if proc.returncode != 0:
         raise VmError(f"qemu-img create overlay failed: {proc.stderr.strip()}")
     return overlay_path
+
+
+def sync_and_verify_guest_file(
+    exec_fn: Callable[..., VmCommandResult],
+    local_path: Path,
+    remote_path: str,
+) -> str:
+    """Fsync ``remote_path`` and its parent directory in the guest and verify its SHA-256 (LX1)."""
+    h = hashlib.sha256()
+    with local_path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            h.update(chunk)
+    expected_sha = h.hexdigest()
+
+    verify_py = (
+        "import hashlib, os; from pathlib import Path\n"
+        f"p = Path({remote_path!r})\n"
+        "fd = os.open(p, os.O_RDONLY)\n"
+        "try:\n"
+        "    os.fsync(fd)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+        "dfd = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)\n"
+        "try:\n"
+        "    os.fsync(dfd)\n"
+        "finally:\n"
+        "    os.close(dfd)\n"
+        "h = hashlib.sha256()\n"
+        "with p.open('rb') as fh:\n"
+        "    while chunk := fh.read(1048576):\n"
+        "        h.update(chunk)\n"
+        "print(h.hexdigest())\n"
+    )
+    res = exec_fn(["python3", "-I", "-B", "-c", verify_py], check=True)
+    guest_sha = res.stdout.strip().splitlines()[-1].strip() if res.stdout.strip() else ""
+    if guest_sha != expected_sha:
+        raise VmError(
+            f"staged guest file {remote_path} SHA-256 mismatch after fsync: "
+            f"expected {expected_sha}, got {guest_sha!r}"
+        )
+    return guest_sha
 
 
 class StationVm:
@@ -700,7 +742,14 @@ class StationVm:
             text=True,
         )
 
-    def copy_in(self, local_path: Path, remote_path: str, *, recursive: bool = False) -> None:
+    def copy_in(
+        self,
+        local_path: Path,
+        remote_path: str,
+        *,
+        recursive: bool = False,
+        durable: bool = False,
+    ) -> None:
         """Copy ``local_path`` into the running VM over loopback SCP."""
         argv = build_scp_to_cmd(
             port=self.ssh_port,
@@ -715,6 +764,11 @@ class StationVm:
                 f"scp {local_path} -> {remote_path} failed (exit {proc.returncode}): "
                 f"{proc.stderr.strip()}"
             )
+        if durable:
+            if recursive:
+                self.exec(["sync"], check=True)
+            else:
+                sync_and_verify_guest_file(self.exec, local_path, remote_path)
 
     def write_file(
         self,
@@ -993,24 +1047,26 @@ class StationVm:
         )
 
     def stage_tarball(self, tarball_path: Path, *, refresh_scripts: bool = True) -> str:
-        """Copy ``tarball_path`` into ``/root/silvasonic-release`` and extract operator scripts."""
+        """Copy ``tarball_path`` into ``/root/silvasonic-release``, fsync, verify SHA-256 (LX1)."""
         self.exec(["install", "-d", "-m", "0700", STAGED_RELEASE_DIR], check=True)
         dest = f"{STAGED_RELEASE_DIR}/{tarball_path.name}"
         self.copy_in(tarball_path, dest)
         self.exec(["chmod", "0644", dest], check=True)
+        sync_and_verify_guest_file(self.exec, tarball_path, dest)
 
         if refresh_scripts:
             self.exec(
                 ["python3", "-I", "-B", "-c", build_extract_operator_scripts_py(dest)],
                 check=True,
             )
+            self.exec(["sync"], check=True)
         return dest
 
     def stage_models_cache(self, host_cache_dir: Path) -> str:
         """Copy the offline stand-in models cache into ``/root/silvasonic-models-cache``."""
         dest = "/root/silvasonic-models-cache"
         self.exec(["rm", "-rf", dest], check=True)
-        self.copy_in(host_cache_dir, dest, recursive=True)
+        self.copy_in(host_cache_dir, dest, recursive=True, durable=True)
         self.exec(["chmod", "0700", dest], check=True)
         return dest
 

@@ -143,6 +143,7 @@ def _build_ab_gpt_disk(
     bootsel_files: dict[str, bytes] | None = None,
     boot_a_files: dict[str, bytes] | None = None,
     boot_b_files: dict[str, bytes] | None = None,
+    data_type: str = _BASIC_DATA,
 ) -> Path:
     """Build a compact 6-partition GPT disk matching ADR-0044 §5.2."""
     p_sec = 4096  # 2 MiB per FAT partition (valid FAT12)
@@ -158,7 +159,7 @@ def _build_ab_gpt_disk(
                 2048 + p_sec - 1,
                 "bootsel",
             ),
-            (2, _LINUX_FS, "00000000-0000-0000-0000-000000000002", 6144, 8191, "data"),
+            (2, data_type, "00000000-0000-0000-0000-000000000002", 6144, 8191, "data"),
             (
                 3,
                 _BASIC_DATA,
@@ -653,6 +654,27 @@ class TestResolveBootPlanOnFabricatedImages:
         assert plan.partition_index == 3
         assert plan.kernel_name == "vmlinuz"
         assert plan.cmdline_name == "cmdline-a.txt"
+
+
+@pytest.mark.unit
+class TestTheFirmwareCountsBasicDataOnly:
+    """A Pi 5 took ``reboot 3`` for ``boot-b`` while ``data`` had the Linux type."""
+
+    @pytest.mark.parametrize(
+        ("data_type", "asked", "label"),
+        [
+            (_BASIC_DATA, 3, "boot-a"),
+            (_BASIC_DATA, 4, "boot-b"),
+            (_LINUX_FS, 2, "boot-a"),
+            (_LINUX_FS, 3, "boot-b"),
+        ],
+    )
+    def test_number_is_the_place_among_the_basic_data_partitions(
+        self, tmp_path: Path, data_type: str, asked: int, label: str
+    ) -> None:
+        disk = _build_ab_gpt_disk(tmp_path / "ab.raw", data_type=data_type)
+        plan = resolve_boot_plan(disk, explicit_partition=asked)
+        assert (plan.partition_index, plan.partition_label) == (asked, label)
 
 
 class TestTrybootStateMachineAndGuestChannel:
