@@ -653,3 +653,142 @@ class TestReader:
         assert ("silvasonic.api.app", "silvasonic.fleet.app") in api_broken
         central_broken = central_disallowed_reaches(graph, central_apps={"fleet", "atlas"})
         assert ("silvasonic.fleet.app", "silvasonic.atlas.app") in central_broken
+
+    def test_r1_fleet_agent_held_to_database_and_transitive_sees_function_imports(self) -> None:
+        """R1 (seeds 5, E03a, E03b): fleet_agent forbids DATABASE; chains see function imports."""
+        graph = _graph_of(
+            {
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.agent": (
+                    "import sqlalchemy\ndef helper():\n    import sqlite3\n"
+                ),
+                "silvasonic.network_helper/": "",
+                "silvasonic.network_helper.service": ("def run():\n    import sqlite3\n"),
+                "silvasonic.network_helper.chain": (
+                    "def run():\n    import silvasonic.core.db_wrapper\n"
+                ),
+                "silvasonic.core/": "",
+                "silvasonic.core.db_wrapper": "import sqlalchemy\n",
+            }
+        )
+        broken = set().union(*(violations(graph, rule) for rule in RULES))
+        assert any(
+            imp == "silvasonic.fleet_agent.agent" and "sqlalchemy" in tgt for imp, tgt in broken
+        ), broken
+        assert any(
+            imp == "silvasonic.fleet_agent.agent" and "sqlite3" in tgt for imp, tgt in broken
+        ), broken
+        assert any(
+            imp == "silvasonic.network_helper.service" and "sqlite3" in tgt for imp, tgt in broken
+        ), broken
+        assert any(
+            imp == "silvasonic.network_helper.chain" and "sqlalchemy" in tgt for imp, tgt in broken
+        ), broken
+
+    def test_r1_dynamic_imports_caught_for_silvasonic_and_database(self) -> None:
+        """R1 (seed 2): importlib.import_module and __import__ are seen by the graph."""
+        graph = _graph_of(
+            {
+                "silvasonic.bats/": "",
+                "silvasonic.bats.bad": (
+                    "import importlib\n"
+                    "def f():\n"
+                    "    importlib.import_module('silvasonic.birdnet.labels')\n"
+                    "    __import__('silvasonic.birdnet.engine')\n"
+                ),
+                "silvasonic.birdnet/": "",
+                "silvasonic.birdnet.labels": "",
+                "silvasonic.birdnet.engine": "",
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.bad": (
+                    "import importlib\ndef f():\n    importlib.import_module('sqlite3')\n"
+                ),
+            }
+        )
+        broken = set().union(*(violations(graph, rule) for rule in RULES))
+        assert ("silvasonic.bats.bad", "silvasonic.birdnet.labels") in broken
+        assert ("silvasonic.bats.bad", "silvasonic.birdnet.engine") in broken
+        assert any(
+            imp == "silvasonic.fleet_agent.bad" and "sqlite3" in tgt for imp, tgt in broken
+        ), broken
+
+    def test_r3_pull_and_analysis_models_restricted_to_analyzers_and_analysis(self) -> None:
+        """R3 (seed 8): only analyzers and silvasonic.analysis may import pull/analysis_models."""
+        graph = _graph_of(
+            {
+                "silvasonic.api/": "",
+                "silvasonic.api.bad": (
+                    "from silvasonic.core.database.pull import release_exhausted\n"
+                    "from silvasonic.core.database.analysis_models import register_analysis_model\n"
+                ),
+                "silvasonic.bats/": "",
+                "silvasonic.bats.ok": (
+                    "from silvasonic.core.database.pull import count_pending\n"
+                    "from silvasonic.core.database.analysis_models import register_analysis_model\n"
+                ),
+                "silvasonic.birdnet/": "",
+                "silvasonic.birdnet.ok": ("from silvasonic.core.database.pull import claim_next\n"),
+                "silvasonic.analysis/": "",
+                "silvasonic.analysis.ok": ("from silvasonic.core.database.pull import finish\n"),
+                "silvasonic.core/": "",
+                "silvasonic.core.database/": "",
+                "silvasonic.core.database.pull": "",
+                "silvasonic.core.database.analysis_models": "",
+            }
+        )
+        broken = set().union(*(violations(graph, rule) for rule in RULES))
+        assert ("silvasonic.api.bad", "silvasonic.core.database.pull") in broken
+        assert ("silvasonic.api.bad", "silvasonic.core.database.analysis_models") in broken
+        assert not any(imp.endswith(".ok") for imp, _ in broken), broken
+
+    def test_m1_lazy_package_home_resolution_catches_all_spellings(self) -> None:
+        """R8 M1: names from lazy core.schemas / core.database resolve to their home module."""
+        schemas_init = (
+            "_HOME: dict[str, str] = {\n"
+            "    'StationSettings': 'silvasonic.core.schemas.settings',\n"
+            "    'MicrophoneProfile': 'silvasonic.core.schemas.microphones',\n"
+            "}\n"
+        )
+        db_init = "_HOME = {\n    'get_session': 'silvasonic.core.database.session',\n}\n"
+        graph = _graph_of(
+            {
+                "silvasonic.core/": "",
+                "silvasonic.core.schemas/": schemas_init,
+                "silvasonic.core.schemas.settings": "",
+                "silvasonic.core.schemas.microphones": "",
+                "silvasonic.core.schemas.api": (
+                    "from silvasonic.core.schemas import StationSettings\n"
+                ),
+                "silvasonic.core.database/": db_init,
+                "silvasonic.core.database.session": "",
+                "silvasonic.fleet/": "",
+                "silvasonic.fleet.func_schema": (
+                    "def f():\n    from silvasonic.core.schemas import StationSettings\n"
+                ),
+                "silvasonic.fleet.unreferenced": (
+                    "from silvasonic.core.schemas import StationSettings\n"
+                ),
+                "silvasonic.fleet.func_db": (
+                    "def f():\n    from silvasonic.core.database import get_session\n"
+                ),
+                "silvasonic.fleet.star": "from silvasonic.core.schemas import *\n",
+                "silvasonic.fleet.attr": (
+                    "import silvasonic.core.schemas as s\ndef f():\n    return s.StationSettings\n"
+                ),
+                "silvasonic.fleet.via_allowed": "from silvasonic.core.schemas import api\n",
+                "silvasonic.fleet.allowed_lazy": (
+                    "from silvasonic.core.schemas import MicrophoneProfile\n"
+                ),
+            }
+        )
+        found = central_disallowed_reaches(graph)
+        assert ("silvasonic.fleet.func_schema", "silvasonic.core.schemas.settings") in found
+        assert ("silvasonic.fleet.unreferenced", "silvasonic.core.schemas.settings") in found
+        assert ("silvasonic.fleet.func_db", "silvasonic.core.database.session") in found
+        assert ("silvasonic.fleet.star", "silvasonic.core.schemas.settings") in found
+        assert ("silvasonic.fleet.attr", "silvasonic.core.schemas.settings") in found
+        assert (
+            "silvasonic.fleet.via_allowed",
+            "silvasonic.core.schemas.api -> silvasonic.core.schemas.settings",
+        ) in found
+        assert not any(imp == "silvasonic.fleet.allowed_lazy" for imp, _ in found), found
