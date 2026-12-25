@@ -586,7 +586,10 @@ class TestModels:
         for path in (SUMMARY, CATEGORIES, TIMELINE, HEATMAP, CONFIDENCE):
             response = await client.get(path, params={"bucket": "day"})
             assert response.status_code == 422, path
-            error = response.json()["errors"][0]
+            body = response.json()
+            assert body["analyzer"] == "birdnet"
+            assert body["model_ids"] == sorted([TEST_MODEL_ID, newer])
+            error = body["errors"][0]
             assert (error["pointer"], error["code"]) == ("model_id", "not_supported")
             assert newer in error["detail"]
         for model in (TEST_MODEL_ID, newer):

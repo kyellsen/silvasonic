@@ -346,6 +346,89 @@ class TestTimeline:
         assert selected[0]["model_id"] == new_id
         assert [entry for entry in logs if entry["event"] == "fleet_agent.read_failed"] == []
 
+    async def test_mixed_model_422_reads_structured_fields_without_parsing_prose(
+        self, station_api: StationApi
+    ) -> None:
+        """Structured ``analyzer`` and ``model_ids`` on the 422 problem avoid prose parsing."""
+        old_id = "birdnet-2-4-55f3e405"
+        new_id = "birdnet-global-12k-3-0-1486452f"
+        original_handle = station_api.handle
+
+        def structured_handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/stats/detections/timeline":
+                station_api.requests.append(request)
+                model_id = request.url.params.get("model_id")
+                analyzer = request.url.params.get("analyzer")
+                bucket = request.url.params.get("bucket")
+                if analyzer == "bats":
+                    return httpx.Response(
+                        200,
+                        json={"bucket": "day", "timezone": "UTC", "items": []},
+                    )
+                if model_id is None:
+                    return httpx.Response(
+                        422,
+                        json={
+                            "code": "validation_failed",
+                            "detail": "The request has an invalid parameter.",
+                            "analyzer": "birdnet",
+                            "model_ids": [old_id, new_id],
+                            "errors": [
+                                {
+                                    "pointer": "model_id",
+                                    "code": "not_supported",
+                                    "detail": "Multiple models cannot be summed.",
+                                }
+                            ],
+                        },
+                    )
+                if bucket == "hour":
+                    start = (
+                        "2026-12-30T20:00:00Z" if model_id == old_id else "2027-01-01T06:00:00Z"
+                    )
+                    return httpx.Response(
+                        200,
+                        json={
+                            "bucket": "hour",
+                            "timezone": "UTC",
+                            "items": [{"start": start, "detection_count": 3, "species_count": 1}],
+                        },
+                    )
+                assert model_id == new_id
+                return httpx.Response(
+                    200,
+                    json={
+                        "bucket": "day",
+                        "timezone": "UTC",
+                        "items": [
+                            {
+                                "start": "2027-01-01T00:00:00Z",
+                                "detection_count": 7,
+                                "species_count": 2,
+                            }
+                        ],
+                    },
+                )
+            return original_handle(request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(structured_handle), base_url="http://api:8000"
+        ) as client:
+            report = await Collector(client).collect(NOW)
+
+        assert report is not None
+        assert report["detection_timeline"] == {
+            "bucket": "day",
+            "timezone": "UTC",
+            "items": [
+                {
+                    "start": "2027-01-01T00:00:00Z",
+                    "detection_count": 7,
+                    "species_count": 2,
+                }
+            ],
+        }
+
     async def test_mixed_model_422_logs_failure_when_probes_fail(
         self, station_api: StationApi
     ) -> None:
