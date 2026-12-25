@@ -196,12 +196,12 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
         override = Path(raw.strip()) if raw and raw.strip() else None
         return marker_path(self.analyzer, markers_dir=override)
 
-    def _health_component(self) -> HealthComponent | str:
+    def _health_component(self) -> HealthComponent:
         """Resolve this worker's closed ``HealthComponent`` enum member."""
         try:
             return HealthComponent(self.analyzer)
         except ValueError:
-            return self.analyzer
+            return HealthComponent.SERVICE
 
     def _enter_idle_state(self) -> None:
         """Report healthy idle state for liveness and status heartbeats."""

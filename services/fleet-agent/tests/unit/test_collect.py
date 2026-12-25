@@ -383,9 +383,7 @@ class TestTimeline:
                         },
                     )
                 if bucket == "hour":
-                    start = (
-                        "2026-12-30T20:00:00Z" if model_id == old_id else "2027-01-01T06:00:00Z"
-                    )
+                    start = "2026-12-30T20:00:00Z" if model_id == old_id else "2027-01-01T06:00:00Z"
                     return httpx.Response(
                         200,
                         json={

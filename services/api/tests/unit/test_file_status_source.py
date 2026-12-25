@@ -154,9 +154,7 @@ class TestFileStatusSource:
 
         assert set(result.by_instance) == {"ok-mic"}
         refused = [
-            entry
-            for entry in file_logs
-            if entry["event"] == "api.heartbeat_unsupported_version"
+            entry for entry in file_logs if entry["event"] == "api.heartbeat_unsupported_version"
         ]
         assert len(refused) == 2
         assert {entry["contract_version"] for entry in refused} == {2}
@@ -166,9 +164,7 @@ class TestFileStatusSource:
 
         assert parsed == {}
         redis_refused = [
-            entry
-            for entry in redis_logs
-            if entry["event"] == "api.heartbeat_unsupported_version"
+            entry for entry in redis_logs if entry["event"] == "api.heartbeat_unsupported_version"
         ]
         assert len(redis_refused) == 2
 

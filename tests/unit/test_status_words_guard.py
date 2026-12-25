@@ -236,12 +236,17 @@ class TestNoStatusWordLiteralsInServices:
                     if func_name in {"update_status", "hold_unhealthy", "report_condition"}:
                         if node.args and (lit := _str_literal(node.args[0])) is not None:
                             violations.append(
-                                f"{rel}:{node.lineno}: literal component name {lit!r} in {func_name}()"
+                                f"{rel}:{node.lineno}: literal component name {lit!r} "
+                                f"in {func_name}()"
                             )
                         for kw in node.keywords:
-                            if kw.arg == "component" and (lit := _str_literal(kw.value)) is not None:
+                            if (
+                                kw.arg == "component"
+                                and (lit := _str_literal(kw.value)) is not None
+                            ):
                                 violations.append(
-                                    f"{rel}:{node.lineno}: literal component={lit!r} in {func_name}()"
+                                    f"{rel}:{node.lineno}: literal component={lit!r} "
+                                    f"in {func_name}()"
                                 )
                             if kw.arg == "state" and (lit := _str_literal(kw.value)) is not None:
                                 violations.append(
@@ -260,7 +265,8 @@ class TestNoStatusWordLiteralsInServices:
                             and (lit := _str_literal(node.args[2])) in FORBIDDEN_STATE_LITERALS
                         ):
                             violations.append(
-                                f"{rel}:{node.lineno}: literal state word {lit!r} as details in update_status()"
+                                f"{rel}:{node.lineno}: literal state word {lit!r} "
+                                "as details in update_status()"
                             )
 
                     # No literal lookup of component names in components_of(beat).get(...)
@@ -274,7 +280,8 @@ class TestNoStatusWordLiteralsInServices:
                         and (lit := _str_literal(node.args[0])) is not None
                     ):
                         violations.append(
-                            f"{rel}:{node.lineno}: literal component name {lit!r} in components_of().get()"
+                            f"{rel}:{node.lineno}: literal component name {lit!r} "
+                            "in components_of().get()"
                         )
 
         assert violations == [], "Forbidden status word literals found:\n" + "\n".join(violations)
@@ -301,7 +308,8 @@ class TestNoStatusWordLiteralsInServices:
                             and inner.value in ANALYSIS_META_LITERALS
                         ):
                             violations.append(
-                                f"{rel}:{inner.lineno}: literal analysis meta key {inner.value!r} in {node.name}()"
+                                f"{rel}:{inner.lineno}: literal analysis meta key "
+                                f"{inner.value!r} in {node.name}()"
                             )
 
         assert violations == [], "Forbidden meta.analysis literals found:\n" + "\n".join(violations)
