@@ -3,6 +3,8 @@
 > **Status:** Amended by [ADR-0042](0042-native-units-rust-first.md) and [ADR-0051](0051-rust-recorder-and-flac-first-storage.md) • **Date:** 2026-12-02 (accepted by Kyell on 2026-12-02)
 >
 > **Amended 2026-12-10 / 2026-12-11 ([ADR-0042](0042-native-units-rust-first.md) B-12, [ADR-0051](0051-rust-recorder-and-flac-first-storage.md)):** The admission rule of §2 (when a building block may move to Rust) **stays in force**; the earlier exclusions (keeping the superseded [ADR-0024](0024-ffmpeg-audio-engine.md) capture engine and keeping all Rust in one crate / one wheel) are replaced by [ADR-0042](0042-native-units-rust-first.md) and [ADR-0051](0051-rust-recorder-and-flac-first-storage.md) (standalone native Rust Recorder binary, Rust crates where the admission rule is met, and a later Rust network helper strictly for security so no interpreter runs as root).
+>
+> **Amended 2026-12-25 ([ADR-0059](0059-station-services-to-rust.md)):** the admission rule of §2 holds for kernels inside a Python program. A whole station service moves to Rust under the conditions of ADR-0059 §2.1 instead.
 
 ## 1. Context & Problem
 

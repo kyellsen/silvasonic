@@ -116,6 +116,7 @@ A new Tier 1 service, optional, started only on a station that has a fleet serve
 
 ### 2.7 Server and Console
 
+*   *Amended 2026-12-25 ([ADR-0058](0058-central-applications.md)):* the server is a central application and its code moves to `central/fleet`.
 *   **The server is a service of this repository,** `services/fleet` ([`docs/services/fleet.md`](../services/fleet.md)): FastAPI on the stack of the `api` service, one container.
 *   **Where it runs.** When this ADR was proposed on 2026-12-05, two places were weighed: a rented VM and a home machine that runs day and night, such as `brain`; the server had to fit both. On 2026-12-06 `brain` was chosen initially. **Amended 2026-12-11 (AS-IS decision; live VM rollout TO-BE):** stage 1 runs on a small VM under `fleet.silvasonic.de`, not on the home server:
     *   **Public station paths behind Caddy:** Caddy terminates TLS with a Let's Encrypt certificate for `fleet.silvasonic.de` and proxies only the public listener's station/health paths (port 8000); every other path answers `404`.

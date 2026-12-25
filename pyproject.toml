@@ -113,7 +113,7 @@ target-version = "py314"
 # them with `python3`, CI on ubuntu-latest and the station run them there. That
 # is 3.12 on ubuntu-24.04: keep ruff from writing newer syntax (e.g. 3.14's
 # `except A, B:`) into them. What must parse newer code runs under `uv run`.
-per-file-target-version = { "scripts/**" = "py312", "deploy/slot/**" = "py311", "deploy/layout/**" = "py312", "packages/test-utils/src/silvasonic/test_utils/station_vm/assets/**" = "py313", "packages/test-utils/src/silvasonic/test_utils/station_box/assets/**" = "py313", "deploy/convert/**" = "py313" }
+per-file-target-version = { "scripts/**" = "py312", "deploy/slot/**" = "py311", "deploy/layout/**" = "py312", "deploy/provision/**" = "py312", "packages/test-utils/src/silvasonic/test_utils/station_vm/assets/**" = "py313", "packages/test-utils/src/silvasonic/test_utils/station_box/assets/**" = "py313", "deploy/convert/**" = "py313" }
 exclude = [
     ".git",
     ".ruff_cache",
@@ -163,18 +163,19 @@ mypy-init-return = true
 # call is checked for missing, unknown and aliased fields, frozen models and
 # (in pydantic's lax mode) the argument types.
 [tool.ty.src]
-include = ["conftest.py", "deploy/layout", "deploy/slot/usr/local/libexec", "packages", "scripts", "services", "tests"]
+include = ["conftest.py", "deploy/layout", "deploy/provision", "deploy/slot/usr/local/libexec", "packages", "scripts", "services", "tests"]
 
 [tool.ty.environment]
 # scripts/ import their siblings by bare name (`from common import ...`), as
 # Python puts a script's folder on sys.path, and tests/unit imports them the
 # same way. deploy/slot/usr/local/libexec holds the stdlib silvasonic_slot
 # package installed into A/B slot roots (ADR-0044 §5.4). deploy/layout holds
-# the stdlib silvasonic_layout package (ADR-0057 §2.2). The packages and
-# services need no entry: uv installs every workspace member editable, and ty
-# follows those installs into the shared `silvasonic` namespace, a new service
-# included.
-extra-paths = ["scripts", "deploy/layout", "deploy/slot/usr/local/libexec"]
+# the stdlib silvasonic_layout package (ADR-0057 §2.2). deploy/provision holds
+# the stdlib workstation provisioning CLI and _provision modules (ADR-0057 §2.4).
+# The packages and services need no entry: uv installs every workspace member
+# editable, and ty follows those installs into the shared `silvasonic` namespace,
+# a new service included.
+extra-paths = ["scripts", "deploy/layout", "deploy/provision", "deploy/slot/usr/local/libexec"]
 
 [tool.ty.analysis]
 # The BirdNET spikes (scripts/spikes/birdnet/) import birdnetlib, which the
