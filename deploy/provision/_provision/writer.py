@@ -744,7 +744,10 @@ def write_station(
                 # warns to wipe the refused medium (M1), and revoke any freshly minted token (L1).
                 with contextlib.suppress(ledger.LedgerError):
                     ledger.mark_started_refused(
-                        ledger_path, reservation.name, started_event.timestamp
+                        ledger_path,
+                        reservation.name,
+                        started_event.timestamp,
+                        attempt_id=started_event.attempt_id,
                     )
                 if token_id is not None and active_fleet_client is not None:
                     with contextlib.suppress(Exception):

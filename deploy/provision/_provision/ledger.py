@@ -80,6 +80,7 @@ _ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
         "token_status",
         "ssh_host_key_fingerprints",
         "timestamp",
+        "attempt_id",
     }
 )
 
@@ -162,11 +163,12 @@ class LedgerEvent:
     token_status: str | None = None
     ssh_host_key_fingerprints: Mapping[str, str] | None = None
     timestamp: str = ""
+    attempt_id: str | None = None
     schema_version: int = LEDGER_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a compact deterministic dictionary."""
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "event": self.event,
             "batch_id": self.batch_id,
@@ -186,6 +188,9 @@ class LedgerEvent:
             ),
             "timestamp": self.timestamp or utc_now_iso(),
         }
+        if self.attempt_id is not None:
+            out["attempt_id"] = self.attempt_id
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LedgerEvent:
@@ -235,6 +240,14 @@ class LedgerEvent:
                 raise ValueError("ssh_host_key_fingerprints must be a string map or null")
             fps = dict(raw_fps)
 
+        raw_attempt_id = data.get("attempt_id")
+        attempt_id: str | None = None
+        if raw_attempt_id is not None:
+            if not isinstance(raw_attempt_id, str) or not raw_attempt_id:
+                raise ValueError("attempt_id must be a non-empty UUID string or null")
+            uuid.UUID(raw_attempt_id)
+            attempt_id = raw_attempt_id
+
         return cls(
             schema_version=LEDGER_SCHEMA_VERSION,
             event=event_kind,
@@ -258,6 +271,7 @@ class LedgerEvent:
             ),
             ssh_host_key_fingerprints=fps,
             timestamp=timestamp,
+            attempt_id=attempt_id,
         )
 
 
@@ -363,7 +377,22 @@ def _validate_claims_mapping(claims_path: Path, doc: Any) -> dict[str, dict[str,
                 f"claims file {claims_path} has malformed claim entry for {station_name!r} "
                 "(invalid 'refused_started_timestamps')"
             )
-        extra_keys = set(entry) - {"pid", "starttime", "station_id", "refused_started_timestamps"}
+        refused_aids = entry.get("refused_started_attempt_ids")
+        if refused_aids is not None and (
+            not isinstance(refused_aids, list)
+            or not all(isinstance(aid, str) and bool(aid) for aid in refused_aids)
+        ):
+            raise LedgerError(
+                f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                "(invalid 'refused_started_attempt_ids')"
+            )
+        extra_keys = set(entry) - {
+            "pid",
+            "starttime",
+            "station_id",
+            "refused_started_timestamps",
+            "refused_started_attempt_ids",
+        }
         if extra_keys:
             raise LedgerError(
                 f"claims file {claims_path} has unexpected keys {sorted(extra_keys)} "
@@ -427,8 +456,11 @@ def _record_active_claim_unlocked(
     if station_id is not None:
         entry["station_id"] = station_id
     prior_entry = previous.get(station_name)
-    if prior_entry is not None and "refused_started_timestamps" in prior_entry:
-        entry["refused_started_timestamps"] = list(prior_entry["refused_started_timestamps"])
+    if prior_entry is not None:
+        if "refused_started_timestamps" in prior_entry:
+            entry["refused_started_timestamps"] = list(prior_entry["refused_started_timestamps"])
+        if "refused_started_attempt_ids" in prior_entry:
+            entry["refused_started_attempt_ids"] = list(prior_entry["refused_started_attempt_ids"])
     claims[station_name] = entry
     _write_active_claims_unlocked(ledger_path, claims)
     return previous
@@ -651,6 +683,7 @@ def claim_next_station(
                 bundle_release=bundle_release,
                 bundle_sha256=bundle_sha256,
                 timestamp=utc_now_iso(),
+                attempt_id=generate_uuid7(),
             )
             previous_claims = _record_active_claim_unlocked(
                 ledger_path, name, station_id=started.station_id
@@ -749,6 +782,7 @@ def claim_station_for_retry_or_replace(
             bundle_release=bundle_release,
             bundle_sha256=bundle_sha256,
             timestamp=utc_now_iso(),
+            attempt_id=generate_uuid7(),
         )
         previous_claims = _record_active_claim_unlocked(
             ledger_path, name, station_id=started.station_id
@@ -840,13 +874,19 @@ def reserve_station_for_write(
                 prior_ids = tuple(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
-                refused_ts = set(claims.get(name, {}).get("refused_started_timestamps", ()))
+                claim_rec = claims.get(name, {})
+                refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
+                refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
                 prior_serial = next(
                     (
                         ev.medium.serial
                         for ev in reversed(st_events)
                         if ev.event == "started"
-                        and ev.timestamp not in refused_ts
+                        and not (
+                            ev.attempt_id in refused_aids
+                            if ev.attempt_id is not None
+                            else ev.timestamp in refused_ts
+                        )
                         and ev.medium is not None
                         and ev.medium.serial
                     ),
@@ -893,13 +933,19 @@ def reserve_station_for_write(
                 prior_ids = tuple(
                     dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
                 )
-                refused_ts = set(claims.get(name, {}).get("refused_started_timestamps", ()))
+                claim_rec = claims.get(name, {})
+                refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
+                refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
                 prior_serial = next(
                     (
                         ev.medium.serial
                         for ev in reversed(st_events)
                         if ev.event == "started"
-                        and ev.timestamp not in refused_ts
+                        and not (
+                            ev.attempt_id in refused_aids
+                            if ev.attempt_id is not None
+                            else ev.timestamp in refused_ts
+                        )
                         and ev.medium is not None
                         and ev.medium.serial
                     ),
@@ -954,18 +1000,30 @@ def release_station_reservation(ledger_path: Path, station_name: str) -> None:
             _write_active_claims_unlocked(ledger_path, claims)
 
 
-def mark_started_refused(ledger_path: Path, station_name: str, started_timestamp: str) -> None:
+def mark_started_refused(
+    ledger_path: Path,
+    station_name: str,
+    started_timestamp: str = "",
+    *,
+    attempt_id: str | None = None,
+) -> None:
     """Record that a ``started`` attempt was refused by the child before touching the medium."""
     with _exclusive_ledger_lock(ledger_path):
         claims = _read_active_claims_unlocked(ledger_path)
         entry = claims.get(station_name)
         if entry is None:
             return
-        refused = list(entry.get("refused_started_timestamps", ()))
-        if started_timestamp not in refused:
-            refused.append(started_timestamp)
         updated = dict(entry)
-        updated["refused_started_timestamps"] = refused
+        if attempt_id is not None:
+            refused_aids = list(entry.get("refused_started_attempt_ids", ()))
+            if attempt_id not in refused_aids:
+                refused_aids.append(attempt_id)
+            updated["refused_started_attempt_ids"] = refused_aids
+        elif started_timestamp:
+            refused = list(entry.get("refused_started_timestamps", ()))
+            if started_timestamp not in refused:
+                refused.append(started_timestamp)
+            updated["refused_started_timestamps"] = refused
         claims[station_name] = updated
         _write_active_claims_unlocked(ledger_path, claims)
 
@@ -1001,6 +1059,7 @@ def record_write_started(
         token_status=token_status,
         ssh_host_key_fingerprints=ssh_host_key_fingerprints,
         timestamp=utc_now_iso(),
+        attempt_id=generate_uuid7(),
     )
     with _exclusive_ledger_lock(ledger_path):
         _append_event_unlocked(ledger_path, event, redactor=redactor)

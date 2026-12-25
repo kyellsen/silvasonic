@@ -3474,7 +3474,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         self.test_r3_m1_retry_after_refused_station_disk_does_not_warn_to_wipe_it(tmp_path)
 
         # Verify every newly written `started` line carries a valid UUID attempt_id.
-        lp = tmp_path / "batch.ledger.jsonl"
+        lp = next(tmp_path.glob("*.ledger.jsonl"))
         events = ledger.read_ledger(lp)
         started_events = [e for e in events if e.event == "started"]
         assert started_events
@@ -3489,6 +3489,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         legacy_lp = legacy_dir / "legacy.ledger.jsonl"
         legacy_sid = ledger.generate_uuid7()
         legacy_line = {
+            "schema_version": ledger.LEDGER_SCHEMA_VERSION,
             "event": "started",
             "batch_id": "legacy-batch",
             "station_id": legacy_sid,

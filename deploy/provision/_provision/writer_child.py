@@ -700,14 +700,16 @@ def _exclusive_device_handle(
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise WriterChildError(
-                f"device {real_path} is busy (locked by another provisioning process)"
+            raise disks.DiskRefusalError(
+                disks.RULE_BUSY,
+                f"device {real_path} is busy (locked by another provisioning process)",
             ) from exc
 
         class _Handle:
             def __init__(self) -> None:
                 self.fd: int = -1
                 self.is_blk: bool = False
+                self._opened_once: bool = False
                 self.acquire()
 
             def acquire(self) -> None:
@@ -719,6 +721,11 @@ def _exclusive_device_handle(
                         os.O_RDWR | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                     )
                 except OSError as exc:
+                    if not self._opened_once and exc.errno == errno.EBUSY:
+                        raise disks.DiskRefusalError(
+                            disks.RULE_BUSY,
+                            f"device {real_path} is busy (O_EXCL): {exc.strerror or exc}",
+                        ) from exc
                     raise WriterChildError(
                         f"cannot open {real_path} exclusively (O_EXCL): {exc.strerror or exc}"
                     ) from exc
@@ -745,6 +752,7 @@ def _exclusive_device_handle(
                     )
                 self.fd = fd
                 self.is_blk = is_blk
+                self._opened_once = True
 
             def release_for_tool(self) -> None:
                 if self.fd >= 0 and self.is_blk:

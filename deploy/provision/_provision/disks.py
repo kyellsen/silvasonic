@@ -36,6 +36,7 @@ RULE_SERIAL: str = "serial"
 RULE_MOUNTED: str = "mounted"
 RULE_MIN_SIZE: str = "min_size"
 RULE_STATION_DATA: str = "station_data"
+RULE_BUSY: str = "busy"
 
 #: Transport strings accepted as removable/external media without override (ADR-0057 §2.4).
 ALLOWED_REMOVABLE_TRANSPORTS: frozenset[str] = frozenset({"usb", "mmc"})
