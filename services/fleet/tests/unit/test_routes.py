@@ -185,3 +185,25 @@ class TestReportProtocolVersion:
                 fe.pointer == "/protocol_version" and fe.code == "not_supported"
                 for fe in exc_info.value.errors
             )
+
+    @pytest.mark.parametrize("bad_version", [2.0, "2", 7.0])
+    def test_refuses_coercible_spellings_of_unsupported_protocol_version(
+        self, bad_version: Any
+    ) -> None:
+        import json
+
+        from silvasonic.apikit.problems import ApiError
+        from silvasonic.fleet.routes.reports import parse_report
+
+        doc = self._minimal_report_doc()
+        doc["protocol_version"] = bad_version
+        body = json.dumps(doc).encode("utf-8")
+
+        with pytest.raises(ApiError) as exc_info:
+            parse_report(body)
+
+        err = exc_info.value
+        assert err.status == 422
+        assert any(
+            fe.pointer == "/protocol_version" and fe.code == "not_supported" for fe in err.errors
+        )
