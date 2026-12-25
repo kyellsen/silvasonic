@@ -1512,3 +1512,157 @@ class TestReview2FindingsM1M2L2:
         assert rc2 == 0, doc2
         assert doc2["station_id_source"] == "database"
         assert doc2["station_id"] == expected_id
+
+
+# ---------------------------------------------------------------------------
+# abp4b R1 (L1): set-fleet preserves and validates SILVASONIC_FLEET_REPORT_INTERVAL_S
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+class TestAbp4bR1SetFleetReportInterval:
+    """abp4b R1 (L1): set-fleet preserves valid interval, replaces on flag, refuses invalid."""
+
+    @pytest.mark.parametrize("mode", ["root", "identity_dir"])
+    def test_r1_preserves_and_replaces_report_interval_on_root_and_identity_dir(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        if mode == "root":
+            target = tmp_path / "root"
+            target.mkdir()
+            target_args = ["--root", str(target)]
+            env_path = target / "etc" / "silvasonic" / "fleet.env"
+            tok_path = target / "etc" / "silvasonic" / "credentials" / "fleet-token"
+        else:
+            mnt = tmp_path / "mnt-data"
+            mnt.mkdir()
+            id_dir = mnt / "identity"
+            target_args = []
+            env_path = id_dir / "fleet.env"
+            tok_path = id_dir / "credentials" / "fleet-token"
+
+        extra_target = ["--identity-dir", str(env_path.parent)] if mode == "identity_dir" else []
+
+        # 1. Initial write with --report-interval 300.
+        rc1, doc1, _, _ = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--report-interval",
+                "300",
+                "--token-stdin",
+            ],
+            stdin_text="sft_InitialToken1234567890\n",
+        )
+        assert rc1 == 0, doc1
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=300\n" in env_path.read_text(encoding="utf-8")
+
+        # 2. Rotate token WITHOUT --report-interval -> keeps SILVASONIC_FLEET_REPORT_INTERVAL_S=300.
+        rc2, doc2, _, _ = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text="sft_RotatedToken1234567890\n",
+        )
+        assert rc2 == 0, doc2
+        env_text_2 = env_path.read_text(encoding="utf-8")
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=300\n" in env_text_2, env_text_2
+        assert doc2["report_interval_s"] == 300.0
+        assert tok_path.read_text(encoding="utf-8").strip() == "sft_RotatedToken1234567890"
+
+        # 3. With --report-interval 180 -> replaces 300 with 180.
+        rc3, doc3, _, _ = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--report-interval",
+                "180",
+                "--token-stdin",
+            ],
+            stdin_text="sft_ThirdToken123456789012\n",
+        )
+        assert rc3 == 0, doc3
+        env_text_3 = env_path.read_text(encoding="utf-8")
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=180\n" in env_text_3, env_text_3
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=300" not in env_text_3
+        assert doc3["report_interval_s"] == 180.0
+
+    @pytest.mark.parametrize("mode", ["root", "identity_dir"])
+    @pytest.mark.parametrize("bad_value", ["30", "0", "-10", "not-a-number", "nan", "inf", ""])
+    def test_r1_refuses_invalid_existing_report_interval_without_writing_or_leaking_token(
+        self, tmp_path: Path, mode: str, bad_value: str
+    ) -> None:
+        if mode == "root":
+            target = tmp_path / "root"
+            target.mkdir()
+            target_args = ["--root", str(target)]
+            id_dir = target / "etc" / "silvasonic"
+            extra_target: list[str] = []
+        else:
+            mnt = tmp_path / "mnt-data"
+            mnt.mkdir()
+            id_dir = mnt / "identity"
+            target_args = []
+            extra_target = ["--identity-dir", str(id_dir)]
+
+        cred_dir = id_dir / "credentials"
+        cred_dir.mkdir(parents=True)
+        env_path = id_dir / "fleet.env"
+        tok_path = cred_dir / "fleet-token"
+        old_token = "sft_ExistingOldSecretToken999"
+        new_token = "sft_IncomingNewSecretToken888"
+        orig_env = (
+            "SILVASONIC_FLEET_URL=https://fleet.example.invalid\n"
+            f"SILVASONIC_FLEET_REPORT_INTERVAL_S={bad_value}\n"
+        )
+        env_path.write_text(orig_env, encoding="utf-8")
+        tok_path.write_text(f"{old_token}\n", encoding="utf-8")
+
+        rc, doc, stdout, stderr = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--token-stdin",
+            ],
+            stdin_text=f"{new_token}\n",
+        )
+        assert rc == 3, (bad_value, doc)
+        assert doc.get("ok") is False
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S" in doc.get("error", ""), doc
+        assert old_token not in stdout and old_token not in stderr
+        assert new_token not in stdout and new_token not in stderr
+        # Writes nothing: both files remain byte-for-byte unchanged.
+        assert env_path.read_text(encoding="utf-8") == orig_env
+        assert tok_path.read_text(encoding="utf-8") == f"{old_token}\n"
+
+        # Passing an explicit valid --report-interval replaces the bad value cleanly.
+        rc_fix, doc_fix, _, _ = _run_cli(
+            [
+                *target_args,
+                "set-fleet",
+                *extra_target,
+                "--url",
+                "https://fleet.example.invalid",
+                "--report-interval",
+                "240",
+                "--token-stdin",
+            ],
+            stdin_text=f"{new_token}\n",
+        )
+        assert rc_fix == 0, doc_fix
+        assert "SILVASONIC_FLEET_REPORT_INTERVAL_S=240\n" in env_path.read_text(encoding="utf-8")
+        assert tok_path.read_text(encoding="utf-8") == f"{new_token}\n"
