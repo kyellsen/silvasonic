@@ -78,7 +78,8 @@ _STAGING_DIR_PID_RE: re.Pattern[str] = re.compile(r"^silvasonic-provision-(\d+)-
 _OCTAL_ESCAPE_RE: re.Pattern[str] = re.compile(r"\\([0-7]{3})")
 _SSH_FP_RE: re.Pattern[str] = re.compile(r"\b(SHA256:[A-Za-z0-9+/=]+)\b")
 
-_ACTIVE_LOCK = threading.Lock()
+#: Re-entrant: the signal handler runs in the main thread, which may hold it.
+_ACTIVE_LOCK = threading.RLock()
 _ACTIVE_STAGING_DIRS: set[Path] = set()
 _PREV_SIGNAL_HANDLERS: dict[signal.Signals, Any] = {}
 _ATEXIT_REGISTERED = False

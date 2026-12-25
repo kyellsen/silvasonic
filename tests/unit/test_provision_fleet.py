@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from silvasonic.fleet.app import create_app
-from silvasonic.fleet.database import create_fleet_engine
 from silvasonic.fleet.settings import FleetServerSettings
 
 pytestmark = [pytest.mark.unit]
@@ -31,9 +30,8 @@ def real_fleet_client(tmp_path: Path) -> Iterator[TestClient]:
         DB_PATH=db_path,
         ADMIN_HOSTNAMES="fleet-admin.example.invalid,localhost,127.0.0.1",
     )
-    engine = create_fleet_engine(db_path)
-    reader = create_fleet_engine(db_path, read_only=True)
-    app = create_app(settings, engine=engine, reader=reader)
+    # The app closes only the engines it made itself.
+    app = create_app(settings)
     with TestClient(
         app,
         base_url="https://fleet-admin.example.invalid",

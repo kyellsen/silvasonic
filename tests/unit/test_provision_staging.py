@@ -13,6 +13,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -737,7 +738,9 @@ assert not issues and spec is not None
 gw = prov_secrets.GatewayLoginSecret(user="admin", password_hash={TEST_BCRYPT_HASH!r})
 with staging.stage_station(spec, spec.stations[0], prepared=prepared, gateway_login=gw) as st:
     print(str(st.root_dir), flush=True)
-    time.sleep(60)
+    # A signal that lands just before a sleep is handled after it: keep each one short.
+    for _ in range(1200):
+        time.sleep(0.05)
 """
         proc = subprocess.Popen(
             [sys.executable, "-c", helper_code],
@@ -756,6 +759,20 @@ with staging.stage_station(spec, spec.stations[0], prepared=prepared, gateway_lo
         proc.wait(timeout=10.0)
         assert proc.returncode != 0
         assert not staged_path.exists()
+
+    def test_signal_during_registration_does_not_hang_the_cleanup(self) -> None:
+        """The handler runs in the thread that may hold the lock: Ctrl-C would hang for good."""
+        from _provision import staging
+
+        cleaned = threading.Event()
+
+        def interrupted_while_registering() -> None:
+            with staging._ACTIVE_LOCK:
+                staging._cleanup_all_active()
+            cleaned.set()
+
+        threading.Thread(target=interrupted_while_registering, daemon=True).start()
+        assert cleaned.wait(timeout=10.0)
 
     def test_stale_staging_dirs_of_dead_pids_swept_on_start(self, tmp_path: Path) -> None:
         """F7: stale staging directories left by dead PIDs are swept; live PIDs stay untouched."""
