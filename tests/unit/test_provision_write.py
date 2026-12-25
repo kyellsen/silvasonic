@@ -3038,3 +3038,200 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert res2.token_status == "pending"
         assert any(prior_tid in line and "revoke" in line.lower() for line in progress)
         disk_path.unlink(missing_ok=True)
+
+    def test_r3_l1_real_sudo_path_child_refusal_raises_disk_refusal_and_revokes_token(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Review 3 L1: child refusal behind sudo surfaces as DiskRefusalError and revokes token."""
+        from _provision import disks, writer
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Sudo Refusal",)
+        )
+        disk_path = _make_sparse_disk(tmp_path / "r3_sudo_refusal.raw")
+        before_fp = _sparse_disk_fingerprint(disk_path)
+        disk = _disk_info_for_sparse(disk_path, serial="SUDO-REF-1")
+
+        # Stand-in sudo that execs the real writer_child.py main() unprivileged (which refuses
+        # sparse files with RULE_NODE_TYPE because _allow_sparse_file_for_tests is always False).
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        fake_sudo = fake_bin / "sudo"
+        fake_sudo.write_text('#!/bin/sh\nexec "$@"\n', encoding="utf-8")
+        fake_sudo.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+
+        with pytest.raises(disks.DiskRefusalError) as exc:
+            writer.write_station(
+                batch_file,
+                device=disk_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                fleet_admin_url="http://fleet-admin.example.invalid",
+                fleet_transport=_asgi_transport(real_fleet_client),
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc.value.rule == disks.RULE_NODE_TYPE
+        assert _sparse_disk_fingerprint(disk_path) == before_fp
+        toks = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert toks == []
+        disk_path.unlink(missing_ok=True)
+
+    def test_r3_m1_retry_after_refused_station_disk_does_not_warn_to_wipe_it(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 3 M1: a medium refused untouched by root child is never named as prior medium."""
+        import stat
+
+        from _provision import disks, writer, writer_child
+
+        from tests.unit.test_provision_disks import _create_station_gpt_disk
+
+        if os.geteuid() == 0:
+            pytest.skip("requires unprivileged user")
+
+        built, cache_dir, batch_file, secret_helper = _setup_batch_and_cache(
+            tmp_path, station_names=("Bench One", "Bench Two"), with_fleet=False
+        )
+        st_path = _create_station_gpt_disk(
+            tmp_path / "old_station.raw",
+            station_id=str(uuid.uuid4()),
+            recording_file=("silvasonic/recorder/mic0/seg.flac", b"fLaC"),
+        )
+        before_st = _sparse_disk_fingerprint(st_path)
+        st_disk = _disk_info_for_sparse(st_path, serial="OLD-STATION-SSD")
+        st_path.chmod(0)
+
+        def _root_child_st(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            st_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [st_disk], _allow_sparse_file_for_tests=True
+            )
+
+        common: dict[str, Any] = {
+            "keyring_path": built.keyring_path,
+            "cache_dir": cache_dir,
+            "secret_command": [str(secret_helper)],
+            "_allow_sparse_file_for_tests": True,
+        }
+        try:
+            with pytest.raises(disks.DiskRefusalError) as exc_st:
+                writer.write_station(
+                    batch_file,
+                    station_name="Bench One",
+                    device=st_path,
+                    facts_reader=lambda: [st_disk],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_root_child_st,
+                    **common,
+                )
+            assert exc_st.value.rule == disks.RULE_STATION_DATA
+        finally:
+            st_path.chmod(0o600)
+        assert _sparse_disk_fingerprint(st_path) == before_st
+
+        # Retry Bench One on a blank disk -> MUST NOT warn about OLD-STATION-SSD!
+        blank_path = _make_sparse_disk(tmp_path / "blank_one.raw")
+        blank_disk = _disk_info_for_sparse(blank_path, serial="NEW-BLANK-CARD")
+        prompts1: list[str] = []
+        progress1: list[str] = []
+
+        def _ok_child_blank(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [blank_disk], _allow_sparse_file_for_tests=True
+            )
+
+        writer.write_station(
+            batch_file,
+            station_name="Bench One",
+            device=blank_path,
+            facts_reader=lambda: [blank_disk],
+            confirm_fn=lambda p: (prompts1.append(p), "y")[1],
+            progress_fn=progress1.append,
+            child_runner=_ok_child_blank,
+            **common,
+        )
+        assert len(prompts1) == 1
+        assert "OLD-STATION-SSD" not in prompts1[0]
+        assert not any("OLD-STATION-SSD" in line for line in progress1)
+
+        # Case 2: Bench Two genuinely interrupted at after_gpt on REAL-HALF-1, THEN accidentally
+        # hits refused OLD-STATION-SSD, THEN retries on BLANK-2 -> MUST still warn about
+        # REAL-HALF-1 and MUST NOT mention OLD-STATION-SSD!
+        half_path = _make_sparse_disk(tmp_path / "half_two.raw")
+        half_disk = _disk_info_for_sparse(half_path, serial="REAL-HALF-1")
+
+        class _KillAfterGpt(BaseException):
+            pass
+
+        def _kill_half(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=lambda: [half_disk],
+                _allow_sparse_file_for_tests=True,
+                _step_hook=lambda pt: (
+                    (_ for _ in ()).throw(_KillAfterGpt(pt)) if pt == "after_gpt" else None
+                ),
+            )
+
+        with pytest.raises(_KillAfterGpt):
+            writer.write_station(
+                batch_file,
+                station_name="Bench Two",
+                device=half_path,
+                facts_reader=lambda: [half_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_kill_half,
+                **common,
+            )
+
+        st_path.chmod(0)
+        try:
+            with pytest.raises(disks.DiskRefusalError):
+                writer.write_station(
+                    batch_file,
+                    station_name="Bench Two",
+                    device=st_path,
+                    facts_reader=lambda: [st_disk],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_root_child_st,
+                    **common,
+                )
+        finally:
+            st_path.chmod(0o600)
+
+        blank2_path = _make_sparse_disk(tmp_path / "blank_two.raw")
+        blank2_disk = _disk_info_for_sparse(blank2_path, serial="BLANK-TWO-2")
+        prompts2: list[str] = []
+
+        def _ok_child_blank2(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan, facts_reader=lambda: [blank2_disk], _allow_sparse_file_for_tests=True
+            )
+
+        writer.write_station(
+            batch_file,
+            station_name="Bench Two",
+            device=blank2_path,
+            facts_reader=lambda: [blank2_disk],
+            confirm_fn=lambda p: (prompts2.append(p), "y")[1],
+            child_runner=_ok_child_blank2,
+            **common,
+        )
+        assert "REAL-HALF-1" in prompts2[0]
+        assert "OLD-STATION-SSD" not in prompts2[0]
+
+        st_path.unlink(missing_ok=True)
+        blank_path.unlink(missing_ok=True)
+        half_path.unlink(missing_ok=True)
+        blank2_path.unlink(missing_ok=True)
