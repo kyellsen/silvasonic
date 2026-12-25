@@ -1009,10 +1009,10 @@ class TestProvisionUnitSafetyGuard:
         fake_blk = "/dev/silvasonic-r11-nonexistent"
         with pytest.raises(AssertionError, match="/dev"):
             os.open(fake_blk, os.O_RDONLY)
-        with pytest.raises(AssertionError, match="/dev"):
-            open(fake_blk, "rb")
-        with pytest.raises(AssertionError, match="/dev"):
-            Path(fake_blk).open("rb")
+        with pytest.raises(AssertionError, match="/dev"), open(fake_blk, "rb"):
+            pass
+        with pytest.raises(AssertionError, match="/dev"), Path(fake_blk).open("rb"):
+            pass
 
         # Non-block safe /dev paths remain usable (e.g. /dev/null and /dev/shm).
         with Path("/dev/null").open("rb") as fh:

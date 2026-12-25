@@ -3909,9 +3909,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
 
         seen_runner_timeouts: list[object] = []
 
-        def _fake_runner(
-            cmd: list[str], **kwargs: Any
-        ) -> subprocess.CompletedProcess[bytes]:
+        def _fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             assert cmd[0] == "sudo"
             assert "--inspect" in cmd
             seen_runner_timeouts.append(kwargs.get("timeout", "MISSING"))
@@ -3964,14 +3962,15 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         p = _make_sparse_disk(tmp_path / "d.raw")
         d = _disk_info_for_sparse(p)
         real = _asgi_transport(real_fleet_client)
-        state = {"n": 0, "put_urls": []}
+        state = {"n": 0}
+        put_urls: list[str] = []
 
         def _tr(
             m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
         ) -> tuple[int, Mapping[str, str], bytes]:
             res = real(m, u, h, b, t)
             if m == "PUT":
-                state["put_urls"].append(u)
+                put_urls.append(u)
                 if state["n"] == 0:
                     state["n"] = 1
                     raise KeyboardInterrupt
@@ -4007,8 +4006,8 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         res = writer.write_station(batch, **kw)
         assert res.token_status == "minted"
         assert res.station_id == first_sid
-        assert len(state["put_urls"]) == 2
-        assert state["put_urls"][0] == state["put_urls"][1]
+        assert len(put_urls) == 2
+        assert put_urls[0] == put_urls[1]
         p.unlink(missing_ok=True)
 
     def test_r3_server_5xx_after_commit_keeps_station_id(
@@ -4021,14 +4020,15 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         p = _make_sparse_disk(tmp_path / "d.raw")
         d = _disk_info_for_sparse(p)
         real = _asgi_transport(real_fleet_client)
-        state = {"n": 0, "put_urls": []}
+        state = {"n": 0}
+        put_urls: list[str] = []
 
         def _tr(
             m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
         ) -> tuple[int, Mapping[str, str], bytes]:
             res = real(m, u, h, b, t)
             if m == "PUT":
-                state["put_urls"].append(u)
+                put_urls.append(u)
                 if state["n"] == 0:
                     state["n"] = 1
                     return 502, {}, b"<html>bad gateway</html>"
@@ -4058,8 +4058,8 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
 
         res = writer.write_station(batch, **kw)
         assert res.token_status == "minted"
-        assert len(state["put_urls"]) == 2
-        assert state["put_urls"][0] == state["put_urls"][1]
+        assert len(put_urls) == 2
+        assert put_urls[0] == put_urls[1]
         p.unlink(missing_ok=True)
 
     def test_r3_lost_answer_keeps_station_id_and_409_releases_reservation(
@@ -4069,18 +4069,21 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         from _provision import fleet_client, ledger, writer, writer_child
 
         # Part 1: lost answer after server committed PUT, interrupted before `started`.
-        built, cache, batch, sec = _setup_batch_and_cache(tmp_path / "lost", station_names=("Lost",))
+        built, cache, batch, sec = _setup_batch_and_cache(
+            tmp_path / "lost", station_names=("Lost",)
+        )
         p = _make_sparse_disk(tmp_path / "lost" / "d.raw")
         d = _disk_info_for_sparse(p)
         real = _asgi_transport(real_fleet_client)
-        state = {"n": 0, "put_urls": []}
+        state = {"n": 0}
+        put_urls: list[str] = []
 
         def _tr_lost(
             m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
         ) -> tuple[int, Mapping[str, str], bytes]:
             res = real(m, u, h, b, t)
             if m == "PUT":
-                state["put_urls"].append(u)
+                put_urls.append(u)
                 if state["n"] == 0:
                     state["n"] = 1
                     raise fleet_client.FleetUnavailableError("connection reset after commit")
@@ -4127,9 +4130,9 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             _allow_sparse_file_for_tests=True,
         )
         assert res.token_status == "minted"
-        assert len(state["put_urls"]) == 2
-        assert state["put_urls"][0] == state["put_urls"][1]
-        assert res.station_id == state["put_urls"][0].rsplit("/", 1)[-1]
+        assert len(put_urls) == 2
+        assert put_urls[0] == put_urls[1]
+        assert res.station_id == put_urls[0].rsplit("/", 1)[-1]
         p.unlink(missing_ok=True)
 
         # Part 2: 409 conflict proves nothing was stored and releases the reservation.
@@ -4161,19 +4164,19 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             )
         lp2 = ledger.ledger_path_for_batch(batch2)
         claims2_path = ledger._claims_path_for_ledger(lp2)
-        claims2 = json.loads(claims2_path.read_text(encoding="utf-8")) if claims2_path.exists() else {}
+        claims2 = (
+            json.loads(claims2_path.read_text(encoding="utf-8")) if claims2_path.exists() else {}
+        )
         assert "Taken Name" not in claims2
         p2.unlink(missing_ok=True)
 
     def test_r5_unmount_failure_is_refusal_revokes_token_and_not_interrupted(
         self, tmp_path: Path, real_fleet_client: TestClient
     ) -> None:
-        """R5 (L2): failed unmount before first byte is a refusal, revokes token, not interrupted."""
+        """R5 (L2): failed unmount before first byte refuses, revokes token, not interrupted."""
         from _provision import disks, writer, writer_child
 
-        built, cache, batch, sec = _setup_batch_and_cache(
-            tmp_path, station_names=("Busy Umount",)
-        )
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Busy Umount",))
         p = _make_sparse_disk(tmp_path / "a.raw")
         m = disks.DiskChild(
             path="/dev/sdb1",
@@ -4245,9 +4248,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
 
         from _provision import disks, writer, writer_child
 
-        built, cache, batch, sec = _setup_batch_and_cache(
-            tmp_path, station_names=("RO Card",)
-        )
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("RO Card",))
         p = _make_sparse_disk(tmp_path / "ro.raw")
         d = _disk_info_for_sparse(p, serial="CARD-RO")
         before = _sparse_disk_fingerprint(p)
@@ -4612,9 +4613,13 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
                 events.append(("readback_bootsel",))
             elif tool == "e2fsck":
                 events.append(("readback_data_fsck",))
-            elif tool == "debugfs" and "-R" in cmd and "cat" in str(cmd):
-                if "/etc/machine-id" in str(cmd):
-                    events.append(("readback_machine_id", str(cmd[-1])))
+            elif (
+                tool == "debugfs"
+                and "-R" in cmd
+                and "cat" in str(cmd)
+                and "/etc/machine-id" in str(cmd)
+            ):
+                events.append(("readback_machine_id", str(cmd[-1])))
             return orig_run_tool(cmd, **kwargs)
 
         def _spy_parse_gpt(target: Path, **kwargs: Any) -> Any:
@@ -4711,8 +4716,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             i < gpt_idx and off == 0 and length >= primary_size for i, off, length in drops
         ), "missing fsync+DONTNEED drop for primary GPT area before parse_gpt"
         assert any(
-            i < gpt_idx and off == backup_off and length >= backup_size
-            for i, off, length in drops
+            i < gpt_idx and off == backup_off and length >= backup_size for i, off, length in drops
         ), "missing fsync+DONTNEED drop for backup GPT area before parse_gpt"
         p.unlink(missing_ok=True)
 

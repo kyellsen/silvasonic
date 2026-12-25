@@ -241,7 +241,9 @@ def _block_real_devices_and_privileged_tools_in_provision_tests(
     orig_io_open = io.open
 
     def _guarded_popen_init(self: Any, args: Any, *pargs: Any, **kwargs: Any) -> None:
-        _check_blocked_tool(args, kwargs.get("executable"), env=kwargs.get("env"), basetemp=basetemp)
+        _check_blocked_tool(
+            args, kwargs.get("executable"), env=kwargs.get("env"), basetemp=basetemp
+        )
         orig_popen_init(self, args, *pargs, **kwargs)
 
     def _guarded_os_open(path: Any, flags: int, *pargs: Any, **kwargs: Any) -> int:

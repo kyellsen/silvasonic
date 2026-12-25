@@ -978,13 +978,9 @@ def _verify_inspected_medium_unchanged(
         expected_parts = tuple(_child_identity_key(c) for c in plan.expected_children)
         actual_parts = tuple(_child_identity_key(c) for c in disk.children)
         if actual_parts != expected_parts:
-            diffs.append(
-                f"partitions expected {plan.expected_children!r}, got {disk.children!r}"
-            )
+            diffs.append(f"partitions expected {plan.expected_children!r}, got {disk.children!r}")
         if disk.mountpoints != plan.expected_mountpoints:
-            diffs.append(
-                f"mounts expected {plan.expected_mountpoints!r}, got {disk.mountpoints!r}"
-            )
+            diffs.append(f"mounts expected {plan.expected_mountpoints!r}, got {disk.mountpoints!r}")
         if disk.fstype != plan.expected_fstype:
             diffs.append(f"fstype expected {plan.expected_fstype!r}, got {disk.fstype!r}")
         if plan.expected_contents_summary is not None:
@@ -1065,7 +1061,7 @@ def _child_reverify_plan(
     _allow_sparse_file_for_tests: bool,
     _skip_checks_for_tests: frozenset[str],
 ) -> tuple[disks.DiskInfo, table.DiskLayout]:
-    """Re-read disk facts and verify every identity, inspected content, and refusal rule (R1, R3)."""
+    """Re-read disk facts and verify identity, inspected contents, and refusal rules (R1, R3)."""
     disks.verify_symlink_unchanged(
         Path(plan.device_path),
         expected_real_path=plan.expected_real_path,
