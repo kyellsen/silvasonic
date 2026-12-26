@@ -22,6 +22,7 @@ Ensures that:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -38,10 +39,26 @@ DOCS_API_DIR = ROOT / "docs" / "api"
 RELEASE_CHECKLIST = ROOT / "docs" / "development" / "release_checklist.md"
 CONTRACTS_README = CONTRACTS_DIR / "README.md"
 
+#: The reviewed shape of what service-status 1.1.0 typed below its accepted narrowings.
+ACCEPTED_SHAPE_DIGEST = "0c26cc13ea57156a82a4fceef348d8446195dedff2f031314aff48fb0dce1742"
+
 
 def _load_json(path: Path) -> dict[str, Any]:
     loaded: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     return loaded
+
+
+def _accepted_shape_digest(schema: dict[str, Any]) -> str:
+    """Hash the definitions below the accepted narrowings of service-status."""
+    names = (
+        "AnalysisMeta",
+        "ComponentHealth",
+        "ComponentHealthState",
+        "HealthComponent",
+        "ServiceHealth",
+    )
+    shapes = {name: schema["$defs"][name] for name in names}
+    return hashlib.sha256(json.dumps(shapes, sort_keys=True).encode()).hexdigest()
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -97,6 +114,37 @@ class TestContractBaselinesAndCompatibility:
             prev, curr, accepted_narrowings=contract_compat.ACCEPTED_CONTRACT_NARROWINGS
         )
         assert accepted == []
+
+    def test_accepted_narrowings_cover_exactly_the_shapes_that_were_reviewed(self) -> None:
+        """An accepted location mutes every later break below it, so its shape is pinned.
+
+        The baseline 1.0.0 left these objects untyped: requiring one more member
+        there is reported at the same, accepted location.  This ends by itself
+        when the release refreshes ``schema.prev.json``.
+        """
+        prev = _load_json(CONTRACTS_DIR / "service-status" / "schema.prev.json")
+        if prev["x-contract-version"] != "1.0.0":
+            return
+        assert {
+            (name, version, location)
+            for name, version, location in contract_compat.ACCEPTED_CONTRACT_NARROWINGS
+        } == {
+            ("service-status", "1.0.0", "properties.health.properties.status"),
+            ("service-status", "1.0.0", "properties.health.properties.live"),
+            ("service-status", "1.0.0", "properties.health.properties.components"),
+            ("service-status", "1.0.0", "properties.meta.properties.analysis"),
+        }
+
+        schema = _load_json(CONTRACTS_DIR / "service-status" / "schema.json")
+        assert _accepted_shape_digest(schema) == ACCEPTED_SHAPE_DIGEST, (
+            "The typed part of service-status changed while the gate cannot compare it with "
+            "the last release. A new optional member or a new word is compatible: update "
+            "ACCEPTED_SHAPE_DIGEST. Anything stricter needs a new major version."
+        )
+
+        stricter = copy.deepcopy(schema)
+        stricter["$defs"]["ServiceHealth"]["required"] = ["components", "live", "status"]
+        assert _accepted_shape_digest(stricter) != ACCEPTED_SHAPE_DIGEST
 
     def test_cli_check_passes_on_repository(self) -> None:
         assert contract_compat.main(["--check", "--root", str(ROOT)]) == 0
