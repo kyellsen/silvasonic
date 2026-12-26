@@ -745,6 +745,19 @@ def claim_next_station(
         return None
 
 
+_COMPLETED_EVENT_KINDS: frozenset[LedgerEventKind] = frozenset(
+    {"written", "enrolled", "delivered", "replaced"}
+)
+
+
+def _last_completed_event(events: Sequence[LedgerEvent]) -> LedgerEvent | None:
+    """Return the most recent completed medium event for one station, or ``None``."""
+    for ev in reversed(events):
+        if ev.event in _COMPLETED_EVENT_KINDS:
+            return ev
+    return None
+
+
 def claim_station_for_retry_or_replace(
     ledger_path: Path,
     *,
@@ -796,12 +809,14 @@ def claim_station_for_retry_or_replace(
                 )
             if last.event == "retired":
                 raise LedgerError(f"station {name!r} is retired and cannot be replaced or retried")
-            if last.event in {"written", "enrolled", "delivered", "replaced"}:
-                if not replace:
-                    raise LedgerError(
-                        f"station {name!r} is already {last.event} in the ledger; "
-                        "pass replace=True to replace its medium"
-                    )
+            last_completed = _last_completed_event(station_events)
+            if last_completed is not None and not replace:
+                raise LedgerError(
+                    f"station {name!r} is already {last_completed.event} in the ledger; "
+                    "pass replace=True to replace its medium"
+                )
+            if last.event in _COMPLETED_EVENT_KINDS:
+                pass
             elif last.event == "started":
                 if not retry_interrupted:
                     raise LedgerError(
@@ -943,8 +958,12 @@ def reserve_station_for_write(
                     )
                 if last.event == "retired":
                     raise LedgerError(f"station {name!r} is retired and cannot be written")
-                if last.event in {"written", "enrolled", "delivered", "replaced"}:
-                    raise LedgerError(f"station {name!r} is already {last.event} in the ledger")
+                last_completed = _last_completed_event(st_events)
+                if last_completed is not None:
+                    raise LedgerError(
+                        f"station {name!r} is already {last_completed.event} in the ledger; "
+                        "use 'replace' to replace its medium"
+                    )
                 if last.event != "started":
                     raise LedgerError(
                         f"station {name!r} has unexpected ledger state {last.event!r}"
@@ -995,7 +1014,11 @@ def reserve_station_for_write(
             if name in live_claims:
                 continue
             st_events = events_by_name.get(name, [])
-            if st_events and st_events[-1].event == "started":
+            if (
+                st_events
+                and st_events[-1].event == "started"
+                and _last_completed_event(st_events) is None
+            ):
                 if st_events[-1].host.lower() != host.lower():
                     continue
                 prior_ids = tuple(
@@ -1205,6 +1228,11 @@ def reserve_station_for_enrol(
         if last.event == "retired":
             raise LedgerError(f"station {name!r} is retired and cannot be enrolled")
         if last.event == "started":
+            if _last_completed_event(st_events) is not None:
+                raise LedgerError(
+                    f"station {name!r} has an unfinished replacement in the ledger; "
+                    "finish or retry 'replace' before enrolling"
+                )
             raise LedgerError(
                 f"station {name!r} has an unfinished write in the ledger; "
                 "finish or retry 'write' before enrolling"
