@@ -473,6 +473,146 @@ def _needs_serial_check_override(disk: disks.DiskInfo, all_disks: Sequence[disks
     )
 
 
+@dataclass(frozen=True)
+class _DiskOverrideFlags:
+    """Typed confirmation requirements computed once from inspected disk facts (F6)."""
+
+    needs_fixed_serial: bool
+    needs_size_model: bool
+    needs_wipe_serial: bool
+    needs_replace_own_serial: bool
+    pre_skip: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _ParsedConfirmation:
+    """Operator confirmation values parsed once for both full writes and ``enrol`` (F6)."""
+
+    confirmed_serial: str | None = None
+    confirmed_wipe_serial: str | None = None
+    confirmed_replace_serial: str | None = None
+    confirmed_model: str | None = None
+    confirmed_size_gib: str | None = None
+
+
+def _discover_and_inspect_target_disk(
+    *,
+    device: Path | None,
+    rpiboot: bool,
+    gadget_dir: Path | None,
+    rpiboot_timeout_s: int,
+    facts_reader: disks.DiskFactsReader,
+    rpiboot_runner: disks.SubprocessRunner,
+    inspector_runner: InspectorRunner | None,
+    redactor: SecretRedactor,
+    progress_fn: ProgressFn,
+    settle_s: float,
+    poll_interval_s: float,
+    _allow_sparse_file_for_tests: bool,
+) -> DiskInspection:
+    """Shared disk discovery + read-only root inspection used by write, replace, and enrol (F6)."""
+    discovered_disk, _discovered_all = _discover_target_disk(
+        device=device,
+        rpiboot=rpiboot,
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=rpiboot_timeout_s,
+        facts_reader=facts_reader,
+        rpiboot_runner=rpiboot_runner,
+        redactor=redactor,
+        progress_fn=progress_fn,
+        settle_s=settle_s,
+        poll_interval_s=poll_interval_s,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+    )
+    if inspector_runner is not None:
+        return inspector_runner(Path(discovered_disk.path), redactor=redactor)
+    if _allow_sparse_file_for_tests:
+        return inspect_target_disk(
+            Path(discovered_disk.path),
+            facts_reader=facts_reader,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=True,
+        )
+    return run_sudo_inspector(Path(discovered_disk.path), redactor=redactor)
+
+
+def _compute_disk_override_flags(
+    disk: disks.DiskInfo,
+    all_disks: Sequence[disks.DiskInfo],
+    pre_probe: disks.ExistingStationProbe,
+    *,
+    explicit_device: bool,
+    wipe: bool = False,
+    is_replace: bool = False,
+    station_id: str | None = None,
+    base_skip: frozenset[str] = frozenset(),
+) -> _DiskOverrideFlags:
+    """Compute which typed confirmation overrides apply and pre-confirmation skip rules (F6)."""
+    needs_fixed_serial = (
+        explicit_device
+        and disk.tran not in disks.ALLOWED_REMOVABLE_TRANSPORTS
+        and not disk.removable
+        and disks.RULE_FIXED_DISK not in base_skip
+    )
+    needs_size_model = (
+        explicit_device
+        and _needs_serial_check_override(disk, all_disks)
+        and disks.RULE_SERIAL not in base_skip
+    )
+    needs_wipe_serial = wipe and disks.RULE_STATION_DATA not in base_skip
+    needs_replace_own_serial = (
+        is_replace
+        and not wipe
+        and station_id is not None
+        and pre_probe.has_six_labels
+        and pre_probe.probe_error is None
+        and pre_probe.station_id == station_id
+        and disks.RULE_STATION_DATA not in base_skip
+    )
+    pre_skip = set(base_skip)
+    if needs_fixed_serial and disk.serial.strip():
+        pre_skip.add(disks.RULE_FIXED_DISK)
+    if needs_size_model:
+        pre_skip.add(disks.RULE_SERIAL)
+    if (needs_wipe_serial or needs_replace_own_serial) and disk.serial.strip():
+        pre_skip.add(disks.RULE_STATION_DATA)
+    return _DiskOverrideFlags(
+        needs_fixed_serial=needs_fixed_serial,
+        needs_size_model=needs_size_model,
+        needs_wipe_serial=needs_wipe_serial,
+        needs_replace_own_serial=needs_replace_own_serial,
+        pre_skip=frozenset(pre_skip),
+    )
+
+
+def _parse_confirmation_answer(
+    answer: str,
+    overrides: _DiskOverrideFlags,
+    *,
+    action_label: str,
+) -> _ParsedConfirmation:
+    """Parse one operator confirmation answer into typed override fields (F6)."""
+    trimmed = answer.strip()
+    if overrides.needs_size_model:
+        parts = trimmed.split(None, 1)
+        if len(parts) == 2:
+            return _ParsedConfirmation(confirmed_size_gib=parts[0], confirmed_model=parts[1])
+        return _ParsedConfirmation()
+    if (
+        overrides.needs_fixed_serial
+        or overrides.needs_wipe_serial
+        or overrides.needs_replace_own_serial
+    ):
+        return _ParsedConfirmation(
+            confirmed_serial=trimmed if overrides.needs_fixed_serial else None,
+            confirmed_wipe_serial=trimmed if overrides.needs_wipe_serial else None,
+            confirmed_replace_serial=trimmed if overrides.needs_replace_own_serial else None,
+        )
+    if trimmed.lower() not in {"y", "yes"}:
+        raise WriteAbortedError(f"{action_label} cancelled by operator; disk untouched")
+    return _ParsedConfirmation()
+
+
 def _provision_full_medium(
     batch_path: Path,
     *,
@@ -543,30 +683,20 @@ def _provision_full_medium(
 
     # 2. Discover target disk, then inspect it read-only via the root child (--inspect, chief_2 #1).
     explicit_device = device is not None
-    discovered_disk, _discovered_all = _discover_target_disk(
+    inspection = _discover_and_inspect_target_disk(
         device=device,
         rpiboot=rpiboot,
         gadget_dir=gadget_dir,
         rpiboot_timeout_s=rpiboot_timeout_s,
         facts_reader=facts_reader,
         rpiboot_runner=rpiboot_runner,
+        inspector_runner=inspector_runner,
         redactor=redactor,
         progress_fn=emit,
         settle_s=settle_s,
         poll_interval_s=poll_interval_s,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
     )
-    if inspector_runner is not None:
-        inspection = inspector_runner(Path(discovered_disk.path), redactor=redactor)
-    elif _allow_sparse_file_for_tests:
-        inspection = inspect_target_disk(
-            Path(discovered_disk.path),
-            facts_reader=facts_reader,
-            redactor=redactor,
-            _allow_sparse_file_for_tests=True,
-        )
-    else:
-        inspection = run_sudo_inspector(Path(discovered_disk.path), redactor=redactor)
     disk = inspection.disk
     all_disks = list(inspection.all_disks)
     pre_probe = inspection.station_probe
@@ -603,28 +733,18 @@ def _provision_full_medium(
         allow_replace_id = reservation.station_id if is_replace else None
 
         # Pre-check non-overridable disk rules and see if confirmation needs typed tokens.
-        needs_fixed_serial = (
-            explicit_device
-            and disk.tran not in disks.ALLOWED_REMOVABLE_TRANSPORTS
-            and not disk.removable
-            and disks.RULE_FIXED_DISK not in _skip_checks_for_tests
-        )
-        needs_size_model = (
-            explicit_device
-            and _needs_serial_check_override(disk, all_disks)
-            and disks.RULE_SERIAL not in _skip_checks_for_tests
-        )
-        needs_wipe_serial = wipe and disks.RULE_STATION_DATA not in _skip_checks_for_tests
-        needs_replace_own_serial = (
-            is_replace
-            and not wipe
-            and pre_probe.has_six_labels
-            and pre_probe.probe_error is None
-            and pre_probe.station_id == reservation.station_id
-            and disks.RULE_STATION_DATA not in _skip_checks_for_tests
+        overrides = _compute_disk_override_flags(
+            disk,
+            all_disks,
+            pre_probe,
+            explicit_device=explicit_device,
+            wipe=wipe,
+            is_replace=is_replace,
+            station_id=reservation.station_id,
+            base_skip=_skip_checks_for_tests,
         )
         replace_own_notice: str | None = None
-        if needs_replace_own_serial:
+        if overrides.needs_replace_own_serial:
             if pre_probe.has_recordings:
                 rec_detail = (
                     f"Recordings found on this medium ({', '.join(pre_probe.recording_samples)}); "
@@ -640,17 +760,6 @@ def _provision_full_medium(
                 f"(station-id={reservation.station_id}). {rec_detail}"
             )
 
-        # Run all disk-safety checks (allowing desktop automounts until after confirmation).
-        # If an override will be typed at the single confirmation prompt, validate everything
-        # else up front so a refused disk NEVER even asks the operator!
-        pre_skip = set(_skip_checks_for_tests)
-        if needs_fixed_serial and disk.serial.strip():
-            pre_skip.add(disks.RULE_FIXED_DISK)
-        if needs_size_model:
-            pre_skip.add(disks.RULE_SERIAL)
-        if (needs_wipe_serial or needs_replace_own_serial) and disk.serial.strip():
-            pre_skip.add(disks.RULE_STATION_DATA)
-
         def _pre_probe_fn(_p: Path) -> disks.ExistingStationProbe:
             return pre_probe
 
@@ -664,7 +773,7 @@ def _provision_full_medium(
             probe_fn=_pre_probe_fn,
             redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=frozenset(pre_skip),
+            _skip_checks_for_tests=overrides.pre_skip,
         )
 
         # Compute real storage figures (ADR-0057 §2.4) unless min_size is skipped for N5.
@@ -713,36 +822,20 @@ def _provision_full_medium(
             batch_spec=spec,
             bundle_release=prepared.bundle_manifest.release,
             figures=figures,
-            needs_serial_override=needs_fixed_serial,
-            needs_size_model_override=needs_size_model,
-            needs_wipe_serial=needs_wipe_serial,
-            needs_replace_own_serial=needs_replace_own_serial,
+            needs_serial_override=overrides.needs_fixed_serial,
+            needs_size_model_override=overrides.needs_size_model,
+            needs_wipe_serial=overrides.needs_wipe_serial,
+            needs_replace_own_serial=overrides.needs_replace_own_serial,
             replace_own_notice=replace_own_notice,
             contents_summary=inspection.contents_summary,
             prior_medium_warning=prior_medium_warning,
         )
-        answer = ask(prompt).strip()
-
-        confirmed_serial: str | None = None
-        confirmed_wipe_serial: str | None = None
-        confirmed_replace_serial: str | None = None
-        confirmed_model: str | None = None
-        confirmed_size_gib: str | None = None
-
-        if needs_size_model:
-            parts = answer.split(None, 1)
-            if len(parts) == 2:
-                confirmed_size_gib, confirmed_model = parts[0], parts[1]
-        elif needs_fixed_serial or needs_wipe_serial or needs_replace_own_serial:
-            if needs_fixed_serial:
-                confirmed_serial = answer
-            if needs_wipe_serial:
-                confirmed_wipe_serial = answer
-            if needs_replace_own_serial:
-                confirmed_replace_serial = answer
-        else:
-            if answer.lower() not in {"y", "yes"}:
-                raise WriteAbortedError(f"{mode} cancelled by operator; disk untouched")
+        conf = _parse_confirmation_answer(ask(prompt), overrides, action_label=mode)
+        confirmed_serial = conf.confirmed_serial
+        confirmed_wipe_serial = conf.confirmed_wipe_serial
+        confirmed_replace_serial = conf.confirmed_replace_serial
+        confirmed_model = conf.confirmed_model
+        confirmed_size_gib = conf.confirmed_size_gib
 
         # Validate the full disk rule set with the operator's typed confirmation.
         disks.validate_target_disk(
@@ -1456,50 +1549,33 @@ def enrol_station(
     station_spec = next(st for st in spec.stations if st.name == reservation.name)
     enrolled_recorded = False
     try:
-        # 3. Discover and read-only inspect the target medium (reusing write's exact path, R7).
+        # 3. Discover and read-only inspect the target medium (reusing write's exact helper, F6).
         explicit_device = device is not None
-        discovered_disk, _discovered_all = _discover_target_disk(
+        inspection = _discover_and_inspect_target_disk(
             device=device,
             rpiboot=rpiboot,
             gadget_dir=gadget_dir,
             rpiboot_timeout_s=rpiboot_timeout_s,
             facts_reader=facts_reader,
             rpiboot_runner=rpiboot_runner,
+            inspector_runner=inspector_runner,
             redactor=redactor,
             progress_fn=emit,
             settle_s=settle_s,
             poll_interval_s=poll_interval_s,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         )
-        if inspector_runner is not None:
-            inspection = inspector_runner(Path(discovered_disk.path), redactor=redactor)
-        elif _allow_sparse_file_for_tests:
-            inspection = inspect_target_disk(
-                Path(discovered_disk.path),
-                facts_reader=facts_reader,
-                redactor=redactor,
-                _allow_sparse_file_for_tests=True,
-            )
-        else:
-            inspection = run_sudo_inspector(Path(discovered_disk.path), redactor=redactor)
-
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
         pre_probe = inspection.station_probe
 
-        needs_fixed_serial = (
-            explicit_device
-            and disk.tran not in disks.ALLOWED_REMOVABLE_TRANSPORTS
-            and not disk.removable
+        overrides = _compute_disk_override_flags(
+            disk,
+            all_disks,
+            pre_probe,
+            explicit_device=explicit_device,
+            base_skip=frozenset({disks.RULE_STATION_DATA}),
         )
-        needs_size_model = explicit_device and _needs_serial_check_override(disk, all_disks)
-
-        pre_skip: set[str] = {disks.RULE_STATION_DATA}
-        if needs_fixed_serial and disk.serial.strip():
-            pre_skip.add(disks.RULE_FIXED_DISK)
-        if needs_size_model:
-            pre_skip.add(disks.RULE_SERIAL)
-
         disks.validate_target_disk(
             disk,
             all_disks,
@@ -1508,7 +1584,7 @@ def enrol_station(
             probe_fn=lambda _p: pre_probe,
             redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=frozenset(pre_skip),
+            _skip_checks_for_tests=overrides.pre_skip,
         )
         # F2: settle unrevoked older tokens left after a failed replace revocation.
         # F3: allow resuming an unfinished enrol on a `token_status: pending` station even
@@ -1536,22 +1612,13 @@ def enrol_station(
             station_id=reservation.station_id,
             batch_spec=spec,
             contents_summary=inspection.contents_summary,
-            needs_serial_override=needs_fixed_serial,
-            needs_size_model_override=needs_size_model,
+            needs_serial_override=overrides.needs_fixed_serial,
+            needs_size_model_override=overrides.needs_size_model,
         )
-        answer = ask(prompt).strip()
-
-        confirmed_serial: str | None = None
-        confirmed_model: str | None = None
-        confirmed_size_gib: str | None = None
-        if needs_size_model:
-            parts = answer.split(None, 1)
-            if len(parts) == 2:
-                confirmed_size_gib, confirmed_model = parts[0], parts[1]
-        elif needs_fixed_serial:
-            confirmed_serial = answer
-        elif answer.lower() not in {"y", "yes"}:
-            raise WriteAbortedError("enrol cancelled by operator; disk untouched")
+        conf = _parse_confirmation_answer(ask(prompt), overrides, action_label="enrol")
+        confirmed_serial = conf.confirmed_serial
+        confirmed_model = conf.confirmed_model
+        confirmed_size_gib = conf.confirmed_size_gib
 
         disks.validate_target_disk(
             disk,

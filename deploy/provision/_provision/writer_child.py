@@ -1264,69 +1264,88 @@ def _verify_disk_identity_fields(plan: WritePlan | EnrolPlan, disk: disks.DiskIn
         )
 
 
-def _child_reverify_plan(
-    plan: WritePlan,
+def _child_reverify_medium(
+    plan: WritePlan | EnrolPlan,
     *,
     handle: Any,
     facts_reader: disks.DiskFactsReader,
     unmount_runner: disks.SubprocessRunner,
     redactor: SecretRedactor | None,
     _allow_sparse_file_for_tests: bool,
-    _skip_checks_for_tests: frozenset[str],
-) -> tuple[disks.DiskInfo, table.DiskLayout]:
-    """Re-read disk facts and verify identity, inspected contents, and refusal rules (R1, R3)."""
-    disks.verify_symlink_unchanged(
-        Path(plan.device_path),
-        expected_real_path=plan.expected_real_path,
-        expected_st_rdev=plan.expected_st_rdev,
-        expected_st_ino=plan.expected_st_ino,
-    )
-    try:
-        all_disks = facts_reader()
-        disk = disks.resolve_device_disk(
+    _skip_checks_for_tests: frozenset[str] = frozenset(),
+    allow_resume_station_id: str | None = None,
+    allow_replace_station_id: str | None = None,
+    confirmed_replace_serial: str | None = None,
+    extra_probe_check: Callable[[disks.DiskInfo, disks.ExistingStationProbe], None] | None = None,
+) -> tuple[disks.DiskInfo, table.DiskLayout | None, disks.ExistingStationProbe | None]:
+    """Shared child opening sequence: link/identity check, inspection compare, unmount, O_EXCL."""
+
+    def _resolve_verified_disk() -> tuple[list[disks.DiskInfo], disks.DiskInfo]:
+        disks.verify_symlink_unchanged(
             Path(plan.device_path),
-            all_disks,
+            expected_real_path=plan.expected_real_path,
+            expected_st_rdev=plan.expected_st_rdev,
+            expected_st_ino=plan.expected_st_ino,
+        )
+        try:
+            disks_list = list(facts_reader())
+            resolved = disks.resolve_device_disk(
+                Path(plan.device_path),
+                disks_list,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            )
+        except disks.DiskRefusalError:
+            raise
+        except disks.DiskError as exc:
+            raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
+        _verify_disk_identity_fields(plan, resolved)
+        return disks_list, resolved
+
+    def _check_and_validate(
+        disks_list: Sequence[disks.DiskInfo],
+        disk_obj: disks.DiskInfo,
+        *,
+        include_mounts: bool,
+        allow_desktop_unmount: bool,
+    ) -> tuple[table.DiskLayout | None, disks.ExistingStationProbe | None]:
+        probe: disks.ExistingStationProbe | None = None
+        if plan.check_inspected_contents:
+            probe = _verify_inspected_medium_unchanged(
+                plan, disk_obj, redactor=redactor, include_mounts=include_mounts
+            )
+        elif extra_probe_check is not None:
+            probe = disks.probe_existing_station_data(Path(disk_obj.real_path), redactor=redactor)
+        if extra_probe_check is not None:
+            assert probe is not None
+            extra_probe_check(disk_obj, probe)
+        layout = disks.validate_target_disk(
+            disk_obj,
+            disks_list,
+            explicit_device=plan.explicit_device,
+            confirmed_serial=plan.confirmed_serial,
+            confirmed_model=plan.confirmed_model,
+            confirmed_size_gib=plan.confirmed_size_gib,
+            wipe=plan.wipe,
+            confirmed_wipe_serial=plan.confirmed_wipe_serial,
+            allow_resume_station_id=allow_resume_station_id,
+            allow_replace_station_id=allow_replace_station_id,
+            confirmed_replace_serial=confirmed_replace_serial,
+            allow_desktop_mounts_to_unmount=allow_desktop_unmount,
+            probe_fn=(lambda _p: probe) if probe is not None else None,
+            redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=_skip_checks_for_tests,
         )
-    except disks.DiskRefusalError:
-        raise
-    except disks.DiskError as exc:
-        raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
+        return layout, probe
 
-    _verify_disk_identity_fields(plan, disk)
-
-    # R1 (M1): compare diskseq, partitions (fstype/label/size/mounts), contents summary, and
-    # station probe AFTER exclusive open and BEFORE unmounting or writing anything.
-    fresh_probe: disks.ExistingStationProbe | None = None
-    if plan.check_inspected_contents:
-        fresh_probe = _verify_inspected_medium_unchanged(
-            plan, disk, redactor=redactor, include_mounts=True
-        )
-
-    probe_override = (lambda _p: fresh_probe) if fresh_probe is not None else None
-
-    # First validate all non-mount rules (and desktop-only mounts if plan allows unmount).
-    layout = disks.validate_target_disk(
-        disk,
+    all_disks, disk = _resolve_verified_disk()
+    layout, active_probe = _check_and_validate(
         all_disks,
-        explicit_device=plan.explicit_device,
-        confirmed_serial=plan.confirmed_serial,
-        confirmed_model=plan.confirmed_model,
-        confirmed_size_gib=plan.confirmed_size_gib,
-        wipe=plan.wipe,
-        confirmed_wipe_serial=plan.confirmed_wipe_serial,
-        allow_resume_station_id=plan.allow_resume_station_id,
-        allow_replace_station_id=plan.allow_replace_station_id,
-        confirmed_replace_serial=plan.confirmed_replace_serial,
-        allow_desktop_mounts_to_unmount=plan.unmount_desktop_mounts,
-        probe_fn=probe_override,
-        redactor=redactor,
-        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-        _skip_checks_for_tests=_skip_checks_for_tests,
+        disk,
+        include_mounts=True,
+        allow_desktop_unmount=plan.unmount_desktop_mounts,
     )
 
-    # L2: desktop automounts are unmounted directly inside this single root child (no extra sudo),
-    # strictly AFTER the medium-unchanged comparison above.
     if (
         plan.unmount_desktop_mounts
         and disk.desktop_mountpoints()
@@ -1338,52 +1357,43 @@ def _child_reverify_plan(
             redactor=redactor,
             runner=unmount_runner,
         )
-        # If O_EXCL was deferred on a real block device while desktop-mounted, acquire it now.
         handle.acquire(allow_defer_on_ebusy=False)
-        disks.verify_symlink_unchanged(
-            Path(plan.device_path),
-            expected_real_path=plan.expected_real_path,
-            expected_st_rdev=plan.expected_st_rdev,
-            expected_st_ino=plan.expected_st_ino,
-        )
-        try:
-            all_disks = facts_reader()
-            disk = disks.resolve_device_disk(
-                Path(plan.device_path),
-                all_disks,
-                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            )
-        except disks.DiskRefusalError:
-            raise
-        except disks.DiskError as exc:
-            raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
-        _verify_disk_identity_fields(plan, disk)
-        post_probe: disks.ExistingStationProbe | None = None
-        if plan.check_inspected_contents:
-            post_probe = _verify_inspected_medium_unchanged(
-                plan, disk, redactor=redactor, include_mounts=False
-            )
-        layout = disks.validate_target_disk(
-            disk,
+        all_disks, disk = _resolve_verified_disk()
+        layout, active_probe = _check_and_validate(
             all_disks,
-            explicit_device=plan.explicit_device,
-            confirmed_serial=plan.confirmed_serial,
-            confirmed_model=plan.confirmed_model,
-            confirmed_size_gib=plan.confirmed_size_gib,
-            wipe=plan.wipe,
-            confirmed_wipe_serial=plan.confirmed_wipe_serial,
-            allow_resume_station_id=plan.allow_resume_station_id,
-            allow_replace_station_id=plan.allow_replace_station_id,
-            confirmed_replace_serial=plan.confirmed_replace_serial,
-            allow_desktop_mounts_to_unmount=False,
-            probe_fn=(lambda _p: post_probe) if post_probe is not None else None,
-            redactor=redactor,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=_skip_checks_for_tests,
+            disk,
+            include_mounts=False,
+            allow_desktop_unmount=False,
         )
     else:
         handle.acquire(allow_defer_on_ebusy=False)
 
+    return disk, layout, active_probe
+
+
+def _child_reverify_plan(
+    plan: WritePlan,
+    *,
+    handle: Any,
+    facts_reader: disks.DiskFactsReader,
+    unmount_runner: disks.SubprocessRunner,
+    redactor: SecretRedactor | None,
+    _allow_sparse_file_for_tests: bool,
+    _skip_checks_for_tests: frozenset[str],
+) -> tuple[disks.DiskInfo, table.DiskLayout]:
+    """Re-verify disk identity, inspected contents, and refusal rules for ``write``/``replace``."""
+    disk, layout, _probe = _child_reverify_medium(
+        plan,
+        handle=handle,
+        facts_reader=facts_reader,
+        unmount_runner=unmount_runner,
+        redactor=redactor,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        _skip_checks_for_tests=_skip_checks_for_tests,
+        allow_resume_station_id=plan.allow_resume_station_id,
+        allow_replace_station_id=plan.allow_replace_station_id,
+        confirmed_replace_serial=plan.confirmed_replace_serial,
+    )
     if layout is None:
         layout = table.compute_layout(
             disk.size_bytes,
@@ -1826,113 +1836,26 @@ def _child_reverify_enrol_plan(
     _allow_sparse_file_for_tests: bool,
 ) -> tuple[disks.DiskInfo, disks.ExistingStationProbe]:
     """Re-verify disk identity, safety rules, R7/R9 checks, and desktop unmounts for ``enrol``."""
-    disks.verify_symlink_unchanged(
-        Path(plan.device_path),
-        expected_real_path=plan.expected_real_path,
-        expected_st_rdev=plan.expected_st_rdev,
-        expected_st_ino=plan.expected_st_ino,
-    )
-    try:
-        all_disks = facts_reader()
-        disk = disks.resolve_device_disk(
-            Path(plan.device_path),
-            all_disks,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-        )
-    except disks.DiskRefusalError:
-        raise
-    except disks.DiskError as exc:
-        raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
 
-    _verify_disk_identity_fields(plan, disk)
-
-    # Check R7/R9 on the opened device first, then confirm inspected medium matches.
-    fresh_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
-    disks.check_enrol_target_medium(
-        disk,
-        fresh_probe,
-        expected_station_id=plan.expected_station_id,
-        allow_existing_fleet_env=plan.allow_existing_fleet_env,
-    )
-    if plan.check_inspected_contents:
-        fresh_probe = _verify_inspected_medium_unchanged(
-            plan, disk, redactor=redactor, include_mounts=True
-        )
+    def _enrol_probe_check(disk_obj: disks.DiskInfo, probe: disks.ExistingStationProbe) -> None:
         disks.check_enrol_target_medium(
-            disk,
-            fresh_probe,
+            disk_obj,
+            probe,
             expected_station_id=plan.expected_station_id,
             allow_existing_fleet_env=plan.allow_existing_fleet_env,
         )
 
-    disks.validate_target_disk(
-        disk,
-        all_disks,
-        explicit_device=plan.explicit_device,
-        confirmed_serial=plan.confirmed_serial,
-        confirmed_model=plan.confirmed_model,
-        confirmed_size_gib=plan.confirmed_size_gib,
-        allow_desktop_mounts_to_unmount=plan.unmount_desktop_mounts,
-        probe_fn=lambda _p: fresh_probe,
+    disk, _layout, active_probe = _child_reverify_medium(
+        plan,
+        handle=handle,
+        facts_reader=facts_reader,
+        unmount_runner=unmount_runner,
         redactor=redactor,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
+        extra_probe_check=_enrol_probe_check,
     )
-
-    active_probe = fresh_probe
-    if plan.unmount_desktop_mounts and disk.desktop_mountpoints():
-        disks.unmount_desktop_mounts(
-            disk,
-            use_sudo=False,
-            redactor=redactor,
-            runner=unmount_runner,
-        )
-        handle.acquire(allow_defer_on_ebusy=False)
-        disks.verify_symlink_unchanged(
-            Path(plan.device_path),
-            expected_real_path=plan.expected_real_path,
-            expected_st_rdev=plan.expected_st_rdev,
-            expected_st_ino=plan.expected_st_ino,
-        )
-        try:
-            all_disks = facts_reader()
-            disk = disks.resolve_device_disk(
-                Path(plan.device_path),
-                all_disks,
-                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            )
-        except disks.DiskRefusalError:
-            raise
-        except disks.DiskError as exc:
-            raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
-        _verify_disk_identity_fields(plan, disk)
-        active_probe = (
-            _verify_inspected_medium_unchanged(plan, disk, redactor=redactor, include_mounts=False)
-            if plan.check_inspected_contents
-            else disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
-        )
-        disks.check_enrol_target_medium(
-            disk,
-            active_probe,
-            expected_station_id=plan.expected_station_id,
-            allow_existing_fleet_env=plan.allow_existing_fleet_env,
-        )
-        disks.validate_target_disk(
-            disk,
-            all_disks,
-            explicit_device=plan.explicit_device,
-            confirmed_serial=plan.confirmed_serial,
-            confirmed_model=plan.confirmed_model,
-            confirmed_size_gib=plan.confirmed_size_gib,
-            allow_desktop_mounts_to_unmount=False,
-            probe_fn=lambda _p: active_probe,
-            redactor=redactor,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
-        )
-    else:
-        handle.acquire(allow_defer_on_ebusy=False)
-
+    assert active_probe is not None
     return disk, active_probe
 
 
