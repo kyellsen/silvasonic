@@ -1620,3 +1620,57 @@ class TestSeededPathViolations:
         ), own_v
         assert any("processor.module_const_parent" in msg for msg in hb_v), hb_v
         assert any("controller.module_const_root" in msg for msg in hb_v), hb_v
+
+    def test_r4_finding4_soundfile_replace_target_os_open_dotdot_dirname_and_format(self) -> None:
+        """Review r4 F4: ordinary writes (soundfile, replace dst, os.open) and escapes fail."""
+        sources = _sources_of(
+            {
+                "silvasonic.birdnet.soundfile_write": (
+                    "import soundfile as sf\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def write_clip(data):\n"
+                    "    sf.write(recorder_dir() / 'x.flac', data, 48000)\n"
+                ),
+                "silvasonic.birdnet.replace_target": (
+                    "from pathlib import Path\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def overwrite(tmp: Path):\n"
+                    "    tmp.replace(recorder_dir() / 'x.flac')\n"
+                ),
+                "silvasonic.birdnet.os_open_write": (
+                    "import os\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def create_file():\n"
+                    "    return os.open(recorder_dir() / 'x', os.O_CREAT | os.O_WRONLY)\n"
+                ),
+                "silvasonic.processor.dotdot_and_dirname": (
+                    "import os\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def escape():\n"
+                    "    _a = recorder_dir() / '..' / 'config'\n"
+                    "    _b = os.path.dirname(recorder_dir())\n"
+                    "    return _a, _b\n"
+                ),
+                "silvasonic.api.format_join": (
+                    "from silvasonic.core.paths import data_root\n"
+                    "def build():\n"
+                    "    return '{}/birdnet'.format(data_root())\n"
+                ),
+            }
+        )
+        own_v, hb_v, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        assert any(
+            "birdnet.soundfile_write" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any(
+            "birdnet.replace_target" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any(
+            "birdnet.os_open_write" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any("processor.dotdot_and_dirname" in msg and ".." in msg for msg in hb_v), hb_v
+        assert any("processor.dotdot_and_dirname" in msg and "dirname" in msg for msg in hb_v), hb_v
+        assert any("api.format_join" in msg and "format" in msg for msg in hb_v), hb_v
