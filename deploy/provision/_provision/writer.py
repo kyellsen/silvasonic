@@ -1608,12 +1608,16 @@ def enrol_station(
             if reservation.previous_medium is not None
             else None
         )
+        station_already_minted = (
+            reservation.last_token_status == "minted" and not has_pending_revocations
+        )
         disks.check_enrol_target_medium(
             disk,
             pre_probe,
             expected_station_id=reservation.station_id,
             allow_existing_fleet_env=allow_existing_fleet_env,
             expected_gpt_guid=expected_gpt_guid,
+            station_already_minted=station_already_minted,
         )
         assert pre_probe.data_silvasonic_gid is not None
 

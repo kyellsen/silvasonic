@@ -1051,6 +1051,7 @@ def check_enrol_target_medium(
     expected_station_id: str,
     allow_existing_fleet_env: bool = False,
     expected_gpt_guid: str | None = None,
+    station_already_minted: bool = False,
 ) -> None:
     """Validate that *disk* is a cleanly unmounted, finished, pending medium for one station."""
     if probe.unreadable_io_error or probe.probe_error is not None:
@@ -1095,22 +1096,27 @@ def check_enrol_target_medium(
             f"{disk.path} carries station-id {probe.station_id}, which belongs to another "
             f"station (expected {expected_station_id})",
         )
-    if probe.has_fleet_env:
-        if not allow_existing_fleet_env:
-            raise DiskRefusalError(
-                RULE_STATION_DATA,
-                f"{disk.path} already has a fleet token on the medium "
-                "(identity/fleet.env is already present)",
-            )
-        if expected_gpt_guid is not None and (
-            probe.gpt_guid is None or probe.gpt_guid.lower() != expected_gpt_guid.lower()
-        ):
-            raise DiskRefusalError(
-                RULE_STATION_DATA,
-                f"{disk.path} already has a fleet token on another medium "
-                f"(GPT GUID {probe.gpt_guid or 'unknown'} does not match the station's "
-                f"current ledger medium {expected_gpt_guid}); refusing to enrol an old card",
-            )
+    if expected_gpt_guid is not None and (
+        probe.gpt_guid is None or probe.gpt_guid.lower() != expected_gpt_guid.lower()
+    ):
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} does not match the station's current ledger medium "
+            f"(GPT GUID {probe.gpt_guid or 'unknown'} != expected {expected_gpt_guid}); "
+            "refusing to enrol an older or mismatched medium",
+        )
+    if probe.has_fleet_env and not allow_existing_fleet_env:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} already has a fleet token on the medium "
+            "(identity/fleet.env is already present)",
+        )
+    if station_already_minted:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"station {expected_station_id} already has a minted fleet token in the ledger "
+            "with no pending revocations",
+        )
 
 
 # ── Individual safety checks (R1 / N5) ───────────────────────────────────────
