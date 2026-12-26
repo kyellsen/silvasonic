@@ -561,6 +561,13 @@ def _scan_scope_writes(
         return ids
 
     for node in stmts:
+        # 0. Any reference to a write method on a tainted path (including bound methods
+        #    passed to `asyncio.to_thread(p.unlink)` or stored as callbacks)
+        if isinstance(node, ast.Attribute) and node.attr in _WRITE_PATH_METHODS:
+            if recv_ids := source_ids_of(node.value):
+                written_ids.update(recv_ids)
+            continue
+
         if not isinstance(node, ast.Call):
             continue
         # 1. Method call on a path (`p.unlink()`, `p.write_text(...)`, `p.open("w")`,
@@ -592,11 +599,13 @@ def _scan_scope_writes(
             continue
 
         # 3. Module write functions (`os.unlink`, `shutil.rmtree`, `soundfile.write`, `os.open`)
+        #    called directly or passed as a callable arg (e.g. `to_thread(shutil.rmtree, p)`).
         chain = _attr_chain(node.func)
-        if not chain:
-            continue
-        root_bound = module_bindings.get(chain[0], chain[0])
-        full = ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
+        full = (
+            ".".join([module_bindings.get(chain[0], chain[0]), *chain[1:]])
+            if chain and len(chain) > 1
+            else (module_bindings.get(chain[0], chain[0]) if chain else None)
+        )
         if full == "os.open" and len(node.args) >= 2 and _has_os_open_write_flag(node.args[1]):
             written_ids.update(source_ids_of(node.args[0]))
             continue
@@ -606,6 +615,26 @@ def _scan_scope_writes(
             for kw in node.keywords:
                 if kw.arg in {"dir", "dst", "file", "path", "src"}:
                     written_ids.update(source_ids_of(kw.value))
+            continue
+
+        for arg_idx, arg in enumerate(node.args):
+            arg_full = _resolve_call_name(arg, module_bindings)
+            if arg_full in _WRITE_MODULE_FUNCS:
+                for other_idx, other_arg in enumerate(node.args):
+                    if other_idx != arg_idx:
+                        written_ids.update(source_ids_of(other_arg))
+                for kw in node.keywords:
+                    written_ids.update(source_ids_of(kw.value))
+                break
+            if arg_full == "os.open" and any(
+                _has_os_open_write_flag(other_arg)
+                for other_idx, other_arg in enumerate(node.args)
+                if other_idx != arg_idx
+            ):
+                for other_idx, other_arg in enumerate(node.args):
+                    if other_idx != arg_idx:
+                        written_ids.update(source_ids_of(other_arg))
+                break
 
     return written_ids
 
