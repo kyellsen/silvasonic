@@ -1709,3 +1709,28 @@ class TestReader:
         assert any("bats.default_arg" in msg for msg in dyn_v), dyn_v
         assert any("bats.getattr_ref" in msg and "importlib" in msg for msg in dyn_v), dyn_v
         assert any("bats.getattr_ref" in msg and "__import__" in msg for msg in dyn_v), dyn_v
+
+    def test_r4_finding2_lazy_edge_exception_is_scoped_to_named_function(self) -> None:
+        """Review r4 F2: a DB import in another method of core.service is not excepted."""
+        fleet_rule = next(r for r in RULES if r.name == "the Fleet Agent reaches not core.database")
+        graph = _graph_of(
+            {
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.__main__": (
+                    "from silvasonic.core.service import SilvaService\n"
+                ),
+                "silvasonic.core/": "",
+                "silvasonic.core.service": (
+                    "class SilvaService:\n"
+                    "    async def _refresh_config(self):\n"
+                    "        from silvasonic.core.database.session import get_read_session\n"
+                    "        from sqlalchemy import select\n"
+                    "    async def _setup(self):\n"
+                    "        from silvasonic.core.database.session import get_read_session\n"
+                ),
+                "silvasonic.core.database/": "",
+                "silvasonic.core.database.session": "import sqlalchemy\n",
+            }
+        )
+        broken = checked_violations(graph, fleet_rule)
+        assert broken, "DB import in SilvaService._setup must not be hidden by _refresh_config"
