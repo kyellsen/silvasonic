@@ -164,15 +164,21 @@ test("a fleet larger than one page says that the list is cut", async ({ page }) 
 
 test("the stations are read again at once when the tab is shown again", async ({ page }) => {
   await playBack(page, fleet);
-  let reads = 0;
+  let fieldReads = 0;
+  let countReads = 0;
   page.on("request", (request) => {
-    if (new URL(request.url()).pathname === "/api/v1/stations") reads += 1;
+    const url = new URL(request.url());
+    if (url.pathname !== "/api/v1/stations") return;
+    if (url.searchParams.get("lifecycle") === "prepared,delivered") countReads += 1;
+    else fieldReads += 1;
   });
   await page.goto("/stations");
   await expect(page.getByTestId("fleet-station")).toHaveCount(2);
-  expect(reads).toBe(1);
+  await expect.poll(() => fieldReads).toBe(1);
+  await expect.poll(() => countReads).toBe(1);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect.poll(() => reads).toBe(2);
+  await expect.poll(() => fieldReads).toBe(2);
+  await expect.poll(() => countReads).toBe(2);
 });
 
 test("a list the server does not give again stays, as of when it came, and claims no present", async ({

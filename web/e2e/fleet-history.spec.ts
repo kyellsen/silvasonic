@@ -87,10 +87,15 @@ async function mountHistoryRoutes(
       const url = new URL(route.request().url());
       stationRequests.push(url);
       const states = listParam(url, "state");
-      const items =
-        states.length === 0
-          ? stations
-          : stations.filter((station) => states.includes(station.state));
+      const lifecycles = listParam(url, "lifecycle");
+      const items = stations.filter((station) => {
+        const matchesLifecycle =
+          lifecycles.length === 0
+            ? station.first_report_at !== null
+            : lifecycles.includes(station.lifecycle ?? "reporting");
+        const matchesState = states.length === 0 || states.includes(station.state);
+        return matchesLifecycle && matchesState;
+      });
       await route.fulfill({
         status: 200,
         contentType: "application/json",
