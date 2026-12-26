@@ -1776,13 +1776,21 @@ def reserve_station_for_retire(
             raise LedgerError(f"station {name!r} is recorded with host {last.host!r}, not {host!r}")
         last_completed = _last_completed_event(st_events)
         anchor = last_completed if last_completed is not None else last
+        prior_token_ids = tuple(
+            dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
+        )
+        prior_may_exist = any(
+            ev.token_may_exist_on_server or ev.token_status == "minted" or ev.token_id is not None
+            for ev in st_events
+        )
         _record_active_claim_unlocked(ledger_path, name, station_id=last.station_id)
         return StationReservation(
             name=name,
             host=host,
             station_id=last.station_id,
             is_retry=False,
-            prior_token_ids=(),
+            prior_token_ids=prior_token_ids,
+            prior_token_may_exist_on_server=prior_may_exist,
             previous_medium=anchor.medium,
             prior_bundle_release=anchor.bundle_release,
             prior_bundle_sha256=anchor.bundle_sha256,
