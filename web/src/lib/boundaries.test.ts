@@ -125,6 +125,7 @@ const TYPED_CLIENT_ALLOWLIST: Record<
 
 interface ExtractedImports {
   specifiers: string[];
+  globPatterns: string[];
   nonLiteralImports: string[];
 }
 
@@ -162,6 +163,63 @@ function staticGlobPrefix(pattern: string): string {
   return idx === -1 ? pattern : pattern.slice(0, idx);
 }
 
+const ALL_CLASSIFIED_FOLDERS: readonly string[] = [
+  ...BOUNDARIES.fleet,
+  ...BOUNDARIES.station,
+  ...BOUNDARIES.shared,
+];
+
+function isPrefixAboveClassifiedFolder(prefix: string): boolean {
+  const clean = prefix.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (clean === "" || clean === ".") return true;
+  if (ALL_CLASSIFIED_FOLDERS.some((folder) => clean === folder || clean.startsWith(`${folder}/`))) {
+    return false;
+  }
+  return ALL_CLASSIFIED_FOLDERS.some((folder) => folder.startsWith(`${clean}/`));
+}
+
+function expandBraces(pattern: string): string[] {
+  const match = pattern.match(/\{([^{}]+)\}/);
+  if (!match || match.index === undefined) return [pattern];
+  const before = pattern.slice(0, match.index);
+  const after = pattern.slice(match.index + match[0].length);
+  const options = (match[1] ?? "").split(",");
+  const results: string[] = [];
+  for (const option of options) {
+    for (const expanded of expandBraces(`${before}${option}${after}`)) {
+      results.push(expanded);
+      if (results.length >= 64) return results;
+    }
+  }
+  return results;
+}
+
+function globToRegExp(glob: string): RegExp {
+  let regex = "^";
+  for (let i = 0; i < glob.length; i += 1) {
+    const ch = glob[i] ?? "";
+    if (ch === "*" && glob[i + 1] === "*") {
+      if (glob[i + 2] === "/") {
+        regex += "(?:.*/)?";
+        i += 2;
+      } else {
+        regex += ".*";
+        i += 1;
+      }
+    } else if (ch === "*") {
+      regex += "[^/]*";
+    } else if (ch === "?") {
+      regex += "[^/]";
+    } else if ("\\^$.|+()[]{}".includes(ch)) {
+      regex += `\\${ch}`;
+    } else {
+      regex += ch;
+    }
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
 const GLOBAL_FETCH_OBJECTS = new Set(["globalThis", "window", "self"]);
 const WHOLE_TREE_TIMEOUT_MS = 30_000;
 
@@ -186,15 +244,16 @@ function getTsAst(source: string, fileName: string): ts.SourceFile {
 function extractFromTsScript(scriptText: string, fileName: string): ExtractedImports {
   const sf = getTsAst(scriptText, fileName);
   const specifiers: string[] = [];
+  const globPatterns: string[] = [];
   const nonLiteralImports: string[] = [];
 
   function recordGlobArg(arg: ts.Expression): void {
     if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
-      specifiers.push(staticGlobPrefix(arg.text));
+      globPatterns.push(arg.text);
     } else if (ts.isArrayLiteralExpression(arg)) {
       for (const el of arg.elements) {
         if (ts.isStringLiteral(el) || ts.isNoSubstitutionTemplateLiteral(el)) {
-          specifiers.push(staticGlobPrefix(el.text));
+          globPatterns.push(el.text);
         } else {
           nonLiteralImports.push(`non-literal import.meta.glob(${el.getText(sf)})`);
         }
@@ -254,7 +313,7 @@ function extractFromTsScript(scriptText: string, fileName: string): ExtractedImp
   }
 
   visit(sf);
-  return { specifiers, nonLiteralImports };
+  return { specifiers, globPatterns, nonLiteralImports };
 }
 
 function walkEstree(node: unknown, visitor: (n: Record<string, unknown>) => void): void {
@@ -289,16 +348,17 @@ function getSvelteAst(source: string, fileRel: string): ReturnType<typeof parseS
 function extractFromSvelte(source: string, fileRel: string): ExtractedImports {
   const ast = getSvelteAst(source, fileRel);
   const specifiers: string[] = [];
+  const globPatterns: string[] = [];
   const nonLiteralImports: string[] = [];
 
   function recordEstreeGlobArg(arg: Record<string, unknown>): void {
     if (arg.type === "Literal" && typeof arg.value === "string") {
-      specifiers.push(staticGlobPrefix(arg.value));
+      globPatterns.push(arg.value);
     } else if (arg.type === "ArrayExpression" && Array.isArray(arg.elements)) {
       for (const el of arg.elements) {
         const elRec = el as Record<string, unknown> | null;
         if (elRec?.type === "Literal" && typeof elRec.value === "string") {
-          specifiers.push(staticGlobPrefix(elRec.value));
+          globPatterns.push(elRec.value);
         } else {
           nonLiteralImports.push("non-literal import.meta.glob(...)");
         }
@@ -361,7 +421,7 @@ function extractFromSvelte(source: string, fileRel: string): ExtractedImports {
     }
   });
 
-  return { specifiers, nonLiteralImports };
+  return { specifiers, globPatterns, nonLiteralImports };
 }
 
 /** Extract every static, re-exported, type, glob, and dynamic `import()` specifier from a source file. */
@@ -418,14 +478,11 @@ function findBoundaryViolations(
       violations.push(`${fromRel}: unclassified folder (add to BOUNDARIES)`);
       continue;
     }
-    const { specifiers, nonLiteralImports } = extractImports(source, fromRel);
+    const { specifiers, globPatterns, nonLiteralImports } = extractImports(source, fromRel);
     const seenNonLiteral = new Set<string>();
     const targets = new Set<string>();
 
-    for (const specifier of specifiers) {
-      const target = resolveTarget(fromRel, specifier);
-      if (target === null) continue;
-      const resolvedFile = resolveKnownFile(target, knownFiles) ?? target;
+    function checkResolvedTarget(specifier: string, resolvedFile: string): void {
       targets.add(resolvedFile);
       const targetSide = classifyPath(resolvedFile);
 
@@ -446,6 +503,38 @@ function findBoundaryViolations(
           violations.push(
             `${fromRel} (shared) must not import station module ${specifier} -> ${resolvedFile}`,
           );
+        }
+      }
+    }
+
+    for (const specifier of specifiers) {
+      const target = resolveTarget(fromRel, specifier);
+      if (target === null) continue;
+      const resolvedFile = resolveKnownFile(target, knownFiles) ?? target;
+      checkResolvedTarget(specifier, resolvedFile);
+    }
+
+    for (const rawGlob of globPatterns) {
+      const resolvedGlob = resolveTarget(fromRel, rawGlob);
+      if (resolvedGlob === null) continue;
+      for (const expanded of expandBraces(resolvedGlob)) {
+        const prefix = staticGlobPrefix(expanded);
+        if (isPrefixAboveClassifiedFolder(prefix)) {
+          violations.push(
+            `${fromRel} (${fromSide}): wide import.meta.glob(${JSON.stringify(rawGlob)}) ` +
+              `spans classified folders (prefix ${JSON.stringify(prefix || ".")})`,
+          );
+        } else {
+          const cleanPrefix = prefix.replace(/\/+$/, "");
+          if (cleanPrefix) {
+            checkResolvedTarget(rawGlob, cleanPrefix);
+          }
+        }
+        const matcher = globToRegExp(expanded);
+        for (const candidate of knownFiles) {
+          if (candidate !== fromRel && matcher.test(candidate)) {
+            checkResolvedTarget(rawGlob, candidate);
+          }
         }
       }
     }
