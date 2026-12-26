@@ -1905,3 +1905,32 @@ class TestSeededPathViolations:
         assert any("processor.dotdot_and_dirname" in msg and ".." in msg for msg in hb_v), hb_v
         assert any("processor.dotdot_and_dirname" in msg and "dirname" in msg for msg in hb_v), hb_v
         assert any("api.format_join" in msg and "format" in msg for msg in hb_v), hb_v
+
+    def test_r5_finding2_dotdot_joins_with_name_and_two_step_file_parent(self) -> None:
+        """Review r5 F2: '..' in joinpath/os.path.join/f-string, with_name, and d.parent fail."""
+        sources = _sources_of(
+            {
+                "silvasonic.processor.dotdot_forms": (
+                    "import os\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def escape():\n"
+                    "    _a = recorder_dir().joinpath('..', 'config', 'modules', 'bats.enabled')\n"
+                    "    _b = os.path.join(recorder_dir(), '..', 'config')\n"
+                    "    _c = f'{recorder_dir()}/../config/modules/bats.enabled'\n"
+                    "    _d = recorder_dir().with_name('config')\n"
+                    "    return _a, _b, _c, _d\n"
+                ),
+                "silvasonic.core.two_step_parent": (
+                    "from silvasonic.core.database.location import database_path\n"
+                    "def escape():\n"
+                    "    d = database_path().parent\n"
+                    "    return d.parent / 'recorder'\n"
+                ),
+            }
+        )
+        _, hb_v, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        assert any("processor.dotdot_forms" in msg and "joinpath" in msg for msg in hb_v), hb_v
+        assert any("processor.dotdot_forms" in msg and "os.path.join" in msg for msg in hb_v), hb_v
+        assert any("processor.dotdot_forms" in msg and "/../" in msg for msg in hb_v), hb_v
+        assert any("processor.dotdot_forms" in msg and "with_name" in msg for msg in hb_v), hb_v
+        assert any("core.two_step_parent" in msg and "d.parent" in msg for msg in hb_v), hb_v
