@@ -5926,3 +5926,166 @@ with TestClient(app) as client:
         p_b.unlink(missing_ok=True)
         if field_path is not None:
             field_path.unlink(missing_ok=True)
+
+    def test_l4_sudo_popen_branch_distinguishes_pre_write_refusal_from_interrupted_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L4 (review 2, probe q5): real Popen branch uses CHILD_WRITE_STARTED_MARKER accurately."""
+        import io
+
+        from _provision import disks, writer, writer_child
+
+        marker = writer_child.CHILD_WRITE_STARTED_MARKER
+        dummy_plan = tmp_path / "plan.json"
+        dummy_plan.write_text("{}", encoding="utf-8")
+
+        class _FakeStderr:
+            def __init__(self, lines: list[bytes], *, interrupt_after: int | None = None) -> None:
+                self._lines = list(lines)
+                self._interrupt_after = interrupt_after
+                self._index = 0
+
+            def __iter__(self) -> Any:
+                return self
+
+            def __next__(self) -> bytes:
+                if self._interrupt_after is not None and self._index == self._interrupt_after:
+                    raise KeyboardInterrupt("operator Ctrl-C")
+                if self._index >= len(self._lines):
+                    raise StopIteration
+                val = self._lines[self._index]
+                self._index += 1
+                return val
+
+        class _FakePopen:
+            def __init__(
+                self,
+                stderr_lines: list[bytes],
+                *,
+                returncode: int = 1,
+                interrupt_after: int | None = None,
+            ) -> None:
+                self.stdout = io.BytesIO(b"")
+                self.stderr = _FakeStderr(stderr_lines, interrupt_after=interrupt_after)
+                self.returncode = returncode
+                self.terminated = False
+                self._alive = True
+
+            def __enter__(self) -> _FakePopen:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+            def poll(self) -> int | None:
+                return None if self._alive else self.returncode
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._alive = False
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                self._alive = False
+                return self.returncode
+
+        with monkeypatch.context() as mp:
+            # 1. Exit 1 WITHOUT marker -> DiskRefusalError (pre-write refusal).
+            mp.setattr(
+                subprocess,
+                "Popen",
+                lambda *_a, **_k: _FakePopen([b"sudo: a password is required\n"], returncode=1),
+            )
+            with pytest.raises(disks.DiskRefusalError) as exc1:
+                writer.run_sudo_writer_child(dummy_plan)
+            assert exc1.value.rule == disks.RULE_PRE_WRITE
+
+            # 2. Exit 1 WITH marker -> WriteError (interrupted write), marker hidden from progress.
+            seen_progress: list[str] = []
+            mp.setattr(
+                subprocess,
+                "Popen",
+                lambda *_a, **_k: _FakePopen(
+                    [f"{marker}\n".encode(), b"bootsel: 512 MiB\n", b"I/O error\n"],
+                    returncode=1,
+                ),
+            )
+            with pytest.raises(writer.WriteError, match="I/O error"):
+                writer.run_sudo_writer_child(dummy_plan, progress_fn=seen_progress.append)
+            assert marker not in seen_progress
+            assert "bootsel: 512 MiB" in seen_progress
+
+            # 3. KeyboardInterrupt BEFORE marker -> PreWriteInterruptError (pre-write refusal).
+            p_pre = _FakePopen([b"waiting...\n"], interrupt_after=1)
+            mp.setattr(subprocess, "Popen", lambda *_a, **_k: p_pre)
+            with pytest.raises(writer_child.PreWriteInterruptError):
+                writer.run_sudo_writer_child(dummy_plan)
+            assert p_pre.terminated
+
+            # 4. KeyboardInterrupt AFTER marker -> plain KeyboardInterrupt (not pre-write).
+            p_post = _FakePopen([f"{marker}\n".encode(), b"writing...\n"], interrupt_after=2)
+            mp.setattr(subprocess, "Popen", lambda *_a, **_k: p_post)
+            with pytest.raises(KeyboardInterrupt) as exc4:
+                writer.run_sudo_writer_child(dummy_plan)
+            assert not isinstance(exc4.value, writer_child.PreWriteInterruptError)
+            assert p_post.terminated
+
+        # 5. Child `execute_write_plan` emits CHILD_WRITE_STARTED_MARKER right before clear_table
+        #    and does NOT emit it when refused before clearing the table (kills m1b).
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Marker Box",))
+        disk_p = _make_sparse_disk(tmp_path / "marker.raw")
+        disk_d = _disk_info_for_sparse(disk_p, serial="MARKER-1")
+        refused_lines: list[str] = []
+
+        def _refuse_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=lambda: [disk_d],
+                progress_fn=refused_lines.append,
+                _allow_sparse_file_for_tests=True,
+                _step_hook=lambda pt: (
+                    (_ for _ in ()).throw(disks.DiskRefusalError(disks.RULE_PRE_WRITE, "pre"))
+                    if pt == "before_clear_table"
+                    else None
+                ),
+            )
+
+        with pytest.raises(disks.DiskRefusalError):
+            writer.write_station(
+                batch,
+                device=disk_p,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                facts_reader=lambda: [disk_d],
+                confirm_fn=lambda _p: "y",
+                child_runner=_refuse_child,
+                _allow_sparse_file_for_tests=True,
+            )
+        assert marker not in refused_lines
+
+        ok_lines: list[str] = []
+
+        def _ok_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
+            plan = writer_child.load_write_plan(plan_path)
+            return writer_child.execute_write_plan(
+                plan,
+                facts_reader=lambda: [disk_d],
+                progress_fn=ok_lines.append,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        writer.write_station(
+            batch,
+            device=disk_p,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            facts_reader=lambda: [disk_d],
+            confirm_fn=lambda _p: "y",
+            child_runner=_ok_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        assert marker in ok_lines
+        disk_p.unlink(missing_ok=True)

@@ -1290,3 +1290,89 @@ class TestReview1FindingF3AndF7EnrolRecovery:
         assert [t["id"] for t in toks_final] == [res.token_id]
         old_path.unlink(missing_ok=True)
         new_path.unlink(missing_ok=True)
+
+    def test_l5_retry_enrol_removes_stale_fleet_env_before_replacing_token(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """L5 (review 2, probe q4): retry killed after token never leaves fleet.env + revoked."""
+        from _provision import ledger, writer
+        from silvasonic_layout import table
+
+        _b, _c, batch, _s, disk_path, disk, write_res = _write_offline_medium(tmp_path)
+        parsed = table.parse_gpt(disk_path)
+        data_off = next(p for p in parsed.partitions if p.label == "data").start_lba * 512
+        tr = _asgi_transport(real_fleet_client)
+
+        # Run 1: killed AFTER writing fleet.env -> both files exist, token 1 live, ledger pending.
+        with pytest.raises(RuntimeError, match="run1 kill"):
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(
+                    disk,
+                    _step_hook=lambda pt: (
+                        (_ for _ in ()).throw(RuntimeError("run1 kill"))
+                        if pt == "after_write_fleet_env"
+                        else None
+                    ),
+                ),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert _debugfs_exists(disk_path, data_off, "/identity/fleet.env")
+        toks_after_1 = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(toks_after_1) == 1
+        token1_id = toks_after_1[0]["id"]
+
+        # Run 2: retries enrol, killed right AFTER replacing fleet-token (before Step 2 fleet.env).
+        # Parent revokes newly minted token 2; medium MUST NOT keep stale fleet.env beside it!
+        with pytest.raises(RuntimeError, match="run2 kill"):
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(
+                    disk,
+                    _step_hook=lambda pt: (
+                        (_ for _ in ()).throw(RuntimeError("run2 kill"))
+                        if pt == "after_write_token"
+                        else None
+                    ),
+                ),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert not _debugfs_exists(disk_path, data_off, "/identity/fleet.env"), (
+            "stale fleet.env remained beside a revoked token on enrol retry"
+        )
+        toks_after_2 = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks_after_2] == [token1_id]
+
+        # Run 3: finishes cleanly, revokes token 1 after read-back, leaves 1 token + enrolled.
+        res3 = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res3.station_id == write_res.station_id
+        assert _debugfs_exists(disk_path, data_off, "/identity/fleet.env")
+        assert _debugfs_exists(disk_path, data_off, "/identity/credentials/fleet-token")
+        toks_final = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks_final] == [res3.token_id]
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
+        disk_path.unlink(missing_ok=True)
