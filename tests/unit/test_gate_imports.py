@@ -898,6 +898,11 @@ def _excepted() -> set[tuple[str, str]]:
     return {edge for edges in EXCEPTIONS.values() for edge in edges}
 
 
+def checked_violations(graph: Graph, rule: Rule) -> set[tuple[str, str]]:
+    """Violations of ``rule`` after applying :data:`EXCEPTIONS`."""
+    return violations(graph, rule) - _excepted()
+
+
 def _repo_pythonpath() -> str:
     src_dirs = [
         str(path)
@@ -921,7 +926,7 @@ class TestImportRules:
 
     @pytest.mark.parametrize("rule", RULES, ids=lambda rule: rule.name)
     def test_rule_holds(self, graph: Graph, rule: Rule) -> None:
-        broken = sorted(violations(graph, rule) - _excepted())
+        broken = sorted(checked_violations(graph, rule))
         assert not broken, f"{rule.name}:\n" + "\n".join(
             f"{importer} imports {imported}" for importer, imported in broken
         )
@@ -1398,3 +1403,57 @@ class TestReader:
         broken = set().union(*(violations(graph, rule) for rule in RULES))
         assert ("silvasonic.bats.aliased", "silvasonic.birdnet.labels") in broken
         assert ("silvasonic.bats.aliased", "silvasonic.birdnet.engine") in broken
+
+    def test_r3_finding1_exception_does_not_hide_load_time_db_import(self) -> None:
+        """Review r3 F1 (scenario A): load-time DB import in core.service is never excepted."""
+        graph = _graph_of(
+            {
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.__main__": (
+                    "from silvasonic.core.service import SilvaService\n"
+                ),
+                "silvasonic.core/": "",
+                "silvasonic.core.service": (
+                    "import silvasonic.core.database.session\n"
+                    "import sqlalchemy\n"
+                    "class SilvaService:\n"
+                    "    pass\n"
+                ),
+                "silvasonic.core.database/": "",
+                "silvasonic.core.database.session": "import sqlalchemy\n",
+            }
+        )
+        fleet_rule = next(r for r in RULES if r.name == "the Fleet Agent reaches not core.database")
+        broken = checked_violations(graph, fleet_rule)
+        assert broken, "load-time DB import in core.service must not be hidden by EXCEPTIONS"
+
+    def test_r3_finding1_exception_does_not_hide_second_chain_from_fleet_agent(self) -> None:
+        """Review r3 F1 (scenario B): an excepted lazy edge must not mask another DB chain."""
+        graph = _graph_of(
+            {
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.__main__": (
+                    "from silvasonic.core.service import SilvaService\n"
+                    "def run():\n"
+                    "    import silvasonic.core.z_helper\n"
+                ),
+                "silvasonic.core/": "",
+                "silvasonic.core.service": (
+                    "class SilvaService:\n"
+                    "    async def _refresh_config(self):\n"
+                    "        from silvasonic.core.database.session import get_read_session\n"
+                    "        from sqlalchemy import select\n"
+                ),
+                "silvasonic.core.z_helper": "def f():\n    import sqlite3\n",
+                "silvasonic.core.database/": "",
+                "silvasonic.core.database.session": "import sqlalchemy\n",
+            }
+        )
+        fleet_rule = next(r for r in RULES if r.name == "the Fleet Agent reaches not core.database")
+        broken = checked_violations(graph, fleet_rule)
+        assert any(
+            imp == "silvasonic.fleet_agent.__main__"
+            and "silvasonic.core.z_helper" in tgt
+            and "sqlite3" in tgt
+            for imp, tgt in broken
+        ), broken
