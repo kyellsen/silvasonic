@@ -456,12 +456,13 @@ def _generate_ssh_host_keys(
     ssh_dir: Path,
     *,
     redactor: SecretRedactor,
-) -> dict[str, str]:
-    """Generate ed25519, ecdsa, and rsa host key pairs with ``ssh-keygen`` and fingerprints."""
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Generate ed25519, ecdsa, and rsa host key pairs, fingerprints, and public key lines."""
     ssh_keygen = shutil.which("ssh-keygen")
     if ssh_keygen is None:
         raise StagingError("ssh-keygen is required to generate SSH host keys")
     fingerprints: dict[str, str] = {}
+    public_keys: dict[str, str] = {}
     for algo, extra_args in SSH_HOST_KEY_ALGORITHMS:
         priv_path = ssh_dir / f"ssh_host_{algo}_key"
         pub_path = ssh_dir / f"ssh_host_{algo}_key.pub"
@@ -476,6 +477,10 @@ def _generate_ssh_host_keys(
         os.chmod(pub_path, 0o644)
         # Register private key text so it can never leak into any diagnostic or ledger.
         redactor.register(priv_path.read_text(encoding="utf-8", errors="replace"))
+        pub_parts = pub_path.read_text(encoding="utf-8").strip().split()
+        if len(pub_parts) < 2:
+            raise StagingError(f"cannot parse public key line for {algo} host key")
+        public_keys[algo] = f"{pub_parts[0]} {pub_parts[1]}"
 
         fp_proc = run_clean_subprocess(
             [ssh_keygen, "-lf", str(pub_path), "-E", "sha256"],
@@ -488,7 +493,7 @@ def _generate_ssh_host_keys(
         if match is None:
             raise StagingError(f"cannot parse SHA256 fingerprint for {algo} host key")
         fingerprints[algo] = match.group(1)
-    return fingerprints
+    return fingerprints, public_keys
 
 
 def _stage_verified_models(
@@ -950,7 +955,7 @@ def stage_station(
 
         # 7. host/ssh: three host key pairs
         ssh_dir = data_dir / "host" / "ssh"
-        fingerprints = _generate_ssh_host_keys(ssh_dir, redactor=active_redactor)
+        fingerprints, public_keys = _generate_ssh_host_keys(ssh_dir, redactor=active_redactor)
         for algo, _ in SSH_HOST_KEY_ALGORITHMS:
             _reg_file(
                 f"host/ssh/ssh_host_{algo}_key",
@@ -1072,6 +1077,7 @@ def stage_station(
             machine_id=machine_id,
             ssh_host_key_fingerprints=fingerprints,
             manifest=DataManifest(entries=ordered_entries),
+            ssh_host_public_keys=public_keys,
         )
     finally:
         _unregister_and_remove_dir(staging_root)

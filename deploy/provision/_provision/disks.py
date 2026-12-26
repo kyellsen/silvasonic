@@ -1275,6 +1275,8 @@ def check_no_existing_station_data(
     wipe: bool = False,
     confirmed_wipe_serial: str | None = None,
     allow_resume_station_id: str | None = None,
+    allow_replace_station_id: str | None = None,
+    confirmed_replace_serial: str | None = None,
     probe_fn: Callable[[Path], ExistingStationProbe] | None = None,
     redactor: SecretRedactor | None = None,
 ) -> ExistingStationProbe:
@@ -1323,6 +1325,29 @@ def check_no_existing_station_data(
         return probe
 
     if (
+        allow_replace_station_id is not None
+        and probe.probe_error is None
+        and probe.station_id == allow_replace_station_id
+    ):
+        if (
+            disk.serial.strip()
+            and confirmed_replace_serial is not None
+            and confirmed_replace_serial.strip() == disk.serial.strip()
+        ):
+            return probe
+        rec_note = (
+            f"recordings found ({', '.join(probe.recording_samples)})"
+            if probe.has_recordings
+            else "no recordings found"
+        )
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} carries this station's old medium "
+            f"(station-id={probe.station_id}; {rec_note}); overwriting it requires typing "
+            "the disk serial to confirm that its recordings will be lost",
+        )
+
+    if (
         wipe
         and disk.serial.strip()
         and confirmed_wipe_serial is not None
@@ -1355,6 +1380,8 @@ def validate_target_disk(
     wipe: bool = False,
     confirmed_wipe_serial: str | None = None,
     allow_resume_station_id: str | None = None,
+    allow_replace_station_id: str | None = None,
+    confirmed_replace_serial: str | None = None,
     allow_desktop_mounts_to_unmount: bool = False,
     probe_fn: Callable[[Path], ExistingStationProbe] | None = None,
     redactor: SecretRedactor | None = None,
@@ -1393,6 +1420,8 @@ def validate_target_disk(
             wipe=wipe,
             confirmed_wipe_serial=confirmed_wipe_serial,
             allow_resume_station_id=allow_resume_station_id,
+            allow_replace_station_id=allow_replace_station_id,
+            confirmed_replace_serial=confirmed_replace_serial,
             probe_fn=probe_fn,
             redactor=redactor,
         )

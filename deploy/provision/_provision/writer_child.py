@@ -170,6 +170,8 @@ class WritePlan:
     wipe: bool = False
     confirmed_wipe_serial: str | None = None
     allow_resume_station_id: str | None = None
+    allow_replace_station_id: str | None = None
+    confirmed_replace_serial: str | None = None
     unmount_desktop_mounts: bool = False
     expected_sector_size: int = table.SECTOR_SIZE
     check_inspected_contents: bool = False
@@ -211,6 +213,8 @@ class WritePlan:
             "wipe": self.wipe,
             "confirmed_wipe_serial": self.confirmed_wipe_serial,
             "allow_resume_station_id": self.allow_resume_station_id,
+            "allow_replace_station_id": self.allow_replace_station_id,
+            "confirmed_replace_serial": self.confirmed_replace_serial,
             "unmount_desktop_mounts": self.unmount_desktop_mounts,
             "expected_sector_size": self.expected_sector_size,
             "check_inspected_contents": self.check_inspected_contents,
@@ -306,6 +310,8 @@ class WritePlan:
             wipe=bool(doc.get("wipe", False)),
             confirmed_wipe_serial=_opt_str("confirmed_wipe_serial"),
             allow_resume_station_id=_opt_str("allow_resume_station_id"),
+            allow_replace_station_id=_opt_str("allow_replace_station_id"),
+            confirmed_replace_serial=_opt_str("confirmed_replace_serial"),
             unmount_desktop_mounts=bool(doc.get("unmount_desktop_mounts", False)),
             expected_sector_size=(
                 _req_int("expected_sector_size")
@@ -1303,6 +1309,8 @@ def _child_reverify_plan(
         wipe=plan.wipe,
         confirmed_wipe_serial=plan.confirmed_wipe_serial,
         allow_resume_station_id=plan.allow_resume_station_id,
+        allow_replace_station_id=plan.allow_replace_station_id,
+        confirmed_replace_serial=plan.confirmed_replace_serial,
         allow_desktop_mounts_to_unmount=plan.unmount_desktop_mounts,
         probe_fn=probe_override,
         redactor=redactor,
@@ -1358,6 +1366,8 @@ def _child_reverify_plan(
             wipe=plan.wipe,
             confirmed_wipe_serial=plan.confirmed_wipe_serial,
             allow_resume_station_id=plan.allow_resume_station_id,
+            allow_replace_station_id=plan.allow_replace_station_id,
+            confirmed_replace_serial=plan.confirmed_replace_serial,
             allow_desktop_mounts_to_unmount=False,
             probe_fn=(lambda _p: post_probe) if post_probe is not None else None,
             redactor=redactor,

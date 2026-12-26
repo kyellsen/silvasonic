@@ -1275,3 +1275,134 @@ def record_enrolled(
     )
     append_event(ledger_path, event, redactor=redactor)
     return event
+
+
+def reserve_station_for_replace(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str,
+) -> StationReservation:
+    """Atomically reserve an eligible station in ``.claims.json`` for ``replace`` (R12, R17)."""
+    completed_kinds = {"written", "enrolled", "delivered", "replaced"}
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        matched = [(n, h) for n, h in candidates if n == station_name]
+        if not matched:
+            raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+        name, host = matched[0]
+
+        active = claims.get(name)
+        if active is not None:
+            owner_pid = active["pid"]
+            if owner_pid != os.getpid() and _pid_is_live(owner_pid, active.get("starttime")):
+                raise LedgerError(
+                    f"station {name!r} has an active claim held by live process {owner_pid}"
+                )
+
+        st_events = [ev for ev in events if ev.name == name]
+        if not st_events:
+            raise LedgerError(
+                f"station {name!r} has never been written in the ledger and cannot be replaced"
+            )
+        last = st_events[-1]
+        if last.host.lower() != host.lower():
+            raise LedgerError(f"station {name!r} is recorded with host {last.host!r}, not {host!r}")
+        if last.event == "retired":
+            raise LedgerError(f"station {name!r} is retired and cannot be replaced")
+
+        completed_indices = [idx for idx, ev in enumerate(st_events) if ev.event in completed_kinds]
+        if not completed_indices:
+            raise LedgerError(
+                f"station {name!r} has never finished writing; resume with 'write' instead of "
+                "'replace'"
+            )
+
+        last_completed_idx = completed_indices[-1]
+        last_completed = st_events[last_completed_idx]
+        tail_events = st_events[last_completed_idx + 1 :]
+        is_retry = bool(tail_events and tail_events[-1].event == "started")
+
+        unrevoked_ids = tuple(
+            dict.fromkeys(
+                tid
+                for ev in (last_completed, *tail_events)
+                for tid in (
+                    *((ev.token_id,) if ev.token_id is not None else ()),
+                    *ev.unrevoked_token_ids,
+                )
+            )
+        )
+        prior_may_exist = any(ev.token_may_exist_on_server for ev in (last_completed, *tail_events))
+        claim_rec = claims.get(name, {})
+        prior_serials = _prior_interrupted_medium_serials(tail_events, claim_rec)
+        prior_serial = prior_serials[-1] if prior_serials else None
+
+        _record_active_claim_unlocked(ledger_path, name, station_id=last_completed.station_id)
+        return StationReservation(
+            name=name,
+            host=host,
+            station_id=last_completed.station_id,
+            is_retry=is_retry,
+            prior_token_ids=unrevoked_ids,
+            prior_medium_serial=prior_serial,
+            prior_medium_serials=prior_serials,
+            prior_token_may_exist_on_server=prior_may_exist,
+            previous_medium=last_completed.medium,
+            unrevoked_token_ids=unrevoked_ids,
+            prior_bundle_release=last_completed.bundle_release,
+            prior_bundle_sha256=last_completed.bundle_sha256,
+            prior_ssh_host_key_fingerprints=last_completed.ssh_host_key_fingerprints,
+            last_completed_event=last_completed.event,
+        )
+
+
+def record_replaced(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_id: str,
+    name: str,
+    host: str,
+    bundle_release: str,
+    bundle_sha256: str,
+    medium: MediumRecord,
+    previous_medium: MediumRecord | None,
+    token_id: str | None = None,
+    token_prefix: str | None = None,
+    token_status: str | None = None,
+    token_may_exist_on_server: bool = False,
+    token_pending_reason: str | None = None,
+    unrevoked_token_ids: Sequence[str] = (),
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+) -> LedgerEvent:
+    """Durably append a ``replaced`` event with old and new media and clear active claim (R16)."""
+    event = LedgerEvent(
+        event="replaced",
+        batch_id=batch_id,
+        station_id=station_id,
+        name=name,
+        host=host,
+        bundle_release=bundle_release,
+        bundle_sha256=bundle_sha256,
+        medium=medium,
+        previous_medium=previous_medium,
+        token_id=token_id,
+        token_prefix=token_prefix,
+        token_status=token_status,
+        token_may_exist_on_server=token_may_exist_on_server,
+        token_pending_reason=token_pending_reason,
+        unrevoked_token_ids=tuple(dict.fromkeys(unrevoked_token_ids)),
+        ssh_host_key_fingerprints=ssh_host_key_fingerprints,
+        timestamp=utc_now_iso(),
+    )
+    append_event(ledger_path, event, redactor=redactor)
+    return event
