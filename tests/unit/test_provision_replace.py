@@ -64,16 +64,35 @@ def _make_station_report(
         (REPO_ROOT / "docs" / "api" / "fleet-openapi.yaml").read_text(encoding="utf-8")
     )
     report = copy.deepcopy(spec_doc["components"]["examples"]["StationReport"]["value"])
+    now_dt = dt.datetime.now(dt.UTC)
     now_iso = (
         sent_at
         if sent_at is not None
-        else dt.datetime.now(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+        else now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
     )
+    today_midnight = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    yesterday_midnight = today_midnight - dt.timedelta(days=1)
     report["id"] = str(uuid.uuid4())
     report["sent_at"] = now_iso
     report["station"]["id"] = station_id
     report["station"]["name"] = station_name
     report["status"]["time"] = now_iso
+    report["detection_timeline"] = {
+        "bucket": "day",
+        "timezone": "UTC",
+        "items": [
+            {
+                "start": yesterday_midnight.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "detection_count": 412,
+                "species_count": 19,
+            },
+            {
+                "start": today_midnight.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "detection_count": 37,
+                "species_count": 6,
+            },
+        ],
+    }
     return report
 
 
