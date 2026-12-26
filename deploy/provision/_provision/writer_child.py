@@ -1973,12 +1973,19 @@ def execute_enrol_plan(
 
         # ── Step 1: write identity/credentials/fleet-token FIRST (R10, F3) ──
         # On retry of an unfinished enrol where fleet.env already exists, remove the stale
-        # fleet.env BEFORE replacing fleet-token so a crash before Step 2 can never leave
-        # fleet.env beside a revoked token.
+        # fleet.env in its own debugfs invocation BEFORE replacing fleet-token so even a
+        # partial flush before Step 2 can never leave fleet.env beside a revoked token.
         _report(CHILD_WRITE_STARTED_MARKER)
-        tok_cmds: list[str] = []
         if active_probe.has_fleet_env:
-            tok_cmds.append("rm /identity/fleet.env")
+            with handle.yield_to_external_tool():
+                _run_debugfs_script(
+                    data_target,
+                    ["rm /identity/fleet.env"],
+                    write=True,
+                    work_dir=work_dir,
+                    redactor=redactor,
+                )
+        tok_cmds: list[str] = []
         if active_probe.has_fleet_token:
             tok_cmds.append("rm /identity/credentials/fleet-token")
         tok_cmds.extend(
@@ -1998,6 +2005,7 @@ def execute_enrol_plan(
                 redactor=redactor,
             )
 
+        _emit_step("before_token_readback")
         _drop_page_cache(handle.fd, data_off, data_size)
         with handle.yield_to_external_tool():
             actual_tok = _debugfs_cat_bytes(

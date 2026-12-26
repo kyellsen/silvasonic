@@ -1376,3 +1376,63 @@ class TestReview1FindingF3AndF7EnrolRecovery:
         assert [t["id"] for t in toks_final] == [res3.token_id]
         assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
         disk_path.unlink(missing_ok=True)
+
+    def test_l2_corrupted_token_caught_before_writing_fleet_env(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """L2 (review 3, fault a6): Step 1 token byte read-back aborts BEFORE writing fleet.env."""
+        from _provision import ledger, writer, writer_child
+        from silvasonic_layout import table
+
+        _b, _c, batch, _s, disk_path, disk, _w_res = _write_offline_medium(tmp_path)
+        parsed = table.parse_gpt(disk_path)
+        data_off = next(p for p in parsed.partitions if p.label == "data").start_lba * 512
+        tr = _asgi_transport(real_fleet_client)
+
+        bad_tok = tmp_path / "corrupt_fleet_token"
+        bad_tok.write_bytes(b"corrupted-token-bytes\n")
+
+        def _corrupt_token_before_readback(point: str) -> None:
+            if point == "before_token_readback":
+                script = tmp_path / "corrupt_tok.debugfs"
+                # Keep valid 0:0 0600 metadata so only the Step 1 byte comparison catches it.
+                script.write_text(
+                    f"rm /identity/credentials/fleet-token\n"
+                    f'write "{bad_tok}" /identity/credentials/fleet-token\n'
+                    f"set_inode_field /identity/credentials/fleet-token uid 0\n"
+                    f"set_inode_field /identity/credentials/fleet-token gid 0\n"
+                    f"set_inode_field /identity/credentials/fleet-token mode "
+                    f"0{stat.S_IFREG | 0o600:o}\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    ["debugfs", "-w", "-f", str(script), f"{disk_path}?offset={data_off}"],
+                    check=True,
+                    capture_output=True,
+                )
+
+        with pytest.raises(writer_child.ReadbackError, match="fleet-token"):
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(
+                    disk, _step_hook=_corrupt_token_before_readback
+                ),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # Step 2 (fleet.env) MUST NOT have been reached, freshly minted token MUST be revoked,
+        # and the ledger MUST stay at `written`.
+        assert not _debugfs_exists(disk_path, data_off, "/identity/fleet.env"), (
+            "fleet.env was written even though Step 1 fleet-token read-back failed"
+        )
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "written"
+        disk_path.unlink(missing_ok=True)
