@@ -74,6 +74,15 @@ def parse_utc_timestamp(raw: str | None) -> dt.datetime | None:
     return parsed.astimezone(dt.UTC)
 
 
+def _is_seen_since_written(*, written_at: str | None, last_seen_at: str | None) -> bool:
+    """Return True iff the server has a report at or after the medium's write/replace (M3)."""
+    last_seen_dt = parse_utc_timestamp(last_seen_at)
+    if last_seen_dt is None:
+        return False
+    written_dt = parse_utc_timestamp(written_at)
+    return written_dt is None or last_seen_dt >= written_dt
+
+
 def _clean_server_str(value: Any, *, redactor: SecretRedactor) -> str | None:
     if not isinstance(value, str):
         return None
@@ -475,9 +484,8 @@ def _build_station_status_row(
 
         # Unseen / bootloader diagnostic (only when server was queried, R2 & R3!).
         written_dt = parse_utc_timestamp(summary.written_at)
-        last_seen_dt = parse_utc_timestamp(last_seen_at)
-        unseen_since_write = last_seen_dt is None or (
-            written_dt is not None and last_seen_dt < written_dt
+        unseen_since_write = not _is_seen_since_written(
+            written_at=summary.written_at, last_seen_at=last_seen_at
         )
         if (
             summary.written
@@ -942,11 +950,18 @@ def _classify_station_for_deliver(
     if server_lifecycle != "prepared":
         return "stay", f"unexpected server lifecycle {server_lifecycle!r}", server_lifecycle
 
-    last_report_at = server_doc.get("last_report_at")
-    if last_report_at is None:
+    last_report_raw = server_doc.get("last_report_at")
+    last_report_at = last_report_raw if isinstance(last_report_raw, str) else None
+    if not _is_seen_since_written(written_at=summary.written_at, last_seen_at=last_report_at):
         if single_station_mode and unseen:
             return "deliver", "never seen (--unseen override)", server_lifecycle
-        return "stay", "never seen by the fleet server", server_lifecycle
+        if last_report_at is None:
+            return "stay", "never seen by the fleet server", server_lifecycle
+        return (
+            "stay",
+            "replacement medium never seen by the fleet server since replaced",
+            server_lifecycle,
+        )
 
     recording, rec_count, exp_count = _extract_recording_info(
         server_doc, min_expected=st_spec.microphones_expected
@@ -1093,7 +1108,16 @@ def deliver_batch(
         )
         lifecycles_by_name[st.name] = srv_lc
         if kind == "deliver":
-            if single_mode and unseen and sdoc is not None and sdoc.get("last_report_at") is None:
+            last_rep = (
+                sdoc.get("last_report_at")
+                if sdoc is not None and isinstance(sdoc.get("last_report_at"), str)
+                else None
+            )
+            if (
+                single_mode
+                and unseen
+                and not _is_seen_since_written(written_at=summary.written_at, last_seen_at=last_rep)
+            ):
                 unseen_override_name = st.name
             to_deliver.append((st, summary, reason))
         elif kind == "heal":
@@ -1103,10 +1127,12 @@ def deliver_batch(
         else:
             staying.append((st, reason or "not eligible"))
 
-    # R14: claim every station that will be changed (or the explicitly named station).
+    # R14 & M4: claim ONLY stations that will actually be modified (never touch claims for
+    # stations staying behind, preserving any persisted pre-started station_id from `write`).
+    # Still check live claims on an explicitly named station so concurrent work is refused.
     claim_targets = [st.name for st, _, _ in to_deliver] + [st.name for st, _, _ in to_heal]
     if single_mode and station_name is not None and station_name not in claim_targets:
-        claim_targets.append(station_name)
+        ledger.assert_no_live_claims(lp, batch_id=spec.batch_id, station_names=(station_name,))
     claim_sids = {name: summaries_by_name[name].station_id for name in claim_targets}
     claimed = ledger.reserve_stations_for_deliver(
         lp,
@@ -1116,6 +1142,77 @@ def deliver_batch(
     )
 
     try:
+        # M2: re-read the ledger WHILE HOLDING THE CLAIMS and re-classify every claimed
+        # station so a concurrent `replace` or `retire` finishing during `list_stations` can
+        # never leave `deliver` acting on a stale medium/token or appending after `retired`.
+        if claimed:
+            fresh_events = ledger.read_ledger(lp)
+            fresh_claims = ledger.read_claims_readonly(lp)
+            fresh_by_name: dict[str, list[ledger.LedgerEvent]] = {}
+            for ev in fresh_events:
+                fresh_by_name.setdefault(ev.name, []).append(ev)
+
+            claimed_set = set(claimed)
+            verified_to_deliver: list[
+                tuple[batch.StationSpec, _LedgerStationSummary, str | None]
+            ] = []
+            verified_to_heal: list[tuple[batch.StationSpec, _LedgerStationSummary, str | None]] = []
+            unseen_override_name = None
+
+            for st in selected:
+                if st.name not in claimed_set:
+                    continue
+                prior_summary = summaries_by_name[st.name]
+                fresh_summary = _summarize_ledger_station(
+                    st.name,
+                    st.host,
+                    fresh_by_name.get(st.name, []),
+                    fresh_claims.get(st.name, {}),
+                )
+                ledger_changed = fresh_summary != prior_summary
+                summaries_by_name[st.name] = fresh_summary
+                if ledger_changed and fresh_summary.station_id is not None:
+                    sdoc = client.get_station(fresh_summary.station_id)
+                else:
+                    sdoc = (
+                        server_by_id.get(fresh_summary.station_id)
+                        if fresh_summary.station_id is not None
+                        else None
+                    )
+                kind, reason, srv_lc = _classify_station_for_deliver(
+                    st_spec=st,
+                    summary=fresh_summary,
+                    server_doc=sdoc,
+                    single_station_mode=single_mode,
+                    unseen=unseen,
+                    redactor=active_redactor,
+                )
+                lifecycles_by_name[st.name] = srv_lc
+                if kind == "deliver":
+                    last_rep = (
+                        sdoc.get("last_report_at")
+                        if sdoc is not None and isinstance(sdoc.get("last_report_at"), str)
+                        else None
+                    )
+                    if (
+                        single_mode
+                        and unseen
+                        and not _is_seen_since_written(
+                            written_at=fresh_summary.written_at, last_seen_at=last_rep
+                        )
+                    ):
+                        unseen_override_name = st.name
+                    verified_to_deliver.append((st, fresh_summary, reason))
+                elif kind == "heal":
+                    verified_to_heal.append((st, fresh_summary, reason))
+                elif kind == "already":
+                    already.append((st, srv_lc))
+                else:
+                    staying.append((st, reason or "not eligible"))
+
+            to_deliver = verified_to_deliver
+            to_heal = verified_to_heal
+
         outcomes_by_name: dict[str, DeliverStationOutcome] = {}
         for st, srv_lc in already:
             outcomes_by_name[st.name] = DeliverStationOutcome(

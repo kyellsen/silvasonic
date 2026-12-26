@@ -1655,6 +1655,33 @@ def record_replaced(
     return event
 
 
+def assert_no_live_claims(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_names: Sequence[str],
+) -> None:
+    """Verify no live process holds an active claim on *station_names* without altering claims."""
+    unique_names = tuple(dict.fromkeys(station_names))
+    if not unique_names:
+        return
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        for name in unique_names:
+            active = claims.get(name)
+            if _is_live_claim_entry(active):
+                assert active is not None
+                raise LedgerError(
+                    f"station {name!r} has an active claim held by live process {active['pid']}"
+                )
+
+
 def reserve_stations_for_deliver(
     ledger_path: Path,
     *,
@@ -1792,8 +1819,11 @@ def record_delivered(
     """
     with _exclusive_ledger_lock(ledger_path):
         events = _read_ledger_unlocked(ledger_path)
-        for ev in events:
-            if ev.station_id == station_id and ev.event == "delivered":
+        station_events = [ev for ev in events if ev.station_id == station_id]
+        if station_events and station_events[-1].event == "retired":
+            raise LedgerError(f"station {name!r} is retired and cannot be marked delivered")
+        for ev in station_events:
+            if ev.event == "delivered":
                 _clear_active_claim_unlocked(ledger_path, name)
                 return ev, False
         event = LedgerEvent(
