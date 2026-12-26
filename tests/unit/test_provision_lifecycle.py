@@ -1,0 +1,842 @@
+"""Unit tests for ``status``, ``deliver``, and ``retire`` (ADR-0057 §2.1, §2.7, R1-R17)."""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import json
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+from silvasonic.fleet.app import create_app
+from silvasonic.fleet.settings import FleetServerSettings
+
+from tests.unit.test_provision_write import (
+    PROVISION_DIR,
+    REPO_ROOT,
+    _asgi_transport,
+)
+
+pytestmark = [pytest.mark.unit]
+
+ADMIN_URL = "https://fleet-admin.example.invalid"
+
+
+class _FakeClock:
+    """Mutable UTC clock injected into the real ``central/fleet`` app."""
+
+    def __init__(self, start: dt.datetime) -> None:
+        self.now = start.astimezone(dt.UTC)
+
+    def __call__(self) -> dt.datetime:
+        return self.now
+
+    def advance(self, **kwargs: Any) -> dt.datetime:
+        self.now = self.now + dt.timedelta(**kwargs)
+        return self.now
+
+
+def _iso(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _make_fleet_app_and_client(
+    tmp_path: Path,
+    *,
+    clock: _FakeClock | None = None,
+    notifier: Any = None,
+    db_name: str = "fleet.db",
+) -> tuple[Any, TestClient]:
+    db_path = tmp_path / db_name
+    settings = FleetServerSettings(
+        DB_PATH=db_path,
+        ADMIN_HOSTNAMES="fleet-admin.example.invalid,localhost,127.0.0.1",
+    )
+    kwargs: dict[str, Any] = {}
+    if clock is not None:
+        kwargs["clock"] = clock
+    if notifier is not None:
+        kwargs["notifier"] = notifier
+    app = create_app(settings, **kwargs)
+    return app, TestClient(app, base_url=ADMIN_URL, follow_redirects=False)
+
+
+@pytest.fixture
+def real_fleet_client(tmp_path: Path) -> Iterator[TestClient]:
+    """Real ``central/fleet`` FastAPI admin app in-process on SQLite."""
+    _app, tc = _make_fleet_app_and_client(tmp_path)
+    with tc:
+        yield tc
+
+
+def _write_batch_toml(
+    path: Path,
+    *,
+    batch_id: str = "bench-2027",
+    station_names: tuple[str, ...] = ("Alpha", "Beta"),
+    fleet_url: str | None = "https://fleet.example.invalid",
+    group: str = "field-north",
+    microphones_expected: int = 1,
+) -> Path:
+    fleet_line = f'fleet_url = "{fleet_url}"\n' if fleet_url is not None else ""
+    stations_toml = "\n".join(f'[[stations]]\nname = "{name}"\n' for name in station_names)
+    path.write_text(
+        f'[batch]\nid = "{batch_id}"\nbundle = "dummy.slot.tar"\n'
+        f'{fleet_line}group = "{group}"\n\n'
+        f"[defaults]\n"
+        f'gateway_login = "bench-gw"\n'
+        f"microphones_expected = {microphones_expected}\n\n"
+        f"{stations_toml}",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _make_report(
+    station_id: str,
+    *,
+    station_name: str,
+    sent_at: dt.datetime,
+    version: str = "0.14.0",
+    slot_booted: str | None = "b",
+    slot_accepted: bool | None = True,
+    recording_count: int = 1,
+    expected_count: int = 1,
+    board_serial: str | None = None,
+    mic_state: str = "recording",
+) -> dict[str, Any]:
+    spec_doc = yaml.safe_load(
+        (REPO_ROOT / "docs" / "api" / "fleet-openapi.yaml").read_text(encoding="utf-8")
+    )
+    report = copy.deepcopy(spec_doc["components"]["examples"]["StationReport"]["value"])
+    sent_iso = _iso(sent_at)
+    today_midnight = sent_at.replace(hour=0, minute=0, second=0, microsecond=0)
+    yesterday_midnight = today_midnight - dt.timedelta(days=1)
+    report["id"] = str(uuid.uuid4())
+    report["sent_at"] = sent_iso
+    report["station"]["id"] = station_id
+    report["station"]["name"] = station_name
+    report["station"]["software"]["version"] = version
+    if slot_booted is not None and slot_accepted is not None:
+        report["station"]["software"]["slot"] = {
+            "booted": slot_booted,
+            "accepted": slot_accepted,
+        }
+    else:
+        report["station"]["software"]["slot"] = None
+    report["station"]["hardware"]["serial_number"] = board_serial
+    report["status"]["time"] = sent_iso
+    report["status"]["recording"] = {
+        "recording_count": recording_count,
+        "expected_count": expected_count,
+        "last_segment_at": _iso(sent_at - dt.timedelta(seconds=10)),
+    }
+    mic = report["microphones"][0]
+    mic["recording"]["state"] = mic_state
+    mic["recording"]["last_segment_at"] = _iso(sent_at - dt.timedelta(seconds=10))
+    report["microphones"] = [mic]
+    report["detection_timeline"] = {
+        "bucket": "day",
+        "timezone": "UTC",
+        "items": [
+            {
+                "start": _iso(yesterday_midnight),
+                "detection_count": 100,
+                "species_count": 12,
+            },
+            {
+                "start": _iso(today_midnight),
+                "detection_count": 15,
+                "species_count": 4,
+            },
+        ],
+    }
+    return report
+
+
+def _register_and_mint(
+    tc: TestClient,
+    station_id: str,
+    *,
+    name: str,
+    group: str = "field-north",
+) -> tuple[str, str, str]:
+    """Register station and mint token on real fleet app -> (token_id, token_prefix, secret)."""
+    csrf = {"X-Silvasonic-Csrf": "1"}
+    r_put = tc.put(
+        f"/api/v1/stations/{station_id}", json={"name": name, "group": group}, headers=csrf
+    )
+    assert r_put.status_code in {200, 201}, r_put.text
+    r_tok = tc.post(
+        "/api/v1/station-tokens",
+        json={"name": name, "station_id": station_id},
+        headers=csrf,
+    )
+    assert r_tok.status_code == 201, r_tok.text
+    body = r_tok.json()
+    return str(body["id"]), str(body["token_prefix"]), str(body["token"])
+
+
+def _submit_report(tc: TestClient, token_secret: str, report: dict[str, Any]) -> int:
+    resp = tc.post(
+        "/api/v1/reports",
+        json=report,
+        headers={"Authorization": f"Bearer {token_secret}"},
+    )
+    return resp.status_code
+
+
+def _append_ledger_event(
+    batch_path: Path,
+    *,
+    event: Literal["started", "written", "enrolled", "delivered", "replaced", "retired"],
+    station_id: str,
+    name: str,
+    host: str,
+    timestamp: str,
+    batch_id: str = "bench-2027",
+    token_id: str | None = None,
+    token_prefix: str | None = None,
+    token_status: str | None = "minted",
+    token_may_exist_on_server: bool = False,
+    unrevoked_token_ids: tuple[str, ...] = (),
+    serial: str = "CARD-001",
+    gpt_guid: str | None = None,
+) -> Any:
+    from _provision import ledger
+
+    lp = ledger.ledger_path_for_batch(batch_path)
+    ev = ledger.LedgerEvent(
+        event=event,
+        batch_id=batch_id,
+        station_id=station_id,
+        name=name,
+        host=host,
+        bundle_release="0.14.0",
+        bundle_sha256="a" * 64,
+        medium=ledger.MediumRecord(
+            model="USB Reader",
+            size_bytes=64 * 1024**3,
+            serial=serial,
+            gpt_guid=gpt_guid or str(uuid.uuid4()),
+        ),
+        token_id=token_id,
+        token_prefix=token_prefix,
+        token_status=token_status,
+        token_may_exist_on_server=token_may_exist_on_server,
+        unrevoked_token_ids=unrevoked_token_ids,
+        timestamp=timestamp,
+        attempt_id=str(uuid.uuid4()) if event == "started" else None,
+    )
+    ledger.append_event(lp, ev)
+    return ev
+
+
+class TestStatusTableAndOrderingR1:
+    """R1: batch order, all contract columns, extra ledger stations under separate heading."""
+
+    def test_r1_status_preserves_batch_order_shows_fields_and_lists_removed_ledger_stations(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        clock = _FakeClock(dt.datetime(2027, 3, 1, 10, 0, 0, tzinfo=dt.UTC))
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(
+                tmp_path / "batch.toml",
+                station_names=("Zebra Station", "Alpha Station", "Middle Station"),
+            )
+            sid_z = ledger.generate_uuid7()
+            sid_a = ledger.generate_uuid7()
+            sid_old = ledger.generate_uuid7()
+
+            tid_z, pref_z, sec_z = _register_and_mint(tc, sid_z, name="Zebra Station")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_z,
+                name="Zebra Station",
+                host="silvasonic-zebra-station",
+                timestamp="2027-03-01T09:55:00Z",
+                token_id=tid_z,
+                token_prefix=pref_z,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec_z,
+                    _make_report(
+                        sid_z,
+                        station_name="Zebra Station",
+                        sent_at=clock.now,
+                        version="0.14.2",
+                        slot_booted="b",
+                        slot_accepted=True,
+                        recording_count=1,
+                        expected_count=1,
+                    ),
+                )
+                == 204
+            )
+
+            # Alpha written offline (token pending), never on server.
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_a,
+                name="Alpha Station",
+                host="silvasonic-alpha-station",
+                timestamp="2027-03-01T09:56:00Z",
+                token_status="pending",
+            )
+
+            # Middle Station not written at all yet.
+
+            # Extra station in ledger no longer in batch file.
+            tid_old, pref_old, sec_old = _register_and_mint(tc, sid_old, name="Retired Extra")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_old,
+                name="Retired Extra",
+                host="silvasonic-retired-extra",
+                timestamp="2027-03-01T09:00:00Z",
+                token_id=tid_old,
+                token_prefix=pref_old,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec_old,
+                    _make_report(
+                        sid_old,
+                        station_name="Retired Extra",
+                        sent_at=clock.now,
+                        version="0.13.9",
+                        slot_booted=None,
+                        slot_accepted=None,
+                    ),
+                )
+                == 204
+            )
+
+            report = lifecycle.inspect_batch_status(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                now=clock.now,
+            )
+            text = lifecycle.format_status_report(report)
+
+            # Order matches batch file (NOT alphabetical!).
+            assert [r.name for r in report.stations] == [
+                "Zebra Station",
+                "Alpha Station",
+                "Middle Station",
+            ]
+            assert [r.name for r in report.extra_ledger_stations] == ["Retired Extra"]
+
+            # Zebra has every server & ledger field populated.
+            z_row = report.stations[0]
+            assert z_row.written is True
+            assert z_row.written_at == "2027-03-01T09:55:00Z"
+            assert z_row.token_status == "on_medium"
+            assert z_row.lifecycle == "prepared"
+            assert z_row.last_seen_at == "2027-03-01T10:00:00Z"
+            assert z_row.recording is True
+            assert z_row.version == "0.14.2"
+            assert z_row.slot == "b"
+            assert z_row.slot_accepted is True
+
+            # Extra station without slot does not guess slot.
+            old_row = report.extra_ledger_stations[0]
+            assert old_row.slot is None
+            assert old_row.slot_accepted is None
+
+            # Output shows batch stations in order and extra stations after separate heading.
+            pos_z = text.index("Zebra Station")
+            pos_a = text.index("Alpha Station")
+            pos_m = text.index("Middle Station")
+            pos_extra_hdr = text.lower().index("no longer in batch")
+            pos_old = text.index("Retired Extra")
+            assert pos_z < pos_a < pos_m < pos_extra_hdr < pos_old
+            assert "0.14.2" in text
+            assert "b (accepted)" in text
+
+
+class TestStatusActionLinesR2:
+    """R2: every condition that needs a hand gets one action line with an existing command."""
+
+    def test_r2_all_required_action_conditions_produce_one_line_with_valid_commands(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 3, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            names = (
+                "Pending Token",
+                "Interrupted Write",
+                "Unfinished Replace",
+                "Open Revocation",
+                "Silent Bootloader",
+                "Not Recording",
+                "Lifecycle Mismatch",
+                "Duplicate Board",
+            )
+            batch = _write_batch_toml(tmp_path / "r2.toml", station_names=names)
+
+            # 1. Written without a token (pending -> enrol).
+            sid1 = ledger.generate_uuid7()
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid1,
+                name="Pending Token",
+                host="silvasonic-pending-token",
+                timestamp=_iso(t0 - dt.timedelta(minutes=5)),
+                token_status="pending",
+            )
+
+            # 2. Unfinished / interrupted write (started only -> write).
+            sid2 = ledger.generate_uuid7()
+            _append_ledger_event(
+                batch,
+                event="started",
+                station_id=sid2,
+                name="Interrupted Write",
+                host="silvasonic-interrupted-write",
+                timestamp=_iso(t0 - dt.timedelta(minutes=5)),
+                token_status="minted",
+            )
+
+            # 3. Unfinished replace (written followed by started -> replace).
+            sid3 = ledger.generate_uuid7()
+            tid3, pref3, sec3 = _register_and_mint(tc, sid3, name="Unfinished Replace")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid3,
+                name="Unfinished Replace",
+                host="silvasonic-unfinished-replace",
+                timestamp=_iso(t0 - dt.timedelta(minutes=20)),
+                token_id=tid3,
+                token_prefix=pref3,
+                token_status="minted",
+            )
+            _append_ledger_event(
+                batch,
+                event="started",
+                station_id=sid3,
+                name="Unfinished Replace",
+                host="silvasonic-unfinished-replace",
+                timestamp=_iso(t0 - dt.timedelta(minutes=2)),
+                token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc, sec3, _make_report(sid3, station_name="Unfinished Replace", sent_at=t0)
+                )
+                == 204
+            )
+
+            # 4. Revocation still open (unrevoked_token_ids -> enrol).
+            sid4 = ledger.generate_uuid7()
+            tid4, pref4, sec4 = _register_and_mint(tc, sid4, name="Open Revocation")
+            _append_ledger_event(
+                batch,
+                event="replaced",
+                station_id=sid4,
+                name="Open Revocation",
+                host="silvasonic-open-revocation",
+                timestamp=_iso(t0 - dt.timedelta(minutes=3)),
+                token_id=tid4,
+                token_prefix=pref4,
+                token_status="minted",
+                unrevoked_token_ids=(str(uuid.uuid4()),),
+            )
+            assert (
+                _submit_report(
+                    tc, sec4, _make_report(sid4, station_name="Open Revocation", sent_at=t0)
+                )
+                == 204
+            )
+
+            # 5. Written > 10 minutes ago and never seen (bootloader FIRST, then power/net/mic).
+            sid5 = ledger.generate_uuid7()
+            tid5, pref5, _sec5 = _register_and_mint(tc, sid5, name="Silent Bootloader")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid5,
+                name="Silent Bootloader",
+                host="silvasonic-silent-bootloader",
+                timestamp=_iso(t0 - dt.timedelta(minutes=11)),
+                token_id=tid5,
+                token_prefix=pref5,
+                token_status="minted",
+            )
+
+            # 6. Seen but not recording.
+            sid6 = ledger.generate_uuid7()
+            tid6, pref6, sec6 = _register_and_mint(tc, sid6, name="Not Recording")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid6,
+                name="Not Recording",
+                host="silvasonic-not-recording",
+                timestamp=_iso(t0 - dt.timedelta(minutes=4)),
+                token_id=tid6,
+                token_prefix=pref6,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec6,
+                    _make_report(
+                        sid6,
+                        station_name="Not Recording",
+                        sent_at=t0,
+                        recording_count=0,
+                        expected_count=1,
+                        mic_state="stopped",
+                    ),
+                )
+                == 204
+            )
+
+            # 7. Server and ledger disagree about lifecycle (server=delivered, ledger=written).
+            sid7 = ledger.generate_uuid7()
+            tid7, pref7, _sec7 = _register_and_mint(tc, sid7, name="Lifecycle Mismatch")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid7,
+                name="Lifecycle Mismatch",
+                host="silvasonic-lifecycle-mismatch",
+                timestamp=_iso(t0 - dt.timedelta(minutes=30)),
+                token_id=tid7,
+                token_prefix=pref7,
+                token_status="minted",
+            )
+            r_patch = tc.patch(
+                f"/api/v1/stations/{sid7}",
+                json={"lifecycle": "delivered"},
+                headers={"X-Silvasonic-Csrf": "1"},
+            )
+            assert r_patch.status_code == 200, r_patch.text
+
+            # 8. station.duplicate open (board serial flips A -> B -> A within 15 min).
+            sid8 = ledger.generate_uuid7()
+            tid8, pref8, sec8 = _register_and_mint(tc, sid8, name="Duplicate Board")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid8,
+                name="Duplicate Board",
+                host="silvasonic-duplicate-board",
+                timestamp=_iso(t0 - dt.timedelta(minutes=20)),
+                token_id=tid8,
+                token_prefix=pref8,
+                token_status="minted",
+            )
+            for bser in ("BOARD-AAA", "BOARD-BBB", "BOARD-AAA"):
+                clock.advance(seconds=15)
+                assert (
+                    _submit_report(
+                        tc,
+                        sec8,
+                        _make_report(
+                            sid8,
+                            station_name="Duplicate Board",
+                            sent_at=clock.now,
+                            board_serial=bser,
+                        ),
+                    )
+                    == 204
+                )
+            # Run watch judge pass so real fleet app raises station.duplicate alert.
+            asyncio.run(app.state.watch.judge_once())
+            active_alerts = tc.get(f"/api/v1/alerts?state=active&station_id={sid8}").json()["items"]
+            assert any(a["code"] == "station.duplicate" for a in active_alerts), active_alerts
+
+            report = lifecycle.inspect_batch_status(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                now=clock.now,
+            )
+            by_name = {r.name: r for r in report.stations}
+            assert report.exit_code == lifecycle.EXIT_ATTENTION
+
+            # Verify each station has ONE single-line action with an existing provision.py command.
+            valid_cmds = (
+                "provision.py write",
+                "provision.py enrol",
+                "provision.py replace",
+                "provision.py deliver",
+                "provision.py retire",
+                "provision.py status",
+            )
+            for name in names:
+                act = by_name[name].action
+                assert act is not None and "\n" not in act, (name, act)
+                assert any(cmd in act for cmd in valid_cmds), (name, act)
+
+            assert "provision.py enrol" in (by_name["Pending Token"].action or "")
+            assert "provision.py write" in (by_name["Interrupted Write"].action or "")
+            assert "provision.py replace" in (by_name["Unfinished Replace"].action or "")
+            assert "provision.py enrol" in (by_name["Open Revocation"].action or "")
+
+            # Bootloader MUST be named first, then power, network, microphone (§2.6, R2).
+            bl_action = (by_name["Silent Bootloader"].action or "").lower()
+            pos_bl = bl_action.index("bootloader")
+            pos_pw = bl_action.index("power")
+            pos_nw = bl_action.index("network")
+            pos_mc = bl_action.index("microphone")
+            assert pos_bl < pos_pw < pos_nw < pos_mc, bl_action
+
+            assert "not recording" in (by_name["Not Recording"].action or "").lower()
+            assert "provision.py deliver" in (by_name["Lifecycle Mismatch"].action or "")
+            assert "station.duplicate" in (by_name["Duplicate Board"].action or "").lower()
+            assert by_name["Duplicate Board"].duplicate_alert_active is True
+
+
+class TestStatusServerErrorsAndReadOnlyR3R4R5:
+    """R3 (unreachable/auth), R4 (read-only, no lock wait, torn tail), R5 (exit codes & JSON)."""
+
+    @pytest.mark.parametrize("failure_kind", ["unreachable", "auth_401", "auth_403"])
+    def test_r3_server_unreachable_or_auth_refused_shows_ledger_and_never_says_not_seen(
+        self, tmp_path: Path, failure_kind: str
+    ) -> None:
+        from _provision import fleet_client, ledger, lifecycle
+
+        t0 = dt.datetime(2027, 3, 1, 12, 0, 0, tzinfo=dt.UTC)
+        batch = _write_batch_toml(tmp_path / "r3.toml", station_names=("Alpha", "Beta"))
+        sid_a = ledger.generate_uuid7()
+        _append_ledger_event(
+            batch,
+            event="written",
+            station_id=sid_a,
+            name="Alpha",
+            host="silvasonic-alpha",
+            timestamp=_iso(t0 - dt.timedelta(hours=2)),
+            token_id=str(uuid.uuid4()),
+            token_prefix="sft_abcd",
+            token_status="minted",
+        )
+
+        def _failing_transport(
+            _m: str, _u: str, _h: Mapping[str, str], _b: bytes | None, _t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if failure_kind == "unreachable":
+                raise fleet_client.FleetUnavailableError("connection refused")
+            status = 401 if failure_kind == "auth_401" else 403
+            return status, {}, json.dumps({"detail": "login required"}).encode("utf-8")
+
+        report = lifecycle.inspect_batch_status(
+            batch,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=_failing_transport,
+            now=t0,
+        )
+        text = lifecycle.format_status_report(report)
+
+        assert report.server_queried is False
+        assert report.exit_code == lifecycle.EXIT_SERVER_UNAVAILABLE
+        assert report.exit_code != lifecycle.EXIT_OK
+        assert report.exit_code != lifecycle.EXIT_ATTENTION
+        assert report.stations[0].written is True
+        assert report.stations[0].token_status == "on_medium"
+        assert report.stations[1].written is False
+        # Never claim "not seen", "never", or "bootloader" about an unqueried station.
+        lower = text.lower()
+        assert "not seen" not in lower, text
+        assert "bootloader" not in lower, text
+        assert (
+            "unavailable" in lower
+            or "unreachable" in lower
+            or "login" in lower
+            or "refused" in lower
+        )
+
+    def test_r4_status_is_strictly_readonly_does_not_wait_for_write_lock_and_copes_with_torn_tail(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 3, 1, 10, 0, 0, tzinfo=dt.UTC)
+        batch = _write_batch_toml(tmp_path / "r4.toml", station_names=("Alpha", "Beta"))
+        sid_a = ledger.generate_uuid7()
+        tid_a, pref_a, sec_a = _register_and_mint(real_fleet_client, sid_a, name="Alpha")
+        _append_ledger_event(
+            batch,
+            event="written",
+            station_id=sid_a,
+            name="Alpha",
+            host="silvasonic-alpha",
+            timestamp=_iso(t0 - dt.timedelta(minutes=2)),
+            token_id=tid_a,
+            token_prefix=pref_a,
+            token_status="minted",
+        )
+        assert (
+            _submit_report(
+                real_fleet_client,
+                sec_a,
+                _make_report(sid_a, station_name="Alpha", sent_at=t0),
+            )
+            == 204
+        )
+
+        # Append a half-written JSON line at the end of the ledger (no trailing newline).
+        lp = ledger.ledger_path_for_batch(batch)
+        with lp.open("ab") as f:
+            f.write(b'{"schema_version":1,"event":"started","name":"Be')
+        bytes_before = lp.read_bytes()
+
+        # Start a second OS process holding the exclusive ledger flock (concurrent write).
+        ready_file = tmp_path / "lock_held"
+        release_file = tmp_path / "lock_release"
+        lock_script = f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import ledger
+
+with ledger._exclusive_ledger_lock(Path({str(lp)!r})):
+    Path({str(ready_file)!r}).write_text("locked", encoding="ascii")
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline and not Path({str(release_file)!r}).exists():
+        time.sleep(0.05)
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", lock_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        methods_seen: list[str] = []
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _spy_tr(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, timeout: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            methods_seen.append(m)
+            return base_tr(m, u, h, b, timeout)
+
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not ready_file.exists():
+                time.sleep(0.02)
+            assert ready_file.exists(), "lock holder did not start"
+
+            # Must complete without blocking on the lock AND cope with the half-written tail!
+            report = lifecycle.inspect_batch_status(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_spy_tr,
+                now=t0,
+            )
+        finally:
+            release_file.write_text("go", encoding="ascii")
+            _out, err = proc.communicate(timeout=15)
+            assert proc.returncode == 0, err
+
+        assert lp.read_bytes() == bytes_before, "status modified the ledger file!"
+        assert methods_seen and all(m == "GET" for m in methods_seen), methods_seen
+        assert report.ledger_tail_warning is not None
+        assert report.stations[0].name == "Alpha"
+        assert report.stations[0].written is True
+        assert report.stations[0].recording is True
+        assert report.exit_code == lifecycle.EXIT_ATTENTION
+
+    def test_r5_exit_code_0_when_all_healthy_and_json_has_utc_rfc3339_and_stable_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import provision as provision_cli
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 3, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "r5.toml", station_names=("Healthy One",))
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="Healthy One")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Healthy One",
+                host="silvasonic-healthy-one",
+                timestamp="2027-03-01T09:50:00Z",
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec,
+                    _make_report(
+                        sid,
+                        station_name="Healthy One",
+                        sent_at=t0,
+                        version="0.14.0",
+                        slot_booted="b",
+                        slot_accepted=True,
+                    ),
+                )
+                == 204
+            )
+
+            orig = lifecycle.inspect_batch_status
+
+            def _injected(*a: Any, **k: Any) -> Any:
+                k["fleet_transport"] = _asgi_transport(tc)
+                k["now"] = t0
+                return orig(*a, **k)
+
+            monkeypatch.setattr(lifecycle, "inspect_batch_status", _injected)
+            rc = provision_cli.main(
+                ["status", str(batch), "--fleet-admin-url", ADMIN_URL, "--json"]
+            )
+            out = capsys.readouterr().out
+            assert rc == 0
+            doc = json.loads(out)
+            assert doc["ok"] is True
+            assert doc["exit_code"] == 0
+            assert doc["checked_at"] == "2027-03-01T10:00:00Z"
+            assert doc["server_queried"] is True
+            assert len(doc["stations"]) == 1
+            st = doc["stations"][0]
+            assert st["name"] == "Healthy One"
+            assert st["written"] is True
+            assert st["written_at"] == "2027-03-01T09:50:00Z"
+            assert st["last_seen_at"] == "2027-03-01T10:00:00Z"
+            assert st["token_status"] == "on_medium"
+            assert st["lifecycle"] == "prepared"
+            assert st["recording"] is True
+            assert st["version"] == "0.14.0"
+            assert st["slot"] == "b"
+            assert st["slot_accepted"] is True
+            assert st["needs_attention"] is False
+            assert st["action"] is None
