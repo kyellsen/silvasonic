@@ -802,3 +802,97 @@ class TestBoundaryGatesStage:
             pytest.raises(SystemExit, match="1"),
         ):
             check.check_boundary_gates(changed_paths=None)
+
+    def test_check_boundary_gates_creates_tmp_parent_before_spawning_pytest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 1: .tmp/ parent directory must exist before pytest --basetemp runs."""
+        _executable(tmp_path / ".venv" / "bin" / "pytest")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        assert not (tmp_path / ".tmp").exists()
+
+        saw_tmp_dir = False
+
+        def fake_popen(_cmd: list[str], **_kwargs: object) -> MagicMock:
+            nonlocal saw_tmp_dir
+            saw_tmp_dir = (tmp_path / ".tmp").is_dir()
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.communicate.return_value = ("ok\n", "")
+            return proc
+
+        with patch("check.subprocess.Popen", side_effect=fake_popen):
+            check.check_boundary_gates(changed_paths=["services/api/src/silvasonic/api/app.py"])
+
+        assert saw_tmp_dir is True
+
+    def test_clean_tree_with_only_python_committed_does_not_require_web_node_modules(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 2: clean tree with only Python committed vs merge base skips web gate."""
+        pytest_bin = _executable(tmp_path / ".venv" / "bin" / "pytest")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        monkeypatch.delenv(check.WEB_GATE_VAR, raising=False)
+
+        clean_status = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        spawned: list[list[str]] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> MagicMock:
+            spawned.append(cmd)
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.communicate.return_value = ("ok\n", "")
+            return proc
+
+        with (
+            patch("check.subprocess.run", return_value=clean_status),
+            patch("tiers.default_push_base", return_value="1" * 40),
+            patch(
+                "tiers.changed_paths",
+                return_value=("services/api/src/silvasonic/api/app.py",),
+            ),
+            patch("check.subprocess.Popen", side_effect=fake_popen),
+        ):
+            check.check_boundary_gates(targets=(".",))
+
+        assert len(spawned) == 1
+        assert spawned[0][0] == str(pytest_bin)
+
+    def test_missing_web_node_modules_fails_before_spawning_pytest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 10: resolve web runner before starting pytest so pipes cannot hang or drop."""
+        _executable(tmp_path / ".venv" / "bin" / "pytest")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        monkeypatch.delenv(check.WEB_GATE_VAR, raising=False)
+
+        with (
+            patch("check._web_boundary_cmd", return_value=None),
+            patch("check.subprocess.Popen") as popen,
+            pytest.raises(SystemExit, match="1"),
+        ):
+            check.check_boundary_gates(changed_paths=None)
+
+        popen.assert_not_called()
+
+    def test_dirty_readme_still_includes_committed_branch_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 11: a dirty README.md must not hide committed Python changes from the gate."""
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        dirty_readme = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=" M README.md\n", stderr=""
+        )
+        with (
+            patch("check.subprocess.run", return_value=dirty_readme),
+            patch("tiers.default_push_base", return_value="1" * 40),
+            patch(
+                "tiers.changed_paths",
+                return_value=("services/api/src/silvasonic/api/app.py",),
+            ),
+        ):
+            resolved = check._changed_paths_for_boundary_gates((".",))
+
+        assert resolved is not None
+        assert "README.md" in resolved
+        assert "services/api/src/silvasonic/api/app.py" in resolved
