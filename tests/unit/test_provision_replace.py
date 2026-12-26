@@ -2067,3 +2067,222 @@ class TestReview4FindingL3PostReadbackMessages:
         assert "incomplete" not in combined.lower(), combined
         old_path.unlink(missing_ok=True)
         new_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingL4AndL5RecoveryFlows:
+    """Review 4 L4 (probe q2) & L5 (probe q1): lost written-line replace and old-card enrol."""
+
+    def test_l4_reported_started_only_station_refuses_write_naming_replace_and_accepts_replace(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """L4 (probe q2): reported started-only station refuses write->replace, allows replace."""
+        from _provision import fleet_client, ledger, writer
+
+        from tests.unit.test_provision_write import _setup_batch_and_cache
+
+        tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Lost Written",))
+        p1 = _make_sparse_disk(tmp_path / "m1.raw")
+        d1 = _disk_info_for_sparse(p1, serial="M1-Q2")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ledger,
+                "record_write_completed",
+                lambda *_a, **_k: (_ for _ in ()).throw(ledger.LedgerError("No space")),
+            )
+            with pytest.raises(ledger.LedgerError):
+                writer.write_station(
+                    batch,
+                    station_name="Lost Written",
+                    device=p1,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    facts_reader=lambda: [d1],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(d1),
+                    _allow_sparse_file_for_tests=True,
+                )
+
+        evs_before = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert evs_before[-1].event == "started"
+        station_id = evs_before[-1].station_id
+
+        p2 = _make_sparse_disk(tmp_path / "m2.raw")
+        d2 = _disk_info_for_sparse(p2, serial="M2-Q2")
+
+        # 1. BEFORE the station has reported, `replace` MUST stay refused and name `write`.
+        with pytest.raises(ledger.LedgerError, match=r"write"):
+            writer.replace_station(
+                batch,
+                station_name="Lost Written",
+                device=p2,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: pytest.fail("must not prompt before station has reported"),
+                child_runner=_write_child_for(d2),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # 2. The finished card M1 boots and reports to the fleet server.
+        rep_resp = real_fleet_client.post(
+            "/api/v1/reports",
+            json=_make_station_report(station_id, station_name="Lost Written"),
+            headers={"Authorization": "Bearer " + _read_token_from_medium(p1)},
+        )
+        assert rep_resp.status_code == 204
+
+        # 3. `write` MUST stay refused and name `replace`.
+        with pytest.raises(fleet_client.FleetConflictError) as write_exc:
+            writer.write_station(
+                batch,
+                station_name="Lost Written",
+                device=p2,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d2),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert write_exc.value.code == "station_already_reported"
+        assert "replace" in str(write_exc.value).lower(), str(write_exc.value)
+
+        # 4. `replace` MUST now accept the reported station, keep station_id, leave 1 token.
+        rep_res = writer.replace_station(
+            batch,
+            station_name="Lost Written",
+            device=p2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep_res.station_id == station_id
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [rep_res.token_id]
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "replaced"
+        p1.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize("online", [False, True])
+    @pytest.mark.parametrize("sigkill_before_child", [False, True])
+    def test_l5_failed_replace_allows_enrol_of_intact_old_card_with_abandon_notice(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        online: bool,
+        sigkill_before_child: bool,
+    ) -> None:
+        """L5 (probe q1): after failed/killed replace, enrol accepts intact old card A."""
+        from _provision import disks, fleet_client, ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _offline(*_a: Any, **_k: Any) -> tuple[int, Mapping[str, str], bytes]:
+            raise fleet_client.FleetUnavailableError("down", reason_kind="unreachable")
+
+        built, cache, batch, sec, a_path, a_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Intact Old",),
+            station_name="Intact Old",
+            serial="CARD-A-Q1",
+            disk_name="a.raw",
+        )
+        b_path = _make_sparse_disk(tmp_path / "b.raw")
+        b_disk = _disk_info_for_sparse(b_path, serial="BAD-B-Q1")
+
+        def _boom(point: str) -> Any:
+            def _h(pt: str) -> None:
+                if pt == point:
+                    raise RuntimeError("replace killed")
+
+            return _h
+
+        if sigkill_before_child:
+            # Simulate SIGKILL before child: no refused mark is written to .claims.json.
+            with monkeypatch.context() as mp:
+                mp.setattr(ledger, "mark_started_refused", lambda *_a, **_k: None)
+                with pytest.raises((RuntimeError, disks.DiskRefusalError)):
+                    writer.replace_station(
+                        batch,
+                        station_name="Intact Old",
+                        device=b_path,
+                        keyring_path=built.keyring_path,
+                        cache_dir=cache,
+                        secret_command=[str(sec)],
+                        fleet_admin_url=ADMIN_URL,
+                        fleet_transport=base_tr if online else _offline,
+                        facts_reader=lambda: [b_disk],
+                        confirm_fn=lambda _p: "y",
+                        child_runner=_write_child_for(
+                            b_disk, _step_hook=_boom("before_clear_table")
+                        ),
+                        _allow_sparse_file_for_tests=True,
+                    )
+        else:
+            with pytest.raises(RuntimeError, match="replace killed"):
+                writer.replace_station(
+                    batch,
+                    station_name="Intact Old",
+                    device=b_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=base_tr if online else _offline,
+                    facts_reader=lambda: [b_disk],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(b_disk, _step_hook=_boom("after_bootsel")),
+                    _allow_sparse_file_for_tests=True,
+                )
+
+        # Enrol of intact old card A MUST succeed, warning that the unfinished replacement
+        # is given up and its medium must not be used.
+        prompts: list[str] = []
+
+        def _confirm(p: str) -> str:
+            prompts.append(p)
+            return "y"
+
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Intact Old",
+            device=a_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [a_disk],
+            confirm_fn=_confirm,
+            enrol_child_runner=_enrol_child_for(a_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert enrol_res.station_id == w_res.station_id
+        assert len(prompts) == 1
+        p_low = prompts[0].lower()
+        assert "unfinished replacement" in p_low, prompts[0]
+        assert "must not be used" in p_low, prompts[0]
+
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [enrol_res.token_id]
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
+        a_path.unlink(missing_ok=True)
+        b_path.unlink(missing_ok=True)
