@@ -1030,6 +1030,8 @@ describe("web typed client boundary (R5, ADR-0032)", () => {
           'export const load = (event: { fetch: typeof fetch }) => { const f = event["fetch"]; return f("/x"); };\n',
         "lib/station/AliasSvelte.svelte":
           '<script lang="ts">export let event: { fetch: typeof fetch }; const f = event.fetch; const p = f("/x");</script>',
+        "lib/station/DestructureRenameSvelte.svelte":
+          '<script lang="ts">const { fetch: g } = globalThis; const p = g("/x");</script>',
       },
       {},
     );
@@ -1041,6 +1043,9 @@ describe("web typed client boundary (R5, ADR-0032)", () => {
     );
     expect(seeded.violations).toContain(
       "lib/station/AliasSvelte.svelte: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/DestructureRenameSvelte.svelte: uses fetch outside TYPED_CLIENT_ALLOWLIST",
     );
   });
 
