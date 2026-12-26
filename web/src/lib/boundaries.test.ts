@@ -690,11 +690,12 @@ function extractTypedClientTokensFromSvelte(
   function walkWithParent(
     node: unknown,
     parent: Record<string, unknown> | null,
+    grandParent: Record<string, unknown> | null,
     keyInParent: string,
   ): void {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) walkWithParent(item, parent, keyInParent);
+      for (const item of node) walkWithParent(item, parent, grandParent, keyInParent);
       return;
     }
     const rec = node as Record<string, unknown>;
@@ -730,14 +731,17 @@ function extractTypedClientTokensFromSvelte(
         if (rec.name === "API_BASE") {
           found.add("API_BASE");
         } else if (rec.name === "fetch") {
-          const isPropKey =
-            (parent?.type === "Property" && keyInParent === "key" && !parent.computed) ||
-            (parent?.type === "MethodDefinition" && keyInParent === "key");
+          const isObjectLiteralKey =
+            parent?.type === "Property" &&
+            grandParent?.type === "ObjectExpression" &&
+            keyInParent === "key" &&
+            !parent.computed;
+          const isMethodKey = parent?.type === "MethodDefinition" && keyInParent === "key";
           const isDecl =
             (parent?.type === "FunctionDeclaration" && keyInParent === "id") ||
             (parent?.type === "VariableDeclarator" && keyInParent === "id") ||
             keyInParent === "params";
-          if (!isPropKey && !isDecl) {
+          if (!isObjectLiteralKey && !isMethodKey && !isDecl) {
             found.add("fetch");
           }
         }
@@ -746,12 +750,12 @@ function extractTypedClientTokensFromSvelte(
     for (const [k, value] of Object.entries(rec)) {
       if (k === "loc" || k === "start" || k === "end" || k === "comments") continue;
       if (value && typeof value === "object") {
-        walkWithParent(value, rec, k);
+        walkWithParent(value, rec, parent, k);
       }
     }
   }
 
-  walkWithParent(ast, null, "");
+  walkWithParent(ast, null, null, "");
   return found;
 }
 
