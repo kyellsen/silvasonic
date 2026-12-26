@@ -1597,11 +1597,17 @@ def enrol_station(
         allow_existing_fleet_env = is_pending_enrol or (
             has_pending_revocations and pre_probe.has_fleet_env
         )
+        expected_gpt_guid = (
+            reservation.previous_medium.gpt_guid
+            if reservation.previous_medium is not None
+            else None
+        )
         disks.check_enrol_target_medium(
             disk,
             pre_probe,
             expected_station_id=reservation.station_id,
             allow_existing_fleet_env=allow_existing_fleet_env,
+            expected_gpt_guid=expected_gpt_guid,
         )
         assert pre_probe.data_silvasonic_gid is not None
 
@@ -1751,6 +1757,7 @@ def enrol_station(
                     expected_has_six_labels=pre_probe.has_six_labels,
                     expected_has_recordings=pre_probe.has_recordings,
                     allow_existing_fleet_env=allow_existing_fleet_env,
+                    expected_gpt_guid=expected_gpt_guid,
                 )
                 plan_path = staged_creds.root_dir / "enrol-plan.json"
                 save_enrol_plan(plan, plan_path)

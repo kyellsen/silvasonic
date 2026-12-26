@@ -523,6 +523,7 @@ class EnrolPlan:
     expected_has_six_labels: bool = True
     expected_has_recordings: bool = False
     allow_existing_fleet_env: bool = False
+    expected_gpt_guid: str | None = None
     wipe: bool = False
     confirmed_wipe_serial: str | None = None
     schema_version: int = 1
@@ -557,6 +558,7 @@ class EnrolPlan:
             "expected_has_six_labels": self.expected_has_six_labels,
             "expected_has_recordings": self.expected_has_recordings,
             "allow_existing_fleet_env": self.allow_existing_fleet_env,
+            "expected_gpt_guid": self.expected_gpt_guid,
         }
 
     @classmethod
@@ -641,6 +643,7 @@ class EnrolPlan:
             expected_has_six_labels=bool(doc.get("expected_has_six_labels", True)),
             expected_has_recordings=bool(doc.get("expected_has_recordings", False)),
             allow_existing_fleet_env=bool(doc.get("allow_existing_fleet_env", False)),
+            expected_gpt_guid=_opt_str("expected_gpt_guid"),
         )
 
 
@@ -1843,6 +1846,7 @@ def _child_reverify_enrol_plan(
             probe,
             expected_station_id=plan.expected_station_id,
             allow_existing_fleet_env=plan.allow_existing_fleet_env,
+            expected_gpt_guid=plan.expected_gpt_guid,
         )
 
     disk, _layout, active_probe = _child_reverify_medium(
@@ -1953,6 +1957,12 @@ def execute_enrol_plan(
                     disks.RULE_STATION_DATA,
                     f"cannot determine numeric silvasonic GID from /silvasonic on "
                     f"{plan.device_path}",
+                )
+            if silv_gid != plan.expected_silvasonic_gid:
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"numeric silvasonic GID on {plan.device_path} changed since inspection "
+                    f"(expected {plan.expected_silvasonic_gid}, got {silv_gid})",
                 )
 
             expected_tok_bytes = fleet_token_src.read_bytes()
