@@ -2286,3 +2286,107 @@ class TestReview4FindingL4AndL5RecoveryFlows:
         assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
         a_path.unlink(missing_ok=True)
         b_path.unlink(missing_ok=True)
+
+
+class TestReview4SurvivingFaultsReplace:
+    """Review 4 mutation pins for replace post-write token listing (m04, m11)."""
+
+    def test_m04_replace_revokes_token_created_during_write_found_only_by_post_list(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m04: replace revokes a token minted out-of-band after pre-list via post-write list."""
+        from _provision import writer
+
+        tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Mid Token",),
+            station_name="Mid Token",
+            serial="OLD-M04",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+        )
+        p2 = _make_sparse_disk(tmp_path / "m2_m04.raw")
+        d2 = _disk_info_for_sparse(p2, serial="NEW-M04")
+        mid_created: list[str] = []
+
+        def _mint_during_write(point: str) -> None:
+            if point == "after_bootsel":
+                resp = real_fleet_client.post(
+                    "/api/v1/station-tokens",
+                    json={"name": "Mid Token", "station_id": w_res.station_id},
+                    headers={"X-Silvasonic-Csrf": "1"},
+                )
+                assert resp.status_code == 201
+                mid_created.append(resp.json()["id"])
+
+        rep = writer.replace_station(
+            batch,
+            station_name="Mid Token",
+            device=p2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(d2, _step_hook=_mint_during_write),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert len(mid_created) == 1
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [rep.token_id]
+        assert mid_created[0] not in live
+        old_path.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    def test_m11_replace_interrupted_before_post_list_flags_token_may_exist_on_server(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m11: Ctrl-C during post-write token listing sets token_may_exist_on_server in ledger."""
+        from _provision import ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, _w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("List CtrlC",),
+            station_name="List CtrlC",
+            serial="OLD-M11",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        p2 = _make_sparse_disk(tmp_path / "m2_m11.raw")
+        d2 = _disk_info_for_sparse(p2, serial="NEW-M11")
+        get_count = [0]
+
+        def _ctrlc_second_list(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "GET" and "station-tokens" in u:
+                get_count[0] += 1
+                if get_count[0] == 2:
+                    raise KeyboardInterrupt("Ctrl-C during post-write listing")
+            return base_tr(m, u, h, b, t)
+
+        with pytest.raises(KeyboardInterrupt):
+            writer.replace_station(
+                batch,
+                station_name="List CtrlC",
+                device=p2,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_ctrlc_second_list,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d2),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        ev = ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1]
+        assert ev.event == "replaced"
+        assert ev.token_may_exist_on_server is True  # kills m11
+        old_path.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
