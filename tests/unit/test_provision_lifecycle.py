@@ -841,3 +841,466 @@ with ledger._exclusive_ledger_lock(Path({str(lp)!r})):
             assert st["slot_accepted"] is True
             assert st["needs_attention"] is False
             assert st["action"] is None
+
+
+class _MemoryOutbox:
+    """In-memory Notifier matching ``silvasonic.fleet.notify.Notifier`` for N11."""
+
+    def __init__(self) -> None:
+        self.channels = ["memory"]
+        self.messages: list[Any] = []
+
+    async def send(self, message: Any) -> None:
+        self.messages.append(message)
+
+    def take(self) -> list[Any]:
+        items = list(self.messages)
+        self.messages.clear()
+        return items
+
+
+class TestDeliverCommandR6ToR9AndN11:
+    """R6-R9, R14 (deliver claims), and R16 (N11 ten-station lifecycle alarm test)."""
+
+    def test_r6_r7_deliver_shows_plan_asks_once_leaves_ineligible_and_unseen_override_warns(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 3, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(
+                tmp_path / "deliver.toml",
+                station_names=("Ready One", "Never Seen", "Not Recording", "Pending Token"),
+            )
+            # 1. Ready One: written, minted, reported recording, then switched off > 5 min.
+            sid1 = ledger.generate_uuid7()
+            tid1, pref1, sec1 = _register_and_mint(tc, sid1, name="Ready One")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid1,
+                name="Ready One",
+                host="silvasonic-ready-one",
+                timestamp=_iso(t0),
+                token_id=tid1,
+                token_prefix=pref1,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(tc, sec1, _make_report(sid1, station_name="Ready One", sent_at=t0))
+                == 204
+            )
+
+            # 2. Never Seen: written, minted, registered prepared, never reported.
+            sid2 = ledger.generate_uuid7()
+            tid2, pref2, _sec2 = _register_and_mint(tc, sid2, name="Never Seen")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid2,
+                name="Never Seen",
+                host="silvasonic-never-seen",
+                timestamp=_iso(t0),
+                token_id=tid2,
+                token_prefix=pref2,
+                token_status="minted",
+            )
+
+            # 3. Not Recording: written, minted, reported 0/1 recording.
+            sid3 = ledger.generate_uuid7()
+            tid3, pref3, sec3 = _register_and_mint(tc, sid3, name="Not Recording")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid3,
+                name="Not Recording",
+                host="silvasonic-not-recording",
+                timestamp=_iso(t0),
+                token_id=tid3,
+                token_prefix=pref3,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec3,
+                    _make_report(
+                        sid3,
+                        station_name="Not Recording",
+                        sent_at=t0,
+                        recording_count=0,
+                        expected_count=1,
+                        mic_state="stopped",
+                    ),
+                )
+                == 204
+            )
+
+            # 4. Pending Token: written offline, token pending.
+            sid4 = ledger.generate_uuid7()
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid4,
+                name="Pending Token",
+                host="silvasonic-pending-token",
+                timestamp=_iso(t0),
+                token_status="pending",
+            )
+
+            # Advance 6 minutes so Ready One is past the 5-minute quiet period.
+            clock.advance(minutes=6)
+
+            # Decline first -> nothing changes at server or ledger.
+            prompts_declined: list[str] = []
+            with pytest.raises(lifecycle.LifecycleError, match="cancel"):
+                lifecycle.deliver_batch(
+                    batch,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_asgi_transport(tc),
+                    confirm_fn=lambda p: (prompts_declined.append(p), "n")[1],
+                    now=clock.now,
+                )
+            assert len(prompts_declined) == 1
+            assert tc.get(f"/api/v1/stations/{sid1}").json()["lifecycle"] == "prepared"
+            lp = ledger.ledger_path_for_batch(batch)
+            assert not any(ev.event == "delivered" for ev in ledger.read_ledger(lp))
+
+            # Confirm batch-wide deliver -> Ready One goes; other 3 stay behind with reasons.
+            prompts: list[str] = []
+            res = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                confirm_fn=lambda p: (prompts.append(p), "y")[1],
+                now=clock.now,
+            )
+            assert len(prompts) == 1
+            plan_text = prompts[0].lower()
+            assert "ready one" in plan_text
+            assert "never seen" in plan_text
+            assert "not recording" in plan_text
+            assert "pending token" in plan_text
+
+            by_name = {o.name: o for o in res.outcomes}
+            assert by_name["Ready One"].status == "delivered"
+            assert by_name["Ready One"].ledger_appended is True
+            assert by_name["Never Seen"].status == "stayed_behind"
+            assert "never seen" in (by_name["Never Seen"].reason or "").lower()
+            assert by_name["Not Recording"].status == "stayed_behind"
+            assert "record" in (by_name["Not Recording"].reason or "").lower()
+            assert by_name["Pending Token"].status == "stayed_behind"
+            assert "pending" in (by_name["Pending Token"].reason or "").lower()
+            assert res.exit_code == lifecycle.EXIT_ATTENTION
+
+            assert tc.get(f"/api/v1/stations/{sid1}").json()["lifecycle"] == "delivered"
+            assert tc.get(f"/api/v1/stations/{sid2}").json()["lifecycle"] == "prepared"
+            assert tc.get(f"/api/v1/stations/{sid3}").json()["lifecycle"] == "prepared"
+
+            # --unseen without --station is refused.
+            with pytest.raises(lifecycle.LifecycleError, match="--station"):
+                lifecycle.deliver_batch(
+                    batch,
+                    unseen=True,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_asgi_transport(tc),
+                    confirm_fn=lambda _p: "y",
+                    now=clock.now,
+                )
+
+            # --station "Never Seen" --unseen delivers anyway after warning about first alarm.
+            unseen_prompts: list[str] = []
+            unseen_msgs: list[str] = []
+            res_u = lifecycle.deliver_batch(
+                batch,
+                station_name="Never Seen",
+                unseen=True,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                confirm_fn=lambda p: (unseen_prompts.append(p), "y")[1],
+                progress_fn=unseen_msgs.append,
+                now=clock.now,
+            )
+            assert res_u.exit_code == lifecycle.EXIT_OK
+            combined_u = "\n".join([*unseen_prompts, *unseen_msgs]).lower()
+            assert "first alarm" in combined_u and "first report" in combined_u, combined_u
+            assert tc.get(f"/api/v1/stations/{sid2}").json()["lifecycle"] == "delivered"
+
+    def test_r8_recently_reported_station_refused_others_continue_and_exit_code_partial(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 3, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(
+                tmp_path / "r8.toml",
+                station_names=("Still On", "Switched Off"),
+            )
+            sid_on = ledger.generate_uuid7()
+            tid_on, pref_on, sec_on = _register_and_mint(tc, sid_on, name="Still On")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_on,
+                name="Still On",
+                host="silvasonic-still-on",
+                timestamp=_iso(t0),
+                token_id=tid_on,
+                token_prefix=pref_on,
+                token_status="minted",
+            )
+            sid_off = ledger.generate_uuid7()
+            tid_off, pref_off, sec_off = _register_and_mint(tc, sid_off, name="Switched Off")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_off,
+                name="Switched Off",
+                host="silvasonic-switched-off",
+                timestamp=_iso(t0),
+                token_id=tid_off,
+                token_prefix=pref_off,
+                token_status="minted",
+            )
+
+            # Switched Off reports at t0; Still On at t0+4m; deliver runs at t0+6m.
+            assert (
+                _submit_report(
+                    tc, sec_off, _make_report(sid_off, station_name="Switched Off", sent_at=t0)
+                )
+                == 204
+            )
+            clock.advance(minutes=4)
+            assert (
+                _submit_report(
+                    tc, sec_on, _make_report(sid_on, station_name="Still On", sent_at=clock.now)
+                )
+                == 204
+            )
+            clock.advance(minutes=2)
+
+            msgs: list[str] = []
+            res = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                confirm_fn=lambda _p: "y",
+                progress_fn=msgs.append,
+                now=clock.now,
+            )
+            text = lifecycle.format_deliver_result(res)
+            by_name = {o.name: o for o in res.outcomes}
+
+            assert by_name["Still On"].status == "recently_reported"
+            assert "still switched on: switch it off, wait five minutes" in (
+                (by_name["Still On"].reason or "").lower()
+            )
+            assert "still switched on: switch it off, wait five minutes" in text.lower()
+            assert by_name["Switched Off"].status == "delivered"
+            assert res.exit_code == lifecycle.EXIT_ATTENTION
+
+            assert tc.get(f"/api/v1/stations/{sid_on}").json()["lifecycle"] == "prepared"
+            assert tc.get(f"/api/v1/stations/{sid_off}").json()["lifecycle"] == "delivered"
+
+    @pytest.mark.parametrize("fault", ["lost_answer", "kill_between"])
+    def test_r9_deliver_is_repeatable_and_heals_lost_answer_or_kill_with_one_ledger_line(
+        self, tmp_path: Path, fault: str
+    ) -> None:
+        from _provision import fleet_client, ledger, lifecycle
+
+        t0 = dt.datetime(2027, 3, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "r9.toml", station_names=("Heal Me",))
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="Heal Me")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Heal Me",
+                host="silvasonic-heal-me",
+                timestamp=_iso(t0),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(tc, sec, _make_report(sid, station_name="Heal Me", sent_at=t0))
+                == 204
+            )
+            clock.advance(minutes=6)
+            lp = ledger.ledger_path_for_batch(batch)
+            real_tr = _asgi_transport(tc)
+
+            if fault == "lost_answer":
+
+                def _lose_patch(
+                    m: str, u: str, h: Mapping[str, str], b: bytes | None, timeout: float
+                ) -> tuple[int, Mapping[str, str], bytes]:
+                    r = real_tr(m, u, h, b, timeout)
+                    if m == "PATCH":
+                        raise fleet_client.FleetUnavailableError("connection reset after PATCH")
+                    return r
+
+                res1 = lifecycle.deliver_batch(
+                    batch,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_lose_patch,
+                    confirm_fn=lambda _p: "y",
+                    now=clock.now,
+                )
+                assert res1.exit_code != 0
+            else:
+
+                class _SimulatedKill(BaseException):
+                    pass
+
+                with pytest.raises(_SimulatedKill):
+                    lifecycle.deliver_batch(
+                        batch,
+                        fleet_admin_url=ADMIN_URL,
+                        fleet_transport=real_tr,
+                        confirm_fn=lambda _p: "y",
+                        now=clock.now,
+                        _after_server_patch_hook=lambda _name: (_ for _ in ()).throw(
+                            _SimulatedKill("killed after PATCH before ledger")
+                        ),
+                    )
+
+            # Server is already delivered, ledger does NOT have `delivered` yet.
+            assert tc.get(f"/api/v1/stations/{sid}").json()["lifecycle"] == "delivered"
+            assert [ev.event for ev in ledger.read_ledger(lp)] == ["written"]
+
+            # Next run heals the ledger with exactly one `delivered` line.
+            res2 = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=real_tr,
+                confirm_fn=lambda _p: "y",
+                now=clock.now,
+            )
+            assert res2.exit_code == lifecycle.EXIT_OK
+            assert res2.outcomes[0].status == "healed_ledger"
+            assert [ev.event for ev in ledger.read_ledger(lp)].count("delivered") == 1
+
+            # Third run (and again after station enters `reporting`): no error, still 1 line.
+            res3 = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=real_tr,
+                confirm_fn=lambda _p: pytest.fail("no confirmation needed when already delivered"),
+                now=clock.now,
+            )
+            assert res3.exit_code == lifecycle.EXIT_OK
+            assert res3.outcomes[0].status == "already_delivered"
+            assert [ev.event for ev in ledger.read_ledger(lp)].count("delivered") == 1
+
+            # Station reports in the field -> `reporting`; deliver again is still no error, 1 line.
+            clock.advance(minutes=1)
+            assert (
+                _submit_report(
+                    tc, sec, _make_report(sid, station_name="Heal Me", sent_at=clock.now)
+                )
+                == 204
+            )
+            assert tc.get(f"/api/v1/stations/{sid}").json()["lifecycle"] == "reporting"
+            res4 = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=real_tr,
+                confirm_fn=lambda _p: pytest.fail("no confirmation needed when already reporting"),
+                now=clock.now,
+            )
+            assert res4.exit_code == lifecycle.EXIT_OK
+            assert res4.outcomes[0].status == "already_delivered"
+            assert [ev.event for ev in ledger.read_ledger(lp)].count("delivered") == 1
+
+    def test_r16_n11_ten_stations_bench_deliver_silent_no_alarm_then_one_left_off_one_alarm(
+        self, tmp_path: Path
+    ) -> None:
+        """R16 / N11: 10 stations bench -> deliver -> silent (0 alarms) -> field -> 1 off."""
+        import asyncio
+
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 4, 1, 8, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        outbox = _MemoryOutbox()
+        app, tc = _make_fleet_app_and_client(tmp_path, clock=clock, notifier=outbox)
+        with tc:
+            names = tuple(f"Station {i:02d}" for i in range(1, 11))
+            batch = _write_batch_toml(tmp_path / "n11.toml", station_names=names)
+            stations: list[tuple[str, str, str]] = []  # (name, sid, secret)
+            for name in names:
+                sid = ledger.generate_uuid7()
+                tid, pref, sec = _register_and_mint(tc, sid, name=name)
+                _append_ledger_event(
+                    batch,
+                    event="written",
+                    station_id=sid,
+                    name=name,
+                    host=f"silvasonic-{name.lower().replace(' ', '-')}",
+                    timestamp=_iso(t0),
+                    token_id=tid,
+                    token_prefix=pref,
+                    token_status="minted",
+                )
+                assert (
+                    _submit_report(tc, sec, _make_report(sid, station_name=name, sent_at=t0)) == 204
+                )
+                stations.append((name, sid, sec))
+
+            # Bench silence for 20 minutes while prepared -> 0 alarms.
+            clock.advance(minutes=20)
+            asyncio.run(app.state.watch.run_once())
+            assert outbox.take() == []
+            assert tc.get("/api/v1/alerts?state=active").json()["items"] == []
+
+            # Deliver all ten via provision.py deliver_batch.
+            res = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                confirm_fn=lambda _p: "y",
+                now=clock.now,
+            )
+            assert res.exit_code == lifecycle.EXIT_OK
+            assert all(o.status == "delivered" for o in res.outcomes)
+
+            # Silent in transit for 2 hours after delivery -> still 0 alarms!
+            clock.advance(hours=2)
+            asyncio.run(app.state.watch.run_once())
+            assert outbox.take() == []
+            assert tc.get("/api/v1/alerts?state=active").json()["items"] == []
+
+            # All 10 send their first field report -> all enter `reporting`.
+            for name, sid, sec in stations:
+                assert (
+                    _submit_report(tc, sec, _make_report(sid, station_name=name, sent_at=clock.now))
+                    == 204
+                )
+            asyncio.run(app.state.watch.run_once())
+            assert outbox.take() == []
+
+            # Advance 20 minutes: first 9 keep reporting, Station 10 is left off -> exactly 1 alarm!
+            clock.advance(minutes=20)
+            for name, sid, sec in stations[:9]:
+                assert (
+                    _submit_report(tc, sec, _make_report(sid, station_name=name, sent_at=clock.now))
+                    == 204
+                )
+            asyncio.run(app.state.watch.run_once())
+            sent = outbox.take()
+            active = tc.get("/api/v1/alerts?state=active").json()["items"]
+            assert len(active) == 1, active
+            assert active[0]["code"] == "station.silent"
+            assert active[0]["station_id"] == stations[9][1]
+            assert len(sent) == 1, sent
