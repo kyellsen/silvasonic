@@ -3693,9 +3693,9 @@ class TestReview3FindingsL1ToL6:
                 == 204
             )
 
-            # 2. Delivered Waiting: written -> delivered -> never reported from field yet.
+            # 2. Delivered Waiting: benched at t0, delivered, waiting 30d before field deployment.
             sid_d = ledger.generate_uuid7()
-            tid_d, pref_d, _sec_d = _register_and_mint(tc, sid_d, name="Delivered Waiting")
+            tid_d, pref_d, sec_d = _register_and_mint(tc, sid_d, name="Delivered Waiting")
             _append_ledger_event(
                 batch,
                 event="written",
@@ -3706,6 +3706,18 @@ class TestReview3FindingsL1ToL6:
                 token_id=tid_d,
                 token_prefix=pref_d,
                 token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec_d,
+                    _make_report(
+                        sid_d,
+                        station_name="Delivered Waiting",
+                        sent_at=t0 - dt.timedelta(hours=1, minutes=30),
+                    ),
+                )
+                == 204
             )
             _append_ledger_event(
                 batch,
@@ -3718,6 +3730,7 @@ class TestReview3FindingsL1ToL6:
                 token_prefix=pref_d,
                 token_status="minted",
             )
+            clock.advance(minutes=6)
             assert (
                 tc.patch(
                     f"/api/v1/stations/{sid_d}", json={"lifecycle": "delivered"}, headers=csrf
@@ -3740,10 +3753,11 @@ class TestReview3FindingsL1ToL6:
             row_d = by_name["Delivered Waiting"]
 
             assert report.exit_code == lifecycle.EXIT_ATTENTION
+            assert row_s.silent is True
             assert row_s.recording is None
             assert row_s.needs_attention is True
             act_s = (row_s.action or "").lower()
-            assert "silent" in act_s, act_s
+            assert "station is silent" in act_s, act_s
             assert _iso(t0).lower() in act_s, act_s
             assert "power" in act_s and "network" in act_s and "microphone" in act_s, act_s
 
@@ -3752,7 +3766,10 @@ class TestReview3FindingsL1ToL6:
             assert "unknown" in silent_line and "yes" not in silent_line, silent_line
 
             # Delivered station that has not reported from field yet is NOT called silent!
-            assert "silent" not in (row_d.action or "").lower(), row_d.action
+            assert row_d.lifecycle == "delivered"
+            assert row_d.silent is False
+            assert row_d.needs_attention is False
+            assert row_d.action is None
 
     def test_r3_l5_deliver_unseen_refuses_reported_not_recording_and_names_way(
         self, tmp_path: Path
