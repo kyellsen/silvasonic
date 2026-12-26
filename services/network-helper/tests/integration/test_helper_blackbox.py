@@ -303,6 +303,75 @@ class TestPrivateBusAndStandin:
         with pytest.raises(pytest.fail.Exception):
             require_dbus_daemon()
 
+    def test_missing_dbus_fast_fails_instead_of_skipping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.setitem(sys.modules, "dbus_fast", None)
+        with pytest.raises(pytest.fail.Exception):
+            load_dbus_fast()
+
+
+def _apply_given_state(
+    standin: NetworkManagerStandin,
+    given: dict[str, Any],
+    state_dir: Path,
+) -> None:
+    """Apply a language-neutral ``given`` fixture block onto the D-Bus stand-in."""
+    if "ethernet_up" in given:
+        standin.state.ethernet_up = bool(given["ethernet_up"])
+    if "wireless_enabled" in given:
+        standin.state.wireless_enabled = bool(given["wireless_enabled"])
+    if "fail_scan" in given:
+        standin.state.fail_scan = bool(given["fail_scan"])
+    if "country" in given and given["country"] is not None:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "wifi-country").write_text(f"{given['country']}\n", encoding="utf-8")
+
+    for prof in given.get("profiles", ()):
+        conn_type = prof.get("type", "802-11-wireless")
+        mode = prof.get("mode", "infrastructure")
+        if conn_type == "802-11-wireless" and mode in ("", "infrastructure"):
+            standin.seed_wifi_profile(
+                profile_uuid=prof.get("uuid"),
+                ssid=prof["ssid"],
+                password=prof.get("password"),
+                hidden=bool(prof.get("hidden", False)),
+                priority=int(prof.get("priority", 0)),
+                active=bool(prof.get("active", False)),
+            )
+        else:
+            standin.seed_non_wifi_profile(
+                profile_uuid=prof["uuid"],
+                connection_type=conn_type,
+                mode=mode,
+                ssid=prof.get("ssid", ""),
+            )
+
+    for ap in given.get("access_points", ()):
+        sec = ap.get("security", "open")
+        flags = 0 if sec == "open" else NM_802_11_AP_FLAGS_PRIVACY
+        wpa_flags = NM_802_11_AP_SEC_KEY_MGMT_PSK if sec == "personal" else 0
+        rsn_flags = NM_802_11_AP_SEC_KEY_MGMT_802_1X if sec == "enterprise" else 0
+        standin.seed_access_point(
+            ssid=str(ap["ssid"]).encode("utf-8"),
+            strength=int(ap["strength"]),
+            frequency=int(ap.get("frequency", 5180)),
+            flags=flags,
+            wpa_flags=wpa_flags,
+            rsn_flags=rsn_flags,
+            active=bool(ap.get("active", False)),
+        )
+
+    if "next_activation" in given:
+        na = given["next_activation"]
+        standin.state.next_activation = ActivationPlan(
+            succeed=bool(na.get("succeed", True)),
+            delay_s=float(na.get("delay_s", 0.05)),
+            fail_reason=int(na.get("fail_reason", NM_DEVICE_STATE_REASON_NO_SECRETS)),
+            hang=bool(na.get("hang", False)),
+        )
+
 
 # --- R3: Language-neutral wire & operator cases through the live process ---------
 
@@ -311,27 +380,80 @@ class TestPrivateBusAndStandin:
 class TestWireVectorsThroughProcess:
     """Every helper_case and operator_case in wire_vectors.json passes against the live binary."""
 
+    def test_wire_vectors_cover_all_operations_and_error_codes(self) -> None:
+        rules = {c["rule"] for c in _HELPER_CASES} | {c["rule"] for c in _OPERATOR_CASES}
+        expected_op_rules = {
+            "ops.update_wifi",
+            "ops.scan",
+            "ops.list_networks",
+            "ops.add_network",
+            "ops.update_network",
+            "ops.remove_network",
+            "ops.connect",
+        }
+        assert expected_op_rules <= rules
+        error_codes = {
+            c["response_shape"]["error"]["code"]
+            for c in _HELPER_CASES
+            if "response_shape" in c and "error" in c["response_shape"]
+        }
+        assert error_codes == {
+            "last_uplink",
+            "trial_running",
+            "not_found",
+            "invalid",
+            "networkmanager_unavailable",
+            "unsupported_version",
+            "unsupported_operation",
+            "internal",
+        }
+
     @pytest.mark.parametrize("case", _HELPER_CASES, ids=lambda c: c["name"])
     async def test_helper_wire_case(
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
         case: dict[str, Any],
     ) -> None:
-        work_dir, daemon, _standin = nm_env
+        work_dir, daemon, standin = nm_env
         extra_env: dict[str, str] = {}
-        if case.get("peer") == "unauthorized":
+        peer_mode = case.get("peer")
+        if peer_mode == "unauthorized":
             extra_env["SILVASONIC_NETWORK_HELPER_ALLOWED_USERS"] = ""
             extra_env["SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS"] = str(os.getuid() + 99999)
+        elif peer_mode == "uid_ok_gid_wrong":
+            extra_env["SILVASONIC_NETWORK_HELPER_ALLOWED_USERS"] = pwd.getpwuid(os.getuid()).pw_name
+            extra_env["SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS"] = str(os.getgid() + 99999)
+        elif peer_mode == "comma_only_allowlist":
+            extra_env["SILVASONIC_NETWORK_HELPER_ALLOWED_USERS"] = ""
+            extra_env["SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS"] = " , "
+
+        given = dict(case.get("given", {}))
+        if given.get("trial_running"):
+            extra_env["SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S"] = "5"
 
         helper = HelperProcess(
             work_dir=work_dir,
             dbus_address=daemon.address,
             extra_env=extra_env,
         )
+        _apply_given_state(standin, given, helper.state_dir)
+        if given.get("nm_running") is False:
+            await standin.stop()
+
         await helper.start()
         try:
+            if given.get("trial_running"):
+                standin.state.next_activation = ActivationPlan(hang=True)
+                target_uuid = given["profiles"][0]["uuid"]
+                started = await helper.call_op("connect", {"network_id": target_uuid})
+                assert started["ok"] is True
+                assert started["result"]["outcome"] == "running"
+
             raw_request = build_case_request_bytes(case)
-            raw_reply = await helper.send_raw(raw_request)
+            if case.get("request_mode") == "half_line_timeout":
+                raw_reply = await helper.send_without_eof(raw_request, timeout_s=15.0)
+            else:
+                raw_reply = await helper.send_raw(raw_request)
 
             if case["expect"] == "close_no_response":
                 assert raw_reply == b"", f"Expected empty close, got {raw_reply!r}"
@@ -352,6 +474,13 @@ class TestWireVectorsThroughProcess:
                         assert reply["error"]["code"] == shape["error"]["code"]
                         if "errors" in shape["error"]:
                             assert reply["error"].get("errors") == shape["error"]["errors"]
+
+                if "result_equals" in case:
+                    assert reply["result"] == case["result_equals"]
+
+                if "result_fields" in case:
+                    for key, expected_val in case["result_fields"].items():
+                        assert reply["result"][key] == expected_val
 
                 for forbidden in case.get("forbidden_substrings", ()):
                     assert forbidden not in raw_reply.decode("utf-8", errors="replace")
@@ -387,9 +516,25 @@ class TestWireVectorsThroughProcess:
                 case["precreate_regular_file_at_socket"], encoding="utf-8"
             )
 
+        symlink_target: Path | None = None
+        if "precreate_symlink_at_socket" in case:
+            symlink_target = work_dir / "symlink-target.txt"
+            symlink_target.write_text(case["precreate_symlink_at_socket"], encoding="utf-8")
+            os.symlink(symlink_target, helper.socket_path)
+
         if "seed_last_trial" in case:
             helper.state_dir.mkdir(parents=True, exist_ok=True)
             helper.state_path.write_text(json.dumps(case["seed_last_trial"]), encoding="utf-8")
+
+        if "seed_corrupt_last_trial" in case:
+            helper.state_dir.mkdir(parents=True, exist_ok=True)
+            helper.state_path.write_text(case["seed_corrupt_last_trial"], encoding="utf-8")
+
+        if "seed_wifi_country" in case:
+            helper.state_dir.mkdir(parents=True, exist_ok=True)
+            (helper.state_dir / "wifi-country").write_text(
+                case["seed_wifi_country"], encoding="utf-8"
+            )
 
         expected_rc = case.get("expected_exit_code", 0)
         if expected_rc != 0:
@@ -406,6 +551,13 @@ class TestWireVectorsThroughProcess:
                     helper.socket_path.read_text(encoding="utf-8")
                     == case["precreate_regular_file_at_socket"]
                 )
+            if case.get("expect_symlink_target_intact"):
+                assert helper.socket_path.is_symlink()
+                assert symlink_target is not None
+                assert (
+                    symlink_target.read_text(encoding="utf-8")
+                    == case["precreate_symlink_at_socket"]
+                )
             return
 
         await helper.start(expect_ready=True)
@@ -415,6 +567,10 @@ class TestWireVectorsThroughProcess:
             if "expected_socket_mode_octal" in case:
                 mode = stat.S_IMODE(os.stat(helper.socket_path).st_mode)
                 assert mode == int(case["expected_socket_mode_octal"], 8)
+            if case.get("expected_last_trial_null"):
+                status = await helper.call_op("status")
+                assert status["ok"] is True
+                assert status["result"]["last_trial"] is None
             if "expected_last_trial_outcome" in case:
                 status = await helper.call_op("status")
                 assert status["ok"] is True
@@ -427,6 +583,20 @@ class TestWireVectorsThroughProcess:
                 if "expected_file_mode_octal" in case:
                     fmode = stat.S_IMODE(os.stat(helper.state_path).st_mode)
                     assert fmode == int(case["expected_file_mode_octal"], 8)
+            if "expected_initial_country" in case:
+                st0 = await helper.call_op("status")
+                assert st0["ok"] is True
+                assert st0["result"]["wifi"]["country"] == case["expected_initial_country"]
+            if "set_country" in case:
+                upd = await helper.call_op("update_wifi", {"country": case["set_country"]})
+                assert upd["ok"] is True
+                assert upd["result"]["country"] == case["expected_updated_country"]
+                assert (helper.state_dir / "wifi-country").read_text(encoding="utf-8") == case[
+                    "expected_persisted_country_file"
+                ]
+                st1 = await helper.call_op("status")
+                assert st1["ok"] is True
+                assert st1["result"]["wifi"]["country"] == case["expected_updated_country"]
         finally:
             result = await helper.stop(sig=signal.SIGTERM)
             assert result.returncode == expected_rc
@@ -434,6 +604,321 @@ class TestWireVectorsThroughProcess:
                 assert case["expected_stopping_datagram"].encode("utf-8") in result.datagrams
             if case.get("expect_socket_unlinked_on_exit"):
                 assert not helper.socket_path.exists()
+
+
+# --- R1/R8: Full-object equality against all 21 golden answers through the process ---
+
+
+def _send_golden_bytes(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+@pytest.mark.integration
+class TestGoldenAnswersThroughProcess:
+    """Holds the live helper binary to every golden response & error file (exact key sets)."""
+
+    async def test_status_golden_fresh_active_and_error(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        req_bytes = _send_golden_bytes(load_golden("status.request"))
+
+        # 1. status.response-fresh (exact equality)
+        standin.seed_non_wifi_profile(
+            profile_uuid="setup-ap-fresh",
+            connection_type="802-11-wireless",
+            mode="ap",
+            ssid="Silvasonic-0001",
+        )
+        standin.state.active_ap_uuid = "setup-ap-fresh"
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            fresh = json.loads((await helper.send_raw(req_bytes)).decode("utf-8"))
+            assert fresh == load_golden("status.response-fresh")
+        finally:
+            await helper.stop()
+
+        # 2. status.response (full structure & values; normalize NM-unprovided connected_at)
+        standin.state.active_ap_uuid = None
+        standin.state.ethernet_up = True
+        standin.state.ethernet_ipv4 = "192.0.2.40"
+        standin.state.wifi_bitrate_kbps = 433_000
+        standin.seed_access_point(
+            ssid=b"example-network",
+            strength=72,
+            frequency=5180,
+            flags=NM_802_11_AP_FLAGS_PRIVACY,
+            wpa_flags=NM_802_11_AP_SEC_KEY_MGMT_PSK,
+            active=True,
+        )
+        standin.seed_wifi_profile(
+            profile_uuid="7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            ssid="example-network",
+            password="example-password",
+            priority=10,
+            active=True,
+            ipv4="192.0.2.55",
+        )
+        golden_status = load_golden("status.response")
+        helper2 = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        helper2.state_dir.mkdir(parents=True, exist_ok=True)
+        (helper2.state_dir / "wifi-country").write_text("DE\n", encoding="utf-8")
+        helper2.state_path.write_text(
+            json.dumps(golden_status["result"]["last_trial"]), encoding="utf-8"
+        )
+        await helper2.start()
+        try:
+            active_resp = json.loads((await helper2.send_raw(req_bytes)).decode("utf-8"))
+            # Connected timestamps are None over D-Bus; normalize only those two fields.
+            assert "connected_at" in active_resp["result"]["uplink"]
+            assert "connected_at" in active_resp["result"]["wifi"]["link"]
+            active_resp["result"]["uplink"]["connected_at"] = golden_status["result"]["uplink"][
+                "connected_at"
+            ]
+            active_resp["result"]["wifi"]["link"]["connected_at"] = golden_status["result"]["wifi"][
+                "link"
+            ]["connected_at"]
+            assert active_resp == golden_status
+
+            # 3. status.error (exact equality when NM is absent)
+            await standin.stop()
+            err_resp = json.loads((await helper2.send_raw(req_bytes)).decode("utf-8"))
+            assert err_resp == load_golden("status.error")
+        finally:
+            await helper2.stop()
+
+    async def test_update_wifi_scan_and_list_networks_golden_answers(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = True
+        standin.seed_wifi_profile(
+            profile_uuid="7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            ssid="example-network",
+            password="example-password",
+            priority=10,
+            active=True,
+        )
+        standin.seed_access_point(
+            ssid=b"example-network",
+            strength=72,
+            frequency=5180,
+            flags=NM_802_11_AP_FLAGS_PRIVACY,
+            wpa_flags=NM_802_11_AP_SEC_KEY_MGMT_PSK,
+            active=True,
+        )
+        standin.seed_access_point(
+            ssid=b"example-guest",
+            strength=40,
+            frequency=2437,
+            flags=0,
+            wpa_flags=0,
+            rsn_flags=0,
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        helper.state_dir.mkdir(parents=True, exist_ok=True)
+        (helper.state_dir / "wifi-country").write_text("DE\n", encoding="utf-8")
+        await helper.start()
+        try:
+            # scan.response (exact equality: example-network known, example-guest unknown)
+            scan_req = _send_golden_bytes(load_golden("scan.request"))
+            assert json.loads((await helper.send_raw(scan_req)).decode("utf-8")) == load_golden(
+                "scan.response"
+            )
+
+            # scan.error (exact equality)
+            standin.state.fail_scan = True
+            assert json.loads((await helper.send_raw(scan_req)).decode("utf-8")) == load_golden(
+                "scan.error"
+            )
+            standin.state.fail_scan = False
+
+            # list_networks.response (exact equality once example-guest profile is also seeded)
+            standin.seed_wifi_profile(
+                profile_uuid="2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+                ssid="example-guest",
+                password=None,
+                priority=0,
+                active=False,
+            )
+            list_req = _send_golden_bytes(load_golden("list_networks.request"))
+            assert json.loads((await helper.send_raw(list_req)).decode("utf-8")) == load_golden(
+                "list_networks.response"
+            )
+
+            # update_wifi.error (exact equality when Wi-Fi is sole uplink)
+            standin.state.ethernet_up = False
+            upd_wifi_req = _send_golden_bytes(load_golden("update_wifi.request"))
+            assert json.loads((await helper.send_raw(upd_wifi_req)).decode("utf-8")) == load_golden(
+                "update_wifi.error"
+            )
+
+            # update_wifi.response (exact equality when Ethernet is up)
+            standin.state.ethernet_up = True
+            assert json.loads((await helper.send_raw(upd_wifi_req)).decode("utf-8")) == load_golden(
+                "update_wifi.response"
+            )
+
+            # list_networks.error (exact equality when NM is absent)
+            await standin.stop()
+            assert json.loads((await helper.send_raw(list_req)).decode("utf-8")) == load_golden(
+                "list_networks.error"
+            )
+        finally:
+            await helper.stop()
+
+    async def test_add_update_remove_and_connect_golden_answers(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+        )
+        await helper.start()
+        try:
+            # 1. add_network.response (exact equality with generated UUID normalized)
+            add_resp = json.loads(
+                (
+                    await helper.send_raw(_send_golden_bytes(load_golden("add_network.request")))
+                ).decode("utf-8")
+            )
+            expected_add = load_golden("add_network.response")
+            uuid.UUID(add_resp["result"]["id"])
+            add_resp["result"]["id"] = expected_add["result"]["id"]
+            assert add_resp == expected_add
+
+            # 2. add_network.response-open (exact equality with generated UUID normalized)
+            add_open_resp = json.loads(
+                (
+                    await helper.send_raw(
+                        _send_golden_bytes(load_golden("add_network.request-open"))
+                    )
+                ).decode("utf-8")
+            )
+            expected_add_open = load_golden("add_network.response-open")
+            uuid.UUID(add_open_resp["result"]["id"])
+            add_open_resp["result"]["id"] = expected_add_open["result"]["id"]
+            assert add_open_resp == expected_add_open
+
+            # 3. add_network.error (exact envelope/error keys & code/errors; detail non-normative)
+            bad_add = load_golden("add_network.request")
+            bad_add["args"]["password"] = "short"
+            add_err = json.loads(
+                (await helper.send_raw(_send_golden_bytes(bad_add))).decode("utf-8")
+            )
+            expected_add_err = load_golden("add_network.error")
+            assert isinstance(add_err["error"]["detail"], str) and add_err["error"]["detail"]
+            assert "short" not in add_err["error"]["detail"]
+            add_err["error"]["detail"] = expected_add_err["error"]["detail"]
+            assert add_err == expected_add_err
+
+            # 4. connect.error (exact equality before guest profile exists with golden UUID)
+            conn_req = _send_golden_bytes(load_golden("connect.request"))
+            assert json.loads((await helper.send_raw(conn_req)).decode("utf-8")) == load_golden(
+                "connect.error"
+            )
+
+            # Seed exact golden UUIDs for update_network, remove_network, and connect
+            standin.seed_wifi_profile(
+                profile_uuid="7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+                ssid="example-network",
+                password="example-password",
+                priority=10,
+                active=True,
+            )
+            standin.seed_wifi_profile(
+                profile_uuid="5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d",
+                ssid="example-garden",
+                password="garden-password",
+                priority=5,
+                active=False,
+            )
+            standin.seed_wifi_profile(
+                profile_uuid="2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+                ssid="example-guest",
+                password=None,
+                priority=0,
+                active=False,
+            )
+
+            # 5. update_network.response-open (exact equality)
+            assert json.loads(
+                (
+                    await helper.send_raw(
+                        _send_golden_bytes(load_golden("update_network.request-open"))
+                    )
+                ).decode("utf-8")
+            ) == load_golden("update_network.response-open")
+
+            # 6. update_network.response-priority (exact equality)
+            upd_prio_req = _send_golden_bytes(load_golden("update_network.request-priority"))
+            assert json.loads((await helper.send_raw(upd_prio_req)).decode("utf-8")) == load_golden(
+                "update_network.response-priority"
+            )
+
+            # 7. remove_network.error (exact equality when Wi-Fi is sole uplink)
+            standin.state.ethernet_up = False
+            rm_req = _send_golden_bytes(load_golden("remove_network.request"))
+            assert json.loads((await helper.send_raw(rm_req)).decode("utf-8")) == load_golden(
+                "remove_network.error"
+            )
+
+            # 8. update_network.response (active password -> trial; normalize UUID & started_at)
+            standin.state.next_activation = ActivationPlan(hang=True)
+            upd_pw_resp = json.loads(
+                (
+                    await helper.send_raw(_send_golden_bytes(load_golden("update_network.request")))
+                ).decode("utf-8")
+            )
+            expected_upd_pw = load_golden("update_network.response")
+            uuid.UUID(upd_pw_resp["result"]["trial"]["network_id"])
+            assert upd_pw_resp["result"]["trial"]["started_at"] is not None
+            upd_pw_resp["result"]["trial"]["network_id"] = expected_upd_pw["result"]["trial"][
+                "network_id"
+            ]
+            upd_pw_resp["result"]["trial"]["started_at"] = expected_upd_pw["result"]["trial"][
+                "started_at"
+            ]
+            assert upd_pw_resp == expected_upd_pw
+
+            # 9. update_network.error (exact equality: trial_running while trial active)
+            assert json.loads((await helper.send_raw(upd_prio_req)).decode("utf-8")) == load_golden(
+                "update_network.error"
+            )
+        finally:
+            await helper.stop()
+
+        # 10. connect.response + remove_network.response (exact equality on clean helper)
+        standin.state.checkpoints.clear()
+        standin.state.ethernet_up = True
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+        helper2 = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper2.start()
+        try:
+            rm_req = _send_golden_bytes(load_golden("remove_network.request"))
+            assert json.loads((await helper2.send_raw(rm_req)).decode("utf-8")) == load_golden(
+                "remove_network.response"
+            )
+
+            conn_resp = json.loads(
+                (await helper2.send_raw(_send_golden_bytes(load_golden("connect.request")))).decode(
+                    "utf-8"
+                )
+            )
+            expected_conn = load_golden("connect.response")
+            assert conn_resp["result"]["started_at"] is not None
+            conn_resp["result"]["started_at"] = expected_conn["result"]["started_at"]
+            assert conn_resp == expected_conn
+            await _poll_trial_finished(helper2)
+        finally:
+            await helper2.stop()
 
 
 # --- R6: Every operation, every safety guarantee, concurrency, D-Bus & secrets ---
@@ -908,6 +1393,114 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             result2 = await helper2.stop()
             assert result2.returncode == 0
+
+    async def test_restart_while_nm_checkpoint_active_preserves_trial_lock(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """Restarting while NM's checkpoint is still live must keep trial_running until rollback."""
+        work_dir, daemon, standin = nm_env
+        standin.seed_wifi_profile(ssid="stable-net", password="stable-password-1", active=True)
+        target_id = standin.seed_wifi_profile(ssid="candidate-net", password="candidate-password-1")
+        standin.state.next_activation = ActivationPlan(hang=True)
+
+        helper1 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"},
+        )
+        await helper1.start()
+        resp = await helper1.call_op("connect", {"network_id": target_id})
+        assert resp["ok"] is True
+        assert resp["result"]["outcome"] == "running"
+
+        # Kill helper1 immediately while NM's 2 s checkpoint is still active
+        killed = await helper1.stop(sig=signal.SIGKILL)
+        assert killed.returncode == -signal.SIGKILL
+        assert len(standin.state.checkpoints) == 1
+
+        # Restart immediately BEFORE NetworkManager rolls back
+        helper2 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            state_dir=helper1.state_dir,
+            state_path=helper1.state_path,
+            socket_path=helper1.socket_path,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"},
+        )
+        await helper2.start()
+        try:
+            assert len(standin.state.checkpoints) == 1
+            st_live = await helper2.call_op("status")
+            assert st_live["ok"] is True
+            assert st_live["result"]["last_trial"]["outcome"] == "running"
+
+            # Write lock must remain active while NM checkpoint lives (prevents profile deletion!)
+            add_blocked = await helper2.call_op("add_network", {"ssid": "must-not-vanish"})
+            assert add_blocked["ok"] is False
+            assert add_blocked["error"]["code"] == "trial_running"
+
+            conn_blocked = await helper2.call_op("connect", {"network_id": target_id})
+            assert conn_blocked["ok"] is False
+            assert conn_blocked["error"]["code"] == "trial_running"
+
+            # Wait for NM's autonomous rollback and helper2's recovery monitor to settle
+            finished = await _poll_trial_finished(helper2, timeout_s=8.0)
+            assert finished["outcome"] == "rolled_back"
+            assert finished["reason"] == "timeout"
+            assert finished["finished_at"] is not None
+            assert standin.state.checkpoints == {}
+
+            # Now writes succeed and survive because no checkpoint is active
+            added = await helper2.call_op("add_network", {"ssid": "kept-after-rollback"})
+            assert added["ok"] is True
+            assert standin.find_profile_by_uuid(added["result"]["id"]) is not None
+        finally:
+            result2 = await helper2.stop()
+            assert result2.returncode == 0
+
+    async def test_unwritable_state_dir_does_not_lock_helper_in_trial_running(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """A read-only state directory must not abort trial monitoring or wedge writes."""
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="stable-net", password="stable-password-1", active=True
+        )
+        target_id = standin.seed_wifi_profile(ssid="target-net", password="target-password-1")
+        standin.state.next_activation = ActivationPlan(hang=True)
+
+        ro_state_dir = work_dir / "ro-state"
+        ro_state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(ro_state_dir, 0o555)
+        try:
+            helper = HelperProcess(
+                work_dir=work_dir,
+                dbus_address=daemon.address,
+                state_dir=ro_state_dir,
+                extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"},
+            )
+            await helper.start()
+            try:
+                resp = await helper.call_op("connect", {"network_id": target_id})
+                assert resp["ok"] is True
+                assert resp["result"]["outcome"] == "running"
+
+                finished = await _poll_trial_finished(helper, timeout_s=6.0)
+                assert finished["outcome"] == "rolled_back"
+                assert finished["reason"] == "timeout"
+                assert standin.state.active_wifi_uuid == old_id
+
+                # Helper is not permanently locked in trial_running
+                added = await helper.call_op("add_network", {"ssid": "after-ro-trial"})
+                assert added["ok"] is True
+            finally:
+                result = await helper.stop()
+                assert result.returncode == 0
+                assert "network_helper.state_save_failed" in result.stdout
+        finally:
+            os.chmod(ro_state_dir, 0o755)
 
     async def test_unauthorized_peers_rejected_by_uid_and_gid(
         self,

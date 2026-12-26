@@ -100,16 +100,22 @@ def require_dbus_daemon() -> str:
 
 
 def load_dbus_fast() -> tuple[Any, Any, Any, Any]:
-    """Import ``(dbus_fast, dbus_fast.aio, dbus_fast.service, dbus_fast.errors)``."""
+    """Import ``(dbus_fast, dbus_fast.aio, dbus_fast.service, dbus_fast.errors)``.
+
+    ``dbus-fast`` is a declared dependency of ``silvasonic-network-helper``;
+    its absence is a broken environment and always fails rather than skipping
+    (only a missing system ``dbus-daemon`` binary skips locally).
+    """
     try:
         dbus_fast = importlib.import_module("dbus_fast")
         dbus_aio = importlib.import_module("dbus_fast.aio")
         dbus_service = importlib.import_module("dbus_fast.service")
         dbus_errors = importlib.import_module("dbus_fast.errors")
     except ModuleNotFoundError as exc:
-        if is_ci():
-            pytest.fail(f"dbus-fast is required in CI (CI=true): {exc}")
-        pytest.skip(f"dbus-fast is not installed in the active Python environment: {exc}")
+        pytest.fail(
+            f"dbus-fast is a declared dependency of silvasonic-network-helper "
+            f"but could not be imported: {exc}"
+        )
     return dbus_fast, dbus_aio, dbus_service, dbus_errors
 
 
@@ -646,6 +652,15 @@ class NetworkManagerStandin:
 
             @_dbus_prop(
                 dbus_service,
+                name="Checkpoints",
+                sig="ao",
+                access=prop_access.READ,
+            )
+            def checkpoints(self) -> Any:
+                return list(st.checkpoints.keys())
+
+            @_dbus_prop(
+                dbus_service,
                 name="Metered",
                 sig="u",
                 access=prop_access.READ,
@@ -1162,6 +1177,20 @@ class NetworkManagerStandin:
                 self._wifi_dev_iface.state_changed(
                     NM_DEVICE_STATE_FAILED, old_state, plan.fail_reason
                 )
+            # Real NetworkManager 1.52 leaves FAILED (120) for DISCONNECTED (30) almost at once.
+            await asyncio.sleep(0.02)
+            if self.state.wifi_state == NM_DEVICE_STATE_FAILED:
+                self.state.wifi_state = NM_DEVICE_STATE_DISCONNECTED
+                self.state.wifi_state_reason = (
+                    NM_DEVICE_STATE_DISCONNECTED,
+                    NM_DEVICE_STATE_REASON_NONE,
+                )
+                if self._wifi_dev_iface is not None:
+                    self._wifi_dev_iface.state_changed(
+                        NM_DEVICE_STATE_DISCONNECTED,
+                        NM_DEVICE_STATE_FAILED,
+                        NM_DEVICE_STATE_REASON_NONE,
+                    )
 
     async def _checkpoint_timer(self, cp_path: str, delay_s: float) -> None:
         await asyncio.sleep(delay_s)

@@ -38,6 +38,34 @@
       "response_exact_golden": "unreadable.error"
     },
     {
+      "name": "framing_utf8_bom_rejected",
+      "rule": "framing.non_utf8",
+      "request_hex": "efbbbf7b2276223a312c226964223a2230313933663163322d376233612d376334652d396435352d306131623263336434653031222c226f70223a22737461747573222c2261726773223a7b7d7d0a",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_utf16be_rejected",
+      "rule": "framing.non_utf8",
+      "request_hex": "007b002200760022003a0031002c0022006900640022003a002200300031003900330066003100630032002d0037006200330061002d0037006300340065002d0039006400350035002d0030006100310062003200630033006400340065003000310022002c0022006f00700022003a00220073007400610074007500730022002c002200610072006700730022003a007b007d007d000a",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_bare_nan_rejected",
+      "rule": "framing.strict_json",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"priority\":NaN}}\n",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_half_line_read_timeout",
+      "rule": "framing.read_timeout",
+      "request_mode": "half_line_timeout",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"op\":\"status\"",
+      "expect": "close_no_response"
+    },
+    {
       "name": "framing_second_line_ignored",
       "rule": "framing.one_request_per_connection",
       "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"op\":\"status\",\"args\":{}}\n{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e02\",\"op\":\"add_network\",\"args\":{\"ssid\":\"must-not-be-added\"}}\n",
@@ -89,6 +117,31 @@
       "peer": "unauthorized",
       "request_text": "not-json\n",
       "expect": "close_no_response"
+    },
+    {
+      "name": "peer_uid_ok_gid_mismatch_rejected",
+      "rule": "peer.uid_and_gid_both_required",
+      "peer": "uid_ok_gid_wrong",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "close_no_response"
+    },
+    {
+      "name": "peer_comma_only_allowlist_fail_closed",
+      "rule": "peer.comma_only_fail_closed",
+      "peer": "comma_only_allowlist",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "close_no_response"
+    },
+    {
+      "name": "order_uppercase_uuid_echoed_lowercase",
+      "rule": "order.id_canonical_lowercase",
+      "request_text": "{\"v\":1,\"id\":\"0193F1C2-7B3A-7C4E-9D55-0A1B2C3D4E01\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01",
+        "ok": true
+      }
     },
     {
       "name": "order_json_not_object_before_version",
@@ -613,6 +666,523 @@
       "forbidden_substrings": [
         "canary-pw-never-leak-77"
       ]
+    },
+    {
+      "name": "strict_missing_ssid_in_add_network",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2b\",\"op\":\"add_network\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2b",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "ssid",
+              "code": "required"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_missing_network_id_in_connect",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2c\",\"op\":\"connect\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2c",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "network_id",
+              "code": "required"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_empty_ssid_in_add_network",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2d\",\"op\":\"add_network\",\"args\":{\"ssid\":\"\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2d",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "ssid",
+              "code": "too_short"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_args_omitted_status",
+      "rule": "strict.omit_args_on_reads",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2e\",\"op\":\"status\"}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2e",
+        "ok": true
+      }
+    },
+    {
+      "name": "strict_args_omitted_scan",
+      "rule": "strict.omit_args_on_reads",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2f\",\"op\":\"scan\"}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2f",
+        "ok": true
+      }
+    },
+    {
+      "name": "strict_args_omitted_list_networks",
+      "rule": "strict.omit_args_on_reads",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e30\",\"op\":\"list_networks\"}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e30",
+        "ok": true
+      }
+    },
+    {
+      "name": "strict_update_network_password_null_clears_secret",
+      "rule": "strict.password_null_vs_absent",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d",
+            "ssid": "example-garden",
+            "password": "existing-password-1",
+            "priority": 5
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e31\",\"op\":\"update_network\",\"args\":{\"network_id\":\"5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d\",\"password\":null}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e31",
+        "ok": true
+      },
+      "result_equals": {
+        "network": {
+          "id": "5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d",
+          "ssid": "example-garden",
+          "hidden": false,
+          "priority": 5,
+          "has_password": false,
+          "active": false
+        }
+      }
+    },
+    {
+      "name": "strict_update_network_password_absent_keeps_secret",
+      "rule": "strict.password_null_vs_absent",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d",
+            "ssid": "example-garden",
+            "password": "existing-password-1",
+            "priority": 5
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e32\",\"op\":\"update_network\",\"args\":{\"network_id\":\"5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d\",\"priority\":7}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e32",
+        "ok": true
+      },
+      "result_equals": {
+        "network": {
+          "id": "5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d",
+          "ssid": "example-garden",
+          "hidden": false,
+          "priority": 7,
+          "has_password": true,
+          "active": false
+        }
+      }
+    },
+    {
+      "name": "op_update_wifi_success",
+      "rule": "ops.update_wifi",
+      "given": {
+        "ethernet_up": true
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e33\",\"op\":\"update_wifi\",\"args\":{\"enabled\":false,\"country\":\"DE\",\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e33",
+        "ok": true
+      },
+      "result_equals": {
+        "enabled": false,
+        "country": "DE",
+        "access_point_open": false,
+        "link": null
+      }
+    },
+    {
+      "name": "op_scan_success",
+      "rule": "ops.scan",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "priority": 10
+          }
+        ],
+        "access_points": [
+          {
+            "ssid": "example-network",
+            "strength": 72,
+            "frequency": 5180,
+            "security": "personal"
+          },
+          {
+            "ssid": "example-guest",
+            "strength": 40,
+            "frequency": 2437,
+            "security": "open"
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e34\",\"op\":\"scan\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e34",
+        "ok": true
+      },
+      "result_equals": {
+        "items": [
+          {
+            "ssid": "example-network",
+            "signal_percent": 72,
+            "band": "5ghz",
+            "security": "personal",
+            "known": true
+          },
+          {
+            "ssid": "example-guest",
+            "signal_percent": 40,
+            "band": "2.4ghz",
+            "security": "open",
+            "known": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "op_list_networks_success",
+      "rule": "ops.list_networks",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "priority": 10,
+            "active": true
+          },
+          {
+            "uuid": "eth-hidden-01",
+            "type": "802-3-ethernet"
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e35\",\"op\":\"list_networks\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e35",
+        "ok": true
+      },
+      "result_equals": {
+        "items": [
+          {
+            "id": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "hidden": false,
+            "priority": 10,
+            "has_password": true,
+            "active": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "op_add_network_success",
+      "rule": "ops.add_network",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e36\",\"op\":\"add_network\",\"args\":{\"ssid\":\"example-network\",\"password\":\"example-password\",\"hidden\":false,\"priority\":10}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e36",
+        "ok": true
+      },
+      "result_fields": {
+        "ssid": "example-network",
+        "hidden": false,
+        "priority": 10,
+        "has_password": true,
+        "active": false
+      },
+      "forbidden_substrings": [
+        "example-password"
+      ]
+    },
+    {
+      "name": "op_update_network_success",
+      "rule": "ops.update_network",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d",
+            "ssid": "example-garden",
+            "password": "example-password",
+            "priority": 5
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e37\",\"op\":\"update_network\",\"args\":{\"network_id\":\"5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d\",\"hidden\":true,\"priority\":12}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e37",
+        "ok": true
+      },
+      "result_equals": {
+        "network": {
+          "id": "5a6b7c8d-9e0f-4a1b-8c2d-3e4f5a6b7c8d",
+          "ssid": "example-garden",
+          "hidden": true,
+          "priority": 12,
+          "has_password": true,
+          "active": false
+        }
+      }
+    },
+    {
+      "name": "op_remove_network_success",
+      "rule": "ops.remove_network",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "password": null,
+            "priority": 0
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e38\",\"op\":\"remove_network\",\"args\":{\"network_id\":\"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2\",\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e38",
+        "ok": true
+      },
+      "result_equals": {}
+    },
+    {
+      "name": "op_connect_success",
+      "rule": "ops.connect",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "password": null,
+            "priority": 0
+          }
+        ],
+        "next_activation": {
+          "succeed": true,
+          "delay_s": 0.05
+        }
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e39\",\"op\":\"connect\",\"args\":{\"network_id\":\"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e39",
+        "ok": true
+      },
+      "result_fields": {
+        "network_id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+        "replaces_network_id": null,
+        "ssid": "example-guest",
+        "outcome": "running",
+        "reason": null,
+        "finished_at": null
+      }
+    },
+    {
+      "name": "error_last_uplink_update_wifi",
+      "rule": "error.last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3a\",\"op\":\"update_wifi\",\"args\":{\"enabled\":false,\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3a",
+        "ok": false,
+        "error": {
+          "code": "last_uplink"
+        }
+      }
+    },
+    {
+      "name": "error_last_uplink_remove_network",
+      "rule": "error.last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3b\",\"op\":\"remove_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3b",
+        "ok": false,
+        "error": {
+          "code": "last_uplink"
+        }
+      }
+    },
+    {
+      "name": "error_trial_running_refuses_write",
+      "rule": "error.trial_running",
+      "given": {
+        "trial_running": true,
+        "profiles": [
+          {
+            "uuid": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "password": null
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3c\",\"op\":\"add_network\",\"args\":{\"ssid\":\"blocked-net\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3c",
+        "ok": false,
+        "error": {
+          "code": "trial_running"
+        }
+      }
+    },
+    {
+      "name": "error_not_found_unknown_uuid",
+      "rule": "error.not_found",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3d\",\"op\":\"connect\",\"args\":{\"network_id\":\"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3d",
+        "ok": false,
+        "error": {
+          "code": "not_found"
+        }
+      }
+    },
+    {
+      "name": "error_not_found_non_wifi_profile",
+      "rule": "error.not_found",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "eth-protected-01",
+            "type": "802-3-ethernet"
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3e\",\"op\":\"remove_network\",\"args\":{\"network_id\":\"eth-protected-01\",\"confirm\":true}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3e",
+        "ok": false,
+        "error": {
+          "code": "not_found"
+        }
+      }
+    },
+    {
+      "name": "error_networkmanager_unavailable",
+      "rule": "error.networkmanager_unavailable",
+      "given": {
+        "nm_running": false
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3f\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e3f",
+        "ok": false,
+        "error": {
+          "code": "networkmanager_unavailable"
+        }
+      }
+    },
+    {
+      "name": "error_internal_scan_failure",
+      "rule": "error.internal",
+      "given": {
+        "fail_scan": true
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e40\",\"op\":\"scan\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e40",
+        "ok": false,
+        "error": {
+          "code": "internal"
+        }
+      }
     }
   ],
   "operator_cases": [
@@ -645,6 +1215,14 @@
       "expect_notify_datagrams": []
     },
     {
+      "name": "startup_symlink_at_socket_path_exits_1",
+      "rule": "operator.socket_hardening",
+      "precreate_symlink_at_socket": "symlink-target-intact",
+      "expected_exit_code": 1,
+      "expect_symlink_target_intact": true,
+      "expect_notify_datagrams": []
+    },
+    {
       "name": "lifecycle_ready_mode_0660_stopping_exit_0",
       "rule": "operator.readiness_and_mode",
       "env": {
@@ -672,6 +1250,23 @@
       "expected_last_trial_reason": "timeout",
       "expected_last_trial_finished_non_null": true,
       "expected_file_mode_octal": "0600"
+    },
+    {
+      "name": "state_file_corrupt_last_trial_reports_null",
+      "rule": "operator.corrupt_last_trial",
+      "seed_corrupt_last_trial": "{not-valid-json",
+      "expected_exit_code": 0,
+      "expected_last_trial_null": true
+    },
+    {
+      "name": "state_file_wifi_country_zero_zero_and_persisted",
+      "rule": "operator.wifi_country",
+      "seed_wifi_country": "00\n",
+      "expected_initial_country": null,
+      "set_country": "DE",
+      "expected_persisted_country_file": "DE\n",
+      "expected_updated_country": "DE",
+      "expected_exit_code": 0
     }
   ],
   "client_cases": [

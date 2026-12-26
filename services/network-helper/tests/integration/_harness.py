@@ -331,6 +331,25 @@ class HelperProcess:
                 with contextlib.suppress(OSError):
                     await writer.wait_closed()
 
+    async def send_without_eof(self, payload: bytes, *, timeout_s: float = 15.0) -> bytes:
+        """Send bytes without closing the write half and wait for the helper to close."""
+        async with asyncio.timeout(timeout_s):
+            reader, writer = await asyncio.open_unix_connection(str(self.socket_path))
+            try:
+                if payload:
+                    with contextlib.suppress(OSError):
+                        writer.write(payload)
+                        await writer.drain()
+                try:
+                    return await reader.read()
+                except OSError:
+                    return b""
+            finally:
+                with contextlib.suppress(OSError):
+                    writer.close()
+                with contextlib.suppress(OSError):
+                    await writer.wait_closed()
+
     async def call_op(
         self,
         op: str,
