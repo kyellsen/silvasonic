@@ -881,7 +881,7 @@ class TestBoundaryGatesStage:
         """Finding 11: a dirty README.md must not hide committed Python changes from the gate."""
         monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
         dirty_readme = subprocess.CompletedProcess(
-            args=[], returncode=0, stdout=" M README.md\n", stderr=""
+            args=[], returncode=0, stdout=" M README.md\0", stderr=""
         )
         with (
             patch("check.subprocess.run", return_value=dirty_readme),

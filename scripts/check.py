@@ -411,7 +411,7 @@ def _changed_paths_for_boundary_gates(targets: Sequence[str]) -> list[str] | Non
             return non_empty
     try:
         status = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-uall"],
+            ["git", "status", "--porcelain=v1", "-uall", "-z"],
             cwd=PROJECT_ROOT,
             capture_output=True,
             text=True,
@@ -422,16 +422,21 @@ def _changed_paths_for_boundary_gates(targets: Sequence[str]) -> list[str] | Non
     if status.returncode != 0:
         return None
     paths: set[str] = set()
-    for line in status.stdout.splitlines():
-        if len(line) < 4:
+    tokens = status.stdout.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
             continue
-        entry = line[3:].strip()
-        if " -> " in entry:
-            old_p, new_p = entry.split(" -> ", 1)
-            paths.add(old_p.strip())
-            paths.add(new_p.strip())
-        elif entry:
-            paths.add(entry)
+        xy = entry[:2]
+        path = entry[3:]
+        if path:
+            paths.add(path)
+        if "R" in xy or "C" in xy:
+            if idx < len(tokens) and tokens[idx]:
+                paths.add(tokens[idx])
+            idx += 1
 
     # Also include committed changes since the merge base with main so a clean tree
     # (pre-push) or a dirty doc file still reflects the branch's real changes.
