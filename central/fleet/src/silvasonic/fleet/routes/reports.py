@@ -240,17 +240,17 @@ def _reject_unsupported_protocol_version(version: int, supported: frozenset[int]
 
 
 def _extract_raw_protocol_version(raw: Any) -> int | None:
-    """Return an integer protocol version from raw JSON (int, integer float, or digit string)."""
+    """Return an integer protocol version from raw JSON (an int or an integer float).
+
+    Strings are left to the model: it reads ``"2"`` as 2, and the check after
+    validation refuses that version.
+    """
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
         return raw
     if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
         return int(raw)
-    if isinstance(raw, str):
-        stripped = raw.strip()
-        if stripped.isdigit():
-            return int(stripped)
     return None
 
 
