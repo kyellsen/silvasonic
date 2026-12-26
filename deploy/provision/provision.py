@@ -21,7 +21,14 @@ _SELF_DIR = Path(__file__).resolve().parent
 if str(_SELF_DIR) not in sys.path:
     sys.path.insert(0, str(_SELF_DIR))
 
-from _provision import DEFAULT_KEYRING_PATH, batch, bundle_cache, disks, writer  # noqa: E402
+from _provision import (  # noqa: E402
+    DEFAULT_KEYRING_PATH,
+    batch,
+    bundle_cache,
+    disks,
+    writer,
+    writer_child,
+)
 from _provision.secrets import SecretRedactor  # noqa: E402
 
 EXIT_OK = 0
@@ -508,8 +515,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "replace":
             return _cmd_replace(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
+    except writer_child.PreWriteInterruptError:
+        print("cancelled before modifying medium (medium untouched)", file=sys.stderr)
+        return 130
     except KeyboardInterrupt:
-        print("interrupted", file=sys.stderr)
+        if args.command == "check":
+            print("interrupted", file=sys.stderr)
+        else:
+            print(
+                "interrupted while modifying medium (medium may be incomplete; re-run to recover)",
+                file=sys.stderr,
+            )
         return 130
     except Exception as exc:
         print(f"error: {redactor.redact(str(exc))}", file=sys.stderr)

@@ -726,6 +726,7 @@ def _provision_full_medium(
     station_spec = next(st for st in spec.stations if st.name == reservation.name)
     started_written = False
     fleet_registered = False
+    child_started = False
     try:
         allow_resume_id = (
             reservation.station_id if (not is_replace and reservation.is_retry) else None
@@ -1068,7 +1069,6 @@ def _provision_full_medium(
                 )
             _revoke_new_token_best_effort()
 
-        child_started = False
         write_completed = False
         try:
             with staging.stage_station(
@@ -1341,6 +1341,10 @@ def _provision_full_medium(
         except BaseException as exc:
             if not child_started or isinstance(exc, PreWriteInterruptError):
                 _cleanup_pre_write_refusal()
+                if isinstance(exc, KeyboardInterrupt) and not isinstance(
+                    exc, PreWriteInterruptError
+                ):
+                    raise PreWriteInterruptError("cancelled before modifying medium") from exc
             elif is_replace and not write_completed:
                 # R13 (L1): a replacement write that fails BEFORE the replacement medium is
                 # written and read back leaves the old medium's token valid and revokes the
@@ -1349,6 +1353,10 @@ def _provision_full_medium(
                 # on a post-read-back ledger error or interrupt.
                 _revoke_new_token_best_effort()
             raise
+    except KeyboardInterrupt as exc:
+        if not child_started and not isinstance(exc, PreWriteInterruptError):
+            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+        raise
     finally:
         if not started_written and not fleet_registered:
             with contextlib.suppress(ledger.LedgerError):
@@ -1606,6 +1614,7 @@ def enrol_station(
     )
     station_spec = next(st for st in spec.stations if st.name == reservation.name)
     enrolled_recorded = False
+    child_started = False
     try:
         # 3. Discover and read-only inspect the target medium (reusing write's exact helper, F6).
         explicit_device = device is not None
@@ -1827,6 +1836,7 @@ def enrol_station(
                 runner_fn = (
                     enrol_child_runner if enrol_child_runner is not None else run_sudo_enrol_child
                 )
+                child_started = True
                 try:
                     enrol_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
                 except BaseException:
@@ -1919,6 +1929,10 @@ def enrol_station(
             token_status="minted",
             total_seconds=enrol_res.total_seconds,
         )
+    except KeyboardInterrupt as exc:
+        if not child_started and not isinstance(exc, PreWriteInterruptError):
+            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+        raise
     finally:
         if not enrolled_recorded:
             with contextlib.suppress(ledger.LedgerError):
