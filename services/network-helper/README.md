@@ -6,7 +6,7 @@
 
 > **Current limitations (AS-IS):** This service is **partial** and opt-in (`silvasonic_network_helper: false` by default in `deploy/prototype/station.yml`):
 >
-> *   **Untested against a real NetworkManager:** The D-Bus backend has not yet run against a live NetworkManager daemon; `dbus_backend.py` currently has a D-Bus `Variant` marshalling bug on real D-Bus calls.
+> *   **Untested against a live NetworkManager:** The D-Bus backend is verified end-to-end through the process boundary against a NetworkManager 1.52 D-Bus stand-in on a private `dbus-daemon` with real D-Bus `Variant` marshalling (`services/network-helper/tests/integration/test_helper_blackbox.py`), but has not yet run against a live NetworkManager daemon (a test case in a virtual machine follows).
 > *   **Stage 2 native unit cut-over pending:** `DEFAULT_SOCKET` in `packages/core`, the shipped unit, and `compose.yml` (`silvasonic-api` mount and env) all use `/run/silvasonic-network-helper/network-helper.sock`; moving the unit to `Type=notify` and using the dedicated `silvasonic-net` group land in Stage 2.
 
 **TO-BE:** For Stage 2 native supervision ([ADR-0042 §2.10](../../docs/adr/0042-native-units-rust-first.md)), `silvasonic-network-helper.service` moves to `Type=notify` (`User=root`, no `RuntimeDirectory=`) allowing `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic`. Note on socket path: ADR-0042 §2.4/§2.10 originally placed the helper subdirectory inside `/run/silvasonic/network-helper`, whereas the shipped `tmpfiles.d` entry and unit use the separate top-level root-owned directory `/run/silvasonic-network-helper` (**AS-IS** `0750 root:<station-group>`, **TO-BE** `0750 root:silvasonic-net`; socket `/run/silvasonic-network-helper/network-helper.sock`, `0660`) so station-owned `/run/silvasonic` keeps one owner and the station user cannot rename the helper's parent directory (ADR-0042 text update pending). From v0.13.0 it gains the recovery setup access point (ADR-0048 §2.5), keeping the same Unix socket interface.
@@ -83,6 +83,7 @@
 ## 5. References
 
 *   [ADR-0048](../../docs/adr/0048-network-setup-wifi.md) — Network Setup of a Station — Wi-Fi
+*   [Network Helper Contract](../../docs/arch/contracts/network_helper.md) — Normative wire, framing, peer-auth, and state-file specification
 *   `packages/core/src/silvasonic/core/schemas/network.py` — Shared socket and API schemas
-*   `packages/core/src/silvasonic/core/schemas/network_messages/` — Golden wire fixtures
+*   `contracts/network-helper/` — Exported JSON Schema (`schema.json`), 32 golden wire messages (`messages/`), and language-neutral wire/client cases (`examples/wire_vectors.json`)
 *   `deploy/network-helper/silvasonic-network-helper.service` — Systemd unit file
