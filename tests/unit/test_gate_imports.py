@@ -148,6 +148,7 @@ REEXPORTED_MODULES: dict[str, frozenset[str]] = {
     "pydantic": frozenset({"pydantic_core"}),
 }
 
+
 @dataclass(frozen=True)
 class LazyEdgeException:
     """One known lazy (non-load-time) edge excluded from a transitive rule.
@@ -1691,9 +1692,7 @@ class TestReader:
                     "        self.i = importlib.import_module\n"
                 ),
                 "silvasonic.bats.default_arg": (
-                    "import importlib\n"
-                    "def f(fn=importlib.import_module):\n"
-                    "    return fn\n"
+                    "import importlib\ndef f(fn=importlib.import_module):\n    return fn\n"
                 ),
                 "silvasonic.bats.getattr_ref": (
                     "import builtins\n"
