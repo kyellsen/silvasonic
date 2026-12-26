@@ -1,25 +1,31 @@
 """Gate rule G8: filesystem path ownership and no hand-built data-root paths (ADR-0042 §2.10).
 
 Tables have G2 (``test_gate_table_writers.py``); files below the station data
-root have this gate.  It reads production code (``*/src/silvasonic``, without
-the test utilities) with ``ast`` and checks two invariants:
+root have this gate.  It reads every production module (``*/src/silvasonic``,
+without the test utilities) with ``ast`` and checks two invariants:
 
-1.  **Resolver ownership:** every call to a path resolver from
-    ``silvasonic.core.paths`` or ``silvasonic.core.worker_marker.marker_path``
-    comes from a package listed in :data:`RESOLVER_OWNERSHIP` for that
-    resolver (and for the named analyzer when calling ``analyzer_dir`` or
-    ``models_dir``).  Where the calling function performs a filesystem write
-    operation on the resolved path, the package must be in ``writers``, not
-    merely ``readers``.
+1.  **Resolver ownership:** every call or reference (including callbacks and
+    local aliases) to a path resolver from ``silvasonic.core.paths``,
+    ``silvasonic.core.database.location.database_path``, or
+    ``silvasonic.core.worker_marker.marker_path`` comes from a package listed
+    in :data:`RESOLVER_OWNERSHIP` for that resolver (and for the named analyzer
+    when calling ``analyzer_dir`` or ``models_dir``).  Where the calling
+    function performs a filesystem write operation on the resolved path (across
+    assignments, loops, ``with`` bindings, and comprehensions), the package
+    must be in ``writers``, not merely ``readers``.  Writes performed indirectly
+    through an already-constructed settings attribute in another function or
+    module (e.g. ``Path(settings.RECORDINGS_DIR) / "x"``) are outside
+    single-function taint tracking.
 2.  **No hand-built data-root paths:** outside ``silvasonic.core.paths``, no
     production module builds a path under ``/var/lib/silvasonic``, ``/data``,
-    ``SILVASONIC_DATA_ROOT``, ``data_root() / ...``, or ``DEFAULT_DATA_DIR / ...``
-    unless explicitly listed in :data:`HAND_BUILT_PATH_ALLOWLIST` with its
-    reason.
+    the ``DEFAULT_*`` / ``*_ENV`` constants or path environment variables of
+    ``core/paths.py``, or joins/f-strings derived from ``data_root()``, unless
+    explicitly listed in the ratcheted allowlists with its reason.
 
-Every entry in :data:`RESOLVER_OWNERSHIP` and :data:`HAND_BUILT_PATH_ALLOWLIST`
-is ratcheted: stale entries fail until removed, and any new public resolver
-added to ``core/paths.py`` fails until classified here.
+Every entry in :data:`RESOLVER_OWNERSHIP`, :data:`HAND_BUILT_PATH_ALLOWLIST`,
+:data:`PATH_CONSTANT_ALLOWLIST`, and :data:`PATH_ENV_ALLOWLIST` is ratcheted:
+stale entries fail until removed, and any new public resolver added to
+``core/paths.py`` fails until classified here.
 """
 
 from __future__ import annotations
@@ -168,6 +174,75 @@ HAND_BUILT_PATH_ALLOWLIST: dict[tuple[str, str], str] = {
     ): "off-station central container volume (deploy/fleet), not the station data root",
 }
 
+#: Allowed references to ``core/paths.py`` ``DEFAULT_*`` constants outside ``core/paths.py``.
+PATH_CONSTANT_ALLOWLIST: dict[tuple[str, str], str] = {
+    (
+        "silvasonic.api.settings",
+        "DEFAULT_DATA_DIR",
+    ): "fallback parent dir for read-only analyzer workspaces when SILVASONIC_DATA_ROOT is unset",
+}
+
+#: Allowed direct ``os.environ`` / ``os.getenv`` reads of a ``core/paths.py`` path env var
+#: outside ``core/paths.py``, keyed by ``(module, env_var_name)`` with the reason.
+PATH_ENV_ALLOWLIST: dict[tuple[str, str], str] = {
+    (
+        "silvasonic.controller.seeder",
+        "SILVASONIC_CONFIG_DIR",
+    ): "E-2 shipped read-only share/config lookup with /app/config and repo walk-up fallback",
+}
+
+#: Per-analyzer path environment variables derived dynamically in ``core/paths.py``.
+_DYNAMIC_ANALYZER_PATH_ENVS: frozenset[str] = frozenset(
+    {
+        "SILVASONIC_BIRDNET_DIR",
+        "SILVASONIC_BATS_DIR",
+        "SILVASONIC_BIRDNET_MODEL_DIR",
+        "SILVASONIC_BATS_MODEL_DIR",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CorePathExports:
+    """Public resolvers, ``DEFAULT_*`` path constants, and ``*_ENV`` vars of ``core/paths.py``."""
+
+    resolvers: frozenset[str]
+    default_constants: frozenset[str]
+    env_constants: dict[str, str]  # constant name -> env var string value
+
+    @property
+    def env_var_names(self) -> frozenset[str]:
+        return frozenset(self.env_constants.values()) | _DYNAMIC_ANALYZER_PATH_ENVS
+
+
+def core_path_exports(root: Path = ROOT) -> CorePathExports:
+    """Read public resolvers, ``DEFAULT_*`` constants, and ``*_ENV`` vars from ``core/paths.py``."""
+    paths_file = root / "packages" / "core" / "src" / "silvasonic" / "core" / "paths.py"
+    tree = ast.parse(paths_file.read_text(encoding="utf-8"))
+    resolvers: set[str] = set()
+    default_constants: set[str] = set()
+    env_constants: dict[str, str] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+            resolvers.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if target.id.startswith("DEFAULT_"):
+                    default_constants.add(target.id)
+                elif (
+                    target.id.endswith("_ENV")
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                ):
+                    env_constants[target.id] = node.value.value
+    return CorePathExports(
+        resolvers=frozenset(resolvers),
+        default_constants=frozenset(default_constants),
+        env_constants=env_constants,
+    )
+
 
 @dataclass(frozen=True)
 class ResolverCall:
@@ -188,6 +263,7 @@ class HandBuiltPath:
     line: int
     detail: str
     literal: str | None = None
+    kind: str = "literal"  # "literal" | "constant" | "env" | "join"
 
 
 def _source_roots(root: Path = ROOT) -> list[Path]:
@@ -216,13 +292,7 @@ def _package(module: str) -> str:
 
 def public_path_resolvers(root: Path = ROOT) -> set[str]:
     """Return every public function defined in ``packages/core/src/silvasonic/core/paths.py``."""
-    paths_file = root / "packages" / "core" / "src" / "silvasonic" / "core" / "paths.py"
-    tree = ast.parse(paths_file.read_text(encoding="utf-8"))
-    return {
-        node.name
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")
-    }
+    return set(core_path_exports(root).resolvers)
 
 
 def _docstring_ids(tree: ast.AST) -> set[int]:
@@ -265,12 +335,69 @@ def _is_write_open_mode(call: ast.Call, mode_pos: int) -> bool:
     return False
 
 
-def _expr_references_any(node: ast.AST, names: set[str]) -> bool:
-    return any(isinstance(sub, ast.Name) and sub.id in names for sub in ast.walk(node))
+def _target_names(target: ast.AST) -> list[str]:
+    """Return all ``ast.Name.id`` identifiers bound by an assignment/loop/with target."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Tuple | ast.List):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_target_names(elt))
+        return names
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    return []
 
 
-def _expr_has_resolver_call(node: ast.AST, call_ids: set[int]) -> bool:
-    return any(id(sub) in call_ids for sub in ast.walk(node))
+def _propagate_taint(stmts: list[ast.AST], seed_ids: set[int]) -> dict[str, set[int]]:
+    """Propagate node-id taint across assignments, loops, ``with`` bindings, and comprehensions."""
+    tainted_vars: dict[str, set[int]] = {}
+
+    def source_ids_of(expr: ast.AST) -> set[int]:
+        ids: set[int] = set()
+        for sub in ast.walk(expr):
+            if id(sub) in seed_ids:
+                ids.add(id(sub))
+            elif isinstance(sub, ast.Name) and sub.id in tainted_vars:
+                ids.update(tainted_vars[sub.id])
+        return ids
+
+    def bind_target(target: ast.AST, src: set[int]) -> bool:
+        changed = False
+        for name in _target_names(target):
+            cur = tainted_vars.setdefault(name, set())
+            before = len(cur)
+            cur.update(src)
+            if len(cur) != before:
+                changed = True
+        return changed
+
+    for _ in range(6):
+        changed = False
+        for node in stmts:
+            if isinstance(node, ast.Assign):
+                if src := source_ids_of(node.value):
+                    for target in node.targets:
+                        if bind_target(target, src):
+                            changed = True
+            elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value is not None:
+                if (src := source_ids_of(node.value)) and bind_target(node.target, src):
+                    changed = True
+            elif isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+                if (src := source_ids_of(node.iter)) and bind_target(node.target, src):
+                    changed = True
+            elif isinstance(node, ast.With | ast.AsyncWith):
+                for item in node.items:
+                    if (
+                        item.optional_vars is not None
+                        and (src := source_ids_of(item.context_expr))
+                        and bind_target(item.optional_vars, src)
+                    ):
+                        changed = True
+        if not changed:
+            break
+
+    return tainted_vars
 
 
 def _scan_function_writes(
@@ -280,7 +407,8 @@ def _scan_function_writes(
 ) -> set[int]:
     """Return node ids of resolver calls whose resulting path is written to in ``func_node``."""
     call_ids = {id(call) for call, _ in resolver_call_nodes}
-    tainted_vars: dict[str, set[int]] = {}
+    stmts = list(ast.walk(func_node))
+    tainted_vars = _propagate_taint(stmts, call_ids)
     written_ids: set[int] = set()
 
     def source_ids_of(expr: ast.AST) -> set[int]:
@@ -291,32 +419,6 @@ def _scan_function_writes(
             elif isinstance(sub, ast.Name) and sub.id in tainted_vars:
                 ids.update(tainted_vars[sub.id])
         return ids
-
-    # Fixed-point over assignments so `d = recorder_dir(); p = d / "x"; p.unlink()` propagates.
-    stmts = list(ast.walk(func_node))
-    for _ in range(4):
-        changed = False
-        for node in stmts:
-            if isinstance(node, ast.Assign):
-                src = source_ids_of(node.value)
-                if src:
-                    for target in node.targets:
-                        if isinstance(target, ast.Name):
-                            cur = tainted_vars.setdefault(target.id, set())
-                            before = len(cur)
-                            cur.update(src)
-                            if len(cur) != before:
-                                changed = True
-            elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value is not None:
-                src = source_ids_of(node.value)
-                if src and isinstance(node.target, ast.Name):
-                    cur = tainted_vars.setdefault(node.target.id, set())
-                    before = len(cur)
-                    cur.update(src)
-                    if len(cur) != before:
-                        changed = True
-        if not changed:
-            break
 
     for node in stmts:
         if not isinstance(node, ast.Call):
@@ -353,18 +455,35 @@ def _scan_function_writes(
     return written_ids
 
 
+def _resolve_full_name(node: ast.AST, bindings: Mapping[str, str]) -> str | None:
+    chain = _attr_chain(node)
+    if not chain:
+        return None
+    root_bound = bindings.get(chain[0])
+    if root_bound is None:
+        return None
+    return ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
+
+
 def scan_module_paths(
     tree: ast.Module,
     module: str,
     known_resolvers: Collection[str],
+    *,
+    exports: CorePathExports | None = None,
 ) -> tuple[list[ResolverCall], list[HandBuiltPath]]:
-    """Scan ``tree`` for resolver calls (with read/write classification) and hand-built paths."""
+    """Scan ``tree`` for resolver uses (with read/write classification) and hand-built paths."""
     pkg = _package(module)
     doc_ids = _docstring_ids(tree)
+    path_exports = core_path_exports(ROOT) if exports is None else exports
+    default_consts = path_exports.default_constants
+    env_consts = path_exports.env_constants
+    env_var_names = path_exports.env_var_names
 
-    # Track aliases for core.paths, core.worker_marker, os, shutil, tempfile.
+    # Track aliases for core.paths, core.worker_marker, os, shutil, tempfile, plus local aliases.
     bindings: dict[str, str] = {}
-    for node in ast.walk(tree):
+    all_nodes = list(ast.walk(tree))
+    for node in all_nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 local = alias.asname or alias.name.split(".", 1)[0]
@@ -376,14 +495,9 @@ def scan_module_paths(
                 local = alias.asname or alias.name
                 bindings[local] = f"{node.module}.{alias.name}"
 
-    def resolve_called_resolver(call: ast.Call) -> str | None:
-        chain = _attr_chain(call.func)
-        if not chain:
+    def resolver_name_of_full(full: str | None) -> str | None:
+        if full is None:
             return None
-        root_bound = bindings.get(chain[0])
-        if root_bound is None:
-            return None
-        full = ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
         if full == "silvasonic.core.worker_marker.marker_path":
             return "marker_path"
         if full == "silvasonic.core.database.location.database_path":
@@ -394,6 +508,32 @@ def scan_module_paths(
             if name in known_resolvers:
                 return name
         return None
+
+    # Propagate local function aliases (`g = recorder_config_dir`, `g = paths.recorder_config_dir`)
+    for _ in range(3):
+        changed = False
+        for node in all_nodes:
+            rhs: ast.AST | None = None
+            targets: list[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                rhs = node.value
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value is not None:
+                rhs = node.value
+                targets = [node.target]
+            if rhs is None:
+                continue
+            full = _resolve_full_name(rhs, bindings)
+            if resolver_name_of_full(full) is not None and full is not None:
+                for target in targets:
+                    if isinstance(target, ast.Name) and bindings.get(target.id) != full:
+                        bindings[target.id] = full
+                        changed = True
+        if not changed:
+            break
+
+    def resolve_called_resolver(call: ast.Call) -> str | None:
+        return resolver_name_of_full(_resolve_full_name(call.func, bindings))
 
     def resolver_key_for(call: ast.Call, name: str) -> str:
         if name not in ANALYZER_SCOPED_RESOLVERS:
@@ -408,8 +548,11 @@ def scan_module_paths(
             return f"{name}:{arg0.value}"
         return f"{name}:<dynamic>"
 
-    # Collect resolver calls grouped by enclosing function (or module top-level).
+    # Collect resolver calls and non-call references (callbacks like `default_factory=resolver`)
+    # grouped by enclosing function (or module top-level).
     scope_calls: dict[int, tuple[ast.AST, list[tuple[ast.Call, str]]]] = {}
+    handled_expr_ids: set[int] = set()
+    bare_refs: list[ResolverCall] = []
 
     def walk_scopes(node: ast.AST, enclosing: ast.AST) -> None:
         if isinstance(node, ast.Call):
@@ -418,6 +561,35 @@ def scan_module_paths(
                 key = resolver_key_for(node, rname)
                 bucket = scope_calls.setdefault(id(enclosing), (enclosing, []))
                 bucket[1].append((node, key))
+                # Mark call.func and its attribute root so we do not also record a bare ref.
+                cur: ast.AST = node.func
+                while isinstance(cur, ast.Attribute):
+                    handled_expr_ids.add(id(cur))
+                    cur = cur.value
+                handled_expr_ids.add(id(cur))
+        elif (
+            isinstance(node, ast.Name | ast.Attribute)
+            and id(node) not in handled_expr_ids
+            and not isinstance(getattr(node, "ctx", None), ast.Store)
+        ):
+            rname = resolver_name_of_full(_resolve_full_name(node, bindings))
+            if rname is not None:
+                # Mark inner nodes of `paths.recorder_config_dir` so they aren't re-checked.
+                cur = node
+                while isinstance(cur, ast.Attribute):
+                    handled_expr_ids.add(id(cur))
+                    cur = cur.value
+                handled_expr_ids.add(id(cur))
+                rkey = f"{rname}:<dynamic>" if rname in ANALYZER_SCOPED_RESOLVERS else rname
+                bare_refs.append(
+                    ResolverCall(
+                        module=module,
+                        package=pkg,
+                        line=node.lineno,
+                        resolver_key=rkey,
+                        writes=False,
+                    )
+                )
         next_enclosing = (
             node if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) else enclosing
         )
@@ -426,7 +598,7 @@ def scan_module_paths(
 
     walk_scopes(tree, tree)
 
-    calls: list[ResolverCall] = []
+    calls: list[ResolverCall] = list(bare_refs)
     for enclosing, call_list in scope_calls.values():
         written_ids = _scan_function_writes(enclosing, call_list, bindings)
         for call_node, rkey in call_list:
@@ -443,16 +615,42 @@ def scan_module_paths(
     # Scan for hand-built paths below the station data root (skip core.paths itself).
     hand_built: list[HandBuiltPath] = []
     if module != "silvasonic.core.paths":
-        # Collect Constant node ids that are non-initial f-string segments (`f"{x}/data/..."`)
-        # so relative subpaths inside a workspace are not mistaken for absolute `/data/...`.
         non_initial_fstring_parts: set[int] = set()
-        for node in ast.walk(tree):
+        for node in all_nodes:
             if isinstance(node, ast.JoinedStr):
                 for idx, part in enumerate(node.values):
                     if idx > 0 and isinstance(part, ast.Constant):
                         non_initial_fstring_parts.add(id(part))
 
-        for node in ast.walk(tree):
+        def env_var_from_expr(expr: ast.AST) -> str | None:
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                return expr.value if expr.value in env_var_names else None
+            full = _resolve_full_name(expr, bindings)
+            if full is None:
+                return None
+            if full == "silvasonic.core.database.location.DB_PATH_ENV":
+                return env_consts.get("DB_PATH_ENV", "SILVASONIC_DB_PATH")
+            prefix = "silvasonic.core.paths."
+            if full.startswith(prefix):
+                cname = full.removeprefix(prefix)
+                return env_consts.get(cname)
+            return None
+
+        def default_const_of_expr(node: ast.AST) -> str | None:
+            full = _resolve_full_name(node, bindings)
+            if full is None:
+                return None
+            if full == "silvasonic.core.database.location.DEFAULT_DB_PATH":
+                return "DEFAULT_DB_PATH"
+            prefix = "silvasonic.core.paths."
+            if full.startswith(prefix):
+                cname = full.removeprefix(prefix)
+                if cname in default_consts:
+                    return cname
+            return None
+
+        seen_default_const_nodes: set[int] = set()
+        for node in all_nodes:
             # 1. Hardcoded absolute data-root string literals
             if (
                 isinstance(node, ast.Constant)
@@ -473,9 +671,30 @@ def scan_module_paths(
                             line=node.lineno,
                             detail=f"hardcoded data-root literal {val!r}",
                             literal=val,
+                            kind="literal",
                         )
                     )
-            # 2. Direct os.environ / os.getenv access to SILVASONIC_DATA_ROOT
+            # 2. Exported DEFAULT_* path constants from core.paths used outside core.paths
+            elif (
+                isinstance(node, ast.Name | ast.Attribute)
+                and id(node) not in seen_default_const_nodes
+                and (const_name := default_const_of_expr(node)) is not None
+            ):
+                cur = node
+                while isinstance(cur, ast.Attribute):
+                    seen_default_const_nodes.add(id(cur))
+                    cur = cur.value
+                seen_default_const_nodes.add(id(cur))
+                hand_built.append(
+                    HandBuiltPath(
+                        module=module,
+                        line=node.lineno,
+                        detail=f"uses core.paths constant {const_name} outside core.paths",
+                        literal=const_name,
+                        kind="constant",
+                    )
+                )
+            # 3. Direct os.environ / os.getenv access to any core.paths path env var
             elif isinstance(node, ast.Call):
                 chain = _attr_chain(node.func)
                 if chain:
@@ -484,14 +703,15 @@ def scan_module_paths(
                     if (
                         full in {"os.getenv", "os.environ.get"}
                         and node.args
-                        and isinstance(node.args[0], ast.Constant)
-                        and node.args[0].value == "SILVASONIC_DATA_ROOT"
+                        and (env_name := env_var_from_expr(node.args[0])) is not None
                     ):
                         hand_built.append(
                             HandBuiltPath(
                                 module=module,
                                 line=node.lineno,
-                                detail="reads SILVASONIC_DATA_ROOT directly outside core.paths",
+                                detail=f"reads {env_name} directly outside core.paths",
+                                literal=env_name,
+                                kind="env",
                             )
                         )
             elif isinstance(node, ast.Subscript):
@@ -501,43 +721,87 @@ def scan_module_paths(
                     full = ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
                     if (
                         full == "os.environ"
-                        and isinstance(node.slice, ast.Constant)
-                        and node.slice.value == "SILVASONIC_DATA_ROOT"
+                        and (env_name := env_var_from_expr(node.slice)) is not None
                     ):
                         hand_built.append(
                             HandBuiltPath(
                                 module=module,
                                 line=node.lineno,
-                                detail=(
-                                    "reads os.environ['SILVASONIC_DATA_ROOT'] outside core.paths"
-                                ),
+                                detail=f"reads os.environ[{env_name!r}] outside core.paths",
+                                literal=env_name,
+                                kind="env",
                             )
                         )
-            # 3. Joining subpaths directly onto data_root() or DEFAULT_DATA_DIR via `/`
-            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-                left_has_data_root = False
-                for sub in ast.walk(node.left):
-                    if isinstance(sub, ast.Call) and resolve_called_resolver(sub) == "data_root":
-                        left_has_data_root = True
-                        break
-                    chain = _attr_chain(sub)
-                    if chain:
-                        root_bound = bindings.get(chain[0])
-                        if root_bound is not None:
-                            full = (
-                                ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
-                            )
-                            if full == "silvasonic.core.paths.DEFAULT_DATA_DIR":
-                                left_has_data_root = True
-                                break
-                if left_has_data_root:
-                    hand_built.append(
-                        HandBuiltPath(
-                            module=module,
-                            line=node.lineno,
-                            detail=f"hand-built subpath under data_root: {ast.unparse(node)}",
-                        )
+
+        # 4. Joins (`r / "sub"`) and f-strings (`f"{r}/sub"`) derived from data_root()
+        #    or DEFAULT_DATA_DIR, including through local variables/loops/with bindings.
+        data_root_seed_ids: set[int] = set()
+        for node in all_nodes:
+            if (isinstance(node, ast.Call) and resolve_called_resolver(node) == "data_root") or (
+                isinstance(node, ast.Name | ast.Attribute)
+                and _resolve_full_name(node, bindings) == "silvasonic.core.paths.DEFAULT_DATA_DIR"
+            ):
+                data_root_seed_ids.add(id(node))
+
+        if data_root_seed_ids:
+            scopes: list[ast.AST] = [tree]
+            scopes.extend(
+                n for n in all_nodes if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+            )
+            reported_join_ids: set[int] = set()
+            for scope_node in scopes:
+                scope_stmts = list(ast.walk(scope_node))
+                tainted = _propagate_taint(scope_stmts, data_root_seed_ids)
+
+                def expr_is_data_root(
+                    expr: ast.AST, _tainted: dict[str, set[int]] = tainted
+                ) -> bool:
+                    return any(
+                        id(sub) in data_root_seed_ids
+                        or (isinstance(sub, ast.Name) and sub.id in _tainted)
+                        for sub in ast.walk(expr)
                     )
+
+                for node in scope_stmts:
+                    if id(node) in reported_join_ids:
+                        continue
+                    if (
+                        isinstance(node, ast.BinOp)
+                        and isinstance(node.op, ast.Div)
+                        and expr_is_data_root(node.left)
+                    ):
+                        reported_join_ids.add(id(node))
+                        hand_built.append(
+                            HandBuiltPath(
+                                module=module,
+                                line=node.lineno,
+                                detail=f"hand-built subpath under data_root: {ast.unparse(node)}",
+                                kind="join",
+                            )
+                        )
+                    elif isinstance(node, ast.JoinedStr):
+                        has_root = any(
+                            isinstance(part, ast.FormattedValue) and expr_is_data_root(part.value)
+                            for part in node.values
+                        )
+                        has_slash = any(
+                            isinstance(part, ast.Constant)
+                            and isinstance(part.value, str)
+                            and "/" in part.value
+                            for part in node.values
+                        )
+                        if has_root and has_slash:
+                            reported_join_ids.add(id(node))
+                            hand_built.append(
+                                HandBuiltPath(
+                                    module=module,
+                                    line=node.lineno,
+                                    detail=(
+                                        f"hand-built f-string under data_root: {ast.unparse(node)}"
+                                    ),
+                                    kind="join",
+                                )
+                            )
 
     return calls, hand_built
 
@@ -548,6 +812,11 @@ def evaluate_path_ownership(
     *,
     ownership: Mapping[str, PathOwnership] = RESOLVER_OWNERSHIP,
     hand_built_allowlist: Mapping[tuple[str, str], str] = HAND_BUILT_PATH_ALLOWLIST,
+    constant_allowlist: Mapping[tuple[str, str], str] = PATH_CONSTANT_ALLOWLIST,
+    env_allowlist: Mapping[tuple[str, str], str] = PATH_ENV_ALLOWLIST,
+    exports: CorePathExports | None = None,
+    used_constants: set[tuple[str, str]] | None = None,
+    used_envs: set[tuple[str, str]] | None = None,
 ) -> tuple[list[str], list[str], list[str], list[tuple[str, str]]]:
     """Evaluate path ownership and hand-built path rules across ``sources``.
 
@@ -561,7 +830,7 @@ def evaluate_path_ownership(
     for module, tree in sources:
         if module == "silvasonic.core.paths":
             continue
-        calls, hand_built = scan_module_paths(tree, module, known_resolvers)
+        calls, hand_built = scan_module_paths(tree, module, known_resolvers, exports=exports)
         for call in calls:
             rule = ownership.get(call.resolver_key)
             if rule is None:
@@ -588,8 +857,14 @@ def evaluate_path_ownership(
 
         for item in hand_built:
             key = (item.module, item.literal) if item.literal is not None else None
-            if key is not None and key in hand_built_allowlist:
+            if item.kind == "literal" and key is not None and key in hand_built_allowlist:
                 used_hand_built.add(key)
+            elif item.kind == "constant" and key is not None and key in constant_allowlist:
+                if used_constants is not None:
+                    used_constants.add(key)
+            elif item.kind == "env" and key is not None and key in env_allowlist:
+                if used_envs is not None:
+                    used_envs.add(key)
             else:
                 hand_built_violations.append(f"{item.module}:{item.line}: {item.detail}")
 
@@ -608,28 +883,13 @@ def evaluate_path_ownership(
     )
 
 
-_PATH_SCAN_NEEDLES: tuple[str, ...] = (
-    "core.paths",
-    "core import paths",
-    "marker_path",
-    "database_path",
-    "data_root",
-    "DEFAULT_DATA_DIR",
-    "SILVASONIC_DATA_ROOT",
-    "/var/lib/silvasonic",
-    "/data",
-)
-
-
 def _repo_sources(root: Path = ROOT) -> list[tuple[str, ast.Module]]:
+    """Parse every production Python module under ``root`` without prefiltering."""
     items: list[tuple[str, ast.Module]] = []
     for source_root in _source_roots(root):
         for path in sorted(source_root.rglob("*.py")):
-            text = path.read_text(encoding="utf-8")
-            if not any(needle in text for needle in _PATH_SCAN_NEEDLES):
-                continue
             module = _module_name(path, source_root)
-            tree = ast.parse(text)
+            tree = ast.parse(path.read_text(encoding="utf-8"))
             items.append((module, tree))
     return items
 
@@ -649,11 +909,16 @@ class TestPathOwnershipInRepo:
         )
 
     def test_resolver_ownership_and_no_hand_built_paths(self) -> None:
-        """Every resolver call is allowed (read vs write) and no data-root path is hand-built."""
-        resolvers = public_path_resolvers(ROOT)
+        """Every resolver use is allowed (read vs write) and no data-root path is hand-built."""
+        exports = core_path_exports(ROOT)
+        seen_consts: set[tuple[str, str]] = set()
+        seen_envs: set[tuple[str, str]] = set()
         own_v, hb_v, stale_own, stale_hb = evaluate_path_ownership(
             _repo_sources(ROOT),
-            resolvers,
+            exports.resolvers,
+            exports=exports,
+            used_constants=seen_consts,
+            used_envs=seen_envs,
         )
         assert not own_v, "path resolver ownership violation(s):\n" + "\n".join(own_v)
         assert not hb_v, "hand-built data-root path(s) outside core/paths.py:\n" + "\n".join(hb_v)
@@ -664,6 +929,10 @@ class TestPathOwnershipInRepo:
         assert not stale_hb, "stale HAND_BUILT_PATH_ALLOWLIST entries:\n" + "\n".join(
             f"{m}: {lit}" for m, lit in stale_hb
         )
+        stale_consts = sorted(set(PATH_CONSTANT_ALLOWLIST) - seen_consts)
+        stale_envs = sorted(set(PATH_ENV_ALLOWLIST) - seen_envs)
+        assert not stale_consts, f"stale PATH_CONSTANT_ALLOWLIST entries: {stale_consts}"
+        assert not stale_envs, f"stale PATH_ENV_ALLOWLIST entries: {stale_envs}"
 
 
 def _sources_of(files: dict[str, str]) -> list[tuple[str, ast.Module]]:
