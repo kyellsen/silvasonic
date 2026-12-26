@@ -451,3 +451,23 @@ gateway_login = "bench-gw"
         assert redactor.contains_secret(dumped_utf8)
         assert json.loads(redactor.redact(dumped_ascii))["detail"] == "failed with [REDACTED]"
         assert json.loads(redactor.redact(dumped_utf8))["detail"] == "failed with [REDACTED]"
+
+    def test_l8_missing_or_slow_secret_command_raises_secret_resolution_error(
+        self, tmp_path: Path
+    ) -> None:
+        """R0/L8: missing command and timed-out command both raise SecretResolutionError."""
+        from _provision import secrets as prov_secrets
+
+        missing = prov_secrets.SecretResolver(command=[str(tmp_path / "no-such-helper")])
+        with pytest.raises(prov_secrets.SecretResolutionError, match=r"not found|cannot execute"):
+            missing.resolve_gateway_login("bench-gw")
+
+        slow_helper = tmp_path / "slow_helper.py"
+        slow_helper.write_text(
+            f"#!{sys.executable}\nimport time\ntime.sleep(5)\n",
+            encoding="utf-8",
+        )
+        slow_helper.chmod(0o700)
+        slow = prov_secrets.SecretResolver(command=[str(slow_helper)], timeout=0.2)
+        with pytest.raises(prov_secrets.SecretResolutionError, match="timed out"):
+            slow.resolve_wifi("site-a")

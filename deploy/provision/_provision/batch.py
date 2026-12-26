@@ -19,7 +19,7 @@ from typing import Any
 from zoneinfo import available_timezones
 
 from _provision import load_abp4_install_module
-from _provision.secrets import BCRYPT_INLINE_RE, SECRET_REF_RE, SecretRedactor
+from _provision.secrets import BCRYPT_INLINE_RE, SECRET_REF_RE, WPA_HEX_PSK_RE, SecretRedactor
 
 #: Default update mirror URL from ADR-0044 §2.4 and ADR-0057 §2.8.
 DEFAULT_UPDATE_URL: str = "https://updates.silvasonic.de"
@@ -454,6 +454,7 @@ def _validate_secret_ref_field(
         return None
     if (
         _value_looks_like_secret(raw)
+        or WPA_HEX_PSK_RE.fullmatch(raw)
         or ":" in raw
         or "=" in raw
         or "$" in raw
@@ -930,6 +931,23 @@ def _validate_shared_fields(
         )
 
     return out
+
+
+def extract_batch_id(batch_path: Path) -> str | None:
+    """Return ``[batch].id`` if present as a valid string, even when other fields fail."""
+    if not batch_path.exists() or not batch_path.is_file():
+        return None
+    try:
+        raw_doc = tomllib.loads(batch_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    raw_batch = raw_doc.get("batch")
+    if not isinstance(raw_batch, dict):
+        return None
+    raw_id = raw_batch.get("id")
+    if isinstance(raw_id, str) and _SLUG_ID_RE.fullmatch(raw_id):
+        return raw_id
+    return None
 
 
 def extract_bundle_reference(batch_path: Path) -> tuple[Path | None, str | None]:

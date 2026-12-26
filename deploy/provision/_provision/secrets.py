@@ -45,7 +45,8 @@ _SECRET_ENV_KEY_RE: re.Pattern[str] = re.compile(
 )
 
 #: WPA-PSK raw 64-hex key pattern.
-_WPA_HEX_PSK_RE: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{64}$")
+WPA_HEX_PSK_RE: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{64}$")
+_WPA_HEX_PSK_RE: re.Pattern[str] = WPA_HEX_PSK_RE
 
 
 class SecretLeakError(RuntimeError):
@@ -111,15 +112,21 @@ class SecretRedactor:
         for value in values:
             self.register(value)
 
+    def explain_match(self, text: str) -> str | None:
+        """Describe why *text* was flagged as carrying a secret without revealing any secret."""
+        if any(secret in text for secret in self._literals):
+            return "cause: value contains a registered secret literal as a substring"
+        if _PEM_PRIVATE_KEY_RE.search(text):
+            return "cause: value contains a PEM private key block"
+        if _BCRYPT_INLINE_RE.search(text):
+            return "cause: value contains an inline bcrypt password hash"
+        if _FLEET_TOKEN_INLINE_RE.search(text):
+            return "cause: value contains an inline fleet token"
+        return None
+
     def contains_secret(self, text: str) -> bool:
         """Return True if *text* contains any registered literal or known secret pattern."""
-        if any(secret in text for secret in self._literals):
-            return True
-        return bool(
-            _BCRYPT_INLINE_RE.search(text)
-            or _FLEET_TOKEN_INLINE_RE.search(text)
-            or _PEM_PRIVATE_KEY_RE.search(text)
-        )
+        return self.explain_match(text) is not None
 
     def redact(self, text: str) -> str:
         """Replace every registered secret literal and inline secret pattern with ``[REDACTED]``."""
@@ -137,7 +144,7 @@ def validate_secret_ref(ref: str, *, field: str) -> str:
     """Validate that *ref* is a safe secret reference name, never an inline secret."""
     if not isinstance(ref, str) or not ref:
         raise SecretResolutionError(f"{field}: secret reference must be a non-empty string")
-    if ref.startswith("sft_") or _BCRYPT_INLINE_RE.search(ref):
+    if ref.startswith("sft_") or _BCRYPT_INLINE_RE.search(ref) or _WPA_HEX_PSK_RE.fullmatch(ref):
         raise SecretResolutionError(f"{field}: secret reference looks like a literal secret")
     if not SECRET_REF_RE.fullmatch(ref):
         raise SecretResolutionError(
@@ -189,16 +196,13 @@ def sanitized_child_env(
     return clean
 
 
-def run_clean_subprocess(
+def assert_clean_subprocess_args(
     cmd: Sequence[str],
     *,
     env: Mapping[str, str] | None = None,
     redactor: SecretRedactor | None = None,
-    stdin_bytes: bytes | None = None,
-    timeout: float | None = 120.0,
-    cwd: Path | None = None,
-) -> subprocess.CompletedProcess[bytes]:
-    """Execute *cmd* after verifying no secret appears in argv or the child environment."""
+) -> dict[str, str]:
+    """Verify no secret appears in *cmd* or *env* and return a sanitized child environment."""
     if not cmd:
         raise ValueError("subprocess command must not be empty")
     for idx, arg in enumerate(cmd):
@@ -222,7 +226,20 @@ def run_clean_subprocess(
                     "refusing to pass secret-like literal to child process in environment "
                     f"variable {key}"
                 )
-    clean_env = sanitized_child_env(env, redactor=redactor)
+    return sanitized_child_env(env, redactor=redactor)
+
+
+def run_clean_subprocess(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+    stdin_bytes: bytes | None = None,
+    timeout: float | None = 120.0,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Execute *cmd* after verifying no secret appears in argv or the child environment."""
+    clean_env = assert_clean_subprocess_args(cmd, env=env, redactor=redactor)
     return subprocess.run(
         list(cmd),
         input=stdin_bytes,
@@ -313,6 +330,7 @@ class SecretResolver:
         redactor: SecretRedactor | None = None,
         prompt_text: Callable[[str], str] | None = None,
         prompt_secret: Callable[[str], str] | None = None,
+        timeout: float | None = 120.0,
     ) -> None:
         """Configure either a secret-lookup command or interactive prompts."""
         self.command: tuple[str, ...] | None = tuple(command) if command else None
@@ -321,6 +339,7 @@ class SecretResolver:
         self._prompt_secret: Callable[[str], str] = (
             prompt_secret if prompt_secret is not None else getpass.getpass
         )
+        self.timeout: float | None = timeout
 
     @classmethod
     def from_environment(
@@ -345,10 +364,25 @@ class SecretResolver:
     def _run_helper(self, kind: str, ref: str) -> str:
         assert self.command is not None
         validate_secret_ref(ref, field=kind)
-        proc = run_clean_subprocess(
-            [*self.command, kind, ref],
-            redactor=self.redactor,
-        )
+        try:
+            proc = run_clean_subprocess(
+                [*self.command, kind, ref],
+                redactor=self.redactor,
+                timeout=self.timeout,
+            )
+        except FileNotFoundError as exc:
+            raise SecretResolutionError(
+                f"secret command not found ({self.command[0]!r}) for {kind} reference {ref!r}"
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise SecretResolutionError(
+                f"secret command timed out after {self.timeout}s for {kind} reference {ref!r}"
+            ) from exc
+        except OSError as exc:
+            raise SecretResolutionError(
+                f"cannot execute secret command ({self.command[0]!r}) for {kind} reference "
+                f"{ref!r}: {exc.strerror or exc}"
+            ) from exc
         raw_out = proc.stdout.decode("utf-8", errors="replace")
         if proc.returncode != 0:
             # Never echo helper stderr into exceptions: stderr may contain an unseen secret (L2).

@@ -194,6 +194,61 @@ class TestBuildSlotBundle:
         )
         assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
 
+    @pytest.mark.parametrize("release_manifest", ["complete", "no-models-key", "absent"])
+    def test_bundle_names_the_models_of_the_release_in_the_root_image(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], release_manifest: str
+    ) -> None:
+        """A bundle that nobody gave a list to said "no models", whatever its release needs."""
+        import build_slot_bundle
+
+        key_path, cert_path = _generate_temp_signing_pair(tmp_path)
+        wanted = {
+            "id": "birdnet-v2.4",
+            "path": "birdnet/v2.4/model.tflite",
+            "sha256": hashlib.sha256(b"fake-model").hexdigest(),
+            "size_bytes": 10,
+        }
+        rootfs = tmp_path / "rootfs"
+        release_dir = rootfs / "opt" / "silvasonic" / "releases" / "0.14.0"
+        release_dir.mkdir(parents=True)
+        (rootfs / "opt" / "silvasonic" / "current").symlink_to("releases/0.14.0")
+        doc: dict[str, Any] = {"version": "0.14.0"}
+        if release_manifest == "complete":
+            doc["models"] = [{**wanted, "source_url": "https://example.org/m", "license": "MIT"}]
+        if release_manifest != "absent":
+            (release_dir / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+        root_img = tmp_path / "root.img"
+        with root_img.open("wb") as fh:
+            fh.truncate(8 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.ext4", "-q", "-F", "-b", "4096", "-d", str(rootfs), str(root_img)], check=True
+        )
+        boot_img = tmp_path / "boot.img"
+        boot_img.write_bytes(b"boot-bytes")
+        output_path = tmp_path / "out.slot.tar"
+
+        argv = {
+            "--boot-image": boot_img,
+            "--root-image": root_img,
+            "--release": "0.14.0+12345678",
+            "--schema-head": 9,
+            "--key": key_path,
+            "--cert": cert_path,
+            "--output": output_path,
+        }
+        rc = build_slot_bundle.main([str(part) for pair in argv.items() for part in pair])
+
+        if release_manifest != "complete":
+            assert rc == 1
+            assert "/opt/silvasonic/current/manifest.json" in capsys.readouterr().err
+            assert not output_path.exists()
+            return
+        assert rc == 0
+        with tarfile.open(output_path, "r:") as tf:
+            member = tf.extractfile("manifest.json")
+            assert member is not None
+            assert json.loads(member.read())["models"] == [wanted]
+
     def test_build_slot_bundle_refuses_empty_image_and_leaves_no_output(
         self, tmp_path: Path
     ) -> None:
@@ -238,6 +293,8 @@ class TestBuildSlotBundle:
         root_img = tmp_path / "root.img"
         boot_img.write_bytes(b"boot-bytes")
         root_img.write_bytes(b"root-bytes")
+        models_file = tmp_path / "models.json"
+        models_file.write_text("[]", encoding="utf-8")
         output_path = tmp_path / "out.slot.tar"
 
         rc = build_slot_bundle.main(
@@ -252,6 +309,8 @@ class TestBuildSlotBundle:
                 "rpi5-arm64",
                 "--schema-head",
                 "9",
+                "--models-json",
+                str(models_file),
                 "--key",
                 str(key_a),
                 "--cert",

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Silvasonic workstation station-provisioning CLI (ADR-0057, package ND2).
+"""Silvasonic workstation station-provisioning CLI (ADR-0057, packages ND2 & ND3).
 
-Standard library only (Python 3.12+). Currently implements ``check <batch>``;
-disk writing (ND3) and fleet operations (ND4) build on these modules.
+Standard library only (Python 3.12+). Implements ``check <batch>`` and
+``write <batch>``; fleet lifecycle commands (ND4) build on these modules.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ _SELF_DIR = Path(__file__).resolve().parent
 if str(_SELF_DIR) not in sys.path:
     sys.path.insert(0, str(_SELF_DIR))
 
-from _provision import DEFAULT_KEYRING_PATH, batch, bundle_cache  # noqa: E402
+from _provision import DEFAULT_KEYRING_PATH, batch, bundle_cache, disks, writer  # noqa: E402
 from _provision.secrets import SecretRedactor  # noqa: E402
 
 EXIT_OK = 0
@@ -36,14 +36,20 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     # Pass 1: syntax, keys, secrets, structural validation (all errors at once).
     spec, issues = batch.parse_and_validate_batch(batch_path)
 
-    # Also check ledger state if ledger module is present and file exists.
+    # Also check ledger state if ledger module is present and file exists (R0/L7).
     ledger_used_names: set[str] = set()
     ledger_used_hosts: set[str] = set()
+    done_station_names: set[str] = set()
     ledger_error: str | None = None
     try:
         from _provision import ledger as ledger_mod
     except ImportError:
         ledger_mod = None
+
+    effective_batch_id = spec.batch_id if spec is not None else batch.extract_batch_id(batch_path)
+    terminal_events = {"written", "enrolled", "delivered", "replaced", "retired"}
+    ledger_terminal_by_name: dict[str, str] = {}
+    ledger_terminal_by_host: dict[str, str] = {}
 
     if ledger_mod is not None:
         lp = ledger_mod.ledger_path_for_batch(batch_path)
@@ -51,11 +57,31 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
             try:
                 events = ledger_mod.read_ledger(lp)
                 for ev in events:
-                    if ev.event in {"written", "enrolled", "delivered", "replaced", "retired"}:
-                        ledger_used_names.add(ev.name)
-                        ledger_used_hosts.add(ev.host)
+                    if effective_batch_id is not None and ev.batch_id != effective_batch_id:
+                        ledger_error = (
+                            f"ledger {lp.name} belongs to batch {ev.batch_id!r}, "
+                            f"not {effective_batch_id!r}"
+                        )
+                        break
+                    if ev.event in terminal_events:
+                        ledger_terminal_by_name[ev.name] = ev.host
+                        ledger_terminal_by_host[ev.host.lower()] = ev.name
             except ledger_mod.LedgerError as exc:
                 ledger_error = redactor.redact(str(exc))
+
+    # L7: a station already written under the same batch.id with matching (name, host)
+    # is reported as done, not as an error; a mismatched name/host conflict is still refused.
+    if ledger_error is None and spec is not None:
+        for st in spec.stations:
+            recorded_host = ledger_terminal_by_name.get(st.name)
+            recorded_name = ledger_terminal_by_host.get(st.host.lower())
+            if recorded_host is not None and recorded_host.lower() == st.host.lower():
+                done_station_names.add(st.name)
+            else:
+                if recorded_host is not None:
+                    ledger_used_names.add(st.name)
+                if recorded_name is not None and recorded_name != st.name:
+                    ledger_used_hosts.add(st.host)
 
     prepared: bundle_cache.PreparedBundle | None = None
     bundle_error: str | None = None
@@ -119,6 +145,7 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
                 print(line, file=sys.stderr)
         return EXIT_ERROR
 
+    done_list = [st.name for st in spec.stations if st.name in done_station_names]
     summary: dict[str, Any] = {
         "ok": True,
         "batch_id": spec.batch_id,
@@ -129,16 +156,60 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
         "cert_not_after": prepared.cert_not_after.isoformat().replace("+00:00", "Z"),
         "models_verified": len(prepared.release_models),
         "station_count": len(spec.stations),
-        "stations": [{"name": st.name, "host": st.host} for st in spec.stations],
+        "done_count": len(done_list),
+        "done_stations": done_list,
+        "stations": [
+            {
+                "name": st.name,
+                "host": st.host,
+                "status": "done" if st.name in done_station_names else "pending",
+            }
+            for st in spec.stations
+        ],
     }
     if args.json:
         print(redactor.redact(json.dumps(summary, indent=2, sort_keys=True)))
     else:
+        done_part = f", {len(done_list)} done" if done_list else ""
         print(
-            f"OK: batch {spec.batch_id} ({len(spec.stations)} station(s), "
+            f"OK: batch {spec.batch_id} ({len(spec.stations)} station(s){done_part}, "
             f"release {prepared.bundle_manifest.release}, "
             f"{len(prepared.release_models)} model(s) verified)"
         )
+    return EXIT_OK
+
+
+def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    device = Path(args.device) if args.device is not None else None
+    gadget_dir = Path(args.gadget_dir) if args.gadget_dir is not None else None
+    keyring_path = Path(args.keyring) if args.keyring is not None else DEFAULT_KEYRING_PATH
+    cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
+    model_cache = Path(args.model_cache) if args.model_cache is not None else None
+
+    result = writer.write_station(
+        batch_path,
+        station_name=args.station,
+        device=device,
+        wipe=bool(args.wipe),
+        rpiboot=bool(args.rpiboot),
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=int(args.rpiboot_timeout),
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        model_cache=model_cache,
+        secret_command=args.secret_cmd,
+        fleet_admin_url=args.fleet_admin_url,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(
+            f"Label: {result.station_name} | {result.host} | {result.short_id}\n"
+            f"Medium written and verified ({result.device_path}, GPT {result.gpt_guid})."
+        )
+        for algo, fp in sorted(result.ssh_host_key_fingerprints.items()):
+            print(f"  SSH {algo}: {fp}")
     return EXIT_OK
 
 
@@ -175,6 +246,73 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+
+    p_write = sub.add_parser(
+        "write",
+        help="Write and verify a blank SD card or NVMe SSD for the next (or named) station.",
+    )
+    p_write.add_argument("batch", help="Path to the TOML batch file.")
+    p_write.add_argument(
+        "--station",
+        default=None,
+        help="Write a specific station by name instead of picking the next unclaimed station.",
+    )
+    p_write.add_argument(
+        "--device",
+        default=None,
+        help="Target whole-disk device path (e.g. /dev/sdb); skips waiting for a new disk.",
+    )
+    p_write.add_argument(
+        "--wipe",
+        action="store_true",
+        help="Allow overwriting an existing station medium (requires typing disk serial).",
+    )
+    p_write.add_argument(
+        "--rpiboot",
+        action="store_true",
+        help="Boot a Raspberry Pi 5 into USB mass-storage mode via rpiboot for NVMe writing.",
+    )
+    p_write.add_argument(
+        "--gadget-dir",
+        default=None,
+        help=f"Override directory of the {disks.RPIBOOT_GADGET} rpiboot boot image.",
+    )
+    p_write.add_argument(
+        "--rpiboot-timeout",
+        type=int,
+        default=disks.RPIBOOT_TIMEOUT_S,
+        help=f"Timeout in seconds for rpiboot (default: {disks.RPIBOOT_TIMEOUT_S}).",
+    )
+    p_write.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_write.add_argument(
+        "--secret-cmd",
+        default=None,
+        help="Override operator secret-lookup command (default: SILVASONIC_PROVISION_SECRET_CMD).",
+    )
+    p_write.add_argument(
+        "--keyring",
+        default=None,
+        help="Slot signing keyring PEM path (default: deploy/image/keyring/slot-keyring.pem).",
+    )
+    p_write.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Workstation cache directory for unpacked bundle images and models.",
+    )
+    p_write.add_argument(
+        "--model-cache",
+        default=None,
+        help="Optional local directory of pre-downloaded model files or archives.",
+    )
+    p_write.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     return parser
 
 
@@ -186,6 +324,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "check":
             return _cmd_check(args, redactor=redactor)
+        if args.command == "write":
+            return _cmd_write(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
     except Exception as exc:
         print(f"error: {redactor.redact(str(exc))}", file=sys.stderr)
