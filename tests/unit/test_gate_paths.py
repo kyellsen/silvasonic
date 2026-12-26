@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import ast
 import textwrap
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -514,7 +514,7 @@ def scan_module_paths(
         changed = False
         for node in all_nodes:
             rhs: ast.AST | None = None
-            targets: list[ast.AST] = []
+            targets: Sequence[ast.AST] = ()
             if isinstance(node, ast.Assign):
                 rhs = node.value
                 targets = node.targets
