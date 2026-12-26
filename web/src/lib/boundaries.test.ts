@@ -967,6 +967,34 @@ describe("web typed client boundary (R5, ADR-0032)", () => {
     );
   });
 
+  it("catches event.fetch and bracketed [\"fetch\"] calls in TS and Svelte (r3 F5)", () => {
+    const seeded = findTypedClientViolations(
+      {
+        "lib/station/event-fetch.ts":
+          'export const load = (event: { fetch: typeof fetch }) => event.fetch("/x");\n',
+        "lib/station/bracket-fetch.ts":
+          'export const load = () => globalThis["fetch"]("/x");\n',
+        "lib/station/EventSvelte.svelte":
+          '<script lang="ts">export let event: { fetch: typeof fetch }; const p = event.fetch("/x");</script>',
+        "lib/station/BracketSvelte.svelte":
+          '<script lang="ts">const p = globalThis["fetch"]("/x");</script>',
+      },
+      {},
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/event-fetch.ts: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/bracket-fetch.ts: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/EventSvelte.svelte: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/BracketSvelte.svelte: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+  });
+
   it(
     "allows fetch, /api/v1, and API_BASE only in TYPED_CLIENT_ALLOWLIST across web/src",
     () => {
