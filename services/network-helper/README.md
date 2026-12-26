@@ -74,6 +74,7 @@
 | `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS` | Comma-separated usernames (whitespace-trimmed) resolved via `pwd.getpwnam` at startup and unioned into `PeerPolicy.allowed_uids`. Any unknown username fails startup cleanly (structured JSON error, exit `1`, socket never bound) | Unset (native unit: `silvasonic`) |
 | `SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS`  | Comma-separated numeric UIDs allowed by `SO_PEERCRED` (unioned with `ALLOWED_USERS`; defaults to current UID if UID/user/GID allowlists are all unset) | — |
 | `SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS`  | Comma-separated primary GIDs allowed by `SO_PEERCRED`             | —                                                   |
+| `SILVASONIC_NETWORK_HELPER_STATE_DIR`     | Writable state directory for `last_trial.json` and `wifi-country` (falls back to `<SILVASONIC_DATA_ROOT>/network-helper`; distinct from compose's socket dir `SILVASONIC_NETWORK_HELPER_DIR`) | `/var/lib/silvasonic/network-helper` |
 | `SILVASONIC_NETWORK_HELPER_STATE_PATH`    | Atomic JSON file for persisting the last trial outcome            | `/var/lib/silvasonic/network-helper/last_trial.json`|
 | `SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S` | NetworkManager checkpoint rollback timeout in seconds           | `90`                                                |
 | `SILVASONIC_DEVELOPMENT_MODE`             | Set `false` in production units for pure structured JSON lines on stdout | `True` (native unit: `false`)                 |

@@ -108,7 +108,7 @@ class TestPathPrecedence:
         monkeypatch.setenv("SILVASONIC_MODELS_DIR", "/custom/models")
         monkeypatch.setenv("SILVASONIC_BIRDNET_MODEL_DIR", "/custom/birdnet-models")
         monkeypatch.setenv("SILVASONIC_BIRDNET_DIR", "/custom/birdnet-ws")
-        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_DIR", "/custom/network-helper")
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_STATE_DIR", "/custom/network-helper")
 
         assert paths.database_path() == Path("/custom/db/my.db")
         assert paths.recorder_dir() == Path("/custom/recordings")
