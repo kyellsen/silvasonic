@@ -390,7 +390,18 @@ def _validate_claims_mapping(claims_path: Path, doc: Any) -> dict[str, dict[str,
                 "(expected JSON object)"
             )
         pid = entry.get("pid")
-        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        has_refused_marks = bool(
+            entry.get("refused_started_attempt_ids") or entry.get("refused_started_timestamps")
+        )
+        is_released_refusal_holder = (
+            pid is None
+            and has_refused_marks
+            and entry.get("starttime") is None
+            and entry.get("station_id") is None
+        )
+        if not is_released_refusal_holder and (
+            isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0
+        ):
             raise LedgerError(
                 f"claims file {claims_path} has malformed claim entry for {station_name!r} "
                 "(missing or invalid integer 'pid')"
@@ -447,6 +458,18 @@ def _validate_claims_mapping(claims_path: Path, doc: Any) -> dict[str, dict[str,
             )
         validated[station_name] = dict(entry)
     return validated
+
+
+def _is_live_claim_entry(entry: Mapping[str, Any] | None, *, exclude_self: bool = True) -> bool:
+    """Return True if *entry* holds an active claim owned by a live process."""
+    if entry is None:
+        return False
+    owner_pid = entry.get("pid")
+    if owner_pid is None or isinstance(owner_pid, bool) or not isinstance(owner_pid, int):
+        return False
+    if exclude_self and owner_pid == os.getpid():
+        return False
+    return _pid_is_live(owner_pid, entry.get("starttime"))
 
 
 def _read_active_claims_unlocked(ledger_path: Path) -> dict[str, dict[str, Any]]:
@@ -715,7 +738,7 @@ def claim_next_station(
         taken_names = {ev.name for ev in events}
         taken_hosts = {ev.host.lower() for ev in events}
         for cname, centry in claims.items():
-            if _pid_is_live(centry["pid"], centry.get("starttime")):
+            if _is_live_claim_entry(centry, exclude_self=False):
                 taken_names.add(cname)
 
         for name, host in candidates:
@@ -792,13 +815,11 @@ def claim_station_for_retry_or_replace(
                 )
 
         active = claims.get(name)
-        if active is not None:
-            owner_pid = active["pid"]
-            owner_start = active.get("starttime")
-            if owner_pid != os.getpid() and _pid_is_live(owner_pid, owner_start):
-                raise LedgerError(
-                    f"station {name!r} has an active claim held by live process {owner_pid}"
-                )
+        if _is_live_claim_entry(active):
+            assert active is not None
+            raise LedgerError(
+                f"station {name!r} has an active claim held by live process {active['pid']}"
+            )
 
         station_events = [ev for ev in events if ev.name == name]
         if station_events:
@@ -883,23 +904,25 @@ class StationReservation:
     last_token_may_exist_on_server: bool = False
 
 
+def _is_started_event_refused(ev: LedgerEvent, claim_rec: Mapping[str, Any]) -> bool:
+    """Return True if a ``started`` event was marked refused before touching the medium."""
+    if ev.event != "started":
+        return False
+    refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
+    refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
+    return (
+        ev.attempt_id in refused_aids if ev.attempt_id is not None else ev.timestamp in refused_ts
+    )
+
+
 def _prior_interrupted_medium_serials(
     st_events: Sequence[LedgerEvent],
     claim_rec: Mapping[str, Any],
 ) -> tuple[str, ...]:
     """Return every distinct non-refused ``started`` medium serial in chronological order (R6)."""
-    refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
-    refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
     serials: list[str] = []
     for ev in st_events:
-        if ev.event != "started":
-            continue
-        is_refused = (
-            ev.attempt_id in refused_aids
-            if ev.attempt_id is not None
-            else ev.timestamp in refused_ts
-        )
-        if is_refused:
+        if ev.event != "started" or _is_started_event_refused(ev, claim_rec):
             continue
         if ev.medium is not None and ev.medium.serial and ev.medium.serial.strip():
             serials.append(ev.medium.serial.strip())
@@ -927,11 +950,7 @@ def reserve_station_for_write(
                     f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
                 )
         claims = _read_active_claims_unlocked(ledger_path)
-        live_claims = {
-            cname
-            for cname, centry in claims.items()
-            if centry["pid"] != os.getpid() and _pid_is_live(centry["pid"], centry.get("starttime"))
-        }
+        live_claims = {cname for cname, centry in claims.items() if _is_live_claim_entry(centry)}
 
         events_by_name: dict[str, list[LedgerEvent]] = {}
         host_owner: dict[str, str] = {}
@@ -1075,12 +1094,22 @@ def reserve_station_for_write(
 
 
 def release_station_reservation(ledger_path: Path, station_name: str) -> None:
-    """Release an active claim in ``.claims.json`` if owned by the current process."""
+    """Release an active claim in ``.claims.json`` while preserving refused-attempt marks (L3)."""
     with _exclusive_ledger_lock(ledger_path):
         claims = _read_active_claims_unlocked(ledger_path)
         entry = claims.get(station_name)
-        if entry is not None and entry["pid"] == os.getpid():
-            del claims[station_name]
+        if entry is not None and entry.get("pid") == os.getpid():
+            refused_aids = list(entry.get("refused_started_attempt_ids", ()))
+            refused_ts = list(entry.get("refused_started_timestamps", ()))
+            if refused_aids or refused_ts:
+                preserved: dict[str, Any] = {"pid": None}
+                if refused_aids:
+                    preserved["refused_started_attempt_ids"] = refused_aids
+                if refused_ts:
+                    preserved["refused_started_timestamps"] = refused_ts
+                claims[station_name] = preserved
+            else:
+                del claims[station_name]
             _write_active_claims_unlocked(ledger_path, claims)
 
 
@@ -1217,12 +1246,11 @@ def reserve_station_for_enrol(
         name, host = matched[0]
 
         active = claims.get(name)
-        if active is not None:
-            owner_pid = active["pid"]
-            if owner_pid != os.getpid() and _pid_is_live(owner_pid, active.get("starttime")):
-                raise LedgerError(
-                    f"station {name!r} has an active claim held by live process {owner_pid}"
-                )
+        if _is_live_claim_entry(active):
+            assert active is not None
+            raise LedgerError(
+                f"station {name!r} has an active claim held by live process {active['pid']}"
+            )
 
         st_events = [ev for ev in events if ev.name == name]
         if not st_events:
@@ -1232,17 +1260,29 @@ def reserve_station_for_enrol(
             raise LedgerError(f"station {name!r} is recorded with host {last.host!r}, not {host!r}")
         if last.event == "retired":
             raise LedgerError(f"station {name!r} is retired and cannot be enrolled")
+
+        claim_rec = claims.get(name, {})
+        effective_last = last
         if last.event == "started":
-            if _last_completed_event(st_events) is not None:
+            completed_indices = [
+                idx for idx, ev in enumerate(st_events) if ev.event in _COMPLETED_EVENT_KINDS
+            ]
+            if not completed_indices:
+                raise LedgerError(
+                    f"station {name!r} has an unfinished write in the ledger; "
+                    "finish or retry 'write' before enrolling"
+                )
+            last_completed_idx = completed_indices[-1]
+            tail_started = [
+                ev for ev in st_events[last_completed_idx + 1 :] if ev.event == "started"
+            ]
+            if not all(_is_started_event_refused(ev, claim_rec) for ev in tail_started):
                 raise LedgerError(
                     f"station {name!r} has an unfinished replacement in the ledger; "
                     "finish or retry 'replace' before enrolling"
                 )
-            raise LedgerError(
-                f"station {name!r} has an unfinished write in the ledger; "
-                "finish or retry 'write' before enrolling"
-            )
-        if last.event not in {"written", "enrolled", "delivered", "replaced"}:
+            effective_last = st_events[last_completed_idx]
+        elif last.event not in _COMPLETED_EVENT_KINDS:
             raise LedgerError(f"station {name!r} has unexpected ledger state {last.event!r}")
 
         prior_ids = tuple(
@@ -1256,27 +1296,29 @@ def reserve_station_for_enrol(
             )
         )
         pending_revocation_ids = tuple(
-            dict.fromkeys(tid for tid in last.unrevoked_token_ids if tid != last.token_id)
+            dict.fromkeys(
+                tid for tid in effective_last.unrevoked_token_ids if tid != effective_last.token_id
+            )
         )
-        _record_active_claim_unlocked(ledger_path, name, station_id=last.station_id)
+        _record_active_claim_unlocked(ledger_path, name, station_id=effective_last.station_id)
         return StationReservation(
             name=name,
             host=host,
-            station_id=last.station_id,
+            station_id=effective_last.station_id,
             is_retry=False,
             prior_token_ids=prior_ids,
             prior_token_may_exist_on_server=any(ev.token_may_exist_on_server for ev in st_events),
-            previous_medium=last.medium,
+            previous_medium=effective_last.medium,
             unrevoked_token_ids=prior_ids,
-            prior_bundle_release=last.bundle_release,
-            prior_bundle_sha256=last.bundle_sha256,
-            prior_ssh_host_key_fingerprints=last.ssh_host_key_fingerprints,
-            last_completed_event=last.event,
-            last_token_status=last.token_status,
-            last_token_id=last.token_id,
-            last_token_prefix=last.token_prefix,
+            prior_bundle_release=effective_last.bundle_release,
+            prior_bundle_sha256=effective_last.bundle_sha256,
+            prior_ssh_host_key_fingerprints=effective_last.ssh_host_key_fingerprints,
+            last_completed_event=effective_last.event,
+            last_token_status=effective_last.token_status,
+            last_token_id=effective_last.token_id,
+            last_token_prefix=effective_last.token_prefix,
             pending_revocation_token_ids=pending_revocation_ids,
-            last_token_may_exist_on_server=last.token_may_exist_on_server,
+            last_token_may_exist_on_server=effective_last.token_may_exist_on_server,
         )
 
 
@@ -1343,12 +1385,11 @@ def reserve_station_for_replace(
         name, host = matched[0]
 
         active = claims.get(name)
-        if active is not None:
-            owner_pid = active["pid"]
-            if owner_pid != os.getpid() and _pid_is_live(owner_pid, active.get("starttime")):
-                raise LedgerError(
-                    f"station {name!r} has an active claim held by live process {owner_pid}"
-                )
+        if _is_live_claim_entry(active):
+            assert active is not None
+            raise LedgerError(
+                f"station {name!r} has an active claim held by live process {active['pid']}"
+            )
 
         st_events = [ev for ev in events if ev.name == name]
         if not st_events:

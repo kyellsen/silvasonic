@@ -1034,21 +1034,36 @@ class TestReview1FindingF1FailedReplaceNeverOpensPlainWrite:
                 _allow_sparse_file_for_tests=True,
             )
 
-        # 4. `enrol --station "Rep One"` in this state MUST name `replace`, not `write`.
-        with pytest.raises(ledger.LedgerError) as enrol_exc:
-            writer.enrol_station(
-                batch,
-                station_name="Rep One",
-                device=old_path,
-                fleet_admin_url=ADMIN_URL,
-                fleet_transport=tr,
-                facts_reader=lambda: [_old_disk],
-                confirm_fn=lambda _p: pytest.fail("must not prompt for unfinished replacement"),
-                _allow_sparse_file_for_tests=True,
-            )
-        enrol_msg = str(enrol_exc.value).lower()
-        assert "replace" in enrol_msg, enrol_msg
-        assert "retry 'write'" not in enrol_msg, enrol_msg
+        # 4. `enrol --station "Rep One"`: after a mid-write failed replace it must refuse naming
+        #    `replace`, not `write`; after a pre-write refused replace (L1) the untouched medium
+        #    is inspected and refused because it already holds its fleet token.
+        if fail_point == "after_bootsel":
+            with pytest.raises(ledger.LedgerError) as enrol_exc:
+                writer.enrol_station(
+                    batch,
+                    station_name="Rep One",
+                    device=old_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    facts_reader=lambda: [_old_disk],
+                    confirm_fn=lambda _p: pytest.fail("must not prompt for unfinished replacement"),
+                    _allow_sparse_file_for_tests=True,
+                )
+            enrol_msg = str(enrol_exc.value).lower()
+            assert "replace" in enrol_msg, enrol_msg
+            assert "retry 'write'" not in enrol_msg, enrol_msg
+        else:
+            with pytest.raises(disks.DiskRefusalError, match="already has a fleet token"):
+                writer.enrol_station(
+                    batch,
+                    station_name="Rep One",
+                    device=old_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    facts_reader=lambda: [_old_disk],
+                    confirm_fn=lambda _p: pytest.fail("must not prompt for already-enrolled disk"),
+                    _allow_sparse_file_for_tests=True,
+                )
 
         # 5. `provision.py check` succeeds in this state.
         rc_check = prov_cli.main(
