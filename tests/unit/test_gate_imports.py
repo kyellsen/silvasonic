@@ -473,6 +473,8 @@ def _scan_module(
                 return "importlib.import_module"
             if bound == "builtins.__import__":
                 return "__import__"
+            if bound == "runpy.run_module":
+                return "runpy.run_module"
             return None
         root_bound = resolve_binding(chain[0])
         full = ".".join([root_bound, *chain[1:]]) if root_bound is not None else ".".join(chain)
@@ -480,10 +482,12 @@ def _scan_module(
             return "importlib.import_module"
         if full == "builtins.__import__":
             return "__import__"
+        if full == "runpy.run_module":
+            return "runpy.run_module"
         return None
 
     def resolved_dynamic_target(expr: ast.AST) -> str | None:
-        """Resolve an expression that aliases importlib, import_module, or __import__."""
+        """Resolve an expression that aliases importlib, runpy, import_module, or __import__."""
         chain = _attr_chain(expr)
         if not chain:
             return None
@@ -492,12 +496,32 @@ def _scan_module(
             if local == "__import__":
                 return "builtins.__import__"
             bound = resolve_binding(local)
-            if bound in {"importlib", "builtins", "importlib.import_module", "builtins.__import__"}:
+            if bound in {
+                "importlib",
+                "builtins",
+                "runpy",
+                "importlib.import_module",
+                "builtins.__import__",
+                "runpy.run_module",
+            }:
                 return bound
             return None
         root_bound = resolve_binding(chain[0])
         full = ".".join([root_bound, *chain[1:]]) if root_bound is not None else ".".join(chain)
-        if full in {"importlib.import_module", "builtins.__import__"}:
+        if full in {"importlib.import_module", "builtins.__import__", "runpy.run_module"}:
+            return full
+        return None
+
+    def resolved_silvasonic_module(expr: ast.AST) -> str | None:
+        """Resolve an expression bound to a ``silvasonic`` module or package."""
+        chain = _attr_chain(expr)
+        if not chain:
+            return None
+        root_bound = resolve_binding(chain[0])
+        if root_bound is None:
+            return None
+        full = ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
+        if full == "silvasonic" or full.startswith("silvasonic."):
             return full
         return None
 
@@ -522,6 +546,20 @@ def _scan_module(
             for alias in node.names:
                 if alias.name == "*":
                     found.append(Import(module, f"{base}.*", node.lineno, eager, in_tc, scope))
+                    if base in {"importlib", "runpy"}:
+                        dynamic.append(
+                            DynamicImport(
+                                importer=module,
+                                scope=scope,
+                                line=node.lineno,
+                                call_name=f"from {base} import *",
+                                literal_target=None,
+                            )
+                        )
+                        if base == "importlib":
+                            bindings_stack[-1]["import_module"] = "importlib.import_module"
+                        else:
+                            bindings_stack[-1]["run_module"] = "runpy.run_module"
                 else:
                     full_target = f"{base}.{alias.name}" if base else alias.name
                     found.append(Import(module, full_target, node.lineno, eager, in_tc, scope))
@@ -545,7 +583,8 @@ def _scan_module(
             dyn_kind = classify_dynamic_call(node)
             if dyn_kind is not None:
                 mark_expr_chain(node.func)
-                name_expr = call_arg(node, 0, "name")
+                name_kw = "mod_name" if dyn_kind == "runpy.run_module" else "name"
+                name_expr = call_arg(node, 0, name_kw)
                 literal_target: str | None = None
                 if isinstance(name_expr, ast.Constant) and isinstance(name_expr.value, str):
                     raw_name = name_expr.value
@@ -595,6 +634,16 @@ def _scan_module(
                             literal_target=None,
                         )
                     )
+                elif obj_target == "runpy":
+                    dynamic.append(
+                        DynamicImport(
+                            importer=module,
+                            scope=current_scope(),
+                            line=node.lineno,
+                            call_name="getattr(runpy, ...)",
+                            literal_target=None,
+                        )
+                    )
                 elif obj_target == "builtins" and (attr_lit is None or attr_lit == "__import__"):
                     dynamic.append(
                         DynamicImport(
@@ -605,6 +654,19 @@ def _scan_module(
                             literal_target=None,
                         )
                     )
+                elif (
+                    attr_lit and (silva_mod := resolved_silvasonic_module(node.args[0])) is not None
+                ):
+                    found.append(
+                        Import(
+                            module,
+                            f"{silva_mod}.{attr_lit}",
+                            node.lineno,
+                            eager,
+                            in_tc,
+                            current_scope(),
+                        )
+                    )
             for child in ast.iter_child_nodes(node):
                 visit(child, eager=eager, in_tc=in_tc)
         elif isinstance(node, ast.Name | ast.Attribute):
@@ -612,7 +674,7 @@ def _scan_module(
                 id(node) not in handled_dynamic_ref_ids
                 and not isinstance(node.ctx, ast.Store)
                 and (dyn_ref := resolved_dynamic_target(node))
-                in {"importlib.import_module", "builtins.__import__"}
+                in {"importlib.import_module", "builtins.__import__", "runpy.run_module"}
             ):
                 mark_expr_chain(node)
                 dynamic.append(
@@ -1774,9 +1836,7 @@ class TestReader:
                     "    return import_module('silvasonic.birdnet.labels')\n"
                 ),
                 "silvasonic.bats.runpy_call": (
-                    "import runpy\n"
-                    "def f():\n"
-                    "    return runpy.run_module('silvasonic.birdnet')\n"
+                    "import runpy\ndef f():\n    return runpy.run_module('silvasonic.birdnet')\n"
                 ),
             }
         )
@@ -1788,9 +1848,7 @@ class TestReader:
 
         dyn_v, _ = dynamic_import_violations(graph, allowlist={})
         assert any("bats.star_importlib" in msg for msg in dyn_v), dyn_v
-        assert any("bats.runpy_call" in msg and "silvasonic.birdnet" in msg for msg in dyn_v), (
-            dyn_v
-        )
+        assert any("bats.runpy_call" in msg and "silvasonic.birdnet" in msg for msg in dyn_v), dyn_v
 
         rule_broken = set().union(*(violations(graph, rule) for rule in RULES))
         assert ("silvasonic.bats.star_importlib", "silvasonic.birdnet.labels") in rule_broken
