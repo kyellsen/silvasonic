@@ -220,7 +220,6 @@ function globToRegExp(glob: string): RegExp {
   return new RegExp(regex);
 }
 
-const GLOBAL_FETCH_OBJECTS = new Set(["globalThis", "window", "self"]);
 const WHOLE_TREE_TIMEOUT_MS = 30_000;
 
 let cachedRepoSources: Record<string, string> | null = null;
@@ -627,20 +626,16 @@ function extractTypedClientTokensFromTs(source: string, fileName: string): Set<T
       if (node.text.includes("/api/v1")) found.add("/api/v1");
     } else if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
       if (node.text.includes("/api/v1")) found.add("/api/v1");
-    } else if (ts.isCallExpression(node)) {
-      let callee: ts.Expression = node.expression;
-      while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
-      if (
-        (ts.isPropertyAccessExpression(callee) && callee.name.text === "fetch") ||
-        (ts.isElementAccessExpression(callee) && isStringConstFetch(callee.argumentExpression))
-      ) {
-        found.add("fetch");
-      }
+    } else if (
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === "fetch" &&
+      !isInsideTypePosition(node)
+    ) {
+      found.add("fetch");
     } else if (
       ts.isElementAccessExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      GLOBAL_FETCH_OBJECTS.has(node.expression.text) &&
-      isStringConstFetch(node.argumentExpression)
+      isStringConstFetch(node.argumentExpression) &&
+      !isInsideTypePosition(node)
     ) {
       found.add("fetch");
     } else if (ts.isIdentifier(node)) {
@@ -648,22 +643,16 @@ function extractTypedClientTokensFromTs(source: string, fileName: string): Set<T
         found.add("API_BASE");
       } else if (node.text === "fetch" && !isInsideTypePosition(node)) {
         const parent = node.parent;
-        const isPropName =
-          (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+        const isPropDeclName =
           (ts.isPropertyAssignment(parent) && parent.name === node) ||
           (ts.isMethodDeclaration(parent) && parent.name === node) ||
           (ts.isPropertySignature(parent) && parent.name === node);
-        const isGlobalFetchAccess =
-          ts.isPropertyAccessExpression(parent) &&
-          parent.name === node &&
-          ts.isIdentifier(parent.expression) &&
-          GLOBAL_FETCH_OBJECTS.has(parent.expression.text);
         const isDeclName =
           (ts.isFunctionDeclaration(parent) && parent.name === node) ||
           (ts.isParameter(parent) && parent.name === node) ||
           (ts.isVariableDeclaration(parent) && parent.name === node) ||
           (ts.isBindingElement(parent) && parent.name === node);
-        if (isGlobalFetchAccess || (!isPropName && !isDeclName)) {
+        if (!isPropDeclName && !isDeclName) {
           found.add("fetch");
         }
       }
@@ -721,28 +710,14 @@ function extractTypedClientTokensFromSvelte(
       ) {
         return;
       }
-      if (type === "CallExpression") {
-        let callee = rec.callee as Record<string, unknown> | undefined;
-        if (callee?.type === "ChainExpression") {
-          callee = callee.expression as Record<string, unknown> | undefined;
+      if (type === "MemberExpression") {
+        const prop = rec.property as Record<string, unknown> | undefined;
+        if (
+          (!rec.computed && prop?.type === "Identifier" && prop.name === "fetch") ||
+          (rec.computed && isEstreeStringFetch(prop))
+        ) {
+          found.add("fetch");
         }
-        if (callee?.type === "MemberExpression") {
-          const prop = callee.property as Record<string, unknown> | undefined;
-          if (
-            (!callee.computed && prop?.type === "Identifier" && prop.name === "fetch") ||
-            (Boolean(callee.computed) && isEstreeStringFetch(prop))
-          ) {
-            found.add("fetch");
-          }
-        }
-      } else if (
-        type === "MemberExpression" &&
-        rec.computed &&
-        isEstreeStringFetch(rec.property as Record<string, unknown> | undefined) &&
-        (rec.object as Record<string, unknown> | undefined)?.type === "Identifier" &&
-        GLOBAL_FETCH_OBJECTS.has(String((rec.object as Record<string, unknown> | undefined)?.name))
-      ) {
-        found.add("fetch");
       } else if (type === "Literal" && typeof rec.value === "string") {
         if (rec.value.includes("/api/v1")) found.add("/api/v1");
       } else if (type === "TemplateElement") {
@@ -755,14 +730,6 @@ function extractTypedClientTokensFromSvelte(
         if (rec.name === "API_BASE") {
           found.add("API_BASE");
         } else if (rec.name === "fetch") {
-          const isMemberProp =
-            parent?.type === "MemberExpression" && keyInParent === "property" && !parent.computed;
-          const isGlobalFetch =
-            isMemberProp &&
-            (parent?.object as Record<string, unknown> | undefined)?.type === "Identifier" &&
-            GLOBAL_FETCH_OBJECTS.has(
-              String((parent?.object as Record<string, unknown> | undefined)?.name),
-            );
           const isPropKey =
             (parent?.type === "Property" && keyInParent === "key" && !parent.computed) ||
             (parent?.type === "MethodDefinition" && keyInParent === "key");
@@ -770,7 +737,7 @@ function extractTypedClientTokensFromSvelte(
             (parent?.type === "FunctionDeclaration" && keyInParent === "id") ||
             (parent?.type === "VariableDeclarator" && keyInParent === "id") ||
             keyInParent === "params";
-          if (isGlobalFetch || (!isMemberProp && !isPropKey && !isDecl)) {
+          if (!isPropKey && !isDecl) {
             found.add("fetch");
           }
         }
