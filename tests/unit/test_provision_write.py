@@ -6089,3 +6089,66 @@ with TestClient(app) as client:
         )
         assert marker in ok_lines
         disk_p.unlink(missing_ok=True)
+
+    def test_l3_cli_ctrl_c_stderr_distinguishes_untouched_medium_from_interrupted_write(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L3 (review 3): CLI stderr distinguishes untouched medium from interrupted write."""
+        import provision as provision_cli
+        from _provision import staging, writer, writer_child
+
+        dummy_batch = tmp_path / "batch.toml"
+        dummy_batch.write_text("", encoding="utf-8")
+
+        # 1. Pre-write Ctrl-C (PreWriteInterruptError) -> rc 130, tells operator medium untouched.
+        def _raise_pre_write(*_a: Any, **_k: Any) -> Any:
+            raise writer_child.PreWriteInterruptError("cancelled at sudo prompt")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer, "write_station", _raise_pre_write)
+            rc_pre = provision_cli.main(["write", str(dummy_batch)])
+        err_pre = capsys.readouterr().err
+        assert rc_pre == 130
+        assert "untouched" in err_pre.lower(), err_pre
+        assert "incomplete" not in err_pre.lower(), err_pre
+
+        # 2. Mid-write Ctrl-C (plain KeyboardInterrupt) -> rc 130, warns medium may be incomplete.
+        def _raise_mid_write(*_a: Any, **_k: Any) -> Any:
+            raise KeyboardInterrupt("operator Ctrl-C after clear")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer, "write_station", _raise_mid_write)
+            rc_mid = provision_cli.main(["write", str(dummy_batch)])
+        err_mid = capsys.readouterr().err
+        assert rc_mid == 130
+        assert err_mid != err_pre, f"stderr identical for pre- and post-clear Ctrl-C: {err_mid!r}"
+        assert "incomplete" in err_mid.lower(), err_mid
+        assert "untouched" not in err_mid.lower(), err_mid
+
+        # 3. Pre-child KeyboardInterrupt inside write_station (e.g. during staging) is surfaced
+        #    as PreWriteInterruptError so provision.py reports the medium untouched.
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("CtrlC Box",))
+        p = _make_sparse_disk(tmp_path / "ctrlc.raw")
+        d = _disk_info_for_sparse(p, serial="CTRLC-1")
+
+        def _ctrl_c_in_stage(*_a: Any, **_k: Any) -> Any:
+            raise KeyboardInterrupt("operator Ctrl-C during staging")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(staging, "stage_station", _ctrl_c_in_stage)
+            with pytest.raises(writer_child.PreWriteInterruptError):
+                writer.write_station(
+                    batch,
+                    device=p,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    facts_reader=lambda: [d],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=self._child_for(d),
+                    _allow_sparse_file_for_tests=True,
+                )
+        p.unlink(missing_ok=True)
