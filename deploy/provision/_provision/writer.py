@@ -267,28 +267,44 @@ def _run_sudo_child_json(
                 out_thread.join()
                 returncode = popen.wait()
             except KeyboardInterrupt as exc:
-                # L5 (R22): a SIGINT reaching only the parent may not stop the root
-                # child (terminate() on sudo raises PermissionError). Wait for the child
-                # to end while draining stderr for CHILD_WRITE_STARTED_MARKER, and never
-                # let PermissionError or TimeoutExpired replace the interrupt.
+                # L5 (R22) & M1: a SIGINT reaching only the parent may not stop the root
+                # child (terminate() on sudo raises PermissionError). Keep draining stderr
+                # until EOF regardless of repeated interrupts so a late
+                # CHILD_WRITE_STARTED_MARKER is never missed and the child pipe never
+                # blocks; wait for child exit, and never let PermissionError or
+                # TimeoutExpired replace the interrupt.
                 if popen.poll() is None:
                     with contextlib.suppress(OSError):
                         popen.terminate()
-                try:
-                    for raw_line in popen.stderr:
-                        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                        if redactor is not None:
-                            line = redactor.redact(line)
-                        if line == CHILD_WRITE_STARTED_MARKER:
-                            saw_write_started = True
-                            continue
-                        if line in internal_markers:
-                            continue
-                        stderr_lines.append(line)
-                        if progress_fn is not None and line:
-                            progress_fn(line)
-                except KeyboardInterrupt:
-                    pass
+                if popen.poll() is None and progress_fn is not None:
+                    progress_fn(
+                        f"Interrupt received; waiting for privileged {label} child to finish..."
+                    )
+                consecutive_kbi = 0
+                while True:
+                    try:
+                        raw_line = next(popen.stderr)
+                        consecutive_kbi = 0
+                    except StopIteration:
+                        break
+                    except KeyboardInterrupt:
+                        consecutive_kbi += 1
+                        if popen.poll() is not None and consecutive_kbi >= 2:
+                            break
+                        if popen.poll() is None and progress_fn is not None:
+                            progress_fn(f"Still waiting for privileged {label} child to finish...")
+                        continue
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if redactor is not None:
+                        line = redactor.redact(line)
+                    if line == CHILD_WRITE_STARTED_MARKER:
+                        saw_write_started = True
+                        continue
+                    if line in internal_markers:
+                        continue
+                    stderr_lines.append(line)
+                    if progress_fn is not None and line:
+                        progress_fn(line)
                 while popen.poll() is None:
                     try:
                         popen.wait()
@@ -296,7 +312,11 @@ def _run_sudo_child_json(
                         continue
                     except OSError:
                         break
-                out_thread.join(timeout=2.0)
+                while out_thread.is_alive():
+                    try:
+                        out_thread.join(timeout=0.5)
+                    except KeyboardInterrupt:
+                        continue
                 if not saw_write_started and popen.poll() is not None:
                     raise PreWriteInterruptError(
                         f"privileged {label} cancelled before modifying medium"
@@ -2067,7 +2087,10 @@ def enrol_station(
             cleanup_ok = False
             try:
                 after_ids = client.list_tokens_for_station(reservation.station_id)
-                if reservation.last_completed_event == "replaced":
+                if (
+                    reservation.last_completed_event == "replaced"
+                    or reservation.last_token_status == "minted"
+                ):
                     stray_ids = [tid for tid in after_ids if tid not in existing_set]
                 else:
                     stray_ids = list(after_ids)
