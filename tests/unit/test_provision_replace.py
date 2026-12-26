@@ -916,3 +916,180 @@ class TestReplaceTargetMediumAndKnownHostsR15R16:
         assert events[-1].medium.gpt_guid == rep.gpt_guid
         old_path.unlink(missing_ok=True)
         new_path.unlink(missing_ok=True)
+
+
+class TestReview1FindingF1FailedReplaceNeverOpensPlainWrite:
+    """F1 (high): after a failed or refused replace, plain write never takes the station over."""
+
+    @pytest.mark.parametrize("fail_point", ["before_clear_table", "after_bootsel"])
+    def test_f1_failed_or_refused_replace_never_lets_plain_write_take_station_over(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        fail_point: str,
+    ) -> None:
+        """F1: auto-pick write picks the next unwritten station; explicit write & enrol refuse."""
+        import provision as prov_cli
+        from _provision import disks, ledger, writer
+
+        tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _old_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Rep One", "Next Two"),
+            station_name="Rep One",
+            serial="FIELD-1",
+            disk_name="field1.raw",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+        )
+        old_token_id = w_res.token_id
+        assert old_token_id is not None
+
+        # 1. Start a replace of Rep One that fails either as a pre-write refusal or mid-write.
+        bad_path = _make_sparse_disk(tmp_path / f"bad_{fail_point}.raw")
+        bad_disk = _disk_info_for_sparse(bad_path, serial="BAD-REP-1")
+
+        def _fail_hook(point: str) -> None:
+            if point == fail_point:
+                if fail_point == "before_clear_table":
+                    raise disks.DiskRefusalError(disks.RULE_PRE_WRITE, "busy reader before clear")
+                raise RuntimeError("power cut during bootsel")
+
+        expected_exc = (
+            disks.DiskRefusalError if fail_point == "before_clear_table" else RuntimeError
+        )
+        with pytest.raises(expected_exc):
+            writer.replace_station(
+                batch,
+                station_name="Rep One",
+                device=bad_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [bad_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(bad_disk, _step_hook=_fail_hook),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        evs_after_fail = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert [e.event for e in evs_after_fail if e.name == "Rep One"] == [
+            "started",
+            "written",
+            "started",
+        ]
+        # Field medium's token MUST still be live after failed replace.
+        toks = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks] == [old_token_id]
+
+        # 2. Plain `write` (auto-pick) MUST pick "Next Two", NOT "Rep One", keeping Rep One's
+        #    field token live throughout the write!
+        next_path = _make_sparse_disk(tmp_path / f"next_{fail_point}.raw")
+        next_disk = _disk_info_for_sparse(next_path, serial="NEXT-2")
+        rep_one_live_mid_write: list[bool] = []
+
+        def _spy_mid_write(point: str) -> None:
+            if point == "after_bootsel":
+                live_ids = {
+                    t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                }
+                rep_one_live_mid_write.append(old_token_id in live_ids)
+
+        next_res = writer.write_station(
+            batch,
+            device=next_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [next_disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(next_disk, _step_hook=_spy_mid_write),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert next_res.station_name == "Next Two"
+        assert rep_one_live_mid_write == [True]
+        live_ids_after = {
+            t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        }
+        assert old_token_id in live_ids_after
+
+        # 3. Explicit `write --station "Rep One"` MUST be refused as already written (not resumed).
+        with pytest.raises(ledger.LedgerError, match=r"already written"):
+            writer.write_station(
+                batch,
+                station_name="Rep One",
+                device=bad_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [bad_disk],
+                confirm_fn=lambda _p: pytest.fail("must not prompt for already-written station"),
+                child_runner=_write_child_for(bad_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # 4. `enrol --station "Rep One"` in this state MUST name `replace`, not `write`.
+        with pytest.raises(ledger.LedgerError) as enrol_exc:
+            writer.enrol_station(
+                batch,
+                station_name="Rep One",
+                device=old_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [_old_disk],
+                confirm_fn=lambda _p: pytest.fail("must not prompt for unfinished replacement"),
+                _allow_sparse_file_for_tests=True,
+            )
+        enrol_msg = str(enrol_exc.value).lower()
+        assert "replace" in enrol_msg, enrol_msg
+        assert "retry 'write'" not in enrol_msg, enrol_msg
+
+        # 5. `provision.py check` succeeds in this state.
+        rc_check = prov_cli.main(
+            [
+                "check",
+                str(batch),
+                "--keyring",
+                str(built.keyring_path),
+                "--cache-dir",
+                str(cache),
+            ]
+        )
+        assert rc_check == 0
+
+        # 6. Resuming with `replace --station "Rep One"` succeeds cleanly.
+        good_path = _make_sparse_disk(tmp_path / f"good_{fail_point}.raw")
+        good_disk = _disk_info_for_sparse(good_path, serial="GOOD-REP-2")
+        rep_res = writer.replace_station(
+            batch,
+            station_name="Rep One",
+            device=good_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [good_disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(good_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep_res.station_id == w_res.station_id
+        assert rep_res.previous_medium is not None
+        assert rep_res.previous_medium["serial"] == "FIELD-1"
+        assert len(rep_res.known_hosts_lines) == 3
+        rep_events = [
+            e
+            for e in ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+            if e.name == "Rep One"
+        ]
+        assert rep_events[-1].event == "replaced"
+
+        for p in (old_path, bad_path, next_path, good_path):
+            p.unlink(missing_ok=True)
