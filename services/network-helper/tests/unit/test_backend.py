@@ -49,7 +49,7 @@ class TestTrialStateStoreAndStartupRecovery:
         assert service.last_trial.finished_at == now
 
         # Re-reading from disk sees the persisted rolled_back outcome
-        persisted = store.load_raw()
+        persisted = store.load()
         assert persisted is not None
         assert persisted.outcome == "rolled_back"
         assert persisted.reason == "timeout"
@@ -57,7 +57,7 @@ class TestTrialStateStoreAndStartupRecovery:
     def test_state_store_handles_absent_and_corrupt_file(self, tmp_path: Path) -> None:
         state_path = tmp_path / "last_trial.json"
         store = TrialStateStore(state_path)
-        assert store.load_raw() is None
+        assert store.load() is None
 
         state_path.write_text("{not-json", encoding="utf-8")
-        assert store.load_raw() is None
+        assert store.load() is None

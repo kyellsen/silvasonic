@@ -41,6 +41,7 @@ NM_OBJECT_PATH: Final = "/org/freedesktop/NetworkManager"
 NM_SETTINGS_PATH: Final = "/org/freedesktop/NetworkManager/Settings"
 
 NM_IFACE: Final = "org.freedesktop.NetworkManager"
+NM_CHECKPOINT_IFACE: Final = "org.freedesktop.NetworkManager.Checkpoint"
 NM_SETTINGS_IFACE: Final = "org.freedesktop.NetworkManager.Settings"
 NM_CONNECTION_IFACE: Final = "org.freedesktop.NetworkManager.Settings.Connection"
 NM_DEVICE_IFACE: Final = "org.freedesktop.NetworkManager.Device"
@@ -54,15 +55,19 @@ NM_IP4_CONFIG_IFACE: Final = "org.freedesktop.NetworkManager.IP4Config"
 NM_DEVICE_TYPE_ETHERNET: Final = 1
 NM_DEVICE_TYPE_WIFI: Final = 2
 
+NM_ACTIVE_CONNECTION_STATE_ACTIVATED: Final = 2
+
 NM_DEVICE_STATE_ACTIVATED: Final = 100
 NM_DEVICE_STATE_FAILED: Final = 120
 NM_DEVICE_STATE_DISCONNECTED: Final = 30
 
+NM_DEVICE_STATE_REASON_IP_CONFIG_UNAVAILABLE: Final = 5
 NM_DEVICE_STATE_REASON_NO_SECRETS: Final = 7
 NM_DEVICE_STATE_REASON_SUPPLICANT_DISCONNECT: Final = 8
+NM_DEVICE_STATE_REASON_DHCP_START_FAILED: Final = 15
+NM_DEVICE_STATE_REASON_DHCP_ERROR: Final = 16
+NM_DEVICE_STATE_REASON_DHCP_FAILED: Final = 17
 NM_DEVICE_STATE_REASON_SSID_NOT_FOUND: Final = 53
-NM_DEVICE_STATE_REASON_IP_CONFIG_UNAVAILABLE: Final = 5
-NM_DEVICE_STATE_REASON_DHCP_FAILED: Final = 16
 
 NM_CHECKPOINT_CREATE_FLAG_NONE: Final = 0x00
 NM_CHECKPOINT_CREATE_FLAG_DELETE_NEW_CONNECTIONS: Final = 0x02
@@ -286,6 +291,8 @@ def map_failure_reason(nm_reason: int) -> str:
         return "not_in_reach"
     if nm_reason in (
         NM_DEVICE_STATE_REASON_IP_CONFIG_UNAVAILABLE,
+        NM_DEVICE_STATE_REASON_DHCP_START_FAILED,
+        NM_DEVICE_STATE_REASON_DHCP_ERROR,
         NM_DEVICE_STATE_REASON_DHCP_FAILED,
     ):
         return "no_address"
@@ -628,7 +635,7 @@ class DBusNetworkManagerBackend:
         raise ProfileNotFoundError()
 
     async def _active_wifi_uuid(self) -> str | None:
-        """Return the UUID of the currently active Wi-Fi client connection, if any."""
+        """Return the UUID of the currently activated Wi-Fi client connection, if any."""
         active_paths: list[str] = await self._dbus.get_property(
             NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "ActiveConnections"
         )
@@ -636,10 +643,14 @@ class DBusNetworkManagerBackend:
             props = await self._dbus.get_all_properties(
                 NM_BUS_NAME, active_path, NM_ACTIVE_CONN_IFACE
             )
-            if props.get("Type") == "802-11-wireless":
-                conn_uuid = props.get("Uuid")
-                if isinstance(conn_uuid, str) and conn_uuid:
-                    return conn_uuid
+            if props.get("Type") != "802-11-wireless":
+                continue
+            state = props.get("State", NM_ACTIVE_CONNECTION_STATE_ACTIVATED)
+            if int(state) != NM_ACTIVE_CONNECTION_STATE_ACTIVATED:
+                continue
+            conn_uuid = props.get("Uuid")
+            if isinstance(conn_uuid, str) and conn_uuid:
+                return conn_uuid
         return None
 
     async def get_radio_state(self) -> RadioState:
@@ -664,6 +675,9 @@ class DBusNetworkManagerBackend:
             props = await self._dbus.get_all_properties(
                 NM_BUS_NAME, active_path, NM_ACTIVE_CONN_IFACE
             )
+            conn_state = int(props.get("State", NM_ACTIVE_CONNECTION_STATE_ACTIVATED))
+            if conn_state != NM_ACTIVE_CONNECTION_STATE_ACTIVATED:
+                continue
             conn_type = str(props.get("Type", ""))
             is_default = bool(props.get("Default", False))
             conn_uuid = str(props.get("Uuid", ""))
@@ -1010,7 +1024,10 @@ class DBusNetworkManagerBackend:
             raise BackendInternalError("Could not roll back NetworkManager checkpoint") from exc
 
     async def list_active_checkpoints(self) -> list[str]:
-        """Read ``Checkpoints`` from NetworkManager (empty list when none active)."""
+        """Return active NetworkManager checkpoints that include the Wi-Fi device."""
+        wifi_dev = await self._find_wifi_device()
+        if wifi_dev is None:
+            return []
         try:
             raw = await self._dbus.get_property(
                 NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "Checkpoints"
@@ -1019,7 +1036,36 @@ class DBusNetworkManagerBackend:
             raise
         except Exception as exc:
             raise NetworkManagerUnavailableError() from exc
-        return [str(path) for path in raw] if isinstance(raw, Sequence) else []
+        if not isinstance(raw, Sequence):
+            return []
+        wifi_checkpoints: list[str] = []
+        for path in raw:
+            cp_path = str(path)
+            try:
+                devices = await self._dbus.get_property(
+                    NM_BUS_NAME, cp_path, NM_CHECKPOINT_IFACE, "Devices"
+                )
+            except NetworkManagerUnavailableError:
+                raise
+            except Exception:
+                continue
+            if isinstance(devices, Sequence) and wifi_dev in [str(d) for d in devices]:
+                wifi_checkpoints.append(cp_path)
+        return wifi_checkpoints
+
+    async def is_wifi_profile_connected(self, network_id: str) -> bool:
+        """Return True iff Wi-Fi is ``ACTIVATED`` on ``network_id`` with an IPv4 address."""
+        wifi_dev = await self._find_wifi_device()
+        if wifi_dev is None:
+            return False
+        props = await self._dbus.get_all_properties(NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE)
+        if int(props.get("State", 0)) != NM_DEVICE_STATE_ACTIVATED:
+            return False
+        active_uuid = await self._active_wifi_uuid()
+        if active_uuid != network_id:
+            return False
+        ip4_path = str(props.get("Ip4Config", "/"))
+        return await self._read_ipv4(ip4_path) is not None
 
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Activate a Wi-Fi client profile on the Wi-Fi device.

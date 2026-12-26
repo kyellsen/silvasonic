@@ -50,10 +50,22 @@ class UnknownAllowedUserError(HelperConfigError):
         )
 
 
-def _parse_id_set(raw: str | None) -> frozenset[int] | None:
+def _parse_id_set(raw: str | None, *, env_name: str = "ID list") -> frozenset[int] | None:
     if raw is None or not raw.strip():
         return None
-    return frozenset(int(part.strip()) for part in raw.split(",") if part.strip())
+    parsed: set[int] = set()
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        try:
+            val = int(cleaned)
+        except ValueError as exc:
+            raise HelperConfigError(f"Invalid integer in {env_name}: {cleaned!r}") from exc
+        if val < 0:
+            raise HelperConfigError(f"Negative ID not allowed in {env_name}: {val}")
+        parsed.add(val)
+    return frozenset(parsed)
 
 
 def _parse_user_names(raw: str | None) -> tuple[str, ...]:
@@ -96,14 +108,29 @@ class HelperConfig:
             os.environ.get("SILVASONIC_NETWORK_HELPER_SOCKET", str(network.DEFAULT_SOCKET))
         )
         mode_raw = os.environ.get("SILVASONIC_NETWORK_HELPER_SOCKET_MODE", "0660")
-        socket_mode = int(mode_raw, 8)
+        try:
+            socket_mode = int(mode_raw, 8)
+        except ValueError as exc:
+            raise HelperConfigError(
+                f"Invalid octal mode in SILVASONIC_NETWORK_HELPER_SOCKET_MODE: {mode_raw!r}"
+            ) from exc
+        if not (0 <= socket_mode <= 0o777):
+            raise HelperConfigError(
+                f"Out-of-range octal mode in SILVASONIC_NETWORK_HELPER_SOCKET_MODE: {mode_raw!r}"
+            )
         socket_group = os.environ.get("SILVASONIC_NETWORK_HELPER_SOCKET_GROUP") or None
-        allowed_uids = _parse_id_set(os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS"))
+        allowed_uids = _parse_id_set(
+            os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS"),
+            env_name="SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS",
+        )
         allowed_users = _parse_user_names(os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS"))
         if allowed_users:
             user_uids = resolve_allowed_users(allowed_users)
             allowed_uids = (allowed_uids or frozenset()) | user_uids
-        allowed_gids = _parse_id_set(os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS"))
+        allowed_gids = _parse_id_set(
+            os.environ.get("SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS"),
+            env_name="SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS",
+        )
         default_state = network_helper_dir() / "last_trial.json"
         state_path = Path(
             os.environ.get("SILVASONIC_NETWORK_HELPER_STATE_PATH", str(default_state))
@@ -111,6 +138,16 @@ class HelperConfig:
         timeout_raw = os.environ.get(
             "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S", str(DEFAULT_TRIAL_TIMEOUT_S)
         )
+        try:
+            trial_timeout_s = int(timeout_raw)
+        except ValueError as exc:
+            raise HelperConfigError(
+                f"Invalid integer in SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S: {timeout_raw!r}"
+            ) from exc
+        if trial_timeout_s < 1:
+            raise HelperConfigError(
+                f"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S must be >= 1, got {trial_timeout_s}"
+            )
         return cls(
             socket_path=socket_path,
             socket_mode=socket_mode,
@@ -118,7 +155,7 @@ class HelperConfig:
             allowed_uids=allowed_uids,
             allowed_gids=allowed_gids,
             state_path=state_path,
-            trial_timeout_s=int(timeout_raw),
+            trial_timeout_s=trial_timeout_s,
         )
 
 

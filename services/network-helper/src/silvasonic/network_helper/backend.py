@@ -175,7 +175,11 @@ class NetworkManagerBackend(Protocol):
         ...
 
     async def list_active_checkpoints(self) -> list[str]:
-        """Return the D-Bus object paths of currently active NetworkManager checkpoints."""
+        """Return D-Bus object paths of active checkpoints covering the Wi-Fi device."""
+        ...
+
+    async def is_wifi_profile_connected(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is fully activated on Wi-Fi with an IPv4 address."""
         ...
 
     async def activate_wifi_profile(self, network_id: str) -> None:
@@ -519,9 +523,18 @@ class InMemoryNetworkManagerBackend:
                     del self.profiles[pid]
 
     async def list_active_checkpoints(self) -> list[str]:
-        """Return currently active checkpoint IDs."""
+        """Return currently active Wi-Fi checkpoint IDs."""
         self._require_available()
         return list(self._active_checkpoints.keys())
+
+    async def is_wifi_profile_connected(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is activated on Wi-Fi."""
+        self._require_available()
+        return (
+            self.wifi_enabled
+            and self.active_wifi_id == network_id
+            and self.wifi_connected_at is not None
+        )
 
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Begin activating ``network_id``."""

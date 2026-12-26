@@ -46,7 +46,7 @@ class TrialStateStore:
         """Initialize the store; ``path=None`` disables disk persistence."""
         self.path = path
 
-    def load_raw(self) -> network.WifiTrial | None:
+    def load(self) -> network.WifiTrial | None:
         """Load the persisted trial record as stored on disk, or ``None`` if absent/corrupt."""
         if self.path is None or not self.path.exists():
             return None
@@ -55,26 +55,6 @@ class TrialStateStore:
         except (OSError, ValidationError) as exc:
             log.warning("network_helper.state_load_failed", error=type(exc).__name__)
             return None
-
-    def load(self, *, now: datetime | None = None) -> network.WifiTrial | None:
-        """Load the persisted trial outcome, converting a stale ``running`` trial offline.
-
-        For live daemon startups, :meth:`NetworkHelperService.reconcile_startup_trial`
-        uses :meth:`load_raw` and checks NetworkManager's active checkpoints first
-        so a quick restart does not break the write lock while a checkpoint lives.
-        """
-        trial = self.load_raw()
-        if trial is not None and trial.outcome == "running":
-            finished = now if now is not None else datetime.now(UTC)
-            trial = trial.model_copy(
-                update={
-                    "outcome": "rolled_back",
-                    "reason": "timeout",
-                    "finished_at": finished,
-                }
-            )
-            self.save(trial)
-        return trial
 
     def save(self, trial: network.WifiTrial) -> None:
         """Persist ``trial`` atomically with mode ``0600`` (best-effort on OS errors)."""
@@ -121,7 +101,7 @@ class NetworkHelperService:
             clock if clock is not None else lambda: datetime.now(UTC)
         )
         self._state_store = TrialStateStore(state_path)
-        self._last_trial: network.WifiTrial | None = self._state_store.load_raw()
+        self._last_trial: network.WifiTrial | None = self._state_store.load()
         self._trial_task: asyncio.Task[None] | None = None
         self._write_lock = asyncio.Lock()
 
@@ -200,10 +180,7 @@ class NetworkHelperService:
     ) -> None:
         connected = False
         try:
-            state = await self.backend.get_radio_state()
-            connected = (
-                state.wifi.link is not None and state.wifi.link.network_id == trial.network_id
-            )
+            connected = await self.backend.is_wifi_profile_connected(trial.network_id)
         except Exception:
             connected = False
 
@@ -258,11 +235,7 @@ class NetworkHelperService:
                         await self._finish_recovered_trial(trial)
                         return
                     try:
-                        state = await self.backend.get_radio_state()
-                        if (
-                            state.wifi.link is not None
-                            and state.wifi.link.network_id == trial.network_id
-                        ):
+                        if await self.backend.is_wifi_profile_connected(trial.network_id):
                             await self._finish_recovered_trial(
                                 trial, active_checkpoints=checkpoints
                             )
