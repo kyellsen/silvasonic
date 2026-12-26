@@ -253,6 +253,7 @@ class StandinState:
     ethernet_gateway: str = "192.0.2.1"
 
     active_wifi_uuid: str | None = None
+    active_ap_uuid: str | None = None
     wifi_state: int = NM_DEVICE_STATE_DISCONNECTED
     wifi_state_reason: tuple[int, int] = (NM_DEVICE_STATE_DISCONNECTED, 0)
     wifi_ipv4: str | None = None
@@ -391,6 +392,7 @@ class NetworkManagerStandin:
     WIFI_IP4_PATH: Final = "/org/freedesktop/NetworkManager/IP4Config/2"
     ETH_ACTIVE_PATH: Final = "/org/freedesktop/NetworkManager/ActiveConnection/1"
     WIFI_ACTIVE_PATH: Final = "/org/freedesktop/NetworkManager/ActiveConnection/2"
+    AP_ACTIVE_PATH: Final = "/org/freedesktop/NetworkManager/ActiveConnection/3"
 
     def __init__(self, bus_address: str, state: StandinState | None = None) -> None:
         self.bus_address = bus_address
@@ -591,6 +593,12 @@ class NetworkManagerStandin:
             and self.find_profile_by_uuid(self.state.active_wifi_uuid) is not None
         ):
             paths.append(self.WIFI_ACTIVE_PATH)
+        if (
+            self.state.wireless_enabled
+            and self.state.active_ap_uuid is not None
+            and self.find_profile_by_uuid(self.state.active_ap_uuid) is not None
+        ):
+            paths.append(self.AP_ACTIVE_PATH)
         return paths
 
     def _export_root_objects(self) -> None:
@@ -950,6 +958,8 @@ class NetworkManagerStandin:
             def default(self) -> Any:
                 if self._kind == "eth":
                     return st.ethernet_up
+                if self._kind == "ap":
+                    return False
                 return (not st.ethernet_up) and st.active_wifi_uuid is not None
 
             @_dbus_prop(dbus_service, name="Uuid", sig="s", access=prop_access.READ)
@@ -959,13 +969,16 @@ class NetworkManagerStandin:
                         if rec.settings["connection"]["type"].value == "802-3-ethernet":
                             return rec.uuid
                     return "eth0-uuid"
+                if self._kind == "ap":
+                    return st.active_ap_uuid or ""
                 return st.active_wifi_uuid or ""
 
             @_dbus_prop(dbus_service, name="Id", sig="s", access=prop_access.READ)
             def conn_id(self) -> Any:
                 if self._kind == "eth":
                     return "eth0"
-                rec = standin.find_profile_by_uuid(st.active_wifi_uuid or "")
+                target_uuid = st.active_ap_uuid if self._kind == "ap" else st.active_wifi_uuid
+                rec = standin.find_profile_by_uuid(target_uuid or "")
                 if rec is not None:
                     return str(rec.settings["connection"]["id"].value)
                 return ""
@@ -977,7 +990,8 @@ class NetworkManagerStandin:
                         if rec.settings["connection"]["type"].value == "802-3-ethernet":
                             return rec.path
                     return "/"
-                rec = standin.find_profile_by_uuid(st.active_wifi_uuid or "")
+                target_uuid = st.active_ap_uuid if self._kind == "ap" else st.active_wifi_uuid
+                rec = standin.find_profile_by_uuid(target_uuid or "")
                 return rec.path if rec is not None else "/"
 
             @_dbus_prop(dbus_service, name="Devices", sig="ao", access=prop_access.READ)
@@ -990,6 +1004,8 @@ class NetworkManagerStandin:
             def ip4_config(self) -> Any:
                 if self._kind == "eth":
                     return standin.ETH_IP4_PATH if st.ethernet_up else "/"
+                if self._kind == "ap":
+                    return "/"
                 return standin.WIFI_IP4_PATH if st.wifi_ipv4 is not None else "/"
 
             @_dbus_prop(dbus_service, name="State", sig="u", access=prop_access.READ)
@@ -1024,6 +1040,7 @@ class NetworkManagerStandin:
         self._export(self.WIFI_DEV_PATH, self._wifi_wireless_iface)
         self._export(self.ETH_ACTIVE_PATH, ActiveConnIface(kind="eth"))
         self._export(self.WIFI_ACTIVE_PATH, ActiveConnIface(kind="wifi"))
+        self._export(self.AP_ACTIVE_PATH, ActiveConnIface(kind="ap"))
         self._export(self.ETH_IP4_PATH, Ip4ConfigIface(kind="eth"))
         self._export(self.WIFI_IP4_PATH, Ip4ConfigIface(kind="wifi"))
 

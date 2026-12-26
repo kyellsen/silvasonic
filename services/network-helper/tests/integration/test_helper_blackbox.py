@@ -115,11 +115,7 @@ class TestBlackboxBoundary:
 
     def test_blackbox_suite_imports_nothing_from_network_helper(self) -> None:
         integration_dir = Path(__file__).resolve().parent
-        checked = [
-            path
-            for path in sorted(integration_dir.glob("*.py"))
-            if path.name != "test_network_helper_e2e.py"
-        ]
+        checked = sorted(integration_dir.glob("*.py"))
         assert len(checked) >= 4
         violations: list[str] = []
         for path in checked:
@@ -930,6 +926,7 @@ class TestOperationsAndSafetyThroughProcess:
             },
         )
         await helper.start()
+        client = NetworkHelper(helper.socket_path, timeout_s=2.0)
         try:
             raw_reply = await helper.send_raw(
                 json.dumps({"v": 1, "id": str(uuid.uuid4()), "op": "status", "args": {}}).encode(
@@ -938,6 +935,11 @@ class TestOperationsAndSafetyThroughProcess:
                 + b"\n"
             )
             assert raw_reply == b""
+
+            # Station API client maps SO_PEERCRED rejection cleanly to 503 network_unavailable
+            with pytest.raises(ApiError) as caught:
+                await client.status()
+            assert (caught.value.status, caught.value.code) == (503, "network_unavailable")
         finally:
             result = await helper.stop()
             assert result.returncode == 0
@@ -1110,3 +1112,30 @@ class TestOperationsAndSafetyThroughProcess:
             for secret in (canary, canary2, canary_bad):
                 assert secret not in result.stdout
                 assert secret not in result.stderr
+
+    async def test_active_setup_ap_reports_access_point_open_without_wifi_link(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        standin.seed_non_wifi_profile(
+            profile_uuid="setup-ap-uuid",
+            connection_type="802-11-wireless",
+            mode="ap",
+            ssid="Silvasonic-0001",
+        )
+        standin.state.active_ap_uuid = "setup-ap-uuid"
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            st = await helper.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["uplink"] is None
+            assert st["result"]["wifi"]["enabled"] is True
+            assert st["result"]["wifi"]["access_point_open"] is True
+            assert st["result"]["wifi"]["link"] is None
+            assert st["result"]["last_trial"] is None
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
