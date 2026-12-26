@@ -3470,3 +3470,433 @@ ledger.release_station_reservation(lp, "Busy Station")
             assert tc.get(f"/api/v1/stations/{sids['Healthy Second']}").json()["lifecycle"] == (
                 "delivered"
             )
+
+
+class TestReview3FindingsL1ToL6:
+    """Red-first regression tests for Review 3 low findings L1, L2, L3, L5, and L6."""
+
+    def test_r3_l1_dirty_server_code_is_sanitized_in_deliver_and_retire_via_cli(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L1 (R15): control characters in server problem `code` never reach stdout/stderr."""
+        import provision as provision_cli
+        from _provision import fleet_client, ledger
+
+        t0 = dt.datetime(2027, 8, 1, 10, 0, 0, tzinfo=dt.UTC)
+        dirty_code = "\x1b[2J\x1b]0;pwn\x07denied"
+
+        def _dirty_403(
+            _m: str, _u: str, _h: Mapping[str, str], _b: bytes | None, _t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            return (
+                403,
+                {"content-type": "application/problem+json"},
+                json.dumps({"code": dirty_code, "detail": "forbidden"}).encode("utf-8"),
+            )
+
+        monkeypatch.setattr(fleet_client, "_stdlib_http_transport", _dirty_403)
+
+        for cmd in ("status", "deliver", "retire"):
+            sub = tmp_path / cmd
+            sub.mkdir()
+            batch = _write_batch_toml(sub / "l1.toml", station_names=("Target",))
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=ledger.generate_uuid7(),
+                name="Target",
+                host="silvasonic-target",
+                timestamp=_iso(t0),
+                token_id=str(uuid.uuid4()),
+                token_prefix="sft_abcd",
+                token_status="minted",
+            )
+            argv = [cmd, str(batch), "--fleet-admin-url", ADMIN_URL]
+            if cmd == "retire":
+                argv.extend(["--station", "Target"])
+            capsys.readouterr()
+            provision_cli.main(argv)
+            captured = capsys.readouterr()
+            combined = captured.out + captured.err
+            assert "\x1b" not in combined, f"{cmd} leaked ESC in {combined!r}"
+            assert "\x07" not in combined, f"{cmd} leaked BEL in {combined!r}"
+            assert "denied" in combined, f"{cmd} missing sanitized code text in {combined!r}"
+
+    def test_r3_l2_status_reads_claims_before_ledger_and_rereads_unclaimed_started(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L2 (R4): concurrent write finishing or starting during status never shows interrupted."""
+        import os
+
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 8, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            # Case A (exact probe): writer finishes (appends `written` and clears claim) when
+            # `read_claims_readonly` is called -> status MUST NOT show `interrupted_write`.
+            sub_a = tmp_path / "case_a"
+            sub_a.mkdir()
+            batch_a = _write_batch_toml(sub_a / "l2a.toml", station_names=("Finishing",))
+            lp_a = ledger.ledger_path_for_batch(batch_a)
+            sid_a = ledger.generate_uuid7()
+            tid_a, pref_a, _sec_a = _register_and_mint(tc, sid_a, name="Finishing")
+            _append_ledger_event(
+                batch_a,
+                event="started",
+                station_id=sid_a,
+                name="Finishing",
+                host="silvasonic-finishing",
+                timestamp=_iso(t0),
+                token_id=tid_a,
+                token_prefix=pref_a,
+                token_status="minted",
+            )
+            ledger._write_active_claims_unlocked(
+                lp_a,
+                {
+                    "Finishing": {
+                        "pid": os.getppid(),
+                        "starttime": ledger._proc_starttime(os.getppid()),
+                        "station_id": sid_a,
+                    }
+                },
+            )
+            orig_claims = ledger.read_claims_readonly
+            fired_a = [False]
+
+            def _finish_on_claims_read(q: Path) -> dict[str, dict[str, Any]]:
+                if q == lp_a and not fired_a[0]:
+                    fired_a[0] = True
+                    _append_ledger_event(
+                        batch_a,
+                        event="written",
+                        station_id=sid_a,
+                        name="Finishing",
+                        host="silvasonic-finishing",
+                        timestamp=_iso(t0),
+                        token_id=tid_a,
+                        token_prefix=pref_a,
+                        token_status="minted",
+                    )
+                return orig_claims(q)
+
+            monkeypatch.setattr(ledger, "read_claims_readonly", _finish_on_claims_read)
+            rep_a = lifecycle.inspect_batch_status(
+                batch_a, fleet_admin_url=ADMIN_URL, fleet_transport=_asgi_transport(tc), now=t0
+            )
+            monkeypatch.setattr(ledger, "read_claims_readonly", orig_claims)
+            row_a = rep_a.stations[0]
+            assert row_a.ledger_state == "written", row_a
+            assert "interrupted" not in (row_a.action or "").lower(), row_a.action
+
+            # Case B (reverse race): writer starts between first claims read (empty) and first
+            # ledger read (`started` visible, claim now live) -> re-read sees live claim!
+            sub_b = tmp_path / "case_b"
+            sub_b.mkdir()
+            batch_b = _write_batch_toml(sub_b / "l2b.toml", station_names=("Just Started",))
+            lp_b = ledger.ledger_path_for_batch(batch_b)
+            sid_b = ledger.generate_uuid7()
+            orig_read_lenient = ledger.read_ledger_lenient_tail
+            fired_b = [False]
+
+            def _start_on_ledger_read(q: Path) -> tuple[list[Any], str | None]:
+                if q == lp_b and not fired_b[0]:
+                    fired_b[0] = True
+                    _append_ledger_event(
+                        batch_b,
+                        event="started",
+                        station_id=sid_b,
+                        name="Just Started",
+                        host="silvasonic-just-started",
+                        timestamp=_iso(t0),
+                        token_status="pending",
+                    )
+                    ledger._write_active_claims_unlocked(
+                        lp_b,
+                        {
+                            "Just Started": {
+                                "pid": os.getppid(),
+                                "starttime": ledger._proc_starttime(os.getppid()),
+                                "station_id": sid_b,
+                            }
+                        },
+                    )
+                return orig_read_lenient(q)
+
+            monkeypatch.setattr(ledger, "read_ledger_lenient_tail", _start_on_ledger_read)
+            rep_b = lifecycle.inspect_batch_status(
+                batch_b, fleet_admin_url=ADMIN_URL, fleet_transport=_asgi_transport(tc), now=t0
+            )
+            monkeypatch.setattr(ledger, "read_ledger_lenient_tail", orig_read_lenient)
+            row_b = rep_b.stations[0]
+            assert row_b.ledger_state == "in_progress", row_b
+            assert "interrupted" not in (row_b.action or "").lower(), row_b.action
+
+    def test_r3_l3_silent_reporting_station_needs_attention_and_delivered_is_not_silent(
+        self, tmp_path: Path
+    ) -> None:
+        """L3 (R5): silent reporting station -> exit 3, unknown records, action; delivered not."""
+        import asyncio
+
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 8, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(
+                tmp_path / "l3.toml",
+                station_names=("Silent Field", "Delivered Waiting"),
+            )
+            csrf = {"X-Silvasonic-Csrf": "1"}
+
+            # 1. Silent Field: written -> delivered -> reports -> becomes `reporting` -> 30d silent.
+            sid_s = ledger.generate_uuid7()
+            tid_s, pref_s, sec_s = _register_and_mint(tc, sid_s, name="Silent Field")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_s,
+                name="Silent Field",
+                host="silvasonic-silent-field",
+                timestamp=_iso(t0 - dt.timedelta(hours=2)),
+                token_id=tid_s,
+                token_prefix=pref_s,
+                token_status="minted",
+            )
+            _append_ledger_event(
+                batch,
+                event="delivered",
+                station_id=sid_s,
+                name="Silent Field",
+                host="silvasonic-silent-field",
+                timestamp=_iso(t0 - dt.timedelta(hours=1)),
+                token_id=tid_s,
+                token_prefix=pref_s,
+                token_status="minted",
+            )
+            assert (
+                tc.patch(
+                    f"/api/v1/stations/{sid_s}", json={"lifecycle": "delivered"}, headers=csrf
+                ).status_code
+                == 200
+            )
+            assert (
+                _submit_report(
+                    tc, sec_s, _make_report(sid_s, station_name="Silent Field", sent_at=t0)
+                )
+                == 204
+            )
+
+            # 2. Delivered Waiting: written -> delivered -> never reported from field yet.
+            sid_d = ledger.generate_uuid7()
+            tid_d, pref_d, _sec_d = _register_and_mint(tc, sid_d, name="Delivered Waiting")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_d,
+                name="Delivered Waiting",
+                host="silvasonic-delivered-waiting",
+                timestamp=_iso(t0 - dt.timedelta(hours=2)),
+                token_id=tid_d,
+                token_prefix=pref_d,
+                token_status="minted",
+            )
+            _append_ledger_event(
+                batch,
+                event="delivered",
+                station_id=sid_d,
+                name="Delivered Waiting",
+                host="silvasonic-delivered-waiting",
+                timestamp=_iso(t0 - dt.timedelta(hours=1)),
+                token_id=tid_d,
+                token_prefix=pref_d,
+                token_status="minted",
+            )
+            assert (
+                tc.patch(
+                    f"/api/v1/stations/{sid_d}", json={"lifecycle": "delivered"}, headers=csrf
+                ).status_code
+                == 200
+            )
+
+            # Advance 30 days and let the real fleet server mark Silent Field as silent!
+            clock.advance(days=30)
+            asyncio.run(app.state.watch.judge_once())
+
+            s_doc = tc.get(f"/api/v1/stations/{sid_s}").json()
+            assert s_doc["lifecycle"] == "reporting" and s_doc["state"] == "silent"
+
+            report = lifecycle.inspect_batch_status(
+                batch, fleet_admin_url=ADMIN_URL, fleet_transport=_asgi_transport(tc), now=clock.now
+            )
+            by_name = {r.name: r for r in report.stations}
+            row_s = by_name["Silent Field"]
+            row_d = by_name["Delivered Waiting"]
+
+            assert report.exit_code == lifecycle.EXIT_ATTENTION
+            assert row_s.recording is None
+            assert row_s.needs_attention is True
+            act_s = (row_s.action or "").lower()
+            assert "silent" in act_s, act_s
+            assert _iso(t0).lower() in act_s, act_s
+            assert "power" in act_s and "network" in act_s and "microphone" in act_s, act_s
+
+            table = lifecycle.format_status_report(report)
+            silent_line = next(ln for ln in table.splitlines() if ln.startswith("Silent Field"))
+            assert "unknown" in silent_line and "yes" not in silent_line, silent_line
+
+            # Delivered station that has not reported from field yet is NOT called silent!
+            assert "silent" not in (row_d.action or "").lower(), row_d.action
+
+    def test_r3_l5_deliver_unseen_refuses_reported_not_recording_and_names_way(
+        self, tmp_path: Path
+    ) -> None:
+        """L5 (R7): --station X --unseen refuses a station that reported 0/1 and names the fix."""
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 8, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "l5.toml", station_names=("No Mic",))
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="No Mic")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="No Mic",
+                host="silvasonic-no-mic",
+                timestamp=_iso(t0 - dt.timedelta(hours=1)),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec,
+                    _make_report(
+                        sid,
+                        station_name="No Mic",
+                        sent_at=t0 - dt.timedelta(minutes=30),
+                        recording_count=0,
+                        expected_count=1,
+                    ),
+                )
+                == 204
+            )
+            res = lifecycle.deliver_batch(
+                batch,
+                station_name="No Mic",
+                unseen=True,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                confirm_fn=lambda _p: pytest.fail("must not deliver reported 0/1 with --unseen"),
+                now=t0,
+            )
+            assert res.exit_code == lifecycle.EXIT_ATTENTION
+            assert res.outcomes[0].status == "stayed_behind"
+            reason = (res.outcomes[0].reason or "").lower()
+            assert "--unseen" in reason and "never reported" in reason, reason
+            assert "microphone" in reason and "next report" in reason, reason
+            assert tc.get(f"/api/v1/stations/{sid}").json()["lifecycle"] == "prepared"
+
+    def test_r3_l6_delivering_second_time_preserves_refused_replace_marks(
+        self, tmp_path: Path
+    ) -> None:
+        """L6: delivering again releases the claim while keeping refused-attempt marks."""
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 8, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "l6.toml", station_names=("Restored Server",))
+            lp = ledger.ledger_path_for_batch(batch)
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="Restored Server")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Restored Server",
+                host="silvasonic-restored-server",
+                timestamp=_iso(t0 - dt.timedelta(hours=3)),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            _append_ledger_event(
+                batch,
+                event="delivered",
+                station_id=sid,
+                name="Restored Server",
+                host="silvasonic-restored-server",
+                timestamp=_iso(t0 - dt.timedelta(hours=2)),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            # Refused replace attempt recorded after `delivered` and marked refused in claims.
+            ledger.reserve_station_for_replace(
+                lp,
+                batch_id="bench-2027",
+                candidates=[("Restored Server", "silvasonic-restored-server")],
+                station_name="Restored Server",
+            )
+            st_ev = ledger.record_write_started(
+                lp,
+                batch_id="bench-2027",
+                station_id=sid,
+                name="Restored Server",
+                host="silvasonic-restored-server",
+                bundle_release="0.14.0",
+                bundle_sha256="a" * 64,
+                token_status="minted",
+            )
+            ledger.mark_started_refused(lp, "Restored Server", attempt_id=st_ev.attempt_id)
+            ledger.release_station_reservation(lp, "Restored Server")
+
+            # Server restored from backup -> lifecycle is `prepared` again, reported 30 min ago.
+            assert (
+                _submit_report(
+                    tc,
+                    sec,
+                    _make_report(
+                        sid, station_name="Restored Server", sent_at=t0 - dt.timedelta(minutes=30)
+                    ),
+                )
+                == 204
+            )
+            clock.advance(minutes=6)
+            tr = _asgi_transport(tc)
+
+            before = lifecycle.inspect_batch_status(
+                batch, fleet_admin_url=ADMIN_URL, fleet_transport=tr, now=clock.now
+            )
+            assert "provision.py deliver" in (before.stations[0].action or "")
+            assert "unfinished replace" not in (before.stations[0].action or "").lower()
+
+            deliv = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda _p: "y",
+                now=clock.now,
+            )
+            assert deliv.exit_code == lifecycle.EXIT_OK
+
+            after = lifecycle.inspect_batch_status(
+                batch, fleet_admin_url=ADMIN_URL, fleet_transport=tr, now=clock.now
+            )
+            assert "unfinished replace" not in (after.stations[0].action or "").lower(), (
+                after.stations[0].action
+            )
+            assert after.exit_code == lifecycle.EXIT_OK

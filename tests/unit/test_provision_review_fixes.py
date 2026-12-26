@@ -981,3 +981,215 @@ except KeyboardInterrupt:
         assert working_tid in live_ids, f"working token on medium was revoked! live={live_ids}"
         assert len(live_ids) == 2  # working_tid + stale_tid (new stray revoked)
         disk_path.unlink(missing_ok=True)
+
+
+class TestReview3FindingsL4AndL7:
+    """Red-first regression tests for Review 3 low findings L4 (502/503/504) and L7 (marker)."""
+
+    @pytest.mark.parametrize("gateway_status", [502, 503, 504])
+    def test_r3_l4_gateway_error_on_token_request_is_lost_answer_in_enrol_write_replace(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        gateway_status: int,
+    ) -> None:
+        """L4 (R20): HTTP 502/503/504 on POST /station-tokens is treated as a lost answer."""
+        from _provision import fleet_client, ledger, writer
+
+        real_tr = _asgi_transport(real_fleet_client)
+
+        def _gateway_after_mint(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            r = real_tr(m, u, h, b, t)
+            if m == "POST" and u.endswith("/station-tokens"):
+                return gateway_status, {}, b"<html>gateway error</html>"
+            return r
+
+        # 1. enrol: mints on server, gets 502/503/504 -> treats as lost answer, revokes stray.
+        sub_e = tmp_path / f"enrol_{gateway_status}"
+        sub_e.mkdir()
+        _be, _ce, batch_e, _se, disk_e_path, d_e, w_e = _write_offline_medium(
+            sub_e,
+            station_names=(f"Enrol {gateway_status}",),
+            station_name=f"Enrol {gateway_status}",
+        )
+        try:
+            with pytest.raises(fleet_client.FleetUnavailableError):
+                writer.enrol_station(
+                    batch_e,
+                    station_name=f"Enrol {gateway_status}",
+                    device=disk_e_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_gateway_after_mint,
+                    facts_reader=lambda: [d_e],
+                    confirm_fn=lambda _p: "y",
+                    enrol_child_runner=_enrol_child_for(d_e),
+                    _allow_sparse_file_for_tests=True,
+                )
+            enrol_tokens = [
+                t
+                for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                if t["station_id"] == w_e.station_id
+            ]
+            assert enrol_tokens == [], f"stray token survived {gateway_status}: {enrol_tokens}"
+        finally:
+            disk_e_path.unlink(missing_ok=True)
+
+        # 2. write: PUT succeeds, POST gets 502/503/504 -> finishes pending with may_exist=True.
+        sub_w = tmp_path / f"write_{gateway_status}"
+        sub_w.mkdir()
+        built_w, cache_w, batch_w, sec_w = _setup_batch_and_cache(
+            sub_w, station_names=(f"Write {gateway_status}",)
+        )
+        disk_w_path = _make_sparse_disk(sub_w / "w.raw")
+        d_w = _disk_info_for_sparse(disk_w_path, serial=f"W-GW-{gateway_status}")
+        try:
+            res_w = writer.write_station(
+                batch_w,
+                station_name=f"Write {gateway_status}",
+                device=disk_w_path,
+                cache_dir=cache_w,
+                keyring_path=built_w.keyring_path,
+                secret_command=sec_w,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_gateway_after_mint,
+                facts_reader=lambda: [d_w],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_w),
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_w.token_status == "pending"
+            w_events = ledger.read_ledger(ledger.ledger_path_for_batch(batch_w))
+            assert w_events[-1].token_may_exist_on_server is True
+        finally:
+            disk_w_path.unlink(missing_ok=True)
+
+        # 3. replace: PUT succeeds, POST gets 502/503/504 -> finishes pending with may_exist=True.
+        sub_r = tmp_path / f"replace_{gateway_status}"
+        sub_r.mkdir()
+        built_r, cache_r, batch_r, sec_r = _setup_batch_and_cache(
+            sub_r, station_names=(f"Replace {gateway_status}",)
+        )
+        disk_r1 = _make_sparse_disk(sub_r / "r1.raw")
+        d_r1 = _disk_info_for_sparse(disk_r1, serial=f"R1-GW-{gateway_status}")
+        disk_r2 = _make_sparse_disk(sub_r / "r2.raw")
+        d_r2 = _disk_info_for_sparse(disk_r2, serial=f"R2-GW-{gateway_status}")
+        try:
+            w_orig = writer.write_station(
+                batch_r,
+                station_name=f"Replace {gateway_status}",
+                device=disk_r1,
+                cache_dir=cache_r,
+                keyring_path=built_r.keyring_path,
+                secret_command=sec_r,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=real_tr,
+                facts_reader=lambda: [d_r1],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_r1),
+                _allow_sparse_file_for_tests=True,
+            )
+            assert w_orig.token_status == "minted"
+            res_r = writer.replace_station(
+                batch_r,
+                station_name=f"Replace {gateway_status}",
+                device=disk_r2,
+                cache_dir=cache_r,
+                keyring_path=built_r.keyring_path,
+                secret_command=sec_r,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_gateway_after_mint,
+                facts_reader=lambda: [d_r2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_r2),
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_r.token_status == "pending"
+            r_events = ledger.read_ledger(ledger.ledger_path_for_batch(batch_r))
+            assert r_events[-1].token_may_exist_on_server is True
+        finally:
+            disk_r1.unlink(missing_ok=True)
+            disk_r2.unlink(missing_ok=True)
+
+    def test_r3_l7_real_runner_malformed_result_after_marker_is_not_pre_write_refusal(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """L7: after real child emits write-started marker, bad result JSON is NOT pre-write."""
+        from _provision import disks, ledger, writer
+
+        class _MalformedAfterMarkerPopen:
+            def __init__(self, out: bytes, err: bytes) -> None:
+                self.stdout = io.BytesIO(out)
+                self.stderr = io.BytesIO(err)
+                self.returncode = 0
+
+            def __enter__(self) -> _MalformedAfterMarkerPopen:
+                return self
+
+            def __exit__(self, *_a: Any) -> bool:
+                return False
+
+            def poll(self) -> int:
+                return 0
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return 0
+
+        real_popen = subprocess.Popen
+
+        def _fake_sudo_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]) == "sudo":
+                return _MalformedAfterMarkerPopen(
+                    b'{"gpt_guid":"g","total_bytes":"n/a","total_seconds":1}',
+                    (writer.CHILD_WRITE_STARTED_MARKER + "\nwriting\n").encode("utf-8"),
+                )
+            return real_popen(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(writer.subprocess, "Popen", _fake_sudo_popen)
+
+        # 1. Direct probe: run_sudo_writer_child raises WriteError (not raw ValueError).
+        with pytest.raises(writer.WriteError):
+            writer.run_sudo_writer_child(tmp_path / "plan.json")
+
+        # 2. Full write_station with real runner (child_runner=None): must NOT raise
+        #    DiskRefusalError(RULE_PRE_WRITE), must NOT revoke the minted token, and must
+        #    NOT mark the started attempt as pre-write refused!
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("L7 Card",))
+        disk_path = _make_sparse_disk(tmp_path / "l7.raw")
+        d = _disk_info_for_sparse(disk_path, serial="L7-CARD-1")
+        try:
+            with pytest.raises(writer.WriteError) as exc_info:
+                writer.write_station(
+                    batch,
+                    station_name="L7 Card",
+                    device=disk_path,
+                    cache_dir=cache,
+                    keyring_path=built.keyring_path,
+                    secret_command=sec,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_asgi_transport(real_fleet_client),
+                    facts_reader=lambda: [d],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=None,
+                    _allow_sparse_file_for_tests=True,
+                )
+            assert not isinstance(exc_info.value, disks.DiskRefusalError)
+            lp = ledger.ledger_path_for_batch(batch)
+            events = ledger.read_ledger(lp)
+            assert [ev.event for ev in events] == ["started"]
+            claims = ledger.read_claims_readonly(lp)
+            assert not ledger.is_started_event_refused(events[0], claims.get("L7 Card", {}))
+            # Token was NOT revoked because the child already emitted CHILD_WRITE_STARTED_MARKER!
+            live_ids = {
+                t["id"]
+                for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                if t["station_id"] == events[0].station_id
+            }
+            assert events[0].token_id in live_ids
+        finally:
+            disk_path.unlink(missing_ok=True)
