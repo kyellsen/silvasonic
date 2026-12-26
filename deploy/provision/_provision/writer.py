@@ -1069,6 +1069,7 @@ def _provision_full_medium(
             _revoke_new_token_best_effort()
 
         child_started = False
+        write_completed = False
         try:
             with staging.stage_station(
                 spec,
@@ -1135,6 +1136,7 @@ def _provision_full_medium(
                 runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
                 child_started = True
                 write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+                write_completed = True
 
                 medium_done = ledger.MediumRecord(
                     model=disk.model or None,
@@ -1150,39 +1152,86 @@ def _provision_full_medium(
                         final_unrevoked.extend(reservation.unrevoked_token_ids)
                     elif active_fleet_client is not None and token_id is not None:
                         revocation_list_failed = False
+                        listed_fresh = False
                         to_revoke = list(older_token_ids_to_revoke)
+                        revoked_so_far: set[str] = set()
                         try:
-                            fresh_server_ids = active_fleet_client.list_tokens_for_station(
-                                reservation.station_id
-                            )
-                            to_revoke = list(dict.fromkeys((*to_revoke, *fresh_server_ids)))
-                        except fleet_client.FleetError as exc:
-                            revocation_list_failed = True
-                            token_may_exist_on_server = True
-                            emit(
-                                f"Warning: could not list older fleet tokens for station "
-                                f"{station_spec.name!r} ({reservation.station_id}) after writing "
-                                f"replacement medium ({redactor.redact(str(exc))}); the next "
-                                "'replace' or 'enrol' will revoke any remaining older tokens."
-                            )
-                        for old_tid in to_revoke:
-                            if old_tid == token_id:
-                                continue
                             try:
-                                active_fleet_client.revoke_token(old_tid)
-                            except fleet_client.FleetError as exc:
-                                final_unrevoked.append(old_tid)
-                                emit(
-                                    f"Warning: failed to revoke older fleet token {old_tid} for "
-                                    f"station {station_spec.name!r} ({reservation.station_id}) "
-                                    f"({redactor.redact(str(exc))}); it remains recorded in the "
-                                    "ledger and the next 'replace' or 'enrol' of this station "
-                                    "will revoke it."
+                                fresh_server_ids = active_fleet_client.list_tokens_for_station(
+                                    reservation.station_id
                                 )
-                        if revocation_list_failed and not final_unrevoked:
-                            final_unrevoked.extend(
-                                tid for tid in older_token_ids_to_revoke if tid != token_id
+                                listed_fresh = True
+                                to_revoke = list(dict.fromkeys((*to_revoke, *fresh_server_ids)))
+                            except fleet_client.FleetError as exc:
+                                revocation_list_failed = True
+                                token_may_exist_on_server = True
+                                emit(
+                                    f"Warning: could not list older fleet tokens for station "
+                                    f"{station_spec.name!r} ({reservation.station_id}) after "
+                                    f"writing replacement medium ({redactor.redact(str(exc))}); "
+                                    "the next 'replace' or 'enrol' will revoke any remaining "
+                                    "older tokens."
+                                )
+                            for old_tid in to_revoke:
+                                if old_tid == token_id:
+                                    continue
+                                try:
+                                    active_fleet_client.revoke_token(old_tid)
+                                    revoked_so_far.add(old_tid)
+                                except fleet_client.FleetError as exc:
+                                    final_unrevoked.append(old_tid)
+                                    emit(
+                                        f"Warning: failed to revoke older fleet token {old_tid} "
+                                        f"for station {station_spec.name!r} "
+                                        f"({reservation.station_id}) "
+                                        f"({redactor.redact(str(exc))}); it remains recorded in "
+                                        "the ledger and the next 'replace' or 'enrol' of this "
+                                        "station will revoke it."
+                                    )
+                            if revocation_list_failed and not final_unrevoked:
+                                final_unrevoked.extend(
+                                    tid for tid in older_token_ids_to_revoke if tid != token_id
+                                )
+                        except BaseException:
+                            # L1: replacement medium is already written & read back with
+                            # token_id; do NOT revoke token_id. Best-effort record `replaced`
+                            # with the still-unrevoked older token IDs so `enrol` can finish
+                            # revoking them without leaving an orphan token or stale state.
+                            if not listed_fresh:
+                                token_may_exist_on_server = True
+                            remaining_unrevoked = list(
+                                dict.fromkeys(
+                                    (
+                                        *final_unrevoked,
+                                        *(
+                                            tid
+                                            for tid in to_revoke
+                                            if tid != token_id and tid not in revoked_so_far
+                                        ),
+                                    )
+                                )
                             )
+                            with contextlib.suppress(ledger.LedgerError):
+                                ledger.record_replaced(
+                                    ledger_path,
+                                    batch_id=spec.batch_id,
+                                    station_id=staged.station_id,
+                                    name=station_spec.name,
+                                    host=station_spec.host,
+                                    bundle_release=prepared.bundle_manifest.release,
+                                    bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                                    medium=medium_done,
+                                    previous_medium=reservation.previous_medium,
+                                    token_id=token_id,
+                                    token_prefix=token_prefix,
+                                    token_status=token_status,
+                                    token_may_exist_on_server=token_may_exist_on_server,
+                                    token_pending_reason=token_pending_reason,
+                                    unrevoked_token_ids=remaining_unrevoked,
+                                    ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                                    redactor=redactor,
+                                )
+                            raise
 
                     known_hosts_remove = f"ssh-keygen -R {station_spec.host}"
                     known_hosts_lines = tuple(
@@ -1292,9 +1341,12 @@ def _provision_full_medium(
         except BaseException as exc:
             if not child_started or isinstance(exc, PreWriteInterruptError):
                 _cleanup_pre_write_refusal()
-            elif is_replace:
-                # R13: a replacement write that fails leaves the old medium's token valid and
-                # revokes the newly minted token.
+            elif is_replace and not write_completed:
+                # R13 (L1): a replacement write that fails BEFORE the replacement medium is
+                # written and read back leaves the old medium's token valid and revokes the
+                # newly minted token. Once read-back has succeeded (`write_completed`), the
+                # finished replacement medium holds the new token, so it must NOT be revoked
+                # on a post-read-back ledger error or interrupt.
                 _revoke_new_token_best_effort()
             raise
     finally:
