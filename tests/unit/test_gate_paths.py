@@ -1140,6 +1140,42 @@ def scan_module_paths(
                     )
 
         if data_root_sources or dir_resolver_sources or file_resolver_sources:
+            file_taint_by_scope = (
+                _propagate_scope_tree(tree, file_resolver_sources) if file_resolver_sources else {}
+            )
+            # One ``.parent`` on a file resolver (e.g. ``database_path().parent``) lands on
+            # the file's own directory, so treat it as a directory-resolver path (catching
+            # ``d = database_path().parent; d.parent`` as well as ``d.with_name(...)``).
+            if file_resolver_sources:
+                for scope_node in all_scopes:
+                    ft = file_taint_by_scope.get(id(scope_node), {})
+                    for node in _scope_nodes(scope_node):
+                        if (
+                            isinstance(node, ast.Attribute)
+                            and node.attr == "parent"
+                            and any(
+                                id(sub) in file_resolver_sources
+                                or (isinstance(sub, ast.Name) and sub.id in ft)
+                                for sub in ast.walk(node.value)
+                            )
+                        ):
+                            dir_resolver_sources[id(node)] = {id(node)}
+                if dir_resolver_sources:
+                    module_dir_res_taint = _propagate_taint(
+                        module_stmts,
+                        dir_resolver_sources,
+                        stop_ids=file_resolver_seed_ids,
+                    )
+                    for cls_node in all_nodes:
+                        if isinstance(cls_node, ast.ClassDef):
+                            dir_resolver_sources.update(
+                                _collect_class_tainted_self_attr_sources(
+                                    cls_node,
+                                    dir_resolver_sources,
+                                    initial_taint=module_dir_res_taint,
+                                    stop_ids=file_resolver_seed_ids,
+                                )
+                            )
             root_taint_by_scope = (
                 _propagate_scope_tree(tree, data_root_sources) if data_root_sources else {}
             )
@@ -1151,9 +1187,6 @@ def scan_module_paths(
                 )
                 if dir_resolver_sources
                 else {}
-            )
-            file_taint_by_scope = (
-                _propagate_scope_tree(tree, file_resolver_sources) if file_resolver_sources else {}
             )
             reported_join_ids: set[int] = set()
             for scope_node in all_scopes:
@@ -1273,6 +1306,23 @@ def scan_module_paths(
                     elif isinstance(node, ast.Call):
                         if (
                             isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "with_name"
+                            and expr_is_dir_resolver(node.func.value)
+                        ):
+                            reported_join_ids.add(id(node))
+                            hand_built.append(
+                                HandBuiltPath(
+                                    module=module,
+                                    line=node.lineno,
+                                    detail=(
+                                        f"escapes resolver directory via .with_name: "
+                                        f"{ast.unparse(node)}"
+                                    ),
+                                    kind="join",
+                                )
+                            )
+                        elif (
+                            isinstance(node.func, ast.Attribute)
                             and node.func.attr == "joinpath"
                             and node.args
                             and expr_is_data_root(node.func.value)
@@ -1284,6 +1334,27 @@ def scan_module_paths(
                                     line=node.lineno,
                                     detail=(
                                         f"hand-built subpath under data_root: {ast.unparse(node)}"
+                                    ),
+                                    kind="join",
+                                )
+                            )
+                        elif (
+                            isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "joinpath"
+                            and node.args
+                            and (
+                                expr_is_dir_resolver(node.func.value)
+                                or expr_is_file_resolver(node.func.value)
+                            )
+                            and any(_is_dotdot_segment(arg) for arg in node.args)
+                        ):
+                            reported_join_ids.add(id(node))
+                            hand_built.append(
+                                HandBuiltPath(
+                                    module=module,
+                                    line=node.lineno,
+                                    detail=(
+                                        f"escapes resolver directory via '..': {ast.unparse(node)}"
                                     ),
                                     kind="join",
                                 )
@@ -1331,6 +1402,27 @@ def scan_module_paths(
                                     )
                                 )
                             elif (
+                                call_full in _OS_PATH_JOIN_NAMES | _PATH_CONSTRUCTORS
+                                and len(node.args) >= 2
+                                and any(
+                                    expr_is_dir_resolver(arg) or expr_is_file_resolver(arg)
+                                    for arg in node.args
+                                )
+                                and any(_is_dotdot_segment(arg) for arg in node.args)
+                            ):
+                                reported_join_ids.add(id(node))
+                                hand_built.append(
+                                    HandBuiltPath(
+                                        module=module,
+                                        line=node.lineno,
+                                        detail=(
+                                            f"escapes resolver directory via '..': "
+                                            f"{ast.unparse(node)}"
+                                        ),
+                                        kind="join",
+                                    )
+                                )
+                            elif (
                                 call_full in _OS_PATH_JOIN_NAMES
                                 and len(node.args) >= 2
                                 and any(expr_is_data_root(arg) for arg in node.args)
@@ -1362,6 +1454,15 @@ def scan_module_paths(
                             and "/" in part.value
                             for part in node.values
                         )
+                        has_resolver = any(
+                            isinstance(part, ast.FormattedValue)
+                            and (
+                                expr_is_dir_resolver(part.value)
+                                or expr_is_file_resolver(part.value)
+                            )
+                            for part in node.values
+                        )
+                        has_dotdot = any(_is_dotdot_segment(part) for part in node.values)
                         if has_root and has_slash:
                             reported_join_ids.add(id(node))
                             hand_built.append(
@@ -1370,6 +1471,18 @@ def scan_module_paths(
                                     line=node.lineno,
                                     detail=(
                                         f"hand-built f-string under data_root: {ast.unparse(node)}"
+                                    ),
+                                    kind="join",
+                                )
+                            )
+                        elif has_resolver and has_dotdot:
+                            reported_join_ids.add(id(node))
+                            hand_built.append(
+                                HandBuiltPath(
+                                    module=module,
+                                    line=node.lineno,
+                                    detail=(
+                                        f"escapes resolver directory via '..': {ast.unparse(node)}"
                                     ),
                                     kind="join",
                                 )
