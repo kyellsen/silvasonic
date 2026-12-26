@@ -40,6 +40,7 @@ from _provision.secrets import (
     run_clean_subprocess,
 )
 from _provision.writer_child import (
+    CHILD_WRITE_STARTED_MARKER,
     DiskInspection,
     PlanManifestEntry,
     WritePlan,
@@ -172,13 +173,17 @@ def run_sudo_writer_child(
 ) -> WriteResult:
     """Spawn the single privileged child via ``sudo`` and stream stderr progress live (M3)."""
     cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--plan", str(plan_path)]
+    saw_write_started = False
     if runner is not None:
         proc = runner(cmd, redactor=redactor, timeout=None)
         stderr_text = proc.stderr.decode("utf-8", errors="replace")
         if redactor is not None:
             stderr_text = redactor.redact(stderr_text)
-        if progress_fn is not None and stderr_text.strip():
-            for line in stderr_text.splitlines():
+        for line in stderr_text.splitlines():
+            if line == CHILD_WRITE_STARTED_MARKER:
+                saw_write_started = True
+                continue
+            if progress_fn is not None and line.strip():
                 progress_fn(line)
         stdout_bytes = proc.stdout
         returncode = proc.returncode
@@ -204,6 +209,9 @@ def run_sudo_writer_child(
                 line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if redactor is not None:
                     line = redactor.redact(line)
+                if line == CHILD_WRITE_STARTED_MARKER:
+                    saw_write_started = True
+                    continue
                 stderr_lines.append(line)
                 if progress_fn is not None and line:
                     progress_fn(line)
@@ -217,6 +225,11 @@ def run_sudo_writer_child(
         if refusal is not None:
             raise refusal
         detail = stderr_text.strip() or f"exit status {returncode}"
+        if not saw_write_started:
+            raise disks.DiskRefusalError(
+                disks.RULE_PRE_WRITE,
+                f"privileged writer child failed before modifying medium: {detail}",
+            )
         raise WriteError(f"privileged writer child failed: {detail}")
     try:
         doc = json.loads(stdout_bytes.decode("utf-8"))
@@ -426,6 +439,12 @@ def write_station(
         formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues)
         raise WriteError(f"batch failed release-aware validation: {formatted}")
 
+    # R5 (L5): resolve and validate the fleet administration URL before disk confirmation
+    # and before any secret is requested.
+    resolved_admin_url: str | None = None
+    if spec.fleet_url is not None or fleet_admin_url is not None:
+        resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+
     # 2. Discover target disk, then inspect it read-only via the root child (--inspect, chief_2 #1).
     explicit_device = device is not None
     discovered_disk, _discovered_all = _discover_target_disk(
@@ -626,7 +645,6 @@ def write_station(
         active_fleet_client: fleet_client.FleetAdminClient | None = None
 
         if spec.fleet_url is not None:
-            resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
             if resolved_admin_url is None:
                 token_status = "pending"
                 token_pending_reason = "not_configured"
@@ -678,15 +696,24 @@ def write_station(
                         token_may_exist_on_server = True
                         token_pending_reason = "token_request_no_answer"
                         emit(
-                            "Station registration succeeded, but the token request failed without "
-                            f"an answer ({cause_detail}); a token may exist on the server and "
-                            "the next run will revoke it. Finishing medium without fleet.env or "
-                            "token (token: pending)."
+                            f"Station registration succeeded for {station_spec.name!r} "
+                            f"({reservation.station_id}), but the token request failed without "
+                            f"an answer ({cause_detail}); a token may exist on the server "
+                            "(token: pending). Finishing medium without fleet.env or token; "
+                            f"once written, run 'provision.py enrol {batch_path} "
+                            f"--station {station_spec.name!r}' to revoke any stray server token "
+                            "and install a fresh one (an interrupted write revokes it on retry)."
                         )
                     elif exc.reason_kind == "certificate_refused":
                         token_pending_reason = "certificate_refused"
                         emit(
                             f"Fleet administration server certificate refused ({cause_detail}); "
+                            "finishing medium without fleet.env or token (token: pending)."
+                        )
+                    elif exc.reason_kind == "tls_error":
+                        token_pending_reason = "tls_error"
+                        emit(
+                            f"Fleet administration server TLS error ({cause_detail}); "
                             "finishing medium without fleet.env or token (token: pending)."
                         )
                     elif exc.reason_kind == "unsupported":
@@ -708,15 +735,21 @@ def write_station(
                 if reservation.prior_token_ids:
                     prior_list = ", ".join(reservation.prior_token_ids)
                     emit(
-                        f"Warning: prior fleet token(s) ({prior_list}) from an interrupted run "
-                        "could not be revoked while the fleet administration server is "
-                        "unavailable; revoke them or run 'enrol' once the server is reachable."
+                        f"Warning: prior fleet token(s) ({prior_list}) for station "
+                        f"{station_spec.name!r} ({reservation.station_id}) from an interrupted "
+                        "run could not be revoked while the fleet administration server is "
+                        "unavailable (token: pending); once written, run "
+                        f"'provision.py enrol {batch_path} --station {station_spec.name!r}' "
+                        "to revoke them once the server is reachable."
                     )
                 if reservation.prior_token_may_exist_on_server:
                     emit(
-                        "Warning: a prior run left a token that may exist on the server and "
-                        "could not be revoked while the fleet administration server is "
-                        "unavailable; the next online run will revoke it."
+                        f"Warning: a prior run for station {station_spec.name!r} "
+                        f"({reservation.station_id}) left a token that may exist on the server "
+                        "and could not be revoked while the fleet administration server is "
+                        "unavailable (token: pending); once written, run "
+                        f"'provision.py enrol {batch_path} --station {station_spec.name!r}' "
+                        "once the server is reachable to revoke it."
                     )
 
         # 7. Step 1 (ledger): append `started` IMMEDIATELY after registration/token minting
@@ -762,116 +795,129 @@ def write_station(
                 with contextlib.suppress(Exception):
                     active_fleet_client.revoke_token(token_id)
 
-        with staging.stage_station(
-            spec,
-            station_spec,
-            prepared=prepared,
-            gateway_login=gw_secret,
-            wifi=wifi_secret,
-            fleet_token=token_secret,
-            existing_station_id=reservation.station_id,
-            persistence_tsv=persistence_tsv,
-            redactor=redactor,
-        ) as staged:
-            plan = WritePlan(
-                device_path=disk.path,
-                expected_real_path=disk.real_path,
-                expected_model=disk.model,
-                expected_serial=disk.serial,
-                expected_size_bytes=disk.size_bytes,
-                expected_st_rdev=disk.st_rdev,
-                expected_st_ino=disk.st_ino,
-                boot_img_path=str(prepared.boot_img_path),
-                boot_size_bytes=prepared.bundle_manifest.boot_size_bytes,
-                boot_sha256=prepared.bundle_manifest.boot_sha256,
-                root_img_path=str(prepared.root_img_path),
-                root_size_bytes=prepared.bundle_manifest.root_size_bytes,
-                root_sha256=prepared.bundle_manifest.root_sha256,
-                bootsel_dir=str(staged.bootsel_dir),
-                data_dir=str(staged.data_dir),
-                data_manifest=tuple(
-                    PlanManifestEntry(
-                        rel_path=e.rel_path,
-                        kind=e.kind,
-                        uid=e.uid,
-                        gid=e.gid,
-                        mode=e.mode,
-                    )
-                    for e in staged.manifest.entries
-                ),
-                readback_files=_select_readback_files(staged.manifest),
-                explicit_device=explicit_device,
-                confirmed_serial=confirmed_serial,
-                confirmed_model=confirmed_model,
-                confirmed_size_gib=confirmed_size_gib,
-                wipe=wipe,
-                confirmed_wipe_serial=confirmed_wipe_serial,
-                allow_resume_station_id=allow_resume_id,
-                unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
-                expected_sector_size=disk.logical_sector_size,
-                check_inspected_contents=True,
-                expected_children=disk.children,
-                expected_mountpoints=disk.mountpoints,
-                expected_fstype=disk.fstype,
-                expected_contents_summary=inspection.contents_summary,
-                expected_diskseq=disk.diskseq,
-                expected_has_six_labels=pre_probe.has_six_labels,
-                expected_station_id=pre_probe.station_id,
-                expected_has_recordings=pre_probe.has_recordings,
-            )
-            plan_path = staged.root_dir / "write-plan.json"
-            save_write_plan(plan, plan_path)
-
-            runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
-            try:
-                write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
-            except disks.DiskRefusalError:
-                # R5 (L2): every failure before the first byte is changed is a refusal;
-                # mark this started attempt untouched and revoke any freshly minted token.
-                _cleanup_pre_write_refusal()
-                raise
-
-            # Step 7 (ledger): durably append `written` and clear active claim.
-            medium_done = ledger.MediumRecord(
-                model=disk.model or None,
-                size_bytes=disk.size_bytes,
-                serial=disk.serial or None,
-                gpt_guid=write_res.gpt_guid,
-            )
-            ledger.record_write_completed(
-                ledger_path,
-                batch_id=spec.batch_id,
-                station_id=staged.station_id,
-                name=station_spec.name,
-                host=station_spec.host,
-                bundle_release=prepared.bundle_manifest.release,
-                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-                medium=medium_done,
-                token_id=token_id,
-                token_prefix=token_prefix,
-                token_status=token_status,
-                token_may_exist_on_server=token_may_exist_on_server,
-                token_pending_reason=token_pending_reason,
-                ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+        child_started = False
+        try:
+            with staging.stage_station(
+                spec,
+                station_spec,
+                prepared=prepared,
+                gateway_login=gw_secret,
+                wifi=wifi_secret,
+                fleet_token=token_secret,
+                existing_station_id=reservation.station_id,
+                persistence_tsv=persistence_tsv,
                 redactor=redactor,
-            )
+            ) as staged:
+                plan = WritePlan(
+                    device_path=disk.path,
+                    expected_real_path=disk.real_path,
+                    expected_model=disk.model,
+                    expected_serial=disk.serial,
+                    expected_size_bytes=disk.size_bytes,
+                    expected_st_rdev=disk.st_rdev,
+                    expected_st_ino=disk.st_ino,
+                    boot_img_path=str(prepared.boot_img_path),
+                    boot_size_bytes=prepared.bundle_manifest.boot_size_bytes,
+                    boot_sha256=prepared.bundle_manifest.boot_sha256,
+                    root_img_path=str(prepared.root_img_path),
+                    root_size_bytes=prepared.bundle_manifest.root_size_bytes,
+                    root_sha256=prepared.bundle_manifest.root_sha256,
+                    bootsel_dir=str(staged.bootsel_dir),
+                    data_dir=str(staged.data_dir),
+                    data_manifest=tuple(
+                        PlanManifestEntry(
+                            rel_path=e.rel_path,
+                            kind=e.kind,
+                            uid=e.uid,
+                            gid=e.gid,
+                            mode=e.mode,
+                        )
+                        for e in staged.manifest.entries
+                    ),
+                    readback_files=_select_readback_files(staged.manifest),
+                    explicit_device=explicit_device,
+                    confirmed_serial=confirmed_serial,
+                    confirmed_model=confirmed_model,
+                    confirmed_size_gib=confirmed_size_gib,
+                    wipe=wipe,
+                    confirmed_wipe_serial=confirmed_wipe_serial,
+                    allow_resume_station_id=allow_resume_id,
+                    unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
+                    expected_sector_size=disk.logical_sector_size,
+                    check_inspected_contents=True,
+                    expected_children=disk.children,
+                    expected_mountpoints=disk.mountpoints,
+                    expected_fstype=disk.fstype,
+                    expected_contents_summary=inspection.contents_summary,
+                    expected_diskseq=disk.diskseq,
+                    expected_has_six_labels=pre_probe.has_six_labels,
+                    expected_station_id=pre_probe.station_id,
+                    expected_has_recordings=pre_probe.has_recordings,
+                )
+                plan_path = staged.root_dir / "write-plan.json"
+                save_write_plan(plan, plan_path)
 
-            return ProvisionedMediumResult(
-                batch_id=spec.batch_id,
-                station_id=staged.station_id,
-                station_name=station_spec.name,
-                host=station_spec.host,
-                device_path=disk.path,
-                gpt_guid=write_res.gpt_guid,
-                bundle_release=prepared.bundle_manifest.release,
-                token_id=token_id,
-                token_prefix=token_prefix,
-                token_status=token_status,
-                ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
-                total_bytes=write_res.total_bytes,
-                total_seconds=write_res.total_seconds,
-                token_may_exist_on_server=token_may_exist_on_server,
-            )
+                runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
+                child_started = True
+                write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+
+                # Step 7 (ledger): durably append `written` and clear active claim.
+                medium_done = ledger.MediumRecord(
+                    model=disk.model or None,
+                    size_bytes=disk.size_bytes,
+                    serial=disk.serial or None,
+                    gpt_guid=write_res.gpt_guid,
+                )
+                ledger.record_write_completed(
+                    ledger_path,
+                    batch_id=spec.batch_id,
+                    station_id=staged.station_id,
+                    name=station_spec.name,
+                    host=station_spec.host,
+                    bundle_release=prepared.bundle_manifest.release,
+                    bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                    medium=medium_done,
+                    token_id=token_id,
+                    token_prefix=token_prefix,
+                    token_status=token_status,
+                    token_may_exist_on_server=token_may_exist_on_server,
+                    token_pending_reason=token_pending_reason,
+                    ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                    redactor=redactor,
+                )
+                if token_may_exist_on_server:
+                    emit(
+                        f"Notice: station {station_spec.name!r} ({staged.station_id}) is written "
+                        "with token: pending, and a stray token may exist on the server. "
+                        f"Run 'provision.py enrol {batch_path} --station {station_spec.name!r}' "
+                        "to revoke it and install a token on this medium."
+                    )
+
+                return ProvisionedMediumResult(
+                    batch_id=spec.batch_id,
+                    station_id=staged.station_id,
+                    station_name=station_spec.name,
+                    host=station_spec.host,
+                    device_path=disk.path,
+                    gpt_guid=write_res.gpt_guid,
+                    bundle_release=prepared.bundle_manifest.release,
+                    token_id=token_id,
+                    token_prefix=token_prefix,
+                    token_status=token_status,
+                    ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
+                    total_bytes=write_res.total_bytes,
+                    total_seconds=write_res.total_seconds,
+                    token_may_exist_on_server=token_may_exist_on_server,
+                )
+        except disks.DiskRefusalError:
+            # R1 (L1): every failure before the first byte is changed is a refusal;
+            # mark this started attempt untouched and revoke any freshly minted token.
+            _cleanup_pre_write_refusal()
+            raise
+        except BaseException:
+            if not child_started:
+                _cleanup_pre_write_refusal()
+            raise
     finally:
         if not started_written and not fleet_registered:
             with contextlib.suppress(ledger.LedgerError):

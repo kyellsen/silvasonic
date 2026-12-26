@@ -170,11 +170,17 @@ def _stdlib_http_transport(
         resp_body = resp.read()
         resp_headers = dict(resp.getheaders())
         return resp.status, resp_headers, resp_body
-    except ssl.SSLError as exc:
+    except ssl.SSLCertVerificationError as exc:
         raise FleetUnavailableError(
             f"fleet administration listener TLS certificate refused ({exc.__class__.__name__}: "
             f"{exc})",
             reason_kind="certificate_refused",
+        ) from exc
+    except ssl.SSLError as exc:
+        raise FleetUnavailableError(
+            f"fleet administration listener TLS handshake/protocol error "
+            f"({exc.__class__.__name__}: {exc})",
+            reason_kind="tls_error",
         ) from exc
     except (OSError, http.client.HTTPException, TimeoutError) as exc:
         raise FleetUnavailableError(

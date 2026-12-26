@@ -1692,8 +1692,16 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             mountpoints=("/run/media/op/BOOTSEL",),
             is_swap=False,
         )
+        unmounted_child = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="vfat",
+            mountpoints=(),
+            is_swap=False,
+        )
         disk_mounted = _disk_info_for_sparse(disk_path, children=(mounted_child,))
-        disk_unmounted = _disk_info_for_sparse(disk_path, children=())
+        disk_unmounted = _disk_info_for_sparse(disk_path, children=(unmounted_child,))
 
         is_unmounted = False
         unmount_cmds: list[list[str]] = []
@@ -3303,9 +3311,17 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             mountpoints=("/run/media/op/SDCARD",),
             is_swap=False,
         )
+        unmounted_child = disks.DiskChild(
+            path="/dev/sdb1",
+            name="sdb1",
+            node_type="part",
+            fstype="exfat",
+            mountpoints=(),
+            is_swap=False,
+        )
         first_sighting = _disk_info_for_sparse(disk_path)
         mounted = _disk_info_for_sparse(disk_path, children=(mounted_child,))
-        unmounted = _disk_info_for_sparse(disk_path)
+        unmounted = _disk_info_for_sparse(disk_path, children=(unmounted_child,))
         state = {"reads": 0, "unmounted": False}
 
         def _facts() -> list[Any]:
@@ -5044,8 +5060,18 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         # Case 2: unswapped mounted card -> verify exact call order inside child:
         # O_EXCL open -> medium comparison (probe/facts) -> umount!
         p2 = _make_sparse_disk(tmp_path / "order.raw")
+        child_a_unmounted = disks.DiskChild(
+            path=child_a.path,
+            name=child_a.name,
+            node_type=child_a.node_type,
+            fstype=child_a.fstype,
+            mountpoints=(),
+            is_swap=child_a.is_swap,
+            label=child_a.label,
+            size_bytes=child_a.size_bytes,
+        )
         d2_mounted = _disk_info_for_sparse(p2, children=(child_a,))
-        d2_unmounted = _disk_info_for_sparse(p2, children=())
+        d2_unmounted = _disk_info_for_sparse(p2, children=(child_a_unmounted,))
         order_log: list[str] = []
         in_child = {"active": False}
         unmounted = {"done": False}

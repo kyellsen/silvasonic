@@ -60,6 +60,9 @@ from silvasonic_layout import filesystems, table  # noqa: E402
 #: Linux ``BLKRRPART`` ioctl number (``_IO(0x12, 95)``) to make the kernel drop old partitions.
 BLKRRPART: int = 0x125F
 
+#: Stderr progress marker emitted right before the child modifies the first byte on the medium.
+CHILD_WRITE_STARTED_MARKER: str = "  [write-start] modifying medium"
+
 #: Streaming I/O chunk size (4 MiB).
 _CHUNK_BYTES: int = 4 * 1024 * 1024
 
@@ -941,8 +944,8 @@ def _write_gpt_on_fd(
             hook(f"after_{name}")
 
 
-def _child_identity_key(child: disks.DiskChild) -> tuple[Any, ...]:
-    """Canonical tuple of every inspected partition attribute (fstype, label, size, mounts)."""
+def _child_identity_key(child: disks.DiskChild, *, include_mounts: bool = True) -> tuple[Any, ...]:
+    """Canonical tuple of inspected partition attributes (fstype, label, size, optional mounts)."""
     return (
         child.path,
         child.name,
@@ -951,9 +954,9 @@ def _child_identity_key(child: disks.DiskChild) -> tuple[Any, ...]:
         child.label,
         child.partlabel,
         child.size_bytes,
-        child.mountpoints,
+        child.mountpoints if include_mounts else (),
         child.is_swap,
-        tuple(_child_identity_key(c) for c in child.children),
+        tuple(_child_identity_key(c, include_mounts=include_mounts) for c in child.children),
     )
 
 
@@ -964,7 +967,7 @@ def _verify_inspected_medium_unchanged(
     redactor: SecretRedactor | None,
     include_mounts: bool,
 ) -> disks.ExistingStationProbe:
-    """Re-read medium probe, summary, partitions, and diskseq; refuse on any difference (R1)."""
+    """Re-read medium probe, summary, partitions, and diskseq; refuse on any difference (R1, R3)."""
     fresh_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
     if fresh_probe.unreadable_io_error:
         raise disks.DiskRefusalError(
@@ -974,15 +977,19 @@ def _verify_inspected_medium_unchanged(
     diffs: list[str] = []
     if disk.diskseq != plan.expected_diskseq:
         diffs.append(f"diskseq expected {plan.expected_diskseq!r}, got {disk.diskseq!r}")
+    expected_parts = tuple(
+        _child_identity_key(c, include_mounts=include_mounts) for c in plan.expected_children
+    )
+    actual_parts = tuple(
+        _child_identity_key(c, include_mounts=include_mounts) for c in disk.children
+    )
+    if actual_parts != expected_parts:
+        diffs.append(f"partitions expected {plan.expected_children!r}, got {disk.children!r}")
+    if disk.fstype != plan.expected_fstype:
+        diffs.append(f"fstype expected {plan.expected_fstype!r}, got {disk.fstype!r}")
     if include_mounts:
-        expected_parts = tuple(_child_identity_key(c) for c in plan.expected_children)
-        actual_parts = tuple(_child_identity_key(c) for c in disk.children)
-        if actual_parts != expected_parts:
-            diffs.append(f"partitions expected {plan.expected_children!r}, got {disk.children!r}")
         if disk.mountpoints != plan.expected_mountpoints:
             diffs.append(f"mounts expected {plan.expected_mountpoints!r}, got {disk.mountpoints!r}")
-        if disk.fstype != plan.expected_fstype:
-            diffs.append(f"fstype expected {plan.expected_fstype!r}, got {disk.fstype!r}")
         if plan.expected_contents_summary is not None:
             fresh_summary = disks.summarize_disk_contents(disk, fresh_probe)
             if fresh_summary != plan.expected_contents_summary:
@@ -1175,6 +1182,20 @@ def _child_reverify_plan(
     return disk, layout
 
 
+@contextlib.contextmanager
+def _pre_write_refusal_guard(device_path: str) -> Any:
+    """Convert any non-DiskRefusalError Exception raised before first byte into a refusal (R1)."""
+    try:
+        yield
+    except disks.DiskRefusalError:
+        raise
+    except Exception as exc:
+        raise disks.DiskRefusalError(
+            disks.RULE_PRE_WRITE,
+            f"pre-write check failed before touching {device_path}: {exc}",
+        ) from exc
+
+
 def execute_write_plan(
     plan: WritePlan,
     *,
@@ -1198,13 +1219,14 @@ def execute_write_plan(
         if progress_fn is not None:
             progress_fn(line)
 
-    # Pre-open TOCTOU guard on device path before opening exclusively.
-    disks.verify_symlink_unchanged(
-        Path(plan.device_path),
-        expected_real_path=plan.expected_real_path,
-        expected_st_rdev=plan.expected_st_rdev,
-        expected_st_ino=plan.expected_st_ino,
-    )
+    with _pre_write_refusal_guard(plan.device_path):
+        # Pre-open TOCTOU guard on device path before opening exclusively.
+        disks.verify_symlink_unchanged(
+            Path(plan.device_path),
+            expected_real_path=plan.expected_real_path,
+            expected_st_rdev=plan.expected_st_rdev,
+            expected_st_ino=plan.expected_st_ino,
+        )
     real_path = Path(plan.expected_real_path)
 
     boot_img = Path(plan.boot_img_path)
@@ -1224,42 +1246,47 @@ def execute_write_plan(
         steps_log.append(StepTiming(step=name, bytes_transferred=nbytes, seconds=elapsed))
         _report(_format_step_line(name, nbytes, elapsed))
 
-    with _exclusive_device_handle(
+    handle_cm = _exclusive_device_handle(
         real_path,
         expected_st_rdev=plan.expected_st_rdev,
         expected_st_ino=plan.expected_st_ino,
         allow_regular_file=_allow_sparse_file_for_tests,
         defer_oexcl_on_ebusy=plan.unmount_desktop_mounts,
-    ) as handle:
-        # R1: re-read facts, diskseq, partitions, contents summary, and station probe AFTER
-        # exclusive open and BEFORE unmounting or writing a single byte.
-        disk, layout = _child_reverify_plan(
-            plan,
-            handle=handle,
-            facts_reader=facts_reader,
-            unmount_runner=unmount_runner,
-            redactor=redactor,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=_skip_checks_for_tests,
-        )
-        bootsel_part = layout.partition_by_label("bootsel")
-        if bootsel_part.start_lba != 2048:
-            raise disks.DiskRefusalError(
-                disks.RULE_MIN_SIZE,
-                f"bootsel start LBA must be 2048 (1 MiB), got {bootsel_part.start_lba}",
+    )
+    with _pre_write_refusal_guard(plan.device_path):
+        handle = handle_cm.__enter__()
+    try:
+        with _pre_write_refusal_guard(plan.device_path):
+            # R1: re-read facts, diskseq, partitions, contents summary, and station probe AFTER
+            # exclusive open and BEFORE unmounting or writing a single byte.
+            disk, layout = _child_reverify_plan(
+                plan,
+                handle=handle,
+                facts_reader=facts_reader,
+                unmount_runner=unmount_runner,
+                redactor=redactor,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+                _skip_checks_for_tests=_skip_checks_for_tests,
             )
+            bootsel_part = layout.partition_by_label("bootsel")
+            if bootsel_part.start_lba != 2048:
+                raise disks.DiskRefusalError(
+                    disks.RULE_MIN_SIZE,
+                    f"bootsel start LBA must be 2048 (1 MiB), got {bootsel_part.start_lba}",
+                )
 
-        # Final post-facts/post-open TOCTOU guard right before clearing the partition table.
-        disks.verify_symlink_unchanged(
-            Path(plan.device_path),
-            expected_real_path=plan.expected_real_path,
-            expected_st_rdev=plan.expected_st_rdev,
-            expected_st_ino=plan.expected_st_ino,
-        )
+            # Final post-facts/post-open TOCTOU guard right before clearing the partition table.
+            disks.verify_symlink_unchanged(
+                Path(plan.device_path),
+                expected_real_path=plan.expected_real_path,
+                expected_st_rdev=plan.expected_st_rdev,
+                expected_st_ino=plan.expected_st_ino,
+            )
+            _emit_step("before_clear_table")
 
         # ── Step 1: clear sector 0 and both GPT areas on O_EXCL fd, then BLKRRPART (R2, R5, L2) ──
         t0 = time.monotonic()
-        _emit_step("before_clear_table")
+        _report(CHILD_WRITE_STARTED_MARKER)
         _clear_table_on_fd(handle.fd, layout)
         _emit_step("after_clear_table")
 
@@ -1561,6 +1588,11 @@ def execute_write_plan(
 
         _emit_step("after_gpt")
         _record_step("gpt", 68 * table.SECTOR_SIZE, t0)
+    except BaseException:
+        handle_cm.__exit__(*sys.exc_info())
+        raise
+    else:
+        handle_cm.__exit__(None, None, None)
 
     total_elapsed = time.monotonic() - total_start
     _report(_format_total_line(total_bytes, total_elapsed))
