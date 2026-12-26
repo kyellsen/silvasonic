@@ -87,9 +87,10 @@ just test-cov-all    # Combined coverage map (Unit+Int+System+Smoke+E2E)
 ### Quality Gates
 
 ```bash
-just c               # Static quality gate only (~2-5s, no tests; run by pre-commit):
-                     #   Lock + Ruff + Type-ignore + Tiers + Release + Workflow Audit + ty + Rust Static
-just c --full        # Static gate + Dep Audit + Containerfile Lint (still no tests)
+just c               # Static checks + selective Boundary Gates (run by pre-commit):
+                     #   Lock + Ruff + Type-ignore + Tiers + Release + Workflow Audit + ty
+                     #   + Rust Static + Boundary Gates (when Python, units, contracts or web/ changed)
+just c --full        # Default gate + Dep Audit + Containerfile Lint
 just test            # Dev tests: Unit + Integration + Rust (honours TIERS_BASE; run by pre-push)
 just v               # Manual local verification:
                      #   Static gate + Unit + Rust + DB-Integration Tests (Podman / Testcontainers)
@@ -105,13 +106,13 @@ just attest --dry-run  # Same run, prints the `gh api` call without posting
 ```
 
 > [!NOTE]
-> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check` — static gate only, no tests — and, only when files under `web/` are staged, Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (skips tag-only `refs/tags/...` and delete-only pushes, refuses immediately if a pushed branch ref is not `HEAD` or a tracked file differs from `HEAD` while allowing untracked files, skips redundant local checks when invoked from `just push` via `SILVASONIC_PUSH_VERIFIED_SHA`, and otherwise runs `just check` followed by `just test` narrowed via `TIERS_BASE=<upstream>` for a single branch ref, while global hooks such as `private-address-guard` still run).
+> The versioned Git hooks in `scripts/git-hooks/` (configured via `just install-hooks` / `core.hooksPath`) run `commit-msg` (Conventional Commits), `pre-commit` (`just fix` on staged Python files, `just check` — static checks plus selective boundary gates — and, only when files under `web/` are staged, Biome lint + `svelte-check` via `scripts/web_check.py`), and `pre-push` (skips tag-only `refs/tags/...` and delete-only pushes, refuses immediately if a pushed branch ref is not `HEAD` or a tracked file differs from `HEAD` while allowing untracked files, skips redundant local checks when invoked from `just push` via `SILVASONIC_PUSH_VERIFIED_SHA`, and otherwise runs `just check` followed by `just test` narrowed via `TIERS_BASE=<upstream>` for a single branch ref, while global hooks such as `private-address-guard` still run).
 
 ### When to Run What
 
 | Situation              | Command            | What it covers                                  |
 | ---------------------- | ------------------ | ----------------------------------------------- |
-| Before every commit    | `just c`           | Static gate only, no tests (pre-commit)         |
+| Before every commit    | `just c`           | Static checks + selective boundary gates (pre-commit) |
 | During development     | `just test`        | Unit + Integration + Rust (honours `TIERS_BASE`) |
 | Before every push / PR | `just push`        | Clean-tree selected `just ci`, `git push`, `local-ci` |
 | Local DB/Redis check   | `just v`           | Static gate + Unit + Rust + Integration (Podman) |
@@ -181,7 +182,8 @@ When `TMPDIR` is unset and `/tmp` is a `tmpfs`, the project's test scripts (`scr
 ### Architecture Rules
 
 Unit tests in `tests/unit/test_gate_*.py` hold module boundaries that no
-single service's tests see, so `just test-unit` / `just ci-push` fail when one is crossed. Each lists
+single service's tests see, so `just check` (via selective Boundary Gates) and
+`just test-unit` / `just ci-push` fail when one is crossed. Each lists
 today's deviations by name with the reason; a new deviation is an edit to
 that list, visible in review.
 
@@ -189,7 +191,9 @@ that list, visible in review.
 |---|---|
 | `test_gate_orm_ddl.py` | The SQLAlchemy models of the station and the fleet database describe the tables their migrations build: columns in order, storage type, `NOT NULL`, primary, foreign and unique keys. It builds both databases in memory with the standard library's `sqlite3`, the one database a unit test may open. |
 | `test_gate_table_writers.py` | Each table is written only by the modules listed for it (`TABLE_WRITERS`), found statically in the production code: ORM statements, new rows, attribute writes on rows loaded in the same function, raw SQL. The number of raw SQL data statements may only fall. |
-| `test_gate_imports.py` | No service imports another, `core` no service, `core.schemas` not `core.database`; the Recorder reaches neither the database nor the Station API's schemas and the Fleet Agent not `core.database` through any chain of load-time imports; the Controller imports neither `podman` nor `redis`/`core.redis`; the fleet server imports no station model, settings schema or `core.redis`. Read with `ast`, nothing is imported. |
+| `test_gate_imports.py` | No service imports another, `core` no service, `core.schemas` not `core.database`; the Fleet Agent and Network Helper reach no `core.database`, `sqlalchemy`, `aiosqlite`, or `sqlite3` through any chain of runtime imports (module-level or inside functions); `core.database.pull` and `core.database.analysis_models` are imported by analyzers and `silvasonic.analysis` only; `importlib.import_module`/`__import__` with `silvasonic.*` or unlisted non-literals are rejected; every package declares every third-party module it imports in its own `pyproject.toml`; the Controller imports neither `podman` nor `redis`/`core.redis`; central apps reach only `CENTRAL_ALLOWED_MODULES` (resolving lazy `_HOME` re-exports). Read with `ast`, nothing is imported (plus one fleet startup subprocess check). |
+| `test_gate_central.py` | Central applications (`central/<app>/`) ship a `Containerfile` and a Quadlet (`deploy/<app>/*.container`) built from it, are not started or pulled in by any systemd unit/drop-in, and are excluded from station releases; station deployment trees reference no container engine outside ratcheted per-scope legacy conversion allowances. |
+| `test_gate_paths.py` | Every call or reference to a resolver of `core/paths.py` or `marker_path` comes from a package listed in `RESOLVER_OWNERSHIP` (separately for readers and writers where static taint analysis distinguishes them); hand-built paths, `DEFAULT_*` constants, and path environment variable reads below the station data root outside `core/paths.py` are reported. |
 
 ### Integration Tests
 
@@ -371,7 +375,9 @@ checkout meanwhile.
 WARN. On GitHub the job `ci` sets it, since the job `web` runs the same gate
 from a fresh checkout and checks that no tracked file changed; the summary
 there says "runs in the web job".
-`just c` and `just v` have no Web Gate.
+`just c` runs only the fast web boundary test (`web/src/lib/boundaries.test.ts`)
+inside `Boundary Gates` when `web/` changed (and honours `SILVASONIC_WEB_GATE=skip`);
+neither `just c` nor `just v` runs the full `pnpm run gate` Web Gate.
 
 **Build Images** labels every image it builds with a build ID of this run
 (`SILVASONIC_BUILD_ID`, label `org.silvasonic.build`) and removes the

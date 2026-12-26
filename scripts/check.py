@@ -1,4 +1,4 @@
-"""Fast static quality gate (no tests by default).
+"""Fast quality gate: static checks plus selective boundary gates.
 
 Usage:
     python3 scripts/check.py [--full | --static | --verify] [paths...]
@@ -14,16 +14,22 @@ Runs (in order):
     8. Workflow Audit      - zizmor offline audit of ``.github/``
     9. ty check            - static type checking ([tool.ty] in pyproject.toml)
    10. Rust Static         - ``cargo fmt --check`` and ``cargo clippy -- -D warnings``
+   11. Boundary Gates      - selective boundary tests when Python, units, contracts, or ``web/``
+                             changed (omitted under ``--verify`` and in ``scripts/ci.py``, where
+                             ``Unit Tests`` and ``Web Gate`` already run them)
 
-Default ``just check`` (and ``--static``) runs static stages only, with no tests.
-``--verify`` (``just v``) adds Unit Tests, Rust Tests, and Integration Tests.
+Default ``just check`` (and ``--static``) runs the static stages plus selective
+Boundary Gates.  ``--verify`` (``just v``) replaces Boundary Gates with the
+full Unit Tests, Rust Tests, and Integration Tests.
 
-Paths narrow ruff and ty to those files or folders; without them both
-check the whole workspace (``.``).
+Paths narrow ruff, ty, and Boundary Gates to those files or folders; without
+them ruff and ty check the whole workspace (``.``) and Boundary Gates narrows
+by uncommitted and committed-since-merge-base changes (failing closed when clean
+at the base).
 
 Ruff, the type-ignore scan, the tier and release checks, the workflow audit,
-ty and Rust Static always all run so the developer gets full lint+type feedback
-in a single pass.
+ty, Rust Static, and Boundary Gates always all run so the developer gets full
+lint, type, and boundary feedback in a single pass.
 """
 
 from __future__ import annotations
@@ -620,13 +626,14 @@ def _run_pytest_stage(cmd_func: Callable[[], list[str]], label: str) -> int:
 
 
 def main() -> None:
-    """Run the static quality gate (no tests by default).
+    """Run the fast quality gate (static checks plus selective boundary gates).
 
     Flags:
         --full    Include non-critical full static checks (Dep Audit and
-                  Containerfile Lint); still runs no tests.
-        --static  Backwards-compatible alias for the default static-only mode.
-        --verify  Also run unit, Rust, and integration tests (``just v``).
+                  Containerfile Lint) alongside Boundary Gates.
+        --static  Backwards-compatible alias for the default mode.
+        --verify  Replace Boundary Gates with full unit, Rust, and integration
+                  tests (``just v``).
 
     Non-critical stages (Lock-File Check, Dep Audit, Containerfile Lint) may
     fail without aborting the pipeline.  Critical stages abort on failure.
