@@ -1473,3 +1473,50 @@ class TestSeededPathViolations:
         assert any("api.other_joins" in msg and "Path(" in msg for msg in hb_v), hb_v
         assert any("api.other_joins" in msg and "+ '/processor'" in msg for msg in hb_v), hb_v
         assert any("controller.self_attr" in msg and "self._data_root" in msg for msg in hb_v), hb_v
+
+    def test_r4_finding1_self_attr_writes_and_module_constants_in_methods_caught(self) -> None:
+        """Review r4 F1: writes via self.<attr> and module constants used in methods fail."""
+        sources = _sources_of(
+            {
+                "silvasonic.birdnet.class_write": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "class BirdnetWorker:\n"
+                    "    def __init__(self) -> None:\n"
+                    "        self._rec = recorder_dir()\n"
+                    "    def wipe(self) -> None:\n"
+                    "        (self._rec / 'm' / 'a.flac').unlink()\n"
+                ),
+                "silvasonic.birdnet.same_method_self_write": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "class BirdnetWorker:\n"
+                    "    def wipe(self) -> None:\n"
+                    "        self._rec = recorder_dir()\n"
+                    "        (self._rec / 'm' / 'a.flac').unlink()\n"
+                ),
+                "silvasonic.processor.module_const_parent": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "_REC = recorder_dir()\n"
+                    "class Processor:\n"
+                    "    def disable(self) -> None:\n"
+                    "        (_REC.parent / 'config' / 'modules' / 'bats.enabled').unlink()\n"
+                ),
+                "silvasonic.controller.module_const_root": (
+                    "from silvasonic.core.paths import data_root\n"
+                    "_ROOT = data_root()\n"
+                    "class Controller:\n"
+                    "    def peek(self):\n"
+                    "        return _ROOT / 'processor'\n"
+                ),
+            }
+        )
+        own_v, hb_v, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        assert any(
+            "birdnet.class_write" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any(
+            "birdnet.same_method_self_write" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any("processor.module_const_parent" in msg for msg in hb_v), hb_v
+        assert any("controller.module_const_root" in msg for msg in hb_v), hb_v
