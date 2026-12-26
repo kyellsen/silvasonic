@@ -419,6 +419,24 @@ def _scan_module(
     # Track local name -> fully qualified imported module across lexical scopes.
     bindings_stack: list[dict[str, str]] = [{}]
     scope_stack: list[str] = ["<module>"]
+    handled_dynamic_ref_ids: set[int] = set()
+
+    def mark_expr_chain(expr: ast.AST) -> None:
+        cur: ast.AST = expr
+        while isinstance(cur, ast.Attribute):
+            handled_dynamic_ref_ids.add(id(cur))
+            cur = cur.value
+        handled_dynamic_ref_ids.add(id(cur))
+
+    def is_getattr_call(node: ast.Call) -> bool:
+        chain = _attr_chain(node.func)
+        if not chain:
+            return False
+        if len(chain) == 1:
+            return chain[0] == "getattr" or resolve_binding(chain[0]) == "builtins.getattr"
+        root_bound = resolve_binding(chain[0])
+        full = ".".join([root_bound, *chain[1:]]) if root_bound is not None else ".".join(chain)
+        return full == "builtins.getattr"
 
     def resolve_binding(local_name: str) -> str | None:
         for frame in reversed(bindings_stack):
@@ -519,6 +537,7 @@ def _scan_module(
         elif isinstance(node, ast.Call):
             dyn_kind = classify_dynamic_call(node)
             if dyn_kind is not None:
+                mark_expr_chain(node.func)
                 name_expr = call_arg(node, 0, "name")
                 literal_target: str | None = None
                 if isinstance(name_expr, ast.Constant) and isinstance(name_expr.value, str):
@@ -549,17 +568,62 @@ def _scan_module(
                 )
                 if literal_target is not None:
                     found.append(Import(module, literal_target, node.lineno, eager, in_tc))
+            elif is_getattr_call(node) and node.args:
+                obj_target = resolved_dynamic_target(node.args[0])
+                attr_arg = node.args[1] if len(node.args) >= 2 else None
+                attr_lit = (
+                    attr_arg.value
+                    if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)
+                    else None
+                )
+                if obj_target == "importlib":
+                    dynamic.append(
+                        DynamicImport(
+                            importer=module,
+                            scope=current_scope(),
+                            line=node.lineno,
+                            call_name="getattr(importlib, ...)",
+                            literal_target=None,
+                        )
+                    )
+                elif obj_target == "builtins" and (attr_lit is None or attr_lit == "__import__"):
+                    dynamic.append(
+                        DynamicImport(
+                            importer=module,
+                            scope=current_scope(),
+                            line=node.lineno,
+                            call_name="getattr(builtins, '__import__')",
+                            literal_target=None,
+                        )
+                    )
             for child in ast.iter_child_nodes(node):
                 visit(child, eager=eager, in_tc=in_tc)
-        elif isinstance(node, ast.Attribute):
-            chain = _attr_chain(node)
-            if chain and len(chain) >= 2:
-                root_bound = resolve_binding(chain[0])
-                if root_bound is not None:
-                    full = ".".join([root_bound, *chain[1:]])
-                    if full.startswith("silvasonic."):
-                        found.append(Import(module, full, node.lineno, eager, in_tc))
-            visit(node.value, eager=eager, in_tc=in_tc)
+        elif isinstance(node, ast.Name | ast.Attribute):
+            if (
+                id(node) not in handled_dynamic_ref_ids
+                and not isinstance(node.ctx, ast.Store)
+                and (dyn_ref := resolved_dynamic_target(node))
+                in {"importlib.import_module", "builtins.__import__"}
+            ):
+                mark_expr_chain(node)
+                dynamic.append(
+                    DynamicImport(
+                        importer=module,
+                        scope=current_scope(),
+                        line=node.lineno,
+                        call_name=dyn_ref,
+                        literal_target=None,
+                    )
+                )
+            if isinstance(node, ast.Attribute):
+                chain = _attr_chain(node)
+                if chain and len(chain) >= 2:
+                    root_bound = resolve_binding(chain[0])
+                    if root_bound is not None:
+                        full = ".".join([root_bound, *chain[1:]])
+                        if full.startswith("silvasonic."):
+                            found.append(Import(module, full, node.lineno, eager, in_tc))
+                visit(node.value, eager=eager, in_tc=in_tc)
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             bindings_stack.append({})
             scope_stack.append(node.name)
