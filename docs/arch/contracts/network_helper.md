@@ -24,7 +24,7 @@ This contract defines the complete process boundary — wire schema, framing, ch
 *   **Second line on the same connection:** Ignored. The helper reads exactly one line, writes one response line, and closes the connection; any second line written on the same socket is never parsed or executed.
 *   **Half line (EOF before `\n`):** The helper closes the connection with **no response** (0 bytes).
 *   **Empty or whitespace-only line (`\n`, `"   \n"`):** Fails JSON decoding; the helper answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes.
-*   **Bytes that are not valid UTF-8:** Fails UTF-8/JSON decoding; the helper answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes.
+*   **Strict UTF-8 & RFC 8259 JSON:** The line must be valid UTF-8 without a byte order mark (UTF-8 BOM `0xEF 0xBB 0xBF`, UTF-16BE/LE, and invalid UTF-8 bytes are all rejected) and must conform to standard RFC 8259 JSON (non-standard tokens `NaN`, `Infinity`, and `-Infinity` are rejected). Any failure answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes.
 *   **Compact response encoding:** Responses are serialized as single-line UTF-8 JSON with `separators=(",", ":")` and trailing `\n`. Null optional envelope keys (`result` on error, `error` on success, `detail`/`errors` when null inside `error`) are omitted, whereas `"id": null` is always kept on `unreadable.error`.
 
 ## 3. Order of Checks (AS-IS)
@@ -35,7 +35,7 @@ Every incoming connection passes through the following checks in strict order; t
 2.  **Framing, read timeout, and size limit:** Reads until `\n` with a `65536`-byte limit (LF included) and a `5.0 s` read timeout.
     *   EOF before `\n` or read timeout → closed with **no response** (0 bytes).
     *   Exceeding `65536` bytes → `unreadable.error` (`v: 1`, `id: null`, `ok: false`, `error.code: "invalid"`).
-3.  **UTF-8, JSON object, and canonical UUID `id`:** The line must be valid UTF-8, decode to a JSON object (`{...}`), and carry string `id` matching `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`. Any failure answers `unreadable.error` (`id: null`, `code: "invalid"`). From step 4 onward, the helper always echoes the request's `id`.
+3.  **Strict UTF-8, JSON object, and canonical UUID `id`:** The line must be strict UTF-8 (no BOM, no UTF-16), decode as strict RFC 8259 JSON (no `NaN`/`Infinity`) to a JSON object (`{...}`), and carry string `id` matching `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`. Any failure answers `unreadable.error` (`id: null`, `code: "invalid"`). From step 4 onward, the helper always echoes the request's `id` in **canonical lowercase hyphenated form** (uppercase hex digits are accepted on input and normalised to lowercase).
 4.  **Protocol version (`v`):** `v` must be the exact JSON integer `1` (never omitted, `null`, boolean `true`/`false`, float `1.0`, string `"1"`, or any integer other than `1`). Failure answers `unsupported_version` with the echoed `id`.
 5.  **Operation (`op`):** `op` must be a string in the closed set `{status, update_wifi, scan, list_networks, add_network, update_network, remove_network, connect}`. Failure answers `unsupported_operation` with the echoed `id`.
 6.  **Strict parameter and envelope validation:** Validates the full request against the operation's strict schema (`extra="forbid"` on request envelope and `args`, strict JSON types, null guards, non-empty merge patches, numeric bounds, UTF-8 SSID byte length, ISO 3166-1 alpha-2 country, WPA2/WPA3 passphrase rules). Failure answers `invalid` with `error.errors: [{field, code}]` and never echoes any input value.
@@ -59,7 +59,7 @@ Every incoming connection passes through the following checks in strict order; t
 | `unsupported_operation` | Failure | Any | `503 network_unavailable` |
 | `internal` | Failure | Any | `503 network_unavailable` |
 
-The Station API client **never** forwards `error.detail` from the helper; it emits its own problem text. Any refusal code outside `REFUSALS[op]`, any unknown error code, any transport/timeout/EOF/size error, any `v != 1`, any mismatched `id`, or any `result` that fails the operation's response schema maps to `503 network_unavailable` (never `500`).
+The Station API client **never** forwards `error.detail` from the helper; it emits its own problem text. `error.detail` is **informational, non-normative human-readable prose** for operator diagnostics — clients MUST match only on `error.code` and `error.errors`, while helpers SHOULD emit a short non-empty English sentence containing no secrets or request values (for example, `add_network.error.json` illustrates `"The network was not stored"` whereas the Python helper emits `"The request arguments are not valid"`). Every other envelope, result, and error field and key set is normative: a v1.0 helper MUST NOT emit undocumented extra keys. Any refusal code outside `REFUSALS[op]`, any unknown error code, any transport/timeout/EOF/size error, any `v != 1`, any mismatched `id`, or any `result` that fails the operation's response schema maps to `503 network_unavailable` (never `500`).
 
 ### 4.2 Field Validation Codes (`error.errors`)
 
@@ -108,7 +108,7 @@ The Station API client maps `network_id` and `confirm` to bare parameter names a
 | --- | --- | --- | --- |
 | Helper request read timeout | `5.0 s` | Internal (`DEFAULT_READ_TIMEOUT_S`) | Closes connection with no response |
 | Connection trial rollback timeout | `90 s` | `SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S` | NetworkManager rolls back checkpoint autonomously (even if helper died); helper records `outcome: "rolled_back", reason: "timeout"` |
-| Helper activation poll interval | `0.5 s` | Internal (`_POLL_INTERVAL_S`) | Polls Wi-Fi device state monotonically until activated with IPv4, failed, or timeout |
+| Helper activation watch & poll interval | `0.5 s` | Internal (`_POLL_INTERVAL_S`) | Subscribes to `Device.StateChanged` before `ActivateConnection` (so transient `FAILED` (120) → `DISCONNECTED` (30) transitions are never missed) and polls monotonically until activated with IPv4, failed, or timeout |
 | Station API client timeout (normal ops) | `10.0 s` | `NetworkHelper(timeout_s=...)` | Client raises `503 network_unavailable` |
 | Station API client timeout (`scan`) | `20.0 s` | `NetworkHelper(scan_timeout_s=...)` | Client raises `503 network_unavailable` |
 
@@ -170,13 +170,18 @@ A password **MUST NEVER** appear in:
 ### 10.1 `last_trial.json`
 
 *   **Schema:** `#/$defs/WifiTrial` in `contracts/network-helper/schema.json` (contains `network_id`, `replaces_network_id`, `ssid`, `outcome`, `reason`, `started_at`, `finished_at` — never any password).
-*   **Atomic write & permissions:** Written to `<state_path>.tmp` opened with mode `0600`, flushed and `fsync`ed, then atomically renamed over `<state_path>` via `os.replace()`.
+*   **Atomic write & permissions:** Written to `<state_path>.tmp` opened with mode `0600`, flushed and `fsync`ed, then atomically renamed over `<state_path>` via `os.replace()`. State persistence is best-effort: if the state directory is unwritable (e.g. read-only filesystem), the helper logs `network_helper.state_save_failed` without aborting the request or skipping trial monitoring.
 *   **Lifecycle:** Written when a trial starts (`outcome: "running"`, `finished_at: null`) and updated when it finishes (`outcome: "connected"` or `"rolled_back"`).
-*   **Crash / kill recovery:** On startup, if `last_trial.json` exists with `outcome == "running"`, the helper converts it to `outcome: "rolled_back"`, `reason: "timeout"`, `finished_at: <current UTC timestamp>` and persists it atomically so a killed daemon never stays stuck in `trial_running`. If `last_trial.json` is missing, unreadable, or corrupt JSON, `status` reports `last_trial: null` and logs `network_helper.state_load_failed`.
+*   **Crash / kill recovery:** On startup, if `last_trial.json` exists with `outcome == "running"`, the helper inspects NetworkManager's `Checkpoints` property before announcing `READY=1`:
+    *   If NetworkManager still holds an active checkpoint (quick daemon restart while the trial is in flight), the helper keeps `outcome: "running"` so the write lock stays active (preventing newly added profiles from being silently deleted by `DELETE_NEW_CONNECTIONS`), and monitors the checkpoint in the background until it commits (`connected`) or rolls back (`rolled_back` / `timeout`).
+    *   If NetworkManager reports no active checkpoints, the helper resolves immediately (`connected` if the target profile is active, else `rolled_back` with `reason: "timeout"` and `finished_at: <current UTC timestamp>`) and persists atomically.
+    *   If NetworkManager is unreachable on startup, the helper keeps `outcome: "running"` only while `started_at + trial_timeout_s` is still in the future, and resolves to `rolled_back` / `timeout` immediately if the timeout window has already passed.
+    *   If `last_trial.json` is missing, unreadable, or corrupt JSON, `status` reports `last_trial: null` and logs `network_helper.state_load_failed`.
 
 ### 10.2 `wifi-country`
 
-*   Stored at `<STATE_DIR>/wifi-country` as `<CC>\n` (uppercase ISO 3166-1 alpha-2) via atomic `.tmp` rename. Missing, empty, invalid, or `"00"` reads as `null`.
+*   **AS-IS:** Stored at `<STATE_DIR>/wifi-country` as `<CC>\n` (uppercase ISO 3166-1 alpha-2) via atomic `.tmp` rename. Missing, empty, invalid, or `"00"` reads as `null`.
+*   **TO-BE (ADR-0048 §2.1):** The regulatory country belongs in the operating system's regulatory setting rather than an isolated helper file; `wifi-country` is the interim AS-IS store until the station regulatory-domain wiring is completed (tracked in `docs/development/milestones/milestone_0_11_0.md`).
 
 ## 11. Compatibility (B-2)
 
@@ -185,3 +190,51 @@ Within major version `1`:
 *   Wire requests carry `v: 1` strictly and forbid unknown fields (`additionalProperties: false`).
 *   Wire responses (`*Response`, `ErrorResponse`, result models) and `last_trial.json` ignore unknown fields at every level so additive v1 minor changes remain backward-compatible.
 *   The `NetworkHelperContract` wrapper validates `valid_unknown_top_level_field.json` and `valid_unknown_nested_field.json`, and all 32 golden messages in `contracts/network-helper/messages/` plus all cases in `contracts/network-helper/examples/wire_vectors.json` are language-neutral fixtures runnable by both Python and Rust implementations.
+
+## 12. Rule Coverage Index (`wire_vectors.json`)
+
+Every observable rule above is backed by language-neutral cases in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json):
+
+| Rule ID | Section |
+| --- | --- |
+| `framing.empty_line` | §2 Empty / whitespace-only lines |
+| `framing.half_line` | §2 Half-line EOF without `\n` |
+| `framing.non_utf8` | §2 Strict UTF-8 (invalid bytes, UTF-8 BOM, UTF-16BE) |
+| `framing.strict_json` | §2 Strict RFC 8259 JSON (no `NaN`/`Infinity`) |
+| `framing.one_request_per_connection` | §2 Second line on same socket ignored |
+| `framing.size_limit` | §2 Exact 64 KiB boundary (`65536` ok, `65537` rejected) |
+| `framing.read_timeout` | §3 / §6 Per-connection read timeout closes with 0 bytes |
+| `peer.uid_and_gid_both_required` | §8 Both UID and primary GID must match when both configured |
+| `peer.comma_only_fail_closed` | §8 Comma-only allowlist fails closed |
+| `order.peer_first` | §3 Peer identity checked before framing/JSON |
+| `order.json_before_version` | §3 Valid JSON object + canonical UUID `id` checked before `v` |
+| `order.id_canonical_lowercase` | §3 Uppercase UUID `id` accepted and echoed lowercase |
+| `order.version_before_operation` | §3 `v` checked before `op` |
+| `order.operation_before_parameters` | §3 `op` checked before `args` |
+| `strict.version` | §3 / §5 Strict integer `v: 1` (no bool, float, string, missing) |
+| `strict.types` | §5 No JSON type coercion |
+| `strict.unknown_field` | §5 Unknown top-level and `args` fields rejected |
+| `strict.null_guard` | §5 `null` rejected on non-password arguments |
+| `strict.merge_patch` | §5 Empty merge patches rejected |
+| `strict.omit_args_on_reads` | §5 Omitted `args` accepted on `status`, `scan`, `list_networks` |
+| `strict.password_null_vs_absent` | §5 `password: null` clears secret; absent `password` preserves it |
+| `secrets.never_in_answer_or_log` | §7 Passwords never appear in answers, errors, or logs |
+| `ops.update_wifi` | §3 / §4 `update_wifi` success |
+| `ops.scan` | §3 / §4 `scan` success |
+| `ops.list_networks` | §3 / §4 `list_networks` success |
+| `ops.add_network` | §3 / §4 `add_network` success |
+| `ops.update_network` | §3 / §4 `update_network` success |
+| `ops.remove_network` | §3 / §4 `remove_network` success |
+| `ops.connect` | §3 / §4 `connect` success |
+| `error.field_mapping` | §4.2 Every per-field validation code |
+| `error.last_uplink` | §4.1 `last_uplink` refusal on `update_wifi` and `remove_network` |
+| `error.trial_running` | §4.1 `trial_running` refusal during active trial |
+| `error.not_found` | §4.1 `not_found` refusal for unknown and non-Wi-Fi profiles |
+| `error.networkmanager_unavailable` | §4.1 `networkmanager_unavailable` when NM is absent |
+| `error.internal` | §4.1 `internal` when scan fails |
+| `operator.exit_codes` | §9 Exit code `1` on unknown user / unknown socket group |
+| `operator.socket_hardening` | §8 Non-socket file or symlink at socket path left intact, exit `1` |
+| `operator.readiness_and_mode` | §8 / §9 `READY=1`, `0660`, `STOPPING=1`, exit `0`, unlink |
+| `operator.last_trial_recovery` | §10.1 Orphaned `running` trial recovered atomically (`0600`) |
+| `operator.corrupt_last_trial` | §10.1 Corrupt `last_trial.json` reports `last_trial: null` |
+| `operator.wifi_country` | §10.2 `00` reads as `null`; `update_wifi(country)` persists `<CC>\n` |

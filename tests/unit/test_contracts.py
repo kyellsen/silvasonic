@@ -2219,12 +2219,26 @@ class TestNetworkHelperContract:
         vectors = _load_json(CONTRACTS_DIR / "network-helper" / "examples" / "wire_vectors.json")
         assert vectors["protocol_version"] == 1
         assert vectors["max_message_bytes"] == 65536
-        assert len(vectors["helper_cases"]) >= 25
-        assert len(vectors["operator_cases"]) >= 4
-        assert len(vectors["client_cases"]) >= 20
+        assert len(vectors["helper_cases"]) >= 60
+        assert len(vectors["operator_cases"]) >= 8
+        assert len(vectors["client_cases"]) >= 25
         names = [
             case["name"]
             for section in ("helper_cases", "operator_cases", "client_cases")
             for case in vectors[section]
         ]
         assert len(names) == len(set(names)), "Duplicate case names in wire_vectors.json"
+
+        # Every rule ID indexed in docs/arch/contracts/network_helper.md §12 must have a case.
+        prose_spec = (ROOT / "docs" / "arch" / "contracts" / "network_helper.md").read_text(
+            encoding="utf-8"
+        )
+        indexed_rules = set(re.findall(r"^\|\s*`([a-z0-9_]+\.[a-z0-9_]+)`\s*\|", prose_spec, re.M))
+        assert indexed_rules, "No rule IDs found in docs/arch/contracts/network_helper.md §12"
+        vector_rules = {
+            case["rule"]
+            for section in ("helper_cases", "operator_cases")
+            for case in vectors[section]
+        }
+        missing = indexed_rules - vector_rules
+        assert not missing, f"Documented rules without wire_vectors.json cases: {sorted(missing)}"
