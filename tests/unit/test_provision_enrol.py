@@ -1622,3 +1622,197 @@ class TestReview1FindingF3AndF7EnrolRecovery:
         assert live_final == [res2.token_id]
         assert res2.token_id != orphan_tid
         disk_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingM1AutomountedEnrol:
+    """Review 4 M1 & fault m15: enrol defers ext4 checks on desktop-automounted media to child."""
+
+    @staticmethod
+    def _automounted_pair(disk_path: Path, serial: str = "M1-AUTO") -> tuple[Any, Any]:
+        import dataclasses
+
+        from _provision import disks
+
+        d = _disk_info_for_sparse(disk_path, serial=serial)
+        ch = disks.DiskChild(
+            path=f"{disk_path}6",
+            name="sdx6",
+            node_type="part",
+            fstype="ext4",
+            label="data",
+            partlabel="data",
+            size_bytes=1,
+            is_swap=False,
+            mountpoints=("/run/media/op/data",),
+        )
+        return (
+            dataclasses.replace(d, children=(ch,)),
+            dataclasses.replace(d, children=(dataclasses.replace(ch, mountpoints=()),)),
+        )
+
+    @pytest.mark.parametrize("dirty_while_mounted", [False, True])
+    def test_m1_enrol_automounted_medium_unmounts_drops_cache_and_succeeds(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        dirty_while_mounted: bool,
+    ) -> None:
+        """M1 (probe p4) & m15: mounted ext4 defers dirty flag to child after unmount + fadvise."""
+        from _provision import disks, writer
+
+        _b, _c, batch, _s, disk_path, _d, _w = _write_offline_medium(tmp_path)
+        mounted_d, unmounted_d = self._automounted_pair(disk_path)
+        state = {"d": mounted_d}
+        off = disks.probe_existing_station_data(disk_path).data_offset_bytes
+        assert off is not None
+        tgt = f"{disk_path}?offset={off}"
+        if dirty_while_mounted:
+            subprocess.run(["debugfs", "-w", "-R", "feature needs_recovery", tgt], check=True)
+
+        events: list[str] = []
+
+        def _umount(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            events.append("umount:" + " ".join(cmd))
+            state["d"] = unmounted_d
+            if dirty_while_mounted:
+                subprocess.run(["debugfs", "-w", "-R", "feature ^needs_recovery", tgt], check=True)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        real_fadvise = getattr(os, "posix_fadvise", None)
+
+        def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+            if advice == getattr(os, "POSIX_FADV_DONTNEED", 4):
+                events.append("fadvise_dontneed")
+            if real_fadvise is not None:
+                real_fadvise(fd, offset, length, advice)
+
+        prompts: list[str] = []
+
+        def _confirm(p: str) -> str:
+            prompts.append(p)
+            return "y"
+
+        tr = _asgi_transport(real_fleet_client)
+        with monkeypatch.context() as mp:
+            if real_fadvise is not None:
+                mp.setattr(os, "posix_fadvise", _spy_fadvise)
+            res = writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [state["d"]],
+                confirm_fn=_confirm,
+                enrol_child_runner=_enrol_child_for(lambda: [state["d"]], unmount_runner=_umount),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        assert any(ev.startswith("umount:") for ev in events), f"umount not called: {events}"
+        if real_fadvise is not None:
+            um_idx = next(i for i, ev in enumerate(events) if ev.startswith("umount:"))
+            assert any(ev == "fadvise_dontneed" for ev in events[um_idx + 1 :]), events
+        assert len(prompts) == 1
+        assert "mounted" in prompts[0].lower() and "unmount" in prompts[0].lower(), prompts[0]
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [res.token_id]
+        disk_path.unlink(missing_ok=True)
+
+    def test_m1_enrol_automounted_still_dirty_after_unmount_refuses_and_revokes_token(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """M1: if child still sees dirty ext4 after unmount, it refuses and revokes token."""
+        from _provision import disks, writer
+
+        _b, _c, batch, _s, disk_path, _d, _w = _write_offline_medium(tmp_path)
+        mounted_d, unmounted_d = self._automounted_pair(disk_path, serial="M1-DIRTY")
+        state = {"d": mounted_d}
+        off = disks.probe_existing_station_data(disk_path).data_offset_bytes
+        assert off is not None
+        tgt = f"{disk_path}?offset={off}"
+        subprocess.run(["debugfs", "-w", "-R", "feature needs_recovery", tgt], check=True)
+        before = _sparse_disk_fingerprint(disk_path)
+
+        umount_calls: list[list[str]] = []
+
+        def _umount_leaves_dirty(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            umount_calls.append(cmd)
+            state["d"] = unmounted_d
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        tr = _asgi_transport(real_fleet_client)
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [state["d"]],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(
+                    lambda: [state["d"]], unmount_runner=_umount_leaves_dirty
+                ),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        assert exc_info.value.rule == disks.RULE_DIRTY_FS
+        assert umount_calls, "child must unmount before judging dirty flag"
+        assert _sparse_disk_fingerprint(disk_path) == before
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+        disk_path.unlink(missing_ok=True)
+
+    def test_m1_enrol_automounted_unreadable_mounted_facts_decided_by_child_after_unmount(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """M1: unreadable station-id/gid while mounted are deferred to child after unmount."""
+        from _provision import disks, writer, writer_child
+
+        _b, _c, batch, _s, disk_path, _d, _w = _write_offline_medium(tmp_path)
+        mounted_d, unmounted_d = self._automounted_pair(disk_path, serial="M1-DEFER")
+        state = {"d": mounted_d}
+        real_probe = disks.probe_existing_station_data(disk_path)
+
+        # Simulate parent inspection seeing unreadable ext4 facts while mounted (only GPT intact).
+        mounted_probe = disks.ExistingStationProbe(
+            has_six_labels=True,
+            station_id=None,
+            probe_error="in-flight ext4 metadata while mounted",
+            data_needs_recovery=True,
+            data_silvasonic_gid=None,
+            gpt_guid=real_probe.gpt_guid,
+        )
+
+        def _fake_inspect(_path: Path, **_k: Any) -> writer_child.DiskInspection:
+            return writer_child.DiskInspection(
+                disk=mounted_d,
+                all_disks=(mounted_d,),
+                station_probe=mounted_probe,
+                contents_summary="mounted station disk",
+            )
+
+        def _umount(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            state["d"] = unmounted_d
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        tr = _asgi_transport(real_fleet_client)
+        res = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [state["d"]],
+            confirm_fn=lambda _p: "y",
+            inspector_runner=_fake_inspect,
+            enrol_child_runner=_enrol_child_for(lambda: [state["d"]], unmount_runner=_umount),
+            _allow_sparse_file_for_tests=True,
+        )
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [res.token_id]
+        disk_path.unlink(missing_ok=True)
