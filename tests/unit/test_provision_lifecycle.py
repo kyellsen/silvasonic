@@ -1743,3 +1743,226 @@ ledger.release_station_reservation(lp, "Shared One")
                 release_file.write_text("go", encoding="ascii")
                 _out, err = proc.communicate(timeout=15)
                 assert proc.returncode == 0, err
+
+    @pytest.mark.parametrize("holder_cmd", ["deliver", "retire"])
+    def test_r14_both_sides_real_commands_never_change_same_station(
+        self, tmp_path: Path, holder_cmd: str
+    ) -> None:
+        """R14: real deliver_batch / retire_station running in process 1 blocks process 2."""
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 5, 1, 12, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "r14_real.toml", station_names=("Two Sides",))
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="Two Sides")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Two Sides",
+                host="silvasonic-two-sides",
+                timestamp=_iso(t0),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(tc, sec, _make_report(sid, station_name="Two Sides", sent_at=t0))
+                == 204
+            )
+            clock.advance(minutes=6)
+
+            ready_file = tmp_path / "cmd_ready"
+            release_file = tmp_path / "cmd_release"
+            station_doc = tc.get(f"/api/v1/stations/{sid}").json()
+
+            # Process 1 runs the REAL lifecycle command and pauses inside confirm_fn while holding
+            # the station claim, then declines cleanly when released.
+            cmd_holder = f"""
+import datetime as dt, json, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import lifecycle
+
+doc = json.loads({json.dumps(station_doc)!r})
+
+def _tr(m, u, h, b, timeout):
+    if m == "GET" and "/stations?" in u:
+        return 200, {{}}, json.dumps({{"items": [doc], "next_cursor": None}}).encode("utf-8")
+    if m == "GET" and "/stations/" in u:
+        return 200, {{}}, json.dumps(doc).encode("utf-8")
+    return 500, {{}}, b"{{}}"
+
+def _confirm(_prompt):
+    Path({str(ready_file)!r}).write_text("ready", encoding="ascii")
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline and not Path({str(release_file)!r}).exists():
+        time.sleep(0.05)
+    return "no-cancel"
+
+try:
+    if {holder_cmd!r} == "deliver":
+        lifecycle.deliver_batch(
+            Path({str(batch)!r}),
+            fleet_admin_url={ADMIN_URL!r},
+            fleet_transport=_tr,
+            confirm_fn=_confirm,
+            now=dt.datetime(2027, 5, 1, 12, 6, 0, tzinfo=dt.UTC),
+        )
+    else:
+        lifecycle.retire_station(
+            Path({str(batch)!r}),
+            station_name="Two Sides",
+            fleet_admin_url={ADMIN_URL!r},
+            fleet_transport=_tr,
+            confirm_fn=_confirm,
+            now=dt.datetime(2027, 5, 1, 12, 6, 0, tzinfo=dt.UTC),
+        )
+except lifecycle.LifecycleError:
+    pass
+"""
+            proc = subprocess.Popen(
+                [sys.executable, "-c", cmd_holder],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline and not ready_file.exists():
+                    time.sleep(0.02)
+                assert ready_file.exists(), "command holder did not reach confirm_fn"
+
+                tr = _asgi_transport(tc)
+                with pytest.raises(ledger.LedgerError, match="active claim held by live process"):
+                    lifecycle.deliver_batch(
+                        batch,
+                        fleet_admin_url=ADMIN_URL,
+                        fleet_transport=tr,
+                        confirm_fn=lambda _p: pytest.fail("must not prompt while claimed"),
+                        now=clock.now,
+                    )
+                with pytest.raises(ledger.LedgerError, match="active claim held by live process"):
+                    lifecycle.retire_station(
+                        batch,
+                        station_name="Two Sides",
+                        fleet_admin_url=ADMIN_URL,
+                        fleet_transport=tr,
+                        confirm_fn=lambda _p: pytest.fail("must not prompt while claimed"),
+                        now=clock.now,
+                    )
+            finally:
+                release_file.write_text("go", encoding="ascii")
+                _out, err = proc.communicate(timeout=15)
+                assert proc.returncode == 0, err
+
+
+class TestReplacedUnseenAndDocsR2R13R17R21:
+    """R2 (unseen since replaced), R13 (retire caveats in guide), R17 (--help & AS-IS), R21 (L4)."""
+
+    def test_r2_replaced_more_than_ten_minutes_ago_with_only_old_report_triggers_bootloader(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 5, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "rep_bl.toml", station_names=("Replaced Silent",))
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="Replaced Silent")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Replaced Silent",
+                host="silvasonic-replaced-silent",
+                timestamp=_iso(t0),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            # Old medium reported at t0 + 2 min.
+            clock.advance(minutes=2)
+            assert (
+                _submit_report(
+                    tc, sec, _make_report(sid, station_name="Replaced Silent", sent_at=clock.now)
+                )
+                == 204
+            )
+            # Replaced at t0 + 10 min; now is t0 + 21 min (> 10 min since replaced, no new report).
+            clock.advance(minutes=8)
+            _append_ledger_event(
+                batch,
+                event="replaced",
+                station_id=sid,
+                name="Replaced Silent",
+                host="silvasonic-replaced-silent",
+                timestamp=_iso(clock.now),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            clock.advance(minutes=11)
+
+            report = lifecycle.inspect_batch_status(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                now=clock.now,
+            )
+            row = report.stations[0]
+            assert row.needs_attention is True
+            act = (row.action or "").lower()
+            assert (
+                act.index("bootloader")
+                < act.index("power")
+                < act.index("network")
+                < act.index("microphone")
+            ), act
+
+    def test_r17_cli_help_names_all_seven_commands_and_guide_is_as_is_with_r13_r21(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(PROVISION_DIR / "provision.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        for cmd in ("check", "write", "enrol", "replace", "status", "deliver", "retire"):
+            assert cmd in proc.stdout, f"{cmd!r} missing from --help"
+
+        guide = (REPO_ROOT / "docs" / "deployment" / "provisioning.md").read_text(encoding="utf-8")
+        # No heading with TO-BE may remain for any command that exists.
+        for line in guide.splitlines():
+            if line.startswith("#") and "TO-BE" in line:
+                lower = line.lower()
+                for cmd in ("check", "write", "enrol", "replace", "status", "deliver", "retire"):
+                    assert cmd not in lower, (
+                        f"existing command {cmd!r} still under TO-BE heading: {line}"
+                    )
+                assert "lifecycle" not in lower or "console" in lower, (
+                    f"batch lifecycle commands still under TO-BE heading: {line}"
+                )
+
+        # R17: status, deliver, retire documented as AS-IS.
+        assert "provision.py status" in guide
+        assert "provision.py deliver" in guide
+        assert "provision.py retire" in guide
+        assert "TO-BE, ND4" not in guide
+
+        # R13: guide states what retire does NOT do (Wi-Fi key, recordings, name stays taken).
+        lower_guide = guide.lower()
+        assert "wi-fi" in lower_guide and "recordings" in lower_guide
+        assert "stays taken" in lower_guide and "deleted" in lower_guide
+
+        # R21 (L4): guide clearly says which refusals of a mounted medium come after registration.
+        assert "after the station" in lower_guide or "after registration" in lower_guide
+        assert (
+            "strict medium and ledger refusals (nothing written and nothing registered)"
+            not in lower_guide
+        )
