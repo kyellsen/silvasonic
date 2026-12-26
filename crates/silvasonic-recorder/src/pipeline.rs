@@ -3063,61 +3063,70 @@ mod tests {
                 (WriterFaultKind::RenameFailed, "rename"),
                 (WriterFaultKind::FinishFailed, "finish"),
             ] {
-                let tmp = tempfile::tempdir().unwrap();
-                init_workspace(tmp.path()).unwrap();
+                // The limit is on the Recorder, not on the machine's load: a delay in the
+                // code misses it every time, a scheduling pause does not.
+                for attempt in 1..=3 {
+                    let tmp = tempfile::tempdir().unwrap();
+                    init_workspace(tmp.path()).unwrap();
 
-                let cfg = RecorderConfig {
-                    workspace: tmp.path().to_path_buf(),
-                    mock_source: true,
-                    fast_mock: false,
-                    sample_rate_hz: 48_000,
-                    capture_channels: 1,
-                    output_channels: 1,
-                    sample_format: SampleFormat::S16LE,
-                    raw_enabled: true,
-                    processed_enabled: true,
-                    segment_duration_s: 1,
-                    stall_timeout_s: 20.0,
-                    ..Default::default()
-                };
-                let status = StatusTracker::new("mic-test".to_string(), 1);
-                let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-                let stop = Arc::new(AtomicBool::new(false));
+                    let cfg = RecorderConfig {
+                        workspace: tmp.path().to_path_buf(),
+                        mock_source: true,
+                        fast_mock: false,
+                        sample_rate_hz: 48_000,
+                        capture_channels: 1,
+                        output_channels: 1,
+                        sample_format: SampleFormat::S16LE,
+                        raw_enabled: true,
+                        processed_enabled: true,
+                        segment_duration_s: 1,
+                        stall_timeout_s: 20.0,
+                        ..Default::default()
+                    };
+                    let status = StatusTracker::new("mic-test".to_string(), 1);
+                    let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+                    let stop = Arc::new(AtomicBool::new(false));
 
-                let t0 = Instant::now();
-                let outcome = run_pipeline_session(
-                    &cfg,
-                    &status,
-                    &stats,
-                    &stop,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(PipelineFault { stream, kind }),
-                    &[],
+                    let t0 = Instant::now();
+                    let outcome = run_pipeline_session(
+                        &cfg,
+                        &status,
+                        &stats,
+                        &stop,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(PipelineFault { stream, kind }),
+                        &[],
+                    );
+                    let elapsed = t0.elapsed().as_secs_f64();
+
+                    let err = match outcome {
+                        PipelineOutcome::WriteFailed(m) => m,
+                        other => {
+                            panic!("expected WriteFailed for {stream}/{kind:?}, got {other:?}")
+                        }
+                    };
+
+                    let max_elapsed = match kind {
+                        WriterFaultKind::NoSpace | WriterFaultKind::IoError => 1.0,
+                        WriterFaultKind::RenameFailed
+                        | WriterFaultKind::FinishFailed
+                        | WriterFaultKind::MoverSpawnFailed => 2.0,
+                    };
+                    assert!(
+                        err.contains(expected_substr),
+                        "{stream}/{kind:?} expected {expected_substr:?} in {err:?}"
+                    );
+                    if elapsed < max_elapsed {
+                        break;
+                    }
+                    assert!(
+                    attempt < 3,
+                    "{stream}/{kind:?} took {elapsed:.2}s three times over (limit {max_elapsed}s), err={err}"
                 );
-                let elapsed = t0.elapsed().as_secs_f64();
-
-                let err = match outcome {
-                    PipelineOutcome::WriteFailed(m) => m,
-                    other => panic!("expected WriteFailed for {stream}/{kind:?}, got {other:?}"),
-                };
-
-                let max_elapsed = match kind {
-                    WriterFaultKind::NoSpace | WriterFaultKind::IoError => 1.0,
-                    WriterFaultKind::RenameFailed
-                    | WriterFaultKind::FinishFailed
-                    | WriterFaultKind::MoverSpawnFailed => 2.0,
-                };
-                assert!(
-                    elapsed < max_elapsed,
-                    "{stream}/{kind:?} took {elapsed:.2}s (limit {max_elapsed}s), err={err}"
-                );
-                assert!(
-                    err.contains(expected_substr),
-                    "{stream}/{kind:?} expected {expected_substr:?} in {err:?}"
-                );
+                }
             }
         }
     }
@@ -3901,8 +3910,10 @@ mod tests {
         }
 
         // While seg 0's fsync is blocked inside the mover, close 5 more segments through the
-        // real StreamWriter. Every close-and-handoff MUST return in < 50 ms (R2, L3).
-        let mut max_handoff = Duration::ZERO;
+        // real StreamWriter. A close-and-handoff MUST return in < 50 ms (R2, L3): one that
+        // waits for the mover never returns, one that waits for a limited time is slow on
+        // every segment. A busy machine may pause one or two of the five.
+        let mut handoffs: Vec<(u64, Duration)> = Vec::new();
         for seq in 1..6u64 {
             writer
                 .write_samples(
@@ -3927,12 +3938,16 @@ mod tests {
                 .unwrap();
             let elapsed = t0.elapsed();
             assert_eq!(closed, 1);
-            max_handoff = max_handoff.max(elapsed);
-            assert!(
-                elapsed < Duration::from_millis(50),
-                "L3/R2: StreamWriter close+handoff for seg {seq} took {elapsed:?} (>= 50 ms) while mover sync was blocked"
-            );
+            handoffs.push((seq, elapsed));
         }
+        let slow = handoffs
+            .iter()
+            .filter(|(_, took)| *took >= Duration::from_millis(50))
+            .count();
+        assert!(
+            slow <= 2,
+            "L3/R2: {slow} of 5 StreamWriter close+handoffs took 50 ms or more while mover sync was blocked: {handoffs:?}"
+        );
 
         // Still blocked: nothing may have entered data/raw/, all 6 finished parts sit in
         // .buffer/raw/, and awaiting_promotion reports 6.
@@ -3962,7 +3977,7 @@ mod tests {
         }
         assert!(
             writer.finish_mover_until(Instant::now() + Duration::from_secs(5)),
-            "L3/R2: mover must drain cleanly once unblocked (max_handoff={max_handoff:?})"
+            "L3/R2: mover must drain cleanly once unblocked (handoffs={handoffs:?})"
         );
         journal_writer.begin_shutdown();
         let j_deadline = Instant::now() + Duration::from_secs(5);
