@@ -29,6 +29,7 @@ let {
   zoneFor,
   place,
   href,
+  notSent,
   busy = false,
   past = false,
 }: {
@@ -43,6 +44,8 @@ let {
   place?: (alert: FleetAlert) => string | null;
   /** Optional target link for an alert row (e.g. its station page). */
   href?: (alert: FleetAlert) => string | null;
+  /** Optional note when the alert belongs to a bench/delivered station and is not sent out. */
+  notSent?: (alert: FleetAlert) => string | null;
   /** Whether a reload for a new filter is in flight. */
   busy?: boolean;
   /** Whether the list is stale data kept after a failed refresh. */
@@ -66,11 +69,20 @@ let {
     {@const durationS = resolved ? alertDurationSeconds(alert) : null}
     {@const dropped = resolved ? alertDroppedCount(alert) : null}
     {@const remedy = resolved ? null : alertRemedy(alert.code)}
+    {@const unsentNote = notSent?.(alert) ?? null}
     {#snippet body()}
       <StateDot tone={past && !resolved ? "unknown" : alertTone(alert)} class="mt-1.5" />
       <span class="min-w-0 flex-1 space-y-0.5">
         <span class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
           <span class="font-medium">{alertTitle(alert.code)}</span>
+          {#if unsentNote}
+            <span
+              class="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground"
+              data-testid="fleet-alert-not-sent"
+            >
+              {unsentNote}
+            </span>
+          {/if}
           {#if resolved}
             <span
               class="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground"

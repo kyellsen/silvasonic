@@ -2430,7 +2430,7 @@ components:
             resource limits or hardware; not
             raised while the analyzer is `analysis.stalled`; subject: the module;
             `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server:
-            `station.silent`.
+            `station.silent`, `station.duplicate`.
           examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, sync.budget_ahead, sync.budget_exhausted, analysis.failing, analysis.stalled, analysis.lagging, microphone.disconnected, analysis.backlog, module.failed, update.available]
         severity: {$ref: '#/components/schemas/Severity'}
         state: {$ref: '#/components/schemas/AlertState'}

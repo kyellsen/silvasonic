@@ -41,6 +41,7 @@ let {
   zoneFor,
   place,
   href,
+  notSent,
   containerTestId,
   emptyTestId = "alerts-none",
   cutTestId,
@@ -54,6 +55,7 @@ let {
   zoneFor: (alert: FleetAlert) => string;
   place?: (alert: FleetAlert) => string | null;
   href?: (alert: FleetAlert) => string | null;
+  notSent?: (alert: FleetAlert) => string | null;
   containerTestId?: string;
   emptyTestId?: string;
   cutTestId?: string;
@@ -167,6 +169,7 @@ let emptyMessage = $derived.by(() => {
             {zoneFor}
             {place}
             {href}
+            {notSent}
             busy={listing.busy}
             past={stale !== null}
           />

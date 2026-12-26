@@ -33,6 +33,8 @@ export function alertRemedy(code: string): string | null {
     case "sync.budget_ahead":
     case "sync.budget_exhausted":
       return m.alert_remedy_sync_budget();
+    case "station.duplicate":
+      return m.alert_remedy_station_duplicate();
     default:
       return null;
   }
@@ -109,6 +111,21 @@ export function alertDetail(
             time: formatRelative(new Date(params.last_report_at), now, locale),
           })
         : null;
+    case "station.duplicate": {
+      const board = text(params.board_serial);
+      const previous = text(params.previous_board_serial);
+      const boards =
+        board && previous
+          ? m.alert_detail_duplicate_boards({ board, previous })
+          : (board ?? previous);
+      const seen =
+        typeof params.duplicate_seen_at === "string"
+          ? m.alert_detail_duplicate_seen({
+              time: formatRelative(new Date(params.duplicate_seen_at), now, locale),
+            })
+          : null;
+      return [boards, seen].filter(Boolean).join(" · ") || null;
+    }
     case "storage.warning":
     case "storage.critical":
       return typeof params.used_percent === "number"
