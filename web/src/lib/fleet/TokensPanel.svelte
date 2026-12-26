@@ -21,12 +21,14 @@ let {
   stationName,
   tokens,
   now,
+  retired = false,
   onchange,
 }: {
   stationId: string;
   stationName: string;
   tokens: QueryState<FleetSchemas["StationTokenPage"]>;
   now: Date;
+  retired?: boolean;
   onchange: () => void;
 } = $props();
 
@@ -79,6 +81,7 @@ async function copySecret(): Promise<void> {
 
 async function createToken(event: SubmitEvent): Promise<void> {
   event.preventDefault();
+  if (retired) return;
   const trimmed = newName.trim() || stationName;
   if (!trimmed || creating) return;
   creating = true;
@@ -193,30 +196,41 @@ async function revokeToken(tokenId: string): Promise<void> {
       </p>
     {/if}
 
-    <form class="flex flex-wrap items-end gap-2" onsubmit={createToken}>
-      <label class="flex min-w-0 basis-full flex-col gap-1 text-sm sm:min-w-48 sm:basis-0 sm:flex-1">
-        <span class="text-muted-foreground">{m.fleet_tokens_name_label()}</span>
-        <input
-          type="text"
-          bind:value={newName}
-          placeholder={m.fleet_tokens_name_placeholder()}
-          maxlength={100}
-          class="h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm"
-          data-testid="fleet-token-name-input"
-        />
-      </label>
-      <Button type="submit" size="sm" disabled={creating} data-testid="fleet-token-create">
-        {creating ? m.fleet_tokens_creating() : m.fleet_tokens_create()}
-      </Button>
-    </form>
+    {#if retired}
+      <p
+        class="rounded-lg bg-muted px-3.5 py-2.5 text-sm text-muted-foreground"
+        data-testid="fleet-tokens-retired"
+      >
+        {m.fleet_tokens_retired()}
+      </p>
+    {:else}
+      <form class="flex flex-wrap items-end gap-2" onsubmit={createToken}>
+        <label class="flex min-w-0 basis-full flex-col gap-1 text-sm sm:min-w-48 sm:basis-0 sm:flex-1">
+          <span class="text-muted-foreground">{m.fleet_tokens_name_label()}</span>
+          <input
+            type="text"
+            bind:value={newName}
+            placeholder={m.fleet_tokens_name_placeholder()}
+            maxlength={100}
+            class="h-9 w-full min-w-0 rounded-md border border-input bg-background px-3 text-sm"
+            data-testid="fleet-token-name-input"
+          />
+        </label>
+        <Button type="submit" size="sm" disabled={creating} data-testid="fleet-token-create">
+          {creating ? m.fleet_tokens_creating() : m.fleet_tokens_create()}
+        </Button>
+      </form>
+    {/if}
 
     <QueryView state={tokens} lines={2} {...words}>
       {#snippet children(page)}
         {@const bound = page.items.filter((token) => token.station_id === stationId)}
         {#if bound.length === 0}
-          <p class="text-sm text-muted-foreground" data-testid="fleet-tokens-none">
-            {m.fleet_tokens_none()}
-          </p>
+          {#if !retired}
+            <p class="text-sm text-muted-foreground" data-testid="fleet-tokens-none">
+              {m.fleet_tokens_none()}
+            </p>
+          {/if}
         {:else}
           <ul class="divide-y text-sm" data-testid="fleet-tokens-list">
             {#each bound as token (token.id)}

@@ -1,13 +1,16 @@
 <script lang="ts">
-// Removing a station from the fleet server (`DELETE /stations/{station_id}`):
-// asks for confirmation with a dialog that names the station, explains what is
-// removed on the server and what stays untouched on the station itself, and
-// requires typing the station's name before sending the request.
+// Final typed-name confirmation panel shared by both removing a station
+// (`DELETE /stations/{station_id}`) and retiring a station
+// (`PATCH /stations/{station_id}` with `{ lifecycle: "retired" }`, ADR-0057 §2.7).
+// One component handles both so typed-name confirmation, keyboard dismissal,
+// busy guards, and refusal wording are never duplicated.
 import { AlertDialog } from "bits-ui";
+import type { FleetSchemas } from "#lib/api/fleet.ts";
 import Panel from "#lib/components/Panel.svelte";
 import { Button, buttonVariants } from "#lib/components/ui/button/index.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { goto } from "$app/navigation";
+import { lifecycleActionError, updateFleetStationLifecycle } from "./lifecycle.ts";
 import {
   deleteFleetStation,
   matchesStationName,
@@ -18,25 +21,54 @@ import {
 let {
   stationId,
   stationName,
+  mode = "remove",
+  onretired,
 }: {
   stationId: string;
   stationName: string;
+  mode?: "remove" | "retire";
+  onretired?: (updated: FleetSchemas["FleetStation"]) => void;
 } = $props();
 
 let dialogOpen = $state(false);
 let typedName = $state("");
-let removing = $state(false);
+let busy = $state(false);
 let error = $state<string | null>(null);
 
 let nameMatches = $derived(matchesStationName(typedName, stationName));
 let targetStation = $derived(stationId);
+let prefix = $derived(mode === "retire" ? "fleet-retire" : "fleet-remove");
+
+let copy = $derived(
+  mode === "retire"
+    ? {
+        panelTitle: m.fc_retire_station_title(),
+        intro: m.fc_retire_station_intro(),
+        openAction: m.fc_retire_station_action(),
+        dialogTitle: m.fc_retire_confirm_title({ station: stationName }),
+        firstLine: m.fc_retire_confirm_effects({ station: stationName }),
+        secondLine: m.fc_retire_confirm_name_kept(),
+        busyLabel: m.fc_retire_retiring(),
+        confirmAction: m.fc_retire_confirm_action(),
+      }
+    : {
+        panelTitle: m.fc_remove_station_title(),
+        intro: m.fc_remove_station_intro(),
+        openAction: m.fc_remove_station_action(),
+        dialogTitle: m.fc_remove_confirm_title({ station: stationName }),
+        firstLine: m.fc_remove_confirm_server({ station: stationName }),
+        secondLine: m.fc_remove_confirm_station(),
+        busyLabel: m.fc_remove_removing(),
+        confirmAction: m.fc_remove_confirm_action(),
+      },
+);
 
 $effect(() => {
   // Reset transient state when switching stations so nothing leaks across routes.
   void targetStation;
   dialogOpen = false;
   typedName = "";
-  removing = false;
+  busy = false;
   error = null;
 });
 
@@ -47,21 +79,37 @@ function openDialog(): void {
 }
 
 function closeDialog(): void {
-  if (removing) return;
+  if (busy) return;
   dialogOpen = false;
   typedName = "";
 }
 
-async function confirmRemove(event: SubmitEvent): Promise<void> {
+async function confirmAction(event: SubmitEvent): Promise<void> {
   event.preventDefault();
-  if (!nameMatches || removing) return;
+  if (!nameMatches || busy) return;
   const targetId = stationId;
   const targetName = stationName;
-  removing = true;
+  const currentMode = mode;
+  busy = true;
   error = null;
+
+  if (currentMode === "retire") {
+    const result = await updateFleetStationLifecycle(targetId, "retired");
+    if (targetId !== stationId) return;
+    busy = false;
+    dialogOpen = false;
+    typedName = "";
+    if (result.kind === "ok") {
+      onretired?.(result.data);
+      return;
+    }
+    error = lifecycleActionError(result, "retired");
+    return;
+  }
+
   const result = await deleteFleetStation(targetId);
   if (targetId !== stationId) return;
-  removing = false;
+  busy = false;
   dialogOpen = false;
   typedName = "";
 
@@ -74,15 +122,15 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
 }
 </script>
 
-<Panel title={m.fc_remove_station_title()}>
-  <div class="space-y-3" data-testid="fleet-remove-panel">
-    <p class="text-sm text-muted-foreground">{m.fc_remove_station_intro()}</p>
+<Panel title={copy.panelTitle}>
+  <div class="space-y-3" data-testid="{prefix}-panel">
+    <p class="text-sm text-muted-foreground">{copy.intro}</p>
 
     {#if error}
       <p
         class="rounded-lg bg-danger-soft px-3.5 py-2.5 text-sm font-medium text-danger-text"
         role="alert"
-        data-testid="fleet-remove-error"
+        data-testid="{prefix}-error"
       >
         {error}
       </p>
@@ -94,11 +142,11 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
         variant="destructive"
         size="sm"
         class="bg-danger-soft text-danger-text hover:bg-danger-soft/80 dark:bg-danger-soft dark:hover:bg-danger-soft/80"
-        disabled={removing}
+        disabled={busy}
         onclick={openDialog}
-        data-testid="fleet-remove-open"
+        data-testid="{prefix}-open"
       >
-        {m.fc_remove_station_action()}
+        {copy.openAction}
       </Button>
     </div>
   </div>
@@ -114,17 +162,17 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
     <AlertDialog.Overlay class="fixed inset-0 z-40 bg-foreground/30" />
     <AlertDialog.Content
       class="fixed top-1/2 left-1/2 z-50 w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 rounded-xl bg-card p-5 text-card-foreground shadow-lg ring-1 ring-foreground/10"
-      data-testid="fleet-remove-dialog"
+      data-testid="{prefix}-dialog"
     >
       <AlertDialog.Title class="text-lg font-semibold">
-        {m.fc_remove_confirm_title({ station: stationName })}
+        {copy.dialogTitle}
       </AlertDialog.Title>
       <AlertDialog.Description class="mt-2 space-y-2 text-sm text-muted-foreground">
-        <span class="block">{m.fc_remove_confirm_server({ station: stationName })}</span>
-        <span class="block">{m.fc_remove_confirm_station()}</span>
+        <span class="block">{copy.firstLine}</span>
+        <span class="block">{copy.secondLine}</span>
       </AlertDialog.Description>
 
-      <form class="mt-4 space-y-4" onsubmit={confirmRemove}>
+      <form class="mt-4 space-y-4" onsubmit={confirmAction}>
         <label class="block text-sm">
           <span class="text-muted-foreground">
             {m.fc_remove_confirm_input_label({ station: stationName })}
@@ -135,9 +183,9 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
             autocomplete="off"
             autocapitalize="none"
             spellcheck={false}
-            disabled={removing}
+            disabled={busy}
             class="mt-1 block h-11 w-full rounded-md border border-input bg-background px-3 text-base disabled:opacity-60"
-            data-testid="fleet-remove-confirm-input"
+            data-testid="{prefix}-confirm-input"
           />
         </label>
 
@@ -145,8 +193,8 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
           <AlertDialog.Cancel
             type="button"
             class={buttonVariants({ variant: "outline" })}
-            disabled={removing}
-            data-testid="fleet-remove-cancel"
+            disabled={busy}
+            data-testid="{prefix}-cancel"
           >
             {m.action_cancel()}
           </AlertDialog.Cancel>
@@ -154,10 +202,10 @@ async function confirmRemove(event: SubmitEvent): Promise<void> {
             type="submit"
             variant="destructive"
             class="bg-danger-soft text-danger-text hover:bg-danger-soft/80 dark:bg-danger-soft dark:hover:bg-danger-soft/80"
-            disabled={!nameMatches || removing}
-            data-testid="fleet-remove-confirm"
+            disabled={!nameMatches || busy}
+            data-testid="{prefix}-confirm"
           >
-            {removing ? m.fc_remove_removing() : m.fc_remove_confirm_action()}
+            {busy ? copy.busyLabel : copy.confirmAction}
           </Button>
         </div>
       </form>

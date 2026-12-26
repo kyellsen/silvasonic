@@ -77,7 +77,11 @@ function makeStation(overrides: Partial<FleetStation> = {}): FleetStation {
         time: "2026-12-05T10:30:00Z",
         clock: { synced: true },
         uptime_s: 600,
-        recording: { recording_count: 2, expected_count: 2, last_segment_at: "2026-12-05T10:29:50Z" },
+        recording: {
+          recording_count: 2,
+          expected_count: 2,
+          last_segment_at: "2026-12-05T10:29:50Z",
+        },
         alerts: { critical_count: 0, warning_count: 0 },
         components: [],
       },
@@ -152,12 +156,13 @@ describe("deliveryWarnings", () => {
 
   it("warns when not all expected microphones record and when critical alerts are open", () => {
     const base = makeStation();
+    if (!base.report?.status) throw new Error("expected report and status");
     const troubled = makeStation({
       alerts: { critical_count: 2, warning_count: 0 },
       report: {
-        ...base.report!,
+        ...base.report,
         status: {
-          ...base.report!.status!,
+          ...base.report.status,
           recording: {
             recording_count: 1,
             expected_count: 2,
