@@ -1339,6 +1339,7 @@ def reserve_station_for_enrol(
         effective_last = last
         has_unfinished_replace = False
         unfinished_replace_serials: tuple[str, ...] = ()
+        refused_tail_started: list[LedgerEvent] = []
         if last.event == "started":
             completed_indices = [
                 idx for idx, ev in enumerate(st_events) if ev.event in _COMPLETED_EVENT_KINDS
@@ -1378,6 +1379,8 @@ def reserve_station_for_enrol(
                 unfinished_replace_serials = _prior_interrupted_medium_serials(
                     tail_started, claim_rec
                 )
+            else:
+                refused_tail_started = tail_started
         elif last.event not in _COMPLETED_EVENT_KINDS:
             raise LedgerError(f"station {name!r} has unexpected ledger state {last.event!r}")
 
@@ -1393,8 +1396,14 @@ def reserve_station_for_enrol(
         )
         pending_revocation_ids = tuple(
             dict.fromkeys(
-                tid for tid in effective_last.unrevoked_token_ids if tid != effective_last.token_id
+                tid
+                for ev in (effective_last, *refused_tail_started)
+                for tid in ev.unrevoked_token_ids
+                if tid != effective_last.token_id
             )
+        )
+        last_or_refused_tail_may_exist = effective_last.token_may_exist_on_server or any(
+            ev.token_may_exist_on_server for ev in refused_tail_started
         )
         _record_active_claim_unlocked(ledger_path, name, station_id=effective_last.station_id)
         return StationReservation(
@@ -1414,7 +1423,7 @@ def reserve_station_for_enrol(
             last_token_id=effective_last.token_id,
             last_token_prefix=effective_last.token_prefix,
             pending_revocation_token_ids=pending_revocation_ids,
-            last_token_may_exist_on_server=effective_last.token_may_exist_on_server,
+            last_token_may_exist_on_server=last_or_refused_tail_may_exist,
             has_unfinished_replace=has_unfinished_replace,
             unfinished_replace_serials=unfinished_replace_serials,
         )

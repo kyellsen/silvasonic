@@ -378,6 +378,12 @@ class FleetAdminClient:
                     f"fleet server refused login (HTTP {status} {code or ''}): {reason}".strip(),
                     code=code,
                 )
+            if status in {404, 405}:
+                raise FleetUnavailableError(
+                    f"fleet administration stations API not available at this URL "
+                    f"(HTTP {status}); check SILVASONIC_FLEET_ADMIN_URL",
+                    reason_kind="unsupported",
+                )
             if status != 200:
                 code, reason = _extract_problem_reason(
                     resp_body, status=status, redactor=self.redactor
@@ -400,6 +406,35 @@ class FleetAdminClient:
             seen_cursors.add(next_cursor)
             cursor = next_cursor
         return items
+
+    def verify_admin_stations_api(self) -> None:
+        """Confirm that ``GET /stations`` on the administration API answers HTTP 200 (F1)."""
+        status, resp_body = self._request("GET", "/stations?limit=1")
+        if status in {401, 403}:
+            code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)
+            raise FleetAuthError(
+                status,
+                f"fleet server refused login (HTTP {status} {code or ''}): {reason}".strip(),
+                code=code,
+            )
+        if status in {404, 405}:
+            raise FleetUnavailableError(
+                f"fleet administration stations API not available at this URL "
+                f"(HTTP {status}); check SILVASONIC_FLEET_ADMIN_URL",
+                reason_kind="unsupported",
+            )
+        if status != 200:
+            code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)
+            raise FleetError(
+                f"fleet administration stations check failed (HTTP {status} {code or ''}): "
+                f"{reason}".strip()
+            )
+        try:
+            doc = json.loads(resp_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FleetError("fleet server returned invalid JSON for stations API check") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+            raise FleetError("fleet server returned malformed response for stations API check")
 
     def list_active_alerts(self) -> list[dict[str, Any]]:
         """List all active fleet alerts via paginated ``GET /alerts?state=active``."""

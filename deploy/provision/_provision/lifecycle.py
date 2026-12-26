@@ -278,12 +278,17 @@ def _summarize_ledger_station(
         else:
             token_status = "none"
 
-    # Open revocations: unrevoked older tokens or possible stray server token.
+    # Open revocations: unrevoked older tokens or possible stray server token from the last
+    # completed event or a refused (pre-write) replace attempt; non-refused interrupted replaces
+    # are already routed to `replace` (which revokes stray tokens itself, Review 2 F2).
     pending_rev_ids = [
         tid for tid in last_completed.unrevoked_token_ids if tid != last_completed.token_id
     ]
+    refused_tail_started = [
+        ev for ev in tail_started if ledger.is_started_event_refused(ev, claim_rec)
+    ]
     tail_has_stray = any(
-        ev.token_may_exist_on_server or bool(ev.unrevoked_token_ids) for ev in tail_started
+        ev.token_may_exist_on_server or bool(ev.unrevoked_token_ids) for ev in refused_tail_started
     )
     has_open_revocation = (not is_retired) and (
         bool(pending_rev_ids) or last_completed.token_may_exist_on_server or tail_has_stray
@@ -570,7 +575,7 @@ def _build_station_status_row(
                 )
             elif summary.token_status == "on_medium" and server_doc is None:
                 action_parts.append(
-                    f"not registered on the fleet server: run 'provision.py enrol {batch_arg} "
+                    f"not registered on the fleet server: run 'provision.py replace {batch_arg} "
                     f"--station {st_arg}'"
                 )
             elif summary.token_status == "none" and last_seen_at is None:
@@ -1050,7 +1055,7 @@ def _classify_station_for_deliver(
         )
 
     if server_doc is None:
-        return "stay", "not registered on the fleet server", None
+        return "stay", "not registered on the fleet server (run 'provision.py replace')", None
 
     if server_lifecycle in {"delivered", "reporting"}:
         if summary.has_delivered_event:
@@ -1198,6 +1203,7 @@ def deliver_batch(
     to_heal: list[tuple[batch.StationSpec, _LedgerStationSummary, str | None]] = []
     already: list[tuple[batch.StationSpec, str | None]] = []
     staying: list[tuple[batch.StationSpec, str]] = []
+    in_progress_names: list[str] = []
     summaries_by_name: dict[str, _LedgerStationSummary] = {}
     lifecycles_by_name: dict[str, str | None] = {}
     unseen_override_name: str | None = None
@@ -1212,6 +1218,19 @@ def deliver_batch(
         )
         summaries_by_name[st.name] = summary
         sdoc = server_by_id.get(summary.station_id) if summary.station_id is not None else None
+        if summary.in_progress:
+            in_progress_names.append(st.name)
+            srv_lc = (
+                _clean_server_str(sdoc.get("lifecycle"), redactor=active_redactor)
+                if sdoc is not None
+                else None
+            )
+            lifecycles_by_name[st.name] = srv_lc
+            pid_note = (
+                f" (PID {summary.in_progress_pid})" if summary.in_progress_pid is not None else ""
+            )
+            staying.append((st, f"operation in progress in another process{pid_note}"))
+            continue
         kind, reason, srv_lc = _classify_station_for_deliver(
             st_spec=st,
             summary=summary,
@@ -1241,9 +1260,14 @@ def deliver_batch(
         else:
             staying.append((st, reason or "not eligible"))
 
-    # R14 & M4: claim ONLY stations that will actually be modified (never touch claims for
-    # stations staying behind, preserving any persisted pre-started station_id from `write`).
-    # Still check live claims on an explicitly named station so concurrent work is refused.
+    # R14, M4 & Review 2 F3:
+    # - In --station mode (or when every station in the batch is claimed by another live process),
+    #   refuse with LedgerError so concurrent work on the target station is never silently skipped.
+    # - In a multi-station batch where some stations are free and another is in progress, leave the
+    #   in-progress station behind in the plan (exit 3) and deliver the free ones.
+    # - Claim ONLY stations that will actually be modified (preserving pre-started station_id).
+    if in_progress_names and (single_mode or len(in_progress_names) == len(selected)):
+        ledger.assert_no_live_claims(lp, batch_id=spec.batch_id, station_names=in_progress_names)
     claim_targets = [st.name for st, _, _ in to_deliver] + [st.name for st, _, _ in to_heal]
     if single_mode and station_name is not None and station_name not in claim_targets:
         ledger.assert_no_live_claims(lp, batch_id=spec.batch_id, station_names=(station_name,))
@@ -1391,7 +1415,22 @@ def deliver_batch(
                         continue
                     if exc.code == "invalid_transition":
                         # Check whether another actor delivered it concurrently.
-                        latest_doc = client.get_station(summary.station_id)
+                        try:
+                            latest_doc = client.get_station(summary.station_id)
+                        except fleet_client.FleetError as lookup_exc:
+                            reason_text = sanitize_terminal_text(
+                                active_redactor.redact(str(lookup_exc))
+                            )
+                            emit(f"{st.name}: {reason_text}")
+                            outcomes_by_name[st.name] = DeliverStationOutcome(
+                                name=st.name,
+                                station_id=summary.station_id,
+                                status="failed",
+                                reason=reason_text,
+                                server_lifecycle=lifecycles_by_name.get(st.name),
+                                ledger_appended=False,
+                            )
+                            continue
                         latest_lc = (
                             _clean_server_str(latest_doc.get("lifecycle"), redactor=active_redactor)
                             if latest_doc is not None
@@ -1673,6 +1712,10 @@ def retire_station(
             )
             # R12: an unreachable server or auth refusal raises here and writes nothing.
             server_doc = client.get_station(reservation.station_id)
+            if server_doc is None:
+                # Review 2 F1: confirm we reached the administration stations API before trusting
+                # HTTP 404 (the public listener answers 404 to every /stations path).
+                client.verify_admin_stations_api()
 
         server_existed = server_doc is not None
         server_lifecycle = (
