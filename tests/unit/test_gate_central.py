@@ -803,6 +803,31 @@ class TestSeededViolations:
             found = central_container_violations(case_root)
             assert any(rel in msg for msg in found), f"{label} missed: {found}"
 
+    def test_a_catches_finding8_target_timer_socket_pulling_central_app(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 8: catches central apps pulled in by .target, .timer, or .socket units."""
+        cases = {
+            "target_wants": (
+                "deploy/native/stage2/systemd/silvasonic.target",
+                "[Unit]\nWants=silvasonic-atlas.service\n",
+            ),
+            "timer_unit": (
+                "deploy/native/stage2/systemd/silvasonic-extra.timer",
+                "[Timer]\nOnBootSec=1min\nUnit=silvasonic-atlas.service\n",
+            ),
+            "socket_service": (
+                "deploy/native/stage2/systemd/silvasonic-extra.socket",
+                "[Socket]\nListenStream=/run/x.sock\nService=silvasonic-atlas.service\n",
+            ),
+        }
+        for label, (rel, content) in cases.items():
+            case_root = tmp_path / label
+            _make_valid_central_tree(case_root)
+            _write(case_root, rel, content)
+            found = central_container_violations(case_root)
+            assert any(rel in msg for msg in found), f"{label} missed: {found}"
+
     def test_b_catches_l2_underscored_identifiers_container_files_and_engines(
         self, tmp_path: Path
     ) -> None:
