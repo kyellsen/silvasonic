@@ -411,6 +411,17 @@ def _attr_chain(node: ast.AST) -> list[str] | None:
     return None
 
 
+def _type_checking_guard(test: ast.expr) -> bool | None:
+    """Return ``True`` for ``TYPE_CHECKING``, ``False`` for ``not TYPE_CHECKING``, else ``None``."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _type_checking_guard(test.operand)
+        return None if inner is None else not inner
+    chain = _attr_chain(test)
+    if chain and chain[-1] == "TYPE_CHECKING":
+        return True
+    return None
+
+
 def _scan_module(
     tree: ast.Module, module: str, *, is_package: bool
 ) -> tuple[list[Import], list[DynamicImport], dict[str, str]]:
@@ -718,11 +729,19 @@ def _scan_module(
         elif isinstance(node, ast.Lambda):
             for child in ast.iter_child_nodes(node):
                 visit(child, eager=False, in_tc=in_tc)
-        elif isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
-            for child in node.body:
-                visit(child, eager=False, in_tc=True)
-            for child in node.orelse:
-                visit(child, eager=eager, in_tc=in_tc)
+        elif (
+            isinstance(node, ast.If) and (tc_branch := _type_checking_guard(node.test)) is not None
+        ):
+            if tc_branch:
+                for child in node.body:
+                    visit(child, eager=False, in_tc=True)
+                for child in node.orelse:
+                    visit(child, eager=eager, in_tc=in_tc)
+            else:
+                for child in node.body:
+                    visit(child, eager=eager, in_tc=in_tc)
+                for child in node.orelse:
+                    visit(child, eager=False, in_tc=True)
         else:
             for child in ast.iter_child_nodes(node):
                 visit(child, eager=eager, in_tc=in_tc)
