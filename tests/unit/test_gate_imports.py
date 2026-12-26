@@ -10,8 +10,9 @@ contracts of the architecture review (2026-12-06, section 7, G1):
 *   ``core`` imports no service, and ``core.schemas`` not ``core.database``;
 *   the Fleet Agent and the Network Helper do not reach ``core.database``
     (``core.database``, ``sqlalchemy``, ``aiosqlite``, ``sqlite3``) through
-    any chain of imports a module runs when it is loaded (the Recorder is a
-    native Rust binary with no database access at all, ADR-0051);
+    any chain of runtime imports — at load time or inside functions — across
+    the whole chain (the Recorder is a native Rust binary with no database
+    access at all, ADR-0051);
 *   the fleet server and any other central application (``central/``) reach,
     directly or transitively at load time, only the closed set of shared
     modules named in :data:`CENTRAL_ALLOWED_MODULES` (ADR-0058 §2.3); no
@@ -22,9 +23,11 @@ contracts of the architecture review (2026-12-06, section 7, G1):
     imports neither a service nor a station model.
 
 A direct import counts wherever it stands, inside a function or under
-``TYPE_CHECKING`` too.  The transitive chains follow only the imports that
-run at load time: a lazy import is a decision the code takes at the call,
-not a dependency of the process.
+``TYPE_CHECKING`` too.  Transitive database-free rules follow every runtime
+import along the whole chain (both module-level and inside functions,
+excluding ``TYPE_CHECKING``-only blocks).  Central-app transitive reachability
+follows load-time edges plus function-level imports in the central app itself,
+and resolves lazy ``_HOME`` re-exports to their defining module.
 
 A known violation is listed in :data:`EXCEPTIONS`, edge by edge, with the
 reason and when it falls.  A new edge is an edit to that list, visible in
@@ -148,7 +151,20 @@ REEXPORTED_MODULES: dict[str, frozenset[str]] = {
 
 #: Edges that break a rule today, ``(importing module, imported module)``,
 #: by group; each group's name says why it is there and when it falls.
-EXCEPTIONS: dict[str, frozenset[tuple[str, str]]] = {}
+EXCEPTIONS: dict[str, frozenset[tuple[str, str]]] = {
+    (
+        "SilvaService._refresh_config in core.service lazily imports core.database "
+        "only when _config_sections is non-empty; FleetAgentService leaves it empty "
+        "(falls once DB config refresh moves out of the shared base class)"
+    ): frozenset(
+        {
+            (
+                "silvasonic.fleet_agent.__main__",
+                "silvasonic.core.service -> silvasonic.core.database",
+            ),
+        }
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -159,6 +175,7 @@ class Import:
     imported: str
     line: int
     eager: bool
+    type_checking: bool = False
 
 
 @dataclass(frozen=True)
@@ -421,10 +438,29 @@ def _scan_module(
             return "__import__"
         return None
 
-    def visit(node: ast.AST, *, eager: bool) -> None:
+    def resolved_dynamic_target(expr: ast.AST) -> str | None:
+        """Resolve an expression that aliases importlib, import_module, or __import__."""
+        chain = _attr_chain(expr)
+        if not chain:
+            return None
+        if len(chain) == 1:
+            local = chain[0]
+            if local == "__import__":
+                return "builtins.__import__"
+            bound = resolve_binding(local)
+            if bound in {"importlib", "builtins", "importlib.import_module", "builtins.__import__"}:
+                return bound
+            return None
+        root_bound = resolve_binding(chain[0])
+        full = ".".join([root_bound, *chain[1:]]) if root_bound is not None else ".".join(chain)
+        if full in {"importlib.import_module", "builtins.__import__"}:
+            return full
+        return None
+
+    def visit(node: ast.AST, *, eager: bool, in_tc: bool = False) -> None:
         if isinstance(node, ast.Import):
             for alias in node.names:
-                found.append(Import(module, alias.name, node.lineno, eager))
+                found.append(Import(module, alias.name, node.lineno, eager, in_tc))
                 if alias.asname:
                     bindings_stack[-1][alias.asname] = alias.name
                 else:
@@ -436,15 +472,29 @@ def _scan_module(
                 anchor = package.split(".")
                 anchor = anchor[: len(anchor) - (node.level - 1)]
                 base = ".".join([*anchor, base] if base else anchor)
-            found.append(Import(module, base, node.lineno, eager))
+            found.append(Import(module, base, node.lineno, eager, in_tc))
             for alias in node.names:
                 if alias.name == "*":
-                    found.append(Import(module, f"{base}.*", node.lineno, eager))
+                    found.append(Import(module, f"{base}.*", node.lineno, eager, in_tc))
                 else:
                     full_target = f"{base}.{alias.name}" if base else alias.name
-                    found.append(Import(module, full_target, node.lineno, eager))
+                    found.append(Import(module, full_target, node.lineno, eager, in_tc))
                     local = alias.asname or alias.name
                     bindings_stack[-1][local] = full_target
+        elif isinstance(node, ast.Assign):
+            dyn_alias = resolved_dynamic_target(node.value)
+            if dyn_alias is not None:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        bindings_stack[-1][target.id] = dyn_alias
+            for child in ast.iter_child_nodes(node):
+                visit(child, eager=eager, in_tc=in_tc)
+        elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value is not None:
+            dyn_alias = resolved_dynamic_target(node.value)
+            if dyn_alias is not None and isinstance(node.target, ast.Name):
+                bindings_stack[-1][node.target.id] = dyn_alias
+            for child in ast.iter_child_nodes(node):
+                visit(child, eager=eager, in_tc=in_tc)
         elif isinstance(node, ast.Call):
             dyn_kind = classify_dynamic_call(node)
             if dyn_kind is not None:
@@ -477,9 +527,9 @@ def _scan_module(
                     )
                 )
                 if literal_target is not None:
-                    found.append(Import(module, literal_target, node.lineno, eager))
+                    found.append(Import(module, literal_target, node.lineno, eager, in_tc))
             for child in ast.iter_child_nodes(node):
-                visit(child, eager=eager)
+                visit(child, eager=eager, in_tc=in_tc)
         elif isinstance(node, ast.Attribute):
             chain = _attr_chain(node)
             if chain and len(chain) >= 2:
@@ -487,14 +537,14 @@ def _scan_module(
                 if root_bound is not None:
                     full = ".".join([root_bound, *chain[1:]])
                     if full.startswith("silvasonic."):
-                        found.append(Import(module, full, node.lineno, eager))
-            visit(node.value, eager=eager)
+                        found.append(Import(module, full, node.lineno, eager, in_tc))
+            visit(node.value, eager=eager, in_tc=in_tc)
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             bindings_stack.append({})
             scope_stack.append(node.name)
             try:
                 for child in ast.iter_child_nodes(node):
-                    visit(child, eager=False)
+                    visit(child, eager=False, in_tc=in_tc)
             finally:
                 scope_stack.pop()
                 bindings_stack.pop()
@@ -503,23 +553,23 @@ def _scan_module(
             scope_stack.append(node.name)
             try:
                 for child in ast.iter_child_nodes(node):
-                    visit(child, eager=eager)
+                    visit(child, eager=eager, in_tc=in_tc)
             finally:
                 scope_stack.pop()
                 bindings_stack.pop()
         elif isinstance(node, ast.Lambda):
             for child in ast.iter_child_nodes(node):
-                visit(child, eager=False)
+                visit(child, eager=False, in_tc=in_tc)
         elif isinstance(node, ast.If) and "TYPE_CHECKING" in ast.unparse(node.test):
             for child in node.body:
-                visit(child, eager=False)
+                visit(child, eager=False, in_tc=True)
             for child in node.orelse:
-                visit(child, eager=eager)
+                visit(child, eager=eager, in_tc=in_tc)
         else:
             for child in ast.iter_child_nodes(node):
-                visit(child, eager=eager)
+                visit(child, eager=eager, in_tc=in_tc)
 
-    visit(tree, eager=True)
+    visit(tree, eager=True, in_tc=False)
     return found, dynamic, lazy_home
 
 
@@ -573,11 +623,15 @@ class Graph:
                 resolved.add((item.importer, target, item.line, item.eager))
         return resolved
 
-    def _eager_adjacency(self) -> dict[str, set[str]]:
-        eager: dict[str, set[str]] = {}
-        for importer, imported, _, is_eager in self.edges():
-            if is_eager:
-                targets = eager.setdefault(importer, set())
+    def _adjacency(self, *, include_lazy: bool) -> dict[str, set[str]]:
+        adj: dict[str, set[str]] = {}
+        for item in self.imports:
+            if item.type_checking:
+                continue
+            if not include_lazy and not item.eager:
+                continue
+            for imported in self.resolve_all(item.imported):
+                targets = adj.setdefault(item.importer, set())
                 targets.add(imported)
                 # Importing a.b.c runs the __init__ of a.b first
                 parts = imported.split(".")
@@ -586,34 +640,25 @@ class Graph:
                     for end in range(2, len(parts))
                     if ".".join(parts[:end]) in self.modules
                 )
-        return eager
+        return adj
+
+    def _eager_adjacency(self) -> dict[str, set[str]]:
+        return self._adjacency(include_lazy=False)
 
     def chain(
         self,
         start: str,
         forbidden: tuple[str, ...],
         *,
-        include_start_lazy: bool = False,
+        include_lazy: bool = False,
     ) -> list[str] | None:
         """The shortest chain from ``start`` to a forbidden name.
 
-        Follows load-time (eager) edges along the chain.  When
-        ``include_start_lazy`` is ``True``, the first hop out of ``start`` also
-        includes lazy imports (such as imports inside functions).
+        When ``include_lazy`` is ``False``, follows load-time (eager) edges
+        only.  When ``True``, follows every runtime import along the whole
+        chain (both top-level and inside functions, excluding ``TYPE_CHECKING``).
         """
-        eager = self._eager_adjacency()
-        start_targets = set(eager.get(start, ()))
-        if include_start_lazy:
-            for importer, imported, _, _ in self.edges():
-                if importer == start:
-                    start_targets.add(imported)
-                    parts = imported.split(".")
-                    start_targets.update(
-                        ".".join(parts[:end])
-                        for end in range(2, len(parts))
-                        if ".".join(parts[:end]) in self.modules
-                    )
-
+        adj = self._adjacency(include_lazy=include_lazy)
         previous: dict[str, str | None] = {start: None}
         queue = deque([start])
         while queue:
@@ -623,8 +668,7 @@ class Graph:
                 while (step := previous[path[-1]]) is not None:
                     path.append(step)
                 return path[::-1]
-            neighbors = start_targets if current == start else eager.get(current, ())
-            for target in sorted(neighbors):
+            for target in sorted(adj.get(current, ())):
                 if target not in previous:
                     previous[target] = current
                     queue.append(target)
@@ -665,7 +709,7 @@ def violations(graph: Graph, rule: Rule) -> set[tuple[str, str]]:
             if (
                 _under(module, rule.importers)
                 and not _under(module, rule.allowed_importers)
-                and (chain := graph.chain(module, rule.forbidden, include_start_lazy=True))
+                and (chain := graph.chain(module, rule.forbidden, include_lazy=True))
             ):
                 if len(chain) > 2:
                     found.add((module, " -> ".join(chain[1:])))
