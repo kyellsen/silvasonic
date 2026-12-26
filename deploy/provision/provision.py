@@ -600,8 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_retire = sub.add_parser(
         "retire",
         help=(
-            "Permanently retire one station, revoking its fleet tokens "
-            "(requires typing its name)."
+            "Permanently retire one station, revoking its fleet tokens (requires typing its name)."
         ),
     )
     p_retire.add_argument("batch", help="Path to the TOML batch file.")
