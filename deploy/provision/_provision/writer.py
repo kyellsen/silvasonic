@@ -743,8 +743,14 @@ def _provision_full_medium(
             station_id=reservation.station_id,
             base_skip=_skip_checks_for_tests,
         )
+        is_own_old_card = (
+            is_replace
+            and pre_probe.has_six_labels
+            and pre_probe.probe_error is None
+            and pre_probe.station_id == reservation.station_id
+        )
         replace_own_notice: str | None = None
-        if overrides.needs_replace_own_serial:
+        if overrides.needs_replace_own_serial or is_own_old_card:
             if pre_probe.has_recordings:
                 rec_detail = (
                     f"Recordings found on this medium ({', '.join(pre_probe.recording_samples)}); "

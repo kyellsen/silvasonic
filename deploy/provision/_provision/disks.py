@@ -1341,11 +1341,19 @@ def check_no_existing_station_data(
         and probe.probe_error is None
         and probe.station_id == allow_replace_station_id
     ):
-        if (
-            disk.serial.strip()
+        serial_clean = disk.serial.strip()
+        replace_confirmed = (
+            bool(serial_clean)
             and confirmed_replace_serial is not None
-            and confirmed_replace_serial.strip() == disk.serial.strip()
-        ):
+            and confirmed_replace_serial.strip() == serial_clean
+        )
+        wipe_confirmed = (
+            wipe
+            and bool(serial_clean)
+            and confirmed_wipe_serial is not None
+            and confirmed_wipe_serial.strip() == serial_clean
+        )
+        if replace_confirmed or wipe_confirmed:
             return probe
         rec_note = (
             f"recordings found ({', '.join(probe.recording_samples)})"
