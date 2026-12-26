@@ -29,11 +29,11 @@ excluding ``TYPE_CHECKING``-only blocks).  Central-app transitive reachability
 follows load-time edges plus function-level imports in the central app itself,
 and resolves lazy ``_HOME`` re-exports to their defining module.
 
-A known violation is listed in :data:`EXCEPTIONS`, edge by edge, with the
-reason and when it falls.  A new edge is an edit to that list, visible in
-review.  Fewer edges always pass, so the work that removes them never waits
-for this test; once none of a group's edges is left, the group fails until
-it is struck.
+A known lazy (function-level) edge that breaks a transitive rule is listed in
+:data:`EXCEPTIONS` as a :class:`LazyEdgeException` with the reason and when it
+falls; it is excluded from the transitive graph for that rule only, while a
+load-time import along the same edge is never excepted.  Each listed edge is
+ratcheted individually and fails once it no longer prevents a violation.
 """
 
 from __future__ import annotations
@@ -149,18 +149,40 @@ REEXPORTED_MODULES: dict[str, frozenset[str]] = {
     "pydantic": frozenset({"pydantic_core"}),
 }
 
-#: Edges that break a rule today, ``(importing module, imported module)``,
-#: by group; each group's name says why it is there and when it falls.
-EXCEPTIONS: dict[str, frozenset[tuple[str, str]]] = {
+@dataclass(frozen=True)
+class LazyEdgeException:
+    """One known lazy (non-load-time) edge excluded from a transitive rule.
+
+    Only function-level (non-eager) imports from ``importer`` to ``imported``
+    (by dotted prefix) are excluded from the transitive graph when evaluating
+    ``rule_name``.  A load-time (eager) import along the same edge is never
+    excepted and stays in the graph.
+    """
+
+    rule_name: str
+    importer: str
+    imported: str
+
+
+#: Lazy (function-level) edges excluded from a transitive rule today, by group;
+#: each group's name says why it is there and when it falls.  An eager
+#: (load-time) import along the same edge is never excepted.
+EXCEPTIONS: dict[str, frozenset[LazyEdgeException]] = {
     (
         "SilvaService._refresh_config in core.service lazily imports core.database "
-        "only when _config_sections is non-empty; FleetAgentService leaves it empty "
-        "(falls once DB config refresh moves out of the shared base class)"
+        "and sqlalchemy only when _config_sections is non-empty; FleetAgentService "
+        "leaves it empty (falls once DB config refresh moves out of the shared base class)"
     ): frozenset(
         {
-            (
-                "silvasonic.fleet_agent.__main__",
-                "silvasonic.core.service -> silvasonic.core.database",
+            LazyEdgeException(
+                rule_name="the Fleet Agent reaches not core.database",
+                importer="silvasonic.core.service",
+                imported="silvasonic.core.database",
+            ),
+            LazyEdgeException(
+                rule_name="the Fleet Agent reaches not core.database",
+                importer="silvasonic.core.service",
+                imported="sqlalchemy",
             ),
         }
     ),
@@ -623,7 +645,12 @@ class Graph:
                 resolved.add((item.importer, target, item.line, item.eager))
         return resolved
 
-    def _adjacency(self, *, include_lazy: bool) -> dict[str, set[str]]:
+    def _adjacency(
+        self,
+        *,
+        include_lazy: bool,
+        excluded_lazy_edges: Collection[tuple[str, str]] = (),
+    ) -> dict[str, set[str]]:
         adj: dict[str, set[str]] = {}
         for item in self.imports:
             if item.type_checking:
@@ -631,6 +658,11 @@ class Graph:
             if not include_lazy and not item.eager:
                 continue
             for imported in self.resolve_all(item.imported):
+                if not item.eager and any(
+                    item.importer == exc_importer and _under(imported, (exc_imported,))
+                    for exc_importer, exc_imported in excluded_lazy_edges
+                ):
+                    continue
                 targets = adj.setdefault(item.importer, set())
                 targets.add(imported)
                 # Importing a.b.c runs the __init__ of a.b first
@@ -651,14 +683,19 @@ class Graph:
         forbidden: tuple[str, ...],
         *,
         include_lazy: bool = False,
+        excluded_lazy_edges: Collection[tuple[str, str]] = (),
     ) -> list[str] | None:
         """The shortest chain from ``start`` to a forbidden name.
 
         When ``include_lazy`` is ``False``, follows load-time (eager) edges
         only.  When ``True``, follows every runtime import along the whole
-        chain (both top-level and inside functions, excluding ``TYPE_CHECKING``).
+        chain (both top-level and inside functions, excluding ``TYPE_CHECKING``
+        and any ``excluded_lazy_edges``).
         """
-        adj = self._adjacency(include_lazy=include_lazy)
+        adj = self._adjacency(
+            include_lazy=include_lazy,
+            excluded_lazy_edges=excluded_lazy_edges,
+        )
         previous: dict[str, str | None] = {start: None}
         queue = deque([start])
         while queue:
@@ -693,7 +730,12 @@ def build_graph(roots: Iterable[Path]) -> Graph:
     return Graph(modules, imports, lazy_exports, dynamic_imports)
 
 
-def violations(graph: Graph, rule: Rule) -> set[tuple[str, str]]:
+def violations(
+    graph: Graph,
+    rule: Rule,
+    *,
+    excluded_lazy_edges: Collection[tuple[str, str]] = (),
+) -> set[tuple[str, str]]:
     """``(importer, imported)`` edges, or the start and end of a chain, that break ``rule``."""
     found: set[tuple[str, str]] = set()
     # Direct edges (eager and lazy — including inside functions) always count.
@@ -709,7 +751,14 @@ def violations(graph: Graph, rule: Rule) -> set[tuple[str, str]]:
             if (
                 _under(module, rule.importers)
                 and not _under(module, rule.allowed_importers)
-                and (chain := graph.chain(module, rule.forbidden, include_lazy=True))
+                and (
+                    chain := graph.chain(
+                        module,
+                        rule.forbidden,
+                        include_lazy=True,
+                        excluded_lazy_edges=excluded_lazy_edges,
+                    )
+                )
             ):
                 if len(chain) > 2:
                     found.add((module, " -> ".join(chain[1:])))
@@ -894,13 +943,26 @@ def undeclared_dependency_violations(
     return sorted(found)
 
 
-def _excepted() -> set[tuple[str, str]]:
-    return {edge for edges in EXCEPTIONS.values() for edge in edges}
+def _excluded_lazy_edges(
+    rule_name: str,
+    *,
+    skip: LazyEdgeException | None = None,
+) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (exc.importer, exc.imported)
+        for edges in EXCEPTIONS.values()
+        for exc in edges
+        if exc.rule_name == rule_name and exc != skip
+    )
 
 
 def checked_violations(graph: Graph, rule: Rule) -> set[tuple[str, str]]:
-    """Violations of ``rule`` after applying :data:`EXCEPTIONS`."""
-    return violations(graph, rule) - _excepted()
+    """Violations of ``rule`` after excluding its :data:`EXCEPTIONS` lazy edges."""
+    return violations(
+        graph,
+        rule,
+        excluded_lazy_edges=_excluded_lazy_edges(rule.name),
+    )
 
 
 def _repo_pythonpath() -> str:
@@ -957,9 +1019,23 @@ class TestImportRules:
         )
 
     def test_every_exception_still_breaks_a_rule(self, graph: Graph) -> None:
-        """A group none of whose edges is left is struck; fewer edges pass."""
-        broken = set().union(*(violations(graph, rule) for rule in RULES))
-        stale = sorted(name for name, edges in EXCEPTIONS.items() if not edges & broken)
+        """Every listed lazy edge exception must still prevent a real violation (ratchet)."""
+        rules_by_name = {rule.name: rule for rule in RULES}
+        stale: list[str] = []
+        for group_name, edges in EXCEPTIONS.items():
+            for exc in sorted(edges, key=lambda e: (e.rule_name, e.importer, e.imported)):
+                rule = rules_by_name.get(exc.rule_name)
+                assert rule is not None and rule.transitive, (
+                    f"exception {exc!r} must target a transitive rule in RULES"
+                )
+                with_all = checked_violations(graph, rule)
+                without_exc = violations(
+                    graph,
+                    rule,
+                    excluded_lazy_edges=_excluded_lazy_edges(rule.name, skip=exc),
+                )
+                if not (without_exc - with_all):
+                    stale.append(f"{exc.importer} -> {exc.imported} ({group_name})")
         assert not stale, "exceptions no longer needed; strike them:\n" + "\n".join(stale)
 
     def test_every_service_has_modules(self, graph: Graph) -> None:
@@ -1457,3 +1533,45 @@ class TestReader:
             and "sqlite3" in tgt
             for imp, tgt in broken
         ), broken
+
+    def test_r3_finding1_lazy_only_excepted_edge_passes_and_mixed_eager_fails(self) -> None:
+        """Review r3 F1 control: lazy-only core.service passes; adding an eager import fails."""
+        fleet_rule = next(r for r in RULES if r.name == "the Fleet Agent reaches not core.database")
+        lazy_only = _graph_of(
+            {
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.__main__": (
+                    "from silvasonic.core.service import SilvaService\n"
+                ),
+                "silvasonic.core/": "",
+                "silvasonic.core.service": (
+                    "class SilvaService:\n"
+                    "    async def _refresh_config(self):\n"
+                    "        from silvasonic.core.database.session import get_read_session\n"
+                    "        from sqlalchemy import select\n"
+                ),
+                "silvasonic.core.database/": "",
+                "silvasonic.core.database.session": "import sqlalchemy\n",
+            }
+        )
+        assert checked_violations(lazy_only, fleet_rule) == set()
+
+        mixed = _graph_of(
+            {
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.__main__": (
+                    "from silvasonic.core.service import SilvaService\n"
+                ),
+                "silvasonic.core/": "",
+                "silvasonic.core.service": (
+                    "import sqlalchemy\n"
+                    "class SilvaService:\n"
+                    "    async def _refresh_config(self):\n"
+                    "        from silvasonic.core.database.session import get_read_session\n"
+                    "        from sqlalchemy import select\n"
+                ),
+                "silvasonic.core.database/": "",
+                "silvasonic.core.database.session": "import sqlalchemy\n",
+            }
+        )
+        assert checked_violations(mixed, fleet_rule)
