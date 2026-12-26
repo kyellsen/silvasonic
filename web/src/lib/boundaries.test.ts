@@ -1054,6 +1054,29 @@ describe("web typed client boundary (R5, ADR-0032)", () => {
     );
   });
 
+  it("catches aliased event.fetch and event['fetch'] value references in TS and Svelte (r4 F5)", () => {
+    const seeded = findTypedClientViolations(
+      {
+        "lib/station/alias-dot.ts":
+          'export const load = (event: { fetch: typeof fetch }) => { const f = event.fetch; return f("/x"); };\n',
+        "lib/station/alias-bracket.ts":
+          'export const load = (event: { fetch: typeof fetch }) => { const f = event["fetch"]; return f("/x"); };\n',
+        "lib/station/AliasSvelte.svelte":
+          '<script lang="ts">export let event: { fetch: typeof fetch }; const f = event.fetch; const p = f("/x");</script>',
+      },
+      {},
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/alias-dot.ts: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/alias-bracket.ts: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/AliasSvelte.svelte: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+  });
+
   it(
     "allows fetch, /api/v1, and API_BASE only in TYPED_CLIENT_ALLOWLIST across web/src",
     () => {
