@@ -89,4 +89,16 @@ describe("StationDirectory", () => {
     await pending;
     expect(dir2.loaded).toBe(false);
   });
+
+  it("uses the registered name first for bench stations and exposes their lifecycle", () => {
+    const bench = {
+      ...makeStation("b1", "Silvasonic Station", "ok"),
+      lifecycle: "prepared",
+      registered_name: "Heide 04",
+    } as unknown as FleetStation;
+    const directory = new StationDirectory();
+    directory.record([bench], false);
+    expect(directory.nameOf("b1", [])).toBe("Heide 04");
+    expect(directory.lifecycleOf("b1", [])).toBe("prepared");
+  });
 });

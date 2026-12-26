@@ -1,14 +1,25 @@
 import { describe, expect, it } from "vitest";
+import type { ApiResult } from "#lib/api/client.ts";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
 import {
+  benchStateTone,
   byConcern,
+  byDisplayName,
+  byPreparedAge,
   clockInfo,
+  countLifecycles,
+  countSingleLifecycle,
   detectionsToday,
   droppedReportsCount,
   droppedReportsTone,
+  fetchStationPages,
   formatClockSummary,
+  formatSlotSummary,
+  isFieldLifecycle,
+  isUnknownLifecycle,
   microphoneNameIn,
   softwareVersionOf,
+  stationNamesOf,
   stateTone,
   zoneOf,
 } from "./stations.ts";
@@ -157,5 +168,251 @@ describe("the Console's stations", () => {
     } as never);
     expect(softwareVersionOf(missing)).toBeNull();
     expect(droppedReportsCount(missing)).toBe(0);
+  });
+
+  it("classifies field and unknown lifecycles cleanly", () => {
+    expect(isFieldLifecycle("reporting")).toBe(true);
+    expect(isFieldLifecycle(undefined)).toBe(true);
+    expect(isFieldLifecycle(null)).toBe(true);
+    expect(isFieldLifecycle("staging")).toBe(true);
+    expect(isFieldLifecycle("prepared")).toBe(false);
+    expect(isFieldLifecycle("delivered")).toBe(false);
+    expect(isFieldLifecycle("retired")).toBe(false);
+
+    expect(isUnknownLifecycle("staging")).toBe(true);
+    expect(isUnknownLifecycle("reporting")).toBe(false);
+    expect(isUnknownLifecycle("prepared")).toBe(false);
+    expect(isUnknownLifecycle("delivered")).toBe(false);
+    expect(isUnknownLifecycle("retired")).toBe(false);
+    expect(isUnknownLifecycle(undefined)).toBe(false);
+  });
+
+  it("orders bench stations oldest-registered first and delivered/retired by display name", () => {
+    const oldest = station("B", "pending", {}, {
+      id: "id-1",
+      lifecycle: "prepared",
+      prepared_at: "2026-12-01T08:00:00Z",
+    });
+    const middle = station("A", "ok", {}, {
+      id: "id-2",
+      lifecycle: "prepared",
+      prepared_at: "2026-12-03T08:00:00Z",
+    });
+    const unrecorded = station("C", "ok", {}, {
+      id: "id-3",
+      lifecycle: "prepared",
+      prepared_at: null,
+      first_report_at: null,
+    });
+    expect([middle, unrecorded, oldest].toSorted(byPreparedAge).map((s) => s.id)).toEqual([
+      "id-1",
+      "id-2",
+      "id-3",
+    ]);
+
+    const d1 = station("Silvasonic Station", "ok", {}, {
+      id: "d-1",
+      lifecycle: "delivered",
+      registered_name: "Moor 02",
+    });
+    const d2 = station("Silvasonic Station", "ok", {}, {
+      id: "d-2",
+      lifecycle: "delivered",
+      registered_name: "Heide 01",
+    });
+    expect([d1, d2].toSorted(byDisplayName).map((s) => s.id)).toEqual(["d-2", "d-1"]);
+  });
+
+  it("shows registered name first on prepared and delivered stations when names differ", () => {
+    expect(
+      stationNamesOf({
+        name: "Silvasonic Station",
+        registered_name: "Heide 04",
+        lifecycle: "prepared",
+      }),
+    ).toEqual({ primary: "Heide 04", secondary: "Silvasonic Station", secondaryKind: "reported" });
+
+    expect(
+      stationNamesOf({
+        name: "Silvasonic Station",
+        registered_name: "Heide 04",
+        lifecycle: "delivered",
+      }),
+    ).toEqual({ primary: "Heide 04", secondary: "Silvasonic Station", secondaryKind: "reported" });
+
+    expect(
+      stationNamesOf({
+        name: "Heide 04 Nord",
+        registered_name: "Heide 04",
+        lifecycle: "reporting",
+      }),
+    ).toEqual({ primary: "Heide 04 Nord", secondary: "Heide 04", secondaryKind: "registered" });
+
+    expect(
+      stationNamesOf({
+        name: "Heide 04",
+        registered_name: "Heide 04",
+        lifecycle: "prepared",
+      }),
+    ).toEqual({ primary: "Heide 04", secondary: null, secondaryKind: null });
+
+    expect(
+      stationNamesOf({
+        name: "Garten Nord",
+        registered_name: null,
+        lifecycle: "reporting",
+      }),
+    ).toEqual({ primary: "Garten Nord", secondary: null, secondaryKind: null });
+  });
+
+  it("never gives a bench station the alarm colour for silence", () => {
+    expect(benchStateTone("silent")).toBe("unknown");
+    expect(benchStateTone("pending")).toBe("unknown");
+    expect(benchStateTone("ok")).toBe("success");
+    expect(benchStateTone("degraded")).toBe("warning");
+    expect(benchStateTone("error")).toBe("danger");
+    expect(benchStateTone("ok", true)).toBe("unknown");
+  });
+
+  it("formats an A/B slot summary when present on the report", () => {
+    const accepted = station("A", "ok", {
+      station: {
+        timezone: "UTC",
+        software: { version: "0.11.0", api_version: "1.0.0", slot: { booted: "b", accepted: true } },
+      },
+    } as never);
+    const pending = station("B", "ok", {
+      station: {
+        timezone: "UTC",
+        software: { version: "0.11.0", api_version: "1.0.0", slot: { booted: "a", accepted: false } },
+      },
+    } as never);
+    expect(formatSlotSummary(accepted)).toBe("b · Accepted");
+    expect(formatSlotSummary(pending)).toBe("a · Not accepted");
+    expect(formatSlotSummary(station("C", "ok"))).toBeNull();
+  });
+
+  it("follows next_cursor across pages up to a fixed cap and flags truncation via next_cursor", async () => {
+    const mkPage = (
+      items: FleetStation[],
+      next_cursor: string | null,
+    ): ApiResult<FleetSchemas["FleetStationPage"]> => ({
+      kind: "ok",
+      data: { items, next_cursor },
+      response: new Response(null),
+    });
+
+    const s1 = station("A", "ok", {}, { id: "s1", lifecycle: "reporting" });
+    const s2 = station("B", "ok", {}, { id: "s2", lifecycle: "retired" });
+    const s3 = station("C", "ok", {}, { id: "s3", lifecycle: "reporting" });
+    const cursors: Array<string | undefined> = [];
+
+    const all = await fetchStationPages(
+      async (cursor) => {
+        cursors.push(cursor);
+        if (!cursor) return mkPage([s1, s2], "p2");
+        return mkPage([s2, s3], null);
+      },
+      new AbortController().signal,
+      5,
+    );
+    expect(cursors).toEqual([undefined, "p2"]);
+    expect(all.kind).toBe("ok");
+    if (all.kind === "ok") {
+      expect(all.data.items.map((s) => s.id)).toEqual(["s1", "s2", "s3"]);
+      expect(all.data.next_cursor).toBeNull();
+    }
+
+    // Hits upper page bound -> stops and keeps non-null next_cursor so the cut note appears.
+    let calls = 0;
+    const capped = await fetchStationPages(
+      async () => {
+        calls += 1;
+        return mkPage([station(`S${calls}`, "ok", {}, { id: `id-${calls}` })], `c-${calls}`);
+      },
+      new AbortController().signal,
+      2,
+    );
+    expect(calls).toBe(2);
+    expect(capped.kind).toBe("ok");
+    if (capped.kind === "ok") {
+      expect(capped.data.items).toHaveLength(2);
+      expect(capped.data.next_cursor).toBe("c-2");
+    }
+
+    // Repeated cursor stops immediately and keeps non-null next_cursor.
+    let repeatCalls = 0;
+    const repeated = await fetchStationPages(
+      async () => {
+        repeatCalls += 1;
+        return mkPage([s1], "same");
+      },
+      new AbortController().signal,
+      5,
+    );
+    expect(repeatCalls).toBe(2);
+    expect(repeated.kind).toBe("ok");
+    if (repeated.kind === "ok") {
+      expect(repeated.data.next_cursor).toBe("same");
+    }
+
+    // Later page error fails the whole read instead of returning partial items.
+    const failed = await fetchStationPages(
+      async (cursor) => {
+        if (!cursor) return mkPage([s1], "p2");
+        return { kind: "unreachable" };
+      },
+      new AbortController().signal,
+      5,
+    );
+    expect(failed).toEqual({ kind: "unreachable" });
+  });
+
+  it("counts prepared and delivered stations and returns null (never 0) on error or truncation", () => {
+    const p1 = station("P1", "pending", {}, { id: "p1", lifecycle: "prepared" });
+    const p2 = station("P2", "ok", {}, { id: "p2", lifecycle: "prepared" });
+    const d1 = station("D1", "ok", {}, { id: "d1", lifecycle: "delivered" });
+    const r1 = station("R1", "ok", {}, { id: "r1", lifecycle: "reporting" });
+
+    expect(
+      countLifecycles({
+        kind: "ok",
+        data: { items: [p1, p2, d1, r1], next_cursor: null },
+        response: new Response(null),
+      }),
+    ).toEqual({ prepared: 2, delivered: 1 });
+
+    expect(
+      countLifecycles({
+        kind: "ok",
+        data: { items: [], next_cursor: null },
+        response: new Response(null),
+      }),
+    ).toEqual({ prepared: 0, delivered: 0 });
+
+    // Truncated or failed -> null, never 0!
+    expect(
+      countLifecycles({
+        kind: "ok",
+        data: { items: [p1], next_cursor: "more" },
+        response: new Response(null),
+      }),
+    ).toEqual({ prepared: null, delivered: null });
+
+    expect(countLifecycles({ kind: "unreachable" })).toEqual({ prepared: null, delivered: null });
+
+    expect(
+      countSingleLifecycle(
+        { kind: "ok", data: { items: [d1, r1], next_cursor: null }, response: new Response(null) },
+        "delivered",
+      ),
+    ).toBe(1);
+    expect(
+      countSingleLifecycle(
+        { kind: "ok", data: { items: [d1], next_cursor: "more" }, response: new Response(null) },
+        "delivered",
+      ),
+    ).toBeNull();
+    expect(countSingleLifecycle({ kind: "unreachable" }, "delivered")).toBeNull();
   });
 });
