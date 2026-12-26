@@ -796,3 +796,71 @@ class TestSeededPathViolations:
         )
         assert len(hb_v) == 3, hb_v
         assert stale_hb == [("silvasonic.fleet.settings", "/data/fleet/fleet.db")]
+
+    def test_finding3_repo_sources_sees_multi_name_from_core_import_paths(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 3: ``from silvasonic.core import ids, paths`` must not bypass _repo_sources."""
+        api_app = tmp_path / "services" / "api" / "src" / "silvasonic" / "api" / "app.py"
+        api_app.parent.mkdir(parents=True)
+        api_app.write_text(
+            "from silvasonic.core import ids, paths\n"
+            "def rogue():\n"
+            "    (paths.recorder_config_dir() / 'r.json').write_text('{}')\n",
+            encoding="utf-8",
+        )
+        own_v, _, _, _ = evaluate_path_ownership(_repo_sources(tmp_path), self._RESOLVERS)
+        assert any("recorder_config_dir" in msg and "writes" in msg for msg in own_v), own_v
+
+    def test_finding4_loop_alias_callback_constants_env_and_tainted_data_root(self) -> None:
+        """Finding 4: catches loop writes, passed/aliased resolvers, DEFAULT_*, *_ENV, joins."""
+        sources = _sources_of(
+            {
+                "silvasonic.birdnet.loop_write": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def wipe():\n"
+                    "    for p in recorder_dir().iterdir():\n"
+                    "        p.unlink()\n"
+                ),
+                "silvasonic.api.callback": (
+                    "from pydantic import Field\n"
+                    "from silvasonic.core.paths import recorder_config_dir\n"
+                    "class S:\n"
+                    "    x = Field(default_factory=recorder_config_dir)\n"
+                ),
+                "silvasonic.bats.alias_and_const": (
+                    "from silvasonic.core.paths import DEFAULT_RECORDER_DIR, recorder_config_dir\n"
+                    "def rogue():\n"
+                    "    g = recorder_config_dir\n"
+                    "    g().rmdir()\n"
+                    "    (DEFAULT_RECORDER_DIR / 'x').unlink()\n"
+                ),
+                "silvasonic.api.env_and_joins": (
+                    "import os\n"
+                    "from silvasonic.core.paths import DATA_ROOT_ENV, data_root\n"
+                    "def rogue():\n"
+                    "    _a = os.environ[DATA_ROOT_ENV]\n"
+                    "    _b = os.environ['SILVASONIC_RECORDINGS_DIR']\n"
+                    "    r = data_root()\n"
+                    "    _c = r / 'birdnet'\n"
+                    "    _d = f'{data_root()}/birdnet/x'\n"
+                    "    _e = f'{r}/birdnet/y'\n"
+                ),
+            }
+        )
+        own_v, hb_v, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        assert any(
+            "birdnet.loop_write" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any("api.callback" in msg and "recorder_config_dir" in msg for msg in own_v), own_v
+        assert any(
+            "bats.alias_and_const" in msg and "recorder_config_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any("DEFAULT_RECORDER_DIR" in msg for msg in hb_v), hb_v
+        assert any("DATA_ROOT_ENV" in msg or "SILVASONIC_DATA_ROOT" in msg for msg in hb_v), hb_v
+        assert any("SILVASONIC_RECORDINGS_DIR" in msg for msg in hb_v), hb_v
+        assert any("r / 'birdnet'" in msg for msg in hb_v), hb_v
+        assert any("birdnet/x" in msg for msg in hb_v), hb_v
+        assert any("birdnet/y" in msg for msg in hb_v), hb_v
