@@ -168,9 +168,20 @@ _CONTAINER_START_RE = re.compile(
 _SKIPPED_DIR_NAMES = frozenset({"__pycache__", ".venv", ".tmp", "node_modules", ".git", "target"})
 _SKIPPED_SUFFIXES = frozenset({".md", ".gpg", ".pem"})
 _SERVICE_DEPENDENCY_KEYS = frozenset(
-    {"Wants", "Requires", "BindsTo", "Requisite", "PartOf", "Unit", "Service"}
+    {
+        "Wants",
+        "Requires",
+        "BindsTo",
+        "Requisite",
+        "PartOf",
+        "Upholds",
+        "OnFailure",
+        "OnSuccess",
+        "Unit",
+        "Service",
+    }
 )
-_SYSTEMD_UNIT_SUFFIXES: tuple[str, ...] = (".service", ".target", ".timer", ".socket")
+_SYSTEMD_UNIT_SUFFIXES: tuple[str, ...] = (".service", ".target", ".timer", ".socket", ".path")
 _SYSTEMD_DROPIN_SUFFIXES: tuple[str, ...] = tuple(f"{s}.d" for s in _SYSTEMD_UNIT_SUFFIXES)
 
 
