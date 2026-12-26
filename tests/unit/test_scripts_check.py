@@ -927,3 +927,24 @@ class TestBoundaryGatesStage:
         assert note is not None
         out = capsys.readouterr().out.lower()
         assert "outside" in out
+
+    def test_r4_finding6_quoted_non_ascii_and_spaced_git_status_path_selects_gates(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Review r4 F6: git status -z handles spaces and non-ASCII paths without quoting."""
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        spaced_py = tmp_path / "services" / "api" / "src" / "silvasonic" / "api" / "ä file.py"
+        spaced_py.parent.mkdir(parents=True)
+        spaced_py.write_text("x = 1\n", encoding="utf-8")
+
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        with patch("tiers.default_push_base", return_value=None):
+            resolved = check._changed_paths_for_boundary_gates((".",))
+
+        assert resolved is not None
+        assert "services/api/src/silvasonic/api/ä file.py" in resolved, resolved
+        py_gates, run_web = check.select_boundary_gates(resolved)
+        assert "tests/unit/test_gate_imports.py" in py_gates
+        assert run_web is False
