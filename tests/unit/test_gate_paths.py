@@ -23,10 +23,11 @@ without the test utilities) with ``ast`` and checks two invariants:
     ``Path(a, b, ...)``, or ``+``, including through local variables,
     module-level constants, and ``self.<attr>`` inside the same class), nor
     climbs out of a resolver directory via ``.parent`` / ``.parents``,
-    ``os.path.dirname()``, or ``".."`` path segments (for file resolvers
-    ``database_path`` and ``marker_path``, one ``.parent`` is their own
-    containing directory, while ``.parent.parent`` and ``.parents`` climb
-    out), unless explicitly listed in the ratcheted allowlists with its reason.
+    ``.with_name()``, ``os.path.dirname()``, or ``".."`` path segments (for
+    file resolvers ``database_path`` and ``marker_path``, one ``.parent`` is
+    their own containing directory, while a second ``.parent`` or ``.parents``
+    climbs out), unless explicitly listed in the ratcheted allowlists with its
+    reason.
 
 **Known limits of both rules:** this is a static lint for ordinary code, not a
 cross-module dataflow proof.  In particular, it does not track:
@@ -37,10 +38,11 @@ cross-module dataflow proof.  In particular, it does not track:
     on a settings attribute) — today's known places are
     ``silvasonic.api.settings`` (``API_ANALYZER_WORKSPACES_PATH``, defaulting
     to ``data_root() or DEFAULT_DATA_DIR``, joined with an analyzer name in
-    ``silvasonic.api.routes.detections`` and
-    ``silvasonic.api.routes.species``) and ``silvasonic.processor.__main__`` /
-    ``silvasonic.processor.janitor`` (taking ``.parent`` of settings
-    ``RECORDINGS_DIR`` as the clip-cleanup root);
+    ``silvasonic.api.routes.detections``, ``silvasonic.api.routes.species``,
+    and ``silvasonic.api.routes.storage`` via ``silvasonic.api.clips``) and
+    ``silvasonic.processor.__main__`` / ``silvasonic.processor.janitor``
+    (taking ``.parent`` of settings ``RECORDINGS_DIR`` as the clip-cleanup
+    root);
 *   cross-function return values from local helper functions (e.g.
     ``def _root(): return data_root()``) or default parameter values
     (e.g. ``def f(r=data_root()): ...``);
