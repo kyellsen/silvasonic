@@ -1853,3 +1853,40 @@ class TestReader:
         rule_broken = set().union(*(violations(graph, rule) for rule in RULES))
         assert ("silvasonic.bats.star_importlib", "silvasonic.birdnet.labels") in rule_broken
         assert ("silvasonic.bats.runpy_call", "silvasonic.birdnet") in rule_broken
+
+    def test_r5_finding6_if_not_type_checking_runs_at_load_time(self) -> None:
+        """Review r5 F6: `if not TYPE_CHECKING:` body runs at load time; its `else` is TC-only."""
+        fleet_rule = next(r for r in RULES if r.name == "the Fleet Agent reaches not core.database")
+        graph_body = _graph_of(
+            {
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.agent": "import silvasonic.core.heartbeat\n",
+                "silvasonic.core/": "",
+                "silvasonic.core.heartbeat": (
+                    "from typing import TYPE_CHECKING\nif not TYPE_CHECKING:\n    import sqlite3\n"
+                ),
+            }
+        )
+        broken = checked_violations(graph_body, fleet_rule)
+        assert any(
+            imp == "silvasonic.fleet_agent.agent"
+            and "silvasonic.core.heartbeat" in tgt
+            and "sqlite3" in tgt
+            for imp, tgt in broken
+        ), broken
+
+        graph_else = _graph_of(
+            {
+                "silvasonic.fleet_agent/": "",
+                "silvasonic.fleet_agent.agent": "import silvasonic.core.heartbeat\n",
+                "silvasonic.core/": "",
+                "silvasonic.core.heartbeat": (
+                    "from typing import TYPE_CHECKING\n"
+                    "if not TYPE_CHECKING:\n"
+                    "    x = 1\n"
+                    "else:\n"
+                    "    import sqlite3\n"
+                ),
+            }
+        )
+        assert checked_violations(graph_else, fleet_rule) == set()
