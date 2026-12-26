@@ -1409,6 +1409,39 @@ class TestReader:
         ) in found
         assert not any(imp == "silvasonic.fleet.allowed_lazy" for imp, _ in found), found
 
+    def test_r3_finding3_central_chain_follows_function_imports_in_shared_modules(self) -> None:
+        """Review r3 F3: central reachability follows function-level imports across the chain."""
+        schemas_init = (
+            "_HOME: dict[str, str] = {\n"
+            "    'StationSettings': 'silvasonic.core.schemas.settings',\n"
+            "}\n"
+        )
+        graph = _graph_of(
+            {
+                "silvasonic.core/": "",
+                "silvasonic.core.schemas/": schemas_init,
+                "silvasonic.core.schemas.settings": "",
+                "silvasonic.core.schemas.api": (
+                    "def helper():\n    from silvasonic.core.schemas import StationSettings\n"
+                ),
+                "silvasonic.core.logging": ("def emit():\n    from silvasonic.core import redis\n"),
+                "silvasonic.core.redis": "",
+                "silvasonic.fleet/": "",
+                "silvasonic.fleet.via_allowed_lazy": (
+                    "from silvasonic.core.schemas import api\nimport silvasonic.core.logging\n"
+                ),
+            }
+        )
+        found = central_disallowed_reaches(graph)
+        assert (
+            "silvasonic.fleet.via_allowed_lazy",
+            "silvasonic.core.schemas.api -> silvasonic.core.schemas.settings",
+        ) in found, found
+        assert (
+            "silvasonic.fleet.via_allowed_lazy",
+            "silvasonic.core.logging -> silvasonic.core.redis",
+        ) in found, found
+
     def test_r2_undeclared_third_party_import_caught(self, tmp_path: Path) -> None:
         """R2 (seed 12 / E05b): undeclared third-party imports fail; re-exports pass."""
         api_dir = tmp_path / "services" / "api"
