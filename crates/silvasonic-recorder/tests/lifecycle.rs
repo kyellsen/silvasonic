@@ -430,42 +430,49 @@ fn r1_config_reject_live_reload_in_process_and_removal() {
                 && r.segments_promoted >= 2
         })
     });
-    let promos_before_reload = st_rec1.recorder.as_ref().unwrap().segments_promoted;
+    let mut promos_before_reload = st_rec1.recorder.as_ref().unwrap().segments_promoted;
     assert_eq!(st_rec1.recorder.as_ref().unwrap().start_count, 1);
 
-    // Write invalid config while recording -> MUST keep recording on rev 1 with config_rejected
-    fs::write(&cfg_path, r#"{"revision": 2, "instance_id": "wrong-id"}"#).unwrap();
-    let st_bad_reload = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
-        d.recorder.as_ref().is_some_and(|r| {
-            r.state == RecorderState::Recording
-                && r.config_revision == Some(1)
-                && r.reason == Some(RecorderStatusReason::ConfigRejected)
-        })
-    });
-    assert_eq!(st_bad_reload.recorder.as_ref().unwrap().start_count, 1);
-
-    // Atomically write valid config rev 2 -> re-initialises in SAME process; measure gap!
-    // The limit is on the Recorder, not on the machine's load: repeat up to 3 times only
-    // if a scheduling pause makes the reload miss 5 s.
+    // Write invalid config while recording -> MUST keep recording on current rev with
+    // config_rejected, then atomically write valid config -> re-initialises in SAME process;
+    // measure gap! Repeat up to 3 times only if a scheduling pause makes the reload miss 5 s,
+    // recreating the config_rejected pre-state and refreshing promos_before_reload each time.
     let mut reload_gaps = Vec::new();
     for attempt in 1..=3u64 {
-        let rev = 1 + attempt;
+        let prev_rev = attempt;
+        let next_rev = attempt + 1;
         let gain = 6.0 + ((attempt - 1) as f64);
+
+        fs::write(
+            &cfg_path,
+            format!(r#"{{"revision": {next_rev}, "instance_id": "wrong-id"}}"#),
+        )
+        .unwrap();
+        let st_bad_reload = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+            d.recorder.as_ref().is_some_and(|r| {
+                r.state == RecorderState::Recording
+                    && r.config_revision == Some(prev_rev)
+                    && r.reason == Some(RecorderStatusReason::ConfigRejected)
+            })
+        });
+        assert_eq!(st_bad_reload.recorder.as_ref().unwrap().start_count, 1);
+        promos_before_reload = st_bad_reload.recorder.as_ref().unwrap().segments_promoted;
+
         let reload_t0 = Instant::now();
         write_atomic_json(
             &cfg_path,
-            &make_usb_config(instance_id, rev, "test-mic-r1", serial, gain, 10.0),
+            &make_usb_config(instance_id, next_rev, "test-mic-r1", serial, gain, 10.0),
         );
         let st_rec2 = try_wait_for_status(&runtime, instance_id, Duration::from_secs(15), |d| {
             d.recorder.as_ref().is_some_and(|r| {
                 r.state == RecorderState::Recording
-                    && r.config_revision == Some(rev)
+                    && r.config_revision == Some(next_rev)
                     && r.reason.is_none()
             })
         })
         .unwrap_or_else(|| {
             panic!(
-                "timed out waiting for config reload rev {rev} on {instance_id}; last status: {:#?}",
+                "timed out waiting for config reload rev {next_rev} on {instance_id}; last status: {:#?}",
                 read_status(&runtime, instance_id)
             )
         });
@@ -796,15 +803,36 @@ fn exit_codes_workspace_flock_capture_failed_write_failed_and_a2_exit_deadline()
     assert_eq!(ro_out.status.code(), Some(12), "write failure must exit 12");
 
     // A-2: Bounded exit deadline — stuck writer must not block SIGTERM exit beyond bound.
-    // Repeat up to 3 times only if a busy machine makes the exit miss the 3 s limit.
+    // Repeat up to 3 times only if a busy machine makes the exit miss the 3 s limit, using
+    // a fresh workspace and runtime directory per attempt so no stale status.json or buffer
+    // files carry over after a timed-out kill.
     let mut a2_measured = Vec::new();
     for attempt in 1..=3 {
+        let a2_dir = tmp.path().join(format!("a2-attempt-{attempt}"));
+        let a2_data = a2_dir.join("data");
+        let a2_runtime = a2_dir.join("run");
+        let a2_sysfs = a2_dir.join("sys");
+        fs::create_dir_all(&a2_data).unwrap();
+        fs::create_dir_all(&a2_runtime).unwrap();
+        create_fake_usb_card(&a2_sysfs, 0, "1-2.1", "0869", "0389", Some("000000001111"));
+        let a2_cfg = a2_data.join(format!("config/recorder/{id1}.json"));
+        write_atomic_json(
+            &a2_cfg,
+            &make_usb_config(id1, 1, "shared-ws", "000000001111", 0.0, 10.0),
+        );
+
         let mut p_stuck = ChildGuard::new(
             Command::new(bin_path())
-                .args(["run", "--instance", id1, "--config", cfg1.to_str().unwrap()])
-                .env("SILVASONIC_DATA_ROOT", &data_root)
-                .env("SILVASONIC_RUNTIME_PATH", &runtime)
-                .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+                .args([
+                    "run",
+                    "--instance",
+                    id1,
+                    "--config",
+                    a2_cfg.to_str().unwrap(),
+                ])
+                .env("SILVASONIC_DATA_ROOT", &a2_data)
+                .env("SILVASONIC_RUNTIME_PATH", &a2_runtime)
+                .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &a2_sysfs)
                 .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
                 .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
                 .env("SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", "8000")
@@ -814,7 +842,7 @@ fn exit_codes_workspace_flock_capture_failed_write_failed_and_a2_exit_deadline()
                 .spawn()
                 .unwrap(),
         );
-        wait_for_status(&runtime, id1, Duration::from_secs(5), |d| {
+        wait_for_status(&a2_runtime, id1, Duration::from_secs(5), |d| {
             d.recorder
                 .as_ref()
                 .is_some_and(|r| r.state == RecorderState::Recording)
@@ -827,7 +855,7 @@ fn exit_codes_workspace_flock_capture_failed_write_failed_and_a2_exit_deadline()
         let elapsed = t0.elapsed();
         if let Some(stuck_exit) = stuck_exit {
             assert_eq!(stuck_exit.code(), Some(0));
-            let stuck_doc = read_status(&runtime, id1).unwrap();
+            let stuck_doc = read_status(&a2_runtime, id1).unwrap();
             let stuck_rec = stuck_doc.recorder.unwrap();
             assert_eq!(stuck_rec.state, RecorderState::Stopped);
             let stuck_detail = stuck_rec.detail.as_deref().unwrap_or("");
@@ -3301,18 +3329,7 @@ fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exac
 
     let ws_name = "r7-ws";
     let mut r7b_measured = Vec::new();
-    let mut attempt = 1usize;
-    let (
-        data_root,
-        runtime,
-        sysfs,
-        cfg_path,
-        ws,
-        block_file,
-        entered_file,
-        run1_id,
-        expected_run1_count,
-    ) = loop {
+    for attempt in 1..=3 {
         let attempt_dir = tmp.path().join(format!("r7-part-b-{attempt}"));
         let data_root = attempt_dir.join("data");
         let runtime = attempt_dir.join("run");
@@ -3432,19 +3449,95 @@ fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exac
                 );
             }
 
+            // Always verify restart rescue, sample-exact audio, and journal before judging time
+            // so a lost or unjournaled segment fails at once on the first measurement.
+            let _ = fs::remove_file(&block_file);
+            let _ = fs::remove_file(&entered_file);
+            let out2 = Command::new(bin_path())
+                .args([
+                    "run",
+                    "--instance",
+                    id,
+                    "--config",
+                    cfg_path.to_str().unwrap(),
+                ])
+                .env("SILVASONIC_DATA_ROOT", &data_root)
+                .env("SILVASONIC_RUNTIME_PATH", &runtime)
+                .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+                .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+                .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+                .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
+                .output()
+                .expect("spawn restart binary");
+            assert!(
+                out2.status.success(),
+                "R7: restart binary failed: status={:?}\nstdout={}\nstderr={}",
+                out2.status.code(),
+                String::from_utf8_lossy(&out2.stdout),
+                String::from_utf8_lossy(&out2.stderr),
+            );
+
+            assert!(
+                fs::read_dir(ws.join(".buffer/raw"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+                "R7: .buffer/raw/ must be empty after restart rescue"
+            );
+            let recovered_dir = ws.join("data/recovered");
+            assert!(
+                !recovered_dir.exists() || fs::read_dir(&recovered_dir).unwrap().next().is_none(),
+                "R7: nothing should end up in data/recovered/"
+            );
+
+            // Every segment of run 1 is in data/raw/ exactly once, decodes, and is sample-exact.
+            let mut run1_promoted: Vec<(u64, PathBuf)> = fs::read_dir(ws.join("data/raw"))
+                .unwrap()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    let marker = format!("_{run1_id}_");
+                    let idx = name.find(&marker)?;
+                    let seq: u64 = name[idx + marker.len()..].get(..8)?.parse().ok()?;
+                    Some((seq, e.path()))
+                })
+                .collect();
+            run1_promoted.sort_by_key(|(s, _)| *s);
+            let expected_seqs: Vec<u64> = (0..expected_run1_count as u64).collect();
+            assert_eq!(
+                run1_promoted.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+                expected_seqs,
+                "R7: every segment from run 1 must appear in data/raw/ exactly once"
+            );
+
+            let mut decoded_all = Vec::new();
+            for (_, p) in &run1_promoted {
+                decoded_all.extend(decode_flac_i16(p));
+            }
+            assert!(
+                decoded_all.len() >= (sr as usize) + 4_000,
+                "R7: decoded audio must cover full seg 0 + closed final partial seg 1, got {} samples",
+                decoded_all.len()
+            );
+            assert_eq!(
+                decoded_all,
+                expected_pcm[..decoded_all.len()],
+                "R7: rescued segments from run 1 must be sample-exact against input WAV"
+            );
+
+            let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+            assert!(
+                v.ok && v.errors.is_empty(),
+                "R7: verify must pass after restart rescue: {v:#?}"
+            );
+            assert_eq!(
+                v.unjournaled_files, 0,
+                "F4/R7: rescued segments from a run that wrote no journal line must be journaled on restart: {v:#?}"
+            );
+
             r7b_measured.push(sig_elapsed);
             if sig_elapsed < Duration::from_millis(1600) {
-                break (
-                    data_root,
-                    runtime,
-                    sysfs,
-                    cfg_path,
-                    ws,
-                    block_file,
-                    entered_file,
-                    run1_id,
-                    expected_run1_count,
-                );
+                break;
             }
             assert!(
                 attempt < 3,
@@ -3457,93 +3550,7 @@ fn r7_sigterm_during_blocked_sync_exits_within_deadline_and_restart_rescues_exac
                 "R7: binary must exit within exit_deadline_ms even with fsync blocked across 3 attempts (limit 1600ms): {r7b_measured:?}"
             );
         }
-        attempt += 1;
-    };
-
-    // Remove sync block and restart the binary (fresh process, 1 oneshot segment).
-    let _ = fs::remove_file(&block_file);
-    let _ = fs::remove_file(&entered_file);
-    let out2 = Command::new(bin_path())
-        .args([
-            "run",
-            "--instance",
-            id,
-            "--config",
-            cfg_path.to_str().unwrap(),
-        ])
-        .env("SILVASONIC_DATA_ROOT", &data_root)
-        .env("SILVASONIC_RUNTIME_PATH", &runtime)
-        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
-        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
-        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
-        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "100")
-        .output()
-        .expect("spawn restart binary");
-    assert!(
-        out2.status.success(),
-        "R7: restart binary failed: status={:?}\nstdout={}\nstderr={}",
-        out2.status.code(),
-        String::from_utf8_lossy(&out2.stdout),
-        String::from_utf8_lossy(&out2.stderr),
-    );
-
-    assert!(
-        fs::read_dir(ws.join(".buffer/raw"))
-            .unwrap()
-            .next()
-            .is_none(),
-        "R7: .buffer/raw/ must be empty after restart rescue"
-    );
-    let recovered_dir = ws.join("data/recovered");
-    assert!(
-        !recovered_dir.exists() || fs::read_dir(&recovered_dir).unwrap().next().is_none(),
-        "R7: nothing should end up in data/recovered/"
-    );
-
-    // Every segment of run 1 is in data/raw/ exactly once, decodes, and is sample-exact.
-    let mut run1_promoted: Vec<(u64, PathBuf)> = fs::read_dir(ws.join("data/raw"))
-        .unwrap()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let marker = format!("_{run1_id}_");
-            let idx = name.find(&marker)?;
-            let seq: u64 = name[idx + marker.len()..].get(..8)?.parse().ok()?;
-            Some((seq, e.path()))
-        })
-        .collect();
-    run1_promoted.sort_by_key(|(s, _)| *s);
-    let expected_seqs: Vec<u64> = (0..expected_run1_count as u64).collect();
-    assert_eq!(
-        run1_promoted.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
-        expected_seqs,
-        "R7: every segment from run 1 must appear in data/raw/ exactly once"
-    );
-
-    let mut decoded_all = Vec::new();
-    for (_, p) in &run1_promoted {
-        decoded_all.extend(decode_flac_i16(p));
     }
-    assert!(
-        decoded_all.len() >= (sr as usize) + 4_000,
-        "R7: decoded audio must cover full seg 0 + closed final partial seg 1, got {} samples",
-        decoded_all.len()
-    );
-    assert_eq!(
-        decoded_all,
-        expected_pcm[..decoded_all.len()],
-        "R7: rescued segments from run 1 must be sample-exact against input WAV"
-    );
-
-    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
-    assert!(
-        v.ok && v.errors.is_empty(),
-        "R7: verify must pass after restart rescue: {v:#?}"
-    );
-    assert_eq!(
-        v.unjournaled_files, 0,
-        "F4/R7: rescued segments from a run that wrote no journal line must be journaled on restart: {v:#?}"
-    );
 }
 
 #[test]
@@ -4731,31 +4738,34 @@ fn m1_sigterm_after_reload_and_unplug_still_gets_full_exit_deadline() {
                     "M1 Part B: blocked file must remain intact in .buffer/raw/ for restart rescue"
                 );
 
+                // Fresh restart rescues every unpromoted file cleanly with 0 unjournaled files.
+                // Run before judging elapsed time so a lost or unjournaled segment fails at once
+                // on the first measurement.
+                let out2 = Command::new(bin_path())
+                    .args([
+                        "run",
+                        "--instance",
+                        id,
+                        "--config",
+                        cfg_path.to_str().unwrap(),
+                    ])
+                    .env("SILVASONIC_DATA_ROOT", &data_root)
+                    .env("SILVASONIC_RUNTIME_PATH", &runtime)
+                    .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+                    .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+                    .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
+                    .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
+                    .output()
+                    .expect("M1 Part B restart");
+                assert!(out2.status.success(), "M1 Part B restart failed");
+                let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
+                assert!(
+                    v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
+                    "M1 Part B: verify after restart rescue must pass with 0 unjournaled files: {v:#?}"
+                );
+
                 measured.push(elapsed);
                 if elapsed <= Duration::from_millis(1800) {
-                    // Fresh restart rescues every unpromoted file cleanly with 0 unjournaled files.
-                    let out2 = Command::new(bin_path())
-                        .args([
-                            "run",
-                            "--instance",
-                            id,
-                            "--config",
-                            cfg_path.to_str().unwrap(),
-                        ])
-                        .env("SILVASONIC_DATA_ROOT", &data_root)
-                        .env("SILVASONIC_RUNTIME_PATH", &runtime)
-                        .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
-                        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
-                        .env("SILVASONIC_RECORDER_TEST_ONESHOT_SEGMENTS", "1")
-                        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "80")
-                        .output()
-                        .expect("M1 Part B restart");
-                    assert!(out2.status.success(), "M1 Part B restart failed");
-                    let v = verify_paths(OutputFormatKind::Flac, std::slice::from_ref(&ws));
-                    assert!(
-                        v.ok && v.errors.is_empty() && v.unjournaled_files == 0,
-                        "M1 Part B: verify after restart rescue must pass with 0 unjournaled files: {v:#?}"
-                    );
                     break;
                 }
                 assert!(
