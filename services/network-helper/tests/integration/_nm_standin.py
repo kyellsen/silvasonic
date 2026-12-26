@@ -286,6 +286,7 @@ class StandinState:
     # Test controls & audit log
     fail_scan: bool = False
     fail_next_checkpoint_destroy_with_rollback: bool = False
+    fail_next_property_reads: dict[tuple[str, str], list[str | None]] = field(default_factory=dict)
     activate_call_delay_s: float = 0.0
     next_activation: ActivationPlan = field(default_factory=ActivationPlan)
     checkpoints_created: list[dict[str, Any]] = field(default_factory=list)
@@ -483,6 +484,58 @@ class NetworkManagerStandin:
         if self._bus is not None:
             self._export_connection(rec)
         return pid
+
+    def seed_wifi_checkpoint(
+        self,
+        *,
+        rollback_timeout_s: int = 2,
+        delete_new_connections: bool = True,
+    ) -> str:
+        """Seed a live NetworkManager Wi-Fi checkpoint with an optional rollback timer."""
+        cp_path = f"/org/freedesktop/NetworkManager/Checkpoint/{self.state.next_id()}"
+        flags = NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS if delete_new_connections else 0
+        rec = CheckpointRecord(
+            path=cp_path,
+            devices=[self.WIFI_DEV_PATH],
+            rollback_timeout_s=rollback_timeout_s,
+            flags=flags,
+            previous_wifi_enabled=self.state.wireless_enabled,
+            previous_active_wifi_uuid=self.state.active_wifi_uuid,
+            previous_wifi_state=self.state.wifi_state,
+            existing_profile_uuids=frozenset(p.uuid for p in self.state.profiles.values()),
+        )
+        self.state.checkpoints[cp_path] = rec
+        if self._bus is not None:
+            self._export_checkpoint(rec)
+        if rollback_timeout_s > 0:
+            rec.timer_task = asyncio.create_task(
+                self._checkpoint_timer(cp_path, float(rollback_timeout_s))
+            )
+        return cp_path
+
+    def fail_next_property_read(
+        self,
+        interface_name: str,
+        property_name: str,
+        *,
+        error_name: str = "org.freedesktop.DBus.Error.LimitsExceeded",
+        skip_first: int = 0,
+    ) -> None:
+        """Fail a future D-Bus property read on ``(interface_name, property_name)``."""
+        queue = self.state.fail_next_property_reads.setdefault((interface_name, property_name), [])
+        queue.extend([None] * skip_first)
+        queue.append(error_name)
+
+    def _maybe_fail_property(self, interface_name: str, property_name: str) -> None:
+        queue = self.state.fail_next_property_reads.get((interface_name, property_name))
+        if not queue:
+            return
+        err = queue.pop(0)
+        if err is not None:
+            raise self._dbus_errors.DBusError(
+                err,
+                f"Injected transient error on {interface_name}.{property_name}",
+            )
 
     def seed_foreign_checkpoint(self, *, devices: list[str] | None = None) -> str:
         """Seed a foreign NetworkManager checkpoint (e.g. on Ethernet only)."""
@@ -967,6 +1020,7 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="DeviceType", sig="u", access=prop_access.READ)
             def device_type(self) -> Any:
+                standin._maybe_fail_property(NM_DEVICE_IFACE, "DeviceType")
                 return NM_DEVICE_TYPE_WIFI
 
             @_dbus_prop(dbus_service, name="State", sig="u", access=prop_access.READ)
@@ -1043,6 +1097,8 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="Type", sig="s", access=prop_access.READ)
             def conn_type(self) -> Any:
+                if self._kind == "wifi":
+                    standin._maybe_fail_property(NM_ACTIVE_CONN_IFACE, "Type")
                 return "802-3-ethernet" if self._kind == "eth" else "802-11-wireless"
 
             @_dbus_prop(dbus_service, name="Default", sig="b", access=prop_access.READ)
@@ -1112,6 +1168,8 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="AddressData", sig="aa{sv}", access=prop_access.READ)
             def address_data(self) -> Any:
+                if self._kind == "wifi":
+                    standin._maybe_fail_property(NM_IP4_CONFIG_IFACE, "AddressData")
                 addr = st.ethernet_ipv4 if self._kind == "eth" else st.wifi_ipv4
                 if not addr:
                     return []
@@ -1188,6 +1246,7 @@ class NetworkManagerStandin:
     def _export_checkpoint(self, rec: CheckpointRecord) -> None:
         if self._bus is None:
             return
+        standin = self
         dbus_service = self._dbus_service
         prop_access = self._dbus_fast.PropertyAccess
 
@@ -1197,6 +1256,7 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="Devices", sig="ao", access=prop_access.READ)
             def devices(self) -> Any:
+                standin._maybe_fail_property(NM_CHECKPOINT_IFACE, "Devices")
                 return list(rec.devices)
 
             @_dbus_prop(dbus_service, name="RollbackTimeout", sig="u", access=prop_access.READ)

@@ -44,8 +44,11 @@ from ._nm_standin import (
     NM_802_11_AP_FLAGS_PRIVACY,
     NM_802_11_AP_SEC_KEY_MGMT_802_1X,
     NM_802_11_AP_SEC_KEY_MGMT_PSK,
+    NM_ACTIVE_CONN_IFACE,
     NM_BUS_NAME,
     NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS,
+    NM_CHECKPOINT_IFACE,
+    NM_DEVICE_IFACE,
     NM_DEVICE_STATE_REASON_DHCP_ERROR,
     NM_DEVICE_STATE_REASON_DHCP_FAILED,
     NM_DEVICE_STATE_REASON_DHCP_START_FAILED,
@@ -53,6 +56,7 @@ from ._nm_standin import (
     NM_DEVICE_STATE_REASON_NO_SECRETS,
     NM_DEVICE_STATE_REASON_SSID_NOT_FOUND,
     NM_DEVICE_STATE_REASON_SUPPLICANT_DISCONNECT,
+    NM_IP4_CONFIG_IFACE,
     NM_SETTINGS_IFACE,
     NM_SETTINGS_PATH,
     ActivationPlan,
@@ -621,6 +625,117 @@ class TestWireVectorsThroughProcess:
                 finally:
                     res_nm = await helper_nm.stop()
                     assert res_nm.returncode == case.get("expected_exit_code", 0)
+                return
+
+            if scenario in (
+                "transient_device_type_error",
+                "transient_checkpoint_devices_error",
+                "transient_active_conn_error",
+                "transient_ip4_error",
+            ):
+                live_cp = scenario in (
+                    "transient_device_type_error",
+                    "transient_checkpoint_devices_error",
+                )
+                old_id = standin.seed_wifi_profile(
+                    ssid="household-wifi",
+                    password="old-password-1",
+                    active=live_cp,
+                )
+                old_rec = standin.find_profile_by_uuid(old_id)
+                assert old_rec is not None
+                old_path = old_rec.path
+
+                if live_cp:
+                    standin.seed_wifi_checkpoint(
+                        rollback_timeout_s=2,
+                        delete_new_connections=True,
+                    )
+                new_id = standin.seed_wifi_profile(
+                    ssid="household-wifi",
+                    password="new-password-2",
+                    active=True,
+                )
+
+                if scenario == "transient_device_type_error":
+                    standin.fail_next_property_read(
+                        NM_DEVICE_IFACE,
+                        "DeviceType",
+                        error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+                    )
+                elif scenario == "transient_checkpoint_devices_error":
+                    standin.fail_next_property_read(
+                        NM_CHECKPOINT_IFACE,
+                        "Devices",
+                        error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+                    )
+                elif scenario == "transient_active_conn_error":
+                    standin.fail_next_property_read(
+                        NM_ACTIVE_CONN_IFACE,
+                        "Type",
+                        error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+                    )
+                else:
+                    standin.fail_next_property_read(
+                        NM_IP4_CONFIG_IFACE,
+                        "AddressData",
+                        error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+                    )
+
+                state_dir.mkdir(parents=True, exist_ok=True)
+                state_path.write_text(
+                    json.dumps(
+                        {
+                            "network_id": new_id,
+                            "replaces_network_id": old_id,
+                            "ssid": "household-wifi",
+                            "outcome": "running",
+                            "reason": None,
+                            "started_at": datetime.now(UTC).isoformat(),
+                            "finished_at": None,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                helper_tr = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                await helper_tr.start()
+                try:
+                    final = await _poll_trial_finished(helper_tr, timeout_s=6.0)
+                    assert final["outcome"] == case["expected_last_trial_outcome"]
+                    assert final["reason"] == case["expected_last_trial_reason"]
+                    assert final["finished_at"] is not None
+                    if live_cp:
+                        assert standin.state.checkpoints == {}
+                        assert len(standin.state.checkpoints_destroyed) == 1
+                        destroy_idx = next(
+                            i
+                            for i, (_, m) in enumerate(standin.state.method_log)
+                            if m == "CheckpointDestroy"
+                        )
+                        delete_idx = next(
+                            i
+                            for i, (p, m) in enumerate(standin.state.method_log)
+                            if p == old_path and m == "Delete"
+                        )
+                        assert destroy_idx < delete_idx, (
+                            f"Old profile deleted before CheckpointDestroy: "
+                            f"{standin.state.method_log}"
+                        )
+                        # Wait past the 2 s checkpoint rollback timeout: new profile must survive
+                        await asyncio.sleep(2.2)
+                        assert standin.state.auto_rolled_back == []
+                    assert standin.find_profile_by_uuid(old_id) is None
+                    assert standin.find_profile_by_uuid(new_id) is not None
+                finally:
+                    res_tr = await helper_tr.stop()
+                    assert res_tr.returncode == case.get("expected_exit_code", 0)
                 return
 
             standin.seed_wifi_profile(ssid="stable-net", password="stable-password-1", active=True)
@@ -2019,6 +2134,34 @@ class TestOperationsAndSafetyThroughProcess:
             assert standin.find_profile_by_uuid(old_id) is None
         finally:
             assert (await helper2.stop()).returncode == 0
+
+    async def test_normal_trial_retries_transient_device_type_error(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """A transient DeviceType error inside wait_for_wifi_activation must retry, not abort."""
+        work_dir, daemon, standin = nm_env
+        target_id = standin.seed_wifi_profile(ssid="retry-dev-type", password="example-password")
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+        # 1st DeviceType read = create_wifi_checkpoint, 2nd = activate_wifi_profile,
+        # 3rd = wait_for_wifi_activation (must retry instead of returning not_in_reach).
+        standin.fail_next_property_read(
+            NM_DEVICE_IFACE,
+            "DeviceType",
+            error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+            skip_first=2,
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            conn = await helper.call_op("connect", {"network_id": target_id})
+            assert conn["ok"] is True
+            final = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert final["outcome"] == "connected"
+            assert final["reason"] is None
+        finally:
+            assert (await helper.stop()).returncode == 0
 
     async def test_kill_during_activate_connection_preserves_trial_lock_on_restart(
         self,
