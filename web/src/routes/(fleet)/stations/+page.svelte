@@ -1,10 +1,12 @@
 <script lang="ts">
-// Console › Stations: the everyday view of a fleet (console draft §4). Alert
-// history across all stations first (active by default, switchable to all or
-// resolved in `?alerts=`, paged with `Listing`), then every station that has
-// reported, narrowable by `FleetStationState` in `?state=`, the one most in
-// need first. The station list refreshes every half minute while visible and
-// at once when the tab becomes visible again.
+// Console › Stations: the everyday view of a fleet (console draft §4, ADR-0057
+// §2.7). Alert history across all stations first (active by default, switchable
+// in `?alerts=`), then the stations list defaulting to stations in the field
+// (`reporting`, plus any unknown future lifecycle), with four lifecycle views
+// (`?lifecycle=`, absent for field), bench/delivered counts, field-only state
+// filter (`?state=`), and client-side group filter (`?group=`). Every station
+// read follows `next_cursor` up to `MAX_STATION_PAGES`, refreshed at most once
+// per 30 s and view.
 import { onMount, untrack } from "svelte";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
@@ -13,38 +15,64 @@ import EmptyState from "#lib/components/EmptyState.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import { Button } from "#lib/components/ui/button/index.ts";
+import { alertNotSentNote } from "#lib/fleet/alerts.ts";
 import { StationDirectory } from "#lib/fleet/directory.svelte.ts";
 import FleetAlertsPanel from "#lib/fleet/FleetAlertsPanel.svelte";
 import {
+  filterByGroup,
+  groupFilterOf,
+  groupOptionsOf,
+  lifecycleViewOf,
+  STATION_LIFECYCLE_VIEWS,
   STATION_STATE_FILTERS,
+  type StationLifecycleView,
   type StationStateFilter,
   stationStateFilterLabel,
   stationStateFilterOf,
   stationStateParam,
+  withGroupFilter,
+  withLifecycleView,
   withStationStateFilter,
 } from "#lib/fleet/filters.ts";
 import { consumeRemovedStation } from "#lib/fleet/remove.ts";
 import StationCard from "#lib/fleet/StationCard.svelte";
-import { byConcern, microphoneNameIn } from "#lib/fleet/stations.ts";
+import {
+  byConcern,
+  byDisplayName,
+  byPreparedAge,
+  countLifecycles,
+  countSingleLifecycle,
+  fetchStationPages,
+  isFieldLifecycle,
+  type LifecycleCounts,
+  microphoneNameIn,
+  STATION_PAGE_LIMIT,
+} from "#lib/fleet/stations.ts";
 import { fleetWords } from "#lib/fleet/words.ts";
 import { formatNumber } from "#lib/format/number.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { stationLifecycleLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { REFRESH_MS } from "#lib/shell/station.svelte.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
 
-/** Enough for every station of a stage-1 fleet on one page. */
-const STATION_LIMIT = 100;
-
 const stations = new Query<FleetSchemas["FleetStationPage"]>({ within: REFRESH_MS });
 const directory = new StationDirectory();
 let now = $state(new Date());
 let removedStation = $state<string | null>(null);
+let counts = $state<LifecycleCounts>({ prepared: null, delivered: null });
+let countsController: AbortController | null = null;
+let countsRun = 0;
 
 const words = fleetWords();
 
-let stateFilter = $derived(stationStateFilterOf(page.url.searchParams));
+let lifecycleView = $derived(lifecycleViewOf(page.url.searchParams));
+let stateFilter = $derived(
+  lifecycleView === "reporting" ? stationStateFilterOf(page.url.searchParams) : "all",
+);
+let groupFilter = $derived(groupFilterOf(page.url.searchParams));
+
 let stateOptions = $derived(
   STATION_STATE_FILTERS.map((value) => ({
     value,
@@ -52,36 +80,113 @@ let stateOptions = $derived(
   })),
 );
 
-function fetchStations(filter: StationStateFilter, how: "load" | "refresh"): void {
+function abortCounts(): void {
+  countsRun += 1;
+  countsController?.abort();
+  countsController = null;
+}
+
+function fetchPages(
+  query: {
+    state?: FleetSchemas["FleetStationState"][];
+    lifecycle?: FleetSchemas["StationLifecycle"][];
+  },
+  signal: AbortSignal,
+) {
+  return fetchStationPages(
+    (cursor, pageSignal) =>
+      call(
+        fleetApi.GET("/stations", {
+          params: { query: { ...query, limit: STATION_PAGE_LIMIT, cursor } },
+          signal: pageSignal,
+        }),
+      ),
+    signal,
+  );
+}
+
+async function fetchSupplementaryCounts(
+  view: StationLifecycleView,
+  run: number,
+  signal: AbortSignal,
+): Promise<void> {
+  if (view === "prepared") {
+    const result = await fetchPages({ lifecycle: ["delivered"] }, signal);
+    if (signal.aborted || run !== countsRun) return;
+    if (result.kind === "ok") directory.record(result.data.items, false);
+    counts = { ...counts, delivered: countSingleLifecycle(result, "delivered") };
+    return;
+  }
+  if (view === "delivered") {
+    const result = await fetchPages({ lifecycle: ["prepared"] }, signal);
+    if (signal.aborted || run !== countsRun) return;
+    if (result.kind === "ok") directory.record(result.data.items, false);
+    counts = { ...counts, prepared: countSingleLifecycle(result, "prepared") };
+    return;
+  }
+  const result = await fetchPages({ lifecycle: ["prepared", "delivered"] }, signal);
+  if (signal.aborted || run !== countsRun) return;
+  if (result.kind === "ok") directory.record(result.data.items, false);
+  counts = countLifecycles(result);
+}
+
+function fetchStations(
+  view: StationLifecycleView,
+  filter: StationStateFilter,
+  how: "load" | "refresh",
+): void {
+  if (how === "refresh" && stations.pending) return;
   now = new Date();
-  const state = stationStateParam(filter);
+  const state = view === "reporting" ? stationStateParam(filter) : undefined;
+  const lifecycle =
+    view === "reporting" ? undefined : ([view] as FleetSchemas["StationLifecycle"][]);
+
   const request = async (signal: AbortSignal) => {
-    const result = await call(
-      fleetApi.GET("/stations", { params: { query: { state, limit: STATION_LIMIT } }, signal }),
-    );
-    if (result.kind === "ok" && !signal.aborted) {
-      directory.record(result.data.items, filter === "all");
+    const result = await fetchPages({ state, lifecycle }, signal);
+    if (!signal.aborted) {
+      if (result.kind === "ok") {
+        directory.record(result.data.items, view === "reporting" && filter === "all");
+      }
+      if (view === "prepared") {
+        counts = { ...counts, prepared: countSingleLifecycle(result, "prepared") };
+      } else if (view === "delivered") {
+        counts = { ...counts, delivered: countSingleLifecycle(result, "delivered") };
+      }
     }
     return result;
   };
   void (how === "load" ? stations.load(request) : stations.refresh(request));
-  if (filter !== "all") {
-    void directory.ensure((signal) =>
-      call(fleetApi.GET("/stations", { params: { query: { limit: STATION_LIMIT } }, signal })),
-    );
+
+  abortCounts();
+  const run = countsRun;
+  const controller = new AbortController();
+  countsController = controller;
+  const timeout = setTimeout(() => controller.abort(), REFRESH_MS);
+  void fetchSupplementaryCounts(view, run, controller.signal).finally(() => {
+    clearTimeout(timeout);
+    if (countsController === controller) countsController = null;
+  });
+
+  if (view !== "reporting" || filter !== "all") {
+    void directory.ensure((signal) => fetchPages({}, signal));
   }
 }
 
 onMount(() => {
   removedStation = consumeRemovedStation();
-  return () => directory.abort();
+  return () => {
+    abortCounts();
+    directory.abort();
+  };
 });
 
 $effect(() => {
+  const currentView = lifecycleView;
   const currentFilter = stateFilter;
-  untrack(() => fetchStations(currentFilter, "load"));
+  untrack(() => fetchStations(currentView, currentFilter, "load"));
   const reread = (): void => {
-    if (document.visibilityState === "visible") fetchStations(currentFilter, "refresh");
+    if (document.visibilityState === "visible")
+      fetchStations(currentView, currentFilter, "refresh");
   };
   const timer = setInterval(reread, REFRESH_MS);
   document.addEventListener("visibilitychange", reread);
@@ -89,27 +194,96 @@ $effect(() => {
     clearInterval(timer);
     document.removeEventListener("visibilitychange", reread);
     stations.abort();
+    abortCounts();
   };
 });
+
+function navigateWith(params: URLSearchParams): void {
+  const search = params.toString();
+  void goto(`${page.url.pathname}${search === "" ? "" : `?${search}`}`, { reset: false });
+}
+
+function setLifecycleView(next: StationLifecycleView): void {
+  if (next === lifecycleView) return;
+  navigateWith(withLifecycleView(page.url.searchParams, next));
+}
 
 function setStateFilter(value: string): void {
   const next = value as StationStateFilter;
   if (next === stateFilter) return;
-  const search = withStationStateFilter(page.url.searchParams, next).toString();
-  void goto(`${page.url.pathname}${search === "" ? "" : `?${search}`}`, { reset: false });
+  navigateWith(withStationStateFilter(page.url.searchParams, next));
 }
 
-let known = $derived(stations.data?.items ?? []);
-let allKnown = $derived(directory.all(known));
-let showStateFilter = $derived(stateFilter !== "all" || known.length > 0);
+function setGroupFilter(value: string): void {
+  const next = value === "" ? null : value;
+  if (next === groupFilter) return;
+  navigateWith(withGroupFilter(page.url.searchParams, next));
+}
+
+let rawItems = $derived(stations.data?.items ?? []);
+let viewItems = $derived.by(() => {
+  if (lifecycleView === "reporting") {
+    return rawItems.filter((station) => isFieldLifecycle(station.lifecycle));
+  }
+  return rawItems.filter((station) => station.lifecycle === lifecycleView);
+});
+let filteredItems = $derived(filterByGroup(viewItems, groupFilter));
+let sortedItems = $derived.by(() => {
+  if (lifecycleView === "prepared") return filteredItems.toSorted(byPreparedAge);
+  if (lifecycleView === "delivered" || lifecycleView === "retired") {
+    return filteredItems.toSorted(byDisplayName);
+  }
+  return filteredItems.toSorted(byConcern);
+});
+
+let allKnown = $derived(directory.all(rawItems));
+let showStateFilter = $derived(
+  lifecycleView === "reporting" && (stateFilter !== "all" || viewItems.length > 0),
+);
+let groupOptions = $derived(groupOptionsOf(viewItems, groupFilter));
+
+function countFor(option: StationLifecycleView): number | null {
+  if (option === "prepared") return counts.prepared;
+  if (option === "delivered") return counts.delivered;
+  return null;
+}
 
 function stationName(alert: FleetSchemas["FleetAlert"]): string | null {
-  return directory.nameOf(alert.station_id, known);
+  return directory.nameOf(alert.station_id, rawItems);
 }
 
 function stationZone(alert: FleetSchemas["FleetAlert"]): string {
-  return directory.zoneOf(alert.station_id, known);
+  return directory.zoneOf(alert.station_id, rawItems);
 }
+
+function alertUnsent(alert: FleetSchemas["FleetAlert"]): string | null {
+  return alertNotSentNote(directory.lifecycleOf(alert.station_id, rawItems));
+}
+
+let emptyCopy = $derived.by(() => {
+  switch (lifecycleView) {
+    case "prepared":
+      return {
+        title: m.fc_stations_none_prepared_title(),
+        text: m.fc_stations_none_prepared_text(),
+      };
+    case "delivered":
+      return {
+        title: m.fc_stations_none_delivered_title(),
+        text: m.fc_stations_none_delivered_text(),
+      };
+    case "retired":
+      return {
+        title: m.fc_stations_none_retired_title(),
+        text: m.fc_stations_none_retired_text(),
+      };
+    default:
+      return {
+        title: m.fleet_stations_none_title(),
+        text: m.fleet_stations_none_text(),
+      };
+  }
+});
 </script>
 
 <h1 class="mb-5 text-[1.75rem] leading-tight font-semibold">{m.fleet_stations_title()}</h1>
@@ -132,33 +306,97 @@ function stationZone(alert: FleetSchemas["FleetAlert"]): string {
     place={stationName}
     href={(alert) => `/stations/${alert.station_id}`}
     zoneFor={stationZone}
+    notSent={alertUnsent}
     emptyTestId="alerts-none"
     cutTestId="fleet-alerts-cut"
     radioName="fleet-alerts-filter"
   />
 
-  {#if showStateFilter}
-    <div class="max-w-xs" data-testid="fleet-stations-filter">
-      <SelectField
-        label={m.fc_stations_filter_state()}
-        value={stateFilter}
-        options={stateOptions}
-        onchange={setStateFilter}
-        testid="filter-station-state"
-      />
-    </div>
-  {/if}
+  <div class="flex flex-wrap items-end justify-between gap-3">
+    <fieldset class="min-w-0 max-w-full">
+      <legend class="sr-only">{m.fc_stations_lifecycle_label()}</legend>
+      <div
+        class="inline-flex max-w-full flex-wrap gap-1 rounded-lg bg-muted p-1"
+        data-testid="fleet-lifecycle-filter"
+      >
+        {#each STATION_LIFECYCLE_VIEWS as option (option)}
+          {@const count = countFor(option)}
+          <label
+            class="flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 text-sm whitespace-nowrap text-muted-foreground has-checked:bg-card has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-focus-visible:outline-(length:--arbo-focus-width) has-focus-visible:outline-ring"
+          >
+            <input
+              type="radio"
+              name="fleet-lifecycle-filter"
+              class="sr-only"
+              value={option}
+              checked={lifecycleView === option}
+              onchange={() => setLifecycleView(option)}
+            />
+            <span>{stationLifecycleLabel(option)}</span>
+            {#if count !== null}
+              <span
+                class="num rounded-full bg-background px-1.5 py-0.5 text-xs text-foreground ring-1 ring-foreground/10"
+                data-testid="fleet-lifecycle-count-{option}"
+              >
+                {formatNumber(count, i18n.locale)}
+              </span>
+            {/if}
+          </label>
+        {/each}
+      </div>
+    </fieldset>
+
+    {#if showStateFilter || groupOptions !== null}
+      <div class="flex w-full flex-wrap gap-3 sm:w-auto" data-testid="fleet-stations-filter">
+        {#if showStateFilter}
+          <div class="min-w-44 flex-1 sm:flex-initial">
+            <SelectField
+              label={m.fc_stations_filter_state()}
+              value={stateFilter}
+              options={stateOptions}
+              onchange={setStateFilter}
+              testid="filter-station-state"
+            />
+          </div>
+        {/if}
+        {#if groupOptions !== null}
+          <div class="min-w-44 flex-1 sm:flex-initial">
+            <SelectField
+              label={m.fc_stations_group_label()}
+              value={groupFilter ?? ""}
+              none={m.fc_stations_group_all()}
+              options={groupOptions}
+              onchange={setGroupFilter}
+              testid="filter-station-group"
+            />
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
 
   <QueryView state={stations.state} lines={4} {...words}>
-    {#snippet children(page, stale)}
-      {#if page.items.length === 0}
-        {#if stateFilter === "all"}
-          <EmptyState
-            kind="empty"
-            title={m.fleet_stations_none_title()}
-            text={m.fleet_stations_none_text()}
-          />
-        {:else}
+    {#snippet children(stationPage, stale)}
+      {#if sortedItems.length === 0}
+        {#if groupFilter !== null}
+          <div
+            class="rounded-xl bg-card p-5 text-sm text-muted-foreground ring-1 ring-foreground/10"
+            data-testid="fleet-stations-none-group"
+          >
+            <p>{m.fc_stations_none_group()}</p>
+            <div class="mt-3">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onclick={() => setGroupFilter("")}
+                data-testid="fleet-stations-clear-group"
+              >
+                {m.fc_stations_clear_group()}
+              </Button>
+            </div>
+          </div>
+        {:else if lifecycleView === "reporting" && stateFilter !== "all"}
           <div
             class="rounded-xl bg-card p-5 text-sm text-muted-foreground ring-1 ring-foreground/10"
             data-testid="fleet-stations-none-filtered"
@@ -176,16 +414,18 @@ function stationZone(alert: FleetSchemas["FleetAlert"]): string {
               </Button>
             </div>
           </div>
+        {:else}
+          <EmptyState kind="empty" title={emptyCopy.title} text={emptyCopy.text} />
         {/if}
       {:else}
         <ul class="grid gap-3.5 md:grid-cols-2" data-testid="fleet-stations">
-          {#each page.items.toSorted(byConcern) as station (station.id)}
+          {#each sortedItems as station (station.id)}
             <li><StationCard {station} {now} past={stale !== null} /></li>
           {/each}
         </ul>
-        {#if page.next_cursor !== null}
+        {#if stationPage.next_cursor !== null}
           <p class="text-sm text-muted-foreground" data-testid="fleet-stations-cut">
-            {m.fleet_stations_cut({ count: formatNumber(page.items.length, i18n.locale) })}
+            {m.fleet_stations_cut({ count: formatNumber(sortedItems.length, i18n.locale) })}
           </p>
         {/if}
       {/if}

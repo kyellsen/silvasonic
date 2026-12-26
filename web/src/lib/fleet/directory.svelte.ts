@@ -5,7 +5,7 @@
 // or reloading a narrowed view triggers one unfiltered directory read in parallel.
 import type { ApiResult } from "#lib/api/client.ts";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
-import { zoneOf } from "./stations.ts";
+import { stationNamesOf, zoneOf } from "./stations.ts";
 
 type FleetStation = FleetSchemas["FleetStation"];
 type FleetStationPage = FleetSchemas["FleetStationPage"];
@@ -71,7 +71,13 @@ export class StationDirectory {
 
   /** Station name for an alert's `station_id`, or null while unknown. */
   nameOf(id: string, listed: readonly FleetStation[]): string | null {
-    return this.find(id, listed)?.name ?? null;
+    const found = this.find(id, listed);
+    return found ? stationNamesOf(found).primary : null;
+  }
+
+  /** Lifecycle of an alert's station when known, else undefined. */
+  lifecycleOf(id: string, listed: readonly FleetStation[]): string | undefined {
+    return this.find(id, listed)?.lifecycle;
   }
 
   /** IANA time zone for an alert's station, falling back to `"UTC"`. */

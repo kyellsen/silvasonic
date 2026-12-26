@@ -69,10 +69,16 @@ describe("fleet station lifecycle filter", () => {
 
   it("omits ?lifecycle= for the field view, clears state and group on view switch, and keeps alerts", () => {
     expect(
-      withLifecycleView(new URLSearchParams("alerts=all&state=silent&group=nord"), "prepared").toString(),
+      withLifecycleView(
+        new URLSearchParams("alerts=all&state=silent&group=nord"),
+        "prepared",
+      ).toString(),
     ).toBe("alerts=all&lifecycle=prepared");
     expect(
-      withLifecycleView(new URLSearchParams("alerts=resolved&lifecycle=prepared&group=nord"), "reporting").toString(),
+      withLifecycleView(
+        new URLSearchParams("alerts=resolved&lifecycle=prepared&group=nord"),
+        "reporting",
+      ).toString(),
     ).toBe("alerts=resolved");
     expect(
       withLifecycleView(new URLSearchParams("lifecycle=prepared"), "delivered").toString(),
@@ -87,9 +93,9 @@ describe("fleet station group filter", () => {
     expect(groupFilterOf(new URLSearchParams("group=heide"))).toBe("heide");
     expect(groupFilterOf(new URLSearchParams(`group=${UNGROUPED_GROUP}`))).toBe(UNGROUPED_GROUP);
 
-    expect(
-      withGroupFilter(new URLSearchParams("lifecycle=prepared"), "heide").toString(),
-    ).toBe("lifecycle=prepared&group=heide");
+    expect(withGroupFilter(new URLSearchParams("lifecycle=prepared"), "heide").toString()).toBe(
+      "lifecycle=prepared&group=heide",
+    );
     expect(
       withGroupFilter(new URLSearchParams("lifecycle=prepared&group=heide"), null).toString(),
     ).toBe("lifecycle=prepared");

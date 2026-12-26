@@ -19,8 +19,8 @@ import {
   isUnknownLifecycle,
   microphoneNameIn,
   softwareVersionOf,
-  stationNamesOf,
   stateTone,
+  stationNamesOf,
   zoneOf,
 } from "./stations.ts";
 
@@ -188,38 +188,63 @@ describe("the Console's stations", () => {
   });
 
   it("orders bench stations oldest-registered first and delivered/retired by display name", () => {
-    const oldest = station("B", "pending", {}, {
-      id: "id-1",
-      lifecycle: "prepared",
-      prepared_at: "2026-12-01T08:00:00Z",
-    });
-    const middle = station("A", "ok", {}, {
-      id: "id-2",
-      lifecycle: "prepared",
-      prepared_at: "2026-12-03T08:00:00Z",
-    });
-    const unrecorded = station("C", "ok", {}, {
-      id: "id-3",
-      lifecycle: "prepared",
-      prepared_at: null,
-      first_report_at: null,
-    });
+    const oldest = station(
+      "B",
+      "pending",
+      {},
+      {
+        id: "id-1",
+        lifecycle: "prepared",
+        prepared_at: "2026-12-01T08:00:00Z",
+      },
+    );
+    const middle = station(
+      "A",
+      "ok",
+      {},
+      {
+        id: "id-2",
+        lifecycle: "prepared",
+        prepared_at: "2026-12-03T08:00:00Z",
+      },
+    );
+    const unrecorded = station(
+      "C",
+      "ok",
+      {},
+      {
+        id: "id-3",
+        lifecycle: "prepared",
+        prepared_at: null,
+        first_report_at: null,
+      },
+    );
     expect([middle, unrecorded, oldest].toSorted(byPreparedAge).map((s) => s.id)).toEqual([
       "id-1",
       "id-2",
       "id-3",
     ]);
 
-    const d1 = station("Silvasonic Station", "ok", {}, {
-      id: "d-1",
-      lifecycle: "delivered",
-      registered_name: "Moor 02",
-    });
-    const d2 = station("Silvasonic Station", "ok", {}, {
-      id: "d-2",
-      lifecycle: "delivered",
-      registered_name: "Heide 01",
-    });
+    const d1 = station(
+      "Silvasonic Station",
+      "ok",
+      {},
+      {
+        id: "d-1",
+        lifecycle: "delivered",
+        registered_name: "Moor 02",
+      },
+    );
+    const d2 = station(
+      "Silvasonic Station",
+      "ok",
+      {},
+      {
+        id: "d-2",
+        lifecycle: "delivered",
+        registered_name: "Heide 01",
+      },
+    );
     expect([d1, d2].toSorted(byDisplayName).map((s) => s.id)).toEqual(["d-2", "d-1"]);
   });
 
@@ -278,13 +303,21 @@ describe("the Console's stations", () => {
     const accepted = station("A", "ok", {
       station: {
         timezone: "UTC",
-        software: { version: "0.11.0", api_version: "1.0.0", slot: { booted: "b", accepted: true } },
+        software: {
+          version: "0.11.0",
+          api_version: "1.0.0",
+          slot: { booted: "b", accepted: true },
+        },
       },
     } as never);
     const pending = station("B", "ok", {
       station: {
         timezone: "UTC",
-        software: { version: "0.11.0", api_version: "1.0.0", slot: { booted: "a", accepted: false } },
+        software: {
+          version: "0.11.0",
+          api_version: "1.0.0",
+          slot: { booted: "a", accepted: false },
+        },
       },
     } as never);
     expect(formatSlotSummary(accepted)).toBe("b · Accepted");
