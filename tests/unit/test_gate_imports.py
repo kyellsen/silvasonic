@@ -14,20 +14,19 @@ contracts of the architecture review (2026-12-06, section 7, G1):
     the whole chain (the Recorder is a native Rust binary with no database
     access at all, ADR-0051);
 *   the fleet server and any other central application (``central/``) reach,
-    directly or transitively at load time, only the closed set of shared
-    modules named in :data:`CENTRAL_ALLOWED_MODULES` (ADR-0058 §2.3); no
-    station service imports a central application, and no central application
-    imports another one;
+    directly or transitively through any runtime import (at load time or inside
+    functions), only the closed set of shared modules named in
+    :data:`CENTRAL_ALLOWED_MODULES` (ADR-0058 §2.3); no station service imports
+    a central application, and no central application imports another one;
 *   ``silvasonic.analysis`` is imported by the analyzers only (planned,
     R2: the rule holds from its first file), and ``silvasonic.apikit``
     imports neither a service nor a station model.
 
 A direct import counts wherever it stands, inside a function or under
-``TYPE_CHECKING`` too.  Transitive database-free rules follow every runtime
-import along the whole chain (both module-level and inside functions,
-excluding ``TYPE_CHECKING``-only blocks).  Central-app transitive reachability
-follows load-time edges plus function-level imports in the central app itself,
-and resolves lazy ``_HOME`` re-exports to their defining module.
+``TYPE_CHECKING`` too.  All transitive rules (database-free services and
+central applications) follow every runtime import along the whole chain (both
+module-level and inside functions, excluding ``TYPE_CHECKING``-only blocks),
+and resolve lazy ``_HOME`` re-exports to their defining module.
 
 A known lazy (function-level) edge that breaks a transitive rule is listed in
 :data:`EXCEPTIONS` as a :class:`LazyEdgeException` with the reason and when it
@@ -805,7 +804,7 @@ def central_disallowed_reaches(
     """Direct or transitive ``silvasonic.*`` reaches outside ``allowed``."""
     allowed_set = set(allowed)
     found: set[tuple[str, str]] = set()
-    eager = graph._eager_adjacency()
+    runtime = graph._adjacency(include_lazy=True)
 
     for app in sorted(central_apps):
         own_prefix = (f"silvasonic.{app}",)
@@ -817,10 +816,10 @@ def central_disallowed_reaches(
                 if not _under(imported, own_prefix) and imported not in allowed_set:
                     found.add((importer, imported))
 
-        # 2. Transitive chains starting from any direct edge (eager or lazy) of the central app
+        # 2. Transitive chains following all runtime imports (module-level and inside functions)
         app_modules = sorted(m for m in graph.modules if _under(m, own_prefix))
         for start in app_modules:
-            start_targets = set(eager.get(start, ())) | direct_by_importer.get(start, set())
+            start_targets = set(runtime.get(start, ())) | direct_by_importer.get(start, set())
             previous: dict[str, str | None] = {start: None}
             queue = deque([start])
             while queue:
@@ -836,7 +835,7 @@ def central_disallowed_reaches(
                         path.append(step)
                     found.add((start, " -> ".join(path[::-1][1:])))
                     continue
-                neighbors = start_targets if current == start else eager.get(current, ())
+                neighbors = start_targets if current == start else runtime.get(current, ())
                 for target in sorted(neighbors):
                     if target not in previous and target.startswith("silvasonic."):
                         previous[target] = current
