@@ -1746,3 +1746,52 @@ class TestReader:
         )
         broken = checked_violations(graph, fleet_rule)
         assert broken, "DB import in SilvaService._setup must not be hidden by _refresh_config"
+
+    def test_r4_finding3_getattr_lazy_pkg_importlib_star_and_runpy_caught(self) -> None:
+        """Review r4 F3: getattr on lazy pkg, from importlib import *, and runpy.run_module fail."""
+        schemas_init = (
+            "_HOME: dict[str, str] = {\n"
+            "    'StationSettings': 'silvasonic.core.schemas.settings',\n"
+            "}\n"
+        )
+        graph = _graph_of(
+            {
+                "silvasonic.core/": "",
+                "silvasonic.core.schemas/": schemas_init,
+                "silvasonic.core.schemas.settings": "",
+                "silvasonic.fleet/": "",
+                "silvasonic.fleet.getattr_schema": (
+                    "from silvasonic.core import schemas\n"
+                    "def f():\n"
+                    "    return getattr(schemas, 'StationSettings')\n"
+                ),
+                "silvasonic.birdnet/": "",
+                "silvasonic.birdnet.labels": "",
+                "silvasonic.bats/": "",
+                "silvasonic.bats.star_importlib": (
+                    "from importlib import *\n"
+                    "def f():\n"
+                    "    return import_module('silvasonic.birdnet.labels')\n"
+                ),
+                "silvasonic.bats.runpy_call": (
+                    "import runpy\n"
+                    "def f():\n"
+                    "    return runpy.run_module('silvasonic.birdnet')\n"
+                ),
+            }
+        )
+        central_broken = central_disallowed_reaches(graph)
+        assert (
+            "silvasonic.fleet.getattr_schema",
+            "silvasonic.core.schemas.settings",
+        ) in central_broken, central_broken
+
+        dyn_v, _ = dynamic_import_violations(graph, allowlist={})
+        assert any("bats.star_importlib" in msg for msg in dyn_v), dyn_v
+        assert any("bats.runpy_call" in msg and "silvasonic.birdnet" in msg for msg in dyn_v), (
+            dyn_v
+        )
+
+        rule_broken = set().union(*(violations(graph, rule) for rule in RULES))
+        assert ("silvasonic.bats.star_importlib", "silvasonic.birdnet.labels") in rule_broken
+        assert ("silvasonic.bats.runpy_call", "silvasonic.birdnet") in rule_broken
