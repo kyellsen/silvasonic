@@ -1767,3 +1767,68 @@ class TestReview3FindingL1ReplacePostReadbackFailure:
         assert enrol_res.token_id != old_token_id
         old_path.unlink(missing_ok=True)
         new_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingL7RefusalAfterWriteMarker:
+    """Review 4 L7: after CHILD_WRITE_STARTED_MARKER, every failure is an interrupted write."""
+
+    def test_l7_child_refusal_json_after_marker_is_write_error(self, tmp_path: Path) -> None:
+        """L7 (child_refusal_after_marker): refusal JSON after marker raises WriteError."""
+        import subprocess
+
+        from _provision import writer, writer_child
+
+        def _runner(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                b'{"refusal_rule":"node_type","detail":"device inode changed at open"}\n',
+                (writer_child.CHILD_WRITE_STARTED_MARKER + "\n").encode("utf-8"),
+            )
+
+        with pytest.raises(writer.WriteError, match="failed"):
+            writer.run_sudo_writer_child(tmp_path / "plan.json", runner=_runner)
+
+    def test_l7_refusal_after_clear_table_is_interrupted_not_refused(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """L7 (probe p5): DiskRefusalError after table clear is NOT marked refused in claims."""
+        from _provision import disks, ledger, writer, writer_child
+
+        tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, _w = _write_offline_medium(
+            tmp_path,
+            station_names=("Refusal After",),
+            station_name="Refusal After",
+            serial="OLD-L7",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+        )
+        new_path = _make_sparse_disk(tmp_path / "new_l7.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-L7")
+
+        def _hook(point: str) -> None:
+            if point == "after_bootsel":
+                raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, "device inode changed at open")
+
+        with pytest.raises((writer.WriteError, writer_child.WriterChildError)):
+            writer.replace_station(
+                batch,
+                station_name="Refusal After",
+                device=new_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(new_disk, _step_hook=_hook),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        claims_path = ledger._claims_path_for_ledger(ledger.ledger_path_for_batch(batch))
+        claims = json.loads(claims_path.read_text(encoding="utf-8"))
+        assert not claims.get("Refusal After", {}).get("refused_started_attempt_ids"), claims
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
