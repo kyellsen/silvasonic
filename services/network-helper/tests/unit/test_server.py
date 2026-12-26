@@ -694,28 +694,29 @@ class TestHardenedSocketParent:
         finally:
             shutil.rmtree(directory, ignore_errors=True)
 
-    def test_main_exits_1_on_unknown_socket_group_and_propagates_unrelated_keyerror(
+    def test_main_exits_1_and_logs_on_any_startup_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """L4: main() exits 1 on UnknownSocketGroupError but never swallows unrelated KeyError."""
+        """Decision 6: every startup failure exits 1 with one JSON log and no traceback."""
         from silvasonic.network_helper.server import UnknownSocketGroupError
 
-        async def raise_unknown_group() -> None:
-            raise UnknownSocketGroupError("silvasonic_no_such_group_404")
+        for exc in (
+            UnknownSocketGroupError("silvasonic_no_such_group_404"),
+            OSError("AF_UNIX path too long"),
+            RuntimeError("unexpected startup error"),
+        ):
 
-        monkeypatch.setattr("silvasonic.network_helper.__main__.run_daemon", raise_unknown_group)
-        with pytest.raises(SystemExit) as exited:
-            main()
-        assert exited.value.code == 1
+            async def _boom(*_args: Any, _exc: Exception = exc, **_kwargs: Any) -> None:
+                raise _exc
 
-        async def raise_unrelated_keyerror() -> None:
-            raise KeyError("unrelated_internal_bug")
-
-        monkeypatch.setattr(
-            "silvasonic.network_helper.__main__.run_daemon", raise_unrelated_keyerror
-        )
-        with pytest.raises(KeyError, match="unrelated_internal_bug"):
-            main()
+            monkeypatch.setattr("silvasonic.network_helper.__main__.run_daemon", _boom)
+            monkeypatch.setattr(
+                "silvasonic.network_helper.__main__.configure_logging", lambda **_: None
+            )
+            with capture_logs() as logs, pytest.raises(SystemExit) as exited:
+                main()
+            assert exited.value.code == 1
+            assert any(entry.get("log_level") == "error" for entry in logs)
 
 
 @pytest.mark.unit

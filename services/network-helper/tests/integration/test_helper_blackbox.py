@@ -20,6 +20,7 @@ import stat
 import sys
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -374,6 +375,9 @@ def _apply_given_state(
             active=bool(ap.get("active", False)),
         )
 
+    for _ in range(int(given.get("vanished_access_points", 0))):
+        standin.seed_vanished_access_point()
+
     if "next_activation" in given:
         na = given["next_activation"]
         standin.state.next_activation = ActivationPlan(
@@ -511,6 +515,13 @@ class TestWireVectorsThroughProcess:
                     assert final["outcome"] == expected_final["outcome"]
                     assert final["reason"] == expected_final["reason"]
                     assert final["finished_at"] is not None
+
+                if "expect_checkpoint_timeout_s" in case:
+                    assert len(standin.state.checkpoints_created) == 1
+                    assert (
+                        standin.state.checkpoints_created[0]["rollback_timeout_s"]
+                        == case["expect_checkpoint_timeout_s"]
+                    )
         finally:
             result = await helper.stop()
             assert result.returncode == 0
@@ -530,7 +541,9 @@ class TestWireVectorsThroughProcess:
             extra_env["SILVASONIC_NETWORK_HELPER_SOCKET_GROUP"] = str(os.getgid())
 
         socket_path = work_dir / "helper.sock"
-        if case.get("precreate_parent_symlink"):
+        if case.get("overlong_socket_path"):
+            socket_path = work_dir / ("s" * 120 + ".sock")
+        elif case.get("precreate_parent_symlink"):
             real_parent = work_dir / "real-parent"
             real_parent.mkdir()
             link_parent = work_dir / "link-parent"
@@ -551,7 +564,7 @@ class TestWireVectorsThroughProcess:
             target_id = standin.seed_wifi_profile(
                 ssid="candidate-net", password="candidate-password-1"
             )
-            if scenario == "rollback":
+            if scenario in ("rollback", "rollback_past_started_at", "rollback_future_started_at"):
                 standin.state.next_activation = ActivationPlan(hang=True)
             else:
                 standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.9)
@@ -571,6 +584,15 @@ class TestWireVectorsThroughProcess:
             killed = await helper1.stop(sig=signal.SIGKILL)
             assert killed.returncode == -signal.SIGKILL
 
+            if scenario == "rollback_past_started_at":
+                disk = json.loads(state_path.read_text(encoding="utf-8"))
+                disk["started_at"] = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+                state_path.write_text(json.dumps(disk), encoding="utf-8")
+            elif scenario == "rollback_future_started_at":
+                disk = json.loads(state_path.read_text(encoding="utf-8"))
+                disk["started_at"] = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
+                state_path.write_text(json.dumps(disk), encoding="utf-8")
+
             helper2 = HelperProcess(
                 work_dir=work_dir,
                 dbus_address=daemon.address,
@@ -581,6 +603,11 @@ class TestWireVectorsThroughProcess:
             )
             await helper2.start()
             try:
+                if scenario == "rollback_past_started_at":
+                    # Wait past the old buggy 1.5s recovery fallback while the 3s checkpoint lives
+                    await asyncio.sleep(1.7)
+                    assert standin.state.checkpoints, "precondition: checkpoint still live"
+
                 st_live = await helper2.call_op("status")
                 assert st_live["ok"] is True
                 assert st_live["result"]["last_trial"]["outcome"] == "running"
@@ -626,11 +653,25 @@ class TestWireVectorsThroughProcess:
             helper.state_dir.mkdir(parents=True, exist_ok=True)
             helper.state_path.write_text(case["seed_corrupt_last_trial"], encoding="utf-8")
 
+        if "seed_last_trial_hex" in case:
+            helper.state_dir.mkdir(parents=True, exist_ok=True)
+            helper.state_path.write_bytes(bytes.fromhex(case["seed_last_trial_hex"]))
+
         if "seed_wifi_country" in case:
             helper.state_dir.mkdir(parents=True, exist_ok=True)
             (helper.state_dir / "wifi-country").write_text(
                 case["seed_wifi_country"], encoding="utf-8"
             )
+
+        if "seed_wifi_country_hex" in case:
+            helper.state_dir.mkdir(parents=True, exist_ok=True)
+            (helper.state_dir / "wifi-country").write_bytes(
+                bytes.fromhex(case["seed_wifi_country_hex"])
+            )
+
+        precreate_dir_state = bool(case.get("precreate_dir_at_state_path"))
+        if precreate_dir_state:
+            helper.state_path.mkdir(parents=True, exist_ok=True)
 
         readonly_state = bool(case.get("readonly_state_dir"))
         if readonly_state:
@@ -695,7 +736,7 @@ class TestWireVectorsThroughProcess:
                     assert helper.state_path.is_file()
                     fmode = stat.S_IMODE(os.stat(helper.state_path).st_mode)
                     assert fmode == int(case["expected_file_mode_octal"], 8)
-                elif readonly_state:
+                elif readonly_state or precreate_dir_state:
                     pid = standin.seed_wifi_profile(ssid="ro-state-net")
                     standin.state.next_activation = ActivationPlan(hang=True)
                     conn = await helper.call_op("connect", {"network_id": pid})
@@ -703,11 +744,20 @@ class TestWireVectorsThroughProcess:
                     trial = await _poll_trial_finished(helper, timeout_s=6.0)
                     assert trial["outcome"] == case["expected_last_trial_outcome"]
                     assert trial["reason"] == case["expected_last_trial_reason"]
+                    if case.get("expect_no_temp_files_in_state_dir"):
+                        leftovers = [
+                            p.name for p in helper.state_dir.iterdir() if p != helper.state_path
+                        ]
+                        assert leftovers == [], f"Leftover temp files in state dir: {leftovers}"
                 if case.get("expected_last_trial_null"):
                     status = await helper.call_op("status")
                     assert status["ok"] is True
                     assert status["result"]["last_trial"] is None
-                if "expected_last_trial_outcome" in case and not readonly_state:
+                if (
+                    "expected_last_trial_outcome" in case
+                    and not readonly_state
+                    and not precreate_dir_state
+                ):
                     status = await helper.call_op("status")
                     assert status["ok"] is True
                     trial = status["result"]["last_trial"]
@@ -1720,6 +1770,125 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             res = await helper.stop()
             assert res.returncode == 0
+
+    async def test_recovery_keeps_old_profile_when_checkpoint_expires_on_destroy(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """Decision 2: failed CheckpointDestroy in recovery must keep old profile & roll back."""
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="household-wifi", password="working-password", active=True
+        )
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.7)
+
+        helper1 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+        )
+        await helper1.start()
+        upd = await helper1.call_op(
+            "update_network", {"network_id": old_id, "password": "new-password-1"}
+        )
+        assert upd["ok"] is True
+        new_id = upd["result"]["trial"]["network_id"]
+        assert (await helper1.stop(sig=signal.SIGKILL)).returncode == -signal.SIGKILL
+
+        # Simulate checkpoint expiring right as recovery tries CheckpointDestroy
+        standin.state.fail_next_checkpoint_destroy_with_rollback = True
+        helper2 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            state_dir=helper1.state_dir,
+            state_path=helper1.state_path,
+            socket_path=helper1.socket_path,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+        )
+        await helper2.start()
+        try:
+            final = await _poll_trial_finished(helper2, timeout_s=8.0)
+            assert final["outcome"] == "rolled_back"
+            assert standin.find_profile_by_uuid(old_id) is not None
+            assert standin.find_profile_by_uuid(new_id) is None
+            assert standin.state.active_wifi_uuid == old_id
+        finally:
+            assert (await helper2.stop()).returncode == 0
+
+    async def test_normal_trial_keeps_old_profile_when_checkpoint_expires_on_destroy(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """Decision 2 control: same destroy-expiry race on normal path keeps old profile."""
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="household-wifi", password="working-password", active=True
+        )
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.3)
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+        )
+        await helper.start()
+        try:
+            upd = await helper.call_op(
+                "update_network", {"network_id": old_id, "password": "new-password-1"}
+            )
+            assert upd["ok"] is True
+            new_id = upd["result"]["trial"]["network_id"]
+            standin.state.fail_next_checkpoint_destroy_with_rollback = True
+
+            final = await _poll_trial_finished(helper, timeout_s=8.0)
+            assert final["outcome"] == "rolled_back"
+            assert standin.find_profile_by_uuid(old_id) is not None
+            assert standin.find_profile_by_uuid(new_id) is None
+            assert standin.state.active_wifi_uuid == old_id
+        finally:
+            assert (await helper.stop()).returncode == 0
+
+    async def test_restart_between_checkpoint_commit_and_old_profile_removal_completes_cleanup(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """Decision 2: restart after checkpoint commit removes old profile and records connected."""
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="household-wifi", password="old-password-1", active=False
+        )
+        new_id = standin.seed_wifi_profile(
+            ssid="household-wifi", password="new-password-2", active=True
+        )
+        # Checkpoint already destroyed (no live checkpoints), new profile connected,
+        # but helper died before deleting old_id and updating last_trial.json.
+        assert standin.state.checkpoints == {}
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        helper.state_dir.mkdir(parents=True, exist_ok=True)
+        helper.state_path.write_text(
+            json.dumps(
+                {
+                    "network_id": new_id,
+                    "replaces_network_id": old_id,
+                    "ssid": "household-wifi",
+                    "outcome": "running",
+                    "reason": None,
+                    "started_at": datetime.now(UTC).isoformat(),
+                    "finished_at": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        await helper.start()
+        try:
+            st = await helper.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["last_trial"]["outcome"] == "connected"
+            assert standin.find_profile_by_uuid(old_id) is None
+            assert standin.find_profile_by_uuid(new_id) is not None
+        finally:
+            assert (await helper.stop()).returncode == 0
 
     async def test_unwritable_state_dir_does_not_lock_helper_in_trial_running(
         self,

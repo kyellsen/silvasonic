@@ -1551,6 +1551,97 @@
         "outcome": "rolled_back",
         "reason": "no_address"
       }
+    },
+    {
+      "name": "trial_default_timeout_is_90s",
+      "rule": "trial.default_timeout",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "password": null
+          }
+        ],
+        "next_activation": {
+          "succeed": true,
+          "delay_s": 0.05
+        }
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e4d\",\"op\":\"connect\",\"args\":{\"network_id\":\"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e4d",
+        "ok": true
+      },
+      "expect_checkpoint_timeout_s": 90
+    },
+    {
+      "name": "op_activating_profile_is_not_reported_active",
+      "rule": "ops.activating_not_active",
+      "given": {
+        "trial_running": true,
+        "profiles": [
+          {
+            "uuid": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "password": null
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e4e\",\"op\":\"list_networks\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e4e",
+        "ok": true
+      },
+      "result_equals": {
+        "items": [
+          {
+            "id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "hidden": false,
+            "priority": 0,
+            "has_password": false,
+            "active": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "op_scan_skips_vanished_access_point",
+      "rule": "ops.scan_normalization",
+      "given": {
+        "access_points": [
+          {
+            "ssid": "stays-visible",
+            "strength": 55,
+            "frequency": 5180,
+            "security": "open"
+          }
+        ],
+        "vanished_access_points": 1
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e4f\",\"op\":\"scan\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e4f",
+        "ok": true
+      },
+      "result_equals": {
+        "items": [
+          {
+            "ssid": "stays-visible",
+            "signal_percent": 55,
+            "band": "5ghz",
+            "security": "open",
+            "known": false
+          }
+        ]
+      }
     }
   ],
   "operator_cases": [
@@ -1747,6 +1838,80 @@
       "expected_last_trial_outcome": "connected",
       "expected_last_trial_reason": null,
       "expected_exit_code": 0
+    },
+    {
+      "name": "restart_live_checkpoint_old_started_at_keeps_lock",
+      "rule": "operator.live_checkpoint_recovery",
+      "recovery_scenario": "rollback_past_started_at",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "3"
+      },
+      "expected_last_trial_outcome": "rolled_back",
+      "expected_last_trial_reason": "timeout",
+      "expected_exit_code": 0
+    },
+    {
+      "name": "restart_live_checkpoint_future_started_at_keeps_lock",
+      "rule": "operator.live_checkpoint_recovery",
+      "recovery_scenario": "rollback_future_started_at",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"
+      },
+      "expected_last_trial_outcome": "rolled_back",
+      "expected_last_trial_reason": "timeout",
+      "expected_exit_code": 0
+    },
+    {
+      "name": "state_file_non_utf8_last_trial_reports_null",
+      "rule": "operator.corrupt_last_trial",
+      "seed_last_trial_hex": "fffe009c",
+      "expected_ready_datagram": "READY=1",
+      "expected_last_trial_null": true,
+      "expect_json_log_event": "network_helper.state_load_failed",
+      "expected_exit_code": 0
+    },
+    {
+      "name": "state_file_non_utf8_wifi_country_reports_null",
+      "rule": "operator.wifi_country",
+      "seed_wifi_country_hex": "fffe009c",
+      "expected_ready_datagram": "READY=1",
+      "expected_initial_country": null,
+      "expect_json_log_event": "network_helper.country_load_failed",
+      "expected_exit_code": 0
+    },
+    {
+      "name": "state_file_failed_rename_leaves_no_temp_file",
+      "rule": "operator.unwritable_state_dir",
+      "precreate_dir_at_state_path": true,
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"
+      },
+      "expected_last_trial_outcome": "rolled_back",
+      "expected_last_trial_reason": "timeout",
+      "expect_no_temp_files_in_state_dir": true,
+      "expect_json_log_event": "network_helper.state_save_failed",
+      "expected_exit_code": 0
+    },
+    {
+      "name": "startup_unicode_digit_socket_group_exits_1",
+      "rule": "operator.invalid_config",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP": "\u00b2"
+      },
+      "expected_exit_code": 1,
+      "expect_socket_created": false,
+      "expect_notify_datagrams": [],
+      "expect_json_error_event": "network_helper.socket_setup_failed",
+      "expect_stderr_empty": true
+    },
+    {
+      "name": "startup_socket_path_too_long_exits_1",
+      "rule": "operator.socket_hardening",
+      "overlong_socket_path": true,
+      "expected_exit_code": 1,
+      "expect_notify_datagrams": [],
+      "expect_json_error_event": "network_helper.socket_setup_failed",
+      "expect_stderr_empty": true
     }
   ],
   "client_cases": [
@@ -2036,6 +2201,24 @@
       "name": "client_response_without_newline_is_503",
       "op": "status",
       "raw_response_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"ok\":true,\"result\":{}}",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_timeout_normal_op_is_503",
+      "rule": "client.timeout",
+      "op": "status",
+      "raw_response_mode": "timeout",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_timeout_scan_is_503",
+      "rule": "client.timeout",
+      "op": "scan",
+      "raw_response_mode": "timeout",
       "expect": "api_error",
       "status": 503,
       "code": "network_unavailable"

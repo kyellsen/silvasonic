@@ -550,8 +550,18 @@ class TestWireVectorsContract:
         op = case["op"]
 
         if "raw_response_mode" in case:
-            assert case["raw_response_mode"] == "hang_up"
-            fake.answers[op] = hang_up()
+            if case["raw_response_mode"] == "hang_up":
+                fake.answers[op] = hang_up()
+            elif case["raw_response_mode"] == "timeout":
+
+                async def slow_answer(_request: dict[str, Any]) -> bytes:
+                    await asyncio.sleep(0.5)
+                    return b""
+
+                fake.answers[op] = slow_answer
+                client = NetworkHelper(fake.path, timeout_s=0.05, scan_timeout_s=0.05)
+            else:
+                raise AssertionError(f"Unknown raw_response_mode: {case['raw_response_mode']!r}")
         elif "raw_response_hex" in case:
             fake.answers[op] = raw(bytes.fromhex(case["raw_response_hex"]))
         elif "raw_response_text" in case:

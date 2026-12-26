@@ -283,6 +283,7 @@ class StandinState:
 
     # Test controls & audit log
     fail_scan: bool = False
+    fail_next_checkpoint_destroy_with_rollback: bool = False
     activate_call_delay_s: float = 0.0
     next_activation: ActivationPlan = field(default_factory=ActivationPlan)
     checkpoints_created: list[dict[str, Any]] = field(default_factory=list)
@@ -558,6 +559,13 @@ class NetworkManagerStandin:
             self._export_ap(ap)
         return path
 
+    def seed_vanished_access_point(self, *, ssid: bytes = b"vanished-ap") -> str:
+        """Add an AP path to ``GetAllAccessPoints`` without exporting its D-Bus object."""
+        path = f"/org/freedesktop/NetworkManager/AccessPoint/{self.state.next_id()}"
+        ap = AccessPointState(path=path, ssid=ssid, strength=10, frequency=2412)
+        self.state.access_points.append(ap)
+        return path
+
     def find_profile_by_uuid(self, profile_uuid: str) -> ProfileRecord | None:
         """Look up a stored profile record by UUID."""
         for rec in self.state.profiles.values():
@@ -774,6 +782,16 @@ class NetworkManagerStandin:
             def checkpoint_destroy(self, checkpoint: Any) -> None:
                 st.method_log.append((NM_OBJECT_PATH, "CheckpointDestroy"))
                 rec = st.checkpoints.pop(str(checkpoint), None)
+                if rec is not None and st.fail_next_checkpoint_destroy_with_rollback:
+                    st.fail_next_checkpoint_destroy_with_rollback = False
+                    standin._unexport_checkpoint(rec.path)
+                    if rec.timer_task is not None and not rec.timer_task.done():
+                        rec.timer_task.cancel()
+                    standin._apply_rollback(rec, auto=True)
+                    raise dbus_errors.DBusError(
+                        "org.freedesktop.NetworkManager.InvalidArguments",
+                        f"Checkpoint already expired: {checkpoint}",
+                    )
                 if rec is None:
                     raise dbus_errors.DBusError(
                         "org.freedesktop.NetworkManager.InvalidArguments",
