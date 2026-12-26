@@ -1222,3 +1222,167 @@ class TestReview1FindingF2EnrolSettlesUnrevokedTokens:
 
         old_path.unlink(missing_ok=True)
         new_path.unlink(missing_ok=True)
+
+
+class TestReview2FindingM1EnrolRefusesOldCardAfterOfflineReplace:
+    """M1 (medium): after offline replace, enrol refuses the old card and only enrols the new."""
+
+    def test_m1_enrol_refuses_old_card_after_offline_replace_and_accepts_new_card(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """M1: offline replace + enrol given the old card refuses without modifying or revoking."""
+        from _provision import disks, fleet_client, ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, old_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Two Cards",),
+            station_name="Two Cards",
+            serial="READER-SAME",
+            disk_name="old_card.raw",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        old_token_id = w_res.token_id
+        assert old_token_id is not None
+
+        def _offline(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+            timeout_s: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            raise fleet_client.FleetUnavailableError("offline", reason_kind="unreachable")
+
+        new_path = _make_sparse_disk(tmp_path / "new_card.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="READER-SAME")
+        rep = writer.replace_station(
+            batch,
+            station_name="Two Cards",
+            device=new_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=_offline,
+            facts_reader=lambda: [new_disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(new_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep.token_status == "pending"
+        assert rep.gpt_guid != w_res.gpt_guid
+
+        old_before = _sparse_disk_fingerprint(old_path)
+
+        # Operator accidentally inserts the OLD card -> enrol MUST refuse before prompting,
+        # leaving the old card untouched and its server token valid.
+        with pytest.raises(disks.DiskRefusalError, match=r"GPT GUID|old card|another medium"):
+            writer.enrol_station(
+                batch,
+                station_name="Two Cards",
+                device=old_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=base_tr,
+                facts_reader=lambda: [old_disk],
+                confirm_fn=lambda _p: pytest.fail("must not prompt for old card"),
+                enrol_child_runner=_enrol_child_for(old_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert _sparse_disk_fingerprint(old_path) == old_before
+        toks_still = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks_still] == [old_token_id]
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "replaced"
+
+        # Now operator inserts the NEW replacement card -> enrol succeeds cleanly!
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Two Cards",
+            device=new_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [new_disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(new_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert enrol_res.gpt_guid == rep.gpt_guid
+        toks_final = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks_final] == [enrol_res.token_id]
+        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert evs[-1].event == "enrolled"
+        assert evs[-1].medium is not None and evs[-1].medium.gpt_guid == rep.gpt_guid
+
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
+
+    def test_m1_enrol_fast_path_also_refuses_old_card_after_failed_replace_revocation(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """M1 + F2: enrol settling unrevoked tokens also refuses the old card by GPT GUID."""
+        from _provision import disks, ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, old_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Fast Old",),
+            station_name="Fast Old",
+            serial="READER-SAME",
+            disk_name="old_fast.raw",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        old_token_id = w_res.token_id
+        assert old_token_id is not None
+
+        def _fail_delete(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+            timeout_s: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if method == "DELETE" and f"/station-tokens/{old_token_id}" in url:
+                return 503, {"content-type": "application/json"}, b'{"detail":"busy"}'
+            return base_tr(method, url, headers, body, timeout_s)
+
+        new_path = _make_sparse_disk(tmp_path / "new_fast.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="READER-SAME")
+        rep = writer.replace_station(
+            batch,
+            station_name="Fast Old",
+            device=new_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=_fail_delete,
+            facts_reader=lambda: [new_disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(new_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert old_token_id in rep.unrevoked_token_ids
+
+        # Passing the OLD card to enrol MUST be refused (wrong GPT GUID).
+        with pytest.raises(disks.DiskRefusalError, match=r"GPT GUID|old card|another medium"):
+            writer.enrol_station(
+                batch,
+                station_name="Fast Old",
+                device=old_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=base_tr,
+                facts_reader=lambda: [old_disk],
+                confirm_fn=lambda _p: pytest.fail("must refuse old card on settle path"),
+                enrol_child_runner=_enrol_child_for(old_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "replaced"
+
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
