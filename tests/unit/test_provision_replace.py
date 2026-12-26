@@ -1531,3 +1531,106 @@ class TestReview2FindingL1RefusedReplaceAllowsEnrol:
         assert "OWN-WIPE-42" in prompts[0]
         assert "recordings found" in prompts[0].lower()
         old_path.unlink(missing_ok=True)
+
+
+class TestReview3FindingM1EnrolRefusesOldCardWithoutFleetEnv:
+    """M1 (review 3, probe s9): enrol refuses an offline-written old card after replace."""
+
+    @pytest.mark.parametrize("replace_online", [True, False])
+    def test_m1_enrol_refuses_tokenless_old_card_after_online_or_offline_replace(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        replace_online: bool,
+    ) -> None:
+        """M1: card A offline + card B replaced -> enrol on card A refuses, leaving B intact."""
+        from _provision import disks, fleet_client, ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _offline(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+            timeout_s: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            raise fleet_client.FleetUnavailableError("offline", reason_kind="unreachable")
+
+        # Card A written offline (no fleet.env, token: pending).
+        built, cache, batch, sec, card_a_path, disk_a, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Old Pending",),
+            station_name="Old Pending",
+            serial="READER-SAME",
+            disk_name="card_a.raw",
+        )
+        assert w_res.token_status == "pending"
+
+        # Card B written via replace (either online -> minted, or offline -> pending).
+        card_b_path = _make_sparse_disk(tmp_path / "card_b.raw")
+        disk_b = _disk_info_for_sparse(card_b_path, serial="READER-SAME")
+        rep = writer.replace_station(
+            batch,
+            station_name="Old Pending",
+            device=card_b_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr if replace_online else _offline,
+            facts_reader=lambda: [disk_b],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(disk_b),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep.gpt_guid != w_res.gpt_guid
+
+        before_a = _sparse_disk_fingerprint(card_a_path)
+        tokens_before = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        if replace_online:
+            assert len(tokens_before) == 1
+            assert tokens_before[0]["id"] == rep.token_id
+        else:
+            assert tokens_before == []
+
+        # Running `enrol` with tokenless old Card A MUST be refused before prompting:
+        # Card A untouched, server token list untouched (Card B's token stays live!), ledger stays.
+        with pytest.raises(disks.DiskRefusalError, match=r"GPT GUID|older|mismatched|minted"):
+            writer.enrol_station(
+                batch,
+                station_name="Old Pending",
+                device=card_a_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=base_tr,
+                facts_reader=lambda: [disk_a],
+                confirm_fn=lambda _p: pytest.fail("must not prompt for old card A"),
+                enrol_child_runner=_enrol_child_for(disk_a),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        assert _sparse_disk_fingerprint(card_a_path) == before_a
+        tokens_after = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert tokens_after == tokens_before
+        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert evs[-1].event == "replaced"
+        assert evs[-1].medium is not None and evs[-1].medium.gpt_guid == rep.gpt_guid
+
+        # When replace was offline, enrolling Card B afterwards still succeeds cleanly.
+        if not replace_online:
+            res_b = writer.enrol_station(
+                batch,
+                station_name="Old Pending",
+                device=card_b_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=base_tr,
+                facts_reader=lambda: [disk_b],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(disk_b),
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_b.gpt_guid == rep.gpt_guid
+            assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
+
+        card_a_path.unlink(missing_ok=True)
+        card_b_path.unlink(missing_ok=True)
