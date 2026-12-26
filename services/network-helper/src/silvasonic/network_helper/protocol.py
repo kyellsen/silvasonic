@@ -155,7 +155,7 @@ async def handle_raw_request(
         return unreadable_response(), None
 
     raw_version = raw.get("v")
-    if isinstance(raw_version, bool) or raw_version != network.PROTOCOL_VERSION:
+    if type(raw_version) is not int or raw_version != network.PROTOCOL_VERSION:
         return (
             _error_response(
                 request_id,

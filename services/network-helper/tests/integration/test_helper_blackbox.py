@@ -1034,7 +1034,24 @@ class TestOperationsAndSafetyThroughProcess:
         canary_bad = "bad-pw!"  # too short, invalid
         standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
 
-        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        # Place trap shims for nmcli/iw ahead of PATH to prove the helper never shells out
+        # with passwords on a subprocess command line (ADR-0048 §2.2).
+        shim_dir = work_dir / "shim-bin"
+        shim_dir.mkdir()
+        shim_log = work_dir / "shim-invocations.log"
+        for tool in ("nmcli", "iw"):
+            shim = shim_dir / tool
+            shim.write_text(
+                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$0 $*\" >> {shim_log}\nexit 99\n",
+                encoding="utf-8",
+            )
+            os.chmod(shim, 0o755)
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"PATH": f"{shim_dir}:{os.environ.get('PATH', '')}"},
+        )
         await helper.start()
         try:
             # Add protected network
@@ -1069,9 +1086,16 @@ class TestOperationsAndSafetyThroughProcess:
             assert r_err["ok"] is False
             assert canary_bad not in json.dumps(r_err)
 
-            # Inspect /proc/<pid>/cmdline while process is alive
-            cmdline = helper.cmdline_bytes().decode("utf-8", errors="replace")
+            # Inspect argument list and /proc/<pid>/cmdline (when /proc matches PID namespace),
+            # plus verify no subprocess shim (nmcli/iw) was ever invoked.
+            argv_text = " ".join(helper.argv)
+            cmdline_raw = helper.cmdline_bytes()
+            cmdline = cmdline_raw.decode("utf-8", errors="replace") if cmdline_raw else ""
+            assert not shim_log.exists(), (
+                f"Helper spawned external network CLI: {shim_log.read_text(encoding='utf-8')!r}"
+            )
             for secret in (canary, canary2, canary_bad):
+                assert secret not in argv_text
                 assert secret not in cmdline
 
             # Inspect every file in state_dir

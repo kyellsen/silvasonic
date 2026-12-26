@@ -110,6 +110,7 @@ class NetworkHelperService:
         self._state_store = TrialStateStore(state_path)
         self._last_trial: network.WifiTrial | None = self._state_store.load(now=self._clock())
         self._trial_task: asyncio.Task[None] | None = None
+        self._write_lock = asyncio.Lock()
 
     @property
     def last_trial(self) -> network.WifiTrial | None:
@@ -148,16 +149,21 @@ class NetworkHelperService:
 
     async def update_wifi(self, args: network.UpdateWifiArgs) -> network.WifiRadio:
         """Switch the Wi-Fi radio or set the regulatory country."""
-        self._require_no_trial_running()
-        if args.enabled is False and not args.confirm:
-            state = await self.backend.get_radio_state()
-            if state.uplink is not None and state.uplink.type == "wifi" and not state.ethernet_up:
-                raise LastUplinkError()
-        if "country" in args.model_fields_set and args.country is not None:
-            await self.backend.set_wifi_country(args.country)
-        if "enabled" in args.model_fields_set and args.enabled is not None:
-            await self.backend.set_wifi_enabled(args.enabled)
-        return (await self.backend.get_radio_state()).wifi
+        async with self._write_lock:
+            self._require_no_trial_running()
+            if args.enabled is False and not args.confirm:
+                state = await self.backend.get_radio_state()
+                if (
+                    state.uplink is not None
+                    and state.uplink.type == "wifi"
+                    and not state.ethernet_up
+                ):
+                    raise LastUplinkError()
+            if "country" in args.model_fields_set and args.country is not None:
+                await self.backend.set_wifi_country(args.country)
+            if "enabled" in args.model_fields_set and args.enabled is not None:
+                await self.backend.set_wifi_enabled(args.enabled)
+            return (await self.backend.get_radio_state()).wifi
 
     async def scan(self) -> network.ScanResult:
         """Scan for visible Wi-Fi networks (allowed while a trial runs)."""
@@ -171,13 +177,14 @@ class NetworkHelperService:
 
     async def add_network(self, args: network.AddNetworkArgs) -> network.KnownWifiNetwork:
         """Store a new Wi-Fi client profile without activating it."""
-        self._require_no_trial_running()
-        return await self.backend.add_wifi_profile(
-            ssid=args.ssid,
-            password=args.password,
-            hidden=args.hidden,
-            priority=args.priority,
-        )
+        async with self._write_lock:
+            self._require_no_trial_running()
+            return await self.backend.add_wifi_profile(
+                ssid=args.ssid,
+                password=args.password,
+                hidden=args.hidden,
+                priority=args.priority,
+            )
 
     async def update_network(self, args: network.UpdateNetworkArgs) -> network.NetworkUpdated:
         """Update a known Wi-Fi client profile.
@@ -186,68 +193,75 @@ class NetworkHelperService:
         it in place (ADR-0048 §2.4): create a checkpoint, add a replacement
         profile, trial it, and delete the old profile only on success.
         """
-        self._require_no_trial_running()
-        existing = await self.backend.get_wifi_profile(args.network_id)
-        update_password = "password" in args.model_fields_set
+        async with self._write_lock:
+            self._require_no_trial_running()
+            existing = await self.backend.get_wifi_profile(args.network_id)
+            update_password = "password" in args.model_fields_set
 
-        if update_password and existing.active:
+            if update_password and existing.active:
+                checkpoint_id = await self.backend.create_wifi_checkpoint(
+                    rollback_timeout_s=self.trial_timeout_s,
+                    delete_new_connections=True,
+                )
+                try:
+                    replacement = await self.backend.add_wifi_profile(
+                        ssid=existing.ssid,
+                        password=args.password,
+                        hidden=args.hidden if args.hidden is not None else existing.hidden,
+                        priority=args.priority if args.priority is not None else existing.priority,
+                    )
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        await self.backend.rollback_checkpoint(checkpoint_id)
+                    raise
+                trial = await self._start_trial(
+                    network_id=replacement.id,
+                    ssid=replacement.ssid,
+                    replaces_network_id=existing.id,
+                    checkpoint_id=checkpoint_id,
+                )
+                return network.NetworkUpdated(trial=trial)
+
+            updated = await self.backend.update_wifi_profile(
+                args.network_id,
+                update_password=update_password,
+                password=args.password,
+                hidden=args.hidden,
+                priority=args.priority,
+            )
+            return network.NetworkUpdated(network=updated)
+
+    async def remove_network(self, args: network.RemoveNetworkArgs) -> network.Removed:
+        """Remove a known Wi-Fi client profile, guarding the station's only uplink."""
+        async with self._write_lock:
+            self._require_no_trial_running()
+            existing = await self.backend.get_wifi_profile(args.network_id)
+            if existing.active and not args.confirm:
+                state = await self.backend.get_radio_state()
+                if (
+                    state.uplink is not None
+                    and state.uplink.type == "wifi"
+                    and not state.ethernet_up
+                ):
+                    raise LastUplinkError()
+            await self.backend.remove_wifi_profile(args.network_id)
+            return network.Removed()
+
+    async def connect(self, args: network.ConnectArgs) -> network.WifiTrial:
+        """Start a checkpoint-guarded connection trial for a known Wi-Fi client profile."""
+        async with self._write_lock:
+            self._require_no_trial_running()
+            target = await self.backend.get_wifi_profile(args.network_id)
             checkpoint_id = await self.backend.create_wifi_checkpoint(
                 rollback_timeout_s=self.trial_timeout_s,
                 delete_new_connections=True,
             )
-            try:
-                replacement = await self.backend.add_wifi_profile(
-                    ssid=existing.ssid,
-                    password=args.password,
-                    hidden=args.hidden if args.hidden is not None else existing.hidden,
-                    priority=args.priority if args.priority is not None else existing.priority,
-                )
-            except Exception:
-                with contextlib.suppress(Exception):
-                    await self.backend.rollback_checkpoint(checkpoint_id)
-                raise
-            trial = await self._start_trial(
-                network_id=replacement.id,
-                ssid=replacement.ssid,
-                replaces_network_id=existing.id,
+            return await self._start_trial(
+                network_id=target.id,
+                ssid=target.ssid,
+                replaces_network_id=None,
                 checkpoint_id=checkpoint_id,
             )
-            return network.NetworkUpdated(trial=trial)
-
-        updated = await self.backend.update_wifi_profile(
-            args.network_id,
-            update_password=update_password,
-            password=args.password,
-            hidden=args.hidden,
-            priority=args.priority,
-        )
-        return network.NetworkUpdated(network=updated)
-
-    async def remove_network(self, args: network.RemoveNetworkArgs) -> network.Removed:
-        """Remove a known Wi-Fi client profile, guarding the station's only uplink."""
-        self._require_no_trial_running()
-        existing = await self.backend.get_wifi_profile(args.network_id)
-        if existing.active and not args.confirm:
-            state = await self.backend.get_radio_state()
-            if state.uplink is not None and state.uplink.type == "wifi" and not state.ethernet_up:
-                raise LastUplinkError()
-        await self.backend.remove_wifi_profile(args.network_id)
-        return network.Removed()
-
-    async def connect(self, args: network.ConnectArgs) -> network.WifiTrial:
-        """Start a checkpoint-guarded connection trial for a known Wi-Fi client profile."""
-        self._require_no_trial_running()
-        target = await self.backend.get_wifi_profile(args.network_id)
-        checkpoint_id = await self.backend.create_wifi_checkpoint(
-            rollback_timeout_s=self.trial_timeout_s,
-            delete_new_connections=True,
-        )
-        return await self._start_trial(
-            network_id=target.id,
-            ssid=target.ssid,
-            replaces_network_id=None,
-            checkpoint_id=checkpoint_id,
-        )
 
     # --- Checkpoint trial orchestration ------------------------------------------
 

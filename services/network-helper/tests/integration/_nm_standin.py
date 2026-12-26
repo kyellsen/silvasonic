@@ -124,6 +124,8 @@ class PrivateDBusDaemon:
         self.socket_path = directory / "bus.sock"
         self.config_path = directory / "bus.conf"
         self._proc: subprocess.Popen[str] | None = None
+        self._stderr_path = directory / "dbus.stderr.log"
+        self._stderr_file: Any | None = None
         self.address: str = ""
         self.guid: str = ""
 
@@ -146,18 +148,21 @@ class PrivateDBusDaemon:
             "</busconfig>\n",
             encoding="utf-8",
         )
+        self._stderr_file = self._stderr_path.open("w", encoding="utf-8")
         proc = subprocess.Popen(
             [binary, f"--config-file={self.config_path}", "--nofork", "--print-address=1"],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr_file,
             text=True,
         )
         assert proc.stdout is not None
         line = proc.stdout.readline().strip()
+        proc.stdout.close()
         if not line:
-            stderr = proc.stderr.read() if proc.stderr is not None else ""
             proc.kill()
             proc.wait(timeout=5.0)
+            self._stderr_file.close()
+            stderr = self._stderr_path.read_text(encoding="utf-8", errors="replace")
             msg = f"Private dbus-daemon failed to print address (stderr={stderr!r})"
             raise RuntimeError(msg)
         self._proc = proc
@@ -178,6 +183,10 @@ class PrivateDBusDaemon:
                 self._proc.kill()
                 self._proc.wait(timeout=5.0)
         self._proc = None
+        if self._stderr_file is not None:
+            with contextlib.suppress(OSError):
+                self._stderr_file.close()
+            self._stderr_file = None
 
 
 # --- Stand-in state models -------------------------------------------------------

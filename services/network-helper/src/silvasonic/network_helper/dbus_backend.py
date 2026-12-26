@@ -10,10 +10,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import re
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any, Final, Protocol
@@ -76,6 +76,94 @@ NM_802_11_AP_SEC_KEY_MGMT_SAE: Final = 0x400
 _COUNTRY_RE: Final = re.compile(r"^[A-Z]{2}$")
 _POLL_INTERVAL_S: Final = 0.5
 
+#: Exact NetworkManager 1.52 D-Bus Variant signatures for profile settings.
+_NM_SETTING_SIGNATURES: Final[dict[tuple[str, str], str]] = {
+    ("connection", "id"): "s",
+    ("connection", "uuid"): "s",
+    ("connection", "type"): "s",
+    ("connection", "autoconnect"): "b",
+    ("connection", "autoconnect-priority"): "i",
+    ("connection", "timestamp"): "t",
+    ("802-11-wireless", "ssid"): "ay",
+    ("802-11-wireless", "mode"): "s",
+    ("802-11-wireless", "hidden"): "b",
+    ("802-11-wireless-security", "key-mgmt"): "s",
+    ("802-11-wireless-security", "psk"): "s",
+    ("802-11-wireless-security", "psk-flags"): "u",
+    ("ipv4", "method"): "s",
+    ("ipv6", "method"): "s",
+}
+
+_UNAVAILABLE_DBUS_ERRORS: Final[frozenset[str]] = frozenset(
+    {
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.NoReply",
+        "org.freedesktop.DBus.Error.Disconnected",
+    }
+)
+
+
+def _is_dbus_variant(value: object) -> bool:
+    """Return True if ``value`` looks like a ``dbus_fast.Variant``."""
+    return hasattr(value, "value") and hasattr(value, "signature")
+
+
+def unwrap_dbus_value(value: Any) -> Any:
+    """Recursively unwrap ``dbus_fast.Variant`` containers to plain Python values."""
+    if _is_dbus_variant(value):
+        return unwrap_dbus_value(value.value)
+    if isinstance(value, dict):
+        return {k: unwrap_dbus_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [unwrap_dbus_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(unwrap_dbus_value(item) for item in value)
+    return value
+
+
+def _infer_variant_signature(section: str, key: str, value: Any) -> str:
+    """Return the NetworkManager 1.52 D-Bus signature for ``(section, key)``."""
+    explicit = _NM_SETTING_SIGNATURES.get((section, key))
+    if explicit is not None:
+        return explicit
+    if isinstance(value, bool):
+        return "b"
+    if isinstance(value, int):
+        return "i"
+    if isinstance(value, (bytes, bytearray)):
+        return "ay"
+    if isinstance(value, str):
+        return "s"
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return "as"
+    msg = f"Cannot infer D-Bus Variant signature for {section}.{key} ({type(value).__name__})"
+    raise TypeError(msg)
+
+
+def marshal_nm_settings(
+    settings: Mapping[str, Mapping[str, Any]],
+    variant_cls: Any,
+) -> dict[str, dict[str, Any]]:
+    """Convert a NetworkManager settings dict into ``a{sa{sv}}`` using ``variant_cls``.
+
+    Values that are already ``Variant`` instances (for example, untouched
+    properties preserved from ``GetSettings``) are kept verbatim so their
+    original D-Bus signatures are never altered.
+    """
+    marshalled: dict[str, dict[str, Any]] = {}
+    for section, values in settings.items():
+        sec_out: dict[str, Any] = {}
+        for key, raw_val in values.items():
+            if _is_dbus_variant(raw_val):
+                sec_out[key] = raw_val
+            else:
+                sig = _infer_variant_signature(section, key, raw_val)
+                val = bytes(raw_val) if sig == "ay" and isinstance(raw_val, bytearray) else raw_val
+                sec_out[key] = variant_cls(sig, val)
+        marshalled[section] = sec_out
+    return marshalled
+
 
 # --- Pure translation helpers (100 % unit-testable) ------------------------------
 
@@ -127,12 +215,12 @@ def is_wifi_client_profile(settings: Mapping[str, Mapping[str, Any]]) -> bool:
     Refuses Ethernet, VPN, bridge, and setup AP (``mode="ap"``) profiles.
     """
     conn = settings.get("connection")
-    if not isinstance(conn, Mapping) or conn.get("type") != "802-11-wireless":
+    if not isinstance(conn, Mapping) or unwrap_dbus_value(conn.get("type")) != "802-11-wireless":
         return False
     wireless = settings.get("802-11-wireless")
     if not isinstance(wireless, Mapping):
         return False
-    mode = wireless.get("mode")
+    mode = unwrap_dbus_value(wireless.get("mode"))
     return mode in (None, "", "infrastructure")
 
 
@@ -141,7 +229,7 @@ def profile_has_password(settings: Mapping[str, Mapping[str, Any]]) -> bool:
     sec = settings.get("802-11-wireless-security")
     if not isinstance(sec, Mapping):
         return False
-    key_mgmt = sec.get("key-mgmt")
+    key_mgmt = unwrap_dbus_value(sec.get("key-mgmt"))
     return bool(key_mgmt) and key_mgmt != "none"
 
 
@@ -305,8 +393,9 @@ class SystemDBusClient:
         self._bus: Any | None = None
 
     async def _connect(self) -> Any:
-        if self._bus is not None:
+        if self._bus is not None and getattr(self._bus, "connected", True):
             return self._bus
+        self._bus = None
         try:
             aio = importlib.import_module("dbus_fast.aio")
             constants = importlib.import_module("dbus_fast.constants")
@@ -317,6 +406,13 @@ class SystemDBusClient:
                 "System D-Bus is not available on this host"
             ) from exc
 
+    def _handle_bus_error(self, exc: Exception) -> None:
+        if self._bus is not None and not getattr(self._bus, "connected", True):
+            self._bus = None
+        err_type = getattr(exc, "type", None)
+        if isinstance(exc, (EOFError, OSError)) or err_type in _UNAVAILABLE_DBUS_ERRORS:
+            raise NetworkManagerUnavailableError() from exc
+
     async def _interface(self, bus_name: str, object_path: str, interface: str) -> Any:
         bus = await self._connect()
         try:
@@ -324,6 +420,8 @@ class SystemDBusClient:
             proxy = bus.get_proxy_object(bus_name, object_path, introspection)
             return proxy.get_interface(interface)
         except Exception as exc:
+            if self._bus is not None and not getattr(self._bus, "connected", True):
+                self._bus = None
             raise NetworkManagerUnavailableError() from exc
 
     async def call_method(
@@ -335,10 +433,26 @@ class SystemDBusClient:
         *args: Any,
     ) -> Any:
         """Invoke a NetworkManager D-Bus method."""
+        call_args = list(args)
+        if (
+            call_args
+            and isinstance(call_args[0], Mapping)
+            and (
+                (interface == NM_SETTINGS_IFACE and method == "AddConnection")
+                or (interface == NM_CONNECTION_IFACE and method == "Update")
+            )
+        ):
+            dbus_fast = importlib.import_module("dbus_fast")
+            call_args[0] = marshal_nm_settings(call_args[0], dbus_fast.Variant)
+
         iface = await self._interface(bus_name, object_path, interface)
         fn_name = _dbus_to_snake(method)
         fn = getattr(iface, f"call_{fn_name}")
-        return await fn(*args)
+        try:
+            return await fn(*call_args)
+        except Exception as exc:
+            self._handle_bus_error(exc)
+            raise
 
     async def get_property(
         self,
@@ -350,7 +464,11 @@ class SystemDBusClient:
         """Read a NetworkManager D-Bus property."""
         iface = await self._interface(bus_name, object_path, interface)
         getter = getattr(iface, f"get_{_dbus_to_snake(prop)}")
-        return await getter()
+        try:
+            return unwrap_dbus_value(await getter())
+        except Exception as exc:
+            self._handle_bus_error(exc)
+            raise
 
     async def set_property(
         self,
@@ -363,7 +481,11 @@ class SystemDBusClient:
         """Write a NetworkManager D-Bus property."""
         iface = await self._interface(bus_name, object_path, interface)
         setter = getattr(iface, f"set_{_dbus_to_snake(prop)}")
-        await setter(value)
+        try:
+            await setter(value)
+        except Exception as exc:
+            self._handle_bus_error(exc)
+            raise
 
     async def get_all_properties(
         self,
@@ -371,12 +493,16 @@ class SystemDBusClient:
         object_path: str,
         interface: str,
     ) -> dict[str, Any]:
-        """Read all properties on a D-Bus interface."""
+        """Read all properties on a D-Bus interface, recursively unwrapping Variants."""
         props_iface = await self._interface(
             bus_name, object_path, "org.freedesktop.DBus.Properties"
         )
-        raw: dict[str, Any] = await props_iface.call_get_all(interface)
-        return {k: getattr(v, "value", v) for k, v in raw.items()}
+        try:
+            raw: dict[str, Any] = await props_iface.call_get_all(interface)
+        except Exception as exc:
+            self._handle_bus_error(exc)
+            raise
+        return {k: unwrap_dbus_value(v) for k, v in raw.items()}
 
 
 def _dbus_to_snake(name: str) -> str:
@@ -438,7 +564,7 @@ class DBusNetworkManagerBackend:
             )
             if not is_wifi_client_profile(settings):
                 continue
-            if settings.get("connection", {}).get("uuid") == network_id:
+            if unwrap_dbus_value(settings.get("connection", {}).get("uuid")) == network_id:
                 return path, settings
         raise ProfileNotFoundError()
 
@@ -547,7 +673,8 @@ class DBusNetworkManagerBackend:
         settings: dict[str, dict[str, Any]] = await self._dbus.call_method(
             NM_BUS_NAME, conn_path, NM_CONNECTION_IFACE, "GetSettings"
         )
-        return str(settings.get("802-11-wireless", {}).get("mode", "infrastructure"))
+        raw_mode = unwrap_dbus_value(settings.get("802-11-wireless", {}).get("mode"))
+        return str(raw_mode) if raw_mode is not None else "infrastructure"
 
     async def _read_wifi_link_metrics(
         self, device_paths: Sequence[str]
@@ -647,8 +774,8 @@ class DBusNetworkManagerBackend:
             )
             if not is_wifi_client_profile(settings):
                 continue
-            conn = settings["connection"]
-            wireless = settings["802-11-wireless"]
+            conn = unwrap_dbus_value(settings["connection"])
+            wireless = unwrap_dbus_value(settings["802-11-wireless"])
             pid = str(conn.get("uuid", ""))
             priority = int(conn.get("autoconnect-priority", 0))
             timestamp = int(conn.get("timestamp", 0))
@@ -668,8 +795,8 @@ class DBusNetworkManagerBackend:
         """Return a single Wi-Fi client profile by UUID."""
         _, settings = await self._find_connection_path(network_id)
         active_uuid = await self._active_wifi_uuid()
-        conn = settings["connection"]
-        wireless = settings["802-11-wireless"]
+        conn = unwrap_dbus_value(settings["connection"])
+        wireless = unwrap_dbus_value(settings["802-11-wireless"])
         return network.KnownWifiNetwork(
             id=network_id,
             ssid=decode_ssid(wireless.get("ssid", b"")),
@@ -749,8 +876,8 @@ class DBusNetworkManagerBackend:
         except Exception as exc:
             raise BackendInternalError("Could not update Wi-Fi profile") from exc
         active_uuid = await self._active_wifi_uuid()
-        conn = updated["connection"]
-        wireless = updated["802-11-wireless"]
+        conn = unwrap_dbus_value(updated["connection"])
+        wireless = unwrap_dbus_value(updated["802-11-wireless"])
         return network.KnownWifiNetwork(
             id=network_id,
             ssid=decode_ssid(wireless.get("ssid", b"")),
@@ -854,8 +981,8 @@ class DBusNetworkManagerBackend:
         wifi_dev = await self._find_wifi_device()
         if wifi_dev is None:
             return TrialResult(connected=False, reason="not_in_reach")
-        deadline = datetime.now(UTC).timestamp() + timeout_s
-        while datetime.now(UTC).timestamp() < deadline:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
             props = await self._dbus.get_all_properties(NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE)
             state = int(props.get("State", 0))
             if state == NM_DEVICE_STATE_ACTIVATED:

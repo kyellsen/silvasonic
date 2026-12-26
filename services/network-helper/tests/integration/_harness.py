@@ -168,6 +168,11 @@ class HelperProcess:
         self.extra_env = dict(extra_env or {})
         self._notify_sock: socket.socket | None = None
         self._proc: subprocess.Popen[str] | None = None
+        self._stdout_path = work_dir / "helper.stdout.log"
+        self._stderr_path = work_dir / "helper.stderr.log"
+        self._stdout_file: Any | None = None
+        self._stderr_file: Any | None = None
+        self._argv: list[str] = []
         self.datagrams: list[bytes] = []
 
     @property
@@ -175,9 +180,18 @@ class HelperProcess:
         assert self._proc is not None
         return self._proc.pid
 
-    def cmdline_bytes(self) -> bytes:
-        """Read ``/proc/<pid>/cmdline`` while the helper is running."""
-        return Path(f"/proc/{self.pid}/cmdline").read_bytes()
+    def cmdline_bytes(self) -> bytes | None:
+        """Read ``/proc/<pid>/cmdline`` when ``/proc`` matches the current PID namespace."""
+        self_proc = Path(f"/proc/{os.getpid()}/cmdline")
+        if not self_proc.exists():
+            return None
+        target = Path(f"/proc/{self.pid}/cmdline")
+        return target.read_bytes() if target.exists() else None
+
+    @property
+    def argv(self) -> list[str]:
+        """The exact argument vector passed to ``subprocess.Popen``."""
+        return list(self._argv)
 
     async def start(self, *, expect_ready: bool = True, timeout_s: float = 10.0) -> None:
         """Spawn the helper process and optionally wait for ``READY=1`` on ``NOTIFY_SOCKET``."""
@@ -195,10 +209,13 @@ class HelperProcess:
             notify_socket=self.notify_path,
             extra=self.extra_env,
         )
+        self._stdout_file = self._stdout_path.open("w", encoding="utf-8")
+        self._stderr_file = self._stderr_path.open("w", encoding="utf-8")
+        self._argv = helper_command()
         self._proc = subprocess.Popen(
-            helper_command(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            self._argv,
+            stdout=self._stdout_file,
+            stderr=self._stderr_file,
             text=True,
             env=env,
         )
@@ -226,22 +243,41 @@ class HelperProcess:
             except BlockingIOError, OSError:
                 break
 
+    def _close_logs_and_read(self) -> tuple[str, str]:
+        for handle in (self._stdout_file, self._stderr_file):
+            if handle is not None:
+                with contextlib.suppress(OSError):
+                    handle.close()
+        self._stdout_file = None
+        self._stderr_file = None
+        out = (
+            self._stdout_path.read_text(encoding="utf-8", errors="replace")
+            if self._stdout_path.exists()
+            else ""
+        )
+        err = (
+            self._stderr_path.read_text(encoding="utf-8", errors="replace")
+            if self._stderr_path.exists()
+            else ""
+        )
+        return out, err
+
     def _force_collect(self) -> tuple[str, str]:
         if self._proc is None:
-            return "", ""
+            return self._close_logs_and_read()
         if self._proc.poll() is None:
             self._proc.kill()
-        out, err = self._proc.communicate(timeout=5.0)
-        return out, err
+        self._proc.wait(timeout=5.0)
+        return self._close_logs_and_read()
 
     async def stop(self, *, sig: signal.Signals = signal.SIGTERM) -> HelperResult:
         """Send ``sig`` to the helper, wait for exit, and return captured output."""
         assert self._proc is not None
         if self._proc.poll() is None:
             self._proc.send_signal(sig)
-        stdout, stderr = await asyncio.to_thread(self._proc.communicate, None, 10.0)
+        rc = await asyncio.to_thread(self._proc.wait, 10.0)
+        stdout, stderr = self._close_logs_and_read()
         self._drain_notify()
-        rc = self._proc.returncode
         self.cleanup_notify()
         self._proc = None
         return HelperResult(
@@ -254,9 +290,9 @@ class HelperProcess:
     async def wait_exit(self, timeout_s: float = 10.0) -> HelperResult:
         """Wait for a helper expected to exit on its own (e.g. startup config error)."""
         assert self._proc is not None
-        stdout, stderr = await asyncio.to_thread(self._proc.communicate, None, timeout_s)
+        rc = await asyncio.to_thread(self._proc.wait, timeout_s)
+        stdout, stderr = self._close_logs_and_read()
         self._drain_notify()
-        rc = self._proc.returncode
         self.cleanup_notify()
         self._proc = None
         return HelperResult(
