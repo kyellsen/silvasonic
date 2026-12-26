@@ -1978,3 +1978,315 @@ class TestReplacedUnseenAndDocsR2R13R17R21:
             "strict medium and ledger refusals (nothing written and nothing registered)"
             not in lower_guide
         )
+
+
+class TestReview1FindingsM2M3M4:
+    """Review 1 medium findings: M2 (stale plan vs claim), M3 (unseen replace), M4 (claim loss)."""
+
+    def test_m2_deliver_does_not_overwrite_with_stale_medium_when_replace_finishes_mid_list(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 6, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "m2_rep.toml", station_names=("Race Replace",))
+            sid = ledger.generate_uuid7()
+            tid_old, pref_old, sec_old = _register_and_mint(tc, sid, name="Race Replace")
+            old_guid = str(uuid.uuid4())
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Race Replace",
+                host="silvasonic-race-replace",
+                timestamp=_iso(t0),
+                token_id=tid_old,
+                token_prefix=pref_old,
+                token_status="minted",
+                serial="OLD-SER",
+                gpt_guid=old_guid,
+            )
+            assert (
+                _submit_report(
+                    tc, sec_old, _make_report(sid, station_name="Race Replace", sent_at=t0)
+                )
+                == 204
+            )
+            clock.advance(minutes=6)
+            lp = ledger.ledger_path_for_batch(batch)
+            real_tr = _asgi_transport(tc)
+            new_guid = str(uuid.uuid4())
+            new_tid = str(uuid.uuid4())
+            raced = {"done": False}
+
+            def _racing_replace_tr(
+                m: str, u: str, h: Mapping[str, str], b: bytes | None, timeout: float
+            ) -> tuple[int, Mapping[str, str], bytes]:
+                resp = real_tr(m, u, h, b, timeout)
+                if not raced["done"] and m == "GET" and "/stations?" in u:
+                    raced["done"] = True
+                    # Concurrent `replace` completes while deliver is fetching /stations.
+                    _append_ledger_event(
+                        batch,
+                        event="replaced",
+                        station_id=sid,
+                        name="Race Replace",
+                        host="silvasonic-race-replace",
+                        timestamp=_iso(clock.now - dt.timedelta(minutes=1)),
+                        token_id=new_tid,
+                        token_prefix="sft_new1",
+                        token_status="minted",
+                        serial="NEW-SER",
+                        gpt_guid=new_guid,
+                    )
+                return resp
+
+            res = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_racing_replace_tr,
+                confirm_fn=lambda _p: "y",
+                now=clock.now,
+            )
+            events = ledger.read_ledger(lp)
+            # Must NOT have appended a `delivered` line carrying the stale old medium/token!
+            for ev in events:
+                if ev.event == "delivered":
+                    assert ev.token_id == new_tid
+                    assert ev.medium is not None and ev.medium.gpt_guid == new_guid
+            assert res.outcomes[0].status == "stayed_behind"
+            assert events[-1].event == "replaced"
+            assert events[-1].medium is not None and events[-1].medium.gpt_guid == new_guid
+
+    def test_m2_deliver_never_appends_delivered_after_retired_when_retire_finishes_mid_list(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 6, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "m2_ret.toml", station_names=("Race Retire",))
+            sid = ledger.generate_uuid7()
+            tid, pref, _sec = _register_and_mint(tc, sid, name="Race Retire")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Race Retire",
+                host="silvasonic-race-retire",
+                timestamp=_iso(t0),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            # Server is already delivered (so deliver initially plans to heal ledger).
+            csrf = {"X-Silvasonic-Csrf": "1"}
+            assert (
+                tc.patch(
+                    f"/api/v1/stations/{sid}", json={"lifecycle": "delivered"}, headers=csrf
+                ).status_code
+                == 200
+            )
+            lp = ledger.ledger_path_for_batch(batch)
+            real_tr = _asgi_transport(tc)
+            raced = {"done": False}
+
+            def _racing_retire_tr(
+                m: str, u: str, h: Mapping[str, str], b: bytes | None, timeout: float
+            ) -> tuple[int, Mapping[str, str], bytes]:
+                resp = real_tr(m, u, h, b, timeout)
+                if not raced["done"] and m == "GET" and "/stations?" in u:
+                    raced["done"] = True
+                    # Concurrent `retire` completes while deliver is fetching /stations.
+                    assert (
+                        tc.patch(
+                            f"/api/v1/stations/{sid}", json={"lifecycle": "retired"}, headers=csrf
+                        ).status_code
+                        == 200
+                    )
+                    ledger.record_retired(
+                        lp,
+                        batch_id="bench-2027",
+                        station_id=sid,
+                        name="Race Retire",
+                        host="silvasonic-race-retire",
+                        timestamp=_iso(clock.now),
+                    )
+                return resp
+
+            lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_racing_retire_tr,
+                confirm_fn=lambda _p: "y",
+                now=clock.now,
+            )
+            evs = [ev.event for ev in ledger.read_ledger(lp)]
+            assert evs[-1] == "retired", f"delivered appended after retired: {evs}"
+            assert "delivered" not in evs, evs
+
+            # Also verify ledger.record_delivered itself refuses to append after retired.
+            with pytest.raises(ledger.LedgerError, match="retired"):
+                ledger.record_delivered(
+                    lp,
+                    batch_id="bench-2027",
+                    station_id=sid,
+                    name="Race Retire",
+                    host="silvasonic-race-retire",
+                )
+
+    def test_m3_deliver_keeps_unseen_replacement_medium_behind_and_unseen_override_warns(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 6, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "m3.toml", station_names=("Replaced Unseen",))
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="Replaced Unseen")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Replaced Unseen",
+                host="silvasonic-replaced-unseen",
+                timestamp=_iso(t0),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            clock.advance(minutes=2)
+            assert (
+                _submit_report(
+                    tc, sec, _make_report(sid, station_name="Replaced Unseen", sent_at=clock.now)
+                )
+                == 204
+            )
+            clock.advance(minutes=8)
+            _append_ledger_event(
+                batch,
+                event="replaced",
+                station_id=sid,
+                name="Replaced Unseen",
+                host="silvasonic-replaced-unseen",
+                timestamp=_iso(clock.now),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            clock.advance(minutes=11)
+            tr = _asgi_transport(tc)
+
+            # status reports not seen; deliver without --unseen MUST keep it behind!
+            st_rep = lifecycle.inspect_batch_status(
+                batch, fleet_admin_url=ADMIN_URL, fleet_transport=tr, now=clock.now
+            )
+            assert "not seen" in (st_rep.stations[0].action or "").lower()
+
+            res_no_unseen = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda _p: pytest.fail("unseen replacement must not be delivered"),
+                now=clock.now,
+            )
+            assert res_no_unseen.exit_code == lifecycle.EXIT_ATTENTION
+            assert res_no_unseen.outcomes[0].status == "stayed_behind"
+            assert "never seen" in (res_no_unseen.outcomes[0].reason or "").lower()
+            assert tc.get(f"/api/v1/stations/{sid}").json()["lifecycle"] == "prepared"
+
+            # With --station <name> --unseen, delivers after warning about first alarm.
+            prompts: list[str] = []
+            msgs: list[str] = []
+            res_u = lifecycle.deliver_batch(
+                batch,
+                station_name="Replaced Unseen",
+                unseen=True,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda p: (prompts.append(p), "y")[1],
+                progress_fn=msgs.append,
+                now=clock.now,
+            )
+            assert res_u.exit_code == lifecycle.EXIT_OK
+            assert res_u.outcomes[0].status == "delivered"
+            combined = "\n".join([*prompts, *msgs]).lower()
+            assert "first alarm" in combined and "first report" in combined, combined
+
+    def test_m4_deliver_named_unwritten_station_preserves_persisted_station_id_in_claims(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import fleet_client, ledger, lifecycle
+
+        t0 = dt.datetime(2027, 6, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "m4.toml", station_names=("Stuck Write",))
+            lp = ledger.ledger_path_for_batch(batch)
+
+            # Simulate a crashed write process that reserved station_id in .claims.json and
+            # registered on the fleet server, then died before writing `started` to ledger.
+            sid_out = tmp_path / "persisted_sid.txt"
+            crash_script = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import ledger
+
+res = ledger.reserve_station_for_write(
+    Path({str(lp)!r}),
+    batch_id="bench-2027",
+    candidates=[("Stuck Write", "silvasonic-stuck-write")],
+    station_name="Stuck Write",
+)
+assert res is not None
+Path({str(sid_out)!r}).write_text(res.station_id, encoding="ascii")
+"""
+            proc = subprocess.run(
+                [sys.executable, "-c", crash_script], capture_output=True, text=True, check=True
+            )
+            assert proc.returncode == 0
+            persisted_sid = sid_out.read_text(encoding="ascii").strip()
+
+            tr = _asgi_transport(tc)
+            client = fleet_client.FleetAdminClient(ADMIN_URL, transport=tr)
+            client.register_station(persisted_sid, name="Stuck Write", group="field-north")
+
+            # Running `deliver --station "Stuck Write"` sees not written yet and leaves it behind.
+            res = lifecycle.deliver_batch(
+                batch,
+                station_name="Stuck Write",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda _p: "y",
+                now=clock.now,
+            )
+            assert res.outcomes[0].status == "stayed_behind"
+
+            # Next `write` MUST still recover persisted_sid from .claims.json (no 409 conflict!).
+            resumed = ledger.reserve_station_for_write(
+                lp,
+                batch_id="bench-2027",
+                candidates=[("Stuck Write", "silvasonic-stuck-write")],
+                station_name="Stuck Write",
+            )
+            assert resumed is not None
+            assert resumed.station_id == persisted_sid, (
+                f"deliver destroyed persisted station_id {persisted_sid!r}; "
+                f"got {resumed.station_id!r}"
+            )
+            # Re-registering with resumed station_id succeeds idempotently (200), not 409!
+            doc = client.register_station(
+                resumed.station_id, name="Stuck Write", group="field-north"
+            )
+            assert doc["id"] == persisted_sid
+            ledger.release_station_reservation(lp, "Stuck Write")
