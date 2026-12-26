@@ -1607,3 +1607,42 @@ class TestReader:
             }
         )
         assert checked_violations(mixed, fleet_rule)
+
+    def test_r3_finding7_dynamic_import_as_value_or_getattr_caught(self) -> None:
+        """Review r3 F7: passing import_module/__import__ as a value or via getattr fails."""
+        graph = _graph_of(
+            {
+                "silvasonic.bats/": "",
+                "silvasonic.bats.partial_ref": (
+                    "import functools\n"
+                    "import importlib\n"
+                    "def f():\n"
+                    "    return functools.partial("
+                    "importlib.import_module, 'silvasonic.birdnet.labels')\n"
+                ),
+                "silvasonic.bats.attr_ref": (
+                    "import importlib\n"
+                    "class C:\n"
+                    "    def __init__(self):\n"
+                    "        self.i = importlib.import_module\n"
+                ),
+                "silvasonic.bats.default_arg": (
+                    "import importlib\n"
+                    "def f(fn=importlib.import_module):\n"
+                    "    return fn\n"
+                ),
+                "silvasonic.bats.getattr_ref": (
+                    "import builtins\n"
+                    "import importlib\n"
+                    "def f():\n"
+                    "    getattr(importlib, 'import_module')('silvasonic.birdnet.labels')\n"
+                    "    getattr(builtins, '__import__')('silvasonic.birdnet.engine')\n"
+                ),
+            }
+        )
+        dyn_v, _ = dynamic_import_violations(graph, allowlist={})
+        assert any("bats.partial_ref" in msg for msg in dyn_v), dyn_v
+        assert any("bats.attr_ref" in msg for msg in dyn_v), dyn_v
+        assert any("bats.default_arg" in msg for msg in dyn_v), dyn_v
+        assert any("bats.getattr_ref" in msg and "importlib" in msg for msg in dyn_v), dyn_v
+        assert any("bats.getattr_ref" in msg and "__import__" in msg for msg in dyn_v), dyn_v
