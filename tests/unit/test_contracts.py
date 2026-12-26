@@ -2219,8 +2219,8 @@ class TestNetworkHelperContract:
         vectors = _load_json(CONTRACTS_DIR / "network-helper" / "examples" / "wire_vectors.json")
         assert vectors["protocol_version"] == 1
         assert vectors["max_message_bytes"] == 65536
-        assert len(vectors["helper_cases"]) >= 60
-        assert len(vectors["operator_cases"]) >= 8
+        assert len(vectors["helper_cases"]) >= 75
+        assert len(vectors["operator_cases"]) >= 18
         assert len(vectors["client_cases"]) >= 25
         names = [
             case["name"]
@@ -2229,16 +2229,97 @@ class TestNetworkHelperContract:
         ]
         assert len(names) == len(set(names)), "Duplicate case names in wire_vectors.json"
 
-        # Every rule ID indexed in docs/arch/contracts/network_helper.md §12 must have a case.
         prose_spec = (ROOT / "docs" / "arch" / "contracts" / "network_helper.md").read_text(
             encoding="utf-8"
         )
-        indexed_rules = set(re.findall(r"^\|\s*`([a-z0-9_]+\.[a-z0-9_]+)`\s*\|", prose_spec, re.M))
-        assert indexed_rules, "No rule IDs found in docs/arch/contracts/network_helper.md §12"
         vector_rules = {
             case["rule"]
             for section in ("helper_cases", "operator_cases")
             for case in vectors[section]
         }
-        missing = indexed_rules - vector_rules
-        assert not missing, f"Documented rules without wire_vectors.json cases: {sorted(missing)}"
+
+        # 1. Every top-level normative bullet in §2-§10 must carry a [rule: ...] tag,
+        #    and every cited rule ID must exist in wire_vectors.json (F2).
+        section_lines = prose_spec.splitlines()
+        in_normative_section = False
+        untagged_bullets: list[str] = []
+        cited_rules: set[str] = set()
+        for line_no, line in enumerate(section_lines, start=1):
+            heading = re.match(r"^## (\d+)\.\s", line)
+            if heading is not None:
+                sec_num = int(heading.group(1))
+                in_normative_section = 2 <= sec_num <= 10
+                continue
+            if not in_normative_section:
+                continue
+            if re.match(r"^(?:\*   |\d+\.\s{2})", line):
+                tag_match = re.search(r"\[rule:\s*([^\]]+)\]", line)
+                if tag_match is None:
+                    untagged_bullets.append(f"L{line_no}: {line[:80]}")
+                else:
+                    cited_rules.update(
+                        re.findall(r"`([a-z0-9_]+\.[a-z0-9_]+)`", tag_match.group(1))
+                    )
+        assert not untagged_bullets, (
+            "Normative bullets in network_helper.md §2-§10 without [rule: ...] tag:\n"
+            + "\n".join(untagged_bullets)
+        )
+        assert cited_rules <= vector_rules, (
+            f"Rules cited in §2-§10 missing from wire_vectors.json: "
+            f"{sorted(cited_rules - vector_rules)}"
+        )
+
+        # 2. §12 Rule Coverage Index must match every rule ID in wire_vectors.json.
+        sec12_start = prose_spec.index("## 12. Rule Coverage Index")
+        sec13_start = prose_spec.index("## 13. Case File Vocabulary")
+        sec12_text = prose_spec[sec12_start:sec13_start]
+        indexed_rules = set(re.findall(r"^\|\s*`([a-z0-9_]+\.[a-z0-9_]+)`\s*\|", sec12_text, re.M))
+        assert indexed_rules == vector_rules, (
+            f"Mismatch between §12 index and wire_vectors.json: "
+            f"missing_from_vectors={sorted(indexed_rules - vector_rules)}, "
+            f"missing_from_index={sorted(vector_rules - indexed_rules)}"
+        )
+
+        # 3. Every key used anywhere in wire_vectors.json must be documented in §13 (F8).
+        used_keys: set[str] = set(vectors.keys())
+        for section_name in ("helper_cases", "operator_cases", "client_cases"):
+            for case in vectors[section_name]:
+                for key, val in case.items():
+                    used_keys.add(f"{section_name}.{key}")
+                    if key == "given" and isinstance(val, dict):
+                        for gkey, gval in val.items():
+                            used_keys.add(f"given.{gkey}")
+                            if gkey in ("profiles", "access_points") and isinstance(gval, list):
+                                for item in gval:
+                                    for ikey in item:
+                                        used_keys.add(f"given.{gkey}[].{ikey}")
+                            elif gkey == "next_activation" and isinstance(gval, dict):
+                                for nkey in gval:
+                                    used_keys.add(f"given.next_activation.{nkey}")
+                    elif key == "request_padded_json" and isinstance(val, dict):
+                        for pkey in val:
+                            used_keys.add(f"request_padded_json.{pkey}")
+                    elif key == "response_shape" and isinstance(val, dict):
+                        for skey, sval in val.items():
+                            used_keys.add(f"response_shape.{skey}")
+                            if skey == "error" and isinstance(sval, dict):
+                                for ekey in sval:
+                                    used_keys.add(f"response_shape.error.{ekey}")
+                    elif key == "expect_trial_final" and isinstance(val, dict):
+                        for tkey in val:
+                            used_keys.add(f"expect_trial_final.{tkey}")
+                    elif key == "refusal" and isinstance(val, dict):
+                        for rkey in val:
+                            used_keys.add(f"refusal.{rkey}")
+                    elif key == "expected_field_errors" and isinstance(val, list):
+                        for fe in val:
+                            for fkey in fe:
+                                used_keys.add(f"expected_field_errors[].{fkey}")
+
+        sec13_start = prose_spec.index("## 13. Case File Vocabulary")
+        sec13_text = prose_spec[sec13_start:]
+        documented_keys = set(re.findall(r"^\|\s*`([^`]+)`\s*\|", sec13_text, re.M))
+        undocumented = used_keys - documented_keys
+        assert not undocumented, (
+            f"wire_vectors.json keys missing from network_helper.md §13: {sorted(undocumented)}"
+        )

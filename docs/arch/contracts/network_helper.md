@@ -15,34 +15,32 @@ This contract defines the complete process boundary — wire schema, framing, ch
 
 ## 2. Transport & Framing (AS-IS)
 
-*   **Transport:** Stream Unix domain socket (`AF_UNIX`, `SOCK_STREAM`).
-*   **One request per connection:** The client opens a connection, writes one UTF-8 JSON object terminated by LF (`\n`, `0x0a`), reads one compact UTF-8 JSON object terminated by LF (`\n`), and the helper closes the connection immediately after writing and draining the response.
-*   **Maximum message size (`MAX_MESSAGE_BYTES = 65536` bytes, 64 KiB, LF included):**
+*   **Transport:** Stream Unix domain socket (`AF_UNIX`, `SOCK_STREAM`). [rule: `operator.readiness_and_mode`]
+*   **One request per connection:** The client opens a connection, writes one UTF-8 JSON object terminated by LF (`\n`, `0x0a`), reads one compact UTF-8 JSON object terminated by LF (`\n`), and the helper closes the connection immediately after writing and draining the response. [rule: `framing.one_request_per_connection`]
+*   **Maximum message size (`MAX_MESSAGE_BYTES = 65536` bytes, 64 KiB, LF included):** [rule: `framing.size_limit`]
     *   A request of up to and including `65536` bytes (at most `65535` payload bytes plus `\n`) is accepted.
     *   A request exceeding `65536` bytes (more than `65535` bytes before `\n`, or `65537+` bytes total) is rejected with `unreadable.error` (`{"v":1,"id":null,"ok":false,"error":{"code":"invalid","detail":"The request is not a JSON object with an id"}}\n`) and the connection is closed.
     *   The Station API client refuses to send any encoded request larger than `65536` bytes before touching the socket (`422 validation_failed`), and treats any response larger than `65536` bytes as `503 network_unavailable`.
-*   **Second line on the same connection:** Ignored. The helper reads exactly one line, writes one response line, and closes the connection; any second line written on the same socket is never parsed or executed.
-*   **Half line (EOF before `\n`):** The helper closes the connection with **no response** (0 bytes).
-*   **Empty or whitespace-only line (`\n`, `"   \n"`):** Fails JSON decoding; the helper answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes.
-*   **Strict UTF-8 & RFC 8259 JSON:** The line must be valid UTF-8 without a byte order mark (UTF-8 BOM `0xEF 0xBB 0xBF`, UTF-16BE/LE, and invalid UTF-8 bytes are all rejected) and must conform to standard RFC 8259 JSON (non-standard tokens `NaN`, `Infinity`, and `-Infinity` are rejected). Any failure answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes.
-*   **Compact response encoding:** Responses are serialized as single-line UTF-8 JSON with `separators=(",", ":")` and trailing `\n`. Null optional envelope keys (`result` on error, `error` on success, `detail`/`errors` when null inside `error`) are omitted, whereas `"id": null` is always kept on `unreadable.error`.
+*   **Second line on the same connection:** Ignored. The helper reads exactly one line, writes one response line, and closes the connection; any second line written on the same socket is never parsed or executed. [rule: `framing.one_request_per_connection`]
+*   **Half line (EOF before `\n`):** The helper closes the connection with **no response** (0 bytes). [rule: `framing.half_line`]
+*   **Empty or whitespace-only line (`\n`, `"   \n"`):** Fails JSON decoding; the helper answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes. [rule: `framing.empty_line`]
+*   **Strict UTF-8 & RFC 8259 JSON:** The line must be valid UTF-8 without a byte order mark (UTF-8 BOM `0xEF 0xBB 0xBF`, UTF-16BE/LE, and invalid UTF-8 bytes are all rejected) and must conform to standard RFC 8259 JSON (non-standard tokens `NaN`, `Infinity`, and `-Infinity` are rejected). Any failure answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes. [rule: `framing.non_utf8`, `framing.strict_json`]
+*   **Compact response encoding:** Responses are serialized as single-line UTF-8 JSON with `separators=(",", ":")` and trailing `\n`. Null optional envelope keys (`result` on error, `error` on success, `detail`/`errors` when null inside `error`) are omitted, whereas `"id": null` is always kept on `unreadable.error`. [rule: `framing.empty_line`, `ops.remove_network`]
 
 ## 3. Order of Checks (AS-IS)
 
 Every incoming connection passes through the following checks in strict order; the first failure terminates handling:
 
-1.  **Peer identity (`SO_PEERCRED`):** Checked immediately on `accept()`, before reading any byte. An unauthorized peer receives **no response** (connection closed immediately with 0 bytes) and logs `network_helper.peer_rejected`.
-2.  **Framing, read timeout, and size limit:** Reads until `\n` with a `65536`-byte limit (LF included) and a `5.0 s` read timeout.
-    *   EOF before `\n` or read timeout → closed with **no response** (0 bytes).
-    *   Exceeding `65536` bytes → `unreadable.error` (`v: 1`, `id: null`, `ok: false`, `error.code: "invalid"`).
-3.  **Strict UTF-8, JSON object, and canonical UUID `id`:** The line must be strict UTF-8 (no BOM, no UTF-16), decode as strict RFC 8259 JSON (no `NaN`/`Infinity`) to a JSON object (`{...}`), and carry string `id` matching `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`. Any failure answers `unreadable.error` (`id: null`, `code: "invalid"`). From step 4 onward, the helper always echoes the request's `id` in **canonical lowercase hyphenated form** (uppercase hex digits are accepted on input and normalised to lowercase).
-4.  **Protocol version (`v`):** `v` must be the exact JSON integer `1` (never omitted, `null`, boolean `true`/`false`, float `1.0`, string `"1"`, or any integer other than `1`). Failure answers `unsupported_version` with the echoed `id`.
-5.  **Operation (`op`):** `op` must be a string in the closed set `{status, update_wifi, scan, list_networks, add_network, update_network, remove_network, connect}`. Failure answers `unsupported_operation` with the echoed `id`.
-6.  **Strict parameter and envelope validation:** Validates the full request against the operation's strict schema (`extra="forbid"` on request envelope and `args`, strict JSON types, null guards, non-empty merge patches, numeric bounds, UTF-8 SSID byte length, ISO 3166-1 alpha-2 country, WPA2/WPA3 passphrase rules). Failure answers `invalid` with `error.errors: [{field, code}]` and never echoes any input value.
-7.  **Domain and NetworkManager execution:**
+1.  **Peer identity (`SO_PEERCRED`):** Checked immediately on `accept()`, before reading any byte. An unauthorized peer receives **no response** (connection closed immediately with 0 bytes) and logs `network_helper.peer_rejected`. [rule: `order.peer_first`]
+2.  **Framing, read timeout, and size limit:** Reads until `\n` with a `65536`-byte limit (LF included) and a `5.0 s` read timeout. EOF before `\n` or read timeout closes with **no response** (0 bytes); exceeding `65536` bytes answers `unreadable.error` (`v: 1`, `id: null`, `ok: false`, `error.code: "invalid"`). [rule: `framing.half_line`, `framing.read_timeout`, `framing.size_limit`]
+3.  **Strict UTF-8, JSON object, and canonical UUID `id`:** The line must be strict UTF-8 (no BOM, no UTF-16), decode as strict RFC 8259 JSON (no `NaN`/`Infinity`) to a JSON object (`{...}`), and carry string `id` matching `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`. Any failure answers `unreadable.error` (`id: null`, `code: "invalid"`). From step 4 onward, the helper always echoes the request's `id` in **canonical lowercase hyphenated form** (uppercase hex digits are accepted on input and normalised to lowercase). [rule: `order.json_before_version`, `order.id_canonical_lowercase`]
+4.  **Protocol version (`v`):** `v` must be the exact JSON integer `1` (never omitted, `null`, boolean `true`/`false`, float `1.0`, string `"1"`, or any integer other than `1`). Failure answers `unsupported_version` with the echoed `id`. [rule: `order.version_before_operation`, `strict.version`]
+5.  **Operation (`op`):** `op` must be a string in the closed set `{status, update_wifi, scan, list_networks, add_network, update_network, remove_network, connect}`. Failure answers `unsupported_operation` with the echoed `id`. [rule: `order.operation_before_parameters`]
+6.  **Strict parameter and envelope validation:** Validates the full request against the operation's strict schema (`extra="forbid"` on request envelope and `args`, strict JSON types, null guards, non-empty merge patches, numeric bounds, UTF-8 SSID byte length, ISO 3166-1 alpha-2 country, WPA2/WPA3 passphrase rules). Failure answers `invalid` with `error.errors: [{field, code}]` and never echoes any input value. [rule: `error.field_mapping`, `strict.types`, `strict.unknown_field`, `strict.null_guard`, `strict.merge_patch`]
+7.  **Domain and NetworkManager execution:** [rule: `ops.update_wifi`, `ops.scan`, `ops.list_networks`, `ops.add_network`, `ops.update_network`, `ops.remove_network`, `ops.connect`, `ops.reads_during_trial`, `ops.confirm_last_uplink`, `error.trial_running`, `error.not_found`, `error.last_uplink`, `error.networkmanager_unavailable`, `error.internal`]
     *   Write operations (`update_wifi`, `add_network`, `update_network`, `remove_network`, `connect`) serialize under a write lock and reject with `trial_running` while a connection trial is active. Read operations (`status`, `scan`, `list_networks`) execute concurrently even while a trial runs.
     *   Profile operations (`update_network`, `remove_network`, `connect`) verify the target UUID exists and is a Wi-Fi client (`802-11-wireless`, mode `infrastructure` or unset) profile; Ethernet, VPN, bridge, setup AP (`mode=ap`), and unknown UUIDs are rejected with `not_found`.
-    *   Destructive uplink changes (`update_wifi` with `enabled: false`, `remove_network` on the active Wi-Fi profile) are rejected with `last_uplink` when Wi-Fi carries the uplink, Ethernet is not up, and `confirm` is `false`.
+    *   Destructive uplink changes (`update_wifi` with `enabled: false`, `remove_network` on the active Wi-Fi profile) are rejected with `last_uplink` when Wi-Fi carries the uplink, Ethernet is not up, and `confirm` is `false`; setting `confirm: true` lifts the guard.
 
 ## 4. Error Codes & Field Mapping (AS-IS)
 
@@ -82,106 +80,68 @@ The Station API client maps `network_id` and `confirm` to bare parameter names a
 
 ## 5. Strict Value & Type Rules (AS-IS)
 
-*   **No coercion on requests or response envelopes:**
-    *   Integers reject strings (`"10"`), floats (`1.0`), and booleans (`true`).
-    *   Booleans reject integers (`1`, `0`) and strings (`"true"`, `"yes"`, `"false"`).
-    *   Strings reject numbers and booleans.
-    *   `id` must be a canonical 36-character hyphenated UUID; 32-char hex without hyphens is rejected.
-*   **Unknown fields (asymmetric by design, ADR-0048 & B-2):**
-    *   **Requests** (`*Request`, `*Args`) set `additionalProperties: false` (`extra="forbid"`): the helper refuses any unknown field with `not_allowed` so an unrecognised safety flag or parameter is never silently ignored.
-    *   **Responses** (`*Response`, `ErrorResponse`, all result models) and **`last_trial.json`** (`WifiTrial`) ignore unknown fields at every level within major version `1` (B-2).
-*   **Null vs absent arguments:**
-    *   Only `password` (in `add_network` and `update_network`) accepts `null` (meaning an open network).
-    *   In `update_network`, absent `password` preserves the stored password; `"password": null` removes Wi-Fi security and makes the network open.
-    *   Optional arguments left unset by the client are omitted from the JSON object rather than sent as `null`.
-    *   On `status`, `scan`, and `list_networks`, omitting `"args"` is accepted as `{}`.
-*   **Domain value rules:**
-    *   `ssid`: 1 to 32 UTF-8 bytes on input; non-UTF-8 bytes from NetworkManager are decoded with U+FFFD replacement; access points with empty SSID are omitted from `scan`.
-    *   `password`: either 8..63 printable ASCII characters (`0x20`–`0x7E`) or exactly 64 hexadecimal digits (`[0-9a-fA-F]{64}`).
-    *   `country`: `^[A-Z]{2}$`; unset or kernel `"00"` is reported as `null`.
-    *   `priority`: integer in `[-999, 999]`; `list_networks` returns Wi-Fi client profiles ordered by priority descending, then most recent timestamp descending.
-    *   `scan` deduplicates access points by SSID keeping the strongest signal and sorts by `signal_percent` descending.
+*   **No coercion on requests or response envelopes:** Integers reject strings (`"10"`), floats (`1.0`), and booleans (`true`); booleans reject integers (`1`, `0`) and strings (`"true"`, `"yes"`, `"false"`); strings reject numbers and booleans; `id` must be a canonical 36-character hyphenated UUID (32-char hex without hyphens is rejected). [rule: `strict.types`, `strict.version`, `order.json_before_version`]
+*   **Unknown fields (asymmetric by design, ADR-0048 & B-2):** Requests (`*Request`, `*Args`) set `additionalProperties: false` (`extra="forbid"`) and refuse unknown fields with `not_allowed`, whereas responses (`*Response`, `ErrorResponse`, result models) and `last_trial.json` (`WifiTrial`) ignore unknown fields at every level within major version `1`. [rule: `strict.unknown_field`]
+*   **Null vs absent arguments:** Only `password` (in `add_network` and `update_network`) accepts `null` (open network); in `update_network`, absent `password` preserves the stored password while `"password": null` removes Wi-Fi security; optional arguments left unset are omitted rather than sent as `null`; on `status`, `scan`, and `list_networks`, omitting `"args"` is accepted as `{}`. [rule: `strict.null_guard`, `strict.password_null_vs_absent`, `strict.omit_args_on_reads`]
+*   **Domain value rules:** `ssid` is 1..32 UTF-8 bytes on input (non-UTF-8 bytes from NetworkManager decode with U+FFFD replacement and empty SSIDs are omitted from `scan`); `password` is 8..63 printable ASCII (`0x20`–`0x7E`) or 64 hex digits; `country` is `^[A-Z]{2}$` (unset or `"00"` reports `null`); `priority` is `[-999, 999]` and `list_networks` orders by `(priority desc, timestamp desc)`; `scan` deduplicates by SSID keeping strongest signal and sorts by `signal_percent desc`. [rule: `error.field_mapping`, `ops.scan_normalization`, `ops.list_ordering`, `operator.wifi_country`]
 
-## 6. Time Limits (AS-IS)
+## 6. Time Limits & Trial Outcomes (AS-IS)
 
 | Limit | Default | Configurable via | Behaviour on expiry |
 | --- | --- | --- | --- |
 | Helper request read timeout | `5.0 s` | Internal (`DEFAULT_READ_TIMEOUT_S`) | Closes connection with no response |
 | Connection trial rollback timeout | `90 s` | `SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S` | NetworkManager rolls back checkpoint autonomously (even if helper died); helper records `outcome: "rolled_back", reason: "timeout"` |
-| Helper activation watch & poll interval | `0.5 s` | Internal (`_POLL_INTERVAL_S`) | Subscribes to `Device.StateChanged` before `ActivateConnection` (so transient `FAILED` (120) → `DISCONNECTED` (30) transitions are never missed) and polls monotonically until activated with IPv4, failed, or timeout |
+| Helper activation watch & poll interval | `0.5 s` | Internal (`_POLL_INTERVAL_S`) | Subscribes to `Device.StateChanged` before `ActivateConnection` (so transient `FAILED` (120) → `DISCONNECTED` (30) transitions are never missed) and polls monotonically until `Device.State == 100` (`ACTIVATED`), `ActiveConnection.State == 2` (`ACTIVATED`), matching UUID, and valid IPv4, or failed, or timeout |
 | Station API client timeout (normal ops) | `10.0 s` | `NetworkHelper(timeout_s=...)` | Client raises `503 network_unavailable` |
 | Station API client timeout (`scan`) | `20.0 s` | `NetworkHelper(scan_timeout_s=...)` | Client raises `503 network_unavailable` |
 
+*   **Trial failure reason mapping (libnm `NMDeviceStateReason`):** `7` (`NO_SECRETS`) and `8` (`SUPPLICANT_DISCONNECT`) map to `wrong_password`; `53` (`SSID_NOT_FOUND`) maps to `not_in_reach`; `5` (`IP_CONFIG_UNAVAILABLE`), `15` (`DHCP_START_FAILED`), `16` (`DHCP_ERROR`), and `17` (`DHCP_FAILED`) map to `no_address`; expiry or any other reason maps to `timeout`. [rule: `trial.outcomes`]
+
 ## 7. Secret Hygiene — Passwords (AS-IS)
 
-A Wi-Fi password exists in plain text **only**:
+A Wi-Fi password exists in plain text **only** in the single request line on the Unix socket (`add_network`, `update_network`) and in the D-Bus `a{sa{sv}}` dictionary passed to NetworkManager's `Settings.AddConnection` or `Settings.Connection.Update` (`802-11-wireless-security.psk` with `psk-flags = 0`).
 
-1.  In the single request line on the Unix socket (`add_network`, `update_network`).
-2.  In the D-Bus `a{sa{sv}}` dictionary passed to NetworkManager's `Settings.AddConnection` or `Settings.Connection.Update` (`802-11-wireless-security.psk` with `psk-flags = 0`).
-
-A password **MUST NEVER** appear in:
-
-*   any socket response (profiles report `has_password: true`),
-*   any validation or runtime error message, `detail`, or `errors` entry (nor its actual length),
-*   helper or Station API stdout/stderr logs,
-*   `last_trial.json` or `wifi-country`,
-*   any process argument list (`/proc/<pid>/cmdline`).
+*   **Never echoed or logged:** A password MUST NEVER appear in any socket response (profiles report `has_password: true`), any validation or runtime error message / `detail` / `errors` entry (nor its actual length), helper or Station API stdout/stderr logs, `last_trial.json` or `wifi-country`, or any process argument list (`/proc/<pid>/cmdline`). [rule: `secrets.never_in_answer_or_log`, `ops.add_network`]
 
 ## 8. Socket Ownership, Mode & Peer Authentication (AS-IS)
 
-*   **Default path:** `/run/silvasonic-network-helper/network-helper.sock`.
-*   **Mode:** Bound under a process `umask` matching `SILVASONIC_NETWORK_HELPER_SOCKET_MODE` (default `0660`), restoring the previous `umask` immediately; the helper never calls `chmod` on the socket or parent directory.
-*   **Group:** When `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP` is set (group name or numeric GID), the helper resolves it before binding and calls `chown(path, -1, gid, follow_symlinks=False)` (`lchown`) after bind and before `listen()` / `READY=1`.
-*   **Parent directory hardening:**
-    *   Running as `root` (`euid == 0`): the immediate parent must already exist as a real directory (not a symlink), owned by `uid 0`, and not group- or world-writable (`mode & 0o022 == 0`). Missing, symlink, non-root, or group/world-writable parents abort startup with exit `1` without creating or modifying anything.
-    *   Running unprivileged: an existing parent must be a real directory owned by `euid`; a missing parent is created only beneath an existing real directory owned by `euid`.
-    *   An existing file at the socket path is unlinked only if `S_ISSOCK`; any regular file, directory, or symlink aborts startup with exit `1` untouched.
-*   **Peer authentication (`SO_PEERCRED`):**
-    *   Reads kernel `(pid, uid, gid)` from `SO_PEERCRED` on every accepted connection.
-    *   If `ALLOWED_USERS`, `ALLOWED_UIDS`, and `ALLOWED_GIDS` are all unset/blank, only the helper's own UID (`os.getuid()`) is permitted.
-    *   `ALLOWED_USERS` usernames are resolved via `pwd.getpwnam` at startup and unioned into the allowed UID set; any unknown username aborts startup with exit `1` before binding the socket.
-    *   When both UID and GID allowlists are configured, a peer must satisfy **both** (Linux `SO_PEERCRED` reports primary GID only, not supplementary groups).
-    *   Comma-only strings in `ALLOWED_UIDS` / `ALLOWED_GIDS` (e.g. `" , "`) produce an empty allowlist (fail-closed, rejecting all peers).
+*   **Default path & mode:** Default path `/run/silvasonic-network-helper/network-helper.sock`; bound under a process `umask` matching `SILVASONIC_NETWORK_HELPER_SOCKET_MODE` (default `0660`), restoring the previous `umask` immediately; the helper never calls `chmod` on the socket or parent directory. [rule: `operator.readiness_and_mode`]
+*   **Group ownership:** When `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP` is set (group name or numeric GID), the helper resolves it before binding and calls `chown(path, -1, gid, follow_symlinks=False)` (`lchown`) after bind and before `listen()` / `READY=1`. Unknown group names abort startup with exit `1`. [rule: `operator.socket_group`, `operator.exit_codes`]
+*   **Parent directory & socket-path hardening:** Running as `root` (`euid == 0`), the immediate parent must already exist as a real directory (not a symlink), owned by `uid 0`, and not group- or world-writable (`mode & 0o022 == 0`); running unprivileged, an existing parent must be a real directory (not a symlink) owned by `euid`, and a missing parent is created only beneath an existing real directory owned by `euid`. An existing file at the socket path is unlinked only if `S_ISSOCK`; any regular file, directory, or symlink aborts startup with exit `1` untouched. [rule: `operator.socket_hardening`]
+*   **Peer authentication (`SO_PEERCRED`):** Reads kernel `(pid, uid, gid)` on every accepted connection. If `ALLOWED_USERS`, `ALLOWED_UIDS`, and `ALLOWED_GIDS` are all unset/blank, only the helper's own UID is permitted; `ALLOWED_USERS` usernames resolve via `pwd.getpwnam` at startup and union with `ALLOWED_UIDS` (unknown usernames exit `1`); when both UID and GID allowlists are configured, a peer must satisfy **both** (primary GID only); comma-only strings (`" , "`) produce an empty allowlist (fail-closed). [rule: `order.peer_first`, `peer.uid_and_gid_both_required`, `peer.comma_only_fail_closed`, `peer.users_and_uids_union`, `operator.exit_codes`]
 
 ## 9. Environment Variables, Readiness & Exit Codes (AS-IS)
 
 | Variable | Default | Semantics |
 | --- | --- | --- |
 | `SILVASONIC_NETWORK_HELPER_SOCKET` | `/run/silvasonic-network-helper/network-helper.sock` | Unix domain socket path |
-| `SILVASONIC_NETWORK_HELPER_SOCKET_MODE` | `0660` | Octal permission mode applied via `umask` at `bind()` |
+| `SILVASONIC_NETWORK_HELPER_SOCKET_MODE` | `0660` | Octal permission mode (`0000`–`0777`) applied via `umask` at `bind()` |
 | `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP` | Unset | Group name or numeric GID for `lchown` before `listen()` |
 | `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS` | Unset | Comma-separated usernames resolved via `pwd.getpwnam` and unioned with `ALLOWED_UIDS` |
-| `SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS` | Unset | Comma-separated numeric UIDs permitted by `SO_PEERCRED` |
-| `SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS` | Unset | Comma-separated primary GIDs permitted by `SO_PEERCRED` |
+| `SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS` | Unset | Comma-separated non-negative numeric UIDs permitted by `SO_PEERCRED` |
+| `SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS` | Unset | Comma-separated non-negative numeric primary GIDs permitted by `SO_PEERCRED` |
 | `SILVASONIC_NETWORK_HELPER_STATE_DIR` | `<SILVASONIC_DATA_ROOT>/network-helper` or `/var/lib/silvasonic/network-helper` | Writable directory for `last_trial.json` (default) and `wifi-country` |
 | `SILVASONIC_NETWORK_HELPER_STATE_PATH` | `<STATE_DIR>/last_trial.json` | Explicit file path for persisted `WifiTrial` state |
-| `SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S` | `90` | Integer seconds for NetworkManager checkpoint rollback timeout |
+| `SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S` | `90` | Positive integer (`>= 1`) seconds for NetworkManager checkpoint rollback timeout |
 | `SILVASONIC_DEVELOPMENT_MODE` | `True` | Set `false` in production units for pure structured JSON lines on stdout (`service: "network-helper"`) |
 | `NOTIFY_SOCKET` | Unset | systemd `sd_notify` datagram socket path (no-op when unset/blank) |
 | `DBUS_SYSTEM_BUS_ADDRESS` | System bus default | Standard D-Bus address read by the system D-Bus client (used by tests for private bus isolation) |
 
-*   **Readiness signal (`sd_notify`):** Emits `READY=1` to `NOTIFY_SOCKET` strictly **after** socket bind, `lchown`, and `listen()` succeed. Emits `STOPPING=1` on `SIGTERM`/`SIGINT` strictly **before** closing and unlinking the socket.
-*   **Exit codes:**
-    *   `0`: Clean shutdown after `SIGTERM` or `SIGINT` (socket unlinked, in-flight handlers and trial monitor cancelled cleanly).
-    *   `1`: Configuration or socket setup failure (unknown allowed user, unknown socket group, hardened parent failure, non-socket at socket path). Emits a structured error log event and exits without binding the socket or sending `READY=1`.
+*   **Readiness signal (`sd_notify`) & signals:** Emits `READY=1` to `NOTIFY_SOCKET` strictly **after** socket bind, `lchown`, and `listen()` succeed. Emits `STOPPING=1` on `SIGTERM` or `SIGINT` strictly **before** closing and unlinking the socket, then exits `0`. [rule: `operator.readiness_and_mode`, `operator.signals`]
+*   **Configuration & startup exit codes:** Exit `0` on clean `SIGTERM`/`SIGINT` shutdown; exit `1` with a structured JSON error log event (`network_helper.invalid_config`, `network_helper.unknown_allowed_user`, or `network_helper.socket_setup_failed`) and empty stderr (no traceback) on any invalid configuration (non-octal/out-of-range `SOCKET_MODE`, non-integer/negative `ALLOWED_UIDS`/`ALLOWED_GIDS`, non-integer or `< 1` `TRIAL_TIMEOUT_S`, unknown `ALLOWED_USERS`, unknown `SOCKET_GROUP`, hardened parent failure, or non-socket at socket path), without binding the socket or sending `READY=1`. [rule: `operator.exit_codes`, `operator.invalid_config`, `operator.socket_hardening`]
 
 ## 10. On-Disk State Files (AS-IS)
 
 ### 10.1 `last_trial.json`
 
-*   **Schema:** `#/$defs/WifiTrial` in `contracts/network-helper/schema.json` (contains `network_id`, `replaces_network_id`, `ssid`, `outcome`, `reason`, `started_at`, `finished_at` — never any password).
-*   **Atomic write & permissions:** Written to `<state_path>.tmp` opened with mode `0600`, flushed and `fsync`ed, then atomically renamed over `<state_path>` via `os.replace()`. State persistence is best-effort: if the state directory is unwritable (e.g. read-only filesystem), the helper logs `network_helper.state_save_failed` without aborting the request or skipping trial monitoring.
-*   **Lifecycle:** Written when a trial starts (`outcome: "running"`, `finished_at: null`) and updated when it finishes (`outcome: "connected"` or `"rolled_back"`).
-*   **Crash / kill recovery:** On startup, if `last_trial.json` exists with `outcome == "running"`, the helper inspects NetworkManager's `Checkpoints` property before announcing `READY=1`:
-    *   If NetworkManager still holds an active checkpoint (quick daemon restart while the trial is in flight), the helper keeps `outcome: "running"` so the write lock stays active (preventing newly added profiles from being silently deleted by `DELETE_NEW_CONNECTIONS`), and monitors the checkpoint in the background until it commits (`connected`) or rolls back (`rolled_back` / `timeout`).
-    *   If NetworkManager reports no active checkpoints, the helper resolves immediately (`connected` if the target profile is active, else `rolled_back` with `reason: "timeout"` and `finished_at: <current UTC timestamp>`) and persists atomically.
-    *   If NetworkManager is unreachable on startup, the helper keeps `outcome: "running"` only while `started_at + trial_timeout_s` is still in the future, and resolves to `rolled_back` / `timeout` immediately if the timeout window has already passed.
-    *   If `last_trial.json` is missing, unreadable, or corrupt JSON, `status` reports `last_trial: null` and logs `network_helper.state_load_failed`.
+*   **Schema, location, atomic write & permissions:** Validated by `#/$defs/WifiTrial` in `contracts/network-helper/schema.json` (never contains a password). Stored at `SILVASONIC_NETWORK_HELPER_STATE_PATH` (default `<STATE_DIR>/last_trial.json`) via `<state_path>.tmp` opened with mode `0600`, flushed and `fsync`ed, then atomically renamed via `os.replace()`. State persistence is best-effort: if the state directory is unwritable (e.g. read-only filesystem), the helper logs `network_helper.state_save_failed` without aborting the request or skipping trial monitoring. [rule: `operator.state_path`, `operator.unwritable_state_dir`, `operator.last_trial_recovery`]
+*   **Lifecycle & crash / kill recovery:** Written on trial start (`outcome: "running"`, `finished_at: null`) and updated on completion (`connected` or `rolled_back`). On startup, if `last_trial.json` exists with `outcome == "running"`, the helper inspects NetworkManager's `Checkpoints` property (filtering strictly to checkpoints whose `org.freedesktop.NetworkManager.Checkpoint.Devices` includes the Wi-Fi device — foreign checkpoints on other devices are ignored and never destroyed) before announcing `READY=1`. A trial counts as `connected` **only** under the same full activation condition as a normal trial (`Device.State == 100 ACTIVATED`, `ActiveConnection.State == 2 ACTIVATED`, matching UUID, and valid IPv4 — never while still `ACTIVATING` `State == 1`). While a Wi-Fi checkpoint is live and activation has not completed, the helper keeps `outcome: "running"` (preserving the write lock and any old profile) and monitors until commit (`connected`) or rollback (`rolled_back / timeout`); if no Wi-Fi checkpoint exists (or NM is unreachable past `started_at + trial_timeout_s`), it resolves immediately and persists atomically. Missing, unreadable, or corrupt JSON reports `last_trial: null` and logs `network_helper.state_load_failed`. [rule: `operator.last_trial_recovery`, `operator.live_checkpoint_recovery`, `operator.corrupt_last_trial`]
 
 ### 10.2 `wifi-country`
 
-*   **AS-IS:** Stored at `<STATE_DIR>/wifi-country` as `<CC>\n` (uppercase ISO 3166-1 alpha-2) via atomic `.tmp` rename. Missing, empty, invalid, or `"00"` reads as `null`.
-*   **TO-BE (ADR-0048 §2.1):** The regulatory country belongs in the operating system's regulatory setting rather than an isolated helper file; `wifi-country` is the interim AS-IS store until the station regulatory-domain wiring is completed (tracked in `docs/development/milestones/milestone_0_11_0.md`).
+*   **AS-IS storage:** Stored at `<STATE_DIR>/wifi-country` as `<CC>\n` (uppercase ISO 3166-1 alpha-2) via atomic `.tmp` rename. Missing, empty, invalid, or `"00"` reads as `null`. [rule: `operator.wifi_country`]
+
+> **TO-BE (ADR-0048 §2.1):** The regulatory country belongs in the operating system's regulatory setting rather than an isolated helper file; `wifi-country` is the interim AS-IS store until the station regulatory-domain wiring is completed (tracked in `docs/development/milestones/milestone_0_11_0.md`).
 
 ## 11. Compatibility (B-2)
 
@@ -193,7 +153,7 @@ Within major version `1`:
 
 ## 12. Rule Coverage Index (`wire_vectors.json`)
 
-Every observable rule above is backed by language-neutral cases in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json):
+Every normative rule bullet in §2–§10 above is backed by language-neutral cases in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json):
 
 | Rule ID | Section |
 | --- | --- |
@@ -206,6 +166,7 @@ Every observable rule above is backed by language-neutral cases in [`wire_vector
 | `framing.read_timeout` | §3 / §6 Per-connection read timeout closes with 0 bytes |
 | `peer.uid_and_gid_both_required` | §8 Both UID and primary GID must match when both configured |
 | `peer.comma_only_fail_closed` | §8 Comma-only allowlist fails closed |
+| `peer.users_and_uids_union` | §8 `ALLOWED_USERS` and `ALLOWED_UIDS` unioned |
 | `order.peer_first` | §3 Peer identity checked before framing/JSON |
 | `order.json_before_version` | §3 Valid JSON object + canonical UUID `id` checked before `v` |
 | `order.id_canonical_lowercase` | §3 Uppercase UUID `id` accepted and echoed lowercase |
@@ -221,11 +182,16 @@ Every observable rule above is backed by language-neutral cases in [`wire_vector
 | `secrets.never_in_answer_or_log` | §7 Passwords never appear in answers, errors, or logs |
 | `ops.update_wifi` | §3 / §4 `update_wifi` success |
 | `ops.scan` | §3 / §4 `scan` success |
+| `ops.scan_normalization` | §5 `scan` deduplication, hidden omission, invalid UTF-8 replacement |
 | `ops.list_networks` | §3 / §4 `list_networks` success |
+| `ops.list_ordering` | §5 `list_networks` ordering by priority desc then timestamp desc |
 | `ops.add_network` | §3 / §4 `add_network` success |
 | `ops.update_network` | §3 / §4 `update_network` success |
 | `ops.remove_network` | §3 / §4 `remove_network` success |
 | `ops.connect` | §3 / §4 `connect` success |
+| `ops.reads_during_trial` | §3 Read ops succeed while a trial is running |
+| `ops.confirm_last_uplink` | §3 `confirm: true` lifts `last_uplink` refusal |
+| `trial.outcomes` | §6 Trial completion (`connected`) and failure reasons (`timeout`, `wrong_password`, `not_in_reach`, `no_address`) |
 | `error.field_mapping` | §4.2 Every per-field validation code |
 | `error.last_uplink` | §4.1 `last_uplink` refusal on `update_wifi` and `remove_network` |
 | `error.trial_running` | §4.1 `trial_running` refusal during active trial |
@@ -233,8 +199,156 @@ Every observable rule above is backed by language-neutral cases in [`wire_vector
 | `error.networkmanager_unavailable` | §4.1 `networkmanager_unavailable` when NM is absent |
 | `error.internal` | §4.1 `internal` when scan fails |
 | `operator.exit_codes` | §9 Exit code `1` on unknown user / unknown socket group |
-| `operator.socket_hardening` | §8 Non-socket file or symlink at socket path left intact, exit `1` |
+| `operator.invalid_config` | §9 Invalid numeric config logs structured JSON error and exits `1` |
+| `operator.socket_hardening` | §8 Non-socket file, symlink, or symlink parent exits `1` untouched |
+| `operator.socket_group` | §8 `SOCKET_GROUP` sets socket group via `lchown` |
 | `operator.readiness_and_mode` | §8 / §9 `READY=1`, `0660`, `STOPPING=1`, exit `0`, unlink |
+| `operator.signals` | §9 `SIGINT` emits `STOPPING=1`, unlinks socket, exits `0` |
+| `operator.state_path` | §10.1 `STATE_PATH` override persists trial file (`0600`) |
+| `operator.unwritable_state_dir` | §10.1 Read-only state dir logs warning without wedging trials |
 | `operator.last_trial_recovery` | §10.1 Orphaned `running` trial recovered atomically (`0600`) |
+| `operator.live_checkpoint_recovery` | §10.1 Restart during live checkpoint stays `running`, then commits/rolls back |
 | `operator.corrupt_last_trial` | §10.1 Corrupt `last_trial.json` reports `last_trial: null` |
 | `operator.wifi_country` | §10.2 `00` reads as `null`; `update_wifi(country)` persists `<CC>\n` |
+
+## 13. Case File Vocabulary (`wire_vectors.json`)
+
+Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json) is defined below so any language's test runner (Python or Rust) can execute the file without reading Python source code.
+
+### 13.1 Top-Level Keys
+
+| Key | Meaning |
+| --- | --- |
+| `description` | Human-readable file description |
+| `protocol_version` | Wire protocol major version (`1`) |
+| `max_message_bytes` | Wire frame ceiling in bytes (`65536`, LF included) |
+| `helper_cases` | Array of request/response cases executed against the live helper process |
+| `operator_cases` | Array of startup, signal, hardening, recovery, and state-file cases executed against the live helper process |
+| `client_cases` | Array of response-decoding and error-mapping cases executed against the Station API client |
+
+### 13.2 `helper_cases` Keys
+
+| Key | Meaning |
+| --- | --- |
+| `helper_cases.name` | Unique case identifier |
+| `helper_cases.rule` | Rule ID from §12 |
+| `helper_cases.env` | Optional map of extra helper environment variables for this case |
+| `helper_cases.peer` | Optional `SO_PEERCRED` test mode: `"unauthorized"` (disallowed UID), `"uid_ok_gid_wrong"` (allowed UID + disallowed GID), `"comma_only_allowlist"` (`ALLOWED_UIDS=" , "`), `"users_and_uids_union"` (current user in `ALLOWED_USERS` + foreign UID in `ALLOWED_UIDS`) |
+| `helper_cases.given` | Optional initial stand-in state (keys below) |
+| `helper_cases.request_text` | UTF-8 request bytes sent verbatim on the Unix socket |
+| `helper_cases.request_hex` | Raw hex-encoded request bytes sent verbatim on the Unix socket |
+| `helper_cases.request_padded_json` | Object `{payload, total_bytes}` padded with trailing ASCII spaces + `\n` to exact `total_bytes` |
+| `request_padded_json.payload` | JSON object serialized compactly before padding |
+| `request_padded_json.total_bytes` | Exact total byte length including trailing `\n` |
+| `helper_cases.request_mode` | Optional socket send mode: `"half_line_timeout"` sends bytes without closing write half and waits for server read-timeout EOF |
+| `helper_cases.expect` | `"response"` (single JSON line + `\n`) or `"close_no_response"` (0 bytes + EOF) |
+| `helper_cases.response_exact_golden` | Stem of golden file in `contracts/network-helper/messages/` the reply must equal verbatim |
+| `helper_cases.response_shape` | Expected envelope fields (`v`, `id`, `ok`, optional `error`) |
+| `response_shape.v` | Expected protocol version (`1`) |
+| `response_shape.id` | Expected echoed canonical UUID string or `null` |
+| `response_shape.ok` | Expected boolean `ok` flag |
+| `response_shape.error` | Expected error object (`code`, optional `errors`) |
+| `response_shape.error.code` | Expected wire `error.code` string |
+| `response_shape.error.errors` | Expected exact list of `{field, code}` objects |
+| `helper_cases.result_equals` | Expected exact `result` JSON object |
+| `helper_cases.result_fields` | Expected subset of key/value pairs inside `result` |
+| `helper_cases.forbidden_substrings` | Strings that must not appear in reply bytes, helper stdout, or helper stderr |
+| `helper_cases.expect_eof_after_first_line` | When `true`, verify a second request line on the same connection had no side effect |
+| `helper_cases.expect_trial_final` | After an `ok: true` trial start, poll `status` until finished and assert `{outcome, reason}` |
+| `expect_trial_final.outcome` | Expected final `WifiTrial.outcome` (`"connected"` or `"rolled_back"`) |
+| `expect_trial_final.reason` | Expected final `WifiTrial.reason` (`null`, `"timeout"`, `"wrong_password"`, `"not_in_reach"`, `"no_address"`) |
+
+### 13.3 `given` Stand-In State Keys
+
+| Key | Meaning |
+| --- | --- |
+| `given.nm_running` | Boolean (default `true`); `false` stops the NetworkManager stand-in before the request |
+| `given.ethernet_up` | Boolean (default `false`); whether Ethernet carries an active default uplink |
+| `given.fail_scan` | Boolean (default `false`); `true` makes `RequestScan` return a D-Bus error |
+| `given.trial_running` | Boolean (default `false`); `true` starts a hanging trial on `profiles[0]` before sending the case's request |
+| `given.profiles` | Array of pre-seeded NetworkManager connection profiles |
+| `given.profiles[].uuid` | Profile UUID string |
+| `given.profiles[].type` | NM connection type (default `"802-11-wireless"`, e.g. `"802-3-ethernet"`) |
+| `given.profiles[].ssid` | Wi-Fi SSID string |
+| `given.profiles[].password` | Optional PSK string or `null` for open profile |
+| `given.profiles[].priority` | Integer `autoconnect-priority` (default `0`) |
+| `given.profiles[].timestamp` | Integer `connection.timestamp` (default `0`) |
+| `given.profiles[].active` | Boolean (default `false`); whether this Wi-Fi profile starts active |
+| `given.access_points` | Array of visible 802.11 access points on the Wi-Fi device |
+| `given.access_points[].ssid` | UTF-8 SSID string |
+| `given.access_points[].ssid_hex` | Raw hex-encoded SSID bytes (overrides `ssid`, used for hidden `""` or invalid UTF-8) |
+| `given.access_points[].strength` | Signal percentage (`0`–`100`) |
+| `given.access_points[].frequency` | Channel frequency in MHz (default `5180`) |
+| `given.access_points[].security` | `"open"`, `"personal"`, or `"enterprise"` |
+| `given.next_activation` | Scripted outcome for the next `ActivateConnection` call |
+| `given.next_activation.succeed` | Boolean (default `true`); whether activation reaches `ACTIVATED` (100) with IPv4 |
+| `given.next_activation.delay_s` | Seconds before activation completes/fails (default `0.05`) |
+| `given.next_activation.fail_reason` | libnm `NMDeviceStateReason` integer emitted on `StateChanged(120, ...)` |
+| `given.next_activation.hang` | Boolean (default `false`); `true` stays `ACTIVATING` (`State=1`, `PREPARE`) until checkpoint rollback |
+
+### 13.4 `operator_cases` Keys
+
+| Key | Meaning |
+| --- | --- |
+| `operator_cases.name` | Unique case identifier |
+| `operator_cases.rule` | Rule ID from §12 |
+| `operator_cases.env` | Optional map of extra helper environment variables |
+| `operator_cases.precreate_regular_file_at_socket` | Write a regular file with this text at the socket path before start |
+| `operator_cases.precreate_symlink_at_socket` | Create a symlink at the socket path pointing to a target file with this text |
+| `operator_cases.precreate_parent_symlink` | Place the socket path beneath a symlinked parent directory |
+| `operator_cases.use_current_gid_as_socket_group` | Set `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP` to the test process's current GID |
+| `operator_cases.custom_state_path_name` | Set `SILVASONIC_NETWORK_HELPER_STATE_PATH` to `<state_dir>/<name>` and run a quick trial |
+| `operator_cases.readonly_state_dir` | `chmod 0555` on `state_dir` before start and run a hanging trial |
+| `operator_cases.recovery_scenario` | Live-checkpoint crash-recovery scenario: `"rollback"` (hangs until NM rollback) or `"connected"` (activates after helper restart) |
+| `operator_cases.seed_last_trial` | JSON object written to `last_trial.json` before start |
+| `operator_cases.seed_corrupt_last_trial` | Raw corrupt text written to `last_trial.json` before start |
+| `operator_cases.seed_wifi_country` | Raw text written to `<state_dir>/wifi-country` before start |
+| `operator_cases.stop_signal` | Shutdown signal sent to helper (`"SIGTERM"` default or `"SIGINT"`) |
+| `operator_cases.expected_exit_code` | Expected process exit code (`0` or `1`) |
+| `operator_cases.expect_socket_created` | When `false`, assert no socket file was created |
+| `operator_cases.expect_socket_gid_matches_current` | Assert socket `st_gid` equals test process's current GID |
+| `operator_cases.expect_socket_unlinked_on_exit` | Assert socket path is removed on clean exit |
+| `operator_cases.expect_regular_file_intact` | Assert pre-existing regular file at socket path was untouched |
+| `operator_cases.expect_symlink_target_intact` | Assert pre-existing symlink and its target file were untouched |
+| `operator_cases.expect_notify_datagrams` | Expected exact list of `NOTIFY_SOCKET` datagram strings on failed start |
+| `operator_cases.expected_ready_datagram` | Expected first `NOTIFY_SOCKET` datagram (`"READY=1"`) |
+| `operator_cases.expected_stopping_datagram` | Expected `NOTIFY_SOCKET` datagram on shutdown (`"STOPPING=1"`) |
+| `operator_cases.expected_socket_mode_octal` | Expected octal permission mode of bound socket (e.g. `"0660"`) |
+| `operator_cases.expected_file_mode_octal` | Expected octal permission mode of `last_trial.json` (e.g. `"0600"`) |
+| `operator_cases.expected_last_trial_null` | Assert `status.result.last_trial` is `null` |
+| `operator_cases.expected_last_trial_outcome` | Expected `last_trial.outcome` |
+| `operator_cases.expected_last_trial_reason` | Expected `last_trial.reason` |
+| `operator_cases.expected_last_trial_finished_non_null` | Assert `last_trial.finished_at` is non-null |
+| `operator_cases.expected_initial_country` | Expected initial `status.result.wifi.country` |
+| `operator_cases.set_country` | Country code sent via `update_wifi` |
+| `operator_cases.expected_persisted_country_file` | Expected contents of `<state_dir>/wifi-country` after `update_wifi` |
+| `operator_cases.expected_updated_country` | Expected `wifi.country` after `update_wifi` |
+| `operator_cases.expect_json_error_event` | Expected `event` name of a `level: "error"` JSON log line on stdout |
+| `operator_cases.expect_json_log_event` | Expected `event` name of a JSON log line on stdout |
+| `operator_cases.expect_stderr_empty` | When `true`, assert helper wrote 0 bytes to stderr (no traceback) |
+
+### 13.5 `client_cases` Keys
+
+| Key | Meaning |
+| --- | --- |
+| `client_cases.name` | Unique case identifier |
+| `client_cases.op` | Helper operation invoked on the Station API client |
+| `client_cases.args` | Optional operation arguments (supports `network_id_repeat_char` + `network_id_length` for oversized request tests) |
+| `client_cases.golden_response` | Stem of golden message file used as the mock server's reply |
+| `client_cases.refusal` | Synthetic wire error object `{code, errors?}` sent by the mock server |
+| `refusal.code` | Synthetic wire `error.code` string |
+| `refusal.errors` | Optional synthetic list of `{field, code}` field errors |
+| `client_cases.response_extra_top` | Extra unknown top-level keys merged into the mock server reply (B-2 check) |
+| `client_cases.response_extra_nested_wifi` | Extra unknown keys merged into `result.wifi` in the mock server reply (B-2 check) |
+| `client_cases.response_overrides` | Envelope field overrides merged into the mock server reply (e.g. `v: 2`, wrong `id`) |
+| `client_cases.pad_response_to_bytes` | Pad the mock server JSON reply with spaces + `\n` to exact byte length |
+| `client_cases.raw_response_mode` | Special mock server mode (`"hang_up"` closes with 0 bytes) |
+| `client_cases.raw_response_hex` | Raw hex-encoded bytes written by the mock server |
+| `client_cases.raw_response_text` | Raw UTF-8 text written by the mock server |
+| `client_cases.expect` | `"ok"` (client succeeds) or `"api_error"` (client raises `ApiError`) |
+| `client_cases.status` | Expected HTTP status code on `ApiError` |
+| `client_cases.code` | Expected Station API problem code on `ApiError` |
+| `client_cases.expected_field_errors` | Expected list of `{pointer, code}` field errors on `ApiError` |
+| `expected_field_errors[].pointer` | Expected bare param name (`network_id`, `confirm`) or RFC 6901 JSON Pointer |
+| `expected_field_errors[].code` | Expected normalized field error code |
+| `client_cases.expect_no_socket_exchange` | When `true`, assert client rejected the request before connecting to the socket |
