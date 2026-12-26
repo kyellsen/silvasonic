@@ -1634,3 +1634,136 @@ class TestReview3FindingM1EnrolRefusesOldCardWithoutFleetEnv:
 
         card_a_path.unlink(missing_ok=True)
         card_b_path.unlink(missing_ok=True)
+
+
+class TestReview3FindingL1ReplacePostReadbackFailure:
+    """L1 (review 3, probes s1/s2): post-readback failure in replace never revokes the new token."""
+
+    def test_l1_replace_ledger_error_after_readback_keeps_new_token_live(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """L1 (probe s1): LedgerError at record_replaced leaves the finished medium's token live."""
+        from _provision import ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _old_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Ledger Fail",),
+            station_name="Ledger Fail",
+            serial="OLD-S1-1",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        old_token_id = w_res.token_id
+        assert old_token_id is not None
+
+        new_path = _make_sparse_disk(tmp_path / "new_s1.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-S1-2")
+
+        def _fail_record(*_a: Any, **_k: Any) -> Any:
+            raise ledger.LedgerError("disk full appending replaced event")
+
+        monkeypatch.setattr(ledger, "record_replaced", _fail_record)
+        with pytest.raises(ledger.LedgerError, match="disk full"):
+            writer.replace_station(
+                batch,
+                station_name="Ledger Fail",
+                device=new_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=base_tr,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(new_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # Old token was revoked; the finished replacement medium's NEW token MUST STILL BE LIVE!
+        live = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(live) == 1, f"new token on finished medium was revoked: {live}"
+        assert live[0]["id"] != old_token_id
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
+
+    def test_l1_replace_ctrl_c_during_revocation_keeps_new_token_and_records_unrevoked(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """L1 (probe s2): Ctrl-C during old-token revocation keeps new token and records pending."""
+        from _provision import ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _old_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Revoke CtrlC",),
+            station_name="Revoke CtrlC",
+            serial="OLD-S2-1",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        old_token_id = w_res.token_id
+        assert old_token_id is not None
+
+        def _ctrl_c_on_delete(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+            timeout_s: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if method == "DELETE" and f"/station-tokens/{old_token_id}" in url:
+                raise KeyboardInterrupt("operator Ctrl-C while revoking old token")
+            return base_tr(method, url, headers, body, timeout_s)
+
+        new_path = _make_sparse_disk(tmp_path / "new_s2.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-S2-2")
+        with pytest.raises(KeyboardInterrupt):
+            writer.replace_station(
+                batch,
+                station_name="Revoke CtrlC",
+                device=new_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_ctrl_c_on_delete,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(new_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # New token on the finished replacement medium MUST remain live (not revoked!).
+        live = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        live_ids = {t["id"] for t in live}
+        assert len(live_ids) == 2
+        assert old_token_id in live_ids
+
+        # Ledger MUST record `replaced` with `old_token_id` in `unrevoked_token_ids` so `enrol`
+        # settles it cleanly on the new card!
+        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert evs[-1].event == "replaced"
+        assert old_token_id in evs[-1].unrevoked_token_ids
+
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Revoke CtrlC",
+            device=new_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [new_disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(new_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        toks_final = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks_final] == [enrol_res.token_id]
+        assert enrol_res.token_id != old_token_id
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
