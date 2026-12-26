@@ -1,0 +1,1384 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://silvasonic.de/contracts/network-helper/v1.schema.json",
+  "x-contract-name": "network-helper",
+  "x-contract-version": "1.0.0",
+  "x-source-model": "silvasonic.core.schemas.network.NetworkHelperContract",
+  "x-spec-doc": "docs/arch/contracts/network_helper.md",
+  "$defs": {
+    "AddNetworkArgs": {
+      "additionalProperties": false,
+      "description": "``add_network``: the fields of :class:`KnownWifiNetworkCreate`.",
+      "properties": {
+        "ssid": {
+          "examples": [
+            "example-network"
+          ],
+          "maxLength": 32,
+          "minLength": 1,
+          "title": "Ssid",
+          "type": "string"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "hidden": {
+          "default": false,
+          "title": "Hidden",
+          "type": "boolean"
+        },
+        "priority": {
+          "default": 0,
+          "maximum": 999,
+          "minimum": -999,
+          "title": "Priority",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ssid"
+      ],
+      "title": "AddNetworkArgs",
+      "type": "object"
+    },
+    "AddNetworkRequest": {
+      "additionalProperties": false,
+      "description": "``add_network`` → :class:`KnownWifiNetwork`.",
+      "properties": {
+        "v": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 1,
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "op": {
+          "const": "add_network",
+          "default": "add_network",
+          "title": "Op",
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/AddNetworkArgs"
+        }
+      },
+      "required": [
+        "id",
+        "args"
+      ],
+      "title": "AddNetworkRequest",
+      "type": "object"
+    },
+    "AddNetworkResponse": {
+      "description": "Successful wire response for ``add_network``.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "ok": {
+          "const": true,
+          "default": true,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "result": {
+          "$ref": "#/$defs/KnownWifiNetwork"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "result"
+      ],
+      "title": "AddNetworkResponse",
+      "type": "object"
+    },
+    "ConnectArgs": {
+      "additionalProperties": false,
+      "description": "``connect``: the profile to try.",
+      "properties": {
+        "network_id": {
+          "title": "Network Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "network_id"
+      ],
+      "title": "ConnectArgs",
+      "type": "object"
+    },
+    "ConnectRequest": {
+      "additionalProperties": false,
+      "description": "``connect`` → :class:`WifiTrial` with ``outcome: running``.",
+      "properties": {
+        "v": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 1,
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "op": {
+          "const": "connect",
+          "default": "connect",
+          "title": "Op",
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/ConnectArgs"
+        }
+      },
+      "required": [
+        "id",
+        "args"
+      ],
+      "title": "ConnectRequest",
+      "type": "object"
+    },
+    "ConnectResponse": {
+      "description": "Successful wire response for ``connect``.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "ok": {
+          "const": true,
+          "default": true,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "result": {
+          "$ref": "#/$defs/WifiTrial"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "result"
+      ],
+      "title": "ConnectResponse",
+      "type": "object"
+    },
+    "ErrorResponse": {
+      "description": "Error wire response for any operation or an unreadable request.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Id"
+        },
+        "ok": {
+          "const": false,
+          "default": false,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "error": {
+          "$ref": "#/$defs/HelperError"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "error"
+      ],
+      "title": "ErrorResponse",
+      "type": "object"
+    },
+    "HelperError": {
+      "description": "Why the helper refused a request.",
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Detail"
+        },
+        "errors": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/HelperFieldError"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Errors"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "title": "HelperError",
+      "type": "object"
+    },
+    "HelperFieldError": {
+      "description": "One invalid argument: its name and why, never its value.",
+      "properties": {
+        "field": {
+          "title": "Field",
+          "type": "string"
+        },
+        "code": {
+          "title": "Code",
+          "type": "string"
+        }
+      },
+      "required": [
+        "field",
+        "code"
+      ],
+      "title": "HelperFieldError",
+      "type": "object"
+    },
+    "KnownWifiNetwork": {
+      "description": "A Wi-Fi network the station joins when in reach (``KnownWifiNetwork``).",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "ssid": {
+          "title": "Ssid",
+          "type": "string"
+        },
+        "hidden": {
+          "title": "Hidden",
+          "type": "boolean"
+        },
+        "priority": {
+          "maximum": 999,
+          "minimum": -999,
+          "title": "Priority",
+          "type": "integer"
+        },
+        "has_password": {
+          "title": "Has Password",
+          "type": "boolean"
+        },
+        "active": {
+          "title": "Active",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "ssid",
+        "hidden",
+        "priority",
+        "has_password",
+        "active"
+      ],
+      "title": "KnownWifiNetwork",
+      "type": "object"
+    },
+    "ListNetworksRequest": {
+      "additionalProperties": false,
+      "description": "``list_networks`` → :class:`NetworkList`.",
+      "properties": {
+        "v": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 1,
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "op": {
+          "const": "list_networks",
+          "default": "list_networks",
+          "title": "Op",
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/NoArgs"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "ListNetworksRequest",
+      "type": "object"
+    },
+    "ListNetworksResponse": {
+      "description": "Successful wire response for ``list_networks``.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "ok": {
+          "const": true,
+          "default": true,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "result": {
+          "$ref": "#/$defs/NetworkList"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "result"
+      ],
+      "title": "ListNetworksResponse",
+      "type": "object"
+    },
+    "NetworkList": {
+      "description": "The answer to ``list_networks``.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/KnownWifiNetwork"
+          },
+          "title": "Items",
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "title": "NetworkList",
+      "type": "object"
+    },
+    "NetworkStatus": {
+      "description": "The uplink, the radio and the latest trial (``NetworkStatus``).",
+      "properties": {
+        "uplink": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkUplink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "wifi": {
+          "$ref": "#/$defs/WifiRadio"
+        },
+        "last_trial": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WifiTrial"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "uplink",
+        "wifi",
+        "last_trial"
+      ],
+      "title": "NetworkStatus",
+      "type": "object"
+    },
+    "NetworkUpdated": {
+      "description": "The answer to ``update_network``: the changed network, or the trial it started.",
+      "properties": {
+        "network": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnownWifiNetwork"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "trial": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WifiTrial"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "NetworkUpdated",
+      "type": "object"
+    },
+    "NetworkUplink": {
+      "description": "The connection that carries the station's default route (``NetworkUplink``).\n\nOn ``wifi`` the network, its signal and its rate are in :attr:`WifiRadio.link`.",
+      "properties": {
+        "type": {
+          "title": "Type",
+          "type": "string"
+        },
+        "connected_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Connected At"
+        },
+        "ipv4_address": {
+          "anyOf": [
+            {
+              "format": "ipv4",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Ipv4 Address"
+        },
+        "metered": {
+          "title": "Metered",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "connected_at",
+        "ipv4_address",
+        "metered"
+      ],
+      "title": "NetworkUplink",
+      "type": "object"
+    },
+    "NoArgs": {
+      "additionalProperties": false,
+      "description": "``status``, ``scan`` and ``list_networks`` take no arguments.",
+      "properties": {},
+      "title": "NoArgs",
+      "type": "object"
+    },
+    "RemoveNetworkArgs": {
+      "additionalProperties": false,
+      "description": "``remove_network``: the profile and the client's ``confirm``.",
+      "properties": {
+        "network_id": {
+          "title": "Network Id",
+          "type": "string"
+        },
+        "confirm": {
+          "default": false,
+          "title": "Confirm",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "network_id"
+      ],
+      "title": "RemoveNetworkArgs",
+      "type": "object"
+    },
+    "RemoveNetworkRequest": {
+      "additionalProperties": false,
+      "description": "``remove_network`` → :class:`Removed`.",
+      "properties": {
+        "v": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 1,
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "op": {
+          "const": "remove_network",
+          "default": "remove_network",
+          "title": "Op",
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/RemoveNetworkArgs"
+        }
+      },
+      "required": [
+        "id",
+        "args"
+      ],
+      "title": "RemoveNetworkRequest",
+      "type": "object"
+    },
+    "RemoveNetworkResponse": {
+      "description": "Successful wire response for ``remove_network``.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "ok": {
+          "const": true,
+          "default": true,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "result": {
+          "$ref": "#/$defs/Removed"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "result"
+      ],
+      "title": "RemoveNetworkResponse",
+      "type": "object"
+    },
+    "Removed": {
+      "description": "The answer to ``remove_network``: ``{}``.",
+      "properties": {},
+      "title": "Removed",
+      "type": "object"
+    },
+    "ScanRequest": {
+      "additionalProperties": false,
+      "description": "``scan`` → :class:`ScanResult`.",
+      "properties": {
+        "v": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 1,
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "op": {
+          "const": "scan",
+          "default": "scan",
+          "title": "Op",
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/NoArgs"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "ScanRequest",
+      "type": "object"
+    },
+    "ScanResponse": {
+      "description": "Successful wire response for ``scan``.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "ok": {
+          "const": true,
+          "default": true,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "result": {
+          "$ref": "#/$defs/ScanResult"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "result"
+      ],
+      "title": "ScanResponse",
+      "type": "object"
+    },
+    "ScanResult": {
+      "description": "The answer to ``scan``.",
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/VisibleWifiNetwork"
+          },
+          "title": "Items",
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "title": "ScanResult",
+      "type": "object"
+    },
+    "StatusRequest": {
+      "additionalProperties": false,
+      "description": "``status`` → :class:`NetworkStatus`.",
+      "properties": {
+        "v": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 1,
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "op": {
+          "const": "status",
+          "default": "status",
+          "title": "Op",
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/NoArgs"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "StatusRequest",
+      "type": "object"
+    },
+    "StatusResponse": {
+      "description": "Successful wire response for ``status``.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "ok": {
+          "const": true,
+          "default": true,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "result": {
+          "$ref": "#/$defs/NetworkStatus"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "result"
+      ],
+      "title": "StatusResponse",
+      "type": "object"
+    },
+    "UpdateNetworkArgs": {
+      "additionalProperties": false,
+      "description": "``update_network``: the profile and the fields of :class:`KnownWifiNetworkUpdate`.",
+      "properties": {
+        "network_id": {
+          "title": "Network Id",
+          "type": "string"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "format": "password",
+              "type": "string",
+              "writeOnly": true
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "hidden": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hidden"
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "maximum": 999,
+              "minimum": -999,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Priority"
+        }
+      },
+      "required": [
+        "network_id"
+      ],
+      "title": "UpdateNetworkArgs",
+      "type": "object"
+    },
+    "UpdateNetworkRequest": {
+      "additionalProperties": false,
+      "description": "``update_network`` → :class:`NetworkUpdated`.",
+      "properties": {
+        "v": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 1,
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "op": {
+          "const": "update_network",
+          "default": "update_network",
+          "title": "Op",
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/UpdateNetworkArgs"
+        }
+      },
+      "required": [
+        "id",
+        "args"
+      ],
+      "title": "UpdateNetworkRequest",
+      "type": "object"
+    },
+    "UpdateNetworkResponse": {
+      "description": "Successful wire response for ``update_network``.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "ok": {
+          "const": true,
+          "default": true,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "result": {
+          "$ref": "#/$defs/NetworkUpdated"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "result"
+      ],
+      "title": "UpdateNetworkResponse",
+      "type": "object"
+    },
+    "UpdateWifiArgs": {
+      "additionalProperties": false,
+      "description": "``update_wifi``: the fields of :class:`WifiUpdate` and the client's ``confirm``.",
+      "properties": {
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Enabled"
+        },
+        "country": {
+          "anyOf": [
+            {
+              "examples": [
+                "DE"
+              ],
+              "pattern": "^[A-Z]{2}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Country"
+        },
+        "confirm": {
+          "default": false,
+          "title": "Confirm",
+          "type": "boolean"
+        }
+      },
+      "title": "UpdateWifiArgs",
+      "type": "object"
+    },
+    "UpdateWifiRequest": {
+      "additionalProperties": false,
+      "description": "``update_wifi`` → :class:`WifiRadio`.",
+      "properties": {
+        "v": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 1,
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "op": {
+          "const": "update_wifi",
+          "default": "update_wifi",
+          "title": "Op",
+          "type": "string"
+        },
+        "args": {
+          "$ref": "#/$defs/UpdateWifiArgs"
+        }
+      },
+      "required": [
+        "id",
+        "args"
+      ],
+      "title": "UpdateWifiRequest",
+      "type": "object"
+    },
+    "UpdateWifiResponse": {
+      "description": "Successful wire response for ``update_wifi``.",
+      "properties": {
+        "v": {
+          "title": "V",
+          "type": "integer"
+        },
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "ok": {
+          "const": true,
+          "default": true,
+          "title": "Ok",
+          "type": "boolean"
+        },
+        "result": {
+          "$ref": "#/$defs/WifiRadio"
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "result"
+      ],
+      "title": "UpdateWifiResponse",
+      "type": "object"
+    },
+    "VisibleWifiNetwork": {
+      "description": "A Wi-Fi network in reach, from a scan (``VisibleWifiNetwork``).",
+      "properties": {
+        "ssid": {
+          "title": "Ssid",
+          "type": "string"
+        },
+        "signal_percent": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Signal Percent",
+          "type": "integer"
+        },
+        "band": {
+          "title": "Band",
+          "type": "string"
+        },
+        "security": {
+          "title": "Security",
+          "type": "string"
+        },
+        "known": {
+          "title": "Known",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ssid",
+        "signal_percent",
+        "band",
+        "security",
+        "known"
+      ],
+      "title": "VisibleWifiNetwork",
+      "type": "object"
+    },
+    "WifiLink": {
+      "description": "The station's connection to a Wi-Fi network, uplink or not (``WifiLink``).",
+      "properties": {
+        "network_id": {
+          "title": "Network Id",
+          "type": "string"
+        },
+        "ssid": {
+          "title": "Ssid",
+          "type": "string"
+        },
+        "connected_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Connected At"
+        },
+        "signal_percent": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Signal Percent"
+        },
+        "band": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Band"
+        },
+        "link_rate_bits_per_s": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Link Rate Bits Per S"
+        }
+      },
+      "required": [
+        "network_id",
+        "ssid",
+        "connected_at",
+        "signal_percent",
+        "band",
+        "link_rate_bits_per_s"
+      ],
+      "title": "WifiLink",
+      "type": "object"
+    },
+    "WifiRadio": {
+      "description": "The Wi-Fi radio, its country, the setup access point and the link (``WifiRadio``).",
+      "properties": {
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "country": {
+          "anyOf": [
+            {
+              "examples": [
+                "DE"
+              ],
+              "pattern": "^[A-Z]{2}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Country"
+        },
+        "access_point_open": {
+          "title": "Access Point Open",
+          "type": "boolean"
+        },
+        "link": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WifiLink"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "enabled",
+        "country",
+        "access_point_open",
+        "link"
+      ],
+      "title": "WifiRadio",
+      "type": "object"
+    },
+    "WifiTrial": {
+      "description": "A trial of a network, rolled back by NetworkManager if it fails (``WifiTrial``).",
+      "properties": {
+        "network_id": {
+          "title": "Network Id",
+          "type": "string"
+        },
+        "replaces_network_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Replaces Network Id"
+        },
+        "ssid": {
+          "title": "Ssid",
+          "type": "string"
+        },
+        "outcome": {
+          "title": "Outcome",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "started_at": {
+          "format": "date-time",
+          "title": "Started At",
+          "type": "string"
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Finished At"
+        }
+      },
+      "required": [
+        "network_id",
+        "ssid",
+        "outcome",
+        "started_at",
+        "finished_at"
+      ],
+      "title": "WifiTrial",
+      "type": "object"
+    }
+  },
+  "description": "Cross-language contract for the network helper wire protocol and trial state file.\n\nExported to ``contracts/network-helper/schema.json`` so Python and Rust\nimplementations share one definition for every request, per-operation\nresponse, error envelope, and persisted ``last_trial.json`` payload\n(ADR-0048, ADR-0059 §2.1).",
+  "properties": {
+    "v": {
+      "default": 1,
+      "description": "Major version of the network-helper contract (absent means 1 in this contract container; wire requests must carry integer v=1).",
+      "minimum": 1,
+      "title": "V",
+      "type": "integer"
+    },
+    "request": {
+      "anyOf": [
+        {
+          "discriminator": {
+            "mapping": {
+              "add_network": "#/$defs/AddNetworkRequest",
+              "connect": "#/$defs/ConnectRequest",
+              "list_networks": "#/$defs/ListNetworksRequest",
+              "remove_network": "#/$defs/RemoveNetworkRequest",
+              "scan": "#/$defs/ScanRequest",
+              "status": "#/$defs/StatusRequest",
+              "update_network": "#/$defs/UpdateNetworkRequest",
+              "update_wifi": "#/$defs/UpdateWifiRequest"
+            },
+            "propertyName": "op"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/StatusRequest"
+            },
+            {
+              "$ref": "#/$defs/UpdateWifiRequest"
+            },
+            {
+              "$ref": "#/$defs/ScanRequest"
+            },
+            {
+              "$ref": "#/$defs/ListNetworksRequest"
+            },
+            {
+              "$ref": "#/$defs/AddNetworkRequest"
+            },
+            {
+              "$ref": "#/$defs/UpdateNetworkRequest"
+            },
+            {
+              "$ref": "#/$defs/RemoveNetworkRequest"
+            },
+            {
+              "$ref": "#/$defs/ConnectRequest"
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Any request sent from a client to the network helper, discriminated by op",
+      "title": "Request"
+    },
+    "status_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StatusResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Successful wire response for status"
+    },
+    "update_wifi_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UpdateWifiResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Successful wire response for update_wifi"
+    },
+    "scan_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ScanResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Successful wire response for scan"
+    },
+    "list_networks_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ListNetworksResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Successful wire response for list_networks"
+    },
+    "add_network_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AddNetworkResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Successful wire response for add_network"
+    },
+    "update_network_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UpdateNetworkResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Successful wire response for update_network"
+    },
+    "remove_network_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RemoveNetworkResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Successful wire response for remove_network"
+    },
+    "connect_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ConnectResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Successful wire response for connect"
+    },
+    "error_response": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorResponse"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Error wire response for any operation or an unreadable request"
+    },
+    "last_trial": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WifiTrial"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Persisted last_trial.json state file written atomically by the helper"
+    }
+  },
+  "title": "NetworkHelperContract",
+  "type": "object"
+}

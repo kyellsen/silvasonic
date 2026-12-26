@@ -1,0 +1,969 @@
+{
+  "description": "Language-neutral wire, framing, check-order, strictness, secret-hygiene, operator, and Station API client cases for network-helper v1 (ADR-0048, ADR-0059 §2.1).",
+  "protocol_version": 1,
+  "max_message_bytes": 65536,
+  "helper_cases": [
+    {
+      "name": "framing_empty_line",
+      "rule": "framing.empty_line",
+      "request_hex": "0a",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_whitespace_only_line",
+      "rule": "framing.empty_line",
+      "request_text": "   \t  \n",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_half_line_eof",
+      "rule": "framing.half_line",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"op\":\"status\",\"args\":{}}",
+      "expect": "close_no_response"
+    },
+    {
+      "name": "framing_invalid_utf8_only",
+      "rule": "framing.non_utf8",
+      "request_hex": "fffe0a",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_invalid_utf8_inside_json",
+      "rule": "framing.non_utf8",
+      "request_hex": "7b2276223a312c226964223a2230313933663163322d376233612d376334652d396435352d306131623263336434653031222c226f70223a22737461747573222c2261726773223a7b7d7dff0a",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_second_line_ignored",
+      "rule": "framing.one_request_per_connection",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"op\":\"status\",\"args\":{}}\n{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e02\",\"op\":\"add_network\",\"args\":{\"ssid\":\"must-not-be-added\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01",
+        "ok": true
+      },
+      "expect_eof_after_first_line": true
+    },
+    {
+      "name": "framing_exact_64kib_accepted",
+      "rule": "framing.size_limit",
+      "request_padded_json": {
+        "payload": {
+          "v": 1,
+          "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01",
+          "op": "status",
+          "args": {}
+        },
+        "total_bytes": 65536
+      },
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01",
+        "ok": true
+      }
+    },
+    {
+      "name": "framing_over_64kib_rejected",
+      "rule": "framing.size_limit",
+      "request_padded_json": {
+        "payload": {
+          "v": 2,
+          "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01",
+          "op": "status",
+          "args": {}
+        },
+        "total_bytes": 65537
+      },
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "order_peer_before_size_and_json",
+      "rule": "order.peer_first",
+      "peer": "unauthorized",
+      "request_text": "not-json\n",
+      "expect": "close_no_response"
+    },
+    {
+      "name": "order_json_not_object_before_version",
+      "rule": "order.json_before_version",
+      "request_text": "[1,2,3]\n",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "order_missing_id_before_version",
+      "rule": "order.json_before_version",
+      "request_text": "{\"v\":2,\"op\":\"reboot\",\"args\":{}}\n",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "order_non_hyphenated_uuid_before_version",
+      "rule": "order.json_before_version",
+      "request_text": "{\"v\":2,\"id\":\"0193f1c27b3a7c4e9d550a1b2c3d4e01\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "order_version_before_operation",
+      "rule": "order.version_before_operation",
+      "request_text": "{\"v\":2,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e11\",\"op\":\"reboot\",\"args\":123}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e11",
+        "ok": false,
+        "error": {
+          "code": "unsupported_version"
+        }
+      }
+    },
+    {
+      "name": "order_operation_before_parameters",
+      "rule": "order.operation_before_parameters",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e12\",\"op\":\"reboot\",\"args\":123}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e12",
+        "ok": false,
+        "error": {
+          "code": "unsupported_operation"
+        }
+      }
+    },
+    {
+      "name": "strict_version_missing",
+      "rule": "strict.version",
+      "request_text": "{\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e13\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e13",
+        "ok": false,
+        "error": {
+          "code": "unsupported_version"
+        }
+      }
+    },
+    {
+      "name": "strict_version_bool_true",
+      "rule": "strict.version",
+      "request_text": "{\"v\":true,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e14\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e14",
+        "ok": false,
+        "error": {
+          "code": "unsupported_version"
+        }
+      }
+    },
+    {
+      "name": "strict_version_float_1_0",
+      "rule": "strict.version",
+      "request_text": "{\"v\":1.0,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e15\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e15",
+        "ok": false,
+        "error": {
+          "code": "unsupported_version"
+        }
+      }
+    },
+    {
+      "name": "strict_version_string_1",
+      "rule": "strict.version",
+      "request_text": "{\"v\":\"1\",\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e16\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e16",
+        "ok": false,
+        "error": {
+          "code": "unsupported_version"
+        }
+      }
+    },
+    {
+      "name": "strict_int_as_text",
+      "rule": "strict.types",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e17\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"priority\":\"10\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e17",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "priority",
+              "code": "invalid_type"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_int_as_float",
+      "rule": "strict.types",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e18\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"priority\":1.0}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e18",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "priority",
+              "code": "invalid_type"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_int_as_bool",
+      "rule": "strict.types",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e19\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"priority\":true}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e19",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "priority",
+              "code": "invalid_type"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_bool_as_number",
+      "rule": "strict.types",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1a\",\"op\":\"remove_network\",\"args\":{\"network_id\":\"n\",\"confirm\":1}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1a",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "confirm",
+              "code": "invalid_type"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_bool_as_text",
+      "rule": "strict.types",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1b\",\"op\":\"update_network\",\"args\":{\"network_id\":\"n\",\"hidden\":\"false\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1b",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "hidden",
+              "code": "invalid_type"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_unknown_top_level_field",
+      "rule": "strict.unknown_field",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1c\",\"op\":\"status\",\"args\":{},\"extra_top\":1}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1c",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "extra_top",
+              "code": "not_allowed"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_unknown_args_field",
+      "rule": "strict.unknown_field",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1d\",\"op\":\"connect\",\"args\":{\"network_id\":\"n\",\"force\":true}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1d",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "force",
+              "code": "not_allowed"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_null_disallowed_on_enabled",
+      "rule": "strict.null_guard",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1e\",\"op\":\"update_wifi\",\"args\":{\"enabled\":null,\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1e",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "enabled",
+              "code": "not_allowed"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_empty_patch_update_wifi",
+      "rule": "strict.merge_patch",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1f\",\"op\":\"update_wifi\",\"args\":{\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e1f",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "args",
+              "code": "required"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_empty_patch_update_network",
+      "rule": "strict.merge_patch",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e20\",\"op\":\"update_network\",\"args\":{\"network_id\":\"n\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e20",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "args",
+              "code": "required"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_args_missing_on_connect",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e21\",\"op\":\"connect\"}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e21",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "args",
+              "code": "required"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_args_non_object",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e22\",\"op\":\"status\",\"args\":[]}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e22",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "args",
+              "code": "invalid"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_country_lowercase",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e23\",\"op\":\"update_wifi\",\"args\":{\"country\":\"de\",\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e23",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "country",
+              "code": "invalid_format"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_priority_out_of_range",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e24\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"priority\":1000}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e24",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "priority",
+              "code": "out_of_range"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "strict_ssid_utf8_over_32_bytes",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e25\",\"op\":\"add_network\",\"args\":{\"ssid\":\"äääääääääääääääää\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e25",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "ssid",
+              "code": "too_long"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "secret_password_too_short_not_echoed",
+      "rule": "secrets.never_in_answer_or_log",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e26\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"password\":\"abc1234\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e26",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "password",
+              "code": "too_short"
+            }
+          ]
+        }
+      },
+      "forbidden_substrings": [
+        "abc1234"
+      ]
+    },
+    {
+      "name": "secret_password_too_long_not_echoed",
+      "rule": "secrets.never_in_answer_or_log",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e27\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"password\":\"pw-too-long-0123456789abcdef0123456789abcdef0123456789abcdef01234\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e27",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "password",
+              "code": "too_long"
+            }
+          ]
+        }
+      },
+      "forbidden_substrings": [
+        "pw-too-long-0123456789abcdef0123456789abcdef0123456789abcdef01234"
+      ]
+    },
+    {
+      "name": "secret_password_64_nonhex_not_echoed",
+      "rule": "secrets.never_in_answer_or_log",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e28\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"password\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e28",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "password",
+              "code": "invalid_format"
+            }
+          ]
+        }
+      },
+      "forbidden_substrings": [
+        "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+      ]
+    },
+    {
+      "name": "secret_password_non_ascii_not_echoed",
+      "rule": "secrets.never_in_answer_or_log",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e29\",\"op\":\"add_network\",\"args\":{\"ssid\":\"net-a\",\"password\":\"passwört-123\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e29",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "password",
+              "code": "invalid_format"
+            }
+          ]
+        }
+      },
+      "forbidden_substrings": [
+        "passwört-123"
+      ]
+    },
+    {
+      "name": "secret_password_never_in_sibling_field_error",
+      "rule": "secrets.never_in_answer_or_log",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2a\",\"op\":\"add_network\",\"args\":{\"ssid\":\"\",\"password\":\"canary-pw-never-leak-77\",\"priority\":5000}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e2a",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "ssid",
+              "code": "too_short"
+            },
+            {
+              "field": "priority",
+              "code": "out_of_range"
+            }
+          ]
+        }
+      },
+      "forbidden_substrings": [
+        "canary-pw-never-leak-77"
+      ]
+    }
+  ],
+  "operator_cases": [
+    {
+      "name": "startup_unknown_allowed_user_exits_1",
+      "rule": "operator.exit_codes",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS": "silvasonic_no_such_user_404"
+      },
+      "expected_exit_code": 1,
+      "expect_socket_created": false,
+      "expect_notify_datagrams": []
+    },
+    {
+      "name": "startup_unknown_socket_group_exits_1",
+      "rule": "operator.exit_codes",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP": "silvasonic_no_such_group_404"
+      },
+      "expected_exit_code": 1,
+      "expect_socket_created": false,
+      "expect_notify_datagrams": []
+    },
+    {
+      "name": "startup_non_socket_file_at_socket_path_exits_1",
+      "rule": "operator.socket_hardening",
+      "precreate_regular_file_at_socket": "keep-this-file",
+      "expected_exit_code": 1,
+      "expect_regular_file_intact": true,
+      "expect_notify_datagrams": []
+    },
+    {
+      "name": "lifecycle_ready_mode_0660_stopping_exit_0",
+      "rule": "operator.readiness_and_mode",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_SOCKET_MODE": "0660"
+      },
+      "expected_socket_mode_octal": "0660",
+      "expected_ready_datagram": "READY=1",
+      "expected_stopping_datagram": "STOPPING=1",
+      "expected_exit_code": 0,
+      "expect_socket_unlinked_on_exit": true
+    },
+    {
+      "name": "state_file_orphaned_running_trial_recovers_on_start",
+      "rule": "operator.last_trial_recovery",
+      "seed_last_trial": {
+        "network_id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+        "replaces_network_id": null,
+        "ssid": "example-guest",
+        "outcome": "running",
+        "reason": null,
+        "started_at": "2026-12-06T10:00:00Z",
+        "finished_at": null
+      },
+      "expected_last_trial_outcome": "rolled_back",
+      "expected_last_trial_reason": "timeout",
+      "expected_last_trial_finished_non_null": true,
+      "expected_file_mode_octal": "0600"
+    }
+  ],
+  "client_cases": [
+    {
+      "name": "client_status_ignores_unknown_envelope_and_nested_fields",
+      "op": "status",
+      "golden_response": "status.response",
+      "response_extra_top": {
+        "server_hint": "v1.1"
+      },
+      "response_extra_nested_wifi": {
+        "band_steering": true
+      },
+      "expect": "ok"
+    },
+    {
+      "name": "client_exact_64kib_response_accepted",
+      "op": "status",
+      "golden_response": "status.response",
+      "pad_response_to_bytes": 65536,
+      "expect": "ok"
+    },
+    {
+      "name": "client_over_64kib_response_is_503",
+      "op": "status",
+      "golden_response": "status.response",
+      "pad_response_to_bytes": 65537,
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_oversized_request_rejected_before_socket",
+      "op": "connect",
+      "args": {
+        "network_id_repeat_char": "x",
+        "network_id_length": 65536
+      },
+      "expect": "api_error",
+      "status": 422,
+      "code": "validation_failed",
+      "expect_no_socket_exchange": true
+    },
+    {
+      "name": "client_refusal_last_uplink_on_update_wifi",
+      "op": "update_wifi",
+      "args": {
+        "enabled": false,
+        "confirm": false
+      },
+      "golden_response": "update_wifi.error",
+      "expect": "api_error",
+      "status": 409,
+      "code": "last_uplink"
+    },
+    {
+      "name": "client_refusal_last_uplink_on_remove_network",
+      "op": "remove_network",
+      "args": {
+        "network_id": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+        "confirm": false
+      },
+      "golden_response": "remove_network.error",
+      "expect": "api_error",
+      "status": 409,
+      "code": "last_uplink"
+    },
+    {
+      "name": "client_refusal_trial_running_on_update_network",
+      "op": "update_network",
+      "args": {
+        "network_id": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+        "priority": 1
+      },
+      "golden_response": "update_network.error",
+      "expect": "api_error",
+      "status": 409,
+      "code": "conflict"
+    },
+    {
+      "name": "client_refusal_not_found_on_connect",
+      "op": "connect",
+      "args": {
+        "network_id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2"
+      },
+      "golden_response": "connect.error",
+      "expect": "api_error",
+      "status": 404,
+      "code": "not_found"
+    },
+    {
+      "name": "client_refusal_invalid_maps_field_pointers",
+      "op": "add_network",
+      "args": {
+        "ssid": "example-network",
+        "password": "example-password",
+        "hidden": false,
+        "priority": 10
+      },
+      "golden_response": "add_network.error",
+      "expect": "api_error",
+      "status": 422,
+      "code": "validation_failed",
+      "expected_field_errors": [
+        {
+          "pointer": "/password",
+          "code": "too_short"
+        }
+      ]
+    },
+    {
+      "name": "client_refusal_invalid_escapes_json_pointer_and_unknown_code",
+      "op": "update_network",
+      "args": {
+        "network_id": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+        "priority": 1
+      },
+      "refusal": {
+        "code": "invalid",
+        "errors": [
+          {
+            "field": "network_id",
+            "code": "unheard_of"
+          },
+          {
+            "field": "pass/word~",
+            "code": "too_short"
+          }
+        ]
+      },
+      "expect": "api_error",
+      "status": 422,
+      "code": "validation_failed",
+      "expected_field_errors": [
+        {
+          "pointer": "network_id",
+          "code": "invalid"
+        },
+        {
+          "pointer": "/pass~1word~0",
+          "code": "too_short"
+        }
+      ]
+    },
+    {
+      "name": "client_disallowed_refusal_last_uplink_on_connect_is_503",
+      "op": "connect",
+      "args": {
+        "network_id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2"
+      },
+      "refusal": {
+        "code": "last_uplink"
+      },
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_disallowed_refusal_trial_running_on_scan_is_503",
+      "op": "scan",
+      "refusal": {
+        "code": "trial_running"
+      },
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_disallowed_refusal_invalid_on_remove_is_503",
+      "op": "remove_network",
+      "args": {
+        "network_id": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+        "confirm": false
+      },
+      "refusal": {
+        "code": "invalid",
+        "errors": []
+      },
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_failure_networkmanager_unavailable_is_503",
+      "op": "status",
+      "golden_response": "status.error",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_failure_unsupported_version_is_503",
+      "op": "status",
+      "refusal": {
+        "code": "unsupported_version"
+      },
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_failure_unsupported_operation_is_503",
+      "op": "status",
+      "refusal": {
+        "code": "unsupported_operation"
+      },
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_failure_internal_is_503",
+      "op": "scan",
+      "golden_response": "scan.error",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_unknown_error_code_is_503",
+      "op": "connect",
+      "args": {
+        "network_id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2"
+      },
+      "refusal": {
+        "code": "future_code"
+      },
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_wrong_response_version_is_503",
+      "op": "status",
+      "golden_response": "status.response",
+      "response_overrides": {
+        "v": 2
+      },
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_mismatched_response_id_is_503",
+      "op": "status",
+      "golden_response": "status.response",
+      "response_overrides": {
+        "id": "0193f1c2-0000-7000-8000-000000000000"
+      },
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_wrong_result_shape_for_op_is_503",
+      "op": "status",
+      "golden_response": "scan.response",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_hang_up_is_503",
+      "op": "status",
+      "raw_response_mode": "hang_up",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_non_json_response_is_503",
+      "op": "status",
+      "raw_response_hex": "6e6f74206a736f6e0a",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_non_utf8_response_is_503",
+      "op": "status",
+      "raw_response_hex": "fffe0a",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    },
+    {
+      "name": "client_response_without_newline_is_503",
+      "op": "status",
+      "raw_response_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e01\",\"ok\":true,\"result\":{}}",
+      "expect": "api_error",
+      "status": 503,
+      "code": "network_unavailable"
+    }
+  ]
+}

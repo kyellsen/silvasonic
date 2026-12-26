@@ -87,6 +87,7 @@ KNOWN_VECTOR_FILES: frozenset[tuple[str, str]] = frozenset(
     {
         ("recorder-config", "device_identity_vectors.json"),
         ("segment-journal", "segment_name_vectors.json"),
+        ("network-helper", "wire_vectors.json"),
     }
 )
 
@@ -99,14 +100,32 @@ CONTRACT_VERSION_FIELDS: dict[str, str] = {
     "fleet-report": "protocol_version",
     "migration-journal": "contract_version",
     "slot-bundle": "contract_version",
+    "network-helper": "v",
 }
 
-#: Only subschemas allowed to set ``additionalProperties: false`` (B-2 closed union).
+#: Only subschemas allowed to set ``additionalProperties: false`` (B-2 closed unions
+#: and network-helper wire request models that refuse unknown arguments per ADR-0048).
 ALLOWED_CLOSED_SUBSCHEMAS: dict[str, set[str]] = {
     "recorder-config": {
         "$defs.AlsaDeviceSelector",
         "$defs.UsbPortSelector",
         "$defs.UsbSerialSelector",
+    },
+    "network-helper": {
+        "$defs.AddNetworkArgs",
+        "$defs.AddNetworkRequest",
+        "$defs.ConnectArgs",
+        "$defs.ConnectRequest",
+        "$defs.ListNetworksRequest",
+        "$defs.NoArgs",
+        "$defs.RemoveNetworkArgs",
+        "$defs.RemoveNetworkRequest",
+        "$defs.ScanRequest",
+        "$defs.StatusRequest",
+        "$defs.UpdateNetworkArgs",
+        "$defs.UpdateNetworkRequest",
+        "$defs.UpdateWifiArgs",
+        "$defs.UpdateWifiRequest",
     },
 }
 
@@ -2120,3 +2139,92 @@ class TestSlotBundleContract:
 
         with pytest.raises(ValidationError):
             SlotBundleManifest.model_validate(payload)
+
+
+@pytest.mark.unit
+class TestNetworkHelperContract:
+    """network-helper v1.0.0 contract (ADR-0048, ADR-0059 §2.1, nhc1 R1-R3)."""
+
+    def test_network_helper_is_registered_and_documented(self) -> None:
+        names = {spec.name for spec in export_contracts.CONTRACTS}
+        assert "network-helper" in names
+
+        schema = _load_json(CONTRACTS_DIR / "network-helper" / "schema.json")
+        assert schema["x-contract-version"] == "1.0.0"
+        assert schema["$id"].endswith("/network-helper/v1.schema.json")
+
+        contracts_readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
+        row = next(line for line in contracts_readme.splitlines() if "`network-helper`" in line)
+        assert "`1.0.0`" in row
+
+        prose_spec = (ROOT / "docs" / "arch" / "contracts" / "network_helper.md").read_text(
+            encoding="utf-8"
+        )
+        assert "**Version:** `1.0.0`" in prose_spec
+
+        contracts_index = (ROOT / "docs" / "arch" / "contracts" / "index.md").read_text(
+            encoding="utf-8"
+        )
+        assert "`network-helper`" in contracts_index
+
+        mkdocs_text = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+        assert "arch/contracts/network_helper.md" in mkdocs_text
+
+    def test_golden_messages_live_only_under_contracts_and_validate_against_schema(self) -> None:
+        from silvasonic.core import schemas
+        from silvasonic.core.schemas import network
+
+        assert schemas.NetworkHelperContract is network.NetworkHelperContract
+        legacy_dir = (
+            ROOT
+            / "packages"
+            / "core"
+            / "src"
+            / "silvasonic"
+            / "core"
+            / "schemas"
+            / "network_messages"
+        )
+        assert not legacy_dir.exists(), (
+            f"Legacy golden messages directory must not coexist with contracts/: {legacy_dir}"
+        )
+        messages_dir = CONTRACTS_DIR / "network-helper" / "messages"
+        assert messages_dir == network.MESSAGES_DIR
+
+        golden_paths = sorted(messages_dir.glob("*.json"))
+        assert len(golden_paths) == 32
+
+        schema = _load_json(CONTRACTS_DIR / "network-helper" / "schema.json")
+        validator = _schema_validator(schema)
+        for path in golden_paths:
+            msg = _load_json(path)
+            op, kind_part = path.stem.split(".", 1)
+            if kind_part.startswith("request"):
+                envelope: dict[str, Any] = {"v": 1, "request": msg}
+            elif kind_part.startswith("response"):
+                envelope = {"v": 1, f"{op}_response": msg}
+            elif kind_part.startswith("error"):
+                envelope = {"v": 1, "error_response": msg}
+            else:
+                pytest.fail(f"Unexpected golden message filename: {path.name}")
+
+            errors = list(validator.iter_errors(envelope))
+            assert errors == [], (
+                f"Golden message {path.name} failed network-helper/schema.json: "
+                f"{[e.message for e in errors]}"
+            )
+            network.NetworkHelperContract.model_validate(envelope)
+
+    def test_wire_vectors_cover_helper_operator_and_client_rules(self) -> None:
+        vectors = _load_json(CONTRACTS_DIR / "network-helper" / "examples" / "wire_vectors.json")
+        assert vectors["protocol_version"] == 1
+        assert vectors["max_message_bytes"] == 65536
+        assert len(vectors["helper_cases"]) >= 25
+        assert len(vectors["operator_cases"]) >= 4
+        assert len(vectors["client_cases"]) >= 20
+        names = [
+            case["name"]
+            for section in ("helper_cases", "operator_cases", "client_cases")
+            for case in vectors[section]
+        ]
+        assert len(names) == len(set(names)), "Duplicate case names in wire_vectors.json"

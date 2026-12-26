@@ -8,9 +8,11 @@ socket once, in plain text, and nowhere else.
 """
 
 import asyncio
+import copy
 import json
 import time
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -494,3 +496,114 @@ class TestLogs:
         assert {entry["helper_request_id"] for entry in logs} == {
             request["id"] for request in fake.received
         }
+
+
+_WIRE_VECTORS_PATH = (
+    Path(__file__).resolve().parents[4]
+    / "contracts"
+    / "network-helper"
+    / "examples"
+    / "wire_vectors.json"
+)
+_CLIENT_CASES: list[dict[str, Any]] = json.loads(_WIRE_VECTORS_PATH.read_text(encoding="utf-8"))[
+    "client_cases"
+]
+
+
+def _build_client_call(client: NetworkHelper, case: dict[str, Any]) -> Any:
+    op = case["op"]
+    args = dict(case.get("args", {}))
+    if op == "status":
+        return client.status()
+    if op == "scan":
+        return client.scan()
+    if op == "list_networks":
+        return client.list_networks()
+    if op == "update_wifi":
+        return client.update_wifi(network.UpdateWifiArgs.model_validate(args))
+    if op == "add_network":
+        return client.add_network(network.AddNetworkArgs.model_validate(args))
+    if op == "update_network":
+        return client.update_network(network.UpdateNetworkArgs.model_validate(args))
+    if op == "remove_network":
+        return client.remove_network(network.RemoveNetworkArgs.model_validate(args))
+    if op == "connect":
+        if "network_id_repeat_char" in args:
+            network_id = str(args["network_id_repeat_char"]) * int(args["network_id_length"])
+        else:
+            network_id = str(args["network_id"])
+        return client.connect(network_id)
+    raise AssertionError(f"Unsupported op in wire_vectors.json: {op!r}")
+
+
+@pytest.mark.unit
+class TestWireVectorsContract:
+    """The Station API client passes every language-neutral case in wire_vectors.json (R3)."""
+
+    @pytest.mark.parametrize("case", _CLIENT_CASES, ids=lambda c: c["name"])
+    async def test_client_case(
+        self,
+        client: NetworkHelper,
+        fake: FakeNetworkHelper,
+        case: dict[str, Any],
+    ) -> None:
+        op = case["op"]
+
+        if "raw_response_mode" in case:
+            assert case["raw_response_mode"] == "hang_up"
+            fake.answers[op] = hang_up()
+        elif "raw_response_hex" in case:
+            fake.answers[op] = raw(bytes.fromhex(case["raw_response_hex"]))
+        elif "raw_response_text" in case:
+            fake.answers[op] = raw(case["raw_response_text"].encode("utf-8"))
+        elif "refusal" in case:
+            ref = case["refusal"]
+            fake.answers[op] = refusal(ref["code"], ref.get("errors"))
+        elif "golden_response" in case:
+            golden_name = case["golden_response"]
+            overrides = dict(case.get("response_overrides", {}))
+            extra_top = dict(case.get("response_extra_top", {}))
+            extra_wifi = dict(case.get("response_extra_nested_wifi", {}))
+            pad_size = case.get("pad_response_to_bytes")
+
+            async def answer(
+                request: dict[str, Any],
+                _golden_name: str = golden_name,
+                _overrides: dict[str, Any] = overrides,
+                _extra_top: dict[str, Any] = extra_top,
+                _extra_wifi: dict[str, Any] = extra_wifi,
+                _pad_size: int | None = pad_size,
+            ) -> bytes:
+                msg = copy.deepcopy(network.golden_message(_golden_name))
+                msg["id"] = request.get("id")
+                msg.update(_extra_top)
+                if _extra_wifi and isinstance(msg.get("result"), dict):
+                    wifi = msg["result"].get("wifi")
+                    if isinstance(wifi, dict):
+                        wifi.update(_extra_wifi)
+                msg.update(_overrides)
+                if _pad_size is not None:
+                    msg["pad"] = ""
+                    base = len(json.dumps(msg, separators=(",", ":")).encode("utf-8")) + 1
+                    msg["pad"] = "x" * (_pad_size - base)
+                encoded = json.dumps(msg, separators=(",", ":")).encode("utf-8") + b"\n"
+                if _pad_size is not None:
+                    assert len(encoded) == _pad_size
+                return encoded
+
+            fake.answers[op] = answer
+
+        call = _build_client_call(client, case)
+        if case["expect"] == "ok":
+            result = await call
+            assert result is not None
+        else:
+            assert case["expect"] == "api_error"
+            error = await refused(call)
+            assert (error.status, error.code) == (case["status"], case["code"])
+            if "expected_field_errors" in case:
+                assert [{"pointer": e.pointer, "code": e.code} for e in error.errors] == (
+                    case["expected_field_errors"]
+                )
+            if case.get("expect_no_socket_exchange"):
+                assert fake.received == []

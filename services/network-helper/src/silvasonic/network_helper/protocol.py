@@ -3,7 +3,7 @@
 Decodes incoming request lines with :mod:`silvasonic.core.schemas.network`,
 dispatches to :class:`~silvasonic.network_helper.service.NetworkHelperService`,
 and encodes responses matching the golden fixtures in
-``packages/core/src/silvasonic/core/schemas/network_messages/``.
+``contracts/network-helper/messages/``.
 
 Passwords are never logged and never echoed in errors or results.
 """
