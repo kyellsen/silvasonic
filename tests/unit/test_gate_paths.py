@@ -10,20 +10,22 @@ without the test utilities) with ``ast`` and checks two invariants:
     ``silvasonic.core.worker_marker.marker_path`` comes from a package listed
     in :data:`RESOLVER_OWNERSHIP` for that resolver (and for the named analyzer
     when calling ``analyzer_dir`` or ``models_dir``).  Where the calling
-    function performs a filesystem write operation on the resolved path (across
-    assignments, loops, ``with`` bindings, and comprehensions), the package
-    must be in ``writers``, not merely ``readers``.
+    function, another method of the same class (via ``self.<attr>``), or a
+    function/method using a module-level constant performs a filesystem write
+    operation on the resolved path (across assignments, loops, ``with``
+    bindings, and comprehensions), the package must be in ``writers``, not
+    merely ``readers``.
 2.  **No hand-built data-root paths:** outside ``silvasonic.core.paths``, no
     production module builds a path under ``/var/lib/silvasonic``, ``/data``,
     the ``DEFAULT_*`` / ``*_ENV`` constants or path environment variables of
     ``core/paths.py``, or joins derived from ``data_root()`` (via ``/``,
     f-strings, ``.joinpath()``, ``os.path.join()``, ``Path(a, b, ...)``, or
-    ``+``, including through ``self.<attr>`` inside the same class), nor
-    climbs out of a resolver directory via ``.parent`` / ``.parents`` (for
-    file resolvers ``database_path`` and ``marker_path``, one ``.parent`` is
-    their own containing directory, while ``.parent.parent`` and ``.parents``
-    climb out), unless explicitly listed in the ratcheted allowlists with its
-    reason.
+    ``+``, including through local variables, module-level constants, and
+    ``self.<attr>`` inside the same class), nor climbs out of a resolver
+    directory via ``.parent`` / ``.parents`` (for file resolvers
+    ``database_path`` and ``marker_path``, one ``.parent`` is their own
+    containing directory, while ``.parent.parent`` and ``.parents`` climb
+    out), unless explicitly listed in the ratcheted allowlists with its reason.
 
 **Known limit of both rules:** this is a static lint for ordinary code, not a
 cross-module dataflow proof.  Paths passed onward through a settings attribute
@@ -372,12 +374,15 @@ def _target_names(target: ast.AST) -> list[str]:
 
 def _propagate_taint(
     stmts: list[ast.AST],
-    seed_ids: set[int],
+    seed_sources: Mapping[int, set[int]],
     *,
+    initial_taint: Mapping[str, set[int]] | None = None,
     stop_ids: Collection[int] = (),
 ) -> dict[str, set[int]]:
     """Propagate node-id taint across assignments, loops, ``with`` bindings, and comprehensions."""
-    tainted_vars: dict[str, set[int]] = {}
+    tainted_vars: dict[str, set[int]] = (
+        {name: set(ids) for name, ids in initial_taint.items()} if initial_taint else {}
+    )
     stop_set = set(stop_ids)
 
     def source_ids_of(expr: ast.AST) -> set[int]:
@@ -387,8 +392,8 @@ def _propagate_taint(
             sub = stack.pop()
             if id(sub) in stop_set:
                 continue
-            if id(sub) in seed_ids:
-                ids.add(id(sub))
+            if id(sub) in seed_sources:
+                ids.update(seed_sources[id(sub)])
             elif isinstance(sub, ast.Name) and sub.id in tainted_vars:
                 ids.update(tainted_vars[sub.id])
             stack.extend(ast.iter_child_nodes(sub))
@@ -432,22 +437,23 @@ def _propagate_taint(
     return tainted_vars
 
 
-def _scan_function_writes(
-    func_node: ast.AST,
-    resolver_call_nodes: list[tuple[ast.Call, str]],
+def _scan_scope_writes(
+    scope_node: ast.AST,
+    seed_sources: Mapping[int, set[int]],
     module_bindings: dict[str, str],
+    *,
+    initial_taint: Mapping[str, set[int]] | None = None,
 ) -> set[int]:
-    """Return node ids of resolver calls whose resulting path is written to in ``func_node``."""
-    call_ids = {id(call) for call, _ in resolver_call_nodes}
-    stmts = list(ast.walk(func_node))
-    tainted_vars = _propagate_taint(stmts, call_ids)
+    """Return originating resolver call ids written to within ``scope_node``."""
+    stmts = _scope_nodes(scope_node)
+    tainted_vars = _propagate_taint(stmts, seed_sources, initial_taint=initial_taint)
     written_ids: set[int] = set()
 
     def source_ids_of(expr: ast.AST) -> set[int]:
         ids: set[int] = set()
         for sub in ast.walk(expr):
-            if id(sub) in call_ids:
-                ids.add(id(sub))
+            if id(sub) in seed_sources:
+                ids.update(seed_sources[id(sub)])
             elif isinstance(sub, ast.Name) and sub.id in tainted_vars:
                 ids.update(tainted_vars[sub.id])
         return ids
@@ -487,15 +493,19 @@ def _scan_function_writes(
     return written_ids
 
 
-def _collect_class_tainted_self_attr_ids(
+def _collect_class_tainted_self_attr_sources(
     class_node: ast.ClassDef,
-    seed_ids: set[int],
-) -> set[int]:
-    """Return node ids of ``self.<attr>`` loads in ``class_node`` tainted by ``seed_ids``."""
+    seed_sources: Mapping[int, set[int]],
+    *,
+    initial_taint: Mapping[str, set[int]] | None = None,
+    stop_ids: Collection[int] = (),
+) -> dict[int, set[int]]:
+    """Map ``self.<attr>`` load node ids in ``class_node`` to originating seed ids."""
     methods = [
         node for node in class_node.body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
     ]
-    tainted_attrs: set[str] = set()
+    tainted_attrs: dict[str, set[int]] = {}
+    stop_set = set(stop_ids)
 
     def is_self_attr(node: ast.AST) -> str | None:
         if (
@@ -508,27 +518,41 @@ def _collect_class_tainted_self_attr_ids(
 
     for _ in range(4):
         changed = False
-        attr_load_ids = {
-            id(sub)
-            for sub in ast.walk(class_node)
-            if isinstance(sub, ast.Attribute)
-            and isinstance(sub.ctx, ast.Load)
-            and is_self_attr(sub) in tainted_attrs
-        }
-        active_seeds = seed_ids | attr_load_ids
+        attr_load_sources: dict[int, set[int]] = {}
+        for sub in ast.walk(class_node):
+            if (
+                isinstance(sub, ast.Attribute)
+                and isinstance(sub.ctx, ast.Load)
+                and (attr := is_self_attr(sub)) in tainted_attrs
+            ):
+                attr_load_sources[id(sub)] = set(tainted_attrs[attr])
+        active_sources = {**seed_sources, **attr_load_sources}
         for method in methods:
-            stmts = list(ast.walk(method))
-            local_taint = _propagate_taint(stmts, active_seeds)
+            stmts = _scope_nodes(method)
+            local_taint = _propagate_taint(
+                stmts,
+                active_sources,
+                initial_taint=initial_taint,
+                stop_ids=stop_set,
+            )
 
-            def expr_tainted(
+            def expr_sources(
                 expr: ast.AST,
-                _seeds: set[int] = active_seeds,
+                _sources: dict[int, set[int]] = active_sources,
                 _locals: dict[str, set[int]] = local_taint,
-            ) -> bool:
-                return any(
-                    id(sub) in _seeds or (isinstance(sub, ast.Name) and sub.id in _locals)
-                    for sub in ast.walk(expr)
-                )
+            ) -> set[int]:
+                ids: set[int] = set()
+                stack: list[ast.AST] = [expr]
+                while stack:
+                    sub = stack.pop()
+                    if id(sub) in stop_set:
+                        continue
+                    if id(sub) in _sources:
+                        ids.update(_sources[id(sub)])
+                    elif isinstance(sub, ast.Name) and sub.id in _locals:
+                        ids.update(_locals[sub.id])
+                    stack.extend(ast.iter_child_nodes(sub))
+                return ids
 
             for node in stmts:
                 targets: Sequence[ast.AST] = ()
@@ -539,23 +563,29 @@ def _collect_class_tainted_self_attr_ids(
                 elif isinstance(node, ast.AnnAssign) and node.value is not None:
                     targets = [node.target]
                     rhs = node.value
-                if rhs is None or not expr_tainted(rhs):
+                if rhs is None:
+                    continue
+                rhs_ids = expr_sources(rhs)
+                if not rhs_ids:
                     continue
                 for target in targets:
-                    if (attr := is_self_attr(target)) is not None and attr not in tainted_attrs:
-                        tainted_attrs.add(attr)
-                        changed = True
+                    if (attr := is_self_attr(target)) is not None:
+                        cur = tainted_attrs.setdefault(attr, set())
+                        before = len(cur)
+                        cur.update(rhs_ids)
+                        if len(cur) != before:
+                            changed = True
         if not changed:
             break
 
     if not tainted_attrs:
-        return set()
+        return {}
     return {
-        id(sub)
+        id(sub): set(tainted_attrs[attr])
         for sub in ast.walk(class_node)
         if isinstance(sub, ast.Attribute)
         and isinstance(sub.ctx, ast.Load)
-        and is_self_attr(sub) in tainted_attrs
+        and (attr := is_self_attr(sub)) in tainted_attrs
     }
 
 
@@ -593,7 +623,7 @@ def _scope_nodes(scope_node: ast.AST) -> list[ast.AST]:
         cur = stack.pop()
         nodes.append(cur)
         for child in ast.iter_child_nodes(cur):
-            if cur is not scope_node and isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
                 continue
             stack.append(child)
     return nodes
@@ -740,19 +770,48 @@ def scan_module_paths(
 
     walk_scopes(tree, tree)
 
-    calls: list[ResolverCall] = list(bare_refs)
-    for enclosing, call_list in scope_calls.values():
-        written_ids = _scan_function_writes(enclosing, call_list, bindings)
-        for call_node, rkey in call_list:
-            calls.append(
-                ResolverCall(
-                    module=module,
-                    package=pkg,
-                    line=call_node.lineno,
-                    resolver_key=rkey,
-                    writes=id(call_node) in written_ids,
+    all_scopes: list[ast.AST] = [tree]
+    all_scopes.extend(n for n in all_nodes if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef))
+
+    all_call_pairs = [pair for _, call_list in scope_calls.values() for pair in call_list]
+    call_sources: dict[int, set[int]] = {
+        id(call_node): {id(call_node)} for call_node, _ in all_call_pairs
+    }
+    module_call_taint = _propagate_taint(_scope_nodes(tree), call_sources) if call_sources else {}
+    if call_sources:
+        for cls_node in all_nodes:
+            if isinstance(cls_node, ast.ClassDef):
+                call_sources.update(
+                    _collect_class_tainted_self_attr_sources(
+                        cls_node,
+                        call_sources,
+                        initial_taint=module_call_taint,
+                    )
+                )
+
+    written_ids: set[int] = set()
+    if call_sources:
+        for scope_node in all_scopes:
+            written_ids.update(
+                _scan_scope_writes(
+                    scope_node,
+                    call_sources,
+                    bindings,
+                    initial_taint=module_call_taint if scope_node is not tree else None,
                 )
             )
+
+    calls: list[ResolverCall] = list(bare_refs)
+    for call_node, rkey in all_call_pairs:
+        calls.append(
+            ResolverCall(
+                module=module,
+                package=pkg,
+                line=call_node.lineno,
+                resolver_key=rkey,
+                writes=id(call_node) in written_ids,
+            )
+        )
 
     # Scan for hand-built paths below the station data root (skip core.paths itself).
     hand_built: list[HandBuiltPath] = []
@@ -899,44 +958,85 @@ def scan_module_paths(
             ):
                 data_root_seed_ids.add(id(node))
 
+        data_root_sources: dict[int, set[int]] = {sid: {sid} for sid in data_root_seed_ids}
+        dir_resolver_sources: dict[int, set[int]] = {sid: {sid} for sid in dir_resolver_seed_ids}
+        file_resolver_sources: dict[int, set[int]] = {sid: {sid} for sid in file_resolver_seed_ids}
+
+        module_stmts = _scope_nodes(tree)
+        module_root_taint = (
+            _propagate_taint(module_stmts, data_root_sources) if data_root_sources else {}
+        )
+        module_dir_res_taint = (
+            _propagate_taint(
+                module_stmts,
+                dir_resolver_sources,
+                stop_ids=file_resolver_seed_ids,
+            )
+            if dir_resolver_sources
+            else {}
+        )
+        module_file_res_taint = (
+            _propagate_taint(module_stmts, file_resolver_sources) if file_resolver_sources else {}
+        )
+
         for cls_node in all_nodes:
             if isinstance(cls_node, ast.ClassDef):
-                if data_root_seed_ids:
-                    data_root_seed_ids.update(
-                        _collect_class_tainted_self_attr_ids(cls_node, data_root_seed_ids)
+                if data_root_sources:
+                    data_root_sources.update(
+                        _collect_class_tainted_self_attr_sources(
+                            cls_node,
+                            data_root_sources,
+                            initial_taint=module_root_taint,
+                        )
                     )
-                if dir_resolver_seed_ids:
-                    dir_resolver_seed_ids.update(
-                        _collect_class_tainted_self_attr_ids(cls_node, dir_resolver_seed_ids)
+                if dir_resolver_sources:
+                    dir_resolver_sources.update(
+                        _collect_class_tainted_self_attr_sources(
+                            cls_node,
+                            dir_resolver_sources,
+                            initial_taint=module_dir_res_taint,
+                            stop_ids=file_resolver_seed_ids,
+                        )
                     )
-                if file_resolver_seed_ids:
-                    file_resolver_seed_ids.update(
-                        _collect_class_tainted_self_attr_ids(cls_node, file_resolver_seed_ids)
+                if file_resolver_sources:
+                    file_resolver_sources.update(
+                        _collect_class_tainted_self_attr_sources(
+                            cls_node,
+                            file_resolver_sources,
+                            initial_taint=module_file_res_taint,
+                        )
                     )
 
-        if data_root_seed_ids or dir_resolver_seed_ids or file_resolver_seed_ids:
-            scopes: list[ast.AST] = [tree]
-            scopes.extend(
-                n for n in all_nodes if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
-            )
+        if data_root_sources or dir_resolver_sources or file_resolver_sources:
             reported_join_ids: set[int] = set()
-            for scope_node in scopes:
+            for scope_node in all_scopes:
                 scope_stmts = _scope_nodes(scope_node)
                 tainted_root = (
-                    _propagate_taint(scope_stmts, data_root_seed_ids) if data_root_seed_ids else {}
+                    _propagate_taint(
+                        scope_stmts,
+                        data_root_sources,
+                        initial_taint=module_root_taint if scope_node is not tree else None,
+                    )
+                    if data_root_sources
+                    else {}
                 )
                 tainted_dir_res = (
                     _propagate_taint(
                         scope_stmts,
-                        dir_resolver_seed_ids,
+                        dir_resolver_sources,
+                        initial_taint=module_dir_res_taint if scope_node is not tree else None,
                         stop_ids=file_resolver_seed_ids,
                     )
-                    if dir_resolver_seed_ids
+                    if dir_resolver_sources
                     else {}
                 )
                 tainted_file_res = (
-                    _propagate_taint(scope_stmts, file_resolver_seed_ids)
-                    if file_resolver_seed_ids
+                    _propagate_taint(
+                        scope_stmts,
+                        file_resolver_sources,
+                        initial_taint=module_file_res_taint if scope_node is not tree else None,
+                    )
+                    if file_resolver_sources
                     else {}
                 )
 
@@ -944,8 +1044,8 @@ def scan_module_paths(
                     expr: ast.AST,
                     _tainted: dict[str, set[int]] = tainted_root,
                 ) -> bool:
-                    return bool(data_root_seed_ids) and any(
-                        id(sub) in data_root_seed_ids
+                    return bool(data_root_sources) and any(
+                        id(sub) in data_root_sources
                         or (isinstance(sub, ast.Name) and sub.id in _tainted)
                         for sub in ast.walk(expr)
                     )
@@ -954,14 +1054,14 @@ def scan_module_paths(
                     expr: ast.AST,
                     _tainted: dict[str, set[int]] = tainted_dir_res,
                 ) -> bool:
-                    if not dir_resolver_seed_ids:
+                    if not dir_resolver_sources:
                         return False
                     stack: list[ast.AST] = [expr]
                     while stack:
                         sub = stack.pop()
                         if id(sub) in file_resolver_seed_ids:
                             continue
-                        if id(sub) in dir_resolver_seed_ids or (
+                        if id(sub) in dir_resolver_sources or (
                             isinstance(sub, ast.Name) and sub.id in _tainted
                         ):
                             return True
@@ -972,8 +1072,8 @@ def scan_module_paths(
                     expr: ast.AST,
                     _tainted: dict[str, set[int]] = tainted_file_res,
                 ) -> bool:
-                    return bool(file_resolver_seed_ids) and any(
-                        id(sub) in file_resolver_seed_ids
+                    return bool(file_resolver_sources) and any(
+                        id(sub) in file_resolver_sources
                         or (isinstance(sub, ast.Name) and sub.id in _tainted)
                         for sub in ast.walk(expr)
                     )
