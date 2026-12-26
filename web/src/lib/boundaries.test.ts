@@ -612,6 +612,12 @@ function isInsideTypePosition(node: ts.Node): boolean {
   return false;
 }
 
+function isStringConstFetch(expr: ts.Expression): boolean {
+  return (
+    (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) && expr.text === "fetch"
+  );
+}
+
 function extractTypedClientTokensFromTs(source: string, fileName: string): Set<TypedClientToken> {
   const sf = getTsAst(source, fileName);
   const found = new Set<TypedClientToken>();
@@ -621,6 +627,22 @@ function extractTypedClientTokensFromTs(source: string, fileName: string): Set<T
       if (node.text.includes("/api/v1")) found.add("/api/v1");
     } else if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
       if (node.text.includes("/api/v1")) found.add("/api/v1");
+    } else if (ts.isCallExpression(node)) {
+      let callee: ts.Expression = node.expression;
+      while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+      if (
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === "fetch") ||
+        (ts.isElementAccessExpression(callee) && isStringConstFetch(callee.argumentExpression))
+      ) {
+        found.add("fetch");
+      }
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      GLOBAL_FETCH_OBJECTS.has(node.expression.text) &&
+      isStringConstFetch(node.argumentExpression)
+    ) {
+      found.add("fetch");
     } else if (ts.isIdentifier(node)) {
       if (node.text === "API_BASE") {
         found.add("API_BASE");
@@ -653,6 +675,22 @@ function extractTypedClientTokensFromTs(source: string, fileName: string): Set<T
   return found;
 }
 
+function isEstreeStringFetch(node: Record<string, unknown> | null | undefined): boolean {
+  if (!node) return false;
+  if (node.type === "Literal" && node.value === "fetch") return true;
+  if (node.type === "TemplateLiteral" && Array.isArray(node.quasis)) {
+    const exprs = Array.isArray(node.expressions) ? node.expressions : [];
+    if (exprs.length === 0 && node.quasis.length === 1) {
+      const val = ((node.quasis[0] as Record<string, unknown> | undefined)?.value ?? {}) as Record<
+        string,
+        unknown
+      >;
+      return (val.cooked ?? val.raw) === "fetch";
+    }
+  }
+  return false;
+}
+
 function extractTypedClientTokensFromSvelte(
   source: string,
   fileRel: string,
@@ -683,7 +721,29 @@ function extractTypedClientTokensFromSvelte(
       ) {
         return;
       }
-      if (type === "Literal" && typeof rec.value === "string") {
+      if (type === "CallExpression") {
+        let callee = rec.callee as Record<string, unknown> | undefined;
+        if (callee?.type === "ChainExpression") {
+          callee = callee.expression as Record<string, unknown> | undefined;
+        }
+        if (callee?.type === "MemberExpression") {
+          const prop = callee.property as Record<string, unknown> | undefined;
+          if (
+            (!callee.computed && prop?.type === "Identifier" && prop.name === "fetch") ||
+            (Boolean(callee.computed) && isEstreeStringFetch(prop))
+          ) {
+            found.add("fetch");
+          }
+        }
+      } else if (
+        type === "MemberExpression" &&
+        rec.computed &&
+        isEstreeStringFetch(rec.property as Record<string, unknown> | undefined) &&
+        (rec.object as Record<string, unknown> | undefined)?.type === "Identifier" &&
+        GLOBAL_FETCH_OBJECTS.has(String((rec.object as Record<string, unknown> | undefined)?.name))
+      ) {
+        found.add("fetch");
+      } else if (type === "Literal" && typeof rec.value === "string") {
         if (rec.value.includes("/api/v1")) found.add("/api/v1");
       } else if (type === "TemplateElement") {
         const val = (rec.value ?? {}) as Record<string, unknown>;
@@ -967,13 +1027,12 @@ describe("web typed client boundary (R5, ADR-0032)", () => {
     );
   });
 
-  it("catches event.fetch and bracketed [\"fetch\"] calls in TS and Svelte (r3 F5)", () => {
+  it('catches event.fetch and bracketed ["fetch"] calls in TS and Svelte (r3 F5)', () => {
     const seeded = findTypedClientViolations(
       {
         "lib/station/event-fetch.ts":
           'export const load = (event: { fetch: typeof fetch }) => event.fetch("/x");\n',
-        "lib/station/bracket-fetch.ts":
-          'export const load = () => globalThis["fetch"]("/x");\n',
+        "lib/station/bracket-fetch.ts": 'export const load = () => globalThis["fetch"]("/x");\n',
         "lib/station/EventSvelte.svelte":
           '<script lang="ts">export let event: { fetch: typeof fetch }; const p = event.fetch("/x");</script>',
         "lib/station/BracketSvelte.svelte":
