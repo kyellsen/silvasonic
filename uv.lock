@@ -2811,17 +2811,27 @@ requires-dist = [
 name = "silvasonic-test-utils"
 source = { editable = "packages/test-utils" }
 dependencies = [
+    { name = "aiosqlite" },
     { name = "httpx" },
+    { name = "pydantic" },
     { name = "pytest" },
+    { name = "redis" },
     { name = "silvasonic-core" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "structlog" },
     { name = "testcontainers" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "aiosqlite", specifier = ">=0.21.0" },
     { name = "httpx", specifier = ">=0.27.0" },
+    { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pytest", specifier = ">=8.3.0" },
+    { name = "redis", specifier = ">=5.0.0" },
     { name = "silvasonic-core", editable = "packages/core" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0.0" },
+    { name = "structlog", specifier = ">=24.0.0" },
     { name = "testcontainers", specifier = ">=4.14.1" },
 ]
 

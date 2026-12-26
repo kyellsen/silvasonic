@@ -482,7 +482,7 @@ def _scan_module(
             bound = resolve_binding(local)
             if bound == "importlib.import_module":
                 return "importlib.import_module"
-            if bound == "builtins.__import__":
+            if bound in {"builtins.__import__", "importlib.__import__"}:
                 return "__import__"
             if bound == "runpy.run_module":
                 return "runpy.run_module"
@@ -491,7 +491,7 @@ def _scan_module(
         full = ".".join([root_bound, *chain[1:]]) if root_bound is not None else ".".join(chain)
         if full == "importlib.import_module":
             return "importlib.import_module"
-        if full == "builtins.__import__":
+        if full in {"builtins.__import__", "importlib.__import__"}:
             return "__import__"
         if full == "runpy.run_module":
             return "runpy.run_module"
@@ -513,13 +513,19 @@ def _scan_module(
                 "runpy",
                 "importlib.import_module",
                 "builtins.__import__",
+                "importlib.__import__",
                 "runpy.run_module",
             }:
                 return bound
             return None
         root_bound = resolve_binding(chain[0])
         full = ".".join([root_bound, *chain[1:]]) if root_bound is not None else ".".join(chain)
-        if full in {"importlib.import_module", "builtins.__import__", "runpy.run_module"}:
+        if full in {
+            "importlib.import_module",
+            "builtins.__import__",
+            "importlib.__import__",
+            "runpy.run_module",
+        }:
             return full
         return None
 
@@ -685,7 +691,12 @@ def _scan_module(
                 id(node) not in handled_dynamic_ref_ids
                 and not isinstance(node.ctx, ast.Store)
                 and (dyn_ref := resolved_dynamic_target(node))
-                in {"importlib.import_module", "builtins.__import__", "runpy.run_module"}
+                in {
+                    "importlib.import_module",
+                    "builtins.__import__",
+                    "importlib.__import__",
+                    "runpy.run_module",
+                }
             ):
                 mark_expr_chain(node)
                 dynamic.append(
@@ -1056,7 +1067,7 @@ def undeclared_dependency_violations(
         path
         for pattern in ("packages/*", "services/*", "central/*")
         for path in root.glob(pattern)
-        if path.is_dir() and path.name != "test-utils"
+        if path.is_dir()
     )
     for pkg_dir in pkg_dirs:
         pyproject = pkg_dir / "pyproject.toml"
@@ -1073,7 +1084,8 @@ def undeclared_dependency_violations(
         seen_missing: set[tuple[str, str]] = set()
         for path in sorted(src_root.rglob("*.py")):
             module = _module_name(path, src_root)
-            if imports_by_module is not None:
+            # The shared graph holds production modules only; the others are read here.
+            if graph is not None and imports_by_module is not None and module in graph.modules:
                 imports = imports_by_module.get(module, [])
             else:
                 tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -1194,6 +1206,14 @@ class TestImportRules:
                 if not (without_exc - with_all):
                     stale.append(f"{exc.importer}:{exc.scope} -> {exc.imported} ({group_name})")
         assert not stale, "exceptions no longer needed; strike them:\n" + "\n".join(stale)
+
+    def test_lazy_packages_are_resolved(self, graph: Graph) -> None:
+        """The rules see through ``core.schemas`` and ``core.database`` only via their ``_HOME``.
+
+        A renamed or computed table would hide every name behind the package, silently.
+        """
+        for package in ("silvasonic.core.schemas", "silvasonic.core.database"):
+            assert graph.lazy_exports.get(package), f"{package}: no literal _HOME table found"
 
     def test_every_service_has_modules(self, graph: Graph) -> None:
         """The lists name the packages there are: a renamed one would escape the rules."""
@@ -1909,3 +1929,13 @@ class TestReader:
             }
         )
         assert checked_violations(graph_else, fleet_rule) == set()
+
+    def test_dunder_import_of_importlib_is_caught(self) -> None:
+        """``importlib.__import__`` is the same function under a third name."""
+        for source in (
+            "import importlib\nimportlib.__import__('silvasonic.birdnet.labels')\n",
+            "from importlib import __import__ as load\nload('silvasonic.birdnet.labels')\n",
+            "import importlib\nload = importlib.__import__\n",
+        ):
+            _, dynamic, _ = _scan_module(ast.parse(source), "silvasonic.api.seed", is_package=False)
+            assert dynamic, source

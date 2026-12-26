@@ -19,23 +19,29 @@ without the test utilities) with ``ast`` and checks two invariants:
     production module builds a path under ``/var/lib/silvasonic``, ``/data``,
     the ``DEFAULT_*`` / ``*_ENV`` constants or path environment variables of
     ``core/paths.py``, or joins derived from ``data_root()`` (via ``/``,
-    f-strings, ``.format()``, ``.joinpath()``, ``os.path.join()``,
-    ``Path(a, b, ...)``, or ``+``, including through local variables,
+    ``/=``, f-strings, ``.format()``, ``.joinpath()``, ``os.path.join()``,
+    ``Path(a, b, ...)``, ``+``, or ``+=``, including through local variables,
     module-level constants, and ``self.<attr>`` inside the same class), nor
     climbs out of a resolver directory via ``.parent`` / ``.parents``,
-    ``.with_name()``, ``os.path.dirname()``, or ``".."`` path segments (for
+    ``.with_name()``, ``os.path.dirname()``, or a literal ``".."`` segment (for
     file resolvers ``database_path`` and ``marker_path``, one ``.parent`` is
     their own containing directory, while a second ``.parent`` or ``.parents``
     climbs out), unless explicitly listed in the ratcheted allowlists with its
     reason.
 
 **Known limits of both rules:** this is a static lint for ordinary code, not a
-cross-module dataflow proof.  In particular, it does not track:
+cross-module dataflow proof.  Most production code hands a resolved path on
+through a constructor argument or a settings field, where no write can be
+attributed to the resolver.  ``writers`` in :data:`RESOLVER_OWNERSHIP` is
+therefore largely a declaration of who may write, checked only where the write
+stands next to the resolver call.  In particular, the gate does not track:
 
+*   paths passed onward through a constructor argument (such as the worker
+    marker directory in ``silvasonic.controller.native_service``);
 *   paths passed onward through a settings attribute to another function or
     module for either rule 1 (writes through
     ``Path(settings.RECORDINGS_DIR) / "x"``) or rule 2 (joins or ``.parent``
-    on a settings attribute) — today's known places are
+    on a settings attribute) — examples today, not a full list, are
     ``silvasonic.api.settings`` (``API_ANALYZER_WORKSPACES_PATH``, defaulting
     to ``data_root() or DEFAULT_DATA_DIR``, joined with an analyzer name in
     ``silvasonic.api.routes.detections``, ``silvasonic.api.routes.species``,
@@ -46,6 +52,10 @@ cross-module dataflow proof.  In particular, it does not track:
 *   cross-function return values from local helper functions (e.g.
     ``def _root(): return data_root()``) or default parameter values
     (e.g. ``def f(r=data_root()): ...``);
+*   ``.parent`` and ``".."`` on a path bound in a class body: whether the
+    attribute is the directory or a file in it is not told apart there;
+*   ``%`` formatting of a path, and resolvers brought in by
+    ``from silvasonic.core.paths import *`` (ruff's F403 reports that import);
 *   indirect or custom filesystem write wrappers outside
     :data:`_WRITE_PATH_METHODS`, :data:`_WRITE_MODULE_FUNCS`, ``open()``, and
     ``os.open()`` with write flags.
@@ -466,6 +476,22 @@ def _is_dotdot_segment(expr: ast.AST) -> bool:
     return False
 
 
+class _ExpandAugmentedJoins(ast.NodeTransformer):
+    """Read ``p /= x`` and ``p += x`` as ``p = p / x`` and ``p = p + x``."""
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
+        """Replace one augmented join by the assignment it stands for."""
+        self.generic_visit(node)
+        if not isinstance(node.op, ast.Div | ast.Add):
+            return node
+        left = ast.parse(ast.unparse(node.target), mode="eval").body
+        joined = ast.BinOp(left=left, op=node.op, right=node.value)
+        assign = ast.Assign(targets=[node.target], value=joined)
+        for new in (*ast.walk(left), joined, assign):
+            ast.copy_location(new, node)
+        return assign
+
+
 def _child_functions(scope_node: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
     """Return direct nested functions/methods under ``scope_node`` without descending past them."""
     children: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
@@ -647,8 +673,14 @@ def _collect_class_tainted_self_attr_sources(
     *,
     initial_taint: Mapping[str, set[int]] | None = None,
     stop_ids: Collection[int] = (),
+    class_body: bool = True,
 ) -> dict[int, set[int]]:
-    """Map ``self.<attr>`` load node ids in ``class_node`` to originating seed ids."""
+    """Map ``self.<attr>`` load node ids in ``class_node`` to originating seed ids.
+
+    An attribute is set by a method (``self.x = ...``) or in the class body
+    (``x = ...``, a dataclass field with a default), the latter unless
+    ``class_body`` is false.  ``<Class>.x`` counts like ``self.x``.
+    """
     methods = [
         node for node in class_node.body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
     ]
@@ -659,10 +691,25 @@ def _collect_class_tainted_self_attr_sources(
         if (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
-            and node.value.id == "self"
+            and node.value.id in {"self", class_node.name}
         ):
             return node.attr
         return None
+
+    for stmt in class_node.body if class_body else ():
+        if not isinstance(stmt, ast.Assign | ast.AnnAssign) or stmt.value is None:
+            continue
+        ids: set[int] = set()
+        for sub in ast.walk(stmt.value):
+            if id(sub) in stop_set:
+                continue
+            ids.update(seed_sources.get(id(sub), ()))
+            if initial_taint and isinstance(sub, ast.Name):
+                ids.update(initial_taint.get(sub.id, ()))
+        if ids:
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for name in (n for target in targets for n in _target_names(target)):
+                tainted_attrs.setdefault(name, set()).update(ids)
 
     for _ in range(4):
         changed = False
@@ -808,6 +855,7 @@ def scan_module_paths(
 ) -> tuple[list[ResolverCall], list[HandBuiltPath]]:
     """Scan ``tree`` for resolver uses (with read/write classification) and hand-built paths."""
     pkg = _package(module)
+    tree = _ExpandAugmentedJoins().visit(tree)
     doc_ids = _docstring_ids(tree)
     path_exports = core_path_exports(ROOT) if exports is None else exports
     default_consts = path_exports.default_constants
@@ -884,7 +932,14 @@ def scan_module_paths(
 
     # Collect resolver calls and non-call references (callbacks like `default_factory=resolver`)
     # grouped by enclosing function (or module top-level).
-    scope_calls: dict[int, tuple[ast.AST, list[tuple[ast.Call, str]]]] = {}
+    # A resolver given as ``default_factory`` is called when the object is made, so it
+    # counts as a call.
+    factory_ids = {
+        id(node.value)
+        for node in all_nodes
+        if isinstance(node, ast.keyword) and node.arg == "default_factory"
+    }
+    scope_calls: dict[int, tuple[ast.AST, list[tuple[ast.expr, str]]]] = {}
     handled_expr_ids: set[int] = set()
     bare_refs: list[ResolverCall] = []
 
@@ -915,15 +970,18 @@ def scan_module_paths(
                     cur = cur.value
                 handled_expr_ids.add(id(cur))
                 rkey = f"{rname}:<dynamic>" if rname in ANALYZER_SCOPED_RESOLVERS else rname
-                bare_refs.append(
-                    ResolverCall(
-                        module=module,
-                        package=pkg,
-                        line=node.lineno,
-                        resolver_key=rkey,
-                        writes=False,
+                if id(node) in factory_ids:
+                    scope_calls.setdefault(id(enclosing), (enclosing, []))[1].append((node, rkey))
+                else:
+                    bare_refs.append(
+                        ResolverCall(
+                            module=module,
+                            package=pkg,
+                            line=node.lineno,
+                            resolver_key=rkey,
+                            writes=False,
+                        )
                     )
-                )
         next_enclosing = (
             node if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) else enclosing
         )
@@ -1118,6 +1176,9 @@ def scan_module_paths(
             elif (
                 isinstance(node, ast.Name | ast.Attribute)
                 and _resolve_full_name(node, bindings) == "silvasonic.core.paths.DEFAULT_DATA_DIR"
+            ) or (
+                id(node) in factory_ids
+                and resolver_name_of_full(_resolve_full_name(node, bindings)) == "data_root"
             ):
                 data_root_seed_ids.add(id(node))
 
@@ -1159,6 +1220,7 @@ def scan_module_paths(
                             dir_resolver_sources,
                             initial_taint=module_dir_res_taint,
                             stop_ids=file_resolver_seed_ids,
+                            class_body=False,
                         )
                     )
                 if file_resolver_sources:
@@ -1205,6 +1267,7 @@ def scan_module_paths(
                                     dir_resolver_sources,
                                     initial_taint=module_dir_res_taint,
                                     stop_ids=file_resolver_seed_ids,
+                                    class_body=False,
                                 )
                             )
             root_taint_by_scope = (
@@ -2107,3 +2170,82 @@ class TestSeededPathViolations:
             "birdnet.to_thread_func" in msg and "recorder_dir" in msg and "writes" in msg
             for msg in own_v
         ), own_v
+
+    def test_class_body_attributes_carry_the_path_into_methods(self) -> None:
+        """A path bound in the class body is written through ``self.<attr>`` or the class name."""
+        sources = _sources_of(
+            {
+                "silvasonic.birdnet.dataclass_field": (
+                    "from dataclasses import dataclass, field\n"
+                    "from pathlib import Path\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "@dataclass\n"
+                    "class Wiper:\n"
+                    "    rec: Path = field(default_factory=recorder_dir)\n"
+                    "    def wipe(self):\n"
+                    "        (self.rec / 'a.flac').unlink()\n"
+                ),
+                "silvasonic.birdnet.class_constant": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "class Wiper:\n"
+                    "    rec = recorder_dir()\n"
+                    "    def wipe(self):\n"
+                    "        (Wiper.rec / 'a.flac').unlink()\n"
+                ),
+                "silvasonic.birdnet.class_reader": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "class Reader:\n"
+                    "    rec = recorder_dir()\n"
+                    "    def names(self):\n"
+                    "        return sorted(self.rec.iterdir())\n"
+                ),
+            }
+        )
+        own_v, _, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        for module in ("dataclass_field", "class_constant"):
+            assert any(
+                f"birdnet.{module}" in msg and "recorder_dir" in msg and "writes" in msg
+                for msg in own_v
+            ), own_v
+        assert not any("birdnet.class_reader" in msg for msg in own_v), own_v
+
+    def test_augmented_joins_and_field_roots_are_joins(self) -> None:
+        """``p /= x`` and ``p += x`` count like ``p = p / x`` and ``p = p + x``."""
+        sources = _sources_of(
+            {
+                "silvasonic.processor.aug_root": (
+                    "from silvasonic.core.paths import data_root\n"
+                    "def build():\n"
+                    "    p = data_root()\n"
+                    "    p /= 'recorder'\n"
+                    "    return p\n"
+                ),
+                "silvasonic.processor.field_root": (
+                    "from dataclasses import dataclass, field\n"
+                    "from pathlib import Path\n"
+                    "from silvasonic.core.paths import data_root\n"
+                    "@dataclass\n"
+                    "class Where:\n"
+                    "    root: Path = field(default_factory=data_root)\n"
+                    "    def build(self):\n"
+                    "        return self.root / 'recorder'\n"
+                ),
+                "silvasonic.processor.aug_escape": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def escape():\n"
+                    "    p = recorder_dir()\n"
+                    "    p /= '..'\n"
+                    "    return p\n"
+                ),
+                "silvasonic.processor.aug_string": (
+                    "from silvasonic.core.paths import data_root\n"
+                    "def build():\n"
+                    "    p = str(data_root())\n"
+                    "    p += '/recorder'\n"
+                    "    return p\n"
+                ),
+            }
+        )
+        _, hb_v, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        for module in ("aug_root", "field_root", "aug_escape", "aug_string"):
+            assert any(f"processor.{module}" in msg for msg in hb_v), hb_v
