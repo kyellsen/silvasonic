@@ -326,7 +326,8 @@ class FileCountryStore:
             return None
         try:
             return normalize_country(self.path.read_text(encoding="utf-8"))
-        except OSError:
+        except (OSError, UnicodeError) as exc:
+            log.warning("network_helper.country_load_failed", error=type(exc).__name__)
             return None
 
     async def set_country(self, country: str) -> None:
@@ -429,9 +430,8 @@ class SystemDBusClient:
             proxy = bus.get_proxy_object(bus_name, object_path, introspection)
             return proxy.get_interface(interface)
         except Exception as exc:
-            if self._bus is not None and not getattr(self._bus, "connected", True):
-                self._bus = None
-            raise NetworkManagerUnavailableError() from exc
+            self._handle_bus_error(exc)
+            raise
 
     async def call_method(
         self,
@@ -805,7 +805,12 @@ class DBusNetworkManagerBackend:
         known_ssids = {p.ssid for p in await self.list_wifi_profiles()}
         best_by_ssid: dict[str, network.VisibleWifiNetwork] = {}
         for ap_path in ap_paths:
-            ap = await self._dbus.get_all_properties(NM_BUS_NAME, ap_path, NM_AP_IFACE)
+            try:
+                ap = await self._dbus.get_all_properties(NM_BUS_NAME, ap_path, NM_AP_IFACE)
+            except NetworkManagerUnavailableError:
+                raise
+            except Exception:
+                continue  # Access point vanished between GetAllAccessPoints and read
             ssid = decode_ssid(ap.get("Ssid", b""))
             if not ssid:
                 continue  # hidden AP omitted (ADR-0048)

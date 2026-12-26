@@ -18,7 +18,7 @@ import asyncio
 import contextlib
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -52,7 +52,7 @@ class TrialStateStore:
             return None
         try:
             return network.WifiTrial.model_validate_json(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValidationError) as exc:
+        except (OSError, UnicodeError, ValidationError) as exc:
             log.warning("network_helper.state_load_failed", error=type(exc).__name__)
             return None
 
@@ -108,56 +108,32 @@ class NetworkHelperService:
     async def reconcile_startup_trial(self) -> None:
         """Reconcile a persisted ``running`` trial against NetworkManager on startup.
 
-        - If NetworkManager still holds an active checkpoint (quick daemon
-          restart during an in-flight trial), keep ``outcome == "running"`` so
-          the write lock stays intact until the trial finishes or rolls back,
-          and spawn a background monitor task to track completion.
-        - If NetworkManager reports no active checkpoints, resolve immediately
-          (``connected`` if the target profile is active, else ``rolled_back``).
-        - If NetworkManager is temporarily unreachable on startup, stay
-          ``running`` only while ``started_at + trial_timeout_s`` is still in
-          the future; otherwise resolve immediately as ``rolled_back / timeout``.
+        - While NetworkManager lists an active Wi-Fi checkpoint, keep
+          ``outcome == "running"`` and refuse writes regardless of wall-clock
+          ``started_at``, monitoring in the background until commit or rollback.
+        - If NetworkManager reports no active Wi-Fi checkpoints, resolve
+          immediately (removing any replaced profile if already connected, else
+          recording ``rolled_back / timeout``).
+        - If NetworkManager does not answer, keep ``outcome == "running"`` and
+          apply ``trial_timeout_s`` on a monotonic clock until NM answers or
+          the monotonic timeout elapses.
         """
         trial = self._last_trial
         if trial is None or trial.outcome != "running":
             return
 
-        now = self._clock()
-        elapsed = (now - trial.started_at).total_seconds()
         checkpoints: list[str] | None
         try:
             checkpoints = await self.backend.list_active_checkpoints()
         except Exception:
             checkpoints = None
 
-        if checkpoints is not None:
-            if not checkpoints:
-                await self._finish_recovered_trial(trial)
-                return
-            remaining_s = (
-                max(
-                    0.5,
-                    min(
-                        float(self.trial_timeout_s), float(self.trial_timeout_s) - max(0.0, elapsed)
-                    ),
-                )
-                + 1.0
-            )
-            self._trial_task = asyncio.create_task(
-                self._monitor_recovered_trial(trial=trial, remaining_s=remaining_s),
-                name=f"wifi-trial-recovery-{trial.network_id}",
-            )
+        if checkpoints is not None and not checkpoints:
+            await self._finish_recovered_trial(trial, active_checkpoints=())
             return
 
-        if elapsed >= self.trial_timeout_s:
-            self._mark_trial_rolled_back(trial)
-            return
-
-        remaining_s = max(
-            0.5, min(float(self.trial_timeout_s), float(self.trial_timeout_s) - max(0.0, elapsed))
-        )
         self._trial_task = asyncio.create_task(
-            self._monitor_recovered_trial(trial=trial, remaining_s=remaining_s),
+            self._monitor_recovered_trial(trial=trial),
             name=f"wifi-trial-recovery-{trial.network_id}",
         )
 
@@ -171,12 +147,53 @@ class NetworkHelperService:
         )
         self._last_trial = finished
         self._state_store.save(finished)
+        log.info(
+            "network_helper.trial_finished",
+            network_id=finished.network_id,
+            outcome=finished.outcome,
+            reason=finished.reason,
+        )
+
+    async def _commit_trial(
+        self,
+        trial: network.WifiTrial,
+        *,
+        checkpoints: Sequence[str],
+    ) -> network.WifiTrial:
+        """Commit every active checkpoint first; delete the replaced profile only afterwards.
+
+        If any ``destroy_checkpoint`` fails (for example, NetworkManager already
+        rolled back), return ``rolled_back / timeout`` and leave the old profile
+        untouched.
+        """
+        for cp_id in checkpoints:
+            try:
+                await self.backend.destroy_checkpoint(cp_id)
+            except Exception as exc:
+                log.warning("network_helper.checkpoint_commit_failed", error=type(exc).__name__)
+                return trial.model_copy(
+                    update={
+                        "outcome": "rolled_back",
+                        "reason": "timeout",
+                        "finished_at": self._clock(),
+                    }
+                )
+        if trial.replaces_network_id is not None:
+            with contextlib.suppress(Exception):
+                await self.backend.remove_wifi_profile(trial.replaces_network_id)
+        return trial.model_copy(
+            update={
+                "outcome": "connected",
+                "reason": None,
+                "finished_at": self._clock(),
+            }
+        )
 
     async def _finish_recovered_trial(
         self,
         trial: network.WifiTrial,
         *,
-        active_checkpoints: list[str] | None = None,
+        active_checkpoints: Sequence[str],
     ) -> None:
         connected = False
         try:
@@ -185,19 +202,7 @@ class NetworkHelperService:
             connected = False
 
         if connected:
-            for cp_id in active_checkpoints or ():
-                with contextlib.suppress(Exception):
-                    await self.backend.destroy_checkpoint(cp_id)
-            if trial.replaces_network_id is not None:
-                with contextlib.suppress(Exception):
-                    await self.backend.remove_wifi_profile(trial.replaces_network_id)
-            finished = trial.model_copy(
-                update={
-                    "outcome": "connected",
-                    "reason": None,
-                    "finished_at": self._clock(),
-                }
-            )
+            finished = await self._commit_trial(trial, checkpoints=active_checkpoints)
         else:
             finished = trial.model_copy(
                 update={
@@ -219,11 +224,10 @@ class NetworkHelperService:
         self,
         *,
         trial: network.WifiTrial,
-        remaining_s: float,
     ) -> None:
-        deadline = time.monotonic() + remaining_s
+        unreachable_since: float | None = None
         try:
-            while time.monotonic() < deadline:
+            while True:
                 checkpoints: list[str] | None
                 try:
                     checkpoints = await self.backend.list_active_checkpoints()
@@ -231,8 +235,9 @@ class NetworkHelperService:
                     checkpoints = None
 
                 if checkpoints is not None:
+                    unreachable_since = None
                     if not checkpoints:
-                        await self._finish_recovered_trial(trial)
+                        await self._finish_recovered_trial(trial, active_checkpoints=())
                         return
                     try:
                         if await self.backend.is_wifi_profile_connected(trial.network_id):
@@ -242,14 +247,17 @@ class NetworkHelperService:
                             return
                     except Exception:
                         pass
+                else:
+                    now_mono = time.monotonic()
+                    if unreachable_since is None:
+                        unreachable_since = now_mono
+                    if now_mono - unreachable_since >= float(self.trial_timeout_s):
+                        self._mark_trial_rolled_back(trial)
+                        return
 
-                sleep_for = min(_RECOVERY_POLL_INTERVAL_S, deadline - time.monotonic())
-                if sleep_for <= 0:
-                    break
-                await asyncio.sleep(sleep_for)
+                await asyncio.sleep(_RECOVERY_POLL_INTERVAL_S)
         except asyncio.CancelledError:
             raise
-        await self._finish_recovered_trial(trial)
 
     @property
     def last_trial(self) -> network.WifiTrial | None:
@@ -443,17 +451,7 @@ class NetworkHelperService:
                 timeout_s=float(self.trial_timeout_s),
             )
             if result.connected:
-                await self.backend.destroy_checkpoint(checkpoint_id)
-                if trial.replaces_network_id is not None:
-                    with contextlib.suppress(Exception):
-                        await self.backend.remove_wifi_profile(trial.replaces_network_id)
-                finished = trial.model_copy(
-                    update={
-                        "outcome": "connected",
-                        "reason": None,
-                        "finished_at": self._clock(),
-                    }
-                )
+                finished = await self._commit_trial(trial, checkpoints=(checkpoint_id,))
             else:
                 with contextlib.suppress(Exception):
                     await self.backend.rollback_checkpoint(checkpoint_id)

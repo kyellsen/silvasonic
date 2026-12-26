@@ -96,7 +96,7 @@ def resolve_group_gid(group: str | int) -> int:
     """Resolve a group name or numeric GID string to an integer GID."""
     if isinstance(group, int):
         return group
-    if group.isdigit():
+    if group.isascii() and group.isdigit():
         return int(group)
     try:
         return grp.getgrnam(group).gr_gid

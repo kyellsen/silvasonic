@@ -164,6 +164,7 @@ async def run_daemon(
     *,
     backend: NetworkManagerBackend | None = None,
     stop_event: asyncio.Event | None = None,
+    _logged: list[bool] | None = None,
 ) -> None:
     """Start the Unix socket server, notify systemd, and wait until shutdown."""
     configure_logging(service_name="network-helper")
@@ -171,9 +172,13 @@ async def run_daemon(
         cfg = config if config is not None else HelperConfig.from_env()
     except UnknownAllowedUserError as exc:
         log.error("network_helper.unknown_allowed_user", username=exc.username)
+        if _logged is not None:
+            _logged[0] = True
         raise
     except HelperConfigError as exc:
         log.error("network_helper.invalid_config", error=str(exc))
+        if _logged is not None:
+            _logged[0] = True
         raise
 
     nm_backend: NetworkManagerBackend = (
@@ -216,6 +221,8 @@ async def run_daemon(
             group=exc.group,
             error=str(exc),
         )
+        if _logged is not None:
+            _logged[0] = True
         raise
     except (SocketSetupError, OSError) as exc:
         for sig in installed_signals:
@@ -225,6 +232,8 @@ async def run_daemon(
             socket=str(cfg.socket_path),
             error=str(exc),
         )
+        if _logged is not None:
+            _logged[0] = True
         raise
     except BaseException:
         for sig in installed_signals:
@@ -245,9 +254,17 @@ async def run_daemon(
 
 def main() -> None:
     """CLI entry point for ``python -m silvasonic.network_helper``."""
+    logged = [False]
     try:
-        asyncio.run(run_daemon())
-    except HelperStartupError, SocketSetupError:
+        asyncio.run(run_daemon(_logged=logged))
+    except Exception as exc:
+        if not logged[0]:
+            configure_logging(service_name="network-helper")
+            log.error(
+                "network_helper.startup_failed",
+                error=type(exc).__name__,
+                detail=str(exc),
+            )
         sys.exit(1)
 
 
