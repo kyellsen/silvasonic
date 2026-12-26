@@ -167,7 +167,11 @@ _CONTAINER_START_RE = re.compile(
 )
 _SKIPPED_DIR_NAMES = frozenset({"__pycache__", ".venv", ".tmp", "node_modules", ".git", "target"})
 _SKIPPED_SUFFIXES = frozenset({".md", ".gpg", ".pem"})
-_SERVICE_DEPENDENCY_KEYS = frozenset({"Wants", "Requires", "BindsTo", "Requisite", "PartOf"})
+_SERVICE_DEPENDENCY_KEYS = frozenset(
+    {"Wants", "Requires", "BindsTo", "Requisite", "PartOf", "Unit", "Service"}
+)
+_SYSTEMD_UNIT_SUFFIXES: tuple[str, ...] = (".service", ".target", ".timer", ".socket")
+_SYSTEMD_DROPIN_SUFFIXES: tuple[str, ...] = tuple(f"{s}.d" for s in _SYSTEMD_UNIT_SUFFIXES)
 
 
 def _app_dirs(parent: Path) -> list[Path]:
@@ -317,7 +321,7 @@ def _service_starts_app(
     """Return True if systemd ``*.service`` or drop-in ``*.service.d/*.conf`` starts this app."""
     if service_path.name in unit_names:
         return True
-    if service_path.parent.name.endswith(".service.d"):
+    if service_path.parent.name.endswith(_SYSTEMD_DROPIN_SUFFIXES):
         dropin_unit = service_path.parent.name.removesuffix(".d")
         if dropin_unit in unit_names:
             return True
@@ -345,14 +349,16 @@ def _service_starts_app(
 
 
 def _iter_systemd_files(root: Path) -> list[Path]:
-    """Walk ``root`` pruning ignored directories and return ``*.service`` and drop-in ``*.conf``."""
+    """Walk ``root`` pruning ignored dirs and return systemd units and their drop-in ``*.conf``."""
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in _SKIPPED_DIR_NAMES)
         parent = Path(dirpath)
-        in_dropin = parent.name.endswith(".service.d")
+        in_dropin = parent.name.endswith(_SYSTEMD_DROPIN_SUFFIXES)
         for filename in sorted(filenames):
-            if filename.endswith(".service") or (in_dropin and filename.endswith(".conf")):
+            if filename.endswith(_SYSTEMD_UNIT_SUFFIXES) or (
+                in_dropin and filename.endswith(".conf")
+            ):
                 found.append(parent / filename)
     return found
 
