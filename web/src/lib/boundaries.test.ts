@@ -784,6 +784,21 @@ describe("web import boundaries (ADR-0058 §2.3)", () => {
     expect(seeded).toHaveLength(5);
   });
 
+  it("catches wide import.meta.glob patterns that reach across classified folders (r3 F4)", () => {
+    const seeded = findBoundaryViolations(
+      {
+        "lib/fleet/WideGlob.ts": 'export const mods = import.meta.glob("../**/*.svelte");\n',
+        "lib/fleet/BraceGlob.ts":
+          'export const mods = import.meta.glob("../{station,review}/*.ts");\n',
+        "lib/station/MicrophoneForm.svelte": "<div />",
+        "lib/station/forecast.ts": "export const x = 1;\n",
+      },
+      {},
+    ).violations;
+    expect(seeded.some((msg) => msg.includes("lib/fleet/WideGlob.ts"))).toBe(true);
+    expect(seeded.some((msg) => msg.includes("lib/fleet/BraceGlob.ts"))).toBe(true);
+  });
+
   it("catches L3 transitive fleet -> shared -> station imports", () => {
     const seeded = findBoundaryViolations(
       {
