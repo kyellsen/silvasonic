@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import uuid
@@ -80,6 +81,45 @@ def _enrol_child_for(disk_obj: Any, **kw: Any) -> Any:
         )
 
     return _c
+
+
+def _snapshot_ext4_tree(
+    disk_path: Path, data_off: int
+) -> dict[str, tuple[str, int, int, int, str | None]]:
+    """Return recursive ext4 snapshot: path -> (kind, uid, gid, mode, sha256)."""
+    target = f"{disk_path}?offset={data_off}"
+    entries: dict[str, tuple[str, int, int, int, str | None]] = {}
+    queue: list[str] = ["/"]
+    while queue:
+        cur = queue.pop(0)
+        proc = subprocess.run(
+            ["debugfs", "-R", f'ls -p "{cur}"', target],
+            capture_output=True,
+            check=True,
+        )
+        for raw_line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line.startswith("/"):
+                continue
+            parts = line.split("/")
+            if len(parts) < 6:
+                continue
+            mode_int = int(parts[2], 8)
+            uid = int(parts[3])
+            gid = int(parts[4])
+            name = parts[5]
+            if not name or name in {".", "..", "lost+found"}:
+                continue
+            full = f"{cur.rstrip('/')}/{name}"
+            if stat.S_ISDIR(mode_int):
+                entries[full] = ("dir", uid, gid, stat.S_IMODE(mode_int), None)
+                queue.append(full)
+            elif stat.S_ISREG(mode_int):
+                digest = hashlib.sha256(_debugfs_cat(disk_path, data_off, full)).hexdigest()
+                entries[full] = ("regular", uid, gid, stat.S_IMODE(mode_int), digest)
+            else:
+                entries[full] = ("other", uid, gid, stat.S_IMODE(mode_int), None)
+    return entries
 
 
 def _write_offline_medium(
@@ -568,34 +608,24 @@ class TestEnrolExecutionAndInvarianceR8:
                     disk_path, part.start_lba * sec_sz, part.size_sectors * sec_sz
                 )
 
-        preserved_paths = (
-            "/identity/station-id",
-            "/identity/credentials/encryption-key",
-            "/identity/gateway.env",
-            "/identity/station-seed.yml",
-            "/identity/update.env",
-            "/update/state.json",
-            "/update/provisioned.json",
-            "/host/machine-id",
-            "/host/hostname",
-            "/host/ssh/ssh_host_ed25519_key",
-            "/host/ssh/ssh_host_ed25519_key.pub",
-            "/host/ssh/authorized_keys/station",
-            "/silvasonic/recorder/mic0/data/raw/seg001.flac",
-        )
-        data_files_before = {
-            p: (_debugfs_stat_entry(disk_path, data_off, p), _debugfs_cat(disk_path, data_off, p))
-            for p in preserved_paths
-        }
-        assert not _debugfs_exists(disk_path, data_off, "/identity/fleet.env")
-        assert not _debugfs_exists(disk_path, data_off, "/identity/credentials/fleet-token")
+        # F5: snapshot EVERY directory, file, owner, group, mode, and file digest on `data`.
+        tree_before = _snapshot_ext4_tree(disk_path, data_off)
+        assert "/identity/station-id" in tree_before
+        assert "/identity/credentials" in tree_before
+        assert "/host/ssh/ssh_host_ed25519_key" in tree_before
+        assert "/silvasonic" in tree_before
+        assert "/silvasonic/recorder/mic0/data/raw/seg001.flac" in tree_before
+        assert "/identity/fleet.env" not in tree_before
+        assert "/identity/credentials/fleet-token" not in tree_before
 
-        # Spy on posix_fadvise to confirm page cache is dropped before read-back.
-        fadvise_calls: list[tuple[int, int, int]] = []
+        # Spy on posix_fadvise + step order to prove page cache is dropped AFTER the last write
+        # (fleet.env) and BEFORE final read-back (F5).
+        events_trace: list[tuple[str, Any]] = []
         orig_fadvise = os.posix_fadvise
 
         def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
-            fadvise_calls.append((offset, length, advice))
+            if advice == os.POSIX_FADV_DONTNEED:
+                events_trace.append(("fadvise_dontneed", offset))
             orig_fadvise(fd, offset, length, advice)
 
         monkeypatch.setattr(os, "posix_fadvise", _spy_fadvise)
@@ -608,17 +638,27 @@ class TestEnrolExecutionAndInvarianceR8:
             fleet_transport=tr,
             facts_reader=lambda: [disk],
             confirm_fn=lambda _p: "y",
-            enrol_child_runner=_enrol_child_for(disk),
+            enrol_child_runner=_enrol_child_for(
+                disk, _step_hook=lambda pt: events_trace.append(("step", pt))
+            ),
             _allow_sparse_file_for_tests=True,
         )
         assert enrol_res.station_id == write_res.station_id
         assert enrol_res.token_id != stray_id
         assert enrol_res.token_status == "minted"
 
-        # Page cache dropped for data before read-back.
-        assert any(
-            off == data_off and adv == os.POSIX_FADV_DONTNEED for off, _ln, adv in fadvise_calls
-        ), fadvise_calls
+        # Page cache MUST be dropped for data AFTER the last write (after_write_fleet_env) and
+        # BEFORE final read-back completes (after_readback) (F5).
+        idx_last_write = events_trace.index(("step", "after_write_fleet_env"))
+        idx_readback = events_trace.index(("step", "after_readback"))
+        post_write_drops = [
+            ev
+            for ev in events_trace[idx_last_write:idx_readback]
+            if ev == ("fadvise_dontneed", data_off)
+        ]
+        assert post_write_drops, (
+            f"expected POSIX_FADV_DONTNEED after fleet.env write: {events_trace}"
+        )
 
         # Exactly one token on server (stray revoked).
         tokens = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
@@ -660,10 +700,18 @@ class TestEnrolExecutionAndInvarianceR8:
                 got = _hash_range(disk_path, part.start_lba * sec_sz, part.size_sectors * sec_sz)
             assert got == want_hash, f"partition {label} changed during enrol"
 
-        # Every other file on data has identical stat and identical bytes.
-        for p, (want_stat, want_bytes) in data_files_before.items():
-            assert _debugfs_stat_entry(disk_path, data_off, p) == want_stat, p
-            assert _debugfs_cat(disk_path, data_off, p) == want_bytes, p
+        # F5: EVERY other entry on `data` (directories, files, uid, gid, mode, bytes) is unchanged.
+        tree_after = _snapshot_ext4_tree(disk_path, data_off)
+        assert set(tree_after) - set(tree_before) == {
+            "/identity/fleet.env",
+            "/identity/credentials/fleet-token",
+        }
+        assert set(tree_before) - set(tree_after) == set()
+        for entry_path, want_entry in tree_before.items():
+            assert tree_after[entry_path] == want_entry, (
+                f"data entry {entry_path} mutated during enrol: "
+                f"before={want_entry} after={tree_after[entry_path]}"
+            )
         disk_path.unlink(missing_ok=True)
 
     def test_r8_root_child_repeats_r7_check_on_opened_device_if_medium_swapped(
@@ -724,8 +772,81 @@ class TestEnrolExecutionAndInvarianceR8:
         assert _sparse_disk_fingerprint(other_path) == before_other
         # Minted token must have been revoked after child refusal (R10).
         assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+
+        # F5: also prove the child repeats the R7 check itself even when check_inspected_contents
+        # is False (bypassing _verify_inspected_medium_unchanged) on a finished other-station card.
+        from _provision import staging, writer_child
+
+        before_card_a = _sparse_disk_fingerprint(card_a_path)
+        with staging.stage_fleet_credentials(
+            fleet_url="https://fleet.example.invalid",
+            fleet_token="sft_test_token_value_123456",
+            silvasonic_gid=450,
+        ) as staged_creds:
+            direct_plan = writer_child.EnrolPlan(
+                device_path=str(card_a_path),
+                expected_real_path=str(card_a_path.resolve()),
+                expected_model=disk_a.model,
+                expected_serial=disk_a.serial,
+                expected_size_bytes=disk_a.size_bytes,
+                expected_st_rdev=disk_a.st_rdev,
+                expected_st_ino=disk_a.st_ino,
+                expected_station_id=str(uuid.uuid4()),
+                fleet_env_path=str(staged_creds.fleet_env_path),
+                fleet_token_path=str(staged_creds.fleet_token_path),
+                expected_silvasonic_gid=450,
+                check_inspected_contents=False,
+            )
+            with pytest.raises(disks.DiskRefusalError, match="another station"):
+                writer_child.execute_enrol_plan(
+                    direct_plan,
+                    facts_reader=lambda: [disk_a],
+                    _allow_sparse_file_for_tests=True,
+                )
+        assert _sparse_disk_fingerprint(card_a_path) == before_card_a
         card_a_path.unlink(missing_ok=True)
         other_path.unlink(missing_ok=True)
+
+    def test_r8_corrupted_fleet_env_bytes_caught_by_final_readback(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """R8 (F5): corrupting /identity/fleet.env before final read-back raises ReadbackError."""
+        from _provision import writer, writer_child
+        from silvasonic_layout import table
+
+        _b, _c, batch, _s, disk_path, disk, _res = _write_offline_medium(tmp_path)
+        parsed = table.parse_gpt(disk_path)
+        data_off = next(p for p in parsed.partitions if p.label == "data").start_lba * 512
+
+        bad_env = tmp_path / "bad_env.txt"
+        bad_env.write_text("SILVASONIC_FLEET_URL=https://wrong.example.invalid\n", encoding="utf-8")
+
+        def _corrupt_env(point: str) -> None:
+            if point == "after_write_fleet_env":
+                script = tmp_path / "corrupt_r8.debugfs"
+                script.write_text(
+                    f'rm /identity/fleet.env\nwrite "{bad_env}" /identity/fleet.env\n',
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    ["debugfs", "-w", "-f", str(script), f"{disk_path}?offset={data_off}"],
+                    check=True,
+                    capture_output=True,
+                )
+
+        with pytest.raises(writer_child.ReadbackError, match=r"fleet\.env"):
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(real_fleet_client),
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(disk, _step_hook=_corrupt_env),
+                _allow_sparse_file_for_tests=True,
+            )
+        disk_path.unlink(missing_ok=True)
 
 
 class TestEnrolDirtyJournalR9:
