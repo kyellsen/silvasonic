@@ -1484,3 +1484,50 @@ class TestReview2FindingL1RefusedReplaceAllowsEnrol:
 
         orig_path.unlink(missing_ok=True)
         bad_path.unlink(missing_ok=True)
+
+    def test_l2_replace_with_wipe_accepts_own_old_card_with_typed_serial(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """L2 (review 2, probe q1): replace --wipe on own old card accepts the typed serial."""
+        from _provision import writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, old_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Wipe Own",),
+            station_name="Wipe Own",
+            serial="OWN-WIPE-42",
+            disk_name="own_wipe.raw",
+            add_recording=True,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        prompts: list[str] = []
+
+        def _confirm(prompt: str) -> str:
+            prompts.append(prompt)
+            return "OWN-WIPE-42"
+
+        rep = writer.replace_station(
+            batch,
+            station_name="Wipe Own",
+            device=old_path,
+            wipe=True,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [old_disk],
+            confirm_fn=_confirm,
+            child_runner=_write_child_for(old_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep.station_id == w_res.station_id
+        assert rep.gpt_guid != w_res.gpt_guid
+        assert len(prompts) == 1
+        assert "OWN-WIPE-42" in prompts[0]
+        assert "recordings found" in prompts[0].lower()
+        old_path.unlink(missing_ok=True)
