@@ -709,11 +709,41 @@ def _provision_full_medium(
     if is_replace:
         if station_name is None:
             raise WriteError("--station <name> is required for replace")
+        allow_reported_started = False
+        started_only_sid = ledger.started_only_station_id_for_replace(
+            ledger_path,
+            batch_id=spec.batch_id,
+            candidates=candidates,
+            station_name=station_name,
+        )
+        if started_only_sid is not None and resolved_admin_url is not None:
+            # Review 4 L4: if the ledger only has `started` (e.g. lost `written` line) but
+            # the fleet server already has a report from this station_id, that report proves
+            # a medium was finished and `replace` is allowed.
+            probe_client = fleet_client.FleetAdminClient(
+                resolved_admin_url,
+                redactor=redactor,
+                transport=fleet_transport,
+            )
+            try:
+                st_doc = probe_client.get_station(started_only_sid)
+            except fleet_client.FleetError:
+                st_doc = None
+            if (
+                st_doc is not None
+                and st_doc.get("lifecycle") != "retired"
+                and (
+                    st_doc.get("lifecycle") == "reporting"
+                    or st_doc.get("first_report_at") is not None
+                )
+            ):
+                allow_reported_started = True
         reservation: ledger.StationReservation | None = ledger.reserve_station_for_replace(
             ledger_path,
             batch_id=spec.batch_id,
             candidates=candidates,
             station_name=station_name,
+            allow_reported_started=allow_reported_started,
         )
     else:
         reservation = ledger.reserve_station_for_write(
@@ -923,9 +953,18 @@ def _provision_full_medium(
                                 name=station_spec.name,
                                 group=spec.group,
                             )
-                    except fleet_client.FleetConflictError:
+                    except fleet_client.FleetConflictError as conflict_exc:
                         if not is_replace and not reservation.is_retry:
                             fleet_registered = False
+                        if not is_replace and conflict_exc.code == "station_already_reported":
+                            raise fleet_client.FleetConflictError(
+                                409,
+                                f"{conflict_exc}; station {station_spec.name!r} has already "
+                                "reported from a finished medium — use "
+                                f"'provision.py replace {batch_path} "
+                                f"--station {station_spec.name!r}' instead of 'write'",
+                                code=conflict_exc.code,
+                            ) from conflict_exc
                         raise
                     put_succeeded = True
 
@@ -1648,6 +1687,8 @@ def _build_enrol_confirmation_prompt(
     contents_summary: str,
     needs_serial_override: bool,
     needs_size_model_override: bool,
+    has_unfinished_replace: bool = False,
+    unfinished_replace_serials: Sequence[str] = (),
 ) -> str:
     lines = [
         f"Target disk: {disk.describe()}",
@@ -1656,6 +1697,16 @@ def _build_enrol_confirmation_prompt(
         f"Contents:    {contents_summary}",
         f"Fleet URL:   {batch_spec.fleet_url}",
     ]
+    if has_unfinished_replace:
+        ser_note = (
+            f" (medium: {', '.join(unfinished_replace_serials)})"
+            if unfinished_replace_serials
+            else ""
+        )
+        lines.append(
+            f"WARNING: An unfinished replacement for this station{ser_note} is being given up "
+            "(abandoned); that replacement medium must not be used."
+        )
     if needs_size_model_override:
         expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
         lines.append(
@@ -1800,6 +1851,8 @@ def enrol_station(
             contents_summary=inspection.contents_summary,
             needs_serial_override=overrides.needs_fixed_serial,
             needs_size_model_override=overrides.needs_size_model,
+            has_unfinished_replace=reservation.has_unfinished_replace,
+            unfinished_replace_serials=reservation.unfinished_replace_serials,
         )
         conf = _parse_confirmation_answer(ask(prompt), overrides, action_label="enrol")
         confirmed_serial = conf.confirmed_serial

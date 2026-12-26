@@ -902,6 +902,8 @@ class StationReservation:
     last_token_prefix: str | None = None
     pending_revocation_token_ids: tuple[str, ...] = ()
     last_token_may_exist_on_server: bool = False
+    has_unfinished_replace: bool = False
+    unfinished_replace_serials: tuple[str, ...] = ()
 
 
 def _is_started_event_refused(ev: LedgerEvent, claim_rec: Mapping[str, Any]) -> bool:
@@ -1265,6 +1267,8 @@ def reserve_station_for_enrol(
 
         claim_rec = claims.get(name, {})
         effective_last = last
+        has_unfinished_replace = False
+        unfinished_replace_serials: tuple[str, ...] = ()
         if last.event == "started":
             completed_indices = [
                 idx for idx, ev in enumerate(st_events) if ev.event in _COMPLETED_EVENT_KINDS
@@ -1275,15 +1279,35 @@ def reserve_station_for_enrol(
                     "finish or retry 'write' before enrolling"
                 )
             last_completed_idx = completed_indices[-1]
+            effective_last = st_events[last_completed_idx]
             tail_started = [
                 ev for ev in st_events[last_completed_idx + 1 :] if ev.event == "started"
             ]
-            if not all(_is_started_event_refused(ev, claim_rec) for ev in tail_started):
-                raise LedgerError(
-                    f"station {name!r} has an unfinished replacement in the ledger; "
-                    "finish or retry 'replace' before enrolling"
+            all_tail_refused = all(_is_started_event_refused(ev, claim_rec) for ev in tail_started)
+            effective_pending_rev = tuple(
+                dict.fromkeys(
+                    tid
+                    for tid in effective_last.unrevoked_token_ids
+                    if tid != effective_last.token_id
                 )
-            effective_last = st_events[last_completed_idx]
+            )
+            effective_needs_enrol = (
+                effective_last.token_status == "pending"
+                or bool(effective_pending_rev)
+                or effective_last.token_may_exist_on_server
+            )
+            if not all_tail_refused:
+                if not effective_needs_enrol:
+                    raise LedgerError(
+                        f"station {name!r} has an unfinished replacement in the ledger; "
+                        "finish or retry 'replace' before enrolling"
+                    )
+                # Review 4 L5: allow enrolling the intact medium of the last completed event
+                # (enforced by expected_gpt_guid) and abandoning the unfinished replacement.
+                has_unfinished_replace = True
+                unfinished_replace_serials = _prior_interrupted_medium_serials(
+                    tail_started, claim_rec
+                )
         elif last.event not in _COMPLETED_EVENT_KINDS:
             raise LedgerError(f"station {name!r} has unexpected ledger state {last.event!r}")
 
@@ -1321,6 +1345,8 @@ def reserve_station_for_enrol(
             last_token_prefix=effective_last.token_prefix,
             pending_revocation_token_ids=pending_revocation_ids,
             last_token_may_exist_on_server=effective_last.token_may_exist_on_server,
+            has_unfinished_replace=has_unfinished_replace,
+            unfinished_replace_serials=unfinished_replace_serials,
         )
 
 
@@ -1364,12 +1390,42 @@ def record_enrolled(
     return event
 
 
+def started_only_station_id_for_replace(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str,
+) -> str | None:
+    """Return ``station_id`` if *station_name* has only ``started`` events in the ledger (L4)."""
+    completed_kinds = {"written", "enrolled", "delivered", "replaced"}
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                return None
+        matched = [(n, h) for n, h in candidates if n == station_name]
+        if not matched:
+            return None
+        name, host = matched[0]
+        st_events = [ev for ev in events if ev.name == name]
+        if not st_events:
+            return None
+        last = st_events[-1]
+        if last.host.lower() != host.lower() or last.event == "retired":
+            return None
+        if any(ev.event in completed_kinds for ev in st_events):
+            return None
+        return last.station_id
+
+
 def reserve_station_for_replace(
     ledger_path: Path,
     *,
     batch_id: str,
     candidates: Sequence[tuple[str, str]],
     station_name: str,
+    allow_reported_started: bool = False,
 ) -> StationReservation:
     """Atomically reserve an eligible station in ``.claims.json`` for ``replace`` (R12, R17)."""
     completed_kinds = {"written", "enrolled", "delivered", "replaced"}
@@ -1406,9 +1462,44 @@ def reserve_station_for_replace(
 
         completed_indices = [idx for idx, ev in enumerate(st_events) if ev.event in completed_kinds]
         if not completed_indices:
-            raise LedgerError(
-                f"station {name!r} has never finished writing; resume with 'write' instead of "
-                "'replace'"
+            if not allow_reported_started:
+                raise LedgerError(
+                    f"station {name!r} has never finished writing; resume with 'write' instead of "
+                    "'replace'"
+                )
+            # Review 4 L4: server confirmed this station_id has already reported, proving a
+            # medium was finished even though the ledger lost its `written` line.
+            anchor = st_events[-1]
+            unrevoked_ids = tuple(
+                dict.fromkeys(
+                    tid
+                    for ev in st_events
+                    for tid in (
+                        *((ev.token_id,) if ev.token_id is not None else ()),
+                        *ev.unrevoked_token_ids,
+                    )
+                )
+            )
+            prior_may_exist = any(ev.token_may_exist_on_server for ev in st_events)
+            claim_rec = claims.get(name, {})
+            prior_serials = _prior_interrupted_medium_serials(st_events, claim_rec)
+            prior_serial = prior_serials[-1] if prior_serials else None
+            _record_active_claim_unlocked(ledger_path, name, station_id=anchor.station_id)
+            return StationReservation(
+                name=name,
+                host=host,
+                station_id=anchor.station_id,
+                is_retry=True,
+                prior_token_ids=unrevoked_ids,
+                prior_medium_serial=prior_serial,
+                prior_medium_serials=prior_serials,
+                prior_token_may_exist_on_server=prior_may_exist,
+                previous_medium=anchor.medium,
+                unrevoked_token_ids=unrevoked_ids,
+                prior_bundle_release=anchor.bundle_release,
+                prior_bundle_sha256=anchor.bundle_sha256,
+                prior_ssh_host_key_fingerprints=None,
+                last_completed_event=None,
             )
 
         last_completed_idx = completed_indices[-1]
