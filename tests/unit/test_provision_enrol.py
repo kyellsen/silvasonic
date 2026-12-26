@@ -1436,3 +1436,74 @@ class TestReview1FindingF3AndF7EnrolRecovery:
         assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
         assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "written"
         disk_path.unlink(missing_ok=True)
+
+    def test_l1_enrol_failed_revocation_of_new_token_is_named_and_in_ledger(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """L1 (review 4, probe p2): failed enrol token revoke names station, token, cmd + ledger."""
+        from _provision import fleet_client, ledger, writer
+
+        _b, _c, batch, _s, disk_path, disk, _w_res = _write_offline_medium(tmp_path)
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _fail_delete(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "DELETE":
+                raise fleet_client.FleetUnavailableError("lost", reason_kind="unreachable")
+            return base_tr(m, u, h, b, t)
+
+        msgs: list[str] = []
+
+        def _boom(pt: str) -> None:
+            if pt == "before_token_readback":
+                raise RuntimeError("boom before readback")
+
+        with pytest.raises(RuntimeError, match="boom before readback") as exc_info:
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_fail_delete,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(disk, _step_hook=_boom),
+                progress_fn=msgs.append,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert len(live) == 1
+        orphan_tid = live[0]
+        combined = "\n".join([*msgs, str(exc_info.value)])
+        assert "Offline One" in combined, combined
+        assert orphan_tid in combined, combined
+        assert "revoke" in combined.lower(), combined
+        assert "enrol" in combined.lower(), combined
+
+        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert any(
+            ev.token_id == orphan_tid or orphan_tid in ev.unrevoked_token_ids for ev in evs
+        ), evs
+
+        # A subsequent enrol revokes the recorded orphan and finishes with 1 live token.
+        res2 = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        live_final = [
+            t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        ]
+        assert live_final == [res2.token_id]
+        assert res2.token_id != orphan_tid
+        disk_path.unlink(missing_ok=True)
