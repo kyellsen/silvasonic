@@ -1,0 +1,326 @@
+"""Process harness for black-box integration testing of network-helper (ADR-0059).
+
+Starts the helper binary from ``SILVASONIC_NETWORK_HELPER_BIN`` (defaulting to
+``[sys.executable, "-m", "silvasonic.network_helper"]``) and interacts with it
+strictly from outside: Unix socket, environment, on-disk files, signals,
+``NOTIFY_SOCKET``, and D-Bus.  Imports nothing from ``silvasonic.network_helper``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import pwd
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+REPO_ROOT: Final = Path(__file__).resolve().parents[4]
+CONTRACTS_DIR: Final = REPO_ROOT / "contracts" / "network-helper"
+MESSAGES_DIR: Final = CONTRACTS_DIR / "messages"
+WIRE_VECTORS_PATH: Final = CONTRACTS_DIR / "examples" / "wire_vectors.json"
+
+#: Environment variable selecting an alternate helper executable (e.g. Rust binary).
+HELPER_BIN_ENV: Final = "SILVASONIC_NETWORK_HELPER_BIN"
+
+#: Linux AF_UNIX sun_path ceiling is 108 bytes (including NUL); stay well below it.
+MAX_SOCKET_PATH_BYTES: Final = 100
+
+
+def make_short_clone_dir(prefix: str = "nh-") -> Path:
+    """Create a short temporary directory strictly beneath this clone's ``.tmp/``."""
+    tmp_root = REPO_ROOT / ".tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    created = Path(tempfile.mkdtemp(prefix=prefix, dir=tmp_root))
+    sample = created / "network-helper.sock"
+    assert len(str(sample).encode("utf-8")) <= MAX_SOCKET_PATH_BYTES, (
+        f"Socket path too long ({len(str(sample).encode('utf-8'))} B): {sample}"
+    )
+    return created
+
+
+def helper_command() -> list[str]:
+    """Resolve the network-helper command from ``SILVASONIC_NETWORK_HELPER_BIN`` or Python."""
+    override = os.environ.get(HELPER_BIN_ENV, "").strip()
+    if override:
+        if Path(override).exists():
+            return [override]
+        return shlex.split(override)
+    return [sys.executable, "-m", "silvasonic.network_helper"]
+
+
+def _pythonpath_for_subprocess() -> str:
+    parts = [
+        str(REPO_ROOT / "packages" / "core" / "src"),
+        str(REPO_ROOT / "services" / "network-helper" / "src"),
+    ]
+    # Preserve any extra PYTHONPATH entry (e.g. dbus_fast wheel dir in workpack sandboxes)
+    # without leaking unrelated site paths or host env vars.
+    existing = os.environ.get("PYTHONPATH", "")
+    for item in existing.split(":"):
+        if item and item not in parts:
+            parts.append(item)
+    return ":".join(parts)
+
+
+def build_helper_env(
+    *,
+    socket_path: Path,
+    state_dir: Path,
+    state_path: Path | None = None,
+    dbus_address: str,
+    notify_socket: str | None = None,
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a clean, isolated environment for the helper subprocess."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("SILVASONIC_", "DBUS_"))
+        and k not in ("NOTIFY_SOCKET", "WATCHDOG_USEC")
+    }
+    env["PYTHONPATH"] = _pythonpath_for_subprocess()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+    env["SILVASONIC_DEVELOPMENT_MODE"] = "false"
+    env["SILVASONIC_NETWORK_HELPER_SOCKET"] = str(socket_path)
+    env["SILVASONIC_NETWORK_HELPER_SOCKET_MODE"] = "0660"
+    env["SILVASONIC_NETWORK_HELPER_STATE_DIR"] = str(state_dir)
+    env["SILVASONIC_NETWORK_HELPER_STATE_PATH"] = str(
+        state_path if state_path is not None else state_dir / "last_trial.json"
+    )
+    env["SILVASONIC_NETWORK_HELPER_ALLOWED_USERS"] = pwd.getpwuid(os.getuid()).pw_name
+    env["DBUS_SYSTEM_BUS_ADDRESS"] = dbus_address
+    if notify_socket is not None:
+        env["NOTIFY_SOCKET"] = notify_socket
+    if extra:
+        env.update(extra)
+    return env
+
+
+def load_golden(name: str) -> dict[str, Any]:
+    """Load one golden message JSON file from ``contracts/network-helper/messages/``."""
+    data: dict[str, Any] = json.loads((MESSAGES_DIR / f"{name}.json").read_text(encoding="utf-8"))
+    return data
+
+
+def load_wire_vectors() -> dict[str, Any]:
+    """Load ``contracts/network-helper/examples/wire_vectors.json``."""
+    data: dict[str, Any] = json.loads(WIRE_VECTORS_PATH.read_text(encoding="utf-8"))
+    return data
+
+
+def build_case_request_bytes(case: dict[str, Any]) -> bytes:
+    """Materialize raw request bytes for one case in ``wire_vectors.json``."""
+    if "request_hex" in case:
+        return bytes.fromhex(case["request_hex"])
+    if "request_text" in case:
+        return str(case["request_text"]).encode("utf-8")
+    if "request_padded_json" in case:
+        spec = case["request_padded_json"]
+        compact = json.dumps(spec["payload"], separators=(",", ":")).encode("utf-8")
+        total = int(spec["total_bytes"])
+        pad_len = total - len(compact) - 1
+        assert pad_len >= 0
+        return compact + (b" " * pad_len) + b"\n"
+    raise AssertionError(f"Case {case['name']!r} has no request bytes specification")
+
+
+@dataclass
+class HelperResult:
+    """Captured stdout, stderr, exit code, and sd_notify datagrams of a stopped helper."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+    datagrams: list[bytes]
+
+
+class HelperProcess:
+    """Runs the network helper as a real OS subprocess and talks to it over its Unix socket."""
+
+    def __init__(
+        self,
+        *,
+        work_dir: Path,
+        dbus_address: str,
+        extra_env: dict[str, str] | None = None,
+        state_dir: Path | None = None,
+        state_path: Path | None = None,
+        socket_path: Path | None = None,
+    ) -> None:
+        self.work_dir = work_dir
+        self.socket_path = socket_path or (work_dir / "helper.sock")
+        self.state_dir = state_dir or (work_dir / "state")
+        self.state_path = state_path or (self.state_dir / "last_trial.json")
+        self.notify_path = str(work_dir / "n.sock")
+        self.dbus_address = dbus_address
+        self.extra_env = dict(extra_env or {})
+        self._notify_sock: socket.socket | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self.datagrams: list[bytes] = []
+
+    @property
+    def pid(self) -> int:
+        assert self._proc is not None
+        return self._proc.pid
+
+    def cmdline_bytes(self) -> bytes:
+        """Read ``/proc/<pid>/cmdline`` while the helper is running."""
+        return Path(f"/proc/{self.pid}/cmdline").read_bytes()
+
+    async def start(self, *, expect_ready: bool = True, timeout_s: float = 10.0) -> None:
+        """Spawn the helper process and optionally wait for ``READY=1`` on ``NOTIFY_SOCKET``."""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        nsock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        nsock.bind(self.notify_path)
+        nsock.setblocking(False)
+        self._notify_sock = nsock
+
+        env = build_helper_env(
+            socket_path=self.socket_path,
+            state_dir=self.state_dir,
+            state_path=self.state_path,
+            dbus_address=self.dbus_address,
+            notify_socket=self.notify_path,
+            extra=self.extra_env,
+        )
+        self._proc = subprocess.Popen(
+            helper_command(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        if expect_ready:
+            loop = asyncio.get_running_loop()
+            try:
+                msg = await asyncio.wait_for(loop.sock_recv(nsock, 1024), timeout=timeout_s)
+            except TimeoutError:
+                out, err = self._force_collect()
+                msg_err = (
+                    f"Helper did not emit READY=1 within {timeout_s}s; "
+                    f"rc={self._proc.returncode if self._proc else None}, "
+                    f"stdout={out!r}, stderr={err!r}"
+                )
+                raise AssertionError(msg_err) from None
+            self.datagrams.append(msg)
+            assert msg == b"READY=1", f"Expected READY=1, got {msg!r}"
+
+    def _drain_notify(self) -> None:
+        if self._notify_sock is None:
+            return
+        while True:
+            try:
+                self.datagrams.append(self._notify_sock.recv(1024))
+            except BlockingIOError, OSError:
+                break
+
+    def _force_collect(self) -> tuple[str, str]:
+        if self._proc is None:
+            return "", ""
+        if self._proc.poll() is None:
+            self._proc.kill()
+        out, err = self._proc.communicate(timeout=5.0)
+        return out, err
+
+    async def stop(self, *, sig: signal.Signals = signal.SIGTERM) -> HelperResult:
+        """Send ``sig`` to the helper, wait for exit, and return captured output."""
+        assert self._proc is not None
+        if self._proc.poll() is None:
+            self._proc.send_signal(sig)
+        stdout, stderr = await asyncio.to_thread(self._proc.communicate, None, 10.0)
+        self._drain_notify()
+        rc = self._proc.returncode
+        self.cleanup_notify()
+        self._proc = None
+        return HelperResult(
+            returncode=rc,
+            stdout=stdout,
+            stderr=stderr,
+            datagrams=list(self.datagrams),
+        )
+
+    async def wait_exit(self, timeout_s: float = 10.0) -> HelperResult:
+        """Wait for a helper expected to exit on its own (e.g. startup config error)."""
+        assert self._proc is not None
+        stdout, stderr = await asyncio.to_thread(self._proc.communicate, None, timeout_s)
+        self._drain_notify()
+        rc = self._proc.returncode
+        self.cleanup_notify()
+        self._proc = None
+        return HelperResult(
+            returncode=rc,
+            stdout=stdout,
+            stderr=stderr,
+            datagrams=list(self.datagrams),
+        )
+
+    def cleanup_notify(self) -> None:
+        if self._notify_sock is not None:
+            with contextlib.suppress(OSError):
+                self._notify_sock.close()
+            self._notify_sock = None
+        with contextlib.suppress(OSError):
+            Path(self.notify_path).unlink(missing_ok=True)
+
+    async def send_raw(self, payload: bytes, *, timeout_s: float = 5.0) -> bytes:
+        """Send raw bytes over a single Unix socket connection and read until EOF."""
+        async with asyncio.timeout(timeout_s):
+            reader, writer = await asyncio.open_unix_connection(str(self.socket_path))
+            try:
+                if payload:
+                    with contextlib.suppress(OSError):
+                        writer.write(payload)
+                        await writer.drain()
+                with contextlib.suppress(OSError):
+                    writer.write_eof()
+                try:
+                    return await reader.read()
+                except OSError:
+                    return b""
+            finally:
+                with contextlib.suppress(OSError):
+                    writer.close()
+                with contextlib.suppress(OSError):
+                    await writer.wait_closed()
+
+    async def call_op(
+        self,
+        op: str,
+        args: dict[str, Any] | None = None,
+        *,
+        req_id: str | None = None,
+        timeout_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Send a well-formed v1 request and parse the single-line JSON reply."""
+        request_id = req_id or str(uuid.uuid4())
+        body: dict[str, Any] = {
+            "v": 1,
+            "id": request_id,
+            "op": op,
+            "args": {} if args is None else args,
+        }
+        raw = json.dumps(body, separators=(",", ":")).encode("utf-8") + b"\n"
+        reply_bytes = await self.send_raw(raw, timeout_s=timeout_s)
+        assert reply_bytes.endswith(b"\n"), f"Reply missing newline: {reply_bytes!r}"
+        assert reply_bytes.count(b"\n") == 1, f"Expected 1 line, got: {reply_bytes!r}"
+        parsed: dict[str, Any] = json.loads(reply_bytes.decode("utf-8"))
+        assert parsed["v"] == 1
+        assert parsed["id"] == request_id
+        return parsed
+
+
+def remove_tree(path: Path) -> None:
+    """Remove a temporary clone-local directory quietly."""
+    shutil.rmtree(path, ignore_errors=True)

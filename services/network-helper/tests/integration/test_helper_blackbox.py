@@ -1,0 +1,1088 @@
+"""Black-box integration suite for silvasonic-network-helper (ADR-0048, ADR-0059 §2.1).
+
+Drives the network helper strictly as an external process over its Unix domain
+socket, environment variables, on-disk files, signals, ``NOTIFY_SOCKET``, and a
+private ``dbus-daemon`` running a NetworkManager 1.52 stand-in.  The executable
+is selectable via ``SILVASONIC_NETWORK_HELPER_BIN`` (defaulting to the Python
+module).  Nothing in this suite imports ``silvasonic.network_helper``.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+import os
+import pwd
+import shutil
+import signal
+import stat
+import sys
+import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import SecretStr
+from silvasonic.api.network_helper import NetworkHelper
+from silvasonic.apikit.problems import ApiError
+from silvasonic.core.schemas import network
+
+from ._harness import (
+    HELPER_BIN_ENV,
+    REPO_ROOT,
+    HelperProcess,
+    build_case_request_bytes,
+    load_golden,
+    load_wire_vectors,
+    make_short_clone_dir,
+    remove_tree,
+)
+from ._nm_standin import (
+    NM_802_11_AP_FLAGS_PRIVACY,
+    NM_802_11_AP_SEC_KEY_MGMT_802_1X,
+    NM_802_11_AP_SEC_KEY_MGMT_PSK,
+    NM_BUS_NAME,
+    NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS,
+    NM_DEVICE_STATE_REASON_DHCP_FAILED,
+    NM_DEVICE_STATE_REASON_NO_SECRETS,
+    NM_DEVICE_STATE_REASON_SSID_NOT_FOUND,
+    NM_SETTINGS_IFACE,
+    NM_SETTINGS_PATH,
+    ActivationPlan,
+    NetworkManagerStandin,
+    PrivateDBusDaemon,
+    load_dbus_fast,
+    require_dbus_daemon,
+)
+
+_WIRE_VECTORS = load_wire_vectors()
+_HELPER_CASES: list[dict[str, Any]] = _WIRE_VECTORS["helper_cases"]
+_OPERATOR_CASES: list[dict[str, Any]] = _WIRE_VECTORS["operator_cases"]
+
+
+async def _poll_trial_finished(
+    helper: HelperProcess,
+    *,
+    timeout_s: float = 8.0,
+) -> dict[str, Any]:
+    """Poll ``status`` over the Unix socket until ``last_trial.outcome != 'running'``."""
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    while asyncio.get_running_loop().time() < deadline:
+        reply = await helper.call_op("status")
+        assert reply["ok"] is True
+        trial = reply["result"]["last_trial"]
+        if trial is not None and trial["outcome"] != "running":
+            return dict(trial)
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"Trial did not finish within {timeout_s}s")
+
+
+@pytest.fixture
+async def private_bus() -> AsyncIterator[tuple[Path, PrivateDBusDaemon]]:
+    """Run an isolated ``dbus-daemon`` inside this clone's ``.tmp/``."""
+    work_dir = make_short_clone_dir("nh-bb-")
+    daemon = PrivateDBusDaemon(work_dir)
+    try:
+        daemon.start()
+        yield work_dir, daemon
+    finally:
+        daemon.stop()
+        remove_tree(work_dir)
+
+
+@pytest.fixture
+async def nm_env(
+    private_bus: tuple[Path, PrivateDBusDaemon],
+) -> AsyncIterator[tuple[Path, PrivateDBusDaemon, NetworkManagerStandin]]:
+    """Start the NetworkManager 1.52 stand-in on the private bus."""
+    work_dir, daemon = private_bus
+    standin = NetworkManagerStandin(daemon.address)
+    await standin.start()
+    try:
+        yield work_dir, daemon, standin
+    finally:
+        await standin.stop()
+
+
+# --- R4: Boundary & binary-parameter checks --------------------------------------
+
+
+@pytest.mark.integration
+class TestBlackboxBoundary:
+    """Suite imports nothing from silvasonic.network_helper and honours HELPER_BIN_ENV."""
+
+    def test_blackbox_suite_imports_nothing_from_network_helper(self) -> None:
+        integration_dir = Path(__file__).resolve().parent
+        checked = [
+            path
+            for path in sorted(integration_dir.glob("*.py"))
+            if path.name != "test_network_helper_e2e.py"
+        ]
+        assert len(checked) >= 4
+        violations: list[str] = []
+        for path in checked:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "silvasonic.network_helper" or alias.name.startswith(
+                            "silvasonic.network_helper."
+                        ):
+                            violations.append(f"{path.name}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "silvasonic.network_helper" or mod.startswith(
+                        "silvasonic.network_helper."
+                    ):
+                        violations.append(f"{path.name}:{node.lineno}: from {mod} import ...")
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "import_module"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and "network_helper" in node.args[0].value
+                ):
+                    violations.append(
+                        f"{path.name}:{node.lineno}: import_module({node.args[0].value!r})"
+                    )
+        assert violations == [], "Black-box integration tests imported helper internals:\n" + (
+            "\n".join(violations)
+        )
+
+    async def test_helper_bin_env_overrides_launched_program(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, _standin = nm_env
+        marker = work_dir / "wrapper-invoked.txt"
+        wrapper = work_dir / "custom-helper.sh"
+        wrapper.write_text(
+            f"#!/usr/bin/env bash\n"
+            f"printf 'invoked\\n' > {marker}\n"
+            f"exec {sys.executable} -m silvasonic.network_helper\n",
+            encoding="utf-8",
+        )
+        os.chmod(wrapper, 0o755)
+        monkeypatch.setenv(HELPER_BIN_ENV, str(wrapper))
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            reply = await helper.call_op("status")
+            assert reply["ok"] is True
+            assert marker.read_text(encoding="utf-8").strip() == "invoked"
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+
+# --- R5: Private bus isolation, strict NM 1.52 signatures, missing dbus-daemon ---
+
+
+@pytest.mark.integration
+class TestPrivateBusAndStandin:
+    """Proves private bus isolation, strict NM 1.52 type checks, and skip/CI-fail rules."""
+
+    async def test_never_reaches_host_system_bus(
+        self,
+        private_bus: tuple[Path, PrivateDBusDaemon],
+    ) -> None:
+        work_dir, daemon = private_bus
+        assert daemon.address.startswith(f"unix:path={REPO_ROOT / '.tmp'}")
+        assert "/run/dbus" not in daemon.address
+        assert "/var/run/dbus" not in daemon.address
+
+        # Verify the private bus responds to org.freedesktop.DBus.GetId directly.
+        _dbus_fast, dbus_aio, _dbus_service, _dbus_errors = load_dbus_fast()
+        probe_bus = await dbus_aio.MessageBus(bus_address=daemon.address).connect()
+        try:
+            intro = await probe_bus.introspect("org.freedesktop.DBus", "/org/freedesktop/DBus")
+            dbus_proxy = probe_bus.get_proxy_object(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", intro
+            )
+            bus_id = await dbus_proxy.get_interface("org.freedesktop.DBus").call_get_id()
+            assert isinstance(bus_id, str) and len(bus_id) == 32
+            assert daemon.guid != ""
+        finally:
+            probe_bus.disconnect()
+
+        # Without the stand-in on the private bus, helper must report unavailable
+        # (never falling back to any NetworkManager on the host's real system bus).
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            absent = await helper.call_op("status")
+            assert absent["ok"] is False
+            assert absent["error"]["code"] == "networkmanager_unavailable"
+
+            # Start stand-in with one synthetic marker SSID; helper sees ONLY it.
+            standin = NetworkManagerStandin(daemon.address)
+            marker_id = standin.seed_wifi_profile(ssid="silvasonic-private-bus-probe")
+            await standin.start()
+            try:
+                listed = await helper.call_op("list_networks")
+                assert listed["ok"] is True
+                assert [item["id"] for item in listed["result"]["items"]] == [marker_id]
+                assert [item["ssid"] for item in listed["result"]["items"]] == [
+                    "silvasonic-private-bus-probe"
+                ]
+            finally:
+                await standin.stop()
+        finally:
+            await helper.stop()
+
+    async def test_standin_rejects_wrong_dbus_variant_signatures(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        _work_dir, daemon, _standin = nm_env
+        dbus_fast, dbus_aio, _dbus_service, dbus_errors = load_dbus_fast()
+        variant = dbus_fast.Variant
+
+        bus = await dbus_aio.MessageBus(bus_address=daemon.address).connect()
+        try:
+            intro = await bus.introspect(NM_BUS_NAME, NM_SETTINGS_PATH)
+            proxy = bus.get_proxy_object(NM_BUS_NAME, NM_SETTINGS_PATH, intro)
+            settings_iface = proxy.get_interface(NM_SETTINGS_IFACE)
+
+            def base_settings() -> dict[str, dict[str, Any]]:
+                return {
+                    "connection": {
+                        "id": variant("s", "sig-test"),
+                        "uuid": variant("s", str(uuid.uuid4())),
+                        "type": variant("s", "802-11-wireless"),
+                        "autoconnect": variant("b", True),
+                        "autoconnect-priority": variant("i", 5),
+                    },
+                    "802-11-wireless": {
+                        "ssid": variant("ay", b"sig-test"),
+                        "mode": variant("s", "infrastructure"),
+                        "hidden": variant("b", False),
+                    },
+                    "802-11-wireless-security": {
+                        "key-mgmt": variant("s", "wpa-psk"),
+                        "psk": variant("s", "example-pass-123"),
+                        "psk-flags": variant("u", 0),
+                    },
+                }
+
+            # Wrong psk-flags signature: 'i' instead of 'u'
+            bad_psk_flags = base_settings()
+            bad_psk_flags["802-11-wireless-security"]["psk-flags"] = variant("i", 0)
+            with pytest.raises(dbus_errors.DBusError) as exc1:
+                await settings_iface.call_add_connection(bad_psk_flags)
+            assert exc1.value.type == "org.freedesktop.NetworkManager.Settings.InvalidProperty"
+
+            # Wrong ssid signature: 's' instead of 'ay'
+            bad_ssid = base_settings()
+            bad_ssid["802-11-wireless"]["ssid"] = variant("s", "sig-test")
+            with pytest.raises(dbus_errors.DBusError) as exc2:
+                await settings_iface.call_add_connection(bad_ssid)
+            assert exc2.value.type == "org.freedesktop.NetworkManager.Settings.InvalidProperty"
+
+            # Wrong autoconnect-priority signature: 'u' instead of 'i'
+            bad_prio = base_settings()
+            bad_prio["connection"]["autoconnect-priority"] = variant("u", 5)
+            with pytest.raises(dbus_errors.DBusError) as exc3:
+                await settings_iface.call_add_connection(bad_prio)
+            assert exc3.value.type == "org.freedesktop.NetworkManager.Settings.InvalidProperty"
+        finally:
+            bus.disconnect()
+
+    def test_missing_dbus_daemon_skips_locally_and_fails_in_ci(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+        monkeypatch.delenv("CI", raising=False)
+        with pytest.raises(pytest.skip.Exception):
+            require_dbus_daemon()
+
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(pytest.fail.Exception):
+            require_dbus_daemon()
+
+
+# --- R3: Language-neutral wire & operator cases through the live process ---------
+
+
+@pytest.mark.integration
+class TestWireVectorsThroughProcess:
+    """Every helper_case and operator_case in wire_vectors.json passes against the live binary."""
+
+    @pytest.mark.parametrize("case", _HELPER_CASES, ids=lambda c: c["name"])
+    async def test_helper_wire_case(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+        case: dict[str, Any],
+    ) -> None:
+        work_dir, daemon, _standin = nm_env
+        extra_env: dict[str, str] = {}
+        if case.get("peer") == "unauthorized":
+            extra_env["SILVASONIC_NETWORK_HELPER_ALLOWED_USERS"] = ""
+            extra_env["SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS"] = str(os.getuid() + 99999)
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env=extra_env,
+        )
+        await helper.start()
+        try:
+            raw_request = build_case_request_bytes(case)
+            raw_reply = await helper.send_raw(raw_request)
+
+            if case["expect"] == "close_no_response":
+                assert raw_reply == b"", f"Expected empty close, got {raw_reply!r}"
+            else:
+                assert raw_reply.endswith(b"\n"), f"Missing trailing LF: {raw_reply!r}"
+                assert raw_reply.count(b"\n") == 1, f"Expected single JSON line: {raw_reply!r}"
+                reply = json.loads(raw_reply.decode("utf-8"))
+
+                if "response_exact_golden" in case:
+                    assert reply == load_golden(case["response_exact_golden"])
+
+                if "response_shape" in case:
+                    shape = case["response_shape"]
+                    assert reply["v"] == shape["v"]
+                    assert reply["id"] == shape["id"]
+                    assert reply["ok"] is shape["ok"]
+                    if "error" in shape:
+                        assert reply["error"]["code"] == shape["error"]["code"]
+                        if "errors" in shape["error"]:
+                            assert reply["error"].get("errors") == shape["error"]["errors"]
+
+                for forbidden in case.get("forbidden_substrings", ()):
+                    assert forbidden not in raw_reply.decode("utf-8", errors="replace")
+
+                if case.get("expect_eof_after_first_line"):
+                    # Verify second line's side effect (add_network) never happened
+                    listed = await helper.call_op("list_networks")
+                    assert listed["ok"] is True
+                    assert listed["result"]["items"] == []
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+            for forbidden in case.get("forbidden_substrings", ()):
+                assert forbidden not in result.stdout
+                assert forbidden not in result.stderr
+
+    @pytest.mark.parametrize("case", _OPERATOR_CASES, ids=lambda c: c["name"])
+    async def test_operator_case(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+        case: dict[str, Any],
+    ) -> None:
+        work_dir, daemon, _standin = nm_env
+        extra_env = dict(case.get("env", {}))
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env=extra_env,
+        )
+
+        if "precreate_regular_file_at_socket" in case:
+            helper.socket_path.write_text(
+                case["precreate_regular_file_at_socket"], encoding="utf-8"
+            )
+
+        if "seed_last_trial" in case:
+            helper.state_dir.mkdir(parents=True, exist_ok=True)
+            helper.state_path.write_text(json.dumps(case["seed_last_trial"]), encoding="utf-8")
+
+        expected_rc = case.get("expected_exit_code", 0)
+        if expected_rc != 0:
+            await helper.start(expect_ready=False)
+            result = await helper.wait_exit()
+            assert result.returncode == expected_rc
+            assert result.datagrams == [
+                item.encode("utf-8") for item in case.get("expect_notify_datagrams", [])
+            ]
+            if case.get("expect_socket_created") is False:
+                assert not helper.socket_path.exists()
+            if case.get("expect_regular_file_intact"):
+                assert (
+                    helper.socket_path.read_text(encoding="utf-8")
+                    == case["precreate_regular_file_at_socket"]
+                )
+            return
+
+        await helper.start(expect_ready=True)
+        try:
+            if "expected_ready_datagram" in case:
+                assert helper.datagrams[0] == case["expected_ready_datagram"].encode("utf-8")
+            if "expected_socket_mode_octal" in case:
+                mode = stat.S_IMODE(os.stat(helper.socket_path).st_mode)
+                assert mode == int(case["expected_socket_mode_octal"], 8)
+            if "expected_last_trial_outcome" in case:
+                status = await helper.call_op("status")
+                assert status["ok"] is True
+                trial = status["result"]["last_trial"]
+                assert trial is not None
+                assert trial["outcome"] == case["expected_last_trial_outcome"]
+                assert trial["reason"] == case["expected_last_trial_reason"]
+                if case.get("expected_last_trial_finished_non_null"):
+                    assert trial["finished_at"] is not None
+                if "expected_file_mode_octal" in case:
+                    fmode = stat.S_IMODE(os.stat(helper.state_path).st_mode)
+                    assert fmode == int(case["expected_file_mode_octal"], 8)
+        finally:
+            result = await helper.stop(sig=signal.SIGTERM)
+            assert result.returncode == expected_rc
+            if "expected_stopping_datagram" in case:
+                assert case["expected_stopping_datagram"].encode("utf-8") in result.datagrams
+            if case.get("expect_socket_unlinked_on_exit"):
+                assert not helper.socket_path.exists()
+
+
+# --- R6: Every operation, every safety guarantee, concurrency, D-Bus & secrets ---
+
+
+@pytest.mark.integration
+class TestOperationsAndSafetyThroughProcess:
+    """Full end-to-end behavioural coverage through the external helper process and D-Bus."""
+
+    async def test_all_operations_and_api_client_roundtrip(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = True
+        standin.seed_non_wifi_profile(profile_uuid="eth-01", connection_type="802-3-ethernet")
+        standin.seed_non_wifi_profile(profile_uuid="vpn-01", connection_type="vpn")
+        standin.seed_non_wifi_profile(profile_uuid="br-01", connection_type="bridge")
+        standin.seed_non_wifi_profile(
+            profile_uuid="ap-01",
+            connection_type="802-11-wireless",
+            mode="ap",
+            ssid="Silvasonic-0001",
+        )
+        standin.seed_access_point(
+            ssid=b"forest-home",
+            strength=82,
+            frequency=5180,
+            flags=NM_802_11_AP_FLAGS_PRIVACY,
+            wpa_flags=NM_802_11_AP_SEC_KEY_MGMT_PSK,
+            active=True,
+        )
+        # Weaker duplicate SSID should be deduplicated
+        standin.seed_access_point(
+            ssid=b"forest-home",
+            strength=41,
+            frequency=2437,
+            flags=NM_802_11_AP_FLAGS_PRIVACY,
+            wpa_flags=NM_802_11_AP_SEC_KEY_MGMT_PSK,
+        )
+        # Open AP, Enterprise AP, hidden AP (must be omitted), invalid UTF-8 SSID
+        standin.seed_access_point(
+            ssid=b"open-meadow",
+            strength=55,
+            frequency=2412,
+            flags=0,
+            wpa_flags=0,
+            rsn_flags=0,
+        )
+        standin.seed_access_point(
+            ssid=b"campus-8021x",
+            strength=30,
+            frequency=6115,
+            flags=NM_802_11_AP_FLAGS_PRIVACY,
+            wpa_flags=0,
+            rsn_flags=NM_802_11_AP_SEC_KEY_MGMT_802_1X,
+        )
+        standin.seed_access_point(ssid=b"", strength=90, frequency=2437, flags=0, wpa_flags=0)
+        standin.seed_access_point(
+            ssid=b"bad-\xff-ssid",
+            strength=20,
+            frequency=2412,
+            flags=0,
+            wpa_flags=0,
+            rsn_flags=0,
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        client = NetworkHelper(helper.socket_path, timeout_s=5.0, scan_timeout_s=5.0)
+        try:
+            # 1. Initial status: Ethernet uplink with real IPv4 from aa{sv} AddressData
+            st0 = await client.status()
+            assert st0.uplink is not None
+            assert st0.uplink.type == "ethernet"
+            assert str(st0.uplink.ipv4_address) == "192.0.2.40"
+            assert st0.wifi.enabled is True
+            assert st0.wifi.country is None
+            assert st0.last_trial is None
+
+            # 2. update_wifi: set country (persisted to wifi-country), toggle off & back on
+            radio_de = await client.update_wifi(network.UpdateWifiArgs(country="DE"))
+            assert radio_de.country == "DE"
+            assert (helper.state_dir / "wifi-country").read_text(encoding="utf-8") == "DE\n"
+
+            radio_off = await client.update_wifi(
+                network.UpdateWifiArgs(enabled=False, confirm=False)
+            )
+            assert radio_off.enabled is False
+            radio_on = await client.update_wifi(network.UpdateWifiArgs(enabled=True))
+            assert radio_on.enabled is True
+
+            # 3. scan: deduplicated, hidden omitted, non-UTF-8 replaced, sorted by strength
+            scan1 = await client.scan()
+            assert [i.ssid for i in scan1.items] == [
+                "forest-home",
+                "open-meadow",
+                "campus-8021x",
+                "bad-\ufffd-ssid",
+            ]
+            assert [i.security for i in scan1.items] == ["personal", "open", "enterprise", "open"]
+            assert [i.band for i in scan1.items] == ["5ghz", "2.4ghz", "6ghz", "2.4ghz"]
+            assert all(not i.known for i in scan1.items)
+
+            # Scan failure -> 503 network_unavailable (wire error.code == "internal")
+            standin.state.fail_scan = True
+            scan_err = await helper.call_op("scan")
+            assert scan_err["ok"] is False
+            assert scan_err["error"]["code"] == "internal"
+            standin.state.fail_scan = False
+
+            # 4. add_network (protected + open): stored with psk-flags=0, does not connect
+            home = await client.add_network(
+                network.AddNetworkArgs(
+                    ssid="forest-home",
+                    password=SecretStr("forest-secret-123"),
+                    hidden=False,
+                    priority=10,
+                )
+            )
+            assert home.has_password is True
+            assert home.active is False
+            stored_rec = standin.find_profile_by_uuid(home.id)
+            assert stored_rec is not None
+            assert stored_rec.psk == "forest-secret-123"
+            assert stored_rec.settings["802-11-wireless-security"]["psk-flags"].signature == "u"
+            assert stored_rec.settings["802-11-wireless-security"]["psk-flags"].value == 0
+
+            guest = await client.add_network(
+                network.AddNetworkArgs(ssid="open-meadow", password=None, priority=0)
+            )
+            assert guest.has_password is False
+
+            # list_networks returns priority order and hides Ethernet/VPN/bridge/AP
+            known = await client.list_networks()
+            assert [n.id for n in known.items] == [home.id, guest.id]
+
+            # scan now marks both as known
+            scan2 = await client.scan()
+            by_ssid = {i.ssid: i for i in scan2.items}
+            assert by_ssid["forest-home"].known is True
+            assert by_ssid["open-meadow"].known is True
+            assert by_ssid["campus-8021x"].known is False
+
+            # 5. Non-Wi-Fi client profiles refused with not_found (404 on API client)
+            for forbidden_id in ("eth-01", "vpn-01", "br-01", "ap-01", "missing-uuid"):
+                for op_call in (
+                    client.connect(forbidden_id),
+                    client.update_network(
+                        network.UpdateNetworkArgs(network_id=forbidden_id, priority=1)
+                    ),
+                    client.remove_network(
+                        network.RemoveNetworkArgs(network_id=forbidden_id, confirm=True)
+                    ),
+                ):
+                    with pytest.raises(ApiError) as caught:
+                        await op_call
+                    assert (caught.value.status, caught.value.code) == (404, "not_found")
+
+            # 6. Inactive profile update in place (password -> open, hidden, priority)
+            updated_guest = await client.update_network(
+                network.UpdateNetworkArgs(
+                    network_id=guest.id,
+                    password=SecretStr("guest-secret-99"),
+                    hidden=True,
+                    priority=5,
+                )
+            )
+            assert updated_guest.network is not None
+            assert updated_guest.trial is None
+            assert updated_guest.network.has_password is True
+            assert updated_guest.network.hidden is True
+            assert updated_guest.network.priority == 5
+
+            opened_guest = await client.update_network(
+                network.UpdateNetworkArgs(network_id=guest.id, password=None)
+            )
+            assert opened_guest.network is not None
+            assert opened_guest.network.has_password is False
+
+            # 7. connect under checkpoint (Wi-Fi device only; Ethernet stays up untouched)
+            standin.state.next_activation = ActivationPlan(
+                succeed=True, delay_s=0.15, ipv4_address="192.0.2.55"
+            )
+            trial = await client.connect(home.id)
+            assert trial.outcome == "running"
+            assert trial.network_id == home.id
+
+            # Checkpoint scoped to Wi-Fi device only + DELETE_NEW_CONNECTIONS
+            assert len(standin.state.checkpoints_created) == 1
+            cp = standin.state.checkpoints_created[0]
+            assert cp["devices"] == [standin.WIFI_DEV_PATH]
+            assert cp["flags"] & NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS
+
+            # Writes refused with 409 conflict (trial_running); reads still succeed
+            with pytest.raises(ApiError) as busy:
+                await client.update_wifi(network.UpdateWifiArgs(country="AT"))
+            assert (busy.value.status, busy.value.code) == (409, "conflict")
+            assert (await client.list_networks()).items
+
+            finished = await _poll_trial_finished(helper)
+            assert finished["outcome"] == "connected"
+            assert finished["reason"] is None
+            assert len(standin.state.checkpoints_destroyed) == 1
+
+            # Status shows Ethernet uplink AND active Wi-Fi link with real metrics
+            st1 = await client.status()
+            assert st1.uplink is not None and st1.uplink.type == "ethernet"
+            assert st1.wifi.link is not None
+            assert st1.wifi.link.network_id == home.id
+            assert st1.wifi.link.ssid == "forest-home"
+            assert st1.wifi.link.signal_percent == 82
+            assert st1.wifi.link.band == "5ghz"
+            assert st1.wifi.link.link_rate_bits_per_s == 433_000_000
+
+            # 8. Unplug Ethernet -> Wi-Fi is now sole uplink -> last_uplink protection kicks in
+            standin.state.ethernet_up = False
+            with pytest.raises(ApiError) as err_off:
+                await client.update_wifi(network.UpdateWifiArgs(enabled=False, confirm=False))
+            assert (err_off.value.status, err_off.value.code) == (409, "last_uplink")
+
+            with pytest.raises(ApiError) as err_rm:
+                await client.remove_network(
+                    network.RemoveNetworkArgs(network_id=home.id, confirm=False)
+                )
+            assert (err_rm.value.status, err_rm.value.code) == (409, "last_uplink")
+
+            # Inactive profile can still be removed without confirm
+            await client.remove_network(
+                network.RemoveNetworkArgs(network_id=guest.id, confirm=False)
+            )
+            assert standin.find_profile_by_uuid(guest.id) is None
+
+            # 9. Active password update: failure rolls back & deletes replacement, old stays active
+            standin.state.next_activation = ActivationPlan(
+                succeed=False, delay_s=0.1, fail_reason=NM_DEVICE_STATE_REASON_NO_SECRETS
+            )
+            pw_fail = await client.update_network(
+                network.UpdateNetworkArgs(
+                    network_id=home.id, password=SecretStr("wrong-password-123")
+                )
+            )
+            assert pw_fail.trial is not None
+            assert pw_fail.trial.replaces_network_id == home.id
+            bad_new_id = pw_fail.trial.network_id
+            assert bad_new_id != home.id
+
+            rb = await _poll_trial_finished(helper)
+            assert rb["outcome"] == "rolled_back"
+            assert rb["reason"] == "wrong_password"
+            assert standin.find_profile_by_uuid(home.id) is not None
+            assert standin.find_profile_by_uuid(bad_new_id) is None
+            assert standin.state.active_wifi_uuid == home.id
+
+            # 10. Active password update: success deletes old profile & activates replacement
+            standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.1)
+            pw_ok = await client.update_network(
+                network.UpdateNetworkArgs(
+                    network_id=home.id, password=SecretStr("new-good-password-456")
+                )
+            )
+            assert pw_ok.trial is not None
+            new_id = pw_ok.trial.network_id
+            done = await _poll_trial_finished(helper)
+            assert done["outcome"] == "connected"
+            assert standin.find_profile_by_uuid(home.id) is None
+            assert standin.find_profile_by_uuid(new_id) is not None
+            assert standin.state.active_wifi_uuid == new_id
+
+            # 11. Active non-password update (priority) succeeds in place without trial
+            prio_ok = await client.update_network(
+                network.UpdateNetworkArgs(network_id=new_id, priority=25)
+            )
+            assert prio_ok.network is not None
+            assert prio_ok.network.priority == 25
+            assert prio_ok.network.has_password is True
+
+            # 12. confirm=true allows removing sole uplink and disabling Wi-Fi
+            await client.remove_network(network.RemoveNetworkArgs(network_id=new_id, confirm=True))
+            off = await client.update_wifi(network.UpdateWifiArgs(enabled=False, confirm=True))
+            assert off.enabled is False
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    @pytest.mark.parametrize(
+        ("nm_reason", "expected_reason"),
+        [
+            (NM_DEVICE_STATE_REASON_NO_SECRETS, "wrong_password"),
+            (NM_DEVICE_STATE_REASON_SSID_NOT_FOUND, "not_in_reach"),
+            (NM_DEVICE_STATE_REASON_DHCP_FAILED, "no_address"),
+        ],
+        ids=["wrong_password", "not_in_reach", "no_address"],
+    )
+    async def test_connect_failure_reasons_map_through_dbus(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+        nm_reason: int,
+        expected_reason: str,
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        target_id = standin.seed_wifi_profile(ssid="target-net", password="example-password")
+        standin.state.next_activation = ActivationPlan(
+            succeed=False, delay_s=0.05, fail_reason=nm_reason
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            resp = await helper.call_op("connect", {"network_id": target_id})
+            assert resp["ok"] is True
+            assert resp["result"]["outcome"] == "running"
+            finished = await _poll_trial_finished(helper)
+            assert finished["outcome"] == "rolled_back"
+            assert finished["reason"] == expected_reason
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_update_preserves_unknown_nm_settings_variants(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """Updating priority/hidden preserves untouched NM settings with original Variant types."""
+        work_dir, daemon, standin = nm_env
+        dbus_fast, _aio, _svc, _err = load_dbus_fast()
+        variant = dbus_fast.Variant
+        pid = standin.seed_wifi_profile(
+            ssid="extra-props-net",
+            password="example-password",
+            priority=5,
+            timestamp=1_700_000_000,
+            extra_settings={
+                "connection": {
+                    "interface-name": variant("s", "wlan0"),
+                    "permissions": variant("as", ["user:operator:"]),
+                }
+            },
+        )
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            resp = await helper.call_op("update_network", {"network_id": pid, "priority": 42})
+            assert resp["ok"] is True
+            assert resp["result"]["network"]["priority"] == 42
+            rec = standin.find_profile_by_uuid(pid)
+            assert rec is not None
+            assert rec.settings["connection"]["timestamp"].signature == "t"
+            assert rec.settings["connection"]["timestamp"].value == 1_700_000_000
+            assert rec.settings["connection"]["interface-name"].value == "wlan0"
+            assert rec.settings["connection"]["permissions"].signature == "as"
+            assert rec.psk == "example-password"
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_trial_rolls_back_after_short_timeout_and_persists_state_file(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="stable-net", password="stable-password-1", active=True
+        )
+        standin.state.next_activation = ActivationPlan(hang=True)
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"},
+        )
+        await helper.start()
+        try:
+            resp = await helper.call_op(
+                "update_network",
+                {"network_id": old_id, "password": "hanging-password-99"},
+            )
+            assert resp["ok"] is True
+            new_id = resp["result"]["trial"]["network_id"]
+
+            finished = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert finished["outcome"] == "rolled_back"
+            assert finished["reason"] == "timeout"
+            assert finished["finished_at"] is not None
+            assert standin.state.active_wifi_uuid == old_id
+            assert standin.find_profile_by_uuid(new_id) is None
+
+            # Trial state file persists across a clean restart
+            assert helper.state_path.is_file()
+            assert stat.S_IMODE(os.stat(helper.state_path).st_mode) == 0o600
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+        # Restart fresh helper pointing at the same state file -> status retains last_trial
+        helper2 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            state_dir=helper.state_dir,
+            state_path=helper.state_path,
+        )
+        await helper2.start()
+        try:
+            st = await helper2.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["last_trial"]["outcome"] == "rolled_back"
+            assert st["result"]["last_trial"]["reason"] == "timeout"
+        finally:
+            result2 = await helper2.stop()
+            assert result2.returncode == 0
+
+    async def test_helper_killed_during_trial_recovers_after_nm_autonomous_rollback(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="stable-net", password="stable-password-1", active=True
+        )
+        standin.state.next_activation = ActivationPlan(hang=True)
+
+        helper1 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"},
+        )
+        await helper1.start()
+        resp = await helper1.call_op(
+            "update_network",
+            {"network_id": old_id, "password": "candidate-password-1"},
+        )
+        assert resp["ok"] is True
+        new_id = resp["result"]["trial"]["network_id"]
+
+        # Trial file on disk records "running" before crash
+        disk_before = json.loads(helper1.state_path.read_text(encoding="utf-8"))
+        assert disk_before["outcome"] == "running"
+        assert disk_before["finished_at"] is None
+
+        # Hard-kill helper mid-trial (SIGKILL)
+        killed = await helper1.stop(sig=signal.SIGKILL)
+        assert killed.returncode == -signal.SIGKILL
+
+        # NetworkManager stand-in rolls back autonomously after its 1 s checkpoint timer
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while not standin.state.auto_rolled_back:
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError("Stand-in checkpoint timer did not roll back autonomously")
+            await asyncio.sleep(0.05)
+        assert standin.state.active_wifi_uuid == old_id
+        assert standin.find_profile_by_uuid(new_id) is None
+
+        # Restart helper -> cleans up leftover socket, recovers last_trial.json, accepts writes
+        helper2 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            state_dir=helper1.state_dir,
+            state_path=helper1.state_path,
+            socket_path=helper1.socket_path,
+        )
+        await helper2.start()
+        try:
+            st = await helper2.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["last_trial"]["outcome"] == "rolled_back"
+            assert st["result"]["last_trial"]["reason"] == "timeout"
+            assert st["result"]["last_trial"]["finished_at"] is not None
+
+            # Not stuck in trial_running: writes work immediately
+            added = await helper2.call_op("add_network", {"ssid": "after-crash-net"})
+            assert added["ok"] is True
+        finally:
+            result2 = await helper2.stop()
+            assert result2.returncode == 0
+
+    async def test_unauthorized_peers_rejected_by_uid_and_gid(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, _standin = nm_env
+        current_user = pwd.getpwuid(os.getuid()).pw_name
+
+        # Allowed UID matches, but primary GID does not -> rejected
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={
+                "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS": current_user,
+                "SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS": str(os.getgid() + 99999),
+            },
+        )
+        await helper.start()
+        try:
+            raw_reply = await helper.send_raw(
+                json.dumps({"v": 1, "id": str(uuid.uuid4()), "op": "status", "args": {}}).encode(
+                    "utf-8"
+                )
+                + b"\n"
+            )
+            assert raw_reply == b""
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+            events = [
+                json.loads(line).get("event") for line in result.stdout.splitlines() if line.strip()
+            ]
+            assert "network_helper.peer_rejected" in events
+
+    async def test_two_clients_at_once_reads_concurrent_and_writes_serialized(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        net_a = standin.seed_wifi_profile(ssid="net-a", password="example-password")
+        net_b = standin.seed_wifi_profile(ssid="net-b", password="example-password")
+        standin.state.activate_call_delay_s = 0.2
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.1)
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            # Two concurrent read clients both succeed
+            r1, r2 = await asyncio.gather(
+                helper.call_op("status"),
+                helper.call_op("list_networks"),
+            )
+            assert r1["ok"] is True
+            assert r2["ok"] is True
+
+            # Two concurrent connect clients: exactly one starts a trial, the other gets
+            # trial_running, and only ONE checkpoint is created on NetworkManager.
+            c1, c2 = await asyncio.gather(
+                helper.call_op("connect", {"network_id": net_a}),
+                helper.call_op("connect", {"network_id": net_b}),
+            )
+            oks = [resp for resp in (c1, c2) if resp["ok"]]
+            errs = [resp for resp in (c1, c2) if not resp["ok"]]
+            assert len(oks) == 1, f"Expected 1 winner, got c1={c1}, c2={c2}"
+            assert len(errs) == 1, f"Expected 1 trial_running refusal, got c1={c1}, c2={c2}"
+            assert oks[0]["result"]["outcome"] == "running"
+            assert errs[0]["error"]["code"] == "trial_running"
+            assert len(standin.state.checkpoints_created) == 1
+
+            await _poll_trial_finished(helper)
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_networkmanager_absent_at_start_gone_in_between_and_back_again(
+        self,
+        private_bus: tuple[Path, PrivateDBusDaemon],
+    ) -> None:
+        work_dir, daemon = private_bus
+        standin = NetworkManagerStandin(daemon.address)
+        standin.seed_wifi_profile(ssid="resilient-net", password="example-password")
+
+        # 1. Start helper BEFORE NetworkManager appears on the private bus
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            r0 = await helper.call_op("status")
+            assert r0["ok"] is False
+            assert r0["error"]["code"] == "networkmanager_unavailable"
+
+            # 2. NetworkManager comes up -> same helper process succeeds
+            await standin.start()
+            r1 = await helper.call_op("list_networks")
+            assert r1["ok"] is True
+            assert [item["ssid"] for item in r1["result"]["items"]] == ["resilient-net"]
+
+            # 3. NetworkManager disappears in between -> networkmanager_unavailable
+            await standin.stop()
+            r2 = await helper.call_op("status")
+            assert r2["ok"] is False
+            assert r2["error"]["code"] == "networkmanager_unavailable"
+
+            # 4. NetworkManager comes back again -> same helper process recovers
+            await standin.start()
+            r3 = await helper.call_op("status")
+            assert r3["ok"] is True
+            assert r3["result"]["wifi"]["enabled"] is True
+        finally:
+            await standin.stop()
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_no_password_in_stdout_stderr_answers_files_or_cmdline(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        work_dir, daemon, standin = nm_env
+        canary = "canary-household-secret-42"
+        canary2 = "canary-replacement-secret-88"
+        canary_bad = "bad-pw!"  # too short, invalid
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            # Add protected network
+            r_add = await helper.call_op(
+                "add_network",
+                {"ssid": "secret-check-net", "password": canary, "priority": 5},
+            )
+            assert r_add["ok"] is True
+            assert canary not in json.dumps(r_add)
+            pid = r_add["result"]["id"]
+
+            # Connect so last_trial.json is written
+            r_conn = await helper.call_op("connect", {"network_id": pid})
+            assert r_conn["ok"] is True
+            assert canary not in json.dumps(r_conn)
+            await _poll_trial_finished(helper)
+
+            # Update password on active network (triggers replacement trial)
+            r_upd = await helper.call_op(
+                "update_network",
+                {"network_id": pid, "password": canary2},
+            )
+            assert r_upd["ok"] is True
+            assert canary2 not in json.dumps(r_upd)
+            await _poll_trial_finished(helper)
+
+            # Validation error with password
+            r_err = await helper.call_op(
+                "add_network",
+                {"ssid": "", "password": canary_bad, "priority": 5000},
+            )
+            assert r_err["ok"] is False
+            assert canary_bad not in json.dumps(r_err)
+
+            # Inspect /proc/<pid>/cmdline while process is alive
+            cmdline = helper.cmdline_bytes().decode("utf-8", errors="replace")
+            for secret in (canary, canary2, canary_bad):
+                assert secret not in cmdline
+
+            # Inspect every file in state_dir
+            for state_file in helper.state_dir.rglob("*"):
+                if state_file.is_file():
+                    text = state_file.read_text(encoding="utf-8", errors="replace")
+                    for secret in (canary, canary2, canary_bad):
+                        assert secret not in text
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+            for secret in (canary, canary2, canary_bad):
+                assert secret not in result.stdout
+                assert secret not in result.stderr
