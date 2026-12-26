@@ -1199,3 +1199,39 @@ class TestStationProbeFailClosedR2:
         # Round-trip through to_dict / from_dict preserves diskseq, label, partlabel, size_bytes.
         rt = disks.DiskInfo.from_dict(d.to_dict())
         assert rt == d
+
+    @pytest.mark.parametrize(
+        "dir_path",
+        [
+            "/silvasonic",
+            "/silvasonic/recorder",
+            "/silvasonic/recorder/mic0",
+            "/silvasonic/recorder/mic0/data",
+            "/silvasonic/recorder/mic0/data/raw",
+        ],
+    )
+    def test_pv4t_r4_damaged_recordings_directory_without_station_id_is_refused(
+        self, tmp_path: Path, dir_path: str
+    ) -> None:
+        """R4 (L4, probe p5): damaged directory below recordings without station-id is refused."""
+        from _provision import disks
+
+        disk_path = _create_station_gpt_disk(
+            tmp_path / "damaged_rec_no_id.raw",
+            station_id=None,
+            recording_file=("silvasonic/recorder/mic0/data/raw/seg.flac", b"fLaC"),
+        )
+        healthy = disks.probe_existing_station_data(disk_path)
+        assert healthy.station_id is None
+        assert healthy.has_recordings is True
+        assert healthy.probe_error is None
+
+        self._corrupt_ext4_dir_block(disk_path, dir_path)
+        damaged = disks.probe_existing_station_data(disk_path)
+        assert damaged.has_six_labels is True
+        assert damaged.station_id is None
+        assert damaged.probe_error is not None
+
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            disks.check_no_existing_station_data(_make_disk_info(disk_path))
+        assert exc_info.value.rule == disks.RULE_STATION_DATA

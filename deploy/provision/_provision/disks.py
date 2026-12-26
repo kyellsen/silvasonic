@@ -38,6 +38,8 @@ RULE_MIN_SIZE: str = "min_size"
 RULE_STATION_DATA: str = "station_data"
 RULE_BUSY: str = "busy"
 RULE_READ_ONLY: str = "read_only"
+RULE_PRE_WRITE: str = "pre_write"
+RULE_DIRTY_FS: str = "dirty_filesystem"
 
 #: Transport strings accepted as removable/external media without override (ADR-0057 §2.4).
 ALLOWED_REMOVABLE_TRANSPORTS: frozenset[str] = frozenset({"usb", "mmc"})
@@ -71,6 +73,7 @@ _AUDIO_ULTRASONIC_GIB_DAY: float = 74.7 / _GB_PER_GIB
 _AUDIO_ULTRASONIC_STEREO_GIB_DAY: float = 91.3 / _GB_PER_GIB
 
 _DEBUGFS_BANNER_RE: re.Pattern[str] = re.compile(r"^debugfs\s+\d+\.\d+")
+_DEBUGFS_STAT_GID_RE: re.Pattern[str] = re.compile(r"User:\s*(\d+)\s+Group:\s*(\d+)")
 
 #: Candidate directories on ``data`` where recordings may reside.
 _RECORDING_DIRS: tuple[str, ...] = (
@@ -298,6 +301,16 @@ class ExistingStationProbe:
     probe_error: str | None = None
     unreadable_io_error: bool = False
     permission_denied: bool = False
+    has_fleet_env: bool = False
+    has_fleet_token: bool = False
+    has_update_state: bool = False
+    has_credentials_dir: bool = False
+    data_needs_recovery: bool = False
+    data_fs_state: str | None = None
+    data_offset_bytes: int | None = None
+    data_size_bytes: int | None = None
+    data_silvasonic_gid: int | None = None
+    gpt_guid: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
@@ -309,6 +322,16 @@ class ExistingStationProbe:
             "probe_error": self.probe_error,
             "unreadable_io_error": self.unreadable_io_error,
             "permission_denied": self.permission_denied,
+            "has_fleet_env": self.has_fleet_env,
+            "has_fleet_token": self.has_fleet_token,
+            "has_update_state": self.has_update_state,
+            "has_credentials_dir": self.has_credentials_dir,
+            "data_needs_recovery": self.data_needs_recovery,
+            "data_fs_state": self.data_fs_state,
+            "data_offset_bytes": self.data_offset_bytes,
+            "data_size_bytes": self.data_size_bytes,
+            "data_silvasonic_gid": self.data_silvasonic_gid,
+            "gpt_guid": self.gpt_guid,
         }
 
     @classmethod
@@ -316,6 +339,15 @@ class ExistingStationProbe:
         """Deserialize from a JSON dictionary."""
         sid = doc.get("station_id")
         perr = doc.get("probe_error")
+        fs_state = doc.get("data_fs_state")
+        gpt_guid = doc.get("gpt_guid")
+
+        def _opt_int(key: str) -> int | None:
+            val = doc.get(key)
+            if val is None or isinstance(val, bool):
+                return None
+            return int(val)
+
         return cls(
             has_six_labels=bool(doc.get("has_six_labels", False)),
             station_id=str(sid) if isinstance(sid, str) else None,
@@ -324,6 +356,16 @@ class ExistingStationProbe:
             probe_error=str(perr) if isinstance(perr, str) else None,
             unreadable_io_error=bool(doc.get("unreadable_io_error", False)),
             permission_denied=bool(doc.get("permission_denied", False)),
+            has_fleet_env=bool(doc.get("has_fleet_env", False)),
+            has_fleet_token=bool(doc.get("has_fleet_token", False)),
+            has_update_state=bool(doc.get("has_update_state", False)),
+            has_credentials_dir=bool(doc.get("has_credentials_dir", False)),
+            data_needs_recovery=bool(doc.get("data_needs_recovery", False)),
+            data_fs_state=str(fs_state) if isinstance(fs_state, str) else None,
+            data_offset_bytes=_opt_int("data_offset_bytes"),
+            data_size_bytes=_opt_int("data_size_bytes"),
+            data_silvasonic_gid=_opt_int("data_silvasonic_gid"),
+            gpt_guid=str(gpt_guid) if isinstance(gpt_guid, str) else None,
         )
 
 
@@ -900,6 +942,8 @@ def probe_existing_station_data(
 
     data_part = next(part for part in parsed.partitions if part.label == "data")
     data_offset = data_part.start_lba * parsed.sector_size
+    data_size = data_part.size_sectors * parsed.sector_size
+    gpt_guid = str(parsed.disk_guid)
 
     # Verify the data ext4 filesystem can actually be opened by debugfs.
     root_status, _out_root, err_root = _run_debugfs_ro_status(
@@ -908,10 +952,32 @@ def probe_existing_station_data(
     if root_status != "ok":
         return ExistingStationProbe(
             has_six_labels=True,
+            data_offset_bytes=data_offset,
+            data_size_bytes=data_size,
+            gpt_guid=gpt_guid,
             probe_error=f"cannot inspect data ext4 on existing station disk ({err_root})",
         )
 
     probe_errors: list[str] = []
+
+    # Read superblock features & state to detect unclean unmount / dirty journal (R9).
+    data_needs_recovery = False
+    data_fs_state: str | None = None
+    stats_status, out_stats, err_stats = _run_debugfs_ro_status(
+        disk_path, data_offset, "stats -h", redactor=redactor
+    )
+    if stats_status == "ok":
+        for raw_line in out_stats.decode("utf-8", errors="replace").splitlines():
+            if raw_line.startswith("Filesystem features:"):
+                features = raw_line.split(":", 1)[1].split()
+                if "needs_recovery" in features:
+                    data_needs_recovery = True
+            elif raw_line.startswith("Filesystem state:"):
+                data_fs_state = raw_line.split(":", 1)[1].strip()
+                if data_fs_state.lower() != "clean":
+                    data_needs_recovery = True
+    else:
+        probe_errors.append(f"cannot read data ext4 superblock stats ({err_stats})")
 
     # Read /identity/station-id if present; only ext2_lookup not-found counts as absent (R2).
     station_id: str | None = None
@@ -924,6 +990,28 @@ def probe_existing_station_data(
             station_id = candidate
     elif id_status == "error":
         probe_errors.append(f"cannot read /identity/station-id ({err_id})")
+
+    # Check enrol-relevant identity/state entries on data (read-only).
+    def _stat_presence(inner: str) -> tuple[bool, bytes]:
+        st_status, st_out, st_err = _run_debugfs_ro_status(
+            disk_path, data_offset, f'stat "{inner}"', redactor=redactor
+        )
+        if st_status == "ok":
+            return True, st_out
+        if st_status == "error":
+            probe_errors.append(f"cannot stat {inner} ({st_err})")
+        return False, b""
+
+    has_fleet_env, _ = _stat_presence("/identity/fleet.env")
+    has_fleet_token, _ = _stat_presence("/identity/credentials/fleet-token")
+    has_update_state, _ = _stat_presence("/update/state.json")
+    has_credentials_dir, _ = _stat_presence("/identity/credentials")
+    has_silvasonic_dir, silv_out = _stat_presence("/silvasonic")
+    data_silvasonic_gid: int | None = None
+    if has_silvasonic_dir:
+        m_ug = _DEBUGFS_STAT_GID_RE.search(silv_out.decode("utf-8", errors="replace"))
+        if m_ug is not None:
+            data_silvasonic_gid = int(m_ug.group(2))
 
     # Search recording directories for any recorded file; any non-absent error is a probe error.
     recordings: list[str] = []
@@ -943,7 +1031,92 @@ def probe_existing_station_data(
         has_recordings=bool(recordings),
         recording_samples=tuple(recordings[:5]),
         probe_error="; ".join(probe_errors) if probe_errors else None,
+        has_fleet_env=has_fleet_env,
+        has_fleet_token=has_fleet_token,
+        has_update_state=has_update_state,
+        has_credentials_dir=has_credentials_dir,
+        data_needs_recovery=data_needs_recovery,
+        data_fs_state=data_fs_state,
+        data_offset_bytes=data_offset,
+        data_size_bytes=data_size,
+        data_silvasonic_gid=data_silvasonic_gid,
+        gpt_guid=gpt_guid,
     )
+
+
+def check_enrol_target_medium(
+    disk: DiskInfo,
+    probe: ExistingStationProbe,
+    *,
+    expected_station_id: str,
+    allow_existing_fleet_env: bool = False,
+    expected_gpt_guid: str | None = None,
+    station_already_minted: bool = False,
+) -> None:
+    """Validate that *disk* is a cleanly unmounted, finished, pending medium for one station."""
+    if probe.unreadable_io_error or probe.probe_error is not None:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            probe.probe_error or f"cannot read {disk.path} to inspect station data",
+        )
+    if not probe.has_six_labels:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} is not a finished Silvasonic medium (missing the six station partitions)",
+        )
+    if probe.data_needs_recovery:
+        state_desc = probe.data_fs_state or "needs_recovery"
+        raise DiskRefusalError(
+            RULE_DIRTY_FS,
+            f"data filesystem on {disk.path} was not cleanly unmounted "
+            f"(state={state_desc}; journal needs recovery); refusing to write or repair behind "
+            "your back because recordings may be present. Remedy: run "
+            "'sudo e2fsck -E journal_only <data-partition>' (or mount and cleanly unmount the "
+            "data partition), then re-run 'provision.py enrol'.",
+        )
+    if not probe.station_id:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} has no identity/station-id; refusing to enrol a medium without an "
+            "identifier",
+        )
+    if (
+        not probe.has_update_state
+        or not probe.has_credentials_dir
+        or probe.data_silvasonic_gid is None
+    ):
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} is an unfinished Silvasonic medium "
+            "(missing update/state.json, identity/credentials, or silvasonic directory)",
+        )
+    if probe.station_id != expected_station_id:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} carries station-id {probe.station_id}, which belongs to another "
+            f"station (expected {expected_station_id})",
+        )
+    if expected_gpt_guid is not None and (
+        probe.gpt_guid is None or probe.gpt_guid.lower() != expected_gpt_guid.lower()
+    ):
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} does not match the station's current ledger medium "
+            f"(GPT GUID {probe.gpt_guid or 'unknown'} != expected {expected_gpt_guid}); "
+            "refusing to enrol an older or mismatched medium",
+        )
+    if probe.has_fleet_env and not allow_existing_fleet_env:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} already has a fleet token on the medium "
+            "(identity/fleet.env is already present)",
+        )
+    if station_already_minted:
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"station {expected_station_id} already has a minted fleet token in the ledger "
+            "with no pending revocations",
+        )
 
 
 # ── Individual safety checks (R1 / N5) ───────────────────────────────────────
@@ -1120,6 +1293,8 @@ def check_no_existing_station_data(
     wipe: bool = False,
     confirmed_wipe_serial: str | None = None,
     allow_resume_station_id: str | None = None,
+    allow_replace_station_id: str | None = None,
+    confirmed_replace_serial: str | None = None,
     probe_fn: Callable[[Path], ExistingStationProbe] | None = None,
     redactor: SecretRedactor | None = None,
 ) -> ExistingStationProbe:
@@ -1168,6 +1343,37 @@ def check_no_existing_station_data(
         return probe
 
     if (
+        allow_replace_station_id is not None
+        and probe.probe_error is None
+        and probe.station_id == allow_replace_station_id
+    ):
+        serial_clean = disk.serial.strip()
+        replace_confirmed = (
+            bool(serial_clean)
+            and confirmed_replace_serial is not None
+            and confirmed_replace_serial.strip() == serial_clean
+        )
+        wipe_confirmed = (
+            wipe
+            and bool(serial_clean)
+            and confirmed_wipe_serial is not None
+            and confirmed_wipe_serial.strip() == serial_clean
+        )
+        if replace_confirmed or wipe_confirmed:
+            return probe
+        rec_note = (
+            f"recordings found ({', '.join(probe.recording_samples)})"
+            if probe.has_recordings
+            else "no recordings found"
+        )
+        raise DiskRefusalError(
+            RULE_STATION_DATA,
+            f"{disk.path} carries this station's old medium "
+            f"(station-id={probe.station_id}; {rec_note}); overwriting it requires typing "
+            "the disk serial to confirm that its recordings will be lost",
+        )
+
+    if (
         wipe
         and disk.serial.strip()
         and confirmed_wipe_serial is not None
@@ -1200,6 +1406,8 @@ def validate_target_disk(
     wipe: bool = False,
     confirmed_wipe_serial: str | None = None,
     allow_resume_station_id: str | None = None,
+    allow_replace_station_id: str | None = None,
+    confirmed_replace_serial: str | None = None,
     allow_desktop_mounts_to_unmount: bool = False,
     probe_fn: Callable[[Path], ExistingStationProbe] | None = None,
     redactor: SecretRedactor | None = None,
@@ -1238,6 +1446,8 @@ def validate_target_disk(
             wipe=wipe,
             confirmed_wipe_serial=confirmed_wipe_serial,
             allow_resume_station_id=allow_resume_station_id,
+            allow_replace_station_id=allow_replace_station_id,
+            confirmed_replace_serial=confirmed_replace_serial,
             probe_fn=probe_fn,
             redactor=redactor,
         )

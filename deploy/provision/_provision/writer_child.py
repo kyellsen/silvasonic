@@ -60,6 +60,15 @@ from silvasonic_layout import filesystems, table  # noqa: E402
 #: Linux ``BLKRRPART`` ioctl number (``_IO(0x12, 95)``) to make the kernel drop old partitions.
 BLKRRPART: int = 0x125F
 
+#: Stderr progress marker emitted right before the child modifies the first byte on the medium.
+CHILD_WRITE_STARTED_MARKER: str = "  [write-start] modifying medium"
+
+#: Stderr progress marker emitted right before ``enrol`` writes ``identity/fleet.env`` (R10).
+CHILD_ENROL_FLEET_ENV_STARTED_MARKER: str = "  [enrol-fleet-env] writing fleet.env"
+
+#: Sentinel file name inside the ``0700`` staging root marking that ``fleet.env`` write began.
+ENROL_FLEET_ENV_SENTINEL_NAME: str = ".enrol-fleet-env-started"
+
 #: Streaming I/O chunk size (4 MiB).
 _CHUNK_BYTES: int = 4 * 1024 * 1024
 
@@ -85,6 +94,10 @@ class PartitionRereadError(WriterChildError):
 
 class ReadbackError(WriterChildError):
     """Raised when read-back verification disagrees with what was supposed to be written (R4)."""
+
+
+class PreWriteInterruptError(KeyboardInterrupt):
+    """Raised on Ctrl-C before the first byte of the medium has been modified (R1, F4)."""
 
 
 @dataclass(frozen=True)
@@ -161,6 +174,8 @@ class WritePlan:
     wipe: bool = False
     confirmed_wipe_serial: str | None = None
     allow_resume_station_id: str | None = None
+    allow_replace_station_id: str | None = None
+    confirmed_replace_serial: str | None = None
     unmount_desktop_mounts: bool = False
     expected_sector_size: int = table.SECTOR_SIZE
     check_inspected_contents: bool = False
@@ -202,6 +217,8 @@ class WritePlan:
             "wipe": self.wipe,
             "confirmed_wipe_serial": self.confirmed_wipe_serial,
             "allow_resume_station_id": self.allow_resume_station_id,
+            "allow_replace_station_id": self.allow_replace_station_id,
+            "confirmed_replace_serial": self.confirmed_replace_serial,
             "unmount_desktop_mounts": self.unmount_desktop_mounts,
             "expected_sector_size": self.expected_sector_size,
             "check_inspected_contents": self.check_inspected_contents,
@@ -297,6 +314,8 @@ class WritePlan:
             wipe=bool(doc.get("wipe", False)),
             confirmed_wipe_serial=_opt_str("confirmed_wipe_serial"),
             allow_resume_station_id=_opt_str("allow_resume_station_id"),
+            allow_replace_station_id=_opt_str("allow_replace_station_id"),
+            confirmed_replace_serial=_opt_str("confirmed_replace_serial"),
             unmount_desktop_mounts=bool(doc.get("unmount_desktop_mounts", False)),
             expected_sector_size=(
                 _req_int("expected_sector_size")
@@ -431,9 +450,9 @@ class WriteResult:
         }
 
 
-def save_write_plan(plan: WritePlan, path: Path) -> None:
-    """Write a non-secret :class:`WritePlan` with mode ``0600`` and ``O_NOFOLLOW``."""
-    payload = (json.dumps(plan.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
+def _save_json_plan_file(payload_dict: Mapping[str, Any], path: Path) -> None:
+    """Write a non-secret JSON plan with mode ``0600`` and ``O_NOFOLLOW``."""
+    payload = (json.dumps(dict(payload_dict), indent=2, sort_keys=True) + "\n").encode("utf-8")
     fd = os.open(
         path,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -450,18 +469,211 @@ def save_write_plan(plan: WritePlan, path: Path) -> None:
         os.close(fd)
 
 
-def load_write_plan(path: Path) -> WritePlan:
-    """Load and validate a :class:`WritePlan` from *path*, refusing symlinks."""
+def _load_json_plan_file(path: Path, *, label: str) -> dict[str, Any]:
+    """Load a JSON plan object from *path*, refusing symlinks."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise WriterChildError(f"refusing symlink or non-regular write plan: {path}")
+        raise WriterChildError(f"refusing symlink or non-regular {label}: {path}")
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise WriterChildError(f"cannot read write plan {path}: {exc}") from exc
+        raise WriterChildError(f"cannot read {label} {path}: {exc}") from exc
     if not isinstance(doc, dict):
-        raise WriterChildError("write plan must be a JSON object")
-    return WritePlan.from_dict(doc)
+        raise WriterChildError(f"{label} must be a JSON object")
+    return doc
+
+
+def save_write_plan(plan: WritePlan, path: Path) -> None:
+    """Write a non-secret :class:`WritePlan` with mode ``0600`` and ``O_NOFOLLOW``."""
+    _save_json_plan_file(plan.to_dict(), path)
+
+
+def load_write_plan(path: Path) -> WritePlan:
+    """Load and validate a :class:`WritePlan` from *path*, refusing symlinks."""
+    return WritePlan.from_dict(_load_json_plan_file(path, label="write plan"))
+
+
+@dataclass(frozen=True)
+class EnrolPlan:
+    """Non-secret execution plan for ``provision.py enrol`` in the privileged root child (R8)."""
+
+    device_path: str
+    expected_real_path: str
+    expected_model: str
+    expected_serial: str
+    expected_size_bytes: int
+    expected_st_rdev: int
+    expected_st_ino: int
+    expected_station_id: str
+    fleet_env_path: str
+    fleet_token_path: str
+    expected_silvasonic_gid: int
+    explicit_device: bool = False
+    confirmed_serial: str | None = None
+    confirmed_model: str | None = None
+    confirmed_size_gib: str | None = None
+    unmount_desktop_mounts: bool = False
+    expected_sector_size: int = table.SECTOR_SIZE
+    check_inspected_contents: bool = True
+    expected_children: tuple[disks.DiskChild, ...] = ()
+    expected_mountpoints: tuple[str, ...] = ()
+    expected_fstype: str = ""
+    expected_contents_summary: str | None = None
+    expected_diskseq: int | None = None
+    expected_has_six_labels: bool = True
+    expected_has_recordings: bool = False
+    allow_existing_fleet_env: bool = False
+    expected_gpt_guid: str | None = None
+    wipe: bool = False
+    confirmed_wipe_serial: str | None = None
+    schema_version: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict (zero secret material)."""
+        return {
+            "schema_version": self.schema_version,
+            "device_path": self.device_path,
+            "expected_real_path": self.expected_real_path,
+            "expected_model": self.expected_model,
+            "expected_serial": self.expected_serial,
+            "expected_size_bytes": self.expected_size_bytes,
+            "expected_st_rdev": self.expected_st_rdev,
+            "expected_st_ino": self.expected_st_ino,
+            "expected_station_id": self.expected_station_id,
+            "fleet_env_path": self.fleet_env_path,
+            "fleet_token_path": self.fleet_token_path,
+            "expected_silvasonic_gid": self.expected_silvasonic_gid,
+            "explicit_device": self.explicit_device,
+            "confirmed_serial": self.confirmed_serial,
+            "confirmed_model": self.confirmed_model,
+            "confirmed_size_gib": self.confirmed_size_gib,
+            "unmount_desktop_mounts": self.unmount_desktop_mounts,
+            "expected_sector_size": self.expected_sector_size,
+            "check_inspected_contents": self.check_inspected_contents,
+            "expected_children": [c.to_dict() for c in self.expected_children],
+            "expected_mountpoints": list(self.expected_mountpoints),
+            "expected_fstype": self.expected_fstype,
+            "expected_contents_summary": self.expected_contents_summary,
+            "expected_diskseq": self.expected_diskseq,
+            "expected_has_six_labels": self.expected_has_six_labels,
+            "expected_has_recordings": self.expected_has_recordings,
+            "allow_existing_fleet_env": self.allow_existing_fleet_env,
+            "expected_gpt_guid": self.expected_gpt_guid,
+        }
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> EnrolPlan:
+        """Validate and parse an :class:`EnrolPlan` from JSON."""
+        if doc.get("schema_version") != 1:
+            raise WriterChildError(
+                f"unsupported enrol plan schema_version: {doc.get('schema_version')!r}"
+            )
+
+        def _req_str(key: str) -> str:
+            val = doc.get(key)
+            if not isinstance(val, str):
+                raise WriterChildError(f"enrol plan field {key!r} must be a string")
+            return val
+
+        def _req_int(key: str) -> int:
+            val = doc.get(key)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise WriterChildError(f"enrol plan field {key!r} must be a non-negative integer")
+            return val
+
+        def _opt_str(key: str) -> str | None:
+            val = doc.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise WriterChildError(f"enrol plan field {key!r} must be a string or null")
+            return val
+
+        def _opt_int(key: str) -> int | None:
+            val = doc.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise WriterChildError(
+                    f"enrol plan field {key!r} must be a non-negative integer or null"
+                )
+            return val
+
+        raw_children = doc.get("expected_children", ())
+        if not isinstance(raw_children, (list, tuple)):
+            raise WriterChildError("enrol plan field 'expected_children' must be a list")
+        raw_mounts = doc.get("expected_mountpoints", ())
+        if not isinstance(raw_mounts, (list, tuple)) or not all(
+            isinstance(x, str) for x in raw_mounts
+        ):
+            raise WriterChildError("enrol plan field 'expected_mountpoints' must be a string list")
+        raw_fstype = doc.get("expected_fstype", "")
+        if not isinstance(raw_fstype, str):
+            raise WriterChildError("enrol plan field 'expected_fstype' must be a string")
+
+        return cls(
+            schema_version=1,
+            device_path=_req_str("device_path"),
+            expected_real_path=_req_str("expected_real_path"),
+            expected_model=_req_str("expected_model"),
+            expected_serial=_req_str("expected_serial"),
+            expected_size_bytes=_req_int("expected_size_bytes"),
+            expected_st_rdev=_req_int("expected_st_rdev"),
+            expected_st_ino=_req_int("expected_st_ino"),
+            expected_station_id=_req_str("expected_station_id"),
+            fleet_env_path=_req_str("fleet_env_path"),
+            fleet_token_path=_req_str("fleet_token_path"),
+            expected_silvasonic_gid=_req_int("expected_silvasonic_gid"),
+            explicit_device=bool(doc.get("explicit_device", False)),
+            confirmed_serial=_opt_str("confirmed_serial"),
+            confirmed_model=_opt_str("confirmed_model"),
+            confirmed_size_gib=_opt_str("confirmed_size_gib"),
+            unmount_desktop_mounts=bool(doc.get("unmount_desktop_mounts", False)),
+            expected_sector_size=(
+                _req_int("expected_sector_size")
+                if "expected_sector_size" in doc
+                else table.SECTOR_SIZE
+            ),
+            check_inspected_contents=bool(doc.get("check_inspected_contents", True)),
+            expected_children=tuple(disks.DiskChild.from_dict(c) for c in raw_children),
+            expected_mountpoints=tuple(raw_mounts),
+            expected_fstype=raw_fstype,
+            expected_contents_summary=_opt_str("expected_contents_summary"),
+            expected_diskseq=_opt_int("expected_diskseq"),
+            expected_has_six_labels=bool(doc.get("expected_has_six_labels", True)),
+            expected_has_recordings=bool(doc.get("expected_has_recordings", False)),
+            allow_existing_fleet_env=bool(doc.get("allow_existing_fleet_env", False)),
+            expected_gpt_guid=_opt_str("expected_gpt_guid"),
+        )
+
+
+@dataclass(frozen=True)
+class EnrolResult:
+    """Non-secret result emitted by the privileged child after ``enrol`` read-back."""
+
+    gpt_guid: str
+    data_offset_bytes: int
+    silvasonic_gid: int
+    total_seconds: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict (zero secret material)."""
+        return {
+            "gpt_guid": self.gpt_guid,
+            "data_offset_bytes": self.data_offset_bytes,
+            "silvasonic_gid": self.silvasonic_gid,
+            "total_seconds": round(self.total_seconds, 4),
+        }
+
+
+def save_enrol_plan(plan: EnrolPlan, path: Path) -> None:
+    """Write a non-secret :class:`EnrolPlan` with mode ``0600`` and ``O_NOFOLLOW``."""
+    _save_json_plan_file(plan.to_dict(), path)
+
+
+def load_enrol_plan(path: Path) -> EnrolPlan:
+    """Load and validate an :class:`EnrolPlan` from *path*, refusing symlinks."""
+    return EnrolPlan.from_dict(_load_json_plan_file(path, label="enrol plan"))
 
 
 def _format_step_line(step: str, nbytes: int, elapsed_s: float) -> str:
@@ -941,8 +1153,8 @@ def _write_gpt_on_fd(
             hook(f"after_{name}")
 
 
-def _child_identity_key(child: disks.DiskChild) -> tuple[Any, ...]:
-    """Canonical tuple of every inspected partition attribute (fstype, label, size, mounts)."""
+def _child_identity_key(child: disks.DiskChild, *, include_mounts: bool = True) -> tuple[Any, ...]:
+    """Canonical tuple of inspected partition attributes (fstype, label, size, optional mounts)."""
     return (
         child.path,
         child.name,
@@ -951,20 +1163,20 @@ def _child_identity_key(child: disks.DiskChild) -> tuple[Any, ...]:
         child.label,
         child.partlabel,
         child.size_bytes,
-        child.mountpoints,
+        child.mountpoints if include_mounts else (),
         child.is_swap,
-        tuple(_child_identity_key(c) for c in child.children),
+        tuple(_child_identity_key(c, include_mounts=include_mounts) for c in child.children),
     )
 
 
 def _verify_inspected_medium_unchanged(
-    plan: WritePlan,
+    plan: WritePlan | EnrolPlan,
     disk: disks.DiskInfo,
     *,
     redactor: SecretRedactor | None,
     include_mounts: bool,
 ) -> disks.ExistingStationProbe:
-    """Re-read medium probe, summary, partitions, and diskseq; refuse on any difference (R1)."""
+    """Re-read medium probe, summary, partitions, and diskseq; refuse on any difference (R1, R3)."""
     fresh_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
     if fresh_probe.unreadable_io_error:
         raise disks.DiskRefusalError(
@@ -974,15 +1186,19 @@ def _verify_inspected_medium_unchanged(
     diffs: list[str] = []
     if disk.diskseq != plan.expected_diskseq:
         diffs.append(f"diskseq expected {plan.expected_diskseq!r}, got {disk.diskseq!r}")
+    expected_parts = tuple(
+        _child_identity_key(c, include_mounts=include_mounts) for c in plan.expected_children
+    )
+    actual_parts = tuple(
+        _child_identity_key(c, include_mounts=include_mounts) for c in disk.children
+    )
+    if actual_parts != expected_parts:
+        diffs.append(f"partitions expected {plan.expected_children!r}, got {disk.children!r}")
+    if disk.fstype != plan.expected_fstype:
+        diffs.append(f"fstype expected {plan.expected_fstype!r}, got {disk.fstype!r}")
     if include_mounts:
-        expected_parts = tuple(_child_identity_key(c) for c in plan.expected_children)
-        actual_parts = tuple(_child_identity_key(c) for c in disk.children)
-        if actual_parts != expected_parts:
-            diffs.append(f"partitions expected {plan.expected_children!r}, got {disk.children!r}")
         if disk.mountpoints != plan.expected_mountpoints:
             diffs.append(f"mounts expected {plan.expected_mountpoints!r}, got {disk.mountpoints!r}")
-        if disk.fstype != plan.expected_fstype:
-            diffs.append(f"fstype expected {plan.expected_fstype!r}, got {disk.fstype!r}")
         if plan.expected_contents_summary is not None:
             fresh_summary = disks.summarize_disk_contents(disk, fresh_probe)
             if fresh_summary != plan.expected_contents_summary:
@@ -1010,7 +1226,7 @@ def _verify_inspected_medium_unchanged(
     return fresh_probe
 
 
-def _verify_disk_identity_fields(plan: WritePlan, disk: disks.DiskInfo) -> None:
+def _verify_disk_identity_fields(plan: WritePlan | EnrolPlan, disk: disks.DiskInfo) -> None:
     if disk.real_path != plan.expected_real_path:
         raise disks.DiskRefusalError(
             disks.RULE_NODE_TYPE,
@@ -1051,67 +1267,88 @@ def _verify_disk_identity_fields(plan: WritePlan, disk: disks.DiskInfo) -> None:
         )
 
 
-def _child_reverify_plan(
-    plan: WritePlan,
+def _child_reverify_medium(
+    plan: WritePlan | EnrolPlan,
     *,
     handle: Any,
     facts_reader: disks.DiskFactsReader,
     unmount_runner: disks.SubprocessRunner,
     redactor: SecretRedactor | None,
     _allow_sparse_file_for_tests: bool,
-    _skip_checks_for_tests: frozenset[str],
-) -> tuple[disks.DiskInfo, table.DiskLayout]:
-    """Re-read disk facts and verify identity, inspected contents, and refusal rules (R1, R3)."""
-    disks.verify_symlink_unchanged(
-        Path(plan.device_path),
-        expected_real_path=plan.expected_real_path,
-        expected_st_rdev=plan.expected_st_rdev,
-        expected_st_ino=plan.expected_st_ino,
-    )
-    try:
-        all_disks = facts_reader()
-        disk = disks.resolve_device_disk(
+    _skip_checks_for_tests: frozenset[str] = frozenset(),
+    allow_resume_station_id: str | None = None,
+    allow_replace_station_id: str | None = None,
+    confirmed_replace_serial: str | None = None,
+    extra_probe_check: Callable[[disks.DiskInfo, disks.ExistingStationProbe], None] | None = None,
+) -> tuple[disks.DiskInfo, table.DiskLayout | None, disks.ExistingStationProbe | None]:
+    """Shared child opening sequence: link/identity check, inspection compare, unmount, O_EXCL."""
+
+    def _resolve_verified_disk() -> tuple[list[disks.DiskInfo], disks.DiskInfo]:
+        disks.verify_symlink_unchanged(
             Path(plan.device_path),
-            all_disks,
+            expected_real_path=plan.expected_real_path,
+            expected_st_rdev=plan.expected_st_rdev,
+            expected_st_ino=plan.expected_st_ino,
+        )
+        try:
+            disks_list = list(facts_reader())
+            resolved = disks.resolve_device_disk(
+                Path(plan.device_path),
+                disks_list,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            )
+        except disks.DiskRefusalError:
+            raise
+        except disks.DiskError as exc:
+            raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
+        _verify_disk_identity_fields(plan, resolved)
+        return disks_list, resolved
+
+    def _check_and_validate(
+        disks_list: Sequence[disks.DiskInfo],
+        disk_obj: disks.DiskInfo,
+        *,
+        include_mounts: bool,
+        allow_desktop_unmount: bool,
+    ) -> tuple[table.DiskLayout | None, disks.ExistingStationProbe | None]:
+        probe: disks.ExistingStationProbe | None = None
+        if plan.check_inspected_contents:
+            probe = _verify_inspected_medium_unchanged(
+                plan, disk_obj, redactor=redactor, include_mounts=include_mounts
+            )
+        elif extra_probe_check is not None:
+            probe = disks.probe_existing_station_data(Path(disk_obj.real_path), redactor=redactor)
+        if extra_probe_check is not None:
+            assert probe is not None
+            extra_probe_check(disk_obj, probe)
+        layout = disks.validate_target_disk(
+            disk_obj,
+            disks_list,
+            explicit_device=plan.explicit_device,
+            confirmed_serial=plan.confirmed_serial,
+            confirmed_model=plan.confirmed_model,
+            confirmed_size_gib=plan.confirmed_size_gib,
+            wipe=plan.wipe,
+            confirmed_wipe_serial=plan.confirmed_wipe_serial,
+            allow_resume_station_id=allow_resume_station_id,
+            allow_replace_station_id=allow_replace_station_id,
+            confirmed_replace_serial=confirmed_replace_serial,
+            allow_desktop_mounts_to_unmount=allow_desktop_unmount,
+            probe_fn=(lambda _p: probe) if probe is not None else None,
+            redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=_skip_checks_for_tests,
         )
-    except disks.DiskRefusalError:
-        raise
-    except disks.DiskError as exc:
-        raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
+        return layout, probe
 
-    _verify_disk_identity_fields(plan, disk)
-
-    # R1 (M1): compare diskseq, partitions (fstype/label/size/mounts), contents summary, and
-    # station probe AFTER exclusive open and BEFORE unmounting or writing anything.
-    fresh_probe: disks.ExistingStationProbe | None = None
-    if plan.check_inspected_contents:
-        fresh_probe = _verify_inspected_medium_unchanged(
-            plan, disk, redactor=redactor, include_mounts=True
-        )
-
-    probe_override = (lambda _p: fresh_probe) if fresh_probe is not None else None
-
-    # First validate all non-mount rules (and desktop-only mounts if plan allows unmount).
-    layout = disks.validate_target_disk(
-        disk,
+    all_disks, disk = _resolve_verified_disk()
+    layout, active_probe = _check_and_validate(
         all_disks,
-        explicit_device=plan.explicit_device,
-        confirmed_serial=plan.confirmed_serial,
-        confirmed_model=plan.confirmed_model,
-        confirmed_size_gib=plan.confirmed_size_gib,
-        wipe=plan.wipe,
-        confirmed_wipe_serial=plan.confirmed_wipe_serial,
-        allow_resume_station_id=plan.allow_resume_station_id,
-        allow_desktop_mounts_to_unmount=plan.unmount_desktop_mounts,
-        probe_fn=probe_override,
-        redactor=redactor,
-        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-        _skip_checks_for_tests=_skip_checks_for_tests,
+        disk,
+        include_mounts=True,
+        allow_desktop_unmount=plan.unmount_desktop_mounts,
     )
 
-    # L2: desktop automounts are unmounted directly inside this single root child (no extra sudo),
-    # strictly AFTER the medium-unchanged comparison above.
     if (
         plan.unmount_desktop_mounts
         and disk.desktop_mountpoints()
@@ -1123,56 +1360,65 @@ def _child_reverify_plan(
             redactor=redactor,
             runner=unmount_runner,
         )
-        # If O_EXCL was deferred on a real block device while desktop-mounted, acquire it now.
         handle.acquire(allow_defer_on_ebusy=False)
-        disks.verify_symlink_unchanged(
-            Path(plan.device_path),
-            expected_real_path=plan.expected_real_path,
-            expected_st_rdev=plan.expected_st_rdev,
-            expected_st_ino=plan.expected_st_ino,
-        )
-        try:
-            all_disks = facts_reader()
-            disk = disks.resolve_device_disk(
-                Path(plan.device_path),
-                all_disks,
-                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            )
-        except disks.DiskRefusalError:
-            raise
-        except disks.DiskError as exc:
-            raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, str(exc)) from exc
-        _verify_disk_identity_fields(plan, disk)
-        post_probe: disks.ExistingStationProbe | None = None
-        if plan.check_inspected_contents:
-            post_probe = _verify_inspected_medium_unchanged(
-                plan, disk, redactor=redactor, include_mounts=False
-            )
-        layout = disks.validate_target_disk(
-            disk,
+        all_disks, disk = _resolve_verified_disk()
+        layout, active_probe = _check_and_validate(
             all_disks,
-            explicit_device=plan.explicit_device,
-            confirmed_serial=plan.confirmed_serial,
-            confirmed_model=plan.confirmed_model,
-            confirmed_size_gib=plan.confirmed_size_gib,
-            wipe=plan.wipe,
-            confirmed_wipe_serial=plan.confirmed_wipe_serial,
-            allow_resume_station_id=plan.allow_resume_station_id,
-            allow_desktop_mounts_to_unmount=False,
-            probe_fn=(lambda _p: post_probe) if post_probe is not None else None,
-            redactor=redactor,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=_skip_checks_for_tests,
+            disk,
+            include_mounts=False,
+            allow_desktop_unmount=False,
         )
     else:
         handle.acquire(allow_defer_on_ebusy=False)
 
+    return disk, layout, active_probe
+
+
+def _child_reverify_plan(
+    plan: WritePlan,
+    *,
+    handle: Any,
+    facts_reader: disks.DiskFactsReader,
+    unmount_runner: disks.SubprocessRunner,
+    redactor: SecretRedactor | None,
+    _allow_sparse_file_for_tests: bool,
+    _skip_checks_for_tests: frozenset[str],
+) -> tuple[disks.DiskInfo, table.DiskLayout]:
+    """Re-verify disk identity, inspected contents, and refusal rules for ``write``/``replace``."""
+    disk, layout, _probe = _child_reverify_medium(
+        plan,
+        handle=handle,
+        facts_reader=facts_reader,
+        unmount_runner=unmount_runner,
+        redactor=redactor,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        _skip_checks_for_tests=_skip_checks_for_tests,
+        allow_resume_station_id=plan.allow_resume_station_id,
+        allow_replace_station_id=plan.allow_replace_station_id,
+        confirmed_replace_serial=plan.confirmed_replace_serial,
+    )
     if layout is None:
         layout = table.compute_layout(
             disk.size_bytes,
             min_data_bytes=_N5_SKIP_MIN_DATA_BYTES,
         )
     return disk, layout
+
+
+@contextlib.contextmanager
+def _pre_write_refusal_guard(device_path: str) -> Any:
+    """Convert any failure or Ctrl-C before first byte into a pre-write refusal (R1, F4)."""
+    try:
+        yield
+    except disks.DiskRefusalError:
+        raise
+    except KeyboardInterrupt as exc:
+        raise PreWriteInterruptError(f"cancelled before touching {device_path}") from exc
+    except Exception as exc:
+        raise disks.DiskRefusalError(
+            disks.RULE_PRE_WRITE,
+            f"pre-write check failed before touching {device_path}: {exc}",
+        ) from exc
 
 
 def execute_write_plan(
@@ -1198,13 +1444,14 @@ def execute_write_plan(
         if progress_fn is not None:
             progress_fn(line)
 
-    # Pre-open TOCTOU guard on device path before opening exclusively.
-    disks.verify_symlink_unchanged(
-        Path(plan.device_path),
-        expected_real_path=plan.expected_real_path,
-        expected_st_rdev=plan.expected_st_rdev,
-        expected_st_ino=plan.expected_st_ino,
-    )
+    with _pre_write_refusal_guard(plan.device_path):
+        # Pre-open TOCTOU guard on device path before opening exclusively.
+        disks.verify_symlink_unchanged(
+            Path(plan.device_path),
+            expected_real_path=plan.expected_real_path,
+            expected_st_rdev=plan.expected_st_rdev,
+            expected_st_ino=plan.expected_st_ino,
+        )
     real_path = Path(plan.expected_real_path)
 
     boot_img = Path(plan.boot_img_path)
@@ -1224,42 +1471,47 @@ def execute_write_plan(
         steps_log.append(StepTiming(step=name, bytes_transferred=nbytes, seconds=elapsed))
         _report(_format_step_line(name, nbytes, elapsed))
 
-    with _exclusive_device_handle(
+    handle_cm = _exclusive_device_handle(
         real_path,
         expected_st_rdev=plan.expected_st_rdev,
         expected_st_ino=plan.expected_st_ino,
         allow_regular_file=_allow_sparse_file_for_tests,
         defer_oexcl_on_ebusy=plan.unmount_desktop_mounts,
-    ) as handle:
-        # R1: re-read facts, diskseq, partitions, contents summary, and station probe AFTER
-        # exclusive open and BEFORE unmounting or writing a single byte.
-        disk, layout = _child_reverify_plan(
-            plan,
-            handle=handle,
-            facts_reader=facts_reader,
-            unmount_runner=unmount_runner,
-            redactor=redactor,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=_skip_checks_for_tests,
-        )
-        bootsel_part = layout.partition_by_label("bootsel")
-        if bootsel_part.start_lba != 2048:
-            raise disks.DiskRefusalError(
-                disks.RULE_MIN_SIZE,
-                f"bootsel start LBA must be 2048 (1 MiB), got {bootsel_part.start_lba}",
+    )
+    with _pre_write_refusal_guard(plan.device_path):
+        handle = handle_cm.__enter__()
+    try:
+        with _pre_write_refusal_guard(plan.device_path):
+            # R1: re-read facts, diskseq, partitions, contents summary, and station probe AFTER
+            # exclusive open and BEFORE unmounting or writing a single byte.
+            disk, layout = _child_reverify_plan(
+                plan,
+                handle=handle,
+                facts_reader=facts_reader,
+                unmount_runner=unmount_runner,
+                redactor=redactor,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+                _skip_checks_for_tests=_skip_checks_for_tests,
             )
+            bootsel_part = layout.partition_by_label("bootsel")
+            if bootsel_part.start_lba != 2048:
+                raise disks.DiskRefusalError(
+                    disks.RULE_MIN_SIZE,
+                    f"bootsel start LBA must be 2048 (1 MiB), got {bootsel_part.start_lba}",
+                )
 
-        # Final post-facts/post-open TOCTOU guard right before clearing the partition table.
-        disks.verify_symlink_unchanged(
-            Path(plan.device_path),
-            expected_real_path=plan.expected_real_path,
-            expected_st_rdev=plan.expected_st_rdev,
-            expected_st_ino=plan.expected_st_ino,
-        )
+            # Final post-facts/post-open TOCTOU guard right before clearing the partition table.
+            disks.verify_symlink_unchanged(
+                Path(plan.device_path),
+                expected_real_path=plan.expected_real_path,
+                expected_st_rdev=plan.expected_st_rdev,
+                expected_st_ino=plan.expected_st_ino,
+            )
+            _emit_step("before_clear_table")
 
         # ── Step 1: clear sector 0 and both GPT areas on O_EXCL fd, then BLKRRPART (R2, R5, L2) ──
         t0 = time.monotonic()
-        _emit_step("before_clear_table")
+        _report(CHILD_WRITE_STARTED_MARKER)
         _clear_table_on_fd(handle.fd, layout)
         _emit_step("after_clear_table")
 
@@ -1561,6 +1813,11 @@ def execute_write_plan(
 
         _emit_step("after_gpt")
         _record_step("gpt", 68 * table.SECTOR_SIZE, t0)
+    except BaseException:
+        handle_cm.__exit__(*sys.exc_info())
+        raise
+    else:
+        handle_cm.__exit__(None, None, None)
 
     total_elapsed = time.monotonic() - total_start
     _report(_format_total_line(total_bytes, total_elapsed))
@@ -1569,6 +1826,281 @@ def execute_write_plan(
         total_bytes=total_bytes,
         total_seconds=total_elapsed,
         steps=tuple(steps_log),
+    )
+
+
+def _child_reverify_enrol_plan(
+    plan: EnrolPlan,
+    *,
+    handle: Any,
+    facts_reader: disks.DiskFactsReader,
+    unmount_runner: disks.SubprocessRunner,
+    redactor: SecretRedactor | None,
+    _allow_sparse_file_for_tests: bool,
+) -> tuple[disks.DiskInfo, disks.ExistingStationProbe]:
+    """Re-verify disk identity, safety rules, R7/R9 checks, and desktop unmounts for ``enrol``."""
+
+    def _enrol_probe_check(disk_obj: disks.DiskInfo, probe: disks.ExistingStationProbe) -> None:
+        disks.check_enrol_target_medium(
+            disk_obj,
+            probe,
+            expected_station_id=plan.expected_station_id,
+            allow_existing_fleet_env=plan.allow_existing_fleet_env,
+            expected_gpt_guid=plan.expected_gpt_guid,
+        )
+
+    disk, _layout, active_probe = _child_reverify_medium(
+        plan,
+        handle=handle,
+        facts_reader=facts_reader,
+        unmount_runner=unmount_runner,
+        redactor=redactor,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
+        extra_probe_check=_enrol_probe_check,
+    )
+    assert active_probe is not None
+    return disk, active_probe
+
+
+def execute_enrol_plan(
+    plan: EnrolPlan,
+    *,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    _allow_sparse_file_for_tests: bool = False,
+    _step_hook: StepHook | None = None,
+) -> EnrolResult:
+    """Write ``fleet-token`` then ``fleet.env`` onto ``data`` without mounting (R8, R9, R10)."""
+
+    def _emit_step(point: str) -> None:
+        if _step_hook is not None:
+            _step_hook(point)
+
+    def _report(line: str) -> None:
+        if progress_fn is not None:
+            progress_fn(line)
+
+    total_start = time.monotonic()
+
+    with _pre_write_refusal_guard(plan.device_path):
+        disks.verify_symlink_unchanged(
+            Path(plan.device_path),
+            expected_real_path=plan.expected_real_path,
+            expected_st_rdev=plan.expected_st_rdev,
+            expected_st_ino=plan.expected_st_ino,
+        )
+    real_path = Path(plan.expected_real_path)
+    fleet_env_src = Path(plan.fleet_env_path)
+    fleet_token_src = Path(plan.fleet_token_path)
+    staging_root = fleet_env_src.parent.parent.parent
+    work_dir = staging_root
+    sentinel_path = staging_root / ENROL_FLEET_ENV_SENTINEL_NAME
+
+    handle_cm = _exclusive_device_handle(
+        real_path,
+        expected_st_rdev=plan.expected_st_rdev,
+        expected_st_ino=plan.expected_st_ino,
+        allow_regular_file=_allow_sparse_file_for_tests,
+        defer_oexcl_on_ebusy=plan.unmount_desktop_mounts,
+    )
+    with _pre_write_refusal_guard(plan.device_path):
+        handle = handle_cm.__enter__()
+    try:
+        with _pre_write_refusal_guard(plan.device_path):
+            _disk, active_probe = _child_reverify_enrol_plan(
+                plan,
+                handle=handle,
+                facts_reader=facts_reader,
+                unmount_runner=unmount_runner,
+                redactor=redactor,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            )
+            disks.verify_symlink_unchanged(
+                Path(plan.device_path),
+                expected_real_path=plan.expected_real_path,
+                expected_st_rdev=plan.expected_st_rdev,
+                expected_st_ino=plan.expected_st_ino,
+            )
+            parsed = table.parse_gpt(real_path, sector_size=plan.expected_sector_size)
+            data_part = next(
+                (p for p in parsed.partitions if p.label == "data"),
+                None,
+            )
+            if data_part is None:
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"{plan.device_path} has no 'data' partition",
+                )
+            data_off = data_part.start_lba * parsed.sector_size
+            data_size = data_part.size_sectors * parsed.sector_size
+            data_target = filesystems.ext4_offset_target(real_path, offset_bytes=data_off)
+
+            # Read-only consistency check BEFORE modifying any byte on data (R9).
+            with handle.yield_to_external_tool():
+                p_pre_fsck = _run_tool(["e2fsck", "-fn", data_target], redactor=redactor)
+            if p_pre_fsck.returncode != 0:
+                err = p_pre_fsck.stderr.decode("utf-8", errors="replace").strip()
+                raise disks.DiskRefusalError(
+                    disks.RULE_DIRTY_FS,
+                    f"data filesystem on {plan.device_path} failed read-only e2fsck -fn "
+                    f"(exit {p_pre_fsck.returncode}: {err}); refusing to modify or repair behind "
+                    "your back. Remedy: run e2fsck on the data partition manually, then re-run "
+                    "'provision.py enrol'.",
+                )
+
+            silv_gid = active_probe.data_silvasonic_gid
+            if silv_gid is None:
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"cannot determine numeric silvasonic GID from /silvasonic on "
+                    f"{plan.device_path}",
+                )
+            if silv_gid != plan.expected_silvasonic_gid:
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"numeric silvasonic GID on {plan.device_path} changed since inspection "
+                    f"(expected {plan.expected_silvasonic_gid}, got {silv_gid})",
+                )
+
+            expected_tok_bytes = fleet_token_src.read_bytes()
+            expected_env_bytes = fleet_env_src.read_bytes()
+            safe_tok_src = _assert_safe_debugfs_path(str(fleet_token_src))
+            safe_env_src = _assert_safe_debugfs_path(str(fleet_env_src))
+            _emit_step("before_write_token")
+
+        # ── Step 1: write identity/credentials/fleet-token FIRST (R10, F3) ──
+        # On retry of an unfinished enrol where fleet.env already exists, remove the stale
+        # fleet.env in its own debugfs invocation BEFORE replacing fleet-token so even a
+        # partial flush before Step 2 can never leave fleet.env beside a revoked token.
+        _report(CHILD_WRITE_STARTED_MARKER)
+        if active_probe.has_fleet_env:
+            with handle.yield_to_external_tool():
+                _run_debugfs_script(
+                    data_target,
+                    ["rm /identity/fleet.env"],
+                    write=True,
+                    work_dir=work_dir,
+                    redactor=redactor,
+                )
+        tok_cmds: list[str] = []
+        if active_probe.has_fleet_token:
+            tok_cmds.append("rm /identity/credentials/fleet-token")
+        tok_cmds.extend(
+            [
+                f'write "{safe_tok_src}" /identity/credentials/fleet-token',
+                "set_inode_field /identity/credentials/fleet-token uid 0",
+                "set_inode_field /identity/credentials/fleet-token gid 0",
+                f"set_inode_field /identity/credentials/fleet-token mode 0{stat.S_IFREG | 0o600:o}",
+            ]
+        )
+        with handle.yield_to_external_tool():
+            _run_debugfs_script(
+                data_target,
+                tok_cmds,
+                write=True,
+                work_dir=work_dir,
+                redactor=redactor,
+            )
+
+        _emit_step("before_token_readback")
+        _drop_page_cache(handle.fd, data_off, data_size)
+        with handle.yield_to_external_tool():
+            actual_tok = _debugfs_cat_bytes(
+                data_target, "/identity/credentials/fleet-token", redactor=redactor
+            )
+            if actual_tok != expected_tok_bytes:
+                raise ReadbackError(
+                    "enrol read-back mismatch for /identity/credentials/fleet-token"
+                )
+            _verify_single_inode_stat(
+                data_target,
+                "/identity/credentials/fleet-token",
+                expected_kind="file",
+                expected_uid=0,
+                expected_gid=0,
+                expected_mode=0o600,
+                work_dir=work_dir,
+                redactor=redactor,
+            )
+        _emit_step("after_write_token")
+
+        # ── Step 2: write identity/fleet.env SECOND (R10: never fleet.env without token) ──
+        _emit_step("before_write_fleet_env")
+        sentinel_path.write_text("1\n", encoding="ascii")
+        _report(CHILD_ENROL_FLEET_ENV_STARTED_MARKER)
+        env_cmds = [
+            f'write "{safe_env_src}" /identity/fleet.env',
+            "set_inode_field /identity/fleet.env uid 0",
+            f"set_inode_field /identity/fleet.env gid {silv_gid}",
+            f"set_inode_field /identity/fleet.env mode 0{stat.S_IFREG | 0o640:o}",
+        ]
+        with handle.yield_to_external_tool():
+            _run_debugfs_script(
+                data_target,
+                env_cmds,
+                write=True,
+                work_dir=work_dir,
+                redactor=redactor,
+            )
+        _emit_step("after_write_fleet_env")
+
+        # ── Step 3: uncached read-back of BOTH files + e2fsck -fn (R8) ──
+        _drop_page_cache(handle.fd, data_off, data_size)
+        with handle.yield_to_external_tool():
+            p_post_fsck = _run_tool(["e2fsck", "-fn", data_target], redactor=redactor)
+            if p_post_fsck.returncode != 0:
+                err = p_post_fsck.stderr.decode("utf-8", errors="replace").strip()
+                raise ReadbackError(
+                    f"e2fsck -fn failed after enrol (exit {p_post_fsck.returncode}): {err}"
+                )
+            actual_tok_final = _debugfs_cat_bytes(
+                data_target, "/identity/credentials/fleet-token", redactor=redactor
+            )
+            if actual_tok_final != expected_tok_bytes:
+                raise ReadbackError(
+                    "enrol final read-back mismatch for /identity/credentials/fleet-token"
+                )
+            _verify_single_inode_stat(
+                data_target,
+                "/identity/credentials/fleet-token",
+                expected_kind="file",
+                expected_uid=0,
+                expected_gid=0,
+                expected_mode=0o600,
+                work_dir=work_dir,
+                redactor=redactor,
+            )
+            actual_env_final = _debugfs_cat_bytes(
+                data_target, "/identity/fleet.env", redactor=redactor
+            )
+            if actual_env_final != expected_env_bytes:
+                raise ReadbackError("enrol final read-back mismatch for /identity/fleet.env")
+            _verify_single_inode_stat(
+                data_target,
+                "/identity/fleet.env",
+                expected_kind="file",
+                expected_uid=0,
+                expected_gid=silv_gid,
+                expected_mode=0o640,
+                work_dir=work_dir,
+                redactor=redactor,
+            )
+        _emit_step("after_readback")
+    except BaseException:
+        handle_cm.__exit__(*sys.exc_info())
+        raise
+    else:
+        handle_cm.__exit__(None, None, None)
+
+    total_elapsed = time.monotonic() - total_start
+    return EnrolResult(
+        gpt_guid=str(parsed.disk_guid),
+        data_offset_bytes=data_off,
+        silvasonic_gid=silv_gid,
+        total_seconds=total_elapsed,
     )
 
 
@@ -1583,6 +2115,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Path to the non-secret WritePlan JSON file inside the 0700 RAM staging directory.",
     )
     group.add_argument(
+        "--enrol-plan",
+        help="Path to the non-secret EnrolPlan JSON file inside the 0700 RAM staging directory.",
+    )
+    group.add_argument(
         "--inspect",
         help="Device path to inspect read-only before confirmation (writes nothing).",
     )
@@ -1590,7 +2126,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for ``sudo python3 writer_child.py (--inspect <dev> | --plan <plan.json>)``.
+    """CLI entrypoint for ``sudo python3 writer_child.py (--inspect | --plan | --enrol-plan)``.
 
     Always enforces real block-device mode (``_allow_sparse_file_for_tests=False``).
     """
@@ -1604,6 +2140,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _allow_sparse_file_for_tests=False,
             )
             print(json.dumps(inspection.to_dict(), sort_keys=True))
+            return 0
+        if args.enrol_plan is not None:
+            enrol_plan = load_enrol_plan(Path(args.enrol_plan))
+            enrol_res = execute_enrol_plan(
+                enrol_plan,
+                redactor=redactor,
+                progress_fn=lambda line: print(redactor.redact(line), file=sys.stderr, flush=True),
+                _allow_sparse_file_for_tests=False,
+            )
+            print(json.dumps(enrol_res.to_dict(), sort_keys=True))
             return 0
         plan = load_write_plan(Path(args.plan))
         result = execute_write_plan(

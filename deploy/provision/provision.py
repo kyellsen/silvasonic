@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Silvasonic workstation station-provisioning CLI (ADR-0057, packages ND2 & ND3).
+"""Silvasonic workstation station-provisioning CLI (ADR-0057, packages ND2, ND3 & ND4).
 
-Standard library only (Python 3.12+). Implements ``check <batch>`` and
-``write <batch>``; fleet lifecycle commands (ND4) build on these modules.
+Standard library only (Python 3.12+). Implements ``check <batch>``,
+``write <batch>``, ``enrol <batch> --station <name>``, and
+``replace <batch> --station <name>``; remaining fleet lifecycle commands
+(``status``, ``deliver``, ``retire``) follow in the next package.
 """
 
 from __future__ import annotations
@@ -19,7 +21,14 @@ _SELF_DIR = Path(__file__).resolve().parent
 if str(_SELF_DIR) not in sys.path:
     sys.path.insert(0, str(_SELF_DIR))
 
-from _provision import DEFAULT_KEYRING_PATH, batch, bundle_cache, disks, writer  # noqa: E402
+from _provision import (  # noqa: E402
+    DEFAULT_KEYRING_PATH,
+    batch,
+    bundle_cache,
+    disks,
+    writer,
+    writer_child,
+)
 from _provision.secrets import SecretRedactor  # noqa: E402
 
 EXIT_OK = 0
@@ -213,6 +222,72 @@ def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     return EXIT_OK
 
 
+def _cmd_enrol(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    device = Path(args.device) if args.device is not None else None
+    gadget_dir = Path(args.gadget_dir) if args.gadget_dir is not None else None
+
+    result = writer.enrol_station(
+        batch_path,
+        station_name=args.station,
+        device=device,
+        rpiboot=bool(args.rpiboot),
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=int(args.rpiboot_timeout),
+        fleet_admin_url=args.fleet_admin_url,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(
+            f"Enrolled: {result.station_name} | {result.host} | {result.short_id}\n"
+            f"Fleet credentials written and verified ({result.device_path}, "
+            f"token {result.token_prefix}..., GPT {result.gpt_guid})."
+        )
+    return EXIT_OK
+
+
+def _cmd_replace(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    device = Path(args.device) if args.device is not None else None
+    gadget_dir = Path(args.gadget_dir) if args.gadget_dir is not None else None
+    keyring_path = Path(args.keyring) if args.keyring is not None else DEFAULT_KEYRING_PATH
+    cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
+    model_cache = Path(args.model_cache) if args.model_cache is not None else None
+
+    result = writer.replace_station(
+        batch_path,
+        station_name=args.station,
+        device=device,
+        wipe=bool(args.wipe),
+        rpiboot=bool(args.rpiboot),
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=int(args.rpiboot_timeout),
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        model_cache=model_cache,
+        secret_command=args.secret_cmd,
+        fleet_admin_url=args.fleet_admin_url,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(
+            f"Label: {result.station_name} | {result.host} | {result.short_id}\n"
+            f"Replacement medium written and verified "
+            f"({result.device_path}, GPT {result.gpt_guid})."
+        )
+        for algo, fp in sorted(result.ssh_host_key_fingerprints.items()):
+            print(f"  SSH {algo}: {fp}")
+        if result.known_hosts_remove_command or result.known_hosts_lines:
+            print("Replace old SSH host keys in ~/.ssh/known_hosts:")
+            if result.known_hosts_remove_command:
+                print(f"  {result.known_hosts_remove_command}")
+            for kh_line in result.known_hosts_lines:
+                print(f"  {kh_line}")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``provision.py`` CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -313,6 +388,115 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+
+    p_enrol = sub.add_parser(
+        "enrol",
+        help="Register an offline-written medium on the fleet server and write its token.",
+    )
+    p_enrol.add_argument("batch", help="Path to the TOML batch file.")
+    p_enrol.add_argument(
+        "--station",
+        required=True,
+        help="Name of the station whose offline-written medium is being enrolled.",
+    )
+    p_enrol.add_argument(
+        "--device",
+        default=None,
+        help="Target whole-disk device path (e.g. /dev/sdb); skips waiting for a new disk.",
+    )
+    p_enrol.add_argument(
+        "--rpiboot",
+        action="store_true",
+        help="Boot a Raspberry Pi 5 into USB mass-storage mode via rpiboot for NVMe enrolment.",
+    )
+    p_enrol.add_argument(
+        "--gadget-dir",
+        default=None,
+        help=f"Override directory of the {disks.RPIBOOT_GADGET} rpiboot boot image.",
+    )
+    p_enrol.add_argument(
+        "--rpiboot-timeout",
+        type=int,
+        default=disks.RPIBOOT_TIMEOUT_S,
+        help=f"Timeout in seconds for rpiboot (default: {disks.RPIBOOT_TIMEOUT_S}).",
+    )
+    p_enrol.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_enrol.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+
+    p_replace = sub.add_parser(
+        "replace",
+        help="Write a replacement medium for a known station, keeping its station-id.",
+    )
+    p_replace.add_argument("batch", help="Path to the TOML batch file.")
+    p_replace.add_argument(
+        "--station",
+        required=True,
+        help="Name of the existing station whose medium is being replaced.",
+    )
+    p_replace.add_argument(
+        "--device",
+        default=None,
+        help="Target whole-disk device path (e.g. /dev/sdb); skips waiting for a new disk.",
+    )
+    p_replace.add_argument(
+        "--wipe",
+        action="store_true",
+        help="Allow overwriting another station's medium (requires typing disk serial).",
+    )
+    p_replace.add_argument(
+        "--rpiboot",
+        action="store_true",
+        help="Boot a Raspberry Pi 5 into USB mass-storage mode via rpiboot for NVMe writing.",
+    )
+    p_replace.add_argument(
+        "--gadget-dir",
+        default=None,
+        help=f"Override directory of the {disks.RPIBOOT_GADGET} rpiboot boot image.",
+    )
+    p_replace.add_argument(
+        "--rpiboot-timeout",
+        type=int,
+        default=disks.RPIBOOT_TIMEOUT_S,
+        help=f"Timeout in seconds for rpiboot (default: {disks.RPIBOOT_TIMEOUT_S}).",
+    )
+    p_replace.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_replace.add_argument(
+        "--secret-cmd",
+        default=None,
+        help="Override operator secret-lookup command (default: SILVASONIC_PROVISION_SECRET_CMD).",
+    )
+    p_replace.add_argument(
+        "--keyring",
+        default=None,
+        help="Slot signing keyring PEM path (default: deploy/image/keyring/slot-keyring.pem).",
+    )
+    p_replace.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Workstation cache directory for unpacked bundle images and models.",
+    )
+    p_replace.add_argument(
+        "--model-cache",
+        default=None,
+        help="Optional local directory of pre-downloaded model files or archives.",
+    )
+    p_replace.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     return parser
 
 
@@ -326,7 +510,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_check(args, redactor=redactor)
         if args.command == "write":
             return _cmd_write(args, redactor=redactor)
+        if args.command == "enrol":
+            return _cmd_enrol(args, redactor=redactor)
+        if args.command == "replace":
+            return _cmd_replace(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
+    except writer_child.PreWriteInterruptError:
+        print("cancelled before modifying medium (medium untouched)", file=sys.stderr)
+        return 130
+    except KeyboardInterrupt:
+        if args.command == "check":
+            print("interrupted", file=sys.stderr)
+        else:
+            print(
+                "interrupted while modifying medium (medium may be incomplete; re-run to recover)",
+                file=sys.stderr,
+            )
+        return 130
     except Exception as exc:
         print(f"error: {redactor.redact(str(exc))}", file=sys.stderr)
         return EXIT_ERROR

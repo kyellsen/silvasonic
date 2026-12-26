@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections.abc import Generator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import FrameType, ModuleType
 from typing import Any, Literal
@@ -143,6 +143,16 @@ class StagedStation:
     machine_id: str
     ssh_host_key_fingerprints: Mapping[str, str]
     manifest: DataManifest
+    ssh_host_public_keys: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StagedFleetCredentials:
+    """Active in-memory ``0700`` staged ``fleet.env`` and ``fleet-token`` for ``enrol`` (R8)."""
+
+    root_dir: Path
+    fleet_env_path: Path
+    fleet_token_path: Path
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
@@ -207,7 +217,18 @@ def _cleanup_all_active() -> None:
         _force_rmtree(target)
 
 
-def _signal_cleanup_handler(signum: int, _frame: FrameType | None) -> None:
+def _signal_cleanup_handler(signum: int, frame: FrameType | None) -> None:
+    if signum == signal.SIGINT:
+        # Let Python unwind via KeyboardInterrupt so callers' pre-write refusal cleanup
+        # (token revocation, ledger refused mark) runs and the staging context manager
+        # removes its directory in finally (F4). Restore previous handler first so a
+        # second Ctrl-C during cleanup terminates promptly (atexit still sweeps dirs).
+        prev = _PREV_SIGNAL_HANDLERS.get(signal.SIGINT, signal.default_int_handler)
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signal.SIGINT, prev if callable(prev) else signal.SIG_DFL)
+        if callable(prev):
+            prev(signum, frame)
+        raise KeyboardInterrupt
     _cleanup_all_active()
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
@@ -446,12 +467,13 @@ def _generate_ssh_host_keys(
     ssh_dir: Path,
     *,
     redactor: SecretRedactor,
-) -> dict[str, str]:
-    """Generate ed25519, ecdsa, and rsa host key pairs with ``ssh-keygen`` and fingerprints."""
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Generate ed25519, ecdsa, and rsa host key pairs, fingerprints, and public key lines."""
     ssh_keygen = shutil.which("ssh-keygen")
     if ssh_keygen is None:
         raise StagingError("ssh-keygen is required to generate SSH host keys")
     fingerprints: dict[str, str] = {}
+    public_keys: dict[str, str] = {}
     for algo, extra_args in SSH_HOST_KEY_ALGORITHMS:
         priv_path = ssh_dir / f"ssh_host_{algo}_key"
         pub_path = ssh_dir / f"ssh_host_{algo}_key.pub"
@@ -466,6 +488,10 @@ def _generate_ssh_host_keys(
         os.chmod(pub_path, 0o644)
         # Register private key text so it can never leak into any diagnostic or ledger.
         redactor.register(priv_path.read_text(encoding="utf-8", errors="replace"))
+        pub_parts = pub_path.read_text(encoding="utf-8").strip().split()
+        if len(pub_parts) < 2:
+            raise StagingError(f"cannot parse public key line for {algo} host key")
+        public_keys[algo] = f"{pub_parts[0]} {pub_parts[1]}"
 
         fp_proc = run_clean_subprocess(
             [ssh_keygen, "-lf", str(pub_path), "-E", "sha256"],
@@ -478,7 +504,7 @@ def _generate_ssh_host_keys(
         if match is None:
             raise StagingError(f"cannot parse SHA256 fingerprint for {algo} host key")
         fingerprints[algo] = match.group(1)
-    return fingerprints
+    return fingerprints, public_keys
 
 
 def _stage_verified_models(
@@ -940,7 +966,7 @@ def stage_station(
 
         # 7. host/ssh: three host key pairs
         ssh_dir = data_dir / "host" / "ssh"
-        fingerprints = _generate_ssh_host_keys(ssh_dir, redactor=active_redactor)
+        fingerprints, public_keys = _generate_ssh_host_keys(ssh_dir, redactor=active_redactor)
         for algo, _ in SSH_HOST_KEY_ALGORITHMS:
             _reg_file(
                 f"host/ssh/ssh_host_{algo}_key",
@@ -1062,6 +1088,65 @@ def stage_station(
             machine_id=machine_id,
             ssh_host_key_fingerprints=fingerprints,
             manifest=DataManifest(entries=ordered_entries),
+            ssh_host_public_keys=public_keys,
+        )
+    finally:
+        _unregister_and_remove_dir(staging_root)
+
+
+@contextlib.contextmanager
+def stage_fleet_credentials(
+    *,
+    fleet_url: str,
+    fleet_token: str,
+    silvasonic_gid: int,
+    staging_base: Path = DEFAULT_STAGING_BASE,
+    redactor: SecretRedactor | None = None,
+) -> Generator[StagedFleetCredentials]:
+    """Stage ``identity/fleet.env`` and ``identity/credentials/fleet-token`` in ``0700`` RAM."""
+    active_redactor = redactor if redactor is not None else SecretRedactor()
+    active_redactor.register(fleet_token)
+
+    if not staging_base.is_dir():
+        raise StagingError(f"staging base directory does not exist: {staging_base}")
+    if not is_in_memory_path(staging_base):
+        raise StagingError(
+            f"refusing to stage secrets on non-in-memory path {staging_base} "
+            "(expected tmpfs/ramfs such as /dev/shm)"
+        )
+
+    sweep_stale_staging_dirs(staging_base)
+    staging_root = Path(
+        tempfile.mkdtemp(prefix=f"silvasonic-provision-{os.getpid()}-", dir=str(staging_base))
+    )
+    _register_active_dir(staging_root)
+    try:
+        os.chmod(staging_root, 0o700)
+        data_dir = staging_root / "data"
+        identity_dir = data_dir / "identity"
+        creds_dir = identity_dir / "credentials"
+        os.mkdir(data_dir, 0o700)
+        os.chmod(data_dir, 0o700)
+        os.mkdir(identity_dir, 0o700)
+        os.mkdir(creds_dir, 0o700)
+
+        install_mod = load_abp4_install_module()
+        verify_staged_identity_dir(staging_root, data_dir, identity_dir)
+        install_mod.set_fleet(
+            identity_dir,
+            url=fleet_url,
+            token=fleet_token,
+            report_interval_s=None,
+            allow_http=False,
+            disable=False,
+            station_gid=silvasonic_gid,
+            dry_run=False,
+            allow_unprivileged=True,
+        )
+        yield StagedFleetCredentials(
+            root_dir=staging_root,
+            fleet_env_path=identity_dir / "fleet.env",
+            fleet_token_path=creds_dir / "fleet-token",
         )
     finally:
         _unregister_and_remove_dir(staging_root)
