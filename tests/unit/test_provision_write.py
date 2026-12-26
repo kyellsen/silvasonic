@@ -5630,3 +5630,208 @@ class TestPv4tReviewFindingsR1ToR6:
         assert not confirm_called
         assert not spy_file.exists() and not secret_called
         p.unlink(missing_ok=True)
+
+    def test_f4_real_sigint_during_staging_in_child_process_is_a_refusal(
+        self, tmp_path: Path
+    ) -> None:
+        """F4 (medium, probe p5): real SIGINT while staging runs cleanup, revokes token, refuses."""
+        import signal
+
+        from _provision import ledger, writer
+        from silvasonic.fleet.app import create_app
+        from silvasonic.fleet.settings import FleetServerSettings
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("SigInt Pre",))
+        p = _make_sparse_disk(tmp_path / "sigint_a.raw")
+        before = _sparse_disk_fingerprint(p)
+        db_path = tmp_path / "fleet.sqlite3"
+        repo_root = Path(__file__).resolve().parents[2]
+        prov_dir = repo_root / "deploy" / "provision"
+        layout_dir = repo_root / "deploy" / "layout"
+
+        helper = f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(prov_dir)!r})
+sys.path.insert(0, {str(layout_dir)!r})
+sys.path.insert(0, {str(repo_root)!r})
+from fastapi.testclient import TestClient
+from silvasonic.fleet.app import create_app
+from silvasonic.fleet.settings import FleetServerSettings
+from _provision import disks, staging, writer
+
+app = create_app(
+    FleetServerSettings(
+        DB_PATH=Path({str(db_path)!r}),
+        ADMIN_HOSTNAMES="fleet-admin.example.invalid,localhost,127.0.0.1",
+    )
+)
+disk_path = Path({str(p)!r})
+st = disk_path.stat()
+disk = disks.DiskInfo(
+    name="sdb",
+    path=str(disk_path),
+    real_path=str(disk_path.resolve()),
+    size_bytes=st.st_size,
+    tran="usb",
+    removable=True,
+    disk_type="disk",
+    model="Test USB",
+    serial="CARD-A",
+    st_rdev=st.st_rdev,
+    st_ino=st.st_ino,
+    is_block_device=False,
+    is_regular_file=True,
+)
+
+def _slow_keys(ssh_dir, *a, **k):
+    root_dir = ssh_dir.parents[2]
+    print(f"READY {{root_dir}}", flush=True)
+    for _ in range(600):
+        time.sleep(0.05)
+    raise RuntimeError("did not receive SIGINT")
+
+staging._generate_ssh_host_keys = _slow_keys
+
+with TestClient(app) as client:
+    def _tr(method, url, headers, body, timeout_s):
+        from urllib.parse import urlsplit
+        parts = urlsplit(url)
+        target = parts.path + (f"?{{parts.query}}" if parts.query else "")
+        req_headers = dict(headers)
+        if parts.hostname:
+            req_headers["host"] = parts.hostname
+        resp = client.request(method, target, headers=req_headers, content=body)
+        return resp.status_code, dict(resp.headers), resp.content
+
+    writer.write_station(
+        Path({str(batch)!r}),
+        device=disk_path,
+        keyring_path=Path({str(built.keyring_path)!r}),
+        cache_dir=Path({str(cache)!r}),
+        secret_command=[{str(sec)!r}],
+        fleet_admin_url="https://fleet-admin.example.invalid",
+        fleet_transport=_tr,
+        facts_reader=lambda: [disk],
+        confirm_fn=lambda _p: "y",
+        _allow_sparse_file_for_tests=True,
+    )
+"""
+        env = os.environ.copy()
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", helper],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        assert proc.stdout is not None
+        ready_line = ""
+        for raw_line in proc.stdout:
+            if raw_line.startswith("READY "):
+                ready_line = raw_line.strip()
+                break
+        err_out = proc.stderr.read() if proc.stderr and not ready_line.startswith("READY ") else ""
+        assert ready_line.startswith("READY "), f"unexpected child output: {ready_line!r} {err_out}"
+        staged_root = Path(ready_line.split(" ", 1)[1])
+        assert staged_root.is_dir()
+
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=15.0)
+        assert proc.returncode != 0
+        assert not staged_root.exists(), "staged RAM directory was not cleaned up on SIGINT"
+        assert _sparse_disk_fingerprint(p) == before
+
+        # Re-open fleet DB: the minted token MUST have been revoked by pre-write refusal cleanup!
+        app_check = create_app(
+            FleetServerSettings(
+                DB_PATH=db_path,
+                ADMIN_HOSTNAMES="fleet-admin.example.invalid,localhost,127.0.0.1",
+            )
+        )
+        with TestClient(
+            app_check,
+            base_url="https://fleet-admin.example.invalid",
+            follow_redirects=False,
+        ) as check_client:
+            live_tokens = check_client.get("/api/v1/station-tokens").json()["items"]
+            assert live_tokens == [], f"token not revoked on real SIGINT: {live_tokens}"
+
+            # Ledger started event MUST be marked refused and retry on CARD-B must NOT warn CARD-A.
+            evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+            assert len(evs) == 1 and evs[0].event == "started" and evs[0].refused is True
+
+            p2 = _make_sparse_disk(tmp_path / "sigint_b.raw")
+            d2 = _disk_info_for_sparse(p2, serial="CARD-B")
+            msgs: list[str] = []
+            writer.write_station(
+                batch,
+                device=p2,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url="https://fleet-admin.example.invalid",
+                fleet_transport=_asgi_transport(check_client),
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=self._child_for(d2),
+                progress_fn=msgs.append,
+                _allow_sparse_file_for_tests=True,
+            )
+            assert not any("CARD-A" in m for m in msgs), msgs
+            p2.unlink(missing_ok=True)
+        p.unlink(missing_ok=True)
+
+    def test_f4_ctrl_c_at_second_sudo_prompt_is_a_refusal(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """F4 (medium, probe p4): Ctrl-C at second sudo prompt revokes token and marks refused."""
+        from _provision import ledger, writer
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Sudo CtrlC",))
+        p = _make_sparse_disk(tmp_path / "sudo_a.raw")
+        d = _disk_info_for_sparse(p, serial="CARD-A")
+        before = _sparse_disk_fingerprint(p)
+
+        def _sudo_ctrl_c(*_a: Any, **_k: Any) -> Any:
+            raise KeyboardInterrupt("operator pressed Ctrl-C at sudo password prompt")
+
+        base: dict[str, Any] = dict(
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_asgi_transport(real_fleet_client),
+            confirm_fn=lambda _p: "y",
+            _allow_sparse_file_for_tests=True,
+        )
+        with pytest.raises(KeyboardInterrupt):
+            writer.write_station(
+                batch,
+                device=p,
+                facts_reader=lambda: [d],
+                child_runner=lambda plan_path, **kw: writer.run_sudo_writer_child(
+                    plan_path, runner=_sudo_ctrl_c, **kw
+                ),
+                **base,
+            )
+        assert _sparse_disk_fingerprint(p) == before
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert len(evs) == 1 and evs[0].event == "started" and evs[0].refused is True
+
+        p2 = _make_sparse_disk(tmp_path / "sudo_b.raw")
+        d2 = _disk_info_for_sparse(p2, serial="CARD-B")
+        msgs: list[str] = []
+        writer.write_station(
+            batch,
+            device=p2,
+            facts_reader=lambda: [d2],
+            child_runner=self._child_for(d2),
+            progress_fn=msgs.append,
+            **base,
+        )
+        assert not any("CARD-A" in m for m in msgs), msgs
+        p.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
