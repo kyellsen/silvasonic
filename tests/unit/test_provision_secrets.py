@@ -471,3 +471,207 @@ gateway_login = "bench-gw"
         slow = prov_secrets.SecretResolver(command=[str(slow_helper)], timeout=0.2)
         with pytest.raises(prov_secrets.SecretResolutionError, match="timed out"):
             slow.resolve_wifi("site-a")
+
+    def test_r15_status_deliver_retire_zero_secrets_and_strips_server_control_chars(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """R15: status, deliver, retire leak zero secrets (incl. failures) and strip ctrl chars."""
+        import datetime as dt
+        import logging
+        import uuid
+        from collections.abc import Mapping
+
+        from _provision import fleet_client, ledger, lifecycle
+        from _provision import secrets as prov_secrets
+
+        caplog.set_level(logging.DEBUG)
+        batch_file = tmp_path / "r15.toml"
+        batch_file.write_text(
+            '[batch]\nid = "r15-sec"\nbundle = "missing.slot.tar"\n'
+            'fleet_url = "https://fleet.example.invalid"\n\n'
+            '[defaults]\ngateway_login = "bench-gw"\n\n'
+            '[[stations]]\nname = "Clean One"\n',
+            encoding="utf-8",
+        )
+        lp = ledger.ledger_path_for_batch(batch_file)
+        sid = ledger.generate_uuid7()
+        t0 = dt.datetime(2027, 5, 1, 10, 0, 0, tzinfo=dt.UTC)
+        ledger.append_event(
+            lp,
+            ledger.LedgerEvent(
+                event="written",
+                batch_id="r15-sec",
+                station_id=sid,
+                name="Clean One",
+                host="silvasonic-clean-one",
+                bundle_release="0.14.0",
+                bundle_sha256="a" * 64,
+                token_id=str(uuid.uuid4()),
+                token_prefix="sft_CANA",
+                token_status="minted",
+                timestamp="2027-05-01T09:50:00Z",
+            ),
+        )
+
+        # Malicious/noisy server response containing BOTH canary secrets AND control characters!
+        dirty_version = "0.14.0\x1b[31m\x07\r\n\u202eEVIL"
+        dirty_serial = "SER\x1b]0;pwn\x07\x00\x7f123"
+        dirty_detail = (
+            f"denied\x1b[31m\x07\r\n {CANARY_FLEET_TOKEN} {CANARY_GW_HASH} {CANARY_WIFI_PSK}"
+        )
+
+        redactor = prov_secrets.SecretRedactor()
+        redactor.register_many((CANARY_FLEET_TOKEN, CANARY_GW_HASH, CANARY_WIFI_PSK))
+
+        def _server_with_ctrl_chars(
+            method: str, url: str, _h: Mapping[str, str], _b: bytes | None, _t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if method == "GET" and "/stations?" in url:
+                return (
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": sid,
+                                    "name": "Clean One\x1b[31m\x07",
+                                    "state": "ok",
+                                    "lifecycle": "prepared",
+                                    "first_report_at": "2027-05-01T09:55:00Z",
+                                    "last_report_at": "2027-05-01T09:55:00Z",
+                                    "report": {
+                                        "station": {
+                                            "id": sid,
+                                            "name": "Clean One\x1b[31m",
+                                            "software": {
+                                                "version": dirty_version,
+                                                "api_version": "1.0.0",
+                                                "slot": {"booted": "b", "accepted": True},
+                                            },
+                                        },
+                                        "status": {
+                                            "recording": {
+                                                "recording_count": 1,
+                                                "expected_count": 1,
+                                            }
+                                        },
+                                    },
+                                }
+                            ],
+                            "next_cursor": None,
+                        }
+                    ).encode("utf-8"),
+                )
+            if method == "GET" and "/alerts?" in url:
+                return (
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": str(uuid.uuid4()),
+                                    "station_id": sid,
+                                    "code": "station.duplicate",
+                                    "state": "active",
+                                    "params": {
+                                        "board_serial": dirty_serial,
+                                        "previous_board_serial": "OLD\x1b[32mSER",
+                                    },
+                                }
+                            ],
+                            "next_cursor": None,
+                        }
+                    ).encode("utf-8"),
+                )
+            if method == "GET" and f"/stations/{sid}" in url:
+                return (
+                    200,
+                    {},
+                    json.dumps(
+                        {
+                            "id": sid,
+                            "name": "Clean One\x1b[31m",
+                            "lifecycle": "prepared",
+                            "last_report_at": "2027-05-01T09:55:00Z",
+                        }
+                    ).encode("utf-8"),
+                )
+            # Failures on PATCH echo dirty_detail with secrets + control chars!
+            return 500, {}, json.dumps({"detail": dirty_detail}).encode("utf-8")
+
+        def _server_failing_auth(
+            _m: str, _u: str, _h: Mapping[str, str], _b: bytes | None, _t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            return 401, {}, json.dumps({"detail": dirty_detail}).encode("utf-8")
+
+        outputs: list[str] = []
+
+        # 1. status (success with dirty server text) + status (401 failure with secrets & ctrl).
+        st_ok = lifecycle.inspect_batch_status(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_server_with_ctrl_chars,
+            now=t0,
+            redactor=redactor,
+        )
+        outputs.append(lifecycle.format_status_report(st_ok))
+        outputs.append(json.dumps(st_ok.to_dict()))
+
+        st_fail = lifecycle.inspect_batch_status(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_server_failing_auth,
+            now=t0,
+            redactor=redactor,
+        )
+        outputs.append(lifecycle.format_status_report(st_fail))
+        outputs.append(json.dumps(st_fail.to_dict()))
+
+        # 2. deliver (failure echoing secrets & control chars).
+        deliv_msgs: list[str] = []
+        deliv_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_server_with_ctrl_chars,
+            confirm_fn=lambda _p: "y",
+            progress_fn=deliv_msgs.append,
+            now=t0,
+            redactor=redactor,
+        )
+        outputs.extend(deliv_msgs)
+        outputs.append(lifecycle.format_deliver_result(deliv_res))
+        outputs.append(json.dumps(deliv_res.to_dict()))
+
+        # 3. retire (failure echoing secrets & control chars).
+        retire_prompts: list[str] = []
+        with pytest.raises(fleet_client.FleetError) as ret_exc:
+            lifecycle.retire_station(
+                batch_file,
+                station_name="Clean One",
+                fleet_admin_url="https://fleet-admin.example.invalid",
+                fleet_transport=_server_with_ctrl_chars,
+                confirm_fn=lambda p: (retire_prompts.append(p), "Clean One")[1],
+                now=t0,
+                redactor=redactor,
+            )
+        outputs.extend(retire_prompts)
+        outputs.append(str(ret_exc.value))
+
+        cap_io = capsys.readouterr()
+        outputs.extend([cap_io.out, cap_io.err, caplog.text, lp.read_text("utf-8")])
+        combined = "\n".join(outputs)
+
+        # Zero secrets anywhere.
+        for secret in (CANARY_FLEET_TOKEN, CANARY_GW_HASH, CANARY_WIFI_PSK):
+            assert secret not in combined, f"secret leaked: {secret}"
+
+        # Zero control characters or ANSI escapes in any printed text.
+        for forbidden in ("\x1b", "\x07", "\x00", "\x7f", "\u202e", "\r"):
+            assert forbidden not in combined, f"control char {forbidden!r} leaked into output"
+        assert "[31m" not in combined, "ANSI CSI parameters leaked"
+        assert "]0;pwn" not in combined, "ANSI OSC payload leaked"

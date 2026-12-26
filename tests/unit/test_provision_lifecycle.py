@@ -1307,3 +1307,439 @@ class TestDeliverCommandR6ToR9AndN11:
             assert active[0]["code"] == "station.silent"
             assert active[0]["station_id"] == stations[9][1]
             assert len(sent) == 1, sent
+
+
+class TestRetireCommandR10ToR13:
+    """R10-R13: retire confirmation, server-first order, post-retire refusals, offline, caveats."""
+
+    def test_r10_r11_r13_retire_requires_exact_name_server_first_post_refusals_and_caveats(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import ledger, lifecycle, writer
+
+        from tests.unit.test_provision_enrol import (
+            _enrol_child_for,
+            _write_child_for,
+            _write_offline_medium,
+        )
+        from tests.unit.test_provision_write import _disk_info_for_sparse, _make_sparse_disk
+
+        t0 = dt.datetime(2027, 5, 1, 12, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            tr = _asgi_transport(tc)
+            built, cache, batch, sec, disk_path, disk, w_res = _write_offline_medium(
+                tmp_path,
+                station_names=("Retire Target",),
+                station_name="Retire Target",
+                serial="CARD-RET-1",
+                disk_name="retire.raw",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+            )
+            # Read minted token from medium and report once so last_seen is populated.
+            from tests.unit.test_provision_replace import _read_token_from_medium
+
+            token_secret = _read_token_from_medium(disk_path)
+            assert (
+                _submit_report(
+                    tc,
+                    token_secret,
+                    _make_report(w_res.station_id, station_name="Retire Target", sent_at=t0),
+                )
+                == 204
+            )
+            lp = ledger.ledger_path_for_batch(batch)
+
+            # R10: parser has no --yes / --force option and requires --station.
+            import provision as provision_cli
+
+            parser = provision_cli.build_parser()
+            with pytest.raises(SystemExit):
+                parser.parse_args(["retire", str(batch)])
+            with pytest.raises(SystemExit):
+                parser.parse_args(["retire", str(batch), "--station", "Retire Target", "--yes"])
+
+            # R10: wrong name typed changes nothing at server or ledger.
+            prompts: list[str] = []
+            with pytest.raises(lifecycle.LifecycleError, match=r"mismatch|cancel|not retired"):
+                lifecycle.retire_station(
+                    batch,
+                    station_name="Retire Target",
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    confirm_fn=lambda p: (prompts.append(p), "Wrong Name")[1],
+                    now=clock.now,
+                )
+            assert len(prompts) == 1
+            prompt_text = prompts[0]
+            assert "Retire Target" in prompt_text
+            assert w_res.station_id in prompt_text
+            assert "prepared" in prompt_text
+            assert _iso(t0) in prompt_text
+            assert tc.get(f"/api/v1/stations/{w_res.station_id}").json()["lifecycle"] == "prepared"
+            assert not any(ev.event == "retired" for ev in ledger.read_ledger(lp))
+
+            # R11 + R13: typing exact station name retires on server first, then ledger.
+            call_order: list[str] = []
+
+            def _order_spy_tr(
+                m: str, u: str, h: Mapping[str, str], b: bytes | None, timeout: float
+            ) -> tuple[int, Mapping[str, str], bytes]:
+                if m == "PATCH":
+                    # Ledger MUST NOT have `retired` yet when PATCH is sent!
+                    assert not any(ev.event == "retired" for ev in ledger.read_ledger(lp))
+                    call_order.append("server_patch")
+                return tr(m, u, h, b, timeout)
+
+            res = lifecycle.retire_station(
+                batch,
+                station_name="Retire Target",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_order_spy_tr,
+                confirm_fn=lambda _p: "Retire Target",
+                now=clock.now,
+            )
+            assert call_order == ["server_patch"]
+            assert res.server_retired is True
+            assert res.ledger_appended is True
+            assert [ev.event for ev in ledger.read_ledger(lp)][-1] == "retired"
+            text = lifecycle.format_retire_result(res).lower()
+            # R13: output states what retire does NOT do.
+            assert "wi-fi" in text and "recordings" in text, text
+            assert "name stays taken" in text and "deleted" in text, text
+
+            # R11: server refuses report (401), PUT (409), and new token (409).
+            clock.advance(seconds=30)
+            assert (
+                _submit_report(
+                    tc,
+                    token_secret,
+                    _make_report(w_res.station_id, station_name="Retire Target", sent_at=clock.now),
+                )
+                == 401
+            )
+            csrf = {"X-Silvasonic-Csrf": "1"}
+            r_put = tc.put(
+                f"/api/v1/stations/{w_res.station_id}",
+                json={"name": "Retire Target", "group": "default"},
+                headers=csrf,
+            )
+            assert r_put.status_code == 409, r_put.text
+            r_tok = tc.post(
+                "/api/v1/station-tokens",
+                json={"name": "Retire Target", "station_id": w_res.station_id},
+                headers=csrf,
+            )
+            assert r_tok.status_code == 409, r_tok.text
+
+            # R11: write, enrol, replace, and deliver each refuse with their own message.
+            p2 = _make_sparse_disk(tmp_path / "p2.raw")
+            d2 = _disk_info_for_sparse(p2, serial="CARD-P2")
+            with pytest.raises(ledger.LedgerError, match="is retired and cannot be written"):
+                writer.write_station(
+                    batch,
+                    station_name="Retire Target",
+                    device=p2,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    facts_reader=lambda: [d2],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(d2),
+                    _allow_sparse_file_for_tests=True,
+                )
+            with pytest.raises(ledger.LedgerError, match="is retired and cannot be enrolled"):
+                writer.enrol_station(
+                    batch,
+                    station_name="Retire Target",
+                    device=disk_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    facts_reader=lambda: [disk],
+                    confirm_fn=lambda _p: "y",
+                    enrol_child_runner=_enrol_child_for(disk),
+                    _allow_sparse_file_for_tests=True,
+                )
+            with pytest.raises(ledger.LedgerError, match="is retired and cannot be replaced"):
+                writer.replace_station(
+                    batch,
+                    station_name="Retire Target",
+                    device=p2,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    facts_reader=lambda: [d2],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(d2),
+                    _allow_sparse_file_for_tests=True,
+                )
+            with pytest.raises(
+                lifecycle.LifecycleError, match="is retired and cannot be delivered"
+            ):
+                lifecycle.deliver_batch(
+                    batch,
+                    station_name="Retire Target",
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    confirm_fn=lambda _p: "y",
+                    now=clock.now,
+                )
+            disk_path.unlink(missing_ok=True)
+            p2.unlink(missing_ok=True)
+
+    def test_r11_retire_lost_answer_is_healed_by_next_run_with_one_ledger_line(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import fleet_client, ledger, lifecycle
+
+        t0 = dt.datetime(2027, 5, 1, 12, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "r11_heal.toml", station_names=("Lost Retire",))
+            sid = ledger.generate_uuid7()
+            tid, pref, _sec = _register_and_mint(tc, sid, name="Lost Retire")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Lost Retire",
+                host="silvasonic-lost-retire",
+                timestamp=_iso(t0),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            real_tr = _asgi_transport(tc)
+            lp = ledger.ledger_path_for_batch(batch)
+
+            def _lose_patch(
+                m: str, u: str, h: Mapping[str, str], b: bytes | None, timeout: float
+            ) -> tuple[int, Mapping[str, str], bytes]:
+                r = real_tr(m, u, h, b, timeout)
+                if m == "PATCH":
+                    raise fleet_client.FleetUnavailableError("connection lost after PATCH")
+                return r
+
+            with pytest.raises(fleet_client.FleetUnavailableError):
+                lifecycle.retire_station(
+                    batch,
+                    station_name="Lost Retire",
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_lose_patch,
+                    confirm_fn=lambda _p: "Lost Retire",
+                    now=clock.now,
+                )
+            assert tc.get(f"/api/v1/stations/{sid}").json()["lifecycle"] == "retired"
+            assert [ev.event for ev in ledger.read_ledger(lp)] == ["written"]
+
+            # Next run sees server is already retired and heals ledger with 1 retired line.
+            res2 = lifecycle.retire_station(
+                batch,
+                station_name="Lost Retire",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=real_tr,
+                confirm_fn=lambda _p: "Lost Retire",
+                now=clock.now,
+            )
+            assert res2.ledger_appended is True
+            assert [ev.event for ev in ledger.read_ledger(lp)].count("retired") == 1
+
+            # Repeating retire again does not add a second retired line.
+            res3 = lifecycle.retire_station(
+                batch,
+                station_name="Lost Retire",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=real_tr,
+                confirm_fn=lambda _p: pytest.fail("already retired on server and ledger"),
+                now=clock.now,
+            )
+            assert res3.ledger_appended is False
+            assert [ev.event for ev in ledger.read_ledger(lp)].count("retired") == 1
+
+    def test_r12_retire_offline_unregistered_succeeds_and_unreachable_server_refused(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import fleet_client, ledger, lifecycle
+
+        t0 = dt.datetime(2027, 5, 1, 12, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(
+                tmp_path / "r12.toml",
+                station_names=("Offline Unenrolled", "Online Station"),
+            )
+            sid_off = ledger.generate_uuid7()
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_off,
+                name="Offline Unenrolled",
+                host="silvasonic-offline-unenrolled",
+                timestamp=_iso(t0),
+                token_status="pending",
+            )
+            sid_on = ledger.generate_uuid7()
+            tid_on, pref_on, _sec_on = _register_and_mint(tc, sid_on, name="Online Station")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_on,
+                name="Online Station",
+                host="silvasonic-online-station",
+                timestamp=_iso(t0),
+                token_id=tid_on,
+                token_prefix=pref_on,
+                token_status="minted",
+            )
+            lp = ledger.ledger_path_for_batch(batch)
+
+            # 1. Server unreachable -> refused, nothing written to ledger.
+            def _down(
+                _m: str, _u: str, _h: Mapping[str, str], _b: bytes | None, _t: float
+            ) -> tuple[int, Mapping[str, str], bytes]:
+                raise fleet_client.FleetUnavailableError("connection refused")
+
+            before_bytes = lp.read_bytes()
+            with pytest.raises(fleet_client.FleetUnavailableError):
+                lifecycle.retire_station(
+                    batch,
+                    station_name="Online Station",
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_down,
+                    confirm_fn=lambda _p: pytest.fail("must refuse before prompt when down"),
+                    now=clock.now,
+                )
+            assert lp.read_bytes() == before_bytes
+
+            # 2. Server reachable, station 404 -> retires in ledger, notes nothing at server.
+            res = lifecycle.retire_station(
+                batch,
+                station_name="Offline Unenrolled",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                confirm_fn=lambda _p: "Offline Unenrolled",
+                now=clock.now,
+            )
+            assert res.server_existed is False
+            assert res.ledger_appended is True
+            text = lifecycle.format_retire_result(res).lower()
+            assert "nothing" in text and "server" in text, text
+            off_events = [ev for ev in ledger.read_ledger(lp) if ev.name == "Offline Unenrolled"]
+            assert off_events[-1].event == "retired"
+
+
+class TestConcurrencyClaimsR14:
+    """R14: claims of write hold for deliver/retire; two processes never change one station."""
+
+    @pytest.mark.parametrize("holder_cmd", ["write", "deliver", "retire"])
+    def test_r14_two_processes_never_change_same_station(
+        self, tmp_path: Path, holder_cmd: str
+    ) -> None:
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 5, 1, 12, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "r14.toml", station_names=("Shared One",))
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="Shared One")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="Shared One",
+                host="silvasonic-shared-one",
+                timestamp=_iso(t0),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(tc, sec, _make_report(sid, station_name="Shared One", sent_at=t0))
+                == 204
+            )
+            clock.advance(minutes=6)
+            lp = ledger.ledger_path_for_batch(batch)
+            ready_file = tmp_path / "claim_ready"
+            release_file = tmp_path / "claim_release"
+
+            # Process 1 holds the real claim via ledger/lifecycle for the chosen command.
+            holder_script = f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import ledger
+
+lp = Path({str(lp)!r})
+if {holder_cmd!r} == "write":
+    ledger.reserve_station_for_replace(
+        lp, batch_id="bench-2027", candidates=[("Shared One", "silvasonic-shared-one")],
+        station_name="Shared One",
+    )
+elif {holder_cmd!r} == "deliver":
+    ledger.reserve_stations_for_deliver(
+        lp, batch_id="bench-2027", station_names=["Shared One"],
+        station_ids={{"Shared One": {sid!r}}},
+    )
+else:
+    ledger.reserve_station_for_retire(
+        lp, batch_id="bench-2027", candidates=[("Shared One", "silvasonic-shared-one")],
+        station_name="Shared One",
+    )
+Path({str(ready_file)!r}).write_text("ready", encoding="ascii")
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline and not Path({str(release_file)!r}).exists():
+    time.sleep(0.05)
+ledger.release_station_reservation(lp, "Shared One")
+"""
+            proc = subprocess.Popen(
+                [sys.executable, "-c", holder_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline and not ready_file.exists():
+                    time.sleep(0.02)
+                assert ready_file.exists(), "holder process did not acquire claim"
+
+                tr = _asgi_transport(tc)
+                # Process 2 attempting deliver, retire, replace, and enrol is refused!
+                with pytest.raises(ledger.LedgerError, match="active claim held by live process"):
+                    lifecycle.deliver_batch(
+                        batch,
+                        fleet_admin_url=ADMIN_URL,
+                        fleet_transport=tr,
+                        confirm_fn=lambda _p: pytest.fail("must not confirm while claimed"),
+                        now=clock.now,
+                    )
+                with pytest.raises(ledger.LedgerError, match="active claim held by live process"):
+                    lifecycle.retire_station(
+                        batch,
+                        station_name="Shared One",
+                        fleet_admin_url=ADMIN_URL,
+                        fleet_transport=tr,
+                        confirm_fn=lambda _p: pytest.fail("must not confirm while claimed"),
+                        now=clock.now,
+                    )
+                with pytest.raises(ledger.LedgerError, match="active claim held by live process"):
+                    ledger.reserve_station_for_replace(
+                        lp,
+                        batch_id="bench-2027",
+                        candidates=[("Shared One", "silvasonic-shared-one")],
+                        station_name="Shared One",
+                    )
+            finally:
+                release_file.write_text("go", encoding="ascii")
+                _out, err = proc.communicate(timeout=15)
+                assert proc.returncode == 0, err
