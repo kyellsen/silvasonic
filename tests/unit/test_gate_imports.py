@@ -1311,3 +1311,46 @@ class TestReader:
         assert not any("'starlette'" in msg for msg in broken), broken
         assert not any("'pydantic_core'" in msg for msg in broken), broken
         assert not any("'json'" in msg for msg in broken), broken
+
+    def test_finding5_transitive_chain_sees_function_imports_in_later_modules(self) -> None:
+        """Finding 5: transitive rules follow function-level imports across the whole chain."""
+        graph = _graph_of(
+            {
+                "silvasonic.network_helper/": "",
+                "silvasonic.network_helper.zz": "import silvasonic.core.zzz\n",
+                "silvasonic.core/": "",
+                "silvasonic.core.zzz": "def g():\n    import sqlalchemy\n",
+            }
+        )
+        broken = set().union(*(violations(graph, rule) for rule in RULES))
+        assert any(
+            imp == "silvasonic.network_helper.zz"
+            and "silvasonic.core.zzz" in tgt
+            and "sqlalchemy" in tgt
+            for imp, tgt in broken
+        ), broken
+
+    def test_finding9a_aliased_import_module_and_dunder_import_caught(self) -> None:
+        """Finding 9a: local aliases of importlib.import_module / __import__ are caught."""
+        graph = _graph_of(
+            {
+                "silvasonic.bats/": "",
+                "silvasonic.bats.aliased": (
+                    "import importlib\n"
+                    "def f():\n"
+                    "    im = importlib.import_module\n"
+                    "    im('silvasonic.birdnet.labels')\n"
+                    "    bi = __import__\n"
+                    "    bi('silvasonic.birdnet.engine')\n"
+                ),
+                "silvasonic.birdnet/": "",
+                "silvasonic.birdnet.labels": "",
+                "silvasonic.birdnet.engine": "",
+            }
+        )
+        dyn_v, _ = dynamic_import_violations(graph, allowlist={})
+        assert any("silvasonic.birdnet.labels" in msg for msg in dyn_v), dyn_v
+        assert any("silvasonic.birdnet.engine" in msg for msg in dyn_v), dyn_v
+        broken = set().union(*(violations(graph, rule) for rule in RULES))
+        assert ("silvasonic.bats.aliased", "silvasonic.birdnet.labels") in broken
+        assert ("silvasonic.bats.aliased", "silvasonic.birdnet.engine") in broken
