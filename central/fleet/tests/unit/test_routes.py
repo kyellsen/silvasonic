@@ -186,7 +186,26 @@ class TestReportProtocolVersion:
                 for fe in exc_info.value.errors
             )
 
-    @pytest.mark.parametrize("bad_version", [2.0, "2", 7.0])
+    @pytest.mark.parametrize(
+        "bad_version", ["\u00b2", "9" * 5000], ids=["superscript", "5000-digits"]
+    )
+    def test_a_digit_string_that_is_no_integer_is_refused_and_does_not_crash(
+        self, bad_version: str
+    ) -> None:
+        import json
+
+        from silvasonic.apikit.problems import ApiError
+        from silvasonic.fleet.routes.reports import parse_report
+
+        doc = self._minimal_report_doc()
+        doc["protocol_version"] = bad_version
+        with pytest.raises(ApiError) as exc_info:
+            parse_report(json.dumps(doc).encode("utf-8"))
+
+        assert exc_info.value.status == 422
+        assert any(fe.pointer == "/protocol_version" for fe in exc_info.value.errors)
+
+    @pytest.mark.parametrize("bad_version", [2.0, "2", 7.0, "2.0", "+2"])
     def test_refuses_coercible_spellings_of_unsupported_protocol_version(
         self, bad_version: Any
     ) -> None:
