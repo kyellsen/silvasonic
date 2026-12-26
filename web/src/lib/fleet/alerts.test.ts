@@ -4,6 +4,7 @@ import {
   alertDroppedCount,
   alertDurationSeconds,
   alertFilterOf,
+  alertNotSentNote,
   alertResolutionLabel,
   alertStateParam,
   alertTone,
@@ -88,11 +89,21 @@ describe("fleet alert formatting and resolution labels", () => {
     expect(alertResolutionLabel("recording")).toBe("Microphone recording again");
     expect(alertResolutionLabel("not_expected")).toBe("Microphone no longer expected to record");
     expect(alertResolutionLabel("cleared")).toBe("Condition cleared");
+    expect(alertResolutionLabel("retired")).toBe("Station retired");
     expect(alertResolutionLabel("manual_reset")).toBe("manual_reset");
     expect(alertResolutionLabel("")).toBeNull();
     expect(alertResolutionLabel(null)).toBeNull();
     expect(alertResolutionLabel(undefined)).toBeNull();
     expect(alertResolutionLabel(42)).toBeNull();
+  });
+
+  it("marks alerts of bench and delivered stations as not sent out, and leaves field alerts unmarked", () => {
+    expect(alertNotSentNote("prepared")).toBeTruthy();
+    expect(alertNotSentNote("delivered")).toBeTruthy();
+    expect(alertNotSentNote("reporting")).toBeNull();
+    expect(alertNotSentNote("retired")).toBeNull();
+    expect(alertNotSentNote("staging")).toBeNull();
+    expect(alertNotSentNote(undefined)).toBeNull();
   });
 
   it("distinguishes active from resolved alerts and marks resolved ones neutrally", () => {
