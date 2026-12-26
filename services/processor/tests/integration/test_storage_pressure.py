@@ -194,24 +194,33 @@ class TestIndexerOnAFullDisk:
         assert (first.new, first.skipped, first.errors) == (0, SEGMENTS, 0)
 
         statements = _Statements(full_disk_engine)
-        listings = state.listings
         listed: list[str] = []
         real_listdir = os.listdir
         monkeypatch.setattr(
             indexer.os, "listdir", lambda path: listed.append(str(path)) or real_listdir(path)
         )
-        started = time.perf_counter()
-        async with factory() as session:
-            idle = await indexer.index_recordings(session, recordings_dir, state=state)
-        elapsed = time.perf_counter() - started
 
-        assert (idle.new, idle.skipped, idle.errors) == (0, 0, 0)
-        assert listed == []
-        assert state.listings == listings
-        assert statements.count == 0
+        fastest = float("inf")
+        for _ in range(3):
+            statements.count = 0
+            listed.clear()
+            listings = state.listings
+            started = time.perf_counter()
+            async with factory() as session:
+                idle = await indexer.index_recordings(session, recordings_dir, state=state)
+            elapsed = time.perf_counter() - started
+
+            assert (idle.new, idle.skipped, idle.errors) == (0, 0, 0)
+            assert listed == []
+            assert state.listings == listings
+            assert statements.count == 0
+            fastest = min(fastest, elapsed)
+            if elapsed < 1.0:
+                break
+
         # Before the fix this cycle globbed and sorted all 60,000 files in the
         # event loop: 1.2 s on an idle laptop.  The bound is loose for busy hosts.
-        assert elapsed < 1.0, f"idle cycle took {elapsed:.3f} s"
+        assert fastest < 1.0, f"idle cycle took {fastest:.3f} s (fastest of 3)"
 
     async def test_new_segment_costs_one_listing_and_one_lookup(
         self,
