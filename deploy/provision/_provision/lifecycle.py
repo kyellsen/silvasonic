@@ -1329,3 +1329,251 @@ def format_deliver_result(result: BatchDeliverResult) -> str:
         detail = f": {o.reason}" if o.reason else ""
         lines.append(f"  {o.name} [{o.status}]{detail}")
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class RetireStationResult:
+    """Result of ``provision.py retire <batch> --station <name>`` (R10-R13)."""
+
+    batch_id: str
+    station_id: str
+    name: str
+    host: str
+    retired_at: str
+    server_existed: bool
+    server_retired: bool
+    ledger_appended: bool
+    already_retired: bool
+    previous_lifecycle: str | None
+    last_seen_at: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys with UTC RFC 3339 timestamps."""
+        return {
+            "ok": True,
+            "batch_id": self.batch_id,
+            "station_id": self.station_id,
+            "name": self.name,
+            "host": self.host,
+            "retired_at": self.retired_at,
+            "server_existed": self.server_existed,
+            "server_retired": self.server_retired,
+            "ledger_appended": self.ledger_appended,
+            "already_retired": self.already_retired,
+            "previous_lifecycle": self.previous_lifecycle,
+            "last_seen_at": self.last_seen_at,
+        }
+
+
+def _build_retire_confirmation_prompt(
+    *,
+    name: str,
+    station_id: str,
+    lifecycle_label: str,
+    last_seen_label: str,
+) -> str:
+    return "\n".join(
+        [
+            "Retire station (FINAL — cannot be undone):",
+            f"  Name:       {name}",
+            f"  Identifier: {station_id}",
+            f"  Lifecycle:  {lifecycle_label}",
+            f"  Last seen:  {last_seen_label}",
+            "",
+            "This revokes all fleet tokens for the station permanently.",
+            "What retire does NOT do:",
+            "  - The medium keeps its Wi-Fi key and recordings (wipe or destroy it separately).",
+            "  - The station name stays taken until the station is deleted at the server.",
+            "",
+            f"Type the station name '{name}' to retire it: ",
+        ]
+    )
+
+
+def retire_station(
+    batch_path: Path,
+    *,
+    station_name: str,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    confirm_fn: ConfirmFn | None = None,
+    progress_fn: ProgressFn | None = None,
+    now: dt.datetime | None = None,
+    redactor: SecretRedactor | None = None,
+    _after_server_patch_hook: Callable[[str], None] | None = None,
+) -> RetireStationResult:
+    """Permanently retire one station on the fleet server first, then in the ledger (R10-R14)."""
+    active_redactor = redactor if redactor is not None else SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else input
+    now_dt = now.astimezone(dt.UTC) if now is not None else dt.datetime.now(dt.UTC)
+    retired_at = format_utc_rfc3339(now_dt)
+    assert retired_at is not None
+
+    spec, issues = batch.parse_and_validate_batch(batch_path, require_external_files=False)
+    if spec is None or issues:
+        formatted = "; ".join(active_redactor.redact(i.format_line(batch_path)) for i in issues)
+        raise LifecycleError(f"invalid batch file: {formatted}")
+
+    resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+    if resolved_admin_url is None and spec.fleet_url is not None:
+        raise fleet_client.FleetError(
+            "fleet administration listener URL is required for retire "
+            "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+        )
+
+    lp = ledger.ledger_path_for_batch(batch_path)
+    candidates = [(st.name, st.host) for st in spec.stations]
+    reservation = ledger.reserve_station_for_retire(
+        lp,
+        batch_id=spec.batch_id,
+        candidates=candidates,
+        station_name=station_name,
+    )
+    retired_recorded = False
+    try:
+        client: fleet_client.FleetAdminClient | None = None
+        server_doc: dict[str, Any] | None = None
+        if resolved_admin_url is not None:
+            client = fleet_client.FleetAdminClient(
+                resolved_admin_url,
+                redactor=active_redactor,
+                transport=fleet_transport,
+            )
+            # R12: an unreachable server or auth refusal raises here and writes nothing.
+            server_doc = client.get_station(reservation.station_id)
+
+        server_existed = server_doc is not None
+        server_lifecycle = (
+            _clean_server_str(server_doc.get("lifecycle"), redactor=active_redactor)
+            if server_doc is not None
+            else None
+        )
+        last_seen_at = (
+            format_utc_rfc3339(
+                server_doc.get("last_report_at")
+                if isinstance(server_doc.get("last_report_at"), str)
+                else None
+            )
+            if server_doc is not None
+            else None
+        )
+
+        # Already retired on both server (or absent) and ledger -> idempotent no-op.
+        ledger_already_retired = reservation.last_completed_event == "retired"
+        if ledger_already_retired and (not server_existed or server_lifecycle == "retired"):
+            return RetireStationResult(
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=reservation.name,
+                host=reservation.host,
+                retired_at=retired_at,
+                server_existed=server_existed,
+                server_retired=server_existed,
+                ledger_appended=False,
+                already_retired=True,
+                previous_lifecycle=server_lifecycle,
+                last_seen_at=last_seen_at,
+            )
+
+        if not server_existed:
+            lifecycle_label = "not registered on server"
+        elif server_lifecycle == "retired":
+            lifecycle_label = "retired (on server; ledger update pending)"
+        else:
+            lifecycle_label = server_lifecycle or "unknown"
+        last_seen_label = last_seen_at if last_seen_at is not None else "never"
+
+        prompt = _build_retire_confirmation_prompt(
+            name=sanitize_terminal_text(reservation.name),
+            station_id=reservation.station_id,
+            lifecycle_label=lifecycle_label,
+            last_seen_label=last_seen_label,
+        )
+        answer = ask(prompt).rstrip("\r\n")
+        if answer != reservation.name:
+            raise LifecycleError(
+                f"station name mismatch; {reservation.name!r} was not retired (nothing changed)"
+            )
+
+        # R11: server first, then ledger.
+        server_retired = False
+        if server_existed:
+            if server_lifecycle == "retired":
+                server_retired = True
+            else:
+                assert client is not None
+                try:
+                    client.update_station_lifecycle(reservation.station_id, lifecycle="retired")
+                    server_retired = True
+                except fleet_client.FleetConflictError as exc:
+                    if exc.code == "station_retired":
+                        server_retired = True
+                    else:
+                        raise
+                except fleet_client.FleetNotFoundError:
+                    server_existed = False
+                    server_retired = False
+
+        if _after_server_patch_hook is not None:
+            _after_server_patch_hook(reservation.name)
+
+        _ev, appended = ledger.record_retired(
+            lp,
+            batch_id=spec.batch_id,
+            station_id=reservation.station_id,
+            name=reservation.name,
+            host=reservation.host,
+            bundle_release=reservation.prior_bundle_release,
+            bundle_sha256=reservation.prior_bundle_sha256,
+            medium=reservation.previous_medium,
+            ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+            timestamp=retired_at,
+            redactor=active_redactor,
+        )
+        retired_recorded = True
+        if not server_existed:
+            emit(
+                f"Notice: station {reservation.name!r} ({reservation.station_id}) was not "
+                "registered on the fleet server; nothing changed at the server."
+            )
+        return RetireStationResult(
+            batch_id=spec.batch_id,
+            station_id=reservation.station_id,
+            name=reservation.name,
+            host=reservation.host,
+            retired_at=retired_at,
+            server_existed=server_existed,
+            server_retired=server_retired,
+            ledger_appended=appended,
+            already_retired=False,
+            previous_lifecycle=server_lifecycle,
+            last_seen_at=last_seen_at,
+        )
+    finally:
+        if not retired_recorded:
+            ledger.release_station_reservation(lp, reservation.name)
+
+
+def format_retire_result(result: RetireStationResult) -> str:
+    """Render a human-readable summary of ``provision.py retire`` including R12 & R13 caveats."""
+    lines: list[str] = []
+    if result.already_retired:
+        lines.append(
+            f"Station {result.name} ({result.station_id}) is already retired (nothing changed)."
+        )
+    elif result.server_existed:
+        lines.append(
+            f"Retired: {result.name} ({result.station_id}) — server set to retired "
+            "(all fleet tokens revoked) and recorded in ledger."
+        )
+    else:
+        lines.append(
+            f"Retired: {result.name} ({result.station_id}) — recorded in ledger "
+            "(station was not registered on the fleet server; nothing was at the server)."
+        )
+    lines.append(
+        "Note: retire does not wipe the medium — the medium keeps its Wi-Fi key and recordings."
+    )
+    lines.append("Note: the station name stays taken until the station is deleted at the server.")
+    return "\n".join(lines)

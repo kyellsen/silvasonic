@@ -321,6 +321,21 @@ def _cmd_deliver(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     return result.exit_code
 
 
+def _cmd_retire(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    result = lifecycle.retire_station(
+        batch_path,
+        station_name=args.station,
+        fleet_admin_url=args.fleet_admin_url,
+        redactor=redactor,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(redactor.redact(lifecycle.format_retire_result(result)))
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``provision.py`` CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -581,6 +596,30 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+
+    p_retire = sub.add_parser(
+        "retire",
+        help=(
+            "Permanently retire one station, revoking its fleet tokens "
+            "(requires typing its name)."
+        ),
+    )
+    p_retire.add_argument("batch", help="Path to the TOML batch file.")
+    p_retire.add_argument(
+        "--station",
+        required=True,
+        help="Name of the single station to permanently retire.",
+    )
+    p_retire.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_retire.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     return parser
 
 
@@ -602,6 +641,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_status(args, redactor=redactor)
         if args.command == "deliver":
             return _cmd_deliver(args, redactor=redactor)
+        if args.command == "retire":
+            return _cmd_retire(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
     except writer_child.PreWriteInterruptError:
         print("cancelled before modifying medium (medium untouched)", file=sys.stderr)
