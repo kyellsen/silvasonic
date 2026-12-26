@@ -1133,3 +1133,48 @@ class TestSeededPathViolations:
         assert any("r / 'birdnet'" in msg for msg in hb_v), hb_v
         assert any("birdnet/x" in msg for msg in hb_v), hb_v
         assert any("birdnet/y" in msg for msg in hb_v), hb_v
+
+    def test_r3_finding2_parent_escape_other_joins_and_self_attr_are_caught(self) -> None:
+        """Review r3 F2: .parent/.parents, joinpath/os.path.join/Path/+, and self.<attr> fail."""
+        sources = _sources_of(
+            {
+                "silvasonic.processor.parent_escape": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def disable():\n"
+                    "    (recorder_dir().parent / 'config' / 'modules' / 'bats.enabled').unlink()\n"
+                ),
+                "silvasonic.birdnet.parents_escape": (
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "def peek():\n"
+                    "    r = recorder_dir()\n"
+                    "    return (r.parents[0] / 'bats' / 'clips').exists()\n"
+                ),
+                "silvasonic.api.other_joins": (
+                    "import os\n"
+                    "from pathlib import Path\n"
+                    "from silvasonic.core.paths import data_root\n"
+                    "def rogue():\n"
+                    "    _a = data_root().joinpath('birdnet', 'a')\n"
+                    "    _b = os.path.join(data_root(), 'birdnet')\n"
+                    "    _c = Path(data_root(), 'processor')\n"
+                    "    _d = str(data_root()) + '/processor'\n"
+                    "    return _a, _b, _c, _d\n"
+                ),
+                "silvasonic.controller.self_attr": (
+                    "from silvasonic.core.paths import data_root\n"
+                    "class NativeControllerService:\n"
+                    "    def __init__(self) -> None:\n"
+                    "        self._data_root = data_root()\n"
+                    "    def rogue(self):\n"
+                    "        return self._data_root / 'processor'\n"
+                ),
+            }
+        )
+        _, hb_v, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        assert any("processor.parent_escape" in msg for msg in hb_v), hb_v
+        assert any("birdnet.parents_escape" in msg for msg in hb_v), hb_v
+        assert any("api.other_joins" in msg and "joinpath" in msg for msg in hb_v), hb_v
+        assert any("api.other_joins" in msg and "os.path.join" in msg for msg in hb_v), hb_v
+        assert any("api.other_joins" in msg and "Path(" in msg for msg in hb_v), hb_v
+        assert any("api.other_joins" in msg and "+ '/processor'" in msg for msg in hb_v), hb_v
+        assert any("controller.self_attr" in msg and "self._data_root" in msg for msg in hb_v), hb_v
