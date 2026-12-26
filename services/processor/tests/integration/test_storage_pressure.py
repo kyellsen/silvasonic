@@ -186,13 +186,6 @@ class TestIndexerOnAFullDisk:
         """With 30,000 segments on disk an idle cycle lists nothing and asks nothing."""
         recordings_dir, _ = full_disk_30k
         factory = async_sessionmaker(full_disk_engine, expire_on_commit=False)
-        state = indexer.IndexerState()
-
-        # The first cycle after a start meets every file once
-        async with factory() as session:
-            first = await indexer.index_recordings(session, recordings_dir, state=state)
-        assert (first.new, first.skipped, first.errors) == (0, SEGMENTS, 0)
-
         statements = _Statements(full_disk_engine)
         listed: list[str] = []
         real_listdir = os.listdir
@@ -202,6 +195,12 @@ class TestIndexerOnAFullDisk:
 
         fastest = float("inf")
         for _ in range(3):
+            # The first cycle after a start meets every file once; the one after it is measured
+            state = indexer.IndexerState()
+            async with factory() as session:
+                first = await indexer.index_recordings(session, recordings_dir, state=state)
+            assert (first.new, first.skipped, first.errors) == (0, SEGMENTS, 0)
+
             statements.count = 0
             listed.clear()
             listings = state.listings

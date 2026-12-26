@@ -151,36 +151,24 @@ fn read_status(
     parse_service_status(&raw).ok()
 }
 
-fn try_wait_for_status(
-    runtime: &Path,
-    instance_id: &str,
-    timeout: Duration,
-    pred: impl Fn(&silvasonic_recorder::contracts::ServiceStatusDoc) -> bool,
-) -> Option<silvasonic_recorder::contracts::ServiceStatusDoc> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(doc) = read_status(runtime, instance_id) {
-            if pred(&doc) {
-                return Some(doc);
-            }
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    None
-}
-
 fn wait_for_status(
     runtime: &Path,
     instance_id: &str,
     timeout: Duration,
     pred: impl Fn(&silvasonic_recorder::contracts::ServiceStatusDoc) -> bool,
 ) -> silvasonic_recorder::contracts::ServiceStatusDoc {
-    try_wait_for_status(runtime, instance_id, timeout, pred).unwrap_or_else(|| {
-        panic!(
-            "timed out waiting for status predicate on {instance_id}; last status: {:#?}",
-            read_status(runtime, instance_id)
-        )
-    })
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    while Instant::now() < deadline {
+        if let Some(doc) = read_status(runtime, instance_id) {
+            if pred(&doc) {
+                return doc;
+            }
+            last = Some(doc);
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    panic!("timed out waiting for status predicate on {instance_id}; last status: {last:#?}");
 }
 
 /// Inspect `/proc/<pid>/fd` + `/proc/<pid>/net/{tcp,tcp6}` to prove the process holds
@@ -371,110 +359,99 @@ fn cli_udev_identify_outputs_env_line_or_silent_stdout_with_stderr_offending_cha
 #[test]
 fn r1_config_reject_live_reload_in_process_and_removal() {
     let tmp = tempfile::tempdir().unwrap();
-    let data_root = tmp.path().join("data");
-    let runtime = tmp.path().join("run");
     let sysfs = tmp.path().join("sys");
-    fs::create_dir_all(&data_root).unwrap();
-    fs::create_dir_all(&runtime).unwrap();
-
     let instance_id = "0869-0389-00000000CAFE";
     let serial = "00000000CAFE";
     create_fake_usb_card(&sysfs, 0, "1-1.2", "0869", "0389", Some(serial));
 
-    let cfg_path = data_root.join(format!("config/recorder/{instance_id}.json"));
-    // Start with an invalid config -> must enter standby config_rejected and NOT exit!
-    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-    fs::write(&cfg_path, r#"{"contract_version": 99}"#).unwrap();
-
-    let mut proc_guard = ChildGuard::new(
-        Command::new(bin_path())
-            .args([
-                "run",
-                "--instance",
-                instance_id,
-                "--config",
-                cfg_path.to_str().unwrap(),
-            ])
-            .env("SILVASONIC_DATA_ROOT", &data_root)
-            .env("SILVASONIC_RUNTIME_PATH", &runtime)
-            .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
-            .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
-            .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-
-    let st_rej = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
-        d.recorder.as_ref().is_some_and(|r| {
-            r.state == RecorderState::Standby
-                && r.reason == Some(RecorderStatusReason::ConfigRejected)
-        })
-    });
-    assert_eq!(st_rej.recorder.as_ref().unwrap().start_count, 1);
-    assert!(
-        proc_guard.try_wait().is_none(),
-        "must not exit on bad config"
-    );
-
-    // Atomically write valid config rev 1 -> recording within 5 s
-    write_atomic_json(
-        &cfg_path,
-        &make_usb_config(instance_id, 1, "test-mic-r1", serial, 0.0, 10.0),
-    );
-    let st_rec1 = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
-        d.recorder.as_ref().is_some_and(|r| {
-            r.state == RecorderState::Recording
-                && r.config_revision == Some(1)
-                && r.segments_promoted >= 2
-        })
-    });
-    let mut promos_before_reload = st_rec1.recorder.as_ref().unwrap().segments_promoted;
-    assert_eq!(st_rec1.recorder.as_ref().unwrap().start_count, 1);
-
-    // Write invalid config while recording -> MUST keep recording on current rev with
-    // config_rejected, then atomically write valid config -> re-initialises in SAME process;
-    // measure gap! Repeat up to 3 times only if a scheduling pause makes the reload miss 5 s,
-    // recreating the config_rejected pre-state and refreshing promos_before_reload each time.
+    // The reload gap is limited to 5 s. A scheduling pause on a busy machine can miss it, so up to
+    // three Recorders are measured, each with its own process and directories: every measurement
+    // is the first in-process reload of its process.
     let mut reload_gaps = Vec::new();
-    for attempt in 1..=3u64 {
-        let prev_rev = attempt;
-        let next_rev = attempt + 1;
-        let gain = 6.0 + ((attempt - 1) as f64);
+    let (data_root, runtime, cfg_path, mut proc_guard, promos_before_reload) = loop {
+        let attempt_dir = tmp
+            .path()
+            .join(format!("attempt-{}", reload_gaps.len() + 1));
+        let data_root = attempt_dir.join("data");
+        let runtime = attempt_dir.join("run");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
 
-        fs::write(
+        let cfg_path = data_root.join(format!("config/recorder/{instance_id}.json"));
+        // Start with an invalid config -> must enter standby config_rejected and NOT exit!
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(&cfg_path, r#"{"contract_version": 99}"#).unwrap();
+
+        let mut proc_guard = ChildGuard::new(
+            Command::new(bin_path())
+                .args([
+                    "run",
+                    "--instance",
+                    instance_id,
+                    "--config",
+                    cfg_path.to_str().unwrap(),
+                ])
+                .env("SILVASONIC_DATA_ROOT", &data_root)
+                .env("SILVASONIC_RUNTIME_PATH", &runtime)
+                .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
+                .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+                .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+
+        let st_rej = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+            d.recorder.as_ref().is_some_and(|r| {
+                r.state == RecorderState::Standby
+                    && r.reason == Some(RecorderStatusReason::ConfigRejected)
+            })
+        });
+        assert_eq!(st_rej.recorder.as_ref().unwrap().start_count, 1);
+        assert!(
+            proc_guard.try_wait().is_none(),
+            "must not exit on bad config"
+        );
+
+        // Atomically write valid config rev 1 -> recording within 5 s
+        write_atomic_json(
             &cfg_path,
-            format!(r#"{{"revision": {next_rev}, "instance_id": "wrong-id"}}"#),
-        )
-        .unwrap();
+            &make_usb_config(instance_id, 1, "test-mic-r1", serial, 0.0, 10.0),
+        );
+        let st_rec1 = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
+            d.recorder.as_ref().is_some_and(|r| {
+                r.state == RecorderState::Recording
+                    && r.config_revision == Some(1)
+                    && r.segments_promoted >= 2
+            })
+        });
+        let promos_before_reload = st_rec1.recorder.as_ref().unwrap().segments_promoted;
+        assert_eq!(st_rec1.recorder.as_ref().unwrap().start_count, 1);
+
+        // Write invalid config while recording -> MUST keep recording on rev 1 with config_rejected
+        fs::write(&cfg_path, r#"{"revision": 2, "instance_id": "wrong-id"}"#).unwrap();
         let st_bad_reload = wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
             d.recorder.as_ref().is_some_and(|r| {
                 r.state == RecorderState::Recording
-                    && r.config_revision == Some(prev_rev)
+                    && r.config_revision == Some(1)
                     && r.reason == Some(RecorderStatusReason::ConfigRejected)
             })
         });
         assert_eq!(st_bad_reload.recorder.as_ref().unwrap().start_count, 1);
-        promos_before_reload = st_bad_reload.recorder.as_ref().unwrap().segments_promoted;
 
+        // Atomically write valid config rev 2 -> re-initialises in SAME process; measure gap!
         let reload_t0 = Instant::now();
         write_atomic_json(
             &cfg_path,
-            &make_usb_config(instance_id, next_rev, "test-mic-r1", serial, gain, 10.0),
+            &make_usb_config(instance_id, 2, "test-mic-r1", serial, 6.0, 10.0),
         );
-        let st_rec2 = try_wait_for_status(&runtime, instance_id, Duration::from_secs(15), |d| {
+        let st_rec2 = wait_for_status(&runtime, instance_id, Duration::from_secs(15), |d| {
             d.recorder.as_ref().is_some_and(|r| {
                 r.state == RecorderState::Recording
-                    && r.config_revision == Some(next_rev)
+                    && r.config_revision == Some(2)
                     && r.reason.is_none()
             })
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "timed out waiting for config reload rev {next_rev} on {instance_id}; last status: {:#?}",
-                read_status(&runtime, instance_id)
-            )
         });
         let reload_gap = reload_t0.elapsed();
         assert_eq!(
@@ -488,13 +465,19 @@ fn r1_config_reject_live_reload_in_process_and_removal() {
         );
         reload_gaps.push(reload_gap);
         if reload_gap < Duration::from_secs(5) {
-            break;
+            break (
+                data_root,
+                runtime,
+                cfg_path,
+                proc_guard,
+                promos_before_reload,
+            );
         }
         assert!(
-            attempt < 3,
-            "config reload gap too large across 3 attempts (limit 5s): {reload_gaps:?}"
+            reload_gaps.len() < 3,
+            "config reload gap too large in 3 measurements (limit 5s): {reload_gaps:?}"
         );
-    }
+    };
 
     // Wait for at least one segment on rev 2, then remove config file -> standby no_config
     wait_for_status(&runtime, instance_id, Duration::from_secs(5), |d| {
@@ -803,23 +786,26 @@ fn exit_codes_workspace_flock_capture_failed_write_failed_and_a2_exit_deadline()
     assert_eq!(ro_out.status.code(), Some(12), "write failure must exit 12");
 
     // A-2: Bounded exit deadline — stuck writer must not block SIGTERM exit beyond bound.
-    // Repeat up to 3 times only if a busy machine makes the exit miss the 3 s limit, using
-    // a fresh workspace and runtime directory per attempt so no stale status.json or buffer
-    // files carry over after a timed-out kill.
+    // The first measurement runs on the workspace the steps above have used. Only if a busy machine
+    // makes the exit miss the 3 s limit it is repeated, up to 3 times in all, each in fresh
+    // directories so that no stale status.json or buffer file of a killed process carries over.
     let mut a2_measured = Vec::new();
     for attempt in 1..=3 {
-        let a2_dir = tmp.path().join(format!("a2-attempt-{attempt}"));
-        let a2_data = a2_dir.join("data");
-        let a2_runtime = a2_dir.join("run");
-        let a2_sysfs = a2_dir.join("sys");
-        fs::create_dir_all(&a2_data).unwrap();
-        fs::create_dir_all(&a2_runtime).unwrap();
-        create_fake_usb_card(&a2_sysfs, 0, "1-2.1", "0869", "0389", Some("000000001111"));
-        let a2_cfg = a2_data.join(format!("config/recorder/{id1}.json"));
-        write_atomic_json(
-            &a2_cfg,
-            &make_usb_config(id1, 1, "shared-ws", "000000001111", 0.0, 10.0),
-        );
+        let (a2_data, a2_runtime, a2_cfg) = if attempt == 1 {
+            (data_root.clone(), runtime.clone(), cfg1.clone())
+        } else {
+            let a2_dir = tmp.path().join(format!("a2-attempt-{attempt}"));
+            let a2_data = a2_dir.join("data");
+            let a2_runtime = a2_dir.join("run");
+            fs::create_dir_all(&a2_data).unwrap();
+            fs::create_dir_all(&a2_runtime).unwrap();
+            let a2_cfg = a2_data.join(format!("config/recorder/{id1}.json"));
+            write_atomic_json(
+                &a2_cfg,
+                &make_usb_config(id1, 1, "shared-ws", "000000001111", 0.0, 10.0),
+            );
+            (a2_data, a2_runtime, a2_cfg)
+        };
 
         let mut p_stuck = ChildGuard::new(
             Command::new(bin_path())
@@ -832,7 +818,7 @@ fn exit_codes_workspace_flock_capture_failed_write_failed_and_a2_exit_deadline()
                 ])
                 .env("SILVASONIC_DATA_ROOT", &a2_data)
                 .env("SILVASONIC_RUNTIME_PATH", &a2_runtime)
-                .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &a2_sysfs)
+                .env("SILVASONIC_RECORDER_TEST_SYSFS_ROOT", &sysfs)
                 .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
                 .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150")
                 .env("SILVASONIC_RECORDER_TEST_WRITE_DELAY_MS", "8000")
