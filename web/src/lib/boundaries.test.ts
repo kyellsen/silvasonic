@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseSvelte } from "svelte/compiler";
 import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 const SRC_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SOURCE_EXTS = new Set([".js", ".mjs", ".mts", ".svelte", ".ts"]);
@@ -162,8 +162,29 @@ function staticGlobPrefix(pattern: string): string {
   return idx === -1 ? pattern : pattern.slice(0, idx);
 }
 
+const GLOBAL_FETCH_OBJECTS = new Set(["globalThis", "window", "self"]);
+const WHOLE_TREE_TIMEOUT_MS = 30_000;
+
+let cachedRepoSources: Record<string, string> | null = null;
+function getRepoSources(): Record<string, string> {
+  if (cachedRepoSources === null) {
+    cachedRepoSources = walkSources(SRC_ROOT);
+  }
+  return cachedRepoSources;
+}
+
+const tsAstCache = new Map<string, ts.SourceFile>();
+function getTsAst(source: string, fileName: string): ts.SourceFile {
+  const key = `${fileName}\0${source}`;
+  const cached = tsAstCache.get(key);
+  if (cached) return cached;
+  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
+  tsAstCache.set(key, sf);
+  return sf;
+}
+
 function extractFromTsScript(scriptText: string, fileName: string): ExtractedImports {
-  const sf = ts.createSourceFile(fileName, scriptText, ts.ScriptTarget.Latest, true);
+  const sf = getTsAst(scriptText, fileName);
   const specifiers: string[] = [];
   const nonLiteralImports: string[] = [];
 
@@ -503,7 +524,7 @@ function isInsideTypePosition(node: ts.Node): boolean {
 }
 
 function extractTypedClientTokensFromTs(source: string, fileName: string): Set<TypedClientToken> {
-  const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
+  const sf = getTsAst(source, fileName);
   const found = new Set<TypedClientToken>();
 
   function visit(node: ts.Node): void {
@@ -525,7 +546,7 @@ function extractTypedClientTokensFromTs(source: string, fileName: string): Set<T
           ts.isPropertyAccessExpression(parent) &&
           parent.name === node &&
           ts.isIdentifier(parent.expression) &&
-          (parent.expression.text === "globalThis" || parent.expression.text === "window");
+          GLOBAL_FETCH_OBJECTS.has(parent.expression.text);
         const isDeclName =
           (ts.isFunctionDeclaration(parent) && parent.name === node) ||
           (ts.isParameter(parent) && parent.name === node) ||
@@ -590,7 +611,7 @@ function extractTypedClientTokensFromSvelte(
           const isGlobalFetch =
             isMemberProp &&
             (parent?.object as Record<string, unknown> | undefined)?.type === "Identifier" &&
-            ["globalThis", "window"].includes(
+            GLOBAL_FETCH_OBJECTS.has(
               String((parent?.object as Record<string, unknown> | undefined)?.name),
             );
           const isPropKey =
@@ -675,6 +696,9 @@ function walkSources(dir: string): Record<string, string> {
 }
 
 describe("web import boundaries (ADR-0058 §2.3)", () => {
+  beforeAll(() => {
+    getRepoSources();
+  }, WHOLE_TREE_TIMEOUT_MS);
   it("classifies every folder under src/lib and src/routes in one place", () => {
     const allListed = [...BOUNDARIES.fleet, ...BOUNDARIES.station, ...BOUNDARIES.shared];
     expect(new Set(allListed).size).toBe(allListed.length);
@@ -775,14 +799,21 @@ describe("web import boundaries (ADR-0058 §2.3)", () => {
     expect(seeded.some((msg) => msg.includes("lib/components/z.ts"))).toBe(true);
   });
 
-  it("enforces fleet/station import boundaries across web/src", () => {
-    const { violations, staleSharedExceptions } = findBoundaryViolations(walkSources(SRC_ROOT));
-    expect(violations).toEqual([]);
-    expect(staleSharedExceptions).toEqual([]);
-  });
+  it(
+    "enforces fleet/station import boundaries across web/src",
+    () => {
+      const { violations, staleSharedExceptions } = findBoundaryViolations(getRepoSources());
+      expect(violations).toEqual([]);
+      expect(staleSharedExceptions).toEqual([]);
+    },
+    WHOLE_TREE_TIMEOUT_MS,
+  );
 });
 
 describe("web typed client boundary (R5, ADR-0032)", () => {
+  beforeAll(() => {
+    getRepoSources();
+  }, WHOLE_TREE_TIMEOUT_MS);
   it("catches seeded raw fetch, /api/v1, and API_BASE bypasses and stale allowlist entries", () => {
     const seeded = findTypedClientViolations(
       {
@@ -832,9 +863,13 @@ describe("web typed client boundary (R5, ADR-0032)", () => {
     );
   });
 
-  it("allows fetch, /api/v1, and API_BASE only in TYPED_CLIENT_ALLOWLIST across web/src", () => {
-    const { violations, stale } = findTypedClientViolations(walkSources(SRC_ROOT));
-    expect(violations).toEqual([]);
-    expect(stale).toEqual([]);
-  });
+  it(
+    "allows fetch, /api/v1, and API_BASE only in TYPED_CLIENT_ALLOWLIST across web/src",
+    () => {
+      const { violations, stale } = findTypedClientViolations(getRepoSources());
+      expect(violations).toEqual([]);
+      expect(stale).toEqual([]);
+    },
+    WHOLE_TREE_TIMEOUT_MS,
+  );
 });
