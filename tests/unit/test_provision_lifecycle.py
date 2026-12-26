@@ -3092,7 +3092,7 @@ class TestReview2FindingsF1ToF4:
 
             gpt_guid = str(uuid.uuid4())
             med = ledger.MediumRecord(
-                model="TestCard", size_bytes=32 * 1024**3, serial="SN-F2-REF", gpt_guid=gpt_guid
+                model="TestCard", size_bytes=64 * 1024**3, serial="SN-F2-REF", gpt_guid=gpt_guid
             )
             ledger.append_event(
                 lp,
@@ -3239,7 +3239,7 @@ class TestReview2FindingsF1ToF4:
                 name="sdb",
                 path=str(fake_dev),
                 real_path=str(fake_dev.resolve()),
-                size_bytes=32 * 1024**3,
+                size_bytes=64 * 1024**3,
                 tran="usb",
                 removable=True,
                 disk_type="disk",
@@ -3260,6 +3260,13 @@ class TestReview2FindingsF1ToF4:
                 gpt_guid=gpt_guid,
             )
 
+            inspection = writer.DiskInspection(
+                disk=fake_disk,
+                all_disks=(fake_disk,),
+                station_probe=probe,
+                contents_summary="Silvasonic station medium",
+            )
+
             enrolled = writer.enrol_station(
                 batch,
                 station_name="Refused Replace Stray",
@@ -3267,7 +3274,7 @@ class TestReview2FindingsF1ToF4:
                 fleet_admin_url=ADMIN_URL,
                 fleet_transport=tr,
                 facts_reader=lambda: [fake_disk],
-                inspector_runner=lambda _d: probe,
+                inspector_runner=lambda _d, **_kw: inspection,
                 confirm_fn=lambda _p: "y",
                 _allow_sparse_file_for_tests=True,
             )
@@ -3276,14 +3283,15 @@ class TestReview2FindingsF1ToF4:
             assert tid_work in live_ids
             assert stray_tid not in live_ids
 
-            # Now `deliver` accepts Refused Replace Stray!
+            # Now `deliver` accepts Refused Replace Stray once switched off >5 minutes!
+            clock.advance(minutes=6)
             deliv = lifecycle.deliver_batch(
                 batch,
                 station_name="Refused Replace Stray",
                 fleet_admin_url=ADMIN_URL,
                 fleet_transport=tr,
                 confirm_fn=lambda _p: "y",
-                now=t0,
+                now=clock.now,
             )
             assert deliv.exit_code == lifecycle.EXIT_OK
             assert deliv.outcomes[0].status == "delivered"
