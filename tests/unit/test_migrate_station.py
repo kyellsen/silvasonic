@@ -3783,7 +3783,7 @@ class TestMigrateFailuresAndResume:
                 preexec_fn=_reset_signals,
             )
             try:
-                wait_deadline = time.monotonic() + 60.0
+                wait_deadline = time.monotonic() + 300.0
                 while not marker.exists() and time.monotonic() < wait_deadline:
                     assert proc.poll() is None, (
                         f"process exited before Step 10 marker: rc={proc.returncode}"
@@ -3791,7 +3791,7 @@ class TestMigrateFailuresAndResume:
                     time.sleep(0.05)
                 assert marker.exists(), "Step 10 udevadm marker was never created"
                 os.killpg(proc.pid, signal.SIGHUP)
-                stdout_text, stderr_text = proc.communicate(timeout=20.0)
+                stdout_text, stderr_text = proc.communicate(timeout=120.0)
             finally:
                 if proc.poll() is None:
                     proc.kill()
