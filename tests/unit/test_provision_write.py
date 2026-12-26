@@ -5430,8 +5430,8 @@ class TestPv4tReviewFindingsR1ToR6:
     def test_pv4t_r2_lost_post_on_finished_medium_names_station_state_and_existing_command(
         self, tmp_path: Path, real_fleet_client: TestClient
     ) -> None:
-        """R2 (L2): message after lost POST on finished medium is truthful and names real cmd."""
-        from _provision import fleet_client, writer
+        """R2 (L2) & L4: message after lost POST is truthful, path-safe, and `enrol` clears it."""
+        from _provision import fleet_client, writer, writer_child
 
         real = _asgi_transport(real_fleet_client)
 
@@ -5462,15 +5462,47 @@ class TestPv4tReviewFindingsR1ToR6:
             _allow_sparse_file_for_tests=True,
         )
         assert r1.token_may_exist_on_server is True
+        stray_tokens = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(stray_tokens) == 1
+        stray_token_id = stray_tokens[0]["id"]
+
         combined = "\n".join(msgs)
+        combined_without_path = combined.replace(str(batch), "<batch>")
         # Must NOT make the false unconditional claim that "the next run will revoke it".
-        assert "the next run will revoke" not in combined.lower(), combined
+        assert "the next run will revoke" not in combined_without_path.lower(), combined
         # Must name the station, the token's state, and the command that ends it (`enrol`).
-        assert "Lost Done" in combined, combined
-        assert r1.station_id in combined, combined
-        assert "pending" in combined.lower() and "token may exist" in combined.lower(), combined
-        assert "enrol" in combined.lower(), combined
-        assert "retire" not in combined.lower(), combined
+        assert "Lost Done" in combined_without_path, combined
+        assert r1.station_id in combined_without_path, combined
+        assert (
+            "pending" in combined_without_path.lower()
+            and "token may exist" in combined_without_path.lower()
+        ), combined
+        assert "enrol" in combined_without_path.lower(), combined
+        assert "retire" not in combined_without_path.lower(), combined
+
+        # Follow up with the named command (`enrol`): it must revoke the stray token and
+        # leave exactly one fresh live token on the server.
+        def _enrol_child(plan_path: Path, **_kw: Any) -> writer_child.EnrolResult:
+            return writer_child.execute_enrol_plan(
+                writer_child.load_enrol_plan(plan_path),
+                facts_reader=lambda: [d],
+                _allow_sparse_file_for_tests=True,
+            )
+
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Lost Done",
+            device=p,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=real,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child,
+            _allow_sparse_file_for_tests=True,
+        )
+        live_after = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in live_after] == [enrol_res.token_id]
+        assert enrol_res.token_id != stray_token_id
         p.unlink(missing_ok=True)
 
     @staticmethod
