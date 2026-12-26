@@ -474,14 +474,18 @@ def _build_station_status_row(
                 )
 
         # Unseen / bootloader diagnostic (only when server was queried, R2 & R3!).
+        written_dt = parse_utc_timestamp(summary.written_at)
+        last_seen_dt = parse_utc_timestamp(last_seen_at)
+        unseen_since_write = last_seen_dt is None or (
+            written_dt is not None and last_seen_dt < written_dt
+        )
         if (
             summary.written
             and not summary.is_retired
             and summary.token_status == "on_medium"
             and server_doc is not None
-            and last_seen_at is None
+            and unseen_since_write
         ):
-            written_dt = parse_utc_timestamp(summary.written_at)
             if written_dt is not None and (now_dt - written_dt) > UNSEEN_BOOTLOADER_THRESHOLD:
                 action_parts.append(
                     "written more than 10 minutes ago and not seen: check Raspberry Pi 5 "
