@@ -621,8 +621,14 @@ class TestWriteOrderAndKillRecoveryN6:
                     _allow_sparse_file_for_tests=True,
                 )
 
+        # R1 (L1): a failure during staging happens before the child touches the disk, so the
+        # freshly minted token is revoked immediately while the prepared station keeps its id.
         tokens_after_1 = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
-        first_station_ids = {t["station_id"] for t in tokens_after_1}
+        assert tokens_after_1 == []
+        stations_after_1 = real_fleet_client.get("/api/v1/stations?lifecycle=prepared").json()[
+            "items"
+        ]
+        first_station_ids = {s["id"] for s in stations_after_1}
         assert len(first_station_ids) == 1
 
         res2 = writer.write_station(
