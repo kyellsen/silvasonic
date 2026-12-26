@@ -547,6 +547,11 @@ def decode_request(line: bytes) -> AnyRequest:
     return _REQUESTS.validate_json(line)
 
 
+def decode_request_object(data: Mapping[str, Any]) -> AnyRequest:
+    """Validate an already-decoded JSON request object; raises ``ValidationError``."""
+    return _REQUESTS.validate_python(data)
+
+
 # --- The socket: answers ---------------------------------------------------------
 
 

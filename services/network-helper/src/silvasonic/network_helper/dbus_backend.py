@@ -110,6 +110,23 @@ _UNAVAILABLE_DBUS_ERRORS: Final[frozenset[str]] = frozenset(
     }
 )
 
+_VANISHED_DBUS_ERRORS: Final[frozenset[str]] = frozenset(
+    {
+        "org.freedesktop.DBus.Error.UnknownObject",
+        "org.freedesktop.DBus.Error.UnknownInterface",
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "org.freedesktop.DBus.Error.UnknownProperty",
+    }
+)
+
+
+def _is_vanished_object_error(exc: Exception) -> bool:
+    """Return True iff ``exc`` indicates a D-Bus object or interface no longer exists."""
+    if type(exc).__name__ == "InterfaceNotFoundError":
+        return True
+    err_type = getattr(exc, "type", None)
+    return isinstance(err_type, str) and err_type in _VANISHED_DBUS_ERRORS
+
 
 def _is_dbus_variant(value: object) -> bool:
     """Return True if ``value`` looks like a ``dbus_fast.Variant``."""
@@ -615,10 +632,10 @@ class DBusNetworkManagerBackend:
                 dev_type = await self._dbus.get_property(
                     NM_BUS_NAME, dev_path, NM_DEVICE_IFACE, "DeviceType"
                 )
-            except NetworkManagerUnavailableError:
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue  # Device vanished between GetDevices and read
                 raise
-            except Exception:
-                continue  # Device vanished between GetDevices and read
             if dev_type == NM_DEVICE_TYPE_WIFI:
                 return dev_path
         return None
@@ -639,10 +656,10 @@ class DBusNetworkManagerBackend:
                 settings: dict[str, dict[str, Any]] = await self._dbus.call_method(
                     NM_BUS_NAME, path, NM_CONNECTION_IFACE, "GetSettings"
                 )
-            except NetworkManagerUnavailableError:
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue  # Profile vanished between ListConnections and GetSettings
                 raise
-            except Exception:
-                continue  # Profile vanished between ListConnections and GetSettings
             if not is_wifi_client_profile(settings):
                 continue
             if unwrap_dbus_value(settings.get("connection", {}).get("uuid")) == network_id:
@@ -659,10 +676,10 @@ class DBusNetworkManagerBackend:
                 props = await self._dbus.get_all_properties(
                     NM_BUS_NAME, active_path, NM_ACTIVE_CONN_IFACE
                 )
-            except NetworkManagerUnavailableError:
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue  # Active connection vanished between ActiveConnections and read
                 raise
-            except Exception:
-                continue  # Active connection vanished between ActiveConnections and read
             if props.get("Type") != "802-11-wireless":
                 continue
             state = props.get("State", NM_ACTIVE_CONNECTION_STATE_ACTIVATED)
@@ -696,10 +713,10 @@ class DBusNetworkManagerBackend:
                 props = await self._dbus.get_all_properties(
                     NM_BUS_NAME, active_path, NM_ACTIVE_CONN_IFACE
                 )
-            except NetworkManagerUnavailableError:
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue  # Active connection vanished while reading status
                 raise
-            except Exception:
-                continue  # Active connection vanished while reading status
             conn_state = int(props.get("State", NM_ACTIVE_CONNECTION_STATE_ACTIVATED))
             if conn_state != NM_ACTIVE_CONNECTION_STATE_ACTIVATED:
                 continue
@@ -756,10 +773,10 @@ class DBusNetworkManagerBackend:
             return None
         try:
             props = await self._dbus.get_all_properties(NM_BUS_NAME, ip4_path, NM_IP4_CONFIG_IFACE)
-        except NetworkManagerUnavailableError:
+        except Exception as exc:
+            if _is_vanished_object_error(exc):
+                return None
             raise
-        except Exception:
-            return None
         addr_data = props.get("AddressData", [])
         if isinstance(addr_data, list) and addr_data:
             first = addr_data[0]
@@ -777,10 +794,10 @@ class DBusNetworkManagerBackend:
             settings: dict[str, dict[str, Any]] = await self._dbus.call_method(
                 NM_BUS_NAME, conn_path, NM_CONNECTION_IFACE, "GetSettings"
             )
-        except NetworkManagerUnavailableError:
+        except Exception as exc:
+            if _is_vanished_object_error(exc):
+                return "infrastructure"
             raise
-        except Exception:
-            return "infrastructure"
         raw_mode = unwrap_dbus_value(settings.get("802-11-wireless", {}).get("mode"))
         return str(raw_mode) if raw_mode is not None else "infrastructure"
 
@@ -792,10 +809,10 @@ class DBusNetworkManagerBackend:
                 props = await self._dbus.get_all_properties(
                     NM_BUS_NAME, dev_path, NM_DEVICE_WIRELESS_IFACE
                 )
-            except NetworkManagerUnavailableError:
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue
                 raise
-            except Exception:
-                continue
             bitrate_kbps = props.get("Bitrate")
             bitrate_bps = int(bitrate_kbps) * 1000 if isinstance(bitrate_kbps, int) else None
             ap_path = str(props.get("ActiveAccessPoint", "/"))
@@ -804,10 +821,10 @@ class DBusNetworkManagerBackend:
                     ap_props = await self._dbus.get_all_properties(
                         NM_BUS_NAME, ap_path, NM_AP_IFACE
                     )
-                except NetworkManagerUnavailableError:
+                except Exception as exc:
+                    if _is_vanished_object_error(exc):
+                        return "", None, None, bitrate_bps
                     raise
-                except Exception:
-                    return "", None, None, bitrate_bps
                 ssid = decode_ssid(ap_props.get("Ssid", b""))
                 strength = ap_props.get("Strength")
                 signal_pct = max(0, min(100, int(strength))) if isinstance(strength, int) else None
@@ -854,10 +871,10 @@ class DBusNetworkManagerBackend:
         for ap_path in ap_paths:
             try:
                 ap = await self._dbus.get_all_properties(NM_BUS_NAME, ap_path, NM_AP_IFACE)
-            except NetworkManagerUnavailableError:
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue  # Access point vanished between GetAllAccessPoints and read
                 raise
-            except Exception:
-                continue  # Access point vanished between GetAllAccessPoints and read
             ssid = decode_ssid(ap.get("Ssid", b""))
             if not ssid:
                 continue  # hidden AP omitted (ADR-0048)
@@ -898,10 +915,10 @@ class DBusNetworkManagerBackend:
                 settings: dict[str, dict[str, Any]] = await self._dbus.call_method(
                     NM_BUS_NAME, path, NM_CONNECTION_IFACE, "GetSettings"
                 )
-            except NetworkManagerUnavailableError:
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue  # Profile vanished between ListConnections and GetSettings
                 raise
-            except Exception:
-                continue  # Profile vanished between ListConnections and GetSettings
             if not is_wifi_client_profile(settings):
                 continue
             conn = unwrap_dbus_value(settings["connection"])
@@ -1102,10 +1119,10 @@ class DBusNetworkManagerBackend:
                 devices = await self._dbus.get_property(
                     NM_BUS_NAME, cp_path, NM_CHECKPOINT_IFACE, "Devices"
                 )
-            except NetworkManagerUnavailableError:
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue  # Checkpoint genuinely vanished (committed or rolled back)
                 raise
-            except Exception:
-                continue
             if isinstance(devices, Sequence) and wifi_dev in [str(d) for d in devices]:
                 wifi_checkpoints.append(cp_path)
         return wifi_checkpoints
@@ -1178,12 +1195,7 @@ class DBusNetworkManagerBackend:
         timeout_s: float,
     ) -> TrialResult:
         """Watch ``StateChanged`` signals and poll until activated with IPv4 or failed."""
-        wifi_dev = await self._find_wifi_device()
-        if wifi_dev is None:
-            self._clear_state_listener()
-            return TrialResult(connected=False, reason="not_in_reach")
-        if self._state_unsub is None:
-            await self._attach_state_listener(wifi_dev)
+        wifi_dev: str | None = None
         deadline = time.monotonic() + timeout_s
         try:
             while time.monotonic() < deadline:
@@ -1191,27 +1203,39 @@ class DBusNetworkManagerBackend:
                 if failed is not None:
                     return failed
 
-                try:
-                    props = await self._dbus.get_all_properties(
-                        NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE
-                    )
-                    state = int(props.get("State", 0))
-                    if state == NM_DEVICE_STATE_ACTIVATED:
-                        active_uuid = await self._active_wifi_uuid()
-                        ip4_path = str(props.get("Ip4Config", "/"))
-                        ipv4 = await self._read_ipv4(ip4_path)
-                        if active_uuid == network_id and ipv4 is not None:
-                            return TrialResult(connected=True, reason=None)
-                    if state == NM_DEVICE_STATE_FAILED:
-                        state_reason = props.get("StateReason", (state, 0))
-                        reason_code = (
-                            int(state_reason[1])
-                            if isinstance(state_reason, Sequence) and len(state_reason) >= 2
-                            else 0
+                if wifi_dev is None:
+                    try:
+                        wifi_dev = await self._find_wifi_device()
+                    except Exception:
+                        log.debug("network_helper.trial_poll_device_lookup_failed", exc_info=True)
+                    else:
+                        if wifi_dev is None:
+                            return TrialResult(connected=False, reason="not_in_reach")
+                        if self._state_unsub is None:
+                            await self._attach_state_listener(wifi_dev)
+
+                if wifi_dev is not None:
+                    try:
+                        props = await self._dbus.get_all_properties(
+                            NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE
                         )
-                        return self._trial_failure_from_reason(reason_code)
-                except Exception:
-                    log.debug("network_helper.trial_poll_read_failed", exc_info=True)
+                        state = int(props.get("State", 0))
+                        if state == NM_DEVICE_STATE_ACTIVATED:
+                            active_uuid = await self._active_wifi_uuid()
+                            ip4_path = str(props.get("Ip4Config", "/"))
+                            ipv4 = await self._read_ipv4(ip4_path)
+                            if active_uuid == network_id and ipv4 is not None:
+                                return TrialResult(connected=True, reason=None)
+                        if state == NM_DEVICE_STATE_FAILED:
+                            state_reason = props.get("StateReason", (state, 0))
+                            reason_code = (
+                                int(state_reason[1])
+                                if isinstance(state_reason, Sequence) and len(state_reason) >= 2
+                                else 0
+                            )
+                            return self._trial_failure_from_reason(reason_code)
+                    except Exception:
+                        log.debug("network_helper.trial_poll_read_failed", exc_info=True)
 
                 failed_after = self._pop_failed_signal()
                 if failed_after is not None:

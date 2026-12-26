@@ -94,9 +94,26 @@ def _field_errors_from_validation(error: ValidationError) -> list[network.Helper
     return fields
 
 
+_MAX_EXACT_INT_DIGITS: Final = 18
+
+
 def _reject_json_constant(token: str) -> Any:
     """Reject non-standard JSON constants (``NaN``, ``Infinity``, ``-Infinity``)."""
     raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
+def _parse_json_int(token: str) -> int:
+    """Parse a JSON integer without tripping Python's 4300-digit string limit.
+
+    Any integer exceeding 18 digits is guaranteed outside every wire integer
+    constraint (``v == 1``, ``priority in [-999, 999]``) and is clamped to a
+    signed sentinel of the same sign so validation reports ``unsupported_version``
+    or ``out_of_range`` consistently with non-Python implementations.
+    """
+    digits = token.lstrip("-")
+    if len(digits) > _MAX_EXACT_INT_DIGITS:
+        return -(10**18) if token.startswith("-") else 10**18
+    return int(token)
 
 
 def _parse_envelope_header(line: bytes) -> tuple[uuid.UUID | None, dict[str, Any] | None]:
@@ -105,7 +122,11 @@ def _parse_envelope_header(line: bytes) -> tuple[uuid.UUID | None, dict[str, Any
         return None, None
     try:
         text = line.decode("utf-8")
-        decoded: Any = json.loads(text, parse_constant=_reject_json_constant)
+        decoded: Any = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_int=_parse_json_int,
+        )
     except ValueError, UnicodeDecodeError:
         return None, None
     if not isinstance(decoded, dict):
@@ -185,7 +206,7 @@ async def handle_raw_request(
         )
 
     try:
-        request = network.decode_request(line)
+        request = network.decode_request_object(raw)
     except ValidationError as error:
         return (
             _error_response(
