@@ -406,6 +406,8 @@ class StationStatusRow:
     duplicate_alert_active: bool
     needs_attention: bool
     action: str | None
+    silent: bool = False
+    silent_since: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to stable JSON keys with UTC RFC 3339 timestamps."""
@@ -426,6 +428,8 @@ class StationStatusRow:
             "version": self.version,
             "slot": self.slot,
             "slot_accepted": self.slot_accepted,
+            "silent": self.silent,
+            "silent_since": self.silent_since,
             "duplicate_alert_active": self.duplicate_alert_active,
             "needs_attention": self.needs_attention,
             "action": self.action,
@@ -485,13 +489,28 @@ def _build_station_status_row(
             if isinstance(server_doc.get("last_report_at"), str)
             else None
         )
-        recording, rec_count, exp_count = _extract_recording_info(
-            server_doc, min_expected=min_expected_mics
+        server_state = _clean_server_str(server_doc.get("state"), redactor=redactor)
+        raw_silent_since = format_utc_rfc3339(
+            server_doc.get("silent_since")
+            if isinstance(server_doc.get("silent_since"), str)
+            else None
         )
+        is_silent = (lifecycle == "reporting") and (
+            server_state == "silent" or raw_silent_since is not None
+        )
+        silent_since = raw_silent_since if is_silent else None
+        if is_silent:
+            recording, rec_count, exp_count = None, None, None
+        else:
+            recording, rec_count, exp_count = _extract_recording_info(
+                server_doc, min_expected=min_expected_mics
+            )
         version, slot, slot_accepted = _extract_version_and_slot(server_doc, redactor=redactor)
     else:
         lifecycle = None
         last_seen_at = None
+        is_silent = False
+        silent_since = None
         recording, rec_count, exp_count = None, None, None
         version, slot, slot_accepted = None, None, None
 
@@ -610,6 +629,14 @@ def _build_station_status_row(
                     f"'provision.py status {batch_arg}'"
                 )
 
+        # Silent reporting station (Review 3 L3: follow server state/silent_since only).
+        if not summary.is_retired and is_silent:
+            since_label = silent_since or last_seen_at or "unknown"
+            action_parts.append(
+                f"station is silent (last seen {since_label}): check power, network, and "
+                f"microphone, then re-check with 'provision.py status {batch_arg}'"
+            )
+
         # Seen but not recording (R2).
         if not summary.is_retired and last_seen_at is not None and recording is False:
             count_note = (
@@ -675,7 +702,32 @@ def _build_station_status_row(
         duplicate_alert_active=duplicate_active,
         needs_attention=needs_attention,
         action=action_line,
+        silent=is_silent,
+        silent_since=silent_since,
     )
+
+
+def _has_unclaimed_started(
+    events: Sequence[ledger.LedgerEvent], claims: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    """Return True if any station has a non-refused ``started`` tail without a live claim (L2)."""
+    by_name: dict[str, list[ledger.LedgerEvent]] = {}
+    for ev in events:
+        by_name.setdefault(ev.name, []).append(ev)
+    for name, st_events in by_name.items():
+        claim_rec = claims.get(name, {})
+        if ledger.is_live_claim_entry(claim_rec, exclude_self=False):
+            continue
+        completed_indices = [
+            i for i, ev in enumerate(st_events) if ev.event in _COMPLETED_EVENT_KINDS
+        ]
+        tail = st_events if not completed_indices else st_events[completed_indices[-1] + 1 :]
+        if any(
+            ev.event == "started" and not ledger.is_started_event_refused(ev, claim_rec)
+            for ev in tail
+        ):
+            return True
+    return False
 
 
 def inspect_batch_status(
@@ -697,15 +749,20 @@ def inspect_batch_status(
         formatted = "; ".join(active_redactor.redact(i.format_line(batch_path)) for i in issues)
         raise LifecycleError(f"invalid batch file: {formatted}")
 
-    # R4: lock-free read-only ledger & claims inspection, tolerating a half-written tail.
+    # R4 & Review 3 L2: read claims BEFORE the ledger, and re-read once if any station shows
+    # a non-refused `started` tail without a live claim (avoids false `interrupted_write` when
+    # a concurrent writer finishes or starts between the two lock-free reads).
     lp = ledger.ledger_path_for_batch(batch_path)
+    claims = ledger.read_claims_readonly(lp)
     events, tail_warning = ledger.read_ledger_lenient_tail(lp)
+    if _has_unclaimed_started(events, claims):
+        claims = ledger.read_claims_readonly(lp)
+        events, tail_warning = ledger.read_ledger_lenient_tail(lp)
     for ev in events:
         if ev.batch_id != spec.batch_id:
             raise ledger.LedgerError(
                 f"ledger {lp.name} belongs to batch {ev.batch_id!r}, not {spec.batch_id!r}"
             )
-    claims = ledger.read_claims_readonly(lp)
 
     events_by_name: dict[str, list[ledger.LedgerEvent]] = {}
     ledger_order: list[str] = []
@@ -880,7 +937,9 @@ def _format_status_cells(row: StationStatusRow, *, server_queried: bool) -> tupl
     else:
         lifecycle_cell = row.lifecycle or "-"
         last_seen_cell = row.last_seen_at if row.last_seen_at is not None else "never"
-        if row.recording is True:
+        if row.silent:
+            records_cell = "unknown"
+        elif row.recording is True:
             if row.recording_count is not None and row.expected_count is not None:
                 records_cell = f"yes ({row.recording_count}/{row.expected_count})"
             else:
@@ -1085,7 +1144,17 @@ def _classify_station_for_deliver(
         count_note = (
             f" ({rec_count}/{exp_count})" if rec_count is not None and exp_count is not None else ""
         )
-        return "stay", f"did not record in its last report{count_note}", server_lifecycle
+        unseen_note = (
+            " (--unseen only applies to stations that have never reported)"
+            if single_station_mode and unseen
+            else ""
+        )
+        return (
+            "stay",
+            f"did not record in its last report{count_note}{unseen_note}: "
+            "attach the microphone and wait for the next report",
+            server_lifecycle,
+        )
 
     return "deliver", None, server_lifecycle
 

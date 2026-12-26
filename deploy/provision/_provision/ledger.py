@@ -1165,24 +1165,34 @@ def reserve_station_for_write(
         return None
 
 
+def _release_active_claim_unlocked(
+    ledger_path: Path, station_name: str, *, owner_pid: int | None = None
+) -> None:
+    """Release an active claim while preserving ``refused_started_*`` marks (L3, Review 3 L6)."""
+    claims = _read_active_claims_unlocked(ledger_path)
+    entry = claims.get(station_name)
+    if entry is None:
+        return
+    if owner_pid is not None and entry.get("pid") != owner_pid:
+        return
+    refused_aids = list(entry.get("refused_started_attempt_ids", ()))
+    refused_ts = list(entry.get("refused_started_timestamps", ()))
+    if refused_aids or refused_ts:
+        preserved: dict[str, Any] = {"pid": None}
+        if refused_aids:
+            preserved["refused_started_attempt_ids"] = refused_aids
+        if refused_ts:
+            preserved["refused_started_timestamps"] = refused_ts
+        claims[station_name] = preserved
+    else:
+        del claims[station_name]
+    _write_active_claims_unlocked(ledger_path, claims)
+
+
 def release_station_reservation(ledger_path: Path, station_name: str) -> None:
     """Release an active claim in ``.claims.json`` while preserving refused-attempt marks (L3)."""
     with _exclusive_ledger_lock(ledger_path):
-        claims = _read_active_claims_unlocked(ledger_path)
-        entry = claims.get(station_name)
-        if entry is not None and entry.get("pid") == os.getpid():
-            refused_aids = list(entry.get("refused_started_attempt_ids", ()))
-            refused_ts = list(entry.get("refused_started_timestamps", ()))
-            if refused_aids or refused_ts:
-                preserved: dict[str, Any] = {"pid": None}
-                if refused_aids:
-                    preserved["refused_started_attempt_ids"] = refused_aids
-                if refused_ts:
-                    preserved["refused_started_timestamps"] = refused_ts
-                claims[station_name] = preserved
-            else:
-                del claims[station_name]
-            _write_active_claims_unlocked(ledger_path, claims)
+        _release_active_claim_unlocked(ledger_path, station_name, owner_pid=os.getpid())
 
 
 def mark_started_refused(
@@ -1841,7 +1851,7 @@ def record_delivered(
             raise LedgerError(f"station {name!r} is retired and cannot be marked delivered")
         for ev in station_events:
             if ev.event == "delivered":
-                _clear_active_claim_unlocked(ledger_path, name)
+                _release_active_claim_unlocked(ledger_path, name)
                 return ev, False
         event = LedgerEvent(
             event="delivered",
@@ -1859,7 +1869,7 @@ def record_delivered(
             timestamp=timestamp or utc_now_iso(),
         )
         _append_event_unlocked(ledger_path, event, redactor=redactor)
-        _clear_active_claim_unlocked(ledger_path, name)
+        _release_active_claim_unlocked(ledger_path, name)
         return event, True
 
 

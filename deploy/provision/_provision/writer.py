@@ -362,12 +362,15 @@ def run_sudo_writer_child(
         progress_fn=progress_fn,
         runner=runner,
     )
-    return WriteResult(
-        gpt_guid=str(doc["gpt_guid"]),
-        total_bytes=int(doc["total_bytes"]),
-        total_seconds=float(doc["total_seconds"]),
-        steps=(),
-    )
+    try:
+        return WriteResult(
+            gpt_guid=str(doc["gpt_guid"]),
+            total_bytes=int(doc["total_bytes"]),
+            total_seconds=float(doc["total_seconds"]),
+            steps=(),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WriteError(f"privileged writer child returned malformed result JSON: {exc}") from exc
 
 
 def run_sudo_enrol_child(
@@ -386,12 +389,15 @@ def run_sudo_enrol_child(
         progress_fn=progress_fn,
         runner=runner,
     )
-    return EnrolResult(
-        gpt_guid=str(doc["gpt_guid"]),
-        data_offset_bytes=int(doc["data_offset_bytes"]),
-        silvasonic_gid=int(doc["silvasonic_gid"]),
-        total_seconds=float(doc["total_seconds"]),
-    )
+    try:
+        return EnrolResult(
+            gpt_guid=str(doc["gpt_guid"]),
+            data_offset_bytes=int(doc["data_offset_bytes"]),
+            silvasonic_gid=int(doc["silvasonic_gid"]),
+            total_seconds=float(doc["total_seconds"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WriteError(f"privileged enrol child returned malformed result JSON: {exc}") from exc
 
 
 def _select_readback_files(manifest: staging.DataManifest) -> tuple[str, ...]:
@@ -1281,7 +1287,9 @@ def _provision_full_medium(
                     ValueError,
                     SecretLeakError,
                 ) as start_exc:
-                    if not saw_write_started:
+                    # Review 3 L7: run_sudo_writer_child already turns child start failures
+                    # into DiskRefusalError(RULE_PRE_WRITE); only translate injected runners.
+                    if child_runner is not None and not saw_write_started:
                         raise disks.DiskRefusalError(
                             disks.RULE_PRE_WRITE,
                             "failed to start privileged writer child before modifying medium: "
@@ -2256,7 +2264,7 @@ def enrol_station(
                     ValueError,
                     SecretLeakError,
                 ) as start_exc:
-                    if not sentinel_path.exists():
+                    if enrol_child_runner is not None and not sentinel_path.exists():
                         _revoke_minted_enrol_token_or_record()
                         raise disks.DiskRefusalError(
                             disks.RULE_PRE_WRITE,

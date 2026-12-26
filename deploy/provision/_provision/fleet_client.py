@@ -215,7 +215,8 @@ def _extract_problem_reason(
         return None, f"HTTP {status}"
     if not isinstance(doc, dict):
         return None, f"HTTP {status}"
-    code = doc.get("code") if isinstance(doc.get("code"), str) else None
+    raw_code = doc.get("code") if isinstance(doc.get("code"), str) else None
+    code = sanitize_terminal_text(redactor.redact(raw_code)) if raw_code is not None else None
     detail = doc.get("detail") if isinstance(doc.get("detail"), str) else None
     title = doc.get("title") if isinstance(doc.get("title"), str) else None
     text = detail or title or f"HTTP {status}"
@@ -283,6 +284,11 @@ class FleetAdminClient:
             code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)
             if status == 409:
                 raise FleetConflictError(status, reason, code=code)
+            if status in {502, 503, 504}:
+                raise FleetUnavailableError(
+                    f"fleet token request failed without a clear answer (HTTP {status}: {reason})",
+                    reason_kind="gateway_error",
+                )
             raise FleetError(f"fleet token request failed with HTTP {status}: {reason}")
         return status, resp_body
 
