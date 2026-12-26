@@ -1952,3 +1952,118 @@ class TestReview4FindingL1AndL2OrphanTokens:
         assert live == [w_res.token_id], f"freshly minted token left live: {live}"
         old_path.unlink(missing_ok=True)
         new_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingL3PostReadbackMessages:
+    """Review 4 L3: once read-back succeeds, Ctrl-C and LedgerError say medium is finished."""
+
+    def test_l3_cli_ctrl_c_after_replace_readback_says_finished_and_what_is_open(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L3 (probe p6): Ctrl-C during post-readback DELETE never says medium may be incomplete."""
+        import provision as cli
+        from _provision import writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, _w = _write_offline_medium(
+            tmp_path,
+            station_names=("Finished CtrlC",),
+            station_name="Finished CtrlC",
+            serial="OLD-P6",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        new_path = _make_sparse_disk(tmp_path / "new_p6.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-P6")
+
+        def _ctrlc_delete(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "DELETE":
+                raise KeyboardInterrupt("Ctrl-C during old token revocation")
+            return base_tr(m, u, h, b, t)
+
+        real_replace = writer.replace_station
+
+        def _patched(*_a: Any, **_k: Any) -> Any:
+            return real_replace(
+                batch,
+                station_name="Finished CtrlC",
+                device=new_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_ctrlc_delete,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(new_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer, "replace_station", _patched)
+            rc = cli.main(["replace", str(batch), "--station", "Finished CtrlC"])
+
+        err = capsys.readouterr().err
+        assert rc == 130
+        assert "incomplete" not in err.lower(), err
+        assert "finished" in err.lower() and "verified" in err.lower(), err
+        assert "enrol" in err.lower() or "revok" in err.lower(), err
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
+
+    def test_l3_replace_ledger_error_after_readback_says_finished_and_ledger_open(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """L3 (probe p7): LedgerError after read-back states medium is finished & verified."""
+        from _provision import ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, _w = _write_offline_medium(
+            tmp_path,
+            station_names=("Finished Ledger",),
+            station_name="Finished Ledger",
+            serial="OLD-P7",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        new_path = _make_sparse_disk(tmp_path / "new_p7.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-P7")
+        msgs: list[str] = []
+
+        def _boom(*_a: Any, **_k: Any) -> Any:
+            raise ledger.LedgerError("No space left on device")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ledger, "record_replaced", _boom)
+            with pytest.raises(ledger.LedgerError) as exc_info:
+                writer.replace_station(
+                    batch,
+                    station_name="Finished Ledger",
+                    device=new_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=base_tr,
+                    facts_reader=lambda: [new_disk],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(new_disk),
+                    progress_fn=msgs.append,
+                    _allow_sparse_file_for_tests=True,
+                )
+
+        combined = "\n".join([*msgs, str(exc_info.value)])
+        assert "finished" in combined.lower() and "verified" in combined.lower(), combined
+        assert "ledger" in combined.lower() and "no space left" in combined.lower(), combined
+        assert "incomplete" not in combined.lower(), combined
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
