@@ -834,6 +834,35 @@ class TestSeededViolations:
             found = central_container_violations(case_root)
             assert any(rel in msg for msg in found), f"{label} missed: {found}"
 
+    def test_a_catches_r3_finding6_path_unit_and_upholds_onfailure_onsuccess(
+        self, tmp_path: Path
+    ) -> None:
+        """Review r3 F6: catches .path units and Upholds=/OnFailure=/OnSuccess= dependencies."""
+        cases = {
+            "path_unit": (
+                "deploy/native/stage2/systemd/silvasonic-extra.path",
+                "[Path]\nPathExists=/run/x\nUnit=silvasonic-atlas.service\n",
+            ),
+            "upholds": (
+                "deploy/native/stage2/systemd/u.service",
+                "[Unit]\nUpholds=silvasonic-atlas.service\n[Service]\nExecStart=/bin/true\n",
+            ),
+            "on_failure": (
+                "deploy/native/stage2/systemd/f.service",
+                "[Unit]\nOnFailure=silvasonic-atlas.service\n[Service]\nExecStart=/bin/true\n",
+            ),
+            "on_success": (
+                "deploy/native/stage2/systemd/s.service",
+                "[Unit]\nOnSuccess=silvasonic-atlas.service\n[Service]\nExecStart=/bin/true\n",
+            ),
+        }
+        for label, (rel, content) in cases.items():
+            case_root = tmp_path / label
+            _make_valid_central_tree(case_root)
+            _write(case_root, rel, content)
+            found = central_container_violations(case_root)
+            assert any(rel in msg for msg in found), f"{label} missed: {found}"
+
     def test_b_catches_l2_underscored_identifiers_container_files_and_engines(
         self, tmp_path: Path
     ) -> None:
