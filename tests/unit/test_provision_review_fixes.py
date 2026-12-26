@@ -729,3 +729,255 @@ class TestEnrolGlueAndRetiredMessageR23:
                 _allow_sparse_file_for_tests=True,
             )
         disk_path.unlink(missing_ok=True)
+
+
+class TestReview1FindingsM1AndL6:
+    """Review 1 findings M1 (repeated SIGINT drain) and L6 (preserve working token on lost POST)."""
+
+    def test_m1_second_ctrl_c_in_fake_popen_keeps_draining_until_late_marker(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from _provision import writer, writer_child
+
+        marker = writer_child.CHILD_WRITE_STARTED_MARKER
+
+        class _TwoInterruptStderr:
+            def __init__(self, lines: list[bytes]) -> None:
+                self._lines = list(lines)
+                self._idx = 0
+                self._interrupts_left = 2
+
+            def __iter__(self) -> Any:
+                return self
+
+            def __next__(self) -> bytes:
+                if self._idx == 1 and self._interrupts_left > 0:
+                    self._interrupts_left -= 1
+                    raise KeyboardInterrupt("repeated SIGINT to parent")
+                if self._idx >= len(self._lines):
+                    raise StopIteration
+                line = self._lines[self._idx]
+                self._idx += 1
+                return line
+
+        class _UnstoppableChildPopen:
+            def __init__(self) -> None:
+                self.stdout = io.BytesIO(b"")
+                self.stderr = _TwoInterruptStderr(
+                    [b"checking...\n", f"{marker}\n".encode(), b"writing slot a...\n"]
+                )
+                self.returncode = 0
+                self._alive = True
+
+            def __enter__(self) -> _UnstoppableChildPopen:
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+            def poll(self) -> int | None:
+                return None if self._alive else self.returncode
+
+            def terminate(self) -> None:
+                raise PermissionError(1, "Operation not permitted")
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                self._alive = False
+                return self.returncode
+
+        dummy_plan = tmp_path / "m1_plan.json"
+        dummy_plan.write_text("{}", encoding="utf-8")
+        msgs: list[str] = []
+        fake = _UnstoppableChildPopen()
+        with monkeypatch.context() as mp:
+            mp.setattr(subprocess, "Popen", lambda *_a, **_k: fake)
+            with pytest.raises(KeyboardInterrupt) as exc_info:
+                writer.run_sudo_writer_child(dummy_plan, progress_fn=msgs.append)
+        assert not isinstance(exc_info.value, writer_child.PreWriteInterruptError), (
+            "second Ctrl-C caused PreWriteInterruptError despite late CHILD_WRITE_STARTED_MARKER"
+        )
+        assert any("waiting" in m.lower() for m in msgs), msgs
+
+    def test_m1_real_process_two_sigints_never_reports_untouched(self, tmp_path: Path) -> None:
+        import os
+        import signal
+        import time
+
+        from _provision import writer_child
+
+        from tests.unit.test_provision_write import PROVISION_DIR
+
+        marker = writer_child.CHILD_WRITE_STARTED_MARKER
+        ready_file = tmp_path / "child_started"
+        release_file = tmp_path / "child_release"
+
+        # Fake `sudo` inside tmp_path (permitted by conftest.py) that ignores SIGINT & SIGTERM,
+        # signals readiness, then emits CHILD_WRITE_STARTED_MARKER only after release.
+        fake_sudo = tmp_path / "sudo"
+        fake_sudo.write_text(
+            f"""#!{sys.executable}
+import signal, sys, time
+from pathlib import Path
+
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sys.stderr.write("starting child...\\n")
+sys.stderr.flush()
+Path({str(ready_file)!r}).write_text("ready", encoding="ascii")
+deadline = time.monotonic() + 15.0
+while time.monotonic() < deadline and not Path({str(release_file)!r}).exists():
+    time.sleep(0.02)
+sys.stderr.write({marker!r} + "\\n")
+sys.stderr.write("writing done\\n")
+sys.stderr.flush()
+sys.stdout.write('{{"gpt_guid": "0", "total_bytes": 0, "total_seconds": 0.0}}')
+sys.stdout.flush()
+""",
+            encoding="utf-8",
+        )
+        fake_sudo.chmod(0o700)
+
+        dummy_plan = tmp_path / "plan.json"
+        dummy_plan.write_text("{}", encoding="utf-8")
+
+        parent_script = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import writer, writer_child
+
+try:
+    writer.run_sudo_writer_child(Path({str(dummy_plan)!r}))
+    print("DONE")
+except writer_child.PreWriteInterruptError:
+    print("UNTOUCHED")
+except KeyboardInterrupt:
+    print("INTERRUPTED")
+"""
+        env = dict(os.environ)
+        env["PATH"] = f"{tmp_path}{os.pathsep}{env.get('PATH', '')}"
+        proc = subprocess.Popen(
+            [sys.executable, "-c", parent_script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not ready_file.exists():
+                time.sleep(0.02)
+            assert ready_file.exists(), "fake sudo child did not start"
+
+            # Deliver TWO real SIGINTs to the parent before releasing the child to emit the marker.
+            os.kill(proc.pid, signal.SIGINT)
+            time.sleep(0.15)
+            os.kill(proc.pid, signal.SIGINT)
+            time.sleep(0.15)
+            release_file.write_text("go", encoding="ascii")
+            out, err = proc.communicate(timeout=15)
+        finally:
+            release_file.write_text("go", encoding="ascii")
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        assert out.strip() == "INTERRUPTED", f"stdout={out!r} stderr={err!r}"
+
+    def test_l6_enrol_lost_token_answer_preserves_working_token_on_mounted_enrolled_card(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        import dataclasses
+
+        from _provision import disks, fleet_client, ledger, writer
+
+        _b, _c, batch, _s, disk_path, d, w = _write_offline_medium(tmp_path)
+        real_tr = _asgi_transport(real_fleet_client)
+
+        # First enrol succeeds -> station has working token T_work on the medium.
+        res1 = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=real_tr,
+            facts_reader=lambda: [d],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(d),
+            _allow_sparse_file_for_tests=True,
+        )
+        working_tid = res1.token_id
+
+        # Simulate an older unrevoked token recorded in the latest `enrolled` ledger line
+        # so the operator is told to re-run `enrol`, AND the desktop has mounted the card.
+        csrf = {"X-Silvasonic-Csrf": "1"}
+        stale_tok = real_fleet_client.post(
+            "/api/v1/station-tokens",
+            json={"name": "Offline One stale", "station_id": w.station_id},
+            headers=csrf,
+        )
+        assert stale_tok.status_code == 201
+        stale_tid = str(stale_tok.json()["id"])
+
+        lp = ledger.ledger_path_for_batch(batch)
+        ledger.record_enrolled(
+            lp,
+            batch_id=w.batch_id,
+            station_id=w.station_id,
+            name="Offline One",
+            host=w.host,
+            bundle_release=w.bundle_release,
+            bundle_sha256="a" * 64,
+            medium=ledger.MediumRecord(
+                model=d.model, size_bytes=d.size_bytes, serial=d.serial, gpt_guid=w.gpt_guid
+            ),
+            token_id=working_tid,
+            token_prefix=res1.token_prefix,
+            unrevoked_token_ids=(stale_tid,),
+        )
+
+        ch = disks.DiskChild(
+            path=f"{disk_path}6",
+            name="sdx6",
+            node_type="part",
+            fstype="ext4",
+            label="data",
+            partlabel="data",
+            size_bytes=1,
+            is_swap=False,
+            mountpoints=("/run/media/op/data",),
+        )
+        mounted_d = dataclasses.replace(d, children=(ch,))
+
+        def _lose_post(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            r = real_tr(m, u, h, b, t)
+            if m == "POST" and u.endswith("/station-tokens"):
+                raise fleet_client.FleetUnavailableError("connection reset after POST")
+            return r
+
+        with pytest.raises(fleet_client.FleetUnavailableError):
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_lose_post,
+                facts_reader=lambda: [mounted_d],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(mounted_d),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # The newly minted stray token was revoked, while the working token stays live!
+        live_ids = {
+            t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        }
+        assert working_tid in live_ids, f"working token on medium was revoked! live={live_ids}"
+        assert len(live_ids) == 2  # working_tid + stale_tid (new stray revoked)
+        disk_path.unlink(missing_ok=True)
