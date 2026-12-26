@@ -48,6 +48,7 @@ from _provision.writer_child import (
     EnrolPlan,
     EnrolResult,
     PlanManifestEntry,
+    PostWriteInterruptError,
     PreWriteInterruptError,
     WritePlan,
     WriteResult,
@@ -1223,9 +1224,9 @@ def _provision_full_medium(
                                 final_unrevoked.extend(
                                     tid for tid in older_token_ids_to_revoke if tid != token_id
                                 )
-                        except BaseException:
-                            # L1: replacement medium is already written & read back with
-                            # token_id; do NOT revoke token_id. Best-effort record `replaced`
+                        except BaseException as rev_exc:
+                            # L1 & Review 4 L3: replacement medium is already finished and verified
+                            # with token_id; do NOT revoke token_id. Best-effort record `replaced`
                             # with the still-unrevoked older token IDs so `enrol` can finish
                             # revoking them without leaving an orphan token or stale state.
                             if not listed_fresh:
@@ -1242,6 +1243,7 @@ def _provision_full_medium(
                                     )
                                 )
                             )
+                            recorded_ok = False
                             with contextlib.suppress(ledger.LedgerError):
                                 ledger.record_replaced(
                                     ledger_path,
@@ -1262,6 +1264,34 @@ def _provision_full_medium(
                                     ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
                                     redactor=redactor,
                                 )
+                                recorded_ok = True
+                            if isinstance(rev_exc, KeyboardInterrupt):
+                                open_parts: list[str] = []
+                                if remaining_unrevoked:
+                                    open_parts.append(
+                                        "older token(s) still unrevoked: "
+                                        + ", ".join(remaining_unrevoked)
+                                    )
+                                elif not listed_fresh:
+                                    open_parts.append("older server tokens could not be listed")
+                                if not recorded_ok:
+                                    open_parts.append("ledger 'replaced' entry was not written")
+                                open_summary = (
+                                    "; ".join(open_parts)
+                                    if open_parts
+                                    else "older token revocation was interrupted"
+                                )
+                                msg = (
+                                    f"Interrupted after replacement medium for station "
+                                    f"{station_spec.name!r} ({staged.station_id}) was finished "
+                                    f"and verified (new token {token_id} is valid on the medium). "
+                                    f"Still open: {open_summary}. Run "
+                                    f"'provision.py enrol {batch_path} "
+                                    f"--station {station_spec.name!r}' to revoke any remaining "
+                                    "older tokens."
+                                )
+                                emit(msg)
+                                raise PostWriteInterruptError(msg) from rev_exc
                             raise
 
                     known_hosts_remove = f"ssh-keygen -R {station_spec.host}"
@@ -1270,25 +1300,50 @@ def _provision_full_medium(
                         for algo, _ in staging.SSH_HOST_KEY_ALGORITHMS
                         if algo in staged.ssh_host_public_keys
                     )
-                    ledger.record_replaced(
-                        ledger_path,
-                        batch_id=spec.batch_id,
-                        station_id=staged.station_id,
-                        name=station_spec.name,
-                        host=station_spec.host,
-                        bundle_release=prepared.bundle_manifest.release,
-                        bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-                        medium=medium_done,
-                        previous_medium=reservation.previous_medium,
-                        token_id=token_id,
-                        token_prefix=token_prefix,
-                        token_status=token_status,
-                        token_may_exist_on_server=token_may_exist_on_server,
-                        token_pending_reason=token_pending_reason,
-                        unrevoked_token_ids=final_unrevoked,
-                        ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
-                        redactor=redactor,
-                    )
+                    try:
+                        ledger.record_replaced(
+                            ledger_path,
+                            batch_id=spec.batch_id,
+                            station_id=staged.station_id,
+                            name=station_spec.name,
+                            host=station_spec.host,
+                            bundle_release=prepared.bundle_manifest.release,
+                            bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                            medium=medium_done,
+                            previous_medium=reservation.previous_medium,
+                            token_id=token_id,
+                            token_prefix=token_prefix,
+                            token_status=token_status,
+                            token_may_exist_on_server=token_may_exist_on_server,
+                            token_pending_reason=token_pending_reason,
+                            unrevoked_token_ids=final_unrevoked,
+                            ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                            redactor=redactor,
+                        )
+                    except ledger.LedgerError as exc:
+                        open_extra = (
+                            f"; older token(s) still unrevoked: {', '.join(final_unrevoked)}"
+                            if final_unrevoked
+                            else ""
+                        )
+                        msg = (
+                            f"Replacement medium for station {station_spec.name!r} "
+                            f"({staged.station_id}) is finished and verified (new token "
+                            f"{token_id or 'pending'} kept valid), but appending 'replaced' to "
+                            f"ledger {ledger_path.name} failed ({redactor.redact(str(exc))})"
+                            f"{open_extra}. Still open: ledger update."
+                        )
+                        emit(msg)
+                        raise ledger.LedgerError(msg) from exc
+                    except KeyboardInterrupt as exc:
+                        msg = (
+                            f"Interrupted after replacement medium for station "
+                            f"{station_spec.name!r} ({staged.station_id}) was finished and "
+                            f"verified (new token {token_id or 'pending'} kept valid). Still "
+                            f"open: appending 'replaced' to ledger {ledger_path.name}."
+                        )
+                        emit(msg)
+                        raise PostWriteInterruptError(msg) from exc
                     if token_may_exist_on_server and token_status == "pending":
                         emit(
                             f"Notice: station {station_spec.name!r} ({staged.station_id}) "
@@ -1323,23 +1378,41 @@ def _provision_full_medium(
                     )
 
                 # Step 7 (ledger): durably append `written` and clear active claim.
-                ledger.record_write_completed(
-                    ledger_path,
-                    batch_id=spec.batch_id,
-                    station_id=staged.station_id,
-                    name=station_spec.name,
-                    host=station_spec.host,
-                    bundle_release=prepared.bundle_manifest.release,
-                    bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-                    medium=medium_done,
-                    token_id=token_id,
-                    token_prefix=token_prefix,
-                    token_status=token_status,
-                    token_may_exist_on_server=token_may_exist_on_server,
-                    token_pending_reason=token_pending_reason,
-                    ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
-                    redactor=redactor,
-                )
+                try:
+                    ledger.record_write_completed(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        station_id=staged.station_id,
+                        name=station_spec.name,
+                        host=station_spec.host,
+                        bundle_release=prepared.bundle_manifest.release,
+                        bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                        medium=medium_done,
+                        token_id=token_id,
+                        token_prefix=token_prefix,
+                        token_status=token_status,
+                        token_may_exist_on_server=token_may_exist_on_server,
+                        token_pending_reason=token_pending_reason,
+                        ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                        redactor=redactor,
+                    )
+                except ledger.LedgerError as exc:
+                    msg = (
+                        f"Medium for station {station_spec.name!r} ({staged.station_id}) is "
+                        f"finished and verified, but appending 'written' to ledger "
+                        f"{ledger_path.name} failed ({redactor.redact(str(exc))}). "
+                        "Still open: ledger update."
+                    )
+                    emit(msg)
+                    raise ledger.LedgerError(msg) from exc
+                except KeyboardInterrupt as exc:
+                    msg = (
+                        f"Interrupted after medium for station {station_spec.name!r} "
+                        f"({staged.station_id}) was finished and verified. Still open: "
+                        f"appending 'written' to ledger {ledger_path.name}."
+                    )
+                    emit(msg)
+                    raise PostWriteInterruptError(msg) from exc
                 if token_may_exist_on_server:
                     emit(
                         f"Notice: station {station_spec.name!r} ({staged.station_id}) is written "
@@ -1952,54 +2025,75 @@ def enrol_station(
             )
         )
         try:
-            fresh_ids = client.list_tokens_for_station(reservation.station_id)
-            to_revoke_after = list(dict.fromkeys((*to_revoke_after, *fresh_ids)))
-        except fleet_client.FleetError as exc:
-            token_may_exist_after = True
-            emit(
-                f"Warning: could not list older fleet tokens for station "
-                f"{station_spec.name!r} ({reservation.station_id}) after enrol read-back "
-                f"({redactor.redact(str(exc))}); the next 'enrol' or 'replace' will revoke "
-                "any remaining older tokens."
-            )
-        for old_tid in to_revoke_after:
-            if old_tid == minted.token_id:
-                continue
             try:
-                client.revoke_token(old_tid)
+                fresh_ids = client.list_tokens_for_station(reservation.station_id)
+                to_revoke_after = list(dict.fromkeys((*to_revoke_after, *fresh_ids)))
             except fleet_client.FleetError as exc:
-                final_unrevoked.append(old_tid)
+                token_may_exist_after = True
                 emit(
-                    f"Warning: failed to revoke older fleet token {old_tid} for station "
-                    f"{station_spec.name!r} ({reservation.station_id}) "
-                    f"({redactor.redact(str(exc))}); it remains recorded in the ledger and "
-                    "the next 'enrol' or 'replace' will revoke it."
+                    f"Warning: could not list older fleet tokens for station "
+                    f"{station_spec.name!r} ({reservation.station_id}) after enrol read-back "
+                    f"({redactor.redact(str(exc))}); the next 'enrol' or 'replace' will revoke "
+                    "any remaining older tokens."
                 )
+            for old_tid in to_revoke_after:
+                if old_tid == minted.token_id:
+                    continue
+                try:
+                    client.revoke_token(old_tid)
+                except fleet_client.FleetError as exc:
+                    final_unrevoked.append(old_tid)
+                    emit(
+                        f"Warning: failed to revoke older fleet token {old_tid} for station "
+                        f"{station_spec.name!r} ({reservation.station_id}) "
+                        f"({redactor.redact(str(exc))}); it remains recorded in the ledger and "
+                        "the next 'enrol' or 'replace' will revoke it."
+                    )
 
-        # 8. Append `enrolled` to ledger ONLY after read-back succeeded (R11).
-        medium_done = ledger.MediumRecord(
-            model=disk.model or None,
-            size_bytes=disk.size_bytes,
-            serial=disk.serial or None,
-            gpt_guid=enrol_res.gpt_guid,
-        )
-        ledger.record_enrolled(
-            ledger_path,
-            batch_id=spec.batch_id,
-            station_id=reservation.station_id,
-            name=station_spec.name,
-            host=station_spec.host,
-            bundle_release=reservation.prior_bundle_release,
-            bundle_sha256=reservation.prior_bundle_sha256,
-            medium=medium_done,
-            token_id=minted.token_id,
-            token_prefix=minted.token_prefix,
-            ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
-            unrevoked_token_ids=final_unrevoked,
-            token_may_exist_on_server=token_may_exist_after,
-            redactor=redactor,
-        )
-        enrolled_recorded = True
+            # 8. Append `enrolled` to ledger ONLY after read-back succeeded (R11).
+            medium_done = ledger.MediumRecord(
+                model=disk.model or None,
+                size_bytes=disk.size_bytes,
+                serial=disk.serial or None,
+                gpt_guid=enrol_res.gpt_guid,
+            )
+            ledger.record_enrolled(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=reservation.prior_bundle_release,
+                bundle_sha256=reservation.prior_bundle_sha256,
+                medium=medium_done,
+                token_id=minted.token_id,
+                token_prefix=minted.token_prefix,
+                ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+                unrevoked_token_ids=final_unrevoked,
+                token_may_exist_on_server=token_may_exist_after,
+                redactor=redactor,
+            )
+            enrolled_recorded = True
+        except ledger.LedgerError as exc:
+            msg = (
+                f"Enrolled medium for station {station_spec.name!r} ({reservation.station_id}) "
+                f"is finished and verified (new token {minted.token_id} installed), but "
+                f"appending 'enrolled' to ledger {ledger_path.name} failed "
+                f"({redactor.redact(str(exc))}). Still open: ledger update — re-run "
+                f"'provision.py enrol {batch_path} --station {station_spec.name!r}'."
+            )
+            emit(msg)
+            raise ledger.LedgerError(msg) from exc
+        except KeyboardInterrupt as exc:
+            msg = (
+                f"Interrupted after enrolled medium for station {station_spec.name!r} "
+                f"({reservation.station_id}) was finished and verified (new token "
+                f"{minted.token_id} installed). Still open: older token revocation or ledger "
+                f"'enrolled' update — re-run 'provision.py enrol {batch_path} "
+                f"--station {station_spec.name!r}'."
+            )
+            emit(msg)
+            raise PostWriteInterruptError(msg) from exc
 
         return EnrolledMediumResult(
             batch_id=spec.batch_id,

@@ -100,6 +100,10 @@ class PreWriteInterruptError(KeyboardInterrupt):
     """Raised on Ctrl-C before the first byte of the medium has been modified (R1, F4)."""
 
 
+class PostWriteInterruptError(KeyboardInterrupt):
+    """Raised on Ctrl-C AFTER the medium is finished and verified by read-back (Review 4 L3)."""
+
+
 @dataclass(frozen=True)
 class PlanManifestEntry:
     """Serialized numeric ownership and mode entry for one ``data/`` path."""
