@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections.abc import Generator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from types import FrameType, ModuleType
 from typing import Any, Literal
@@ -143,6 +143,16 @@ class StagedStation:
     machine_id: str
     ssh_host_key_fingerprints: Mapping[str, str]
     manifest: DataManifest
+    ssh_host_public_keys: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StagedFleetCredentials:
+    """Active in-memory ``0700`` staged ``fleet.env`` and ``fleet-token`` for ``enrol`` (R8)."""
+
+    root_dir: Path
+    fleet_env_path: Path
+    fleet_token_path: Path
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
@@ -1062,6 +1072,64 @@ def stage_station(
             machine_id=machine_id,
             ssh_host_key_fingerprints=fingerprints,
             manifest=DataManifest(entries=ordered_entries),
+        )
+    finally:
+        _unregister_and_remove_dir(staging_root)
+
+
+@contextlib.contextmanager
+def stage_fleet_credentials(
+    *,
+    fleet_url: str,
+    fleet_token: str,
+    silvasonic_gid: int,
+    staging_base: Path = DEFAULT_STAGING_BASE,
+    redactor: SecretRedactor | None = None,
+) -> Generator[StagedFleetCredentials]:
+    """Stage ``identity/fleet.env`` and ``identity/credentials/fleet-token`` in ``0700`` RAM."""
+    active_redactor = redactor if redactor is not None else SecretRedactor()
+    active_redactor.register(fleet_token)
+
+    if not staging_base.is_dir():
+        raise StagingError(f"staging base directory does not exist: {staging_base}")
+    if not is_in_memory_path(staging_base):
+        raise StagingError(
+            f"refusing to stage secrets on non-in-memory path {staging_base} "
+            "(expected tmpfs/ramfs such as /dev/shm)"
+        )
+
+    sweep_stale_staging_dirs(staging_base)
+    staging_root = Path(
+        tempfile.mkdtemp(prefix=f"silvasonic-provision-{os.getpid()}-", dir=str(staging_base))
+    )
+    _register_active_dir(staging_root)
+    try:
+        os.chmod(staging_root, 0o700)
+        data_dir = staging_root / "data"
+        identity_dir = data_dir / "identity"
+        creds_dir = identity_dir / "credentials"
+        os.mkdir(data_dir, 0o700)
+        os.chmod(data_dir, 0o700)
+        os.mkdir(identity_dir, 0o700)
+        os.mkdir(creds_dir, 0o700)
+
+        install_mod = load_abp4_install_module()
+        verify_staged_identity_dir(staging_root, data_dir, identity_dir)
+        install_mod.set_fleet(
+            identity_dir,
+            url=fleet_url,
+            token=fleet_token,
+            report_interval_s=None,
+            allow_http=False,
+            disable=False,
+            station_gid=silvasonic_gid,
+            dry_run=False,
+            allow_unprivileged=True,
+        )
+        yield StagedFleetCredentials(
+            root_dir=staging_root,
+            fleet_env_path=identity_dir / "fleet.env",
+            fleet_token_path=creds_dir / "fleet-token",
         )
     finally:
         _unregister_and_remove_dir(staging_root)

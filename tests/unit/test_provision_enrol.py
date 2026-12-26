@@ -142,16 +142,35 @@ def _write_offline_medium(
 
 
 def _hash_range(path: Path, offset: int, size: int) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        fh.seek(offset)
-        rem = size
-        while rem > 0:
-            chunk = fh.read(min(4 * 1024 * 1024, rem))
-            if not chunk:
+    """Exact byte-for-byte digest of ``[offset, offset + size)`` using SEEK_DATA/SEEK_HOLE."""
+    import errno
+
+    end = offset + size
+    h = hashlib.sha256(f"range={offset}:{end};".encode("ascii"))
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        pos = offset
+        while pos < end:
+            try:
+                data_start = os.lseek(fd, pos, os.SEEK_DATA)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    break
+                raise
+            if data_start >= end:
                 break
-            h.update(chunk)
-            rem -= len(chunk)
+            data_end = min(end, os.lseek(fd, data_start, os.SEEK_HOLE))
+            h.update(f"extent={data_start}:{data_end};".encode("ascii"))
+            cur = data_start
+            while cur < data_end:
+                chunk = os.pread(fd, min(4 * 1024 * 1024, data_end - cur), cur)
+                if not chunk:
+                    break
+                h.update(chunk)
+                cur += len(chunk)
+            pos = data_end
+    finally:
+        os.close(fd)
     return h.hexdigest()
 
 
@@ -670,18 +689,18 @@ class TestEnrolExecutionAndInvarianceR8:
             return "y"
 
         def _child_with_other_facts(plan_path: Path, **_k: Any) -> Any:
+            from dataclasses import replace
+
             from _provision import writer_child
 
             plan = writer_child.load_enrol_plan(plan_path)
             # Point plan at other_path directly to simulate child reading another station's card.
-            altered = writer_child.EnrolPlan(
-                **{
-                    **plan.__dict__,
-                    "device_path": str(other_path),
-                    "expected_real_path": str(other_path.resolve()),
-                    "expected_st_rdev": disk_other.st_rdev,
-                    "expected_st_ino": disk_other.st_ino,
-                }
+            altered = replace(
+                plan,
+                device_path=str(other_path),
+                expected_real_path=str(other_path.resolve()),
+                expected_st_rdev=disk_other.st_rdev,
+                expected_st_ino=disk_other.st_ino,
             )
             return writer_child.execute_enrol_plan(
                 altered,

@@ -75,11 +75,13 @@ _ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
         "bundle_release",
         "bundle_sha256",
         "medium",
+        "previous_medium",
         "token_id",
         "token_prefix",
         "token_status",
         "token_may_exist_on_server",
         "token_pending_reason",
+        "unrevoked_token_ids",
         "ssh_host_key_fingerprints",
         "timestamp",
         "attempt_id",
@@ -160,11 +162,13 @@ class LedgerEvent:
     bundle_release: str | None = None
     bundle_sha256: str | None = None
     medium: MediumRecord | None = None
+    previous_medium: MediumRecord | None = None
     token_id: str | None = None
     token_prefix: str | None = None
     token_status: str | None = None
     token_may_exist_on_server: bool = False
     token_pending_reason: str | None = None
+    unrevoked_token_ids: tuple[str, ...] = ()
     ssh_host_key_fingerprints: Mapping[str, str] | None = None
     timestamp: str = ""
     attempt_id: str | None = None
@@ -192,12 +196,16 @@ class LedgerEvent:
             ),
             "timestamp": self.timestamp or utc_now_iso(),
         }
+        if self.previous_medium is not None:
+            out["previous_medium"] = self.previous_medium.to_dict()
         if self.attempt_id is not None:
             out["attempt_id"] = self.attempt_id
         if self.token_may_exist_on_server:
             out["token_may_exist_on_server"] = True
         if self.token_pending_reason is not None:
             out["token_pending_reason"] = self.token_pending_reason
+        if self.unrevoked_token_ids:
+            out["unrevoked_token_ids"] = list(self.unrevoked_token_ids)
         return out
 
     @classmethod
@@ -239,6 +247,24 @@ class LedgerEvent:
                 raise ValueError("medium must be an object or null")
             medium = MediumRecord.from_dict(raw_medium)
 
+        raw_prev_medium = data.get("previous_medium")
+        previous_medium: MediumRecord | None = None
+        if raw_prev_medium is not None:
+            if not isinstance(raw_prev_medium, Mapping):
+                raise ValueError("previous_medium must be an object or null")
+            previous_medium = MediumRecord.from_dict(raw_prev_medium)
+
+        raw_unrevoked = data.get("unrevoked_token_ids")
+        unrevoked_token_ids: tuple[str, ...] = ()
+        if raw_unrevoked is not None:
+            if not isinstance(raw_unrevoked, list) or not all(
+                isinstance(tid, str) and bool(tid) for tid in raw_unrevoked
+            ):
+                raise ValueError("unrevoked_token_ids must be a list of UUID strings or null")
+            for tid in raw_unrevoked:
+                uuid.UUID(tid)
+            unrevoked_token_ids = tuple(raw_unrevoked)
+
         raw_fps = data.get("ssh_host_key_fingerprints")
         fps: dict[str, str] | None = None
         if raw_fps is not None:
@@ -279,6 +305,7 @@ class LedgerEvent:
                 data.get("bundle_sha256") if isinstance(data.get("bundle_sha256"), str) else None
             ),
             medium=medium,
+            previous_medium=previous_medium,
             token_id=data.get("token_id") if isinstance(data.get("token_id"), str) else None,
             token_prefix=(
                 data.get("token_prefix") if isinstance(data.get("token_prefix"), str) else None
@@ -288,6 +315,7 @@ class LedgerEvent:
             ),
             token_may_exist_on_server=bool(raw_may_exist) if raw_may_exist is not None else False,
             token_pending_reason=raw_pending_reason,
+            unrevoked_token_ids=unrevoked_token_ids,
             ssh_host_key_fingerprints=fps,
             timestamp=timestamp,
             attempt_id=attempt_id,
@@ -827,6 +855,12 @@ class StationReservation:
     prior_medium_serial: str | None = None
     prior_medium_serials: tuple[str, ...] = ()
     prior_token_may_exist_on_server: bool = False
+    previous_medium: MediumRecord | None = None
+    unrevoked_token_ids: tuple[str, ...] = ()
+    prior_bundle_release: str | None = None
+    prior_bundle_sha256: str | None = None
+    prior_ssh_host_key_fingerprints: Mapping[str, str] | None = None
+    last_completed_event: LedgerEventKind | None = None
 
 
 def _prior_interrupted_medium_serials(
@@ -1126,6 +1160,116 @@ def record_write_completed(
         token_status=token_status,
         token_may_exist_on_server=token_may_exist_on_server,
         token_pending_reason=token_pending_reason,
+        ssh_host_key_fingerprints=ssh_host_key_fingerprints,
+        timestamp=utc_now_iso(),
+    )
+    append_event(ledger_path, event, redactor=redactor)
+    return event
+
+
+def reserve_station_for_enrol(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str,
+) -> StationReservation:
+    """Atomically reserve a finished station in ``.claims.json`` for ``enrol`` (R7, R17)."""
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        matched = [(n, h) for n, h in candidates if n == station_name]
+        if not matched:
+            raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+        name, host = matched[0]
+
+        active = claims.get(name)
+        if active is not None:
+            owner_pid = active["pid"]
+            if owner_pid != os.getpid() and _pid_is_live(owner_pid, active.get("starttime")):
+                raise LedgerError(
+                    f"station {name!r} has an active claim held by live process {owner_pid}"
+                )
+
+        st_events = [ev for ev in events if ev.name == name]
+        if not st_events:
+            raise LedgerError(f"station {name!r} has never been written in the ledger")
+        last = st_events[-1]
+        if last.host.lower() != host.lower():
+            raise LedgerError(f"station {name!r} is recorded with host {last.host!r}, not {host!r}")
+        if last.event == "retired":
+            raise LedgerError(f"station {name!r} is retired and cannot be enrolled")
+        if last.event == "started":
+            raise LedgerError(
+                f"station {name!r} has an unfinished write in the ledger; "
+                "finish or retry 'write' before enrolling"
+            )
+        if last.event not in {"written", "enrolled", "delivered", "replaced"}:
+            raise LedgerError(f"station {name!r} has unexpected ledger state {last.event!r}")
+
+        prior_ids = tuple(
+            dict.fromkeys(
+                tid
+                for ev in st_events
+                for tid in (
+                    *((ev.token_id,) if ev.token_id is not None else ()),
+                    *ev.unrevoked_token_ids,
+                )
+            )
+        )
+        _record_active_claim_unlocked(ledger_path, name, station_id=last.station_id)
+        return StationReservation(
+            name=name,
+            host=host,
+            station_id=last.station_id,
+            is_retry=False,
+            prior_token_ids=prior_ids,
+            prior_token_may_exist_on_server=any(ev.token_may_exist_on_server for ev in st_events),
+            previous_medium=last.medium,
+            unrevoked_token_ids=prior_ids,
+            prior_bundle_release=last.bundle_release,
+            prior_bundle_sha256=last.bundle_sha256,
+            prior_ssh_host_key_fingerprints=last.ssh_host_key_fingerprints,
+            last_completed_event=last.event,
+        )
+
+
+def record_enrolled(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_id: str,
+    name: str,
+    host: str,
+    bundle_release: str | None,
+    bundle_sha256: str | None,
+    medium: MediumRecord,
+    token_id: str,
+    token_prefix: str,
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+) -> LedgerEvent:
+    """Durably append an ``enrolled`` event after read-back and clear the active claim (R11)."""
+    event = LedgerEvent(
+        event="enrolled",
+        batch_id=batch_id,
+        station_id=station_id,
+        name=name,
+        host=host,
+        bundle_release=bundle_release,
+        bundle_sha256=bundle_sha256,
+        medium=medium,
+        token_id=token_id,
+        token_prefix=token_prefix,
+        token_status="minted",
+        token_may_exist_on_server=False,
+        token_pending_reason=None,
+        unrevoked_token_ids=(),
         ssh_host_key_fingerprints=ssh_host_key_fingerprints,
         timestamp=utc_now_iso(),
     )

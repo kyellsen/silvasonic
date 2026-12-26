@@ -40,12 +40,17 @@ from _provision.secrets import (
     run_clean_subprocess,
 )
 from _provision.writer_child import (
+    CHILD_ENROL_FLEET_ENV_STARTED_MARKER,
     CHILD_WRITE_STARTED_MARKER,
+    ENROL_FLEET_ENV_SENTINEL_NAME,
     DiskInspection,
+    EnrolPlan,
+    EnrolResult,
     PlanManifestEntry,
     WritePlan,
     WriteResult,
     inspect_target_disk,
+    save_enrol_plan,
     save_write_plan,
 )
 
@@ -55,6 +60,7 @@ WRITER_CHILD_SCRIPT: Path = Path(__file__).resolve().parent / "writer_child.py"
 ConfirmFn = Callable[[str], str]
 ProgressFn = Callable[[str], None]
 ChildRunner = Callable[..., WriteResult]
+EnrolChildRunner = Callable[..., EnrolResult]
 InspectorRunner = Callable[..., DiskInspection]
 
 
@@ -164,16 +170,19 @@ def run_sudo_inspector(
     return DiskInspection.from_dict(doc)
 
 
-def run_sudo_writer_child(
+def _run_sudo_child_json(
+    flag: str,
     plan_path: Path,
     *,
+    label: str,
     redactor: SecretRedactor | None = None,
     progress_fn: ProgressFn | None = None,
     runner: disks.SubprocessRunner | None = None,
-) -> WriteResult:
-    """Spawn the single privileged child via ``sudo`` and stream stderr progress live (M3)."""
-    cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--plan", str(plan_path)]
+) -> dict[str, Any]:
+    """Run ``sudo writer_child.py <flag> <plan_path>``, streaming stderr and returning JSON."""
+    cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), flag, str(plan_path)]
     saw_write_started = False
+    internal_markers = {CHILD_WRITE_STARTED_MARKER, CHILD_ENROL_FLEET_ENV_STARTED_MARKER}
     if runner is not None:
         proc = runner(cmd, redactor=redactor, timeout=None)
         stderr_text = proc.stderr.decode("utf-8", errors="replace")
@@ -182,6 +191,8 @@ def run_sudo_writer_child(
         for line in stderr_text.splitlines():
             if line == CHILD_WRITE_STARTED_MARKER:
                 saw_write_started = True
+                continue
+            if line in internal_markers:
                 continue
             if progress_fn is not None and line.strip():
                 progress_fn(line)
@@ -212,6 +223,8 @@ def run_sudo_writer_child(
                 if line == CHILD_WRITE_STARTED_MARKER:
                     saw_write_started = True
                     continue
+                if line in internal_markers:
+                    continue
                 stderr_lines.append(line)
                 if progress_fn is not None and line:
                     progress_fn(line)
@@ -228,18 +241,63 @@ def run_sudo_writer_child(
         if not saw_write_started:
             raise disks.DiskRefusalError(
                 disks.RULE_PRE_WRITE,
-                f"privileged writer child failed before modifying medium: {detail}",
+                f"privileged {label} child failed before modifying medium: {detail}",
             )
-        raise WriteError(f"privileged writer child failed: {detail}")
+        raise WriteError(f"privileged {label} child failed: {detail}")
     try:
         doc = json.loads(stdout_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise WriteError(f"privileged writer child returned invalid JSON: {exc}") from exc
+        raise WriteError(f"privileged {label} child returned invalid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise WriteError(f"privileged {label} child returned non-object JSON")
+    return doc
+
+
+def run_sudo_writer_child(
+    plan_path: Path,
+    *,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    runner: disks.SubprocessRunner | None = None,
+) -> WriteResult:
+    """Spawn the single privileged child via ``sudo`` and stream stderr progress live (M3)."""
+    doc = _run_sudo_child_json(
+        "--plan",
+        plan_path,
+        label="writer",
+        redactor=redactor,
+        progress_fn=progress_fn,
+        runner=runner,
+    )
     return WriteResult(
         gpt_guid=str(doc["gpt_guid"]),
         total_bytes=int(doc["total_bytes"]),
         total_seconds=float(doc["total_seconds"]),
         steps=(),
+    )
+
+
+def run_sudo_enrol_child(
+    plan_path: Path,
+    *,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    runner: disks.SubprocessRunner | None = None,
+) -> EnrolResult:
+    """Spawn the single privileged child via ``sudo --enrol-plan`` for ``enrol`` (R8)."""
+    doc = _run_sudo_child_json(
+        "--enrol-plan",
+        plan_path,
+        label="enrol",
+        redactor=redactor,
+        progress_fn=progress_fn,
+        runner=runner,
+    )
+    return EnrolResult(
+        gpt_guid=str(doc["gpt_guid"]),
+        data_offset_bytes=int(doc["data_offset_bytes"]),
+        silvasonic_gid=int(doc["silvasonic_gid"]),
+        total_seconds=float(doc["total_seconds"]),
     )
 
 
@@ -920,5 +978,350 @@ def write_station(
             raise
     finally:
         if not started_written and not fleet_registered:
+            with contextlib.suppress(ledger.LedgerError):
+                ledger.release_station_reservation(ledger_path, reservation.name)
+
+
+@dataclass(frozen=True)
+class EnrolledMediumResult:
+    """Summary returned after ``provision.py enrol`` writes and reads back fleet credentials."""
+
+    batch_id: str
+    station_id: str
+    station_name: str
+    host: str
+    device_path: str
+    gpt_guid: str
+    token_id: str
+    token_prefix: str
+    token_status: str
+    total_seconds: float
+
+    @property
+    def short_id(self) -> str:
+        """Last six characters of ``station_id``."""
+        return self.station_id[-6:]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict (zero secrets)."""
+        return {
+            "batch_id": self.batch_id,
+            "station_id": self.station_id,
+            "short_id": self.short_id,
+            "station_name": self.station_name,
+            "host": self.host,
+            "device_path": self.device_path,
+            "gpt_guid": self.gpt_guid,
+            "token_id": self.token_id,
+            "token_prefix": self.token_prefix,
+            "token_status": self.token_status,
+            "total_seconds": round(self.total_seconds, 4),
+        }
+
+
+def _build_enrol_confirmation_prompt(
+    disk: disks.DiskInfo,
+    station: batch.StationSpec,
+    *,
+    station_id: str,
+    batch_spec: batch.BatchSpec,
+    contents_summary: str,
+    needs_serial_override: bool,
+    needs_size_model_override: bool,
+) -> str:
+    lines = [
+        f"Target disk: {disk.describe()}",
+        f"Station:     {station.name} (host={station.host}, group={batch_spec.group}, "
+        f"station-id={station_id})",
+        f"Contents:    {contents_summary}",
+        f"Fleet URL:   {batch_spec.fleet_url}",
+    ]
+    if needs_size_model_override:
+        expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
+        lines.append(
+            f"Disk serial is empty or duplicated. Type '{expected_gib} {disk.model}' "
+            "to confirm writing fleet credentials to this medium: "
+        )
+    elif needs_serial_override:
+        lines.append(
+            f"Type serial '{disk.serial}' to confirm writing fleet credentials to {disk.path}: "
+        )
+    else:
+        lines.append(
+            f"Write fleet credentials (identity/fleet.env and fleet-token) to {disk.path}? [y/N]: "
+        )
+    return "\n".join(lines)
+
+
+def enrol_station(
+    batch_path: Path,
+    *,
+    station_name: str,
+    device: Path | None = None,
+    rpiboot: bool = False,
+    gadget_dir: Path | None = None,
+    rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    confirm_fn: ConfirmFn | None = None,
+    inspector_runner: InspectorRunner | None = None,
+    enrol_child_runner: EnrolChildRunner | None = None,
+    rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    progress_fn: ProgressFn | None = None,
+    settle_s: float = disks.SETTLE_S,
+    poll_interval_s: float = 0.5,
+    _allow_sparse_file_for_tests: bool = False,
+) -> EnrolledMediumResult:
+    """Enrol an offline-written medium on the fleet server without mounting (ADR-0057 §2.7)."""
+    redactor = SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else input
+
+    # 1. Validate batch and fleet URLs BEFORE touching or confirming any disk (R5).
+    spec, issues = batch.parse_and_validate_batch(batch_path)
+    if spec is None or issues:
+        formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues)
+        raise WriteError(f"invalid batch file: {formatted}")
+    if spec.fleet_url is None:
+        raise WriteError(f"batch {spec.batch_id!r} does not configure fleet_url; nothing to enrol")
+    resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+    if resolved_admin_url is None:
+        raise fleet_client.FleetError(
+            "fleet administration listener URL is required for enrol "
+            "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+        )
+
+    # 2. Reserve the station in the ledger BEFORE prompting or writing (R7, R17).
+    ledger_path = ledger.ledger_path_for_batch(batch_path)
+    candidates = [(st.name, st.host) for st in spec.stations]
+    reservation = ledger.reserve_station_for_enrol(
+        ledger_path,
+        batch_id=spec.batch_id,
+        candidates=candidates,
+        station_name=station_name,
+    )
+    station_spec = next(st for st in spec.stations if st.name == reservation.name)
+    enrolled_recorded = False
+    try:
+        # 3. Discover and read-only inspect the target medium (reusing write's exact path, R7).
+        explicit_device = device is not None
+        discovered_disk, _discovered_all = _discover_target_disk(
+            device=device,
+            rpiboot=rpiboot,
+            gadget_dir=gadget_dir,
+            rpiboot_timeout_s=rpiboot_timeout_s,
+            facts_reader=facts_reader,
+            rpiboot_runner=rpiboot_runner,
+            redactor=redactor,
+            progress_fn=emit,
+            settle_s=settle_s,
+            poll_interval_s=poll_interval_s,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        )
+        if inspector_runner is not None:
+            inspection = inspector_runner(Path(discovered_disk.path), redactor=redactor)
+        elif _allow_sparse_file_for_tests:
+            inspection = inspect_target_disk(
+                Path(discovered_disk.path),
+                facts_reader=facts_reader,
+                redactor=redactor,
+                _allow_sparse_file_for_tests=True,
+            )
+        else:
+            inspection = run_sudo_inspector(Path(discovered_disk.path), redactor=redactor)
+
+        disk = inspection.disk
+        all_disks = list(inspection.all_disks)
+        pre_probe = inspection.station_probe
+
+        needs_fixed_serial = (
+            explicit_device
+            and disk.tran not in disks.ALLOWED_REMOVABLE_TRANSPORTS
+            and not disk.removable
+        )
+        needs_size_model = explicit_device and _needs_serial_check_override(disk, all_disks)
+
+        pre_skip: set[str] = {disks.RULE_STATION_DATA}
+        if needs_fixed_serial and disk.serial.strip():
+            pre_skip.add(disks.RULE_FIXED_DISK)
+        if needs_size_model:
+            pre_skip.add(disks.RULE_SERIAL)
+
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=explicit_device,
+            allow_desktop_mounts_to_unmount=True,
+            probe_fn=lambda _p: pre_probe,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=frozenset(pre_skip),
+        )
+        disks.check_enrol_target_medium(
+            disk,
+            pre_probe,
+            expected_station_id=reservation.station_id,
+        )
+        assert pre_probe.data_silvasonic_gid is not None
+
+        # 4. Single confirmation showing the disk and the station found on it (R7).
+        prompt = _build_enrol_confirmation_prompt(
+            disk,
+            station_spec,
+            station_id=reservation.station_id,
+            batch_spec=spec,
+            contents_summary=inspection.contents_summary,
+            needs_serial_override=needs_fixed_serial,
+            needs_size_model_override=needs_size_model,
+        )
+        answer = ask(prompt).strip()
+
+        confirmed_serial: str | None = None
+        confirmed_model: str | None = None
+        confirmed_size_gib: str | None = None
+        if needs_size_model:
+            parts = answer.split(None, 1)
+            if len(parts) == 2:
+                confirmed_size_gib, confirmed_model = parts[0], parts[1]
+        elif needs_fixed_serial:
+            confirmed_serial = answer
+        elif answer.lower() not in {"y", "yes"}:
+            raise WriteAbortedError("enrol cancelled by operator; disk untouched")
+
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=explicit_device,
+            confirmed_serial=confirmed_serial,
+            confirmed_model=confirmed_model,
+            confirmed_size_gib=confirmed_size_gib,
+            allow_desktop_mounts_to_unmount=True,
+            probe_fn=lambda _p: pre_probe,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
+        )
+
+        # 5. Register (or find registered), revoke all existing server tokens, mint 1 token (R8).
+        client = fleet_client.FleetAdminClient(
+            resolved_admin_url,
+            redactor=redactor,
+            transport=fleet_transport,
+        )
+        client.ensure_station_registered_for_existing(
+            reservation.station_id,
+            name=station_spec.name,
+            group=spec.group,
+        )
+        server_token_ids = client.list_tokens_for_station(reservation.station_id)
+        for old_tid in dict.fromkeys(
+            (*reservation.unrevoked_token_ids, *reservation.prior_token_ids, *server_token_ids)
+        ):
+            client.revoke_token(old_tid)
+
+        minted = client.create_bound_token(
+            name=station_spec.name,
+            station_id=reservation.station_id,
+        )
+
+        # 6. Stage credentials in 0700 RAM dir and run privileged root child (R8, R10).
+        sentinel_path: Path | None = None
+        try:
+            with staging.stage_fleet_credentials(
+                fleet_url=spec.fleet_url,
+                fleet_token=minted.token_secret,
+                silvasonic_gid=pre_probe.data_silvasonic_gid,
+                redactor=redactor,
+            ) as staged_creds:
+                sentinel_path = staged_creds.root_dir / ENROL_FLEET_ENV_SENTINEL_NAME
+                plan = EnrolPlan(
+                    device_path=disk.path,
+                    expected_real_path=disk.real_path,
+                    expected_model=disk.model,
+                    expected_serial=disk.serial,
+                    expected_size_bytes=disk.size_bytes,
+                    expected_st_rdev=disk.st_rdev,
+                    expected_st_ino=disk.st_ino,
+                    expected_station_id=reservation.station_id,
+                    fleet_env_path=str(staged_creds.fleet_env_path),
+                    fleet_token_path=str(staged_creds.fleet_token_path),
+                    expected_silvasonic_gid=pre_probe.data_silvasonic_gid,
+                    explicit_device=explicit_device,
+                    confirmed_serial=confirmed_serial,
+                    confirmed_model=confirmed_model,
+                    confirmed_size_gib=confirmed_size_gib,
+                    unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
+                    expected_sector_size=disk.logical_sector_size,
+                    check_inspected_contents=True,
+                    expected_children=disk.children,
+                    expected_mountpoints=disk.mountpoints,
+                    expected_fstype=disk.fstype,
+                    expected_contents_summary=inspection.contents_summary,
+                    expected_diskseq=disk.diskseq,
+                    expected_has_six_labels=pre_probe.has_six_labels,
+                    expected_has_recordings=pre_probe.has_recordings,
+                )
+                plan_path = staged_creds.root_dir / "enrol-plan.json"
+                save_enrol_plan(plan, plan_path)
+
+                runner_fn = (
+                    enrol_child_runner if enrol_child_runner is not None else run_sudo_enrol_child
+                )
+                try:
+                    enrol_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+                except BaseException:
+                    # R10: if fleet.env was NOT started on the medium yet, revoke the newly
+                    # minted token so no orphan remains; if fleet.env WAS started alongside
+                    # the verified fleet-token, keep the token valid so medium never holds
+                    # fleet.env with a revoked token.
+                    if not sentinel_path.exists():
+                        with contextlib.suppress(Exception):
+                            client.revoke_token(minted.token_id)
+                    raise
+        except BaseException:
+            # Staging failed before entering the child -> revoke minted token (R10).
+            if sentinel_path is None:
+                with contextlib.suppress(Exception):
+                    client.revoke_token(minted.token_id)
+            raise
+
+        # 7. Append `enrolled` to ledger ONLY after read-back succeeded (R11).
+        medium_done = ledger.MediumRecord(
+            model=disk.model or None,
+            size_bytes=disk.size_bytes,
+            serial=disk.serial or None,
+            gpt_guid=enrol_res.gpt_guid,
+        )
+        ledger.record_enrolled(
+            ledger_path,
+            batch_id=spec.batch_id,
+            station_id=reservation.station_id,
+            name=station_spec.name,
+            host=station_spec.host,
+            bundle_release=reservation.prior_bundle_release,
+            bundle_sha256=reservation.prior_bundle_sha256,
+            medium=medium_done,
+            token_id=minted.token_id,
+            token_prefix=minted.token_prefix,
+            ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+            redactor=redactor,
+        )
+        enrolled_recorded = True
+
+        return EnrolledMediumResult(
+            batch_id=spec.batch_id,
+            station_id=reservation.station_id,
+            station_name=station_spec.name,
+            host=station_spec.host,
+            device_path=disk.path,
+            gpt_guid=enrol_res.gpt_guid,
+            token_id=minted.token_id,
+            token_prefix=minted.token_prefix,
+            token_status="minted",
+            total_seconds=enrol_res.total_seconds,
+        )
+    finally:
+        if not enrolled_recorded:
             with contextlib.suppress(ledger.LedgerError):
                 ledger.release_station_reservation(ledger_path, reservation.name)

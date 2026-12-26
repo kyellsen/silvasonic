@@ -314,6 +314,57 @@ class FleetAdminClient:
             f"fleet station registration failed (HTTP {status} {code or ''}): {reason}".strip()
         )
 
+    def get_station(self, station_id: str) -> dict[str, Any] | None:
+        """Fetch one station via ``GET /stations/{station_id}`` (``None`` on 404)."""
+        uuid.UUID(station_id)
+        status, resp_body = self._request("GET", f"/stations/{station_id}")
+        if status == 404:
+            return None
+        if status != 200:
+            code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)
+            raise FleetError(
+                f"fleet station lookup failed (HTTP {status} {code or ''}): {reason}".strip()
+            )
+        try:
+            doc = json.loads(resp_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FleetError("fleet server returned invalid JSON for station lookup") from exc
+        if not isinstance(doc, dict) or doc.get("id") != station_id:
+            raise FleetError("fleet server returned unexpected station lookup document")
+        return doc
+
+    def ensure_station_registered_for_existing(
+        self,
+        station_id: str,
+        *,
+        name: str,
+        group: str,
+    ) -> dict[str, Any]:
+        """Register or verify an existing station (accepting ``409 station_already_reported``).
+
+        Distinguishes a station that has already reported (no conflict for ``enrol``/``replace``)
+        from a retired station (``station_retired``) or a name belonging to another station
+        (``station_name_taken``) (R14).
+        """
+        try:
+            return self.register_station(station_id, name=name, group=group)
+        except FleetConflictError as exc:
+            if exc.code == "station_already_reported":
+                existing = self.get_station(station_id)
+                if existing is None:
+                    raise FleetError(
+                        f"station {station_id} answered station_already_reported but "
+                        "GET /stations/{station_id} returned 404"
+                    ) from exc
+                if existing.get("lifecycle") == "retired":
+                    raise FleetConflictError(
+                        409,
+                        f"fleet server refused station {station_id}: station is retired",
+                        code="station_retired",
+                    ) from exc
+                return existing
+            raise
+
     def create_bound_token(self, *, name: str, station_id: str) -> MintedToken:
         """Mint one token bound to *station_id* via ``POST /station-tokens``."""
         uuid.UUID(station_id)

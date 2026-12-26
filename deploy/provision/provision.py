@@ -213,6 +213,31 @@ def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     return EXIT_OK
 
 
+def _cmd_enrol(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    device = Path(args.device) if args.device is not None else None
+    gadget_dir = Path(args.gadget_dir) if args.gadget_dir is not None else None
+
+    result = writer.enrol_station(
+        batch_path,
+        station_name=args.station,
+        device=device,
+        rpiboot=bool(args.rpiboot),
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=int(args.rpiboot_timeout),
+        fleet_admin_url=args.fleet_admin_url,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(
+            f"Enrolled: {result.station_name} | {result.host} | {result.short_id}\n"
+            f"Fleet credentials written and verified ({result.device_path}, "
+            f"token {result.token_prefix}..., GPT {result.gpt_guid})."
+        )
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``provision.py`` CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -313,6 +338,48 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+
+    p_enrol = sub.add_parser(
+        "enrol",
+        help="Register an offline-written medium on the fleet server and write its token.",
+    )
+    p_enrol.add_argument("batch", help="Path to the TOML batch file.")
+    p_enrol.add_argument(
+        "--station",
+        required=True,
+        help="Name of the station whose offline-written medium is being enrolled.",
+    )
+    p_enrol.add_argument(
+        "--device",
+        default=None,
+        help="Target whole-disk device path (e.g. /dev/sdb); skips waiting for a new disk.",
+    )
+    p_enrol.add_argument(
+        "--rpiboot",
+        action="store_true",
+        help="Boot a Raspberry Pi 5 into USB mass-storage mode via rpiboot for NVMe enrolment.",
+    )
+    p_enrol.add_argument(
+        "--gadget-dir",
+        default=None,
+        help=f"Override directory of the {disks.RPIBOOT_GADGET} rpiboot boot image.",
+    )
+    p_enrol.add_argument(
+        "--rpiboot-timeout",
+        type=int,
+        default=disks.RPIBOOT_TIMEOUT_S,
+        help=f"Timeout in seconds for rpiboot (default: {disks.RPIBOOT_TIMEOUT_S}).",
+    )
+    p_enrol.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_enrol.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     return parser
 
 
@@ -326,6 +393,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_check(args, redactor=redactor)
         if args.command == "write":
             return _cmd_write(args, redactor=redactor)
+        if args.command == "enrol":
+            return _cmd_enrol(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
     except Exception as exc:
         print(f"error: {redactor.redact(str(exc))}", file=sys.stderr)
