@@ -429,3 +429,24 @@ class TestFleetClientEdgeCasesAndTransport:
             c2.register_station(str(uuid.uuid4()), name="Old", group="default")
         assert exc_404.value.reason_kind == "unsupported"
         assert "no station registration" in str(exc_404.value).lower()
+
+    def test_pv4t_r6_non_cert_tls_error_is_not_reported_as_certificate_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """R6 (L6): only SSLCertVerificationError is 'certificate refused'; other TLS is named."""
+        import http.client
+        import ssl
+
+        from _provision import fleet_client
+
+        def _wrong_version(self: Any, *_a: Any, **_kw: Any) -> None:
+            raise ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number")
+
+        monkeypatch.setattr(http.client.HTTPSConnection, "request", _wrong_version)
+        client = fleet_client.FleetAdminClient("https://fleet-admin.example.invalid")
+        with pytest.raises(fleet_client.FleetUnavailableError) as exc_tls:
+            client.register_station(str(uuid.uuid4()), name="WrongTLS", group="default")
+        assert exc_tls.value.reason_kind != "certificate_refused"
+        assert exc_tls.value.reason_kind == "tls_error"
+        assert "certificate refused" not in str(exc_tls.value).lower()
+        assert "tls" in str(exc_tls.value).lower()
