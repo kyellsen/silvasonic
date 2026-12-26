@@ -1718,6 +1718,60 @@ class TestSeededPathViolations:
         assert any("processor.module_const_parent" in msg for msg in hb_v), hb_v
         assert any("controller.module_const_root" in msg for msg in hb_v), hb_v
 
+    def test_r5_finding1_nested_functions_inherit_enclosing_taint(self) -> None:
+        """Review r5 F1 (regression): writes, escapes, and joins in nested functions fail."""
+        sources = _sources_of(
+            {
+                "silvasonic.birdnet.nested_func_write": (
+                    "import asyncio\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "async def z():\n"
+                    "    seg = recorder_dir() / 'm' / 'a.flac'\n"
+                    "    def _unlink_sync():\n"
+                    "        seg.unlink()\n"
+                    "    await asyncio.to_thread(_unlink_sync)\n"
+                ),
+                "silvasonic.birdnet.nested_method_write": (
+                    "import asyncio\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "class Worker:\n"
+                    "    async def z(self):\n"
+                    "        seg = recorder_dir() / 'm' / 'a.flac'\n"
+                    "        def _unlink_sync():\n"
+                    "            seg.unlink()\n"
+                    "        await asyncio.to_thread(_unlink_sync)\n"
+                ),
+                "silvasonic.processor.nested_parent_escape": (
+                    "import asyncio\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "async def disable():\n"
+                    "    r = recorder_dir()\n"
+                    "    def _unlink_sync():\n"
+                    "        (r.parent / 'config' / 'modules' / 'bats.enabled').unlink()\n"
+                    "    await asyncio.to_thread(_unlink_sync)\n"
+                ),
+                "silvasonic.controller.nested_root_join": (
+                    "from silvasonic.core.paths import data_root\n"
+                    "def outer():\n"
+                    "    root = data_root()\n"
+                    "    def _inner():\n"
+                    "        return root / 'processor'\n"
+                    "    return _inner()\n"
+                ),
+            }
+        )
+        own_v, hb_v, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        assert any(
+            "birdnet.nested_func_write" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any(
+            "birdnet.nested_method_write" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any("processor.nested_parent_escape" in msg for msg in hb_v), hb_v
+        assert any("controller.nested_root_join" in msg for msg in hb_v), hb_v
+
     def test_r4_finding4_soundfile_replace_target_os_open_dotdot_dirname_and_format(self) -> None:
         """Review r4 F4: ordinary writes (soundfile, replace dst, os.open) and escapes fail."""
         sources = _sources_of(
