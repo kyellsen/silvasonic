@@ -2047,3 +2047,32 @@ class TestSeededPathViolations:
         assert any("processor.dotdot_forms" in msg and "/../" in msg for msg in hb_v), hb_v
         assert any("processor.dotdot_forms" in msg and "with_name" in msg for msg in hb_v), hb_v
         assert any("core.two_step_parent" in msg and "d.parent" in msg for msg in hb_v), hb_v
+
+    def test_r5_finding3_write_method_or_func_passed_to_to_thread_is_caught(self) -> None:
+        """Review r5 F3: write methods or write functions handed to to_thread count as writes."""
+        sources = _sources_of(
+            {
+                "silvasonic.birdnet.to_thread_method": (
+                    "import asyncio\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "async def wipe():\n"
+                    "    await asyncio.to_thread((recorder_dir() / 'a').unlink)\n"
+                ),
+                "silvasonic.birdnet.to_thread_func": (
+                    "import asyncio\n"
+                    "import shutil\n"
+                    "from silvasonic.core.paths import recorder_dir\n"
+                    "async def wipe():\n"
+                    "    await asyncio.to_thread(shutil.rmtree, recorder_dir() / 'a')\n"
+                ),
+            }
+        )
+        own_v, _, _, _ = evaluate_path_ownership(sources, self._RESOLVERS)
+        assert any(
+            "birdnet.to_thread_method" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
+        assert any(
+            "birdnet.to_thread_func" in msg and "recorder_dir" in msg and "writes" in msg
+            for msg in own_v
+        ), own_v
