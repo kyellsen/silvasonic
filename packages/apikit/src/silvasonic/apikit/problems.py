@@ -94,6 +94,8 @@ class ApiError(Exception):
         *,
         errors: Sequence[ProblemFieldError] = (),
         headers: Mapping[str, str] | None = None,
+        analyzer: str | None = None,
+        model_ids: Sequence[str] | None = None,
     ) -> None:
         """Describe the problem; ``title`` is the status phrase."""
         super().__init__(detail or code)
@@ -102,6 +104,8 @@ class ApiError(Exception):
         self.detail = detail
         self.errors = list(errors)
         self.headers = dict(headers or {})
+        self.analyzer = analyzer
+        self.model_ids = list(model_ids) if model_ids is not None else None
 
 
 def module_unavailable() -> ApiError:
@@ -114,13 +118,22 @@ def not_found(resource: str, identifier: object) -> ApiError:
     return ApiError(404, "not_found", f"No {resource} with id {identifier}.")
 
 
-def invalid_parameter(name: str, code: str, detail: str) -> ApiError:
+def invalid_parameter(
+    name: str,
+    code: str,
+    detail: str,
+    *,
+    analyzer: str | None = None,
+    model_ids: Sequence[str] | None = None,
+) -> ApiError:
     """One request parameter is invalid (422, ``validation_failed``)."""
     return ApiError(
         422,
         "validation_failed",
         "The request has an invalid parameter.",
         errors=[ProblemFieldError(pointer=name, code=code, detail=detail)],
+        analyzer=analyzer,
+        model_ids=model_ids,
     )
 
 
@@ -171,6 +184,8 @@ def problem_document(request: Request, problem: ApiError, instance: str | None =
         instance=instance or request.url.path,
         request_id=getattr(request.state, "request_id", None),
         errors=problem.errors or None,
+        analyzer=problem.analyzer,
+        model_ids=problem.model_ids,
     )
 
 

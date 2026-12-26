@@ -78,8 +78,11 @@ _ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
         "token_id",
         "token_prefix",
         "token_status",
+        "token_may_exist_on_server",
+        "token_pending_reason",
         "ssh_host_key_fingerprints",
         "timestamp",
+        "attempt_id",
     }
 )
 
@@ -160,13 +163,16 @@ class LedgerEvent:
     token_id: str | None = None
     token_prefix: str | None = None
     token_status: str | None = None
+    token_may_exist_on_server: bool = False
+    token_pending_reason: str | None = None
     ssh_host_key_fingerprints: Mapping[str, str] | None = None
     timestamp: str = ""
+    attempt_id: str | None = None
     schema_version: int = LEDGER_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a compact deterministic dictionary."""
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "event": self.event,
             "batch_id": self.batch_id,
@@ -186,6 +192,13 @@ class LedgerEvent:
             ),
             "timestamp": self.timestamp or utc_now_iso(),
         }
+        if self.attempt_id is not None:
+            out["attempt_id"] = self.attempt_id
+        if self.token_may_exist_on_server:
+            out["token_may_exist_on_server"] = True
+        if self.token_pending_reason is not None:
+            out["token_pending_reason"] = self.token_pending_reason
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LedgerEvent:
@@ -235,6 +248,23 @@ class LedgerEvent:
                 raise ValueError("ssh_host_key_fingerprints must be a string map or null")
             fps = dict(raw_fps)
 
+        raw_attempt_id = data.get("attempt_id")
+        attempt_id: str | None = None
+        if raw_attempt_id is not None:
+            if not isinstance(raw_attempt_id, str) or not raw_attempt_id:
+                raise ValueError("attempt_id must be a non-empty UUID string or null")
+            uuid.UUID(raw_attempt_id)
+            attempt_id = raw_attempt_id
+
+        raw_may_exist = data.get("token_may_exist_on_server")
+        if raw_may_exist is not None and not isinstance(raw_may_exist, bool):
+            raise ValueError("token_may_exist_on_server must be a boolean or null")
+        raw_pending_reason = data.get("token_pending_reason")
+        if raw_pending_reason is not None and (
+            not isinstance(raw_pending_reason, str) or not raw_pending_reason
+        ):
+            raise ValueError("token_pending_reason must be a non-empty string or null")
+
         return cls(
             schema_version=LEDGER_SCHEMA_VERSION,
             event=event_kind,
@@ -256,8 +286,11 @@ class LedgerEvent:
             token_status=(
                 data.get("token_status") if isinstance(data.get("token_status"), str) else None
             ),
+            token_may_exist_on_server=bool(raw_may_exist) if raw_may_exist is not None else False,
+            token_pending_reason=raw_pending_reason,
             ssh_host_key_fingerprints=fps,
             timestamp=timestamp,
+            attempt_id=attempt_id,
         )
 
 
@@ -316,6 +349,78 @@ def _pid_is_live(pid: int, starttime: str | None) -> bool:
     return True
 
 
+def _validate_claims_mapping(claims_path: Path, doc: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(doc, dict):
+        raise LedgerError(f"claims file {claims_path} must contain a JSON object")
+    validated: dict[str, dict[str, Any]] = {}
+    for station_name, entry in doc.items():
+        if not isinstance(station_name, str) or not station_name:
+            raise LedgerError(f"claims file {claims_path} contains an invalid station name key")
+        if not isinstance(entry, dict):
+            raise LedgerError(
+                f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                "(expected JSON object)"
+            )
+        pid = entry.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise LedgerError(
+                f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                "(missing or invalid integer 'pid')"
+            )
+        starttime = entry.get("starttime")
+        if starttime is not None and (not isinstance(starttime, str) or not starttime):
+            raise LedgerError(
+                f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                "(invalid 'starttime')"
+            )
+        station_id = entry.get("station_id")
+        if station_id is not None:
+            if not isinstance(station_id, str):
+                raise LedgerError(
+                    f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                    "(invalid 'station_id')"
+                )
+            try:
+                uuid.UUID(station_id)
+            except ValueError as exc:
+                raise LedgerError(
+                    f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                    "(invalid UUID 'station_id')"
+                ) from exc
+        refused_ts = entry.get("refused_started_timestamps")
+        if refused_ts is not None and (
+            not isinstance(refused_ts, list)
+            or not all(isinstance(ts, str) and bool(ts) for ts in refused_ts)
+        ):
+            raise LedgerError(
+                f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                "(invalid 'refused_started_timestamps')"
+            )
+        refused_aids = entry.get("refused_started_attempt_ids")
+        if refused_aids is not None and (
+            not isinstance(refused_aids, list)
+            or not all(isinstance(aid, str) and bool(aid) for aid in refused_aids)
+        ):
+            raise LedgerError(
+                f"claims file {claims_path} has malformed claim entry for {station_name!r} "
+                "(invalid 'refused_started_attempt_ids')"
+            )
+        extra_keys = set(entry) - {
+            "pid",
+            "starttime",
+            "station_id",
+            "refused_started_timestamps",
+            "refused_started_attempt_ids",
+        }
+        if extra_keys:
+            raise LedgerError(
+                f"claims file {claims_path} has unexpected keys {sorted(extra_keys)} "
+                f"in claim entry for {station_name!r}"
+            )
+        validated[station_name] = dict(entry)
+    return validated
+
+
 def _read_active_claims_unlocked(ledger_path: Path) -> dict[str, dict[str, Any]]:
     claims_path = _claims_path_for_ledger(ledger_path)
     try:
@@ -333,9 +438,7 @@ def _read_active_claims_unlocked(ledger_path: Path) -> dict[str, dict[str, Any]]
             f"claims file {claims_path} is unreadable or corrupt; "
             f"refusing to ignore active station claims ({exc})"
         ) from exc
-    if not isinstance(doc, dict):
-        raise LedgerError(f"claims file {claims_path} must contain a JSON object")
-    return doc
+    return _validate_claims_mapping(claims_path, doc)
 
 
 def _write_active_claims_unlocked(
@@ -344,22 +447,42 @@ def _write_active_claims_unlocked(
     claims_path = _claims_path_for_ledger(ledger_path)
     tmp_path = claims_path.with_name(f"{claims_path.name}.tmp.{os.getpid()}")
     payload = (json.dumps(dict(claims), sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(
-        tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600
-    )
     try:
-        os.write(fd, payload)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp_path, claims_path)
+        fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, claims_path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise LedgerError(f"cannot write claims file {claims_path}: {exc}") from exc
 
 
-def _record_active_claim_unlocked(ledger_path: Path, station_name: str) -> None:
+def _record_active_claim_unlocked(
+    ledger_path: Path, station_name: str, *, station_id: str | None = None
+) -> dict[str, dict[str, Any]]:
     claims = _read_active_claims_unlocked(ledger_path)
+    previous = {k: dict(v) for k, v in claims.items()}
     pid = os.getpid()
-    claims[station_name] = {"pid": pid, "starttime": _proc_starttime(pid)}
+    entry: dict[str, Any] = {"pid": pid, "starttime": _proc_starttime(pid)}
+    if station_id is not None:
+        entry["station_id"] = station_id
+    prior_entry = previous.get(station_name)
+    if prior_entry is not None:
+        if "refused_started_timestamps" in prior_entry:
+            entry["refused_started_timestamps"] = list(prior_entry["refused_started_timestamps"])
+        if "refused_started_attempt_ids" in prior_entry:
+            entry["refused_started_attempt_ids"] = list(prior_entry["refused_started_attempt_ids"])
+    claims[station_name] = entry
     _write_active_claims_unlocked(ledger_path, claims)
+    return previous
 
 
 def _clear_active_claim_unlocked(ledger_path: Path, station_name: str) -> None:
@@ -411,8 +534,10 @@ def _assert_no_secrets_in_event(
                 raise SecretLeakError(f"refusing secret material in ledger field {path}")
             if path != "token_prefix" and _FULL_FLEET_TOKEN_RE.search(obj):
                 raise SecretLeakError(f"refusing fleet token in ledger field {path}")
-            if redactor is not None and redactor.contains_secret(obj):
-                raise SecretLeakError(f"refusing registered secret in ledger field {path}")
+            if redactor is not None:
+                cause = redactor.explain_match(obj)
+                if cause is not None:
+                    raise SecretLeakError(f"refusing ledger field {path}: {cause}")
         elif isinstance(obj, Mapping):
             for k, v in obj.items():
                 sub = f"{path}.{k}" if path else str(k)
@@ -557,8 +682,13 @@ def claim_next_station(
     """
     with _exclusive_ledger_lock(ledger_path):
         events = _read_ledger_unlocked(ledger_path)
+        # R0/L1: read and validate claims file BEFORE appending any started line.
+        claims = _read_active_claims_unlocked(ledger_path)
         taken_names = {ev.name for ev in events}
         taken_hosts = {ev.host.lower() for ev in events}
+        for cname, centry in claims.items():
+            if _pid_is_live(centry["pid"], centry.get("starttime")):
+                taken_names.add(cname)
 
         for name, host in candidates:
             if name in taken_names or host.lower() in taken_hosts:
@@ -572,9 +702,17 @@ def claim_next_station(
                 bundle_release=bundle_release,
                 bundle_sha256=bundle_sha256,
                 timestamp=utc_now_iso(),
+                attempt_id=generate_uuid7(),
             )
-            _append_event_unlocked(ledger_path, started, redactor=redactor)
-            _record_active_claim_unlocked(ledger_path, name)
+            previous_claims = _record_active_claim_unlocked(
+                ledger_path, name, station_id=started.station_id
+            )
+            try:
+                _append_event_unlocked(ledger_path, started, redactor=redactor)
+            except Exception:
+                with contextlib.suppress(LedgerError):
+                    _write_active_claims_unlocked(ledger_path, previous_claims)
+                raise
             return started
         return None
 
@@ -603,11 +741,22 @@ def claim_station_for_retry_or_replace(
     """
     with _exclusive_ledger_lock(ledger_path):
         events = _read_ledger_unlocked(ledger_path)
+        # R0/L1 & L2: read and validate claims file BEFORE appending any started line.
+        claims = _read_active_claims_unlocked(ledger_path)
         host_lower = host.lower()
         for ev in events:
             if ev.host.lower() == host_lower and ev.name != name:
                 raise LedgerError(
                     f"host {host!r} already belongs to another station ({ev.name!r}) in the ledger"
+                )
+
+        active = claims.get(name)
+        if active is not None:
+            owner_pid = active["pid"]
+            owner_start = active.get("starttime")
+            if owner_pid != os.getpid() and _pid_is_live(owner_pid, owner_start):
+                raise LedgerError(
+                    f"station {name!r} has an active claim held by live process {owner_pid}"
                 )
 
         station_events = [ev for ev in events if ev.name == name]
@@ -631,21 +780,6 @@ def claim_station_for_retry_or_replace(
                         f"station {name!r} is already started (in progress); "
                         "pass retry_interrupted=True only after an interrupted write"
                     )
-                claims = _read_active_claims_unlocked(ledger_path)
-                active = claims.get(name)
-                if isinstance(active, dict):
-                    owner_pid = active.get("pid")
-                    owner_start = active.get("starttime")
-                    if (
-                        isinstance(owner_pid, int)
-                        and owner_pid != os.getpid()
-                        and _pid_is_live(
-                            owner_pid, owner_start if isinstance(owner_start, str) else None
-                        )
-                    ):
-                        raise LedgerError(
-                            f"station {name!r} has an active claim held by live process {owner_pid}"
-                        )
             else:
                 raise LedgerError(
                     f"station {name!r} has unrecognized ledger state {last.event!r}; refusing claim"
@@ -667,7 +801,333 @@ def claim_station_for_retry_or_replace(
             bundle_release=bundle_release,
             bundle_sha256=bundle_sha256,
             timestamp=utc_now_iso(),
+            attempt_id=generate_uuid7(),
         )
-        _append_event_unlocked(ledger_path, started, redactor=redactor)
-        _record_active_claim_unlocked(ledger_path, name)
+        previous_claims = _record_active_claim_unlocked(
+            ledger_path, name, station_id=started.station_id
+        )
+        try:
+            _append_event_unlocked(ledger_path, started, redactor=redactor)
+        except Exception:
+            with contextlib.suppress(LedgerError):
+                _write_active_claims_unlocked(ledger_path, previous_claims)
+            raise
         return started
+
+
+@dataclass(frozen=True)
+class StationReservation:
+    """In-flight station reservation held in ``.claims.json`` before step 1 writes ``started``."""
+
+    name: str
+    host: str
+    station_id: str
+    is_retry: bool
+    prior_token_ids: tuple[str, ...]
+    prior_medium_serial: str | None = None
+    prior_medium_serials: tuple[str, ...] = ()
+    prior_token_may_exist_on_server: bool = False
+
+
+def _prior_interrupted_medium_serials(
+    st_events: Sequence[LedgerEvent],
+    claim_rec: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Return every distinct non-refused ``started`` medium serial in chronological order (R6)."""
+    refused_aids = set(claim_rec.get("refused_started_attempt_ids", ()))
+    refused_ts = set(claim_rec.get("refused_started_timestamps", ()))
+    serials: list[str] = []
+    for ev in st_events:
+        if ev.event != "started":
+            continue
+        is_refused = (
+            ev.attempt_id in refused_aids
+            if ev.attempt_id is not None
+            else ev.timestamp in refused_ts
+        )
+        if is_refused:
+            continue
+        if ev.medium is not None and ev.medium.serial and ev.medium.serial.strip():
+            serials.append(ev.medium.serial.strip())
+    return tuple(dict.fromkeys(serials))
+
+
+def reserve_station_for_write(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str | None = None,
+) -> StationReservation | None:
+    """Atomically reserve one station in ``.claims.json`` without appending ``started`` yet.
+
+    This prevents two parallel ``write`` processes from picking the same station while
+    ensuring an early refusal (disk safety, operator decline, or fleet 409 conflict)
+    leaves zero ledger lines behind.
+    """
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        live_claims = {
+            cname
+            for cname, centry in claims.items()
+            if centry["pid"] != os.getpid() and _pid_is_live(centry["pid"], centry.get("starttime"))
+        }
+
+        events_by_name: dict[str, list[LedgerEvent]] = {}
+        host_owner: dict[str, str] = {}
+        for ev in events:
+            events_by_name.setdefault(ev.name, []).append(ev)
+            host_owner[ev.host.lower()] = ev.name
+
+        if station_name is not None:
+            matched = [(n, h) for n, h in candidates if n == station_name]
+            if not matched:
+                raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+            name, host = matched[0]
+            if name in live_claims:
+                owner_pid = claims[name]["pid"]
+                raise LedgerError(
+                    f"station {name!r} has an active claim held by live process {owner_pid}"
+                )
+            existing_host_owner = host_owner.get(host.lower())
+            if existing_host_owner is not None and existing_host_owner != name:
+                raise LedgerError(
+                    f"host {host!r} already belongs to station {existing_host_owner!r} in ledger"
+                )
+            st_events = events_by_name.get(name, [])
+            if st_events:
+                last = st_events[-1]
+                if last.host.lower() != host.lower():
+                    raise LedgerError(
+                        f"station {name!r} is recorded with host {last.host!r}, not {host!r}"
+                    )
+                if last.event == "retired":
+                    raise LedgerError(f"station {name!r} is retired and cannot be written")
+                if last.event in {"written", "enrolled", "delivered", "replaced"}:
+                    raise LedgerError(f"station {name!r} is already {last.event} in the ledger")
+                if last.event != "started":
+                    raise LedgerError(
+                        f"station {name!r} has unexpected ledger state {last.event!r}"
+                    )
+                prior_ids = tuple(
+                    dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
+                )
+                prior_may_exist = any(ev.token_may_exist_on_server for ev in st_events)
+                claim_rec = claims.get(name, {})
+                prior_serials = _prior_interrupted_medium_serials(st_events, claim_rec)
+                prior_serial = prior_serials[-1] if prior_serials else None
+                station_id = last.station_id
+                is_retry = True
+            else:
+                prior_ids = ()
+                prior_may_exist = False
+                prior_serial = None
+                prior_serials = ()
+                claim_entry = claims.get(name)
+                claimed_sid = (
+                    claim_entry.get("station_id")
+                    if claim_entry is not None and isinstance(claim_entry.get("station_id"), str)
+                    else None
+                )
+                if claimed_sid is not None:
+                    station_id = claimed_sid
+                    is_retry = True
+                else:
+                    station_id = generate_uuid7()
+                    is_retry = False
+
+            _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+            return StationReservation(
+                name=name,
+                host=host,
+                station_id=station_id,
+                is_retry=is_retry,
+                prior_token_ids=prior_ids,
+                prior_medium_serial=prior_serial,
+                prior_medium_serials=prior_serials,
+                prior_token_may_exist_on_server=prior_may_exist,
+            )
+
+        # Auto-pick mode: first resume any interrupted (dead-PID) `started` station in this batch,
+        # or any station whose `.claims.json` holds a persisted `station_id` from a pre-`started`
+        # registration before crash (H1).
+        for name, host in candidates:
+            if name in live_claims:
+                continue
+            st_events = events_by_name.get(name, [])
+            if st_events and st_events[-1].event == "started":
+                if st_events[-1].host.lower() != host.lower():
+                    continue
+                prior_ids = tuple(
+                    dict.fromkeys(ev.token_id for ev in st_events if ev.token_id is not None)
+                )
+                prior_may_exist = any(ev.token_may_exist_on_server for ev in st_events)
+                claim_rec = claims.get(name, {})
+                prior_serials = _prior_interrupted_medium_serials(st_events, claim_rec)
+                prior_serial = prior_serials[-1] if prior_serials else None
+                station_id = st_events[-1].station_id
+                _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+                return StationReservation(
+                    name=name,
+                    host=host,
+                    station_id=station_id,
+                    is_retry=True,
+                    prior_token_ids=prior_ids,
+                    prior_medium_serial=prior_serial,
+                    prior_medium_serials=prior_serials,
+                    prior_token_may_exist_on_server=prior_may_exist,
+                )
+            if not st_events and host.lower() not in host_owner:
+                claim_entry = claims.get(name)
+                if claim_entry is not None and isinstance(claim_entry.get("station_id"), str):
+                    station_id = claim_entry["station_id"]
+                    _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+                    return StationReservation(
+                        name=name,
+                        host=host,
+                        station_id=station_id,
+                        is_retry=True,
+                        prior_token_ids=(),
+                    )
+
+        # Otherwise pick the next unclaimed station.
+        for name, host in candidates:
+            if name in live_claims or name in events_by_name or host.lower() in host_owner:
+                continue
+            station_id = generate_uuid7()
+            _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+            return StationReservation(
+                name=name,
+                host=host,
+                station_id=station_id,
+                is_retry=False,
+                prior_token_ids=(),
+            )
+        return None
+
+
+def release_station_reservation(ledger_path: Path, station_name: str) -> None:
+    """Release an active claim in ``.claims.json`` if owned by the current process."""
+    with _exclusive_ledger_lock(ledger_path):
+        claims = _read_active_claims_unlocked(ledger_path)
+        entry = claims.get(station_name)
+        if entry is not None and entry["pid"] == os.getpid():
+            del claims[station_name]
+            _write_active_claims_unlocked(ledger_path, claims)
+
+
+def mark_started_refused(
+    ledger_path: Path,
+    station_name: str,
+    started_timestamp: str = "",
+    *,
+    attempt_id: str | None = None,
+) -> None:
+    """Record that a ``started`` attempt was refused by the child before touching the medium."""
+    with _exclusive_ledger_lock(ledger_path):
+        claims = _read_active_claims_unlocked(ledger_path)
+        entry = claims.get(station_name)
+        if entry is None:
+            return
+        updated = dict(entry)
+        if attempt_id is not None:
+            refused_aids = list(entry.get("refused_started_attempt_ids", ()))
+            if attempt_id not in refused_aids:
+                refused_aids.append(attempt_id)
+            updated["refused_started_attempt_ids"] = refused_aids
+        elif started_timestamp:
+            refused = list(entry.get("refused_started_timestamps", ()))
+            if started_timestamp not in refused:
+                refused.append(started_timestamp)
+            updated["refused_started_timestamps"] = refused
+        claims[station_name] = updated
+        _write_active_claims_unlocked(ledger_path, claims)
+
+
+def record_write_started(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_id: str,
+    name: str,
+    host: str,
+    bundle_release: str,
+    bundle_sha256: str,
+    medium: MediumRecord | None = None,
+    token_id: str | None = None,
+    token_prefix: str | None = None,
+    token_status: str | None = None,
+    token_may_exist_on_server: bool = False,
+    token_pending_reason: str | None = None,
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+) -> LedgerEvent:
+    """Step 1: durably append a ``started`` event before any byte is written to disk."""
+    event = LedgerEvent(
+        event="started",
+        batch_id=batch_id,
+        station_id=station_id,
+        name=name,
+        host=host,
+        bundle_release=bundle_release,
+        bundle_sha256=bundle_sha256,
+        medium=medium,
+        token_id=token_id,
+        token_prefix=token_prefix,
+        token_status=token_status,
+        token_may_exist_on_server=token_may_exist_on_server,
+        token_pending_reason=token_pending_reason,
+        ssh_host_key_fingerprints=ssh_host_key_fingerprints,
+        timestamp=utc_now_iso(),
+        attempt_id=generate_uuid7(),
+    )
+    with _exclusive_ledger_lock(ledger_path):
+        _append_event_unlocked(ledger_path, event, redactor=redactor)
+        _record_active_claim_unlocked(ledger_path, name, station_id=station_id)
+    return event
+
+
+def record_write_completed(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_id: str,
+    name: str,
+    host: str,
+    bundle_release: str,
+    bundle_sha256: str,
+    medium: MediumRecord,
+    token_id: str | None = None,
+    token_prefix: str | None = None,
+    token_status: str | None = None,
+    token_may_exist_on_server: bool = False,
+    token_pending_reason: str | None = None,
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+) -> LedgerEvent:
+    """Step 7: durably append a ``written`` event and clear the active claim."""
+    event = LedgerEvent(
+        event="written",
+        batch_id=batch_id,
+        station_id=station_id,
+        name=name,
+        host=host,
+        bundle_release=bundle_release,
+        bundle_sha256=bundle_sha256,
+        medium=medium,
+        token_id=token_id,
+        token_prefix=token_prefix,
+        token_status=token_status,
+        token_may_exist_on_server=token_may_exist_on_server,
+        token_pending_reason=token_pending_reason,
+        ssh_host_key_fingerprints=ssh_host_key_fingerprints,
+        timestamp=utc_now_iso(),
+    )
+    append_event(ledger_path, event, redactor=redactor)
+    return event

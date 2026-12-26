@@ -65,24 +65,48 @@ def _build_status(
     now_s = time.time()
     now_iso = dt.datetime.fromtimestamp(now_s, tz=dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     if mode == "standby":
+        healthy = standby_reason == "no_config"
+        component_state = "starting" if healthy else "failed"
+        component_details = f"standby: {standby_reason}"
         recorder_block: dict[str, Any] = {
             "state": "standby",
             "reason": standby_reason,
+            "start_count": 1,
             "segments_promoted": 0,
             "frames_dropped": 0,
         }
+        activity = "standby"
     else:
+        healthy = True
+        component_state = "running"
+        component_details = "recording"
         recorder_block = {
             "state": "recording",
+            "start_count": 1,
             "segments_promoted": segments_promoted,
             "last_segment_at": now_iso,
             "frames_dropped": 0,
         }
+        activity = "recording"
     return {
         "contract_version": 1,
         "service": "recorder",
         "instance_id": instance_id,
         "timestamp": now_s,
+        "health": {
+            "status": "ok" if healthy else "error",
+            "live": True,
+            "components": {
+                "recorder": {
+                    "healthy": healthy,
+                    "details": component_details,
+                    "required": True,
+                    "state": component_state,
+                }
+            },
+        },
+        "activity": activity,
+        "meta": {"resources": {}},
         "interval_s": interval_s,
         "version": release_version,
         "recorder": recorder_block,

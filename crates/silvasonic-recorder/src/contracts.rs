@@ -293,6 +293,222 @@ pub struct RecorderStatus {
     pub level_dbfs: Option<f64>,
 }
 
+fn default_health_status() -> String {
+    "ok".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthComponent {
+    Init,
+    Main,
+    Service,
+    Database,
+    DatabaseSchema,
+    Recorder,
+    DiskSpace,
+    Controller,
+    Reconciler,
+    Recorders,
+    DeviceScan,
+    WorkerMarkers,
+    StatusFiles,
+    Processor,
+    Indexer,
+    Janitor,
+    UploadWorker,
+    Birdnet,
+    Bats,
+    Fleet,
+}
+
+impl HealthComponent {
+    pub const ALL: &'static [Self] = &[
+        Self::Init,
+        Self::Main,
+        Self::Service,
+        Self::Database,
+        Self::DatabaseSchema,
+        Self::Recorder,
+        Self::DiskSpace,
+        Self::Controller,
+        Self::Reconciler,
+        Self::Recorders,
+        Self::DeviceScan,
+        Self::WorkerMarkers,
+        Self::StatusFiles,
+        Self::Processor,
+        Self::Indexer,
+        Self::Janitor,
+        Self::UploadWorker,
+        Self::Birdnet,
+        Self::Bats,
+        Self::Fleet,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Init => "init",
+            Self::Main => "main",
+            Self::Service => "service",
+            Self::Database => "database",
+            Self::DatabaseSchema => "database_schema",
+            Self::Recorder => "recorder",
+            Self::DiskSpace => "disk_space",
+            Self::Controller => "controller",
+            Self::Reconciler => "reconciler",
+            Self::Recorders => "recorders",
+            Self::DeviceScan => "device_scan",
+            Self::WorkerMarkers => "worker_markers",
+            Self::StatusFiles => "status_files",
+            Self::Processor => "processor",
+            Self::Indexer => "indexer",
+            Self::Janitor => "janitor",
+            Self::UploadWorker => "upload_worker",
+            Self::Birdnet => "birdnet",
+            Self::Bats => "bats",
+            Self::Fleet => "fleet",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentHealthState {
+    Running,
+    Idle,
+    Starting,
+    Stopped,
+    Failed,
+}
+
+impl ComponentHealthState {
+    pub const ALL: &'static [Self] = &[
+        Self::Running,
+        Self::Idle,
+        Self::Starting,
+        Self::Stopped,
+        Self::Failed,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Starting => "starting",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+fn deserialize_tolerant_component_state<'de, D>(
+    deserializer: D,
+) -> Result<Option<ComponentHealthState>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw {
+        None => Ok(None),
+        Some(text) if text.is_empty() => Err(serde::de::Error::custom(
+            "ComponentHealth.state must not be an empty string",
+        )),
+        Some(text) => match text.as_str() {
+            "running" => Ok(Some(ComponentHealthState::Running)),
+            "idle" => Ok(Some(ComponentHealthState::Idle)),
+            "starting" => Ok(Some(ComponentHealthState::Starting)),
+            "stopped" => Ok(Some(ComponentHealthState::Stopped)),
+            "failed" => Ok(Some(ComponentHealthState::Failed)),
+            // Forward-tolerant reading within major version 1 (B-2): unknown
+            // non-empty state words from a newer v1 minor release read as None.
+            _ => Ok(None),
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentHealth {
+    pub healthy: bool,
+    #[serde(default)]
+    pub details: String,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tolerant_component_state"
+    )]
+    pub state: Option<ComponentHealthState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceHealth {
+    #[serde(default = "default_health_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
+    #[serde(default)]
+    pub components: BTreeMap<String, ComponentHealth>,
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl ServiceHealth {
+    pub fn insert_component(&mut self, component: HealthComponent, entry: ComponentHealth) {
+        self.components
+            .insert(component.as_str().to_string(), entry);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalysisMeta {
+    #[serde(default)]
+    pub backlog_pending: u64,
+    #[serde(default)]
+    pub total_analyzed: u64,
+    #[serde(default)]
+    pub total_detections: u64,
+    #[serde(default)]
+    pub total_errors: u64,
+    #[serde(default)]
+    pub avg_inference_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_silent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_skipped: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_active: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServiceMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<AnalysisMeta>,
+    #[serde(flatten, default)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl ServiceMeta {
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.extra.get(key)
+    }
+
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        self.extra.insert(key, value)
+    }
+}
+
+impl std::ops::Index<&str> for ServiceMeta {
+    type Output = Value;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        &self.extra[key]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceStatusDoc {
     #[serde(default = "default_contract_version")]
@@ -300,9 +516,9 @@ pub struct ServiceStatusDoc {
     pub service: String,
     pub instance_id: String,
     pub timestamp: f64,
-    pub health: BTreeMap<String, Value>,
+    pub health: ServiceHealth,
     pub activity: String,
-    pub meta: BTreeMap<String, Value>,
+    pub meta: ServiceMeta,
     #[serde(default)]
     pub interval_s: Option<f64>,
     #[serde(default)]
@@ -721,6 +937,24 @@ pub fn validate_service_status(doc: &ServiceStatusDoc) -> Result<(), ContractErr
     }
     if !doc.timestamp.is_finite() {
         return Err(ContractError::new("timestamp must be finite"));
+    }
+    if doc.health.status != "ok" && doc.health.status != "error" {
+        return Err(ContractError::new(format!(
+            "health.status must be 'ok' or 'error', got '{}'",
+            doc.health.status
+        )));
+    }
+    if doc.health.components.keys().any(|k| k.is_empty()) {
+        return Err(ContractError::new(
+            "health.components keys must be non-empty",
+        ));
+    }
+    if let Some(analysis) = &doc.meta.analysis {
+        if !analysis.avg_inference_ms.is_finite() || analysis.avg_inference_ms < 0.0 {
+            return Err(ContractError::new(
+                "meta.analysis.avg_inference_ms must be finite and >= 0",
+            ));
+        }
     }
     if let Some(interval) = doc.interval_s {
         if !interval.is_finite() || interval <= 0.0 {

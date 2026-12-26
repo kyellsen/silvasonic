@@ -57,7 +57,11 @@ from silvasonic.core.schemas.status import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
     HEARTBEAT_TTL_MIN_S,
     HEARTBEAT_TTL_MULTIPLIER,
+    SERVICE_STATUS_SUPPORTED_MAJOR,
+    ComponentHealthState,
+    HealthComponent,
     HeartbeatPayload,
+    unsupported_status_contract_version,
 )
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -297,10 +301,20 @@ class StatusFilesMonitor:
         fresh_count = 0
         problems: list[str] = []
         for sf in sorted(files, key=lambda item: item.instance):
+            unsupported = unsupported_status_contract_version(sf.document)
+            if unsupported is not None:
+                problems.append(f"{sf.instance}: unsupported contract_version {unsupported}")
+                continue
             try:
                 beat = HeartbeatPayload.model_validate_json(sf.document)
             except ValidationError, UnicodeDecodeError:
                 problems.append(f"{sf.instance}: malformed")
+                continue
+
+            if beat.contract_version > SERVICE_STATUS_SUPPORTED_MAJOR:
+                problems.append(
+                    f"{sf.instance}: unsupported contract_version {beat.contract_version}"
+                )
                 continue
 
             if beat.instance_id != sf.instance:
@@ -400,8 +414,19 @@ class ReconciliationCore:
     def set_health(self, health: HealthMonitor) -> None:
         """Wire the service's HealthMonitor for shared optional components."""
         self._health = health
-        health.update_status("reconciler", True, "running", required=False)
-        health.update_status("recorders", True, "no desired recorders", required=False)
+        health.update_status(
+            HealthComponent.RECONCILER,
+            True,
+            required=False,
+            state=ComponentHealthState.RUNNING,
+        )
+        health.update_status(
+            HealthComponent.RECORDERS,
+            True,
+            "no desired recorders",
+            required=False,
+            state=ComponentHealthState.IDLE,
+        )
         self._report_scan()
 
     def _report_scan(self) -> None:
@@ -423,7 +448,13 @@ class ReconciliationCore:
                 healthy, details = False, "; ".join(issues)
             else:
                 healthy, details = True, "ok"
-        self._health.update_status("device_scan", healthy, details, required=False)
+        self._health.update_status(
+            HealthComponent.DEVICE_SCAN,
+            healthy,
+            details,
+            required=False,
+            state=ComponentHealthState.RUNNING if healthy else ComponentHealthState.FAILED,
+        )
 
     def _log_scan_change(self) -> bool:
         """Return whether to log this change of the scan's state (power-of-2 damped)."""
@@ -460,8 +491,14 @@ class ReconciliationCore:
                 self._stats.record_reconcile_error()
         if self._health is not None:
             healthy = self._failed_cycles < UNHEALTHY_AFTER_FAILED_CYCLES
-            details = "running" if healthy else f"{self._failed_cycles} cycles failed in a row"
-            self._health.update_status("reconciler", healthy, details, required=False)
+            details = "" if healthy else f"{self._failed_cycles} cycles failed in a row"
+            self._health.update_status(
+                HealthComponent.RECONCILER,
+                healthy,
+                details,
+                required=False,
+                state=ComponentHealthState.RUNNING if healthy else ComponentHealthState.FAILED,
+            )
 
     def trigger(self) -> None:
         """Trigger an immediate reconciliation cycle."""
@@ -523,7 +560,11 @@ class ReconciliationCore:
                 log.error("reconciler.cycle_stuck", running_s=round(running_s, 1))
             if self._health is not None:
                 self._health.update_status(
-                    "reconciler", False, f"cycle running for {running_s:.0f} s", required=False
+                    HealthComponent.RECONCILER,
+                    False,
+                    f"cycle running for {running_s:.0f} s",
+                    required=False,
+                    state=ComponentHealthState.FAILED,
                 )
 
     async def _watch_cycles(self) -> NoReturn:
@@ -596,7 +637,13 @@ class ReconciliationCore:
                 sync_error=sync_error,
                 held_unknown_cards=self._unknown_cards,
             )
-            self._health.update_status("recorders", rec_healthy, rec_details, required=False)
+            self._health.update_status(
+                HealthComponent.RECORDERS,
+                rec_healthy,
+                rec_details,
+                required=False,
+                state=ComponentHealthState.RUNNING if rec_healthy else ComponentHealthState.FAILED,
+            )
 
     async def scan_and_sync_devices(self) -> int:
         """Scan USB devices, match profiles, and sync microphones to SQLite.
@@ -778,8 +825,20 @@ class NativeReconciliationLoop(ReconciliationCore):
     def set_health(self, health: HealthMonitor) -> None:
         """Register native optional health components (zero Podman/backoff components)."""
         super().set_health(health)
-        health.update_status("worker_markers", True, "ok", required=False)
-        health.update_status("status_files", True, "ok", required=False)
+        health.update_status(
+            HealthComponent.WORKER_MARKERS,
+            True,
+            "ok",
+            required=False,
+            state=ComponentHealthState.RUNNING,
+        )
+        health.update_status(
+            HealthComponent.STATUS_FILES,
+            True,
+            "ok",
+            required=False,
+            state=ComponentHealthState.RUNNING,
+        )
 
     async def _reconcile_once(self) -> None:
         """Execute one pure-native reconciliation cycle."""
@@ -837,16 +896,23 @@ class NativeReconciliationLoop(ReconciliationCore):
             await self._sync_worker_markers(module_states)
         elif self._health is not None:
             self._health.update_status(
-                "worker_markers",
+                HealthComponent.WORKER_MARKERS,
                 False,
                 f"modules query failed: {modules_error}",
                 required=False,
+                state=ComponentHealthState.FAILED,
             )
 
         # Step 5: Read-only observability over /run/silvasonic/*/status.json.
         sf_healthy, sf_details = await asyncio.to_thread(self._status_files_monitor.check)
         if self._health is not None:
-            self._health.update_status("status_files", sf_healthy, sf_details, required=False)
+            self._health.update_status(
+                HealthComponent.STATUS_FILES,
+                sf_healthy,
+                sf_details,
+                required=False,
+                state=ComponentHealthState.RUNNING if sf_healthy else ComponentHealthState.FAILED,
+            )
 
         if modules_error is not None:
             raise CycleAbortedError from None
@@ -871,17 +937,19 @@ class NativeReconciliationLoop(ReconciliationCore):
             return
         if sync_error is not None:
             self._health.update_status(
-                "worker_markers",
+                HealthComponent.WORKER_MARKERS,
                 False,
                 f"marker sync failed: {sync_error}",
                 required=False,
+                state=ComponentHealthState.FAILED,
             )
         elif sync_failed:
             self._health.update_status(
-                "worker_markers",
+                HealthComponent.WORKER_MARKERS,
                 False,
                 f"marker sync failed: {', '.join(sorted(sync_failed))}",
                 required=False,
+                state=ComponentHealthState.FAILED,
             )
         elif module_states.missing:
             parts: list[str] = []
@@ -889,10 +957,11 @@ class NativeReconciliationLoop(ReconciliationCore):
                 parts.append(f"enabled: {', '.join(sorted(module_states.enabled))}")
             parts.append(f"module row missing: {', '.join(sorted(module_states.missing))}")
             self._health.update_status(
-                "worker_markers",
+                HealthComponent.WORKER_MARKERS,
                 False,
                 "; ".join(parts),
                 required=False,
+                state=ComponentHealthState.FAILED,
             )
         else:
             details = (
@@ -900,4 +969,10 @@ class NativeReconciliationLoop(ReconciliationCore):
                 if module_states.enabled
                 else "no workers enabled"
             )
-            self._health.update_status("worker_markers", True, details, required=False)
+            self._health.update_status(
+                HealthComponent.WORKER_MARKERS,
+                True,
+                details,
+                required=False,
+                state=ComponentHealthState.RUNNING,
+            )

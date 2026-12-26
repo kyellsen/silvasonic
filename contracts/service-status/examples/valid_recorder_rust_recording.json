@@ -6,7 +6,8 @@
       "recorder": {
         "details": "recording",
         "healthy": true,
-        "required": true
+        "required": true,
+        "state": "running"
       }
     },
     "live": true,

@@ -2019,6 +2019,13 @@ components:
               pointer: {type: string, description: 'JSON Pointer into the request body, or the parameter name', examples: [/min_confidence]}
               code: {type: string, examples: [out_of_range]}
               detail: {type: string}
+        analyzer:
+          type: string
+          description: 'Analyzer whose models conflicted on `/stats/*` (`422` on `model_id`)'
+        model_ids:
+          type: array
+          items: {type: string}
+          description: 'Model identifiers (`AnalysisModel.id`) present in the requested `/stats/*` window for `analyzer`'
 
     # ───── meta ─────
     Info:

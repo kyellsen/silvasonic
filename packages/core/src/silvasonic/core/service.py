@@ -28,7 +28,9 @@ Usage::
                 ...
 
         async def run(self) -> None:
-            self.health.update_status(\"recording\", True, \"running\")
+            self.health.update_status(
+                HealthComponent.RECORDER, True, state=ComponentHealthState.RUNNING
+            )
             while not self._shutdown_event.is_set():
                 self.health.touch()   # keep watchdog happy
                 await asyncio.sleep(1)
@@ -48,6 +50,7 @@ from typing import Any
 import structlog
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.heartbeat import DEFAULT_HEARTBEAT_INTERVAL_S
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 from silvasonic.core.service_context import _UNSET, ServiceContext, _UnsetType
 
 logger = structlog.get_logger()
@@ -142,7 +145,7 @@ class SilvaService:
         """
         raise NotImplementedError("Subclasses must implement run()")
 
-    async def hold_unhealthy(self, component: str, details: str) -> None:
+    async def hold_unhealthy(self, component: HealthComponent | str, details: str) -> None:
         """Report *component* unhealthy and wait for the shutdown signal.
 
         For a worker that cannot do its work at all, such as one whose model
@@ -162,7 +165,7 @@ class SilvaService:
             details: Why the service cannot work; shown by the health endpoint.
         """
         logger.error("service_held_unhealthy", component=component, details=details)
-        self.health.update_status(component, False, details)
+        self.health.update_status(component, False, details, state=ComponentHealthState.FAILED)
         while not self._shutdown_event.is_set():
             self.health.touch()
             # Waits on the event itself, so a patched ``asyncio.sleep`` cannot make it spin

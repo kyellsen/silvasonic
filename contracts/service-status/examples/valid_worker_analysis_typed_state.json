@@ -1,0 +1,35 @@
+{
+  "contract_version": 1,
+  "service": "birdnet",
+  "instance_id": "birdnet",
+  "timestamp": 1798785002.0,
+  "health": {
+    "status": "ok",
+    "live": true,
+    "components": {
+      "birdnet": {
+        "healthy": true,
+        "details": "",
+        "required": true,
+        "state": "idle"
+      }
+    }
+  },
+  "activity": "idle",
+  "meta": {
+    "resources": {
+      "cpu_percent": 0.4,
+      "memory_mb": 140.0,
+      "num_threads": 2
+    },
+    "analysis": {
+      "backlog_pending": 0,
+      "total_analyzed": 25,
+      "total_detections": 9,
+      "total_errors": 0,
+      "avg_inference_ms": 182.4
+    }
+  },
+  "interval_s": 10.0,
+  "version": "0.13.0+01234567"
+}

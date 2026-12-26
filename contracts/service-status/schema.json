@@ -2,10 +2,190 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://silvasonic.de/contracts/service-status/v1.schema.json",
   "x-contract-name": "service-status",
-  "x-contract-version": "1.0.0",
+  "x-contract-version": "1.1.0",
   "x-source-model": "silvasonic.core.schemas.status.HeartbeatPayload",
   "x-spec-doc": "docs/arch/contracts/service_status.md",
   "$defs": {
+    "AnalysisMeta": {
+      "description": "Typed operational counters reported under ``meta.analysis`` by analysis workers.",
+      "properties": {
+        "backlog_pending": {
+          "default": 0,
+          "description": "Number of recordings currently awaiting analysis by this worker",
+          "minimum": 0,
+          "title": "Backlog Pending",
+          "type": "integer"
+        },
+        "total_analyzed": {
+          "default": 0,
+          "description": "Total recordings analysed since this worker process started",
+          "minimum": 0,
+          "title": "Total Analyzed",
+          "type": "integer"
+        },
+        "total_detections": {
+          "default": 0,
+          "description": "Total detections emitted since this worker process started",
+          "minimum": 0,
+          "title": "Total Detections",
+          "type": "integer"
+        },
+        "total_errors": {
+          "default": 0,
+          "description": "Total analysis errors since this worker process started",
+          "minimum": 0,
+          "title": "Total Errors",
+          "type": "integer"
+        },
+        "avg_inference_ms": {
+          "default": 0.0,
+          "description": "Mean inference duration per analysed recording in milliseconds",
+          "minimum": 0.0,
+          "title": "Avg Inference Ms",
+          "type": "number"
+        },
+        "total_silent": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional count of recordings judged silent by an ultrasonic trigger",
+          "title": "Total Silent"
+        },
+        "total_skipped": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional count of recordings skipped by this worker",
+          "title": "Total Skipped"
+        },
+        "windows_total": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional total spectrogram windows evaluated by this worker",
+          "title": "Windows Total"
+        },
+        "windows_active": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional spectrogram windows exceeding the activity trigger",
+          "title": "Windows Active"
+        }
+      },
+      "title": "AnalysisMeta",
+      "type": "object"
+    },
+    "ComponentHealth": {
+      "description": "Health entry for one named component inside ``health.components``.",
+      "properties": {
+        "healthy": {
+          "description": "Whether this component is currently healthy",
+          "title": "Healthy",
+          "type": "boolean"
+        },
+        "details": {
+          "default": "",
+          "description": "Human-readable detail text for operators and logs; readers use 'state' for lifecycle classification (service-status >= 1.1.0)",
+          "title": "Details",
+          "type": "string"
+        },
+        "required": {
+          "default": true,
+          "description": "Whether an unhealthy component causes overall health.status to be 'error'",
+          "title": "Required",
+          "type": "boolean"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ComponentHealthState"
+            },
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed component lifecycle state (added in service-status 1.1.0); omitted, null, or an unknown non-empty string from a newer v1 minor release is read as absent"
+        }
+      },
+      "required": [
+        "healthy"
+      ],
+      "title": "ComponentHealth",
+      "type": "object"
+    },
+    "ComponentHealthState": {
+      "description": "Closed lifecycle state reported per component in ``health.components``.",
+      "enum": [
+        "running",
+        "idle",
+        "starting",
+        "stopped",
+        "failed"
+      ],
+      "title": "ComponentHealthState",
+      "type": "string"
+    },
+    "HealthComponent": {
+      "description": "Closed vocabulary of health component names reported in ``service-status``.",
+      "enum": [
+        "init",
+        "main",
+        "service",
+        "database",
+        "database_schema",
+        "recorder",
+        "disk_space",
+        "controller",
+        "reconciler",
+        "recorders",
+        "device_scan",
+        "worker_markers",
+        "status_files",
+        "processor",
+        "indexer",
+        "janitor",
+        "upload_worker",
+        "birdnet",
+        "bats",
+        "fleet"
+      ],
+      "title": "HealthComponent",
+      "type": "string"
+    },
     "RecorderStatus": {
       "description": "Typed status payload emitted by the native Recorder (ADR-0042, B-5).\n\nOpen for additive fields within major version 1 (unknown keys ignored by\nreaders).  Contains no ``watchdog_*`` keys and no ``oom_score_adj``.\nKeys read by the Station API (``segments_promoted``, ``clock_synchronized``)\nkeep their existing names.",
       "properties": {
@@ -150,6 +330,76 @@
       ],
       "title": "RecorderStatus",
       "type": "object"
+    },
+    "ServiceHealth": {
+      "additionalProperties": true,
+      "description": "Typed ``health`` object emitted by ``HealthMonitor.get_status()``.",
+      "properties": {
+        "status": {
+          "default": "ok",
+          "description": "Aggregated service health: 'ok' when all required components are healthy and live",
+          "enum": [
+            "ok",
+            "error"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "live": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether the service's liveness watchdog is fresh",
+          "title": "Live"
+        },
+        "components": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ComponentHealth"
+          },
+          "description": "Per-component health entries keyed by HealthComponent (open-on-read for non-empty string keys from newer v1 minor releases)",
+          "propertyNames": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/HealthComponent"
+              },
+              {
+                "minLength": 1,
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Components",
+          "type": "object"
+        }
+      },
+      "title": "ServiceHealth",
+      "type": "object"
+    },
+    "ServiceMeta": {
+      "additionalProperties": true,
+      "description": "Open telemetry map under ``meta`` with typed ``analysis`` counters.",
+      "properties": {
+        "analysis": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AnalysisMeta"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Typed operational counters reported by analysis workers (BirdNET, bats)"
+        }
+      },
+      "title": "ServiceMeta",
+      "type": "object"
     }
   },
   "description": "Heartbeat JSON payload schema (ADR-0019 §2.4, ADR-0041, ADR-0042).\n\nAll services write this schema to ``/run/silvasonic/<instance_id>/status.json``.\nThe native Recorder populates the typed ``recorder`` block (:class:`RecorderStatus`);\nother service-specific telemetry (and legacy Python Recorder fields during the\nStage 1 transition) live inside ``meta``.",
@@ -177,10 +427,8 @@
       "type": "number"
     },
     "health": {
-      "additionalProperties": true,
-      "description": "Service health object emitted by HealthMonitor.get_status(): 'status' ('ok' or 'error'), 'live' (bool), and per-component entries under 'components' ({'healthy': bool, 'details': str, 'required': bool})",
-      "title": "Health",
-      "type": "object"
+      "$ref": "#/$defs/ServiceHealth",
+      "description": "Service health object emitted by HealthMonitor.get_status(): 'status' ('ok' or 'error'), 'live' (bool), and per-component entries under 'components' ({'healthy': bool, 'details': str, 'required': bool, 'state'?: enum})"
     },
     "activity": {
       "description": "Current high-level activity label (e.g. 'recording', 'standby', 'stopped', 'running')",
@@ -188,10 +436,8 @@
       "type": "string"
     },
     "meta": {
-      "additionalProperties": true,
-      "description": "Open telemetry map; conventionally includes 'resources' and optional service-specific sections",
-      "title": "Meta",
-      "type": "object"
+      "$ref": "#/$defs/ServiceMeta",
+      "description": "Open telemetry map; conventionally includes 'resources', typed 'analysis' counters for analysis workers, and optional service-specific sections"
     },
     "interval_s": {
       "anyOf": [

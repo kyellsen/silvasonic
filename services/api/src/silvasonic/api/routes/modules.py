@@ -65,7 +65,7 @@ def views(
             state, message = module_state(module, components[module.id], NO_HEARTBEAT, now)
             beats = heartbeats.of_service(module.id)
             activity = analyzer_activity(
-                beats[0].meta if beats else {},
+                beats[0].meta if beats else None,
                 reading.analysis.pending_by_analyzer.get(module.id),
             )
         result.append(

@@ -72,6 +72,7 @@ from silvasonic.core.database.schema import (
 )
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.health import report_condition
+from silvasonic.core.schemas.status import HealthComponent
 from silvasonic.core.settings import DatabaseSettings
 from sqlalchemy import event
 from sqlalchemy.engine import Connection
@@ -93,7 +94,7 @@ _BEGIN_KEY = "silvasonic_transaction_started"
 READ_SNAPSHOT = "silvasonic_read_snapshot"
 
 #: The health component a refused schema version is reported as.
-SCHEMA_HEALTH_COMPONENT = "database_schema"
+SCHEMA_HEALTH_COMPONENT: HealthComponent = HealthComponent.DATABASE_SCHEMA
 
 # Raw SQL (``text()``) bypasses the SQLAlchemy column types.  These adapters
 # make a parameter bound there land in the same form the ORM stores: a UUID

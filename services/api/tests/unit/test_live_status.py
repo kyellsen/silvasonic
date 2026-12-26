@@ -63,6 +63,7 @@ def recorder_beat(
     start_count: int = 1,
     segments_promoted: int = 0,
     clock_synchronized: bool | None = True,
+    level_dbfs: float | None = None,
 ) -> HeartbeatPayload:
     """A typed native Recorder status payload."""
     return HeartbeatPayload(
@@ -83,6 +84,7 @@ def recorder_beat(
             frames_dropped=0,
             segments_promoted=segments_promoted,
             clock_synchronized=clock_synchronized,
+            level_dbfs=level_dbfs,
         ),
     )
 
@@ -248,6 +250,19 @@ class TestRecordingActivity:
         assert (result.segment_count, result.restart_count, result.restart_limit) == (12, 1, None)
         assert "restart_limit" not in result.model_dump(mode="json")
         assert result.last_segment_at == NOW
+
+    def test_level_dbfs_reaches_recording_activity(self) -> None:
+        """Recorder ``level_dbfs`` flows into ``RecordingActivity``; ``None`` otherwise."""
+        payload = recorder_beat("0869-0389-1", state="recording", level_dbfs=-18.25)
+        result = activity.activity_of(mic(), NOW, beats(payload))
+        assert result.level_dbfs == -18.25
+        assert result.model_dump(mode="json")["level_dbfs"] == -18.25
+
+        silent = recorder_beat("0869-0389-1", state="recording", level_dbfs=None)
+        assert activity.activity_of(mic(), NOW, beats(silent)).level_dbfs is None
+
+        stopped = activity.activity_of(mic(enabled=False), NOW, beats(payload))
+        assert stopped.level_dbfs is None
 
     @pytest.mark.parametrize(
         ("values", "available", "state", "reason"),

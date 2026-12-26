@@ -58,6 +58,7 @@ from silvasonic.core.database.schema import ForeignDatabaseError, SchemaVersionE
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.runtime_status import CONTAINER_RUNTIME_PATH
 from silvasonic.core.schemas.api import API_VERSION
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.core.settings import DatabaseSettings
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
@@ -431,7 +432,9 @@ def create_app(
         log_hub_started = False
         try:
             app.state.ctx = ctx
-            ctx.health.update_status("main", True, "serving")
+            ctx.health.update_status(
+                HealthComponent.MAIN, True, "serving", state=ComponentHealthState.RUNNING
+            )
             await warm_dummy_hash()
             await log_hub.start()
             log_hub_started = True

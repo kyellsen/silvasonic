@@ -2,8 +2,9 @@
 
 use crate::clock::{is_clock_synced, now_utc_parts};
 use crate::contracts::{
-    is_valid_instance_id, parse_service_status, OutputFormatKind, RecorderConfigDoc, RecorderState,
-    RecorderStatus, RecorderStatusReason, ServiceStatusDoc,
+    is_valid_instance_id, parse_service_status, ComponentHealth, ComponentHealthState,
+    HealthComponent, OutputFormatKind, RecorderConfigDoc, RecorderState, RecorderStatus,
+    RecorderStatusReason, ServiceHealth, ServiceMeta, ServiceStatusDoc,
 };
 use crate::durable::RescueReport;
 use crate::stats::RecordingStats;
@@ -435,7 +436,7 @@ impl StatusTracker {
         let overruns = stats_snap.total_overruns;
         let short_segments = stats_snap.short_segments_json;
 
-        let (healthy, live, component_details) = match snap.state {
+        let (healthy, live, component_state, component_details) = match snap.state {
             RecorderState::Recording => {
                 let details = match snap.reason {
                     Some(RecorderStatusReason::ConfigRejected) => {
@@ -444,35 +445,44 @@ impl StatusTracker {
                     }
                     _ => "recording".to_string(),
                 };
-                (true, true, details)
+                (true, true, ComponentHealthState::Running, details)
             }
             RecorderState::Standby => {
                 let reason = snap.reason.unwrap_or(RecorderStatusReason::NoConfig);
                 let is_ok = reason == RecorderStatusReason::NoConfig;
-                (is_ok, true, format!("standby: {}", reason.as_str()))
+                let state = if is_ok {
+                    ComponentHealthState::Starting
+                } else {
+                    ComponentHealthState::Failed
+                };
+                (is_ok, true, state, format!("standby: {}", reason.as_str()))
             }
             RecorderState::Stopped => {
                 let reason = snap.reason.unwrap_or(RecorderStatusReason::Signal);
                 let is_ok = reason == RecorderStatusReason::Signal;
-                (is_ok, false, format!("stopped: {}", reason.as_str()))
+                let state = if is_ok {
+                    ComponentHealthState::Stopped
+                } else {
+                    ComponentHealthState::Failed
+                };
+                (is_ok, false, state, format!("stopped: {}", reason.as_str()))
             }
         };
 
-        let mut health = BTreeMap::new();
-        health.insert(
-            "status".to_string(),
-            json!(if healthy { "ok" } else { "error" }),
-        );
-        health.insert("live".to_string(), json!(live));
-        health.insert(
-            "components".to_string(),
-            json!({
-                "recorder": {
-                    "healthy": healthy,
-                    "details": component_details,
-                    "required": true,
-                }
-            }),
+        let mut health = ServiceHealth {
+            status: if healthy { "ok" } else { "error" }.to_string(),
+            live: Some(live),
+            components: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        health.insert_component(
+            HealthComponent::Recorder,
+            ComponentHealth {
+                healthy,
+                details: component_details,
+                required: true,
+                state: Some(component_state),
+            },
         );
 
         let mut recording_meta = Map::new();
@@ -531,7 +541,7 @@ impl StatusTracker {
             );
         }
 
-        let mut meta = BTreeMap::new();
+        let mut meta = ServiceMeta::default();
         meta.insert("uptime_s".to_string(), json!(uptime_s));
         meta.insert("resources".to_string(), resources);
         meta.insert("recording".to_string(), Value::Object(recording_meta));
@@ -835,24 +845,28 @@ pub fn record_stop_with_invocation(
     recording_meta.retain(|k, _| !k.starts_with("watchdog_") && k != "oom_score_adj");
 
     let healthy = reason == RecorderStatusReason::Signal;
-    let mut health = BTreeMap::new();
-    health.insert(
-        "status".to_string(),
-        json!(if healthy { "ok" } else { "error" }),
-    );
-    health.insert("live".to_string(), json!(false));
-    health.insert(
-        "components".to_string(),
-        json!({
-            "recorder": {
-                "healthy": healthy,
-                "details": format!("stopped: {}", reason.as_str()),
-                "required": true,
-            }
-        }),
+    let component_state = if healthy {
+        ComponentHealthState::Stopped
+    } else {
+        ComponentHealthState::Failed
+    };
+    let mut health = ServiceHealth {
+        status: if healthy { "ok" } else { "error" }.to_string(),
+        live: Some(false),
+        components: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    };
+    health.insert_component(
+        HealthComponent::Recorder,
+        ComponentHealth {
+            healthy,
+            details: format!("stopped: {}", reason.as_str()),
+            required: true,
+            state: Some(component_state),
+        },
     );
 
-    let mut meta = BTreeMap::new();
+    let mut meta = ServiceMeta::default();
     meta.insert(
         "resources".to_string(),
         json!({

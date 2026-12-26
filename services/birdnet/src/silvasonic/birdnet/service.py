@@ -62,6 +62,12 @@ from silvasonic.core.schemas.birdnet_models import (
 )
 from silvasonic.core.schemas.detections import BirdnetDetectionDetails
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings, valid_section
+from silvasonic.core.schemas.status import (
+    ANALYSIS_META_KEY,
+    AnalysisMeta,
+    ComponentHealthState,
+    HealthComponent,
+)
 from silvasonic.core.service import SilvaService
 from silvasonic.core.worker_marker import (
     is_marker_present,
@@ -437,18 +443,17 @@ class BirdNETService(SilvaService):
         return self.birdnet_config.model if self.birdnet_config else self.model.key
 
     def get_extra_meta(self) -> dict[str, Any]:
-        """Inject backlog and operational metrics into the Redis heartbeat (Phase 5)."""
-        return {
-            "analysis": {
-                "backlog_pending": self._backlog_pending,
-                "total_analyzed": self.stats.total_analyzed,
-                "total_detections": self.stats.total_hits,
-                "total_errors": self.stats.total_errors,
-                "avg_inference_ms": round(
-                    (self.stats.total_duration_s / max(1, self.stats.total_analyzed)) * 1000, 1
-                ),
-            },
-        }
+        """Inject backlog and operational metrics into the heartbeat (Phase 5)."""
+        counters = AnalysisMeta(
+            backlog_pending=self._backlog_pending,
+            total_analyzed=self.stats.total_analyzed,
+            total_detections=self.stats.total_hits,
+            total_errors=self.stats.total_errors,
+            avg_inference_ms=round(
+                (self.stats.total_duration_s / max(1, self.stats.total_analyzed)) * 1000, 1
+            ),
+        )
+        return {ANALYSIS_META_KEY: counters.model_dump(exclude_none=True)}
 
     async def load_config(self) -> None:
         """Load runtime configuration from the database.
@@ -913,7 +918,12 @@ class BirdNETService(SilvaService):
                 if self._shutdown_event.is_set():
                     raise _ShutdownRequestedError from exc
                 log.warning("birdnet.model_registration_retry", model=model.key, error=str(exc))
-                self.health.update_status("birdnet", False, "database_unavailable")
+                self.health.update_status(
+                    HealthComponent.BIRDNET,
+                    False,
+                    "database_unavailable",
+                    state=ComponentHealthState.FAILED,
+                )
                 self.health.touch()
                 if await wait_or_shutdown(
                     self._shutdown_event, self.env_settings.DB_RETRY_INTERVAL_S
@@ -1029,10 +1039,10 @@ class BirdNETService(SilvaService):
 
     def _enter_idle_state(self) -> None:
         """Report healthy idle state for liveness and status heartbeats."""
-        self.health.update_status("birdnet", True, "idle")
+        self.health.update_status(HealthComponent.BIRDNET, True, state=ComponentHealthState.IDLE)
         self.health.touch()
         if self._ctx.heartbeat is not None:
-            self._ctx.heartbeat.set_activity("idle")
+            self._ctx.heartbeat.set_activity(ComponentHealthState.IDLE.value)
 
     def _ensure_configs(self) -> None:
         """Ensure ``birdnet_config`` and ``station_config`` hold at least defaults."""
@@ -1057,14 +1067,19 @@ class BirdNETService(SilvaService):
 
     async def _ready_model(self) -> tuple[AcousticEngine, list[str]] | None:
         """Load the configured model chain or hold unhealthy until stopped."""
-        self.health.update_status("birdnet", True, "initializing native engine")
+        self.health.update_status(
+            HealthComponent.BIRDNET,
+            True,
+            "initializing native engine",
+            state=ComponentHealthState.STARTING,
+        )
         try:
             return await self._activate_or_fall_back(self._wanted())
         except _ShutdownRequestedError:
             return None
         except Exception as e:
             log.error("birdnet.init_failed", error=str(e))
-            await self.hold_unhealthy("birdnet", str(e))
+            await self.hold_unhealthy(HealthComponent.BIRDNET, str(e))
             return None
 
     async def _ready_model_while_marked(
@@ -1167,7 +1182,12 @@ class BirdNETService(SilvaService):
                         # runtime kept), not the image.  End; the Controller
                         # starts a fresh process, whose start steps down the
                         # chain or holds.
-                        self.health.update_status("birdnet", False, "no model could be loaded")
+                        self.health.update_status(
+                            HealthComponent.BIRDNET,
+                            False,
+                            "no model could be loaded",
+                            state=ComponentHealthState.FAILED,
+                        )
                         return False
                     engine, labels = switched
                     await self._release_exhausted()
@@ -1188,7 +1208,9 @@ class BirdNETService(SilvaService):
                     self._backlog_pending = await count_pending(ANALYZER_KEY)
 
                 try:
-                    self.health.update_status("birdnet", True, "polling")
+                    self.health.update_status(
+                        HealthComponent.BIRDNET, True, state=ComponentHealthState.IDLE
+                    )
 
                     recording = await self._claim_next_recording()
                     if recording is None:
@@ -1219,7 +1241,12 @@ class BirdNETService(SilvaService):
                         continue
 
                     # Process — no database transaction is open while the model runs
-                    self.health.update_status("birdnet", True, f"analyzing {recording.id}")
+                    self.health.update_status(
+                        HealthComponent.BIRDNET,
+                        True,
+                        f"analyzing {recording.id}",
+                        state=ComponentHealthState.RUNNING,
+                    )
                     start_time = time.perf_counter()
 
                     try:
@@ -1302,7 +1329,12 @@ class BirdNETService(SilvaService):
                 except Exception as exc:
                     # Soft-fail transient DB errors or post-rollback persistence failures (ADR-0030)
                     log.warning("birdnet.db_cycle_failed", error=str(exc))
-                    self.health.update_status("birdnet", False, "database_unavailable")
+                    self.health.update_status(
+                        HealthComponent.BIRDNET,
+                        False,
+                        "database_unavailable",
+                        state=ComponentHealthState.FAILED,
+                    )
                     retry_s = (
                         min(
                             self.env_settings.DB_RETRY_INTERVAL_S,
@@ -1328,9 +1360,11 @@ class BirdNETService(SilvaService):
             initial = [loaded]
             loaded = None
             await self._release_exhausted()
-            self.health.update_status("birdnet", True, "idle")
+            self.health.update_status(
+                HealthComponent.BIRDNET, True, state=ComponentHealthState.IDLE
+            )
             if self._ctx.heartbeat is not None:
-                self._ctx.heartbeat.set_activity("running")
+                self._ctx.heartbeat.set_activity(ComponentHealthState.RUNNING.value)
             await self._poll_loop(initial, marker=None)
             self.stats.emit_final_summary()
             return
@@ -1359,9 +1393,11 @@ class BirdNETService(SilvaService):
                 initial = [loaded]
                 loaded = None
                 await self._release_exhausted()
-                self.health.update_status("birdnet", True, "idle")
+                self.health.update_status(
+                    HealthComponent.BIRDNET, True, state=ComponentHealthState.IDLE
+                )
                 if self._ctx.heartbeat is not None:
-                    self._ctx.heartbeat.set_activity("running")
+                    self._ctx.heartbeat.set_activity(ComponentHealthState.RUNNING.value)
 
                 deactivated = await self._poll_loop(initial, marker=marker)
                 if self._shutdown_event.is_set() or not deactivated:
