@@ -280,6 +280,8 @@ class StandinState:
     access_points: list[AccessPointState] = field(default_factory=list)
     profiles: dict[str, ProfileRecord] = field(default_factory=dict)  # path -> record
     checkpoints: dict[str, CheckpointRecord] = field(default_factory=dict)
+    vanished_active_connections: list[str] = field(default_factory=list)
+    vanished_profiles: list[str] = field(default_factory=list)
 
     # Test controls & audit log
     fail_scan: bool = False
@@ -566,6 +568,18 @@ class NetworkManagerStandin:
         self.state.access_points.append(ap)
         return path
 
+    def seed_vanished_active_connection(self) -> str:
+        """Add an active-connection path to ``ActiveConnections`` without exporting it."""
+        path = f"/org/freedesktop/NetworkManager/ActiveConnection/{900 + self.state.next_id()}"
+        self.state.vanished_active_connections.append(path)
+        return path
+
+    def seed_vanished_profile(self) -> str:
+        """Add a profile path to ``ListConnections`` without exporting its D-Bus object."""
+        path = f"/org/freedesktop/NetworkManager/Settings/{900 + self.state.next_id()}"
+        self.state.vanished_profiles.append(path)
+        return path
+
     def find_profile_by_uuid(self, profile_uuid: str) -> ProfileRecord | None:
         """Look up a stored profile record by UUID."""
         for rec in self.state.profiles.values():
@@ -647,6 +661,7 @@ class NetworkManagerStandin:
             and self.find_profile_by_uuid(self.state.active_ap_uuid) is not None
         ):
             paths.append(self.AP_ACTIVE_PATH)
+        paths.extend(self.state.vanished_active_connections)
         return paths
 
     def _export_root_objects(self) -> None:
@@ -875,7 +890,7 @@ class NetworkManagerStandin:
             @_dbus_method(dbus_service, name="ListConnections", annotations={"return": "ao"})
             def list_connections(self) -> Any:
                 st.method_log.append((NM_SETTINGS_PATH, "ListConnections"))
-                return list(st.profiles.keys())
+                return [*st.profiles.keys(), *st.vanished_profiles]
 
             @_dbus_method(
                 dbus_service,

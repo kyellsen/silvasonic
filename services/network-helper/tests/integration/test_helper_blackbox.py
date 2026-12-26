@@ -377,6 +377,10 @@ def _apply_given_state(
 
     for _ in range(int(given.get("vanished_access_points", 0))):
         standin.seed_vanished_access_point()
+    for _ in range(int(given.get("vanished_active_connections", 0))):
+        standin.seed_vanished_active_connection()
+    for _ in range(int(given.get("vanished_profiles", 0))):
+        standin.seed_vanished_profile()
 
     if "next_activation" in given:
         na = given["next_activation"]
@@ -560,6 +564,65 @@ class TestWireVectorsThroughProcess:
         # Handle live-checkpoint restart recovery scenarios
         if "recovery_scenario" in case:
             scenario = case["recovery_scenario"]
+            if scenario == "nm_absent_timeout":
+                await standin.stop()
+                state_dir.mkdir(parents=True, exist_ok=True)
+                state_path.write_text(
+                    json.dumps(
+                        {
+                            "network_id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+                            "replaces_network_id": None,
+                            "ssid": "example-guest",
+                            "outcome": "running",
+                            "reason": None,
+                            "started_at": (datetime.now(UTC) - timedelta(hours=3)).isoformat(),
+                            "finished_at": None,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                helper_nm = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                await helper_nm.start()
+                try:
+                    # Must stay running (refusing writes) even with old started_at
+                    r0 = await helper_nm.call_op("add_network", {"ssid": "must-stay-locked-0"})
+                    assert r0["ok"] is False
+                    assert r0["error"]["code"] == "trial_running"
+
+                    await asyncio.sleep(0.5)
+                    r1 = await helper_nm.call_op("add_network", {"ssid": "must-stay-locked-1"})
+                    assert r1["ok"] is False
+                    assert r1["error"]["code"] == "trial_running"
+
+                    # Wait for monotonic timeout (2 s) while NM stays absent
+                    deadline = asyncio.get_running_loop().time() + 8.0
+                    while asyncio.get_running_loop().time() < deadline:
+                        disk = json.loads(state_path.read_text(encoding="utf-8"))
+                        if disk["outcome"] != "running":
+                            break
+                        await asyncio.sleep(0.1)
+                    else:
+                        raise AssertionError("Monotonic NM-absent timeout never resolved trial")
+
+                    await standin.start()
+                    st = await helper_nm.call_op("status")
+                    assert st["ok"] is True
+                    final = st["result"]["last_trial"]
+                    assert final["outcome"] == case["expected_last_trial_outcome"]
+                    assert final["reason"] == case["expected_last_trial_reason"]
+                    assert final["finished_at"] is not None
+                finally:
+                    res_nm = await helper_nm.stop()
+                    assert res_nm.returncode == case.get("expected_exit_code", 0)
+                return
+
             standin.seed_wifi_profile(ssid="stable-net", password="stable-password-1", active=True)
             target_id = standin.seed_wifi_profile(
                 ssid="candidate-net", password="candidate-password-1"
@@ -673,6 +736,10 @@ class TestWireVectorsThroughProcess:
         if precreate_dir_state:
             helper.state_path.mkdir(parents=True, exist_ok=True)
 
+        precreate_dir_country = bool(case.get("precreate_dir_at_country_path"))
+        if precreate_dir_country:
+            (helper.state_dir / "wifi-country").mkdir(parents=True, exist_ok=True)
+
         readonly_state = bool(case.get("readonly_state_dir"))
         if readonly_state:
             helper.state_dir.mkdir(parents=True, exist_ok=True)
@@ -775,14 +842,25 @@ class TestWireVectorsThroughProcess:
                     assert st0["result"]["wifi"]["country"] == case["expected_initial_country"]
                 if "set_country" in case:
                     upd = await helper.call_op("update_wifi", {"country": case["set_country"]})
-                    assert upd["ok"] is True
-                    assert upd["result"]["country"] == case["expected_updated_country"]
-                    assert (helper.state_dir / "wifi-country").read_text(encoding="utf-8") == case[
-                        "expected_persisted_country_file"
-                    ]
-                    st1 = await helper.call_op("status")
-                    assert st1["ok"] is True
-                    assert st1["result"]["wifi"]["country"] == case["expected_updated_country"]
+                    if "expect_country_update_error" in case:
+                        assert upd["ok"] is False
+                        assert upd["error"]["code"] == case["expect_country_update_error"]
+                        if case.get("expect_no_temp_files_in_state_dir"):
+                            leftovers = [
+                                p.name
+                                for p in helper.state_dir.iterdir()
+                                if p.name != "wifi-country"
+                            ]
+                            assert leftovers == [], f"Leftover temp files in state dir: {leftovers}"
+                    else:
+                        assert upd["ok"] is True
+                        assert upd["result"]["country"] == case["expected_updated_country"]
+                        assert (helper.state_dir / "wifi-country").read_text(encoding="utf-8") == (
+                            case["expected_persisted_country_file"]
+                        )
+                        st1 = await helper.call_op("status")
+                        assert st1["ok"] is True
+                        assert st1["result"]["wifi"]["country"] == case["expected_updated_country"]
             finally:
                 result = await helper.stop(sig=stop_sig)
                 assert result.returncode == expected_rc
@@ -1889,6 +1967,123 @@ class TestOperationsAndSafetyThroughProcess:
             assert standin.find_profile_by_uuid(new_id) is not None
         finally:
             assert (await helper.stop()).returncode == 0
+
+    async def test_trial_and_recovery_survive_vanished_active_connection_and_profile(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """Finding 1: vanished active connections and profiles must not break trials or recovery."""
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="resilient-trial", password="old-password-1", active=False
+        )
+        target_id = standin.seed_wifi_profile(ssid="resilient-trial", password="example-password")
+        standin.seed_vanished_active_connection()
+        standin.seed_vanished_profile()
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            conn = await helper.call_op("connect", {"network_id": target_id})
+            assert conn["ok"] is True
+            final = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert final["outcome"] == "connected"
+            assert final["reason"] is None
+        finally:
+            assert (await helper.stop()).returncode == 0
+
+        # Recovery with vanished active connection & vanished profile still sees target_id
+        # connected and removes replaces_network_id.
+        helper2 = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        helper2.state_dir.mkdir(parents=True, exist_ok=True)
+        helper2.state_path.write_text(
+            json.dumps(
+                {
+                    "network_id": target_id,
+                    "replaces_network_id": old_id,
+                    "ssid": "resilient-trial",
+                    "outcome": "running",
+                    "reason": None,
+                    "started_at": datetime.now(UTC).isoformat(),
+                    "finished_at": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        await helper2.start()
+        try:
+            st = await helper2.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["last_trial"]["outcome"] == "connected"
+            assert standin.find_profile_by_uuid(old_id) is None
+        finally:
+            assert (await helper2.stop()).returncode == 0
+
+    async def test_kill_during_activate_connection_preserves_trial_lock_on_restart(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """Finding 5: killing helper mid-ActivateConnection must already have last_trial.json."""
+        work_dir, daemon, standin = nm_env
+        standin.seed_wifi_profile(ssid="stable-net", password="stable-password-1", active=True)
+        target_id = standin.seed_wifi_profile(
+            ssid="slow-activate-net", password="candidate-password-1"
+        )
+        standin.state.activate_call_delay_s = 0.4
+        standin.state.next_activation = ActivationPlan(hang=True)
+
+        helper1 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "3"},
+        )
+        await helper1.start()
+
+        # Start connect in background; kill helper1 as soon as ActivateConnection arrives
+        connect_task = asyncio.create_task(
+            helper1.call_op("connect", {"network_id": target_id}, timeout_s=5.0)
+        )
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while not any(m == "ActivateConnection" for _, m in standin.state.method_log):
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError("ActivateConnection was not called")
+            await asyncio.sleep(0.02)
+
+        assert (await helper1.stop(sig=signal.SIGKILL)).returncode == -signal.SIGKILL
+        connect_task.cancel()
+        with pytest.raises((asyncio.CancelledError, AssertionError, OSError)):
+            await connect_task
+
+        assert len(standin.state.checkpoints) == 1
+        assert helper1.state_path.is_file(), (
+            "last_trial.json must be written before ActivateConnection"
+        )
+
+        # Restarted helper sees running trial + live checkpoint and keeps write lock
+        helper2 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            state_dir=helper1.state_dir,
+            state_path=helper1.state_path,
+            socket_path=helper1.socket_path,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "3"},
+        )
+        await helper2.start()
+        try:
+            st = await helper2.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["last_trial"]["outcome"] == "running"
+
+            blocked = await helper2.call_op("add_network", {"ssid": "must-not-vanish"})
+            assert blocked["ok"] is False
+            assert blocked["error"]["code"] == "trial_running"
+
+            final = await _poll_trial_finished(helper2, timeout_s=8.0)
+            assert final["outcome"] == "rolled_back"
+            assert final["reason"] == "timeout"
+        finally:
+            assert (await helper2.stop()).returncode == 0
 
     async def test_unwritable_state_dir_does_not_lock_helper_in_trial_running(
         self,
