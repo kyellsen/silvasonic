@@ -600,6 +600,86 @@ def _assert_no_secrets_in_event(
     _walk(payload_dict, "")
 
 
+def _parse_ledger_bytes(
+    ledger_path: Path, raw: bytes, *, tolerate_torn_tail: bool
+) -> tuple[list[LedgerEvent], str | None]:
+    if not raw:
+        return [], None
+
+    raw_lines = raw.split(b"\n")
+    has_trailing_nl = raw.endswith(b"\n")
+    tail_warning: str | None = None
+    if has_trailing_nl:
+        raw_lines = raw_lines[:-1]
+    elif tolerate_torn_tail:
+        tail_warning = (
+            f"last line of ledger {ledger_path.name} (line {len(raw_lines)}) is incomplete "
+            "(missing trailing newline; a write may be in progress or was interrupted)"
+        )
+        raw_lines = raw_lines[:-1]
+    else:
+        raise TornLedgerError(
+            ledger_path,
+            line_number=len(raw_lines),
+            reason="missing trailing newline (interrupted write)",
+        )
+
+    events: list[LedgerEvent] = []
+    total_lines = len(raw_lines)
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        is_last = line_no == total_lines and has_trailing_nl
+        if not raw_line.strip():
+            if is_last and tolerate_torn_tail:
+                tail_warning = (
+                    f"last line of ledger {ledger_path.name} (line {line_no}) is blank/incomplete"
+                )
+                break
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(ledger_path, line_number=line_no, reason="blank line in JSONL ledger")
+        try:
+            text_line = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if is_last and tolerate_torn_tail:
+                tail_warning = (
+                    f"last line of ledger {ledger_path.name} (line {line_no}) has incomplete "
+                    f"UTF-8 ({exc})"
+                )
+                break
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(
+                ledger_path, line_number=line_no, reason=f"invalid UTF-8 bytes ({exc})"
+            ) from exc
+        try:
+            parsed = json.loads(text_line)
+        except json.JSONDecodeError as exc:
+            if is_last and tolerate_torn_tail:
+                tail_warning = (
+                    f"last line of ledger {ledger_path.name} (line {line_no}) is truncated JSON "
+                    f"({exc.msg})"
+                )
+                break
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(
+                ledger_path, line_number=line_no, reason=f"invalid JSON ({exc.msg})"
+            ) from exc
+        if not isinstance(parsed, dict):
+            if is_last and tolerate_torn_tail:
+                tail_warning = (
+                    f"last line of ledger {ledger_path.name} (line {line_no}) is not a JSON object"
+                )
+                break
+            err_cls = TornLedgerError if is_last else LedgerCorruptionError
+            raise err_cls(ledger_path, line_number=line_no, reason="JSON value must be an object")
+        try:
+            events.append(LedgerEvent.from_dict(parsed))
+        except ValueError as exc:
+            # A complete JSON object with an unsupported schema/event kind is schema corruption,
+            # not an interrupted/torn write (L7).
+            raise LedgerCorruptionError(ledger_path, line_number=line_no, reason=str(exc)) from exc
+
+    return events, tail_warning
+
+
 def _read_ledger_unlocked(ledger_path: Path) -> list[LedgerEvent]:
     try:
         st = os.lstat(ledger_path)
@@ -612,52 +692,42 @@ def _read_ledger_unlocked(ledger_path: Path) -> list[LedgerEvent]:
         raise LedgerError(f"refusing symlink or non-regular ledger file: {ledger_path}")
 
     raw = ledger_path.read_bytes()
-    if not raw:
-        return []
-
-    raw_lines = raw.split(b"\n")
-    has_trailing_nl = raw.endswith(b"\n")
-    if has_trailing_nl:
-        raw_lines = raw_lines[:-1]
-    else:
-        raise TornLedgerError(
-            ledger_path,
-            line_number=len(raw_lines),
-            reason="missing trailing newline (interrupted write)",
-        )
-
-    events: list[LedgerEvent] = []
-    total_lines = len(raw_lines)
-    for line_no, raw_line in enumerate(raw_lines, start=1):
-        is_last = line_no == total_lines
-        if not raw_line.strip():
-            err_cls = TornLedgerError if is_last else LedgerCorruptionError
-            raise err_cls(ledger_path, line_number=line_no, reason="blank line in JSONL ledger")
-        try:
-            text_line = raw_line.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            err_cls = TornLedgerError if is_last else LedgerCorruptionError
-            raise err_cls(
-                ledger_path, line_number=line_no, reason=f"invalid UTF-8 bytes ({exc})"
-            ) from exc
-        try:
-            parsed = json.loads(text_line)
-        except json.JSONDecodeError as exc:
-            err_cls = TornLedgerError if is_last else LedgerCorruptionError
-            raise err_cls(
-                ledger_path, line_number=line_no, reason=f"invalid JSON ({exc.msg})"
-            ) from exc
-        if not isinstance(parsed, dict):
-            err_cls = TornLedgerError if is_last else LedgerCorruptionError
-            raise err_cls(ledger_path, line_number=line_no, reason="JSON value must be an object")
-        try:
-            events.append(LedgerEvent.from_dict(parsed))
-        except ValueError as exc:
-            # A complete JSON object with an unsupported schema/event kind is schema corruption,
-            # not an interrupted/torn write (L7).
-            raise LedgerCorruptionError(ledger_path, line_number=line_no, reason=str(exc)) from exc
-
+    events, _warning = _parse_ledger_bytes(ledger_path, raw, tolerate_torn_tail=False)
     return events
+
+
+def read_ledger_lenient_tail(ledger_path: Path) -> tuple[list[LedgerEvent], str | None]:
+    """Read-only lock-free ledger read that tolerates a half-written last line (R4)."""
+    try:
+        st = os.lstat(ledger_path)
+    except FileNotFoundError:
+        return [], None
+    except OSError as exc:
+        raise LedgerError(f"cannot stat ledger {ledger_path}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise LedgerError(f"refusing symlink or non-regular ledger file: {ledger_path}")
+
+    raw = ledger_path.read_bytes()
+    return _parse_ledger_bytes(ledger_path, raw, tolerate_torn_tail=True)
+
+
+def read_claims_readonly(ledger_path: Path) -> dict[str, dict[str, Any]]:
+    """Best-effort lock-free read of ``.claims.json`` for read-only status inspection (R4)."""
+    try:
+        return _read_active_claims_unlocked(ledger_path)
+    except LedgerError:
+        return {}
+
+
+def is_started_event_refused(ev: LedgerEvent, claim_rec: Mapping[str, Any]) -> bool:
+    """Return True if *ev* is a ``started`` event marked pre-write refused in claims."""
+    return _is_started_event_refused(ev, claim_rec)
+
+
+def is_live_claim_entry(entry: Mapping[str, Any] | None, *, exclude_self: bool = True) -> bool:
+    """Return True if *entry* holds an active claim owned by a live process."""
+    return _is_live_claim_entry(entry, exclude_self=exclude_self)
 
 
 def read_ledger(ledger_path: Path) -> list[LedgerEvent]:
@@ -1583,3 +1653,205 @@ def record_replaced(
     )
     append_event(ledger_path, event, redactor=redactor)
     return event
+
+
+def reserve_stations_for_deliver(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_names: Sequence[str],
+    station_ids: Mapping[str, str | None] | None = None,
+) -> tuple[str, ...]:
+    """Atomically claim *station_names* in ``.claims.json`` for ``deliver`` (R14)."""
+    unique_names = tuple(dict.fromkeys(station_names))
+    if not unique_names:
+        return ()
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        for name in unique_names:
+            active = claims.get(name)
+            if _is_live_claim_entry(active):
+                assert active is not None
+                raise LedgerError(
+                    f"station {name!r} has an active claim held by live process {active['pid']}"
+                )
+        pid = os.getpid()
+        starttime = _proc_starttime(pid)
+        for name in unique_names:
+            prior_entry = claims.get(name)
+            entry: dict[str, Any] = {"pid": pid, "starttime": starttime}
+            sid = station_ids.get(name) if station_ids is not None else None
+            if sid is not None:
+                entry["station_id"] = sid
+            elif prior_entry is not None and isinstance(prior_entry.get("station_id"), str):
+                entry["station_id"] = prior_entry["station_id"]
+            if prior_entry is not None:
+                if "refused_started_timestamps" in prior_entry:
+                    entry["refused_started_timestamps"] = list(
+                        prior_entry["refused_started_timestamps"]
+                    )
+                if "refused_started_attempt_ids" in prior_entry:
+                    entry["refused_started_attempt_ids"] = list(
+                        prior_entry["refused_started_attempt_ids"]
+                    )
+            claims[name] = entry
+        _write_active_claims_unlocked(ledger_path, claims)
+    return unique_names
+
+
+def release_stations_reservations(ledger_path: Path, station_names: Sequence[str]) -> None:
+    """Release active claims held by the current process for *station_names* (R14)."""
+    for name in dict.fromkeys(station_names):
+        release_station_reservation(ledger_path, name)
+
+
+def reserve_station_for_retire(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str,
+) -> StationReservation:
+    """Atomically claim *station_name* in ``.claims.json`` for ``retire`` (R10, R14)."""
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        matched = [(n, h) for n, h in candidates if n == station_name]
+        if not matched:
+            raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+        name, host = matched[0]
+
+        active = claims.get(name)
+        if _is_live_claim_entry(active):
+            assert active is not None
+            raise LedgerError(
+                f"station {name!r} has an active claim held by live process {active['pid']}"
+            )
+
+        st_events = [ev for ev in events if ev.name == name]
+        if not st_events:
+            raise LedgerError(
+                f"station {name!r} has never been written in the ledger and cannot be retired"
+            )
+        last = st_events[-1]
+        if last.host.lower() != host.lower():
+            raise LedgerError(f"station {name!r} is recorded with host {last.host!r}, not {host!r}")
+        last_completed = _last_completed_event(st_events)
+        anchor = last_completed if last_completed is not None else last
+        _record_active_claim_unlocked(ledger_path, name, station_id=last.station_id)
+        return StationReservation(
+            name=name,
+            host=host,
+            station_id=last.station_id,
+            is_retry=False,
+            prior_token_ids=(),
+            previous_medium=anchor.medium,
+            prior_bundle_release=anchor.bundle_release,
+            prior_bundle_sha256=anchor.bundle_sha256,
+            prior_ssh_host_key_fingerprints=anchor.ssh_host_key_fingerprints,
+            last_completed_event=last.event,
+            last_token_status=anchor.token_status,
+            last_token_id=anchor.token_id,
+            last_token_prefix=anchor.token_prefix,
+        )
+
+
+def record_delivered(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_id: str,
+    name: str,
+    host: str,
+    bundle_release: str | None = None,
+    bundle_sha256: str | None = None,
+    medium: MediumRecord | None = None,
+    token_id: str | None = None,
+    token_prefix: str | None = None,
+    token_status: str | None = "minted",
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    timestamp: str | None = None,
+    redactor: SecretRedactor | None = None,
+) -> tuple[LedgerEvent, bool]:
+    """Durably append one ``delivered`` event if not already recorded (R6, R9).
+
+    Returns ``(event, appended)`` where ``appended`` is ``False`` when the
+    station already has a ``delivered`` line in the ledger (exactly one
+    ``delivered`` line per delivery).
+    """
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.station_id == station_id and ev.event == "delivered":
+                _clear_active_claim_unlocked(ledger_path, name)
+                return ev, False
+        event = LedgerEvent(
+            event="delivered",
+            batch_id=batch_id,
+            station_id=station_id,
+            name=name,
+            host=host,
+            bundle_release=bundle_release,
+            bundle_sha256=bundle_sha256,
+            medium=medium,
+            token_id=token_id,
+            token_prefix=token_prefix,
+            token_status=token_status,
+            ssh_host_key_fingerprints=ssh_host_key_fingerprints,
+            timestamp=timestamp or utc_now_iso(),
+        )
+        _append_event_unlocked(ledger_path, event, redactor=redactor)
+        _clear_active_claim_unlocked(ledger_path, name)
+        return event, True
+
+
+def record_retired(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    station_id: str,
+    name: str,
+    host: str,
+    bundle_release: str | None = None,
+    bundle_sha256: str | None = None,
+    medium: MediumRecord | None = None,
+    ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    timestamp: str | None = None,
+    redactor: SecretRedactor | None = None,
+) -> tuple[LedgerEvent, bool]:
+    """Durably append one ``retired`` event if not already recorded (R11, R12)."""
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.station_id == station_id and ev.event == "retired":
+                _clear_active_claim_unlocked(ledger_path, name)
+                return ev, False
+        event = LedgerEvent(
+            event="retired",
+            batch_id=batch_id,
+            station_id=station_id,
+            name=name,
+            host=host,
+            bundle_release=bundle_release,
+            bundle_sha256=bundle_sha256,
+            medium=medium,
+            token_id=None,
+            token_prefix=None,
+            token_status="revoked",
+            ssh_host_key_fingerprints=ssh_host_key_fingerprints,
+            timestamp=timestamp or utc_now_iso(),
+        )
+        _append_event_unlocked(ledger_path, event, redactor=redactor)
+        _clear_active_claim_unlocked(ledger_path, name)
+        return event, True

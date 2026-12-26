@@ -17,11 +17,11 @@ import os
 import ssl
 import urllib.parse
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
-from _provision.secrets import SecretRedactor
+from _provision.secrets import SecretRedactor, sanitize_terminal_text
 
 #: Environment variable holding the fleet administration listener base URL (never in batch TOML).
 FLEET_ADMIN_URL_ENV_VAR: str = "SILVASONIC_FLEET_ADMIN_URL"
@@ -58,6 +58,20 @@ class FleetUnavailableError(FleetError):
 
 class FleetRedirectError(FleetError):
     """Raised when the fleet server responds with a 3xx redirect (never followed)."""
+
+
+class FleetAuthError(FleetError):
+    """Raised when the fleet server refuses authentication or authorization (401/403)."""
+
+    def __init__(self, status_code: int, message: str, *, code: str | None = None) -> None:
+        """Record status code, optional problem code, and sanitized reason."""
+        self.status_code = status_code
+        self.code = code
+        super().__init__(message)
+
+
+class FleetNotFoundError(FleetError):
+    """Raised when a target resource does not exist on the fleet server (404)."""
 
 
 class FleetConflictError(FleetError):
@@ -205,7 +219,7 @@ def _extract_problem_reason(
     detail = doc.get("detail") if isinstance(doc.get("detail"), str) else None
     title = doc.get("title") if isinstance(doc.get("title"), str) else None
     text = detail or title or f"HTTP {status}"
-    return code, redactor.redact(text)
+    return code, sanitize_terminal_text(redactor.redact(text))
 
 
 class FleetAdminClient:
@@ -320,6 +334,13 @@ class FleetAdminClient:
         status, resp_body = self._request("GET", f"/stations/{station_id}")
         if status == 404:
             return None
+        if status in {401, 403}:
+            code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)
+            raise FleetAuthError(
+                status,
+                f"fleet server refused login (HTTP {status} {code or ''}): {reason}".strip(),
+                code=code,
+            )
         if status != 200:
             code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)
             raise FleetError(
@@ -332,6 +353,139 @@ class FleetAdminClient:
         if not isinstance(doc, dict) or doc.get("id") != station_id:
             raise FleetError("fleet server returned unexpected station lookup document")
         return doc
+
+    def list_stations(self, *, lifecycles: Sequence[str] | None = None) -> list[dict[str, Any]]:
+        """List stations via paginated ``GET /stations`` (optionally filtered by *lifecycles*)."""
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        lifecycle_param = ",".join(lifecycles) if lifecycles else None
+        for _ in range(1000):
+            params: list[tuple[str, str]] = []
+            if lifecycle_param:
+                params.append(("lifecycle", lifecycle_param))
+            if cursor is not None:
+                params.append(("cursor", cursor))
+            query = urllib.parse.urlencode(params)
+            path = f"/stations?{query}" if query else "/stations"
+            status, resp_body = self._request("GET", path)
+            if status in {401, 403}:
+                code, reason = _extract_problem_reason(
+                    resp_body, status=status, redactor=self.redactor
+                )
+                raise FleetAuthError(
+                    status,
+                    f"fleet server refused login (HTTP {status} {code or ''}): {reason}".strip(),
+                    code=code,
+                )
+            if status != 200:
+                code, reason = _extract_problem_reason(
+                    resp_body, status=status, redactor=self.redactor
+                )
+                raise FleetError(
+                    f"fleet station listing failed (HTTP {status} {code or ''}): {reason}".strip()
+                )
+            try:
+                doc = json.loads(resp_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise FleetError("fleet server returned invalid JSON for station listing") from exc
+            if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+                raise FleetError("fleet server returned malformed station listing response")
+            for item in doc["items"]:
+                if isinstance(item, dict):
+                    items.append(item)
+            next_cursor = doc.get("next_cursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return items
+
+    def list_active_alerts(self) -> list[dict[str, Any]]:
+        """List all active fleet alerts via paginated ``GET /alerts?state=active``."""
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(1000):
+            params: list[tuple[str, str]] = [("state", "active")]
+            if cursor is not None:
+                params.append(("cursor", cursor))
+            path = f"/alerts?{urllib.parse.urlencode(params)}"
+            status, resp_body = self._request("GET", path)
+            if status in {401, 403}:
+                code, reason = _extract_problem_reason(
+                    resp_body, status=status, redactor=self.redactor
+                )
+                raise FleetAuthError(
+                    status,
+                    f"fleet server refused login (HTTP {status} {code or ''}): {reason}".strip(),
+                    code=code,
+                )
+            if status != 200:
+                code, reason = _extract_problem_reason(
+                    resp_body, status=status, redactor=self.redactor
+                )
+                raise FleetError(
+                    f"fleet alert listing failed (HTTP {status} {code or ''}): {reason}".strip()
+                )
+            try:
+                doc = json.loads(resp_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise FleetError("fleet server returned invalid JSON for alert listing") from exc
+            if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+                raise FleetError("fleet server returned malformed alert listing response")
+            for item in doc["items"]:
+                if isinstance(item, dict):
+                    items.append(item)
+            next_cursor = doc.get("next_cursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return items
+
+    def update_station_lifecycle(
+        self,
+        station_id: str,
+        *,
+        lifecycle: Literal["delivered", "retired"],
+    ) -> dict[str, Any]:
+        """Set a station's lifecycle via ``PATCH /stations/{station_id}`` (ADR-0057 §2.7)."""
+        uuid.UUID(station_id)
+        status, resp_body = self._request(
+            "PATCH",
+            f"/stations/{station_id}",
+            json_body={"lifecycle": lifecycle},
+        )
+        if status == 200:
+            try:
+                doc = json.loads(resp_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise FleetError(
+                    "fleet server returned invalid JSON for station lifecycle update"
+                ) from exc
+            if not isinstance(doc, dict) or doc.get("id") != station_id:
+                raise FleetError("fleet server returned unexpected station lifecycle document")
+            return doc
+        if status == 404:
+            raise FleetNotFoundError(f"station {station_id} not found on fleet server (HTTP 404)")
+        code, reason = _extract_problem_reason(resp_body, status=status, redactor=self.redactor)
+        if status in {401, 403}:
+            raise FleetAuthError(
+                status,
+                f"fleet server refused login (HTTP {status} {code or ''}): {reason}".strip(),
+                code=code,
+            )
+        if status == 409:
+            raise FleetConflictError(
+                409,
+                f"fleet server refused lifecycle '{lifecycle}' (409 {code or 'conflict'}): "
+                f"{reason}",
+                code=code,
+            )
+        raise FleetError(
+            f"fleet station lifecycle update failed (HTTP {status} {code or ''}): {reason}".strip()
+        )
 
     def ensure_station_registered_for_existing(
         self,

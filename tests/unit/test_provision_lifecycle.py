@@ -816,6 +816,7 @@ with ledger._exclusive_ledger_lock(Path({str(lp)!r})):
                 return orig(*a, **k)
 
             monkeypatch.setattr(lifecycle, "inspect_batch_status", _injected)
+            capsys.readouterr()
             rc = provision_cli.main(
                 ["status", str(batch), "--fleet-admin-url", ADMIN_URL, "--json"]
             )

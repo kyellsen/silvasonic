@@ -2,9 +2,9 @@
 """Silvasonic workstation station-provisioning CLI (ADR-0057, packages ND2, ND3 & ND4).
 
 Standard library only (Python 3.12+). Implements ``check <batch>``,
-``write <batch>``, ``enrol <batch> --station <name>``, and
-``replace <batch> --station <name>``; remaining fleet lifecycle commands
-(``status``, ``deliver``, ``retire``) follow in the next package.
+``write <batch>``, ``enrol <batch> --station <name>``,
+``replace <batch> --station <name>``, ``status <batch>``,
+``deliver <batch>``, and ``retire <batch> --station <name>``.
 """
 
 from __future__ import annotations
@@ -26,14 +26,17 @@ from _provision import (  # noqa: E402
     batch,
     bundle_cache,
     disks,
+    lifecycle,
     writer,
     writer_child,
 )
 from _provision.secrets import SecretRedactor  # noqa: E402
 
-EXIT_OK = 0
-EXIT_ERROR = 1
-EXIT_USAGE = 2
+EXIT_OK = lifecycle.EXIT_OK
+EXIT_ERROR = lifecycle.EXIT_ERROR
+EXIT_USAGE = lifecycle.EXIT_USAGE
+EXIT_ATTENTION = lifecycle.EXIT_ATTENTION
+EXIT_SERVER_UNAVAILABLE = lifecycle.EXIT_SERVER_UNAVAILABLE
 
 
 def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
@@ -288,6 +291,20 @@ def _cmd_replace(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     return EXIT_OK
 
 
+def _cmd_status(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    report = lifecycle.inspect_batch_status(
+        batch_path,
+        fleet_admin_url=args.fleet_admin_url,
+        redactor=redactor,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(report.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(redactor.redact(lifecycle.format_status_report(report)))
+    return report.exit_code
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``provision.py`` CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -497,6 +514,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+
+    p_status = sub.add_parser(
+        "status",
+        help=(
+            "Compare a batch ledger against the fleet server (read-only; exit 0=ok, "
+            "3=action needed, 4=server unavailable)."
+        ),
+    )
+    p_status.add_argument("batch", help="Path to the TOML batch file.")
+    p_status.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_status.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output with UTC RFC 3339 timestamps.",
+    )
     return parser
 
 
@@ -514,6 +550,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_enrol(args, redactor=redactor)
         if args.command == "replace":
             return _cmd_replace(args, redactor=redactor)
+        if args.command == "status":
+            return _cmd_status(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
     except writer_child.PreWriteInterruptError:
         print("cancelled before modifying medium (medium untouched)", file=sys.stderr)
@@ -522,7 +560,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(redactor.redact(str(exc)), file=sys.stderr)
         return 130
     except KeyboardInterrupt:
-        if args.command == "check":
+        if args.command in {"check", "status", "deliver", "retire"}:
             print("interrupted", file=sys.stderr)
         else:
             print(
