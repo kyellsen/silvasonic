@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
 import json
@@ -9,14 +10,14 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncGenerator, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
-from silvasonic.fleet.app import create_app
+from silvasonic.fleet.app import FleetServer, admin_app
 from silvasonic.fleet.settings import FleetServerSettings
 
 from tests.unit.test_provision_write import (
@@ -55,6 +56,7 @@ def _make_fleet_app_and_client(
     notifier: Any = None,
     db_name: str = "fleet.db",
 ) -> tuple[Any, TestClient]:
+    """Build real ``central/fleet`` admin app with deterministic manual ``watch.run_once()``."""
     db_path = tmp_path / db_name
     settings = FleetServerSettings(
         DB_PATH=db_path,
@@ -65,7 +67,17 @@ def _make_fleet_app_and_client(
         kwargs["clock"] = clock
     if notifier is not None:
         kwargs["notifier"] = notifier
-    app = create_app(settings, **kwargs)
+    server = FleetServer(settings, **kwargs)
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: Any) -> AsyncGenerator[None]:
+        try:
+            yield
+        finally:
+            await server._engine.dispose()
+            await server._reader.dispose()
+
+    app = admin_app(server, lifespan=_lifespan)
     return app, TestClient(app, base_url=ADMIN_URL, follow_redirects=False)
 
 
