@@ -703,6 +703,18 @@ class TestCliJsonHelpAndDocsR20:
         assert "enrol" in as_is_part.lower()
         assert "replace" in as_is_part.lower()
         assert "AS-IS" in as_is_part
+        enrol_headings = [
+            line
+            for line in as_is_part.splitlines()
+            if line.startswith("#") and "provision.py enrol" in line
+        ]
+        replace_headings = [
+            line
+            for line in as_is_part.splitlines()
+            if line.startswith("#") and "provision.py replace" in line
+        ]
+        assert enrol_headings and all("AS-IS" in h and "TO-BE" not in h for h in enrol_headings)
+        assert replace_headings and all("AS-IS" in h and "TO-BE" not in h for h in replace_headings)
         assert "status" in to_be_part and "deliver" in to_be_part and "retire" in to_be_part
         assert "provision.py enrol" not in to_be_part
         assert "provision.py replace" not in to_be_part
