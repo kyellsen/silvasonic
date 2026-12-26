@@ -228,6 +228,8 @@ def _end(connection: Connection) -> None:
     A writer held the write lock that long; a reader held a WAL snapshot,
     which keeps a checkpoint from reaching the end of the WAL.
     """
+    if connection.invalidated or connection.closed:
+        return
     started = connection.info.pop(_BEGIN_KEY, None)
     if started is None:
         return

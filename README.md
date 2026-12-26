@@ -94,7 +94,9 @@ silvasonic/
 ├── crates/              # Rust workspace crates
 │   ├── silvasonic-dsp/      # Pure-Rust bat spectrogram & ultrasonic trigger kernels (ADR-0045)
 │   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
-├── services/            # Container service definitions & service READMEs
+├── central/             # Central applications — off-station containers (ADR-0058)
+│   └── fleet/           # Fleet server & Console image (ADR-0047)
+├── services/            # Station services & service READMEs
 │   ├── api/             # Station API (/api/v1, read-only slice)
 │   ├── database/        # Station database docs (SQLite file, no container)
 │   ├── controller/      # Hardware/config & analysis worker manager
@@ -167,7 +169,7 @@ Here are the most common daily commands:
 | `smoke`       | Quick health checks on images      | `just test-smoke`   |
 | `e2e`         | Browser tests (Playwright)         | `just test-e2e`     |
 
-Service-specific tests live inside `services/<svc>/tests/`. Cross-cutting tests in `tests/`.
+Service-specific tests live inside `services/<svc>/tests/` and central application tests inside `central/<app>/tests/`. Cross-cutting tests in `tests/`.
 
 ---
 

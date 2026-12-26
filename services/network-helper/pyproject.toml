@@ -8,6 +8,7 @@ description = "Silvasonic Network Helper — host daemon managing Wi-Fi via Netw
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "dbus-fast",
     "silvasonic-core",
 ]
 dynamic = ["version"]

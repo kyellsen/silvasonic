@@ -25,6 +25,13 @@ for controller in cpu io memory pids; do
 done
 mkdir -p "$CG/init.scope"
 echo $$ > "$CG/init.scope/cgroup.procs"
+# An exec can still win that race, and the harness's first one waits for systemd while this
+# loop waits for it to leave: move whoever sits in the root cgroup instead of waiting.
+empty_root_cgroup() {
+    for pid in $(cat "$CG/cgroup.procs" 2>/dev/null); do
+        echo "$pid" 2>/dev/null > "$CG/init.scope/cgroup.procs" || :
+    done
+}
 tries=0
 until echo "$wanted" 2>/dev/null > "$CG/cgroup.subtree_control"; do
     tries=$((tries + 1))
@@ -32,6 +39,7 @@ until echo "$wanted" 2>/dev/null > "$CG/cgroup.subtree_control"; do
         echo "box_init: cannot enable$wanted in $CG" >&2
         exit 1
     fi
+    empty_root_cgroup
     sleep 0.1
 done
 

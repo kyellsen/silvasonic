@@ -66,6 +66,7 @@ RestrictNamespaces=yes
 MemoryDenyWriteExecute=yes
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
+InaccessiblePaths=-/var/lib/silvasonic/database
 
 ReadWritePaths=/var/lib/silvasonic/network-helper /run/silvasonic-network-helper
 

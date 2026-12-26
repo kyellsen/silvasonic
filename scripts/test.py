@@ -74,14 +74,15 @@ def tier_dirs(tier: str, root: Path | None = None) -> list[str]:
 
     ``scripts/tier_scan.py`` enforces a 1:1 mapping between each test's tier
     marker and its directory (``tests/<tier>``, ``packages/*/tests/<tier>``,
-    ``services/*/tests/<tier>``), so passing these paths avoids collecting and
-    deselecting every other tier.
+    ``services/*/tests/<tier>``, ``central/*/tests/<tier>``), so passing these
+    paths avoids collecting and deselecting every other tier.
     """
     base = PROJECT_ROOT if root is None else root
     candidates: list[Path] = [
         base / "tests" / tier,
         *sorted((base / "packages").glob(f"*/tests/{tier}")),
         *sorted((base / "services").glob(f"*/tests/{tier}")),
+        *sorted((base / "central").glob(f"*/tests/{tier}")),
     ]
     return [path.relative_to(base).as_posix() for path in candidates if path.is_dir()]
 

@@ -42,6 +42,11 @@ _ROOT = Path(__file__).resolve().parents[2]
 _NATIVE_DIR = _ROOT / "deploy" / "native"
 _INSTALL_SCRIPT = _NATIVE_DIR / "install.py"
 
+# A fake migration that commits first and then hangs: the timeout must leave a busy machine
+# enough time to reach the commit, and the hang must outlast the timeout.
+_COMMIT_THEN_HANG_TIMEOUT_S = 6.0
+_COMMIT_THEN_HANG_SLEEP_S = 60.0
+
 _ARCH_MAP: dict[str, tuple[str, str]] = {
     "aarch64": ("arm64", "aarch64"),
     "arm64": ("arm64", "aarch64"),
@@ -2031,6 +2036,94 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
                             f"{unit_name}: expected path under {data_root}, got {final_rw}"
                         )
                         assert not any(p.startswith("/var/lib/silvasonic/") for p in final_rw)
+
+    @pytest.mark.parametrize(
+        "data_root",
+        ["/mnt/nvme/silvasonic", "/home/station/silvasonic-data"],
+    )
+    def test_deviating_data_root_rewrites_inaccessible_data_paths_with_leading_dash(
+        self, data_root: str
+    ) -> None:
+        """Review 2 M1: deviating data root hides DB/data subdirs via 10-silvasonic-station."""
+        inst = _load_module("silvasonic_install_m1_inacc", _INSTALL_SCRIPT)
+        owner = inst.OwnerInfo(uid=2042, gid=2042, user="station_alpha", group="station_alpha_grp")
+        env = inst.StationEnv(data_root=data_root, runtime_path="/run/silvasonic")
+
+        source_files: dict[str, bytes] = {}
+        for subdir in ("systemd", "udev", "tmpfiles", "sysusers"):
+            for src in sorted((_NATIVE_DIR / subdir).iterdir()):
+                if src.is_file():
+                    source_files[f"deploy/native/{subdir}/{src.name}"] = src.read_bytes()
+        for subdir in ("systemd", "journald"):
+            for src in sorted((_NATIVE_DIR / "stage2" / subdir).iterdir()):
+                if src.is_file():
+                    source_files[f"deploy/native/stage2/{subdir}/{src.name}"] = src.read_bytes()
+        caddy_dropin = _NATIVE_DIR / "stage2" / "caddy" / "caddy.service.d" / "silvasonic.conf"
+        source_files["deploy/native/stage2/caddy/caddy.service.d/silvasonic.conf"] = (
+            caddy_dropin.read_bytes()
+        )
+
+        desired = inst._desired_host_files_from_mapping(source_files, env, owner, stage2=True)
+
+        expected_hidden: dict[str, set[str]] = {
+            "silvasonic-recorder@.service": {f"-{data_root}/database"},
+            "silvasonic-fleet-agent.service": {
+                f"-{data_root}/database",
+                f"-{data_root}/recorder",
+                f"-{data_root}/birdnet",
+                f"-{data_root}/bats",
+                f"-{data_root}/config",
+            },
+            "silvasonic-network-helper.service": {f"-{data_root}/database"},
+            "silvasonic-memory-class.service": {f"-{data_root}/database"},
+            "caddy.service": {f"-{data_root}/database"},
+        }
+        for unit_name, want_tokens in expected_hidden.items():
+            dropin_rel = f"etc/systemd/system/{unit_name}.d/10-silvasonic-station.conf"
+            assert dropin_rel in desired, f"missing deviating drop-in {dropin_rel}"
+            parsed = _parse_unit_text(desired[dropin_rel].decode("utf-8"))
+            raw_lines = parsed["Service"].get("InaccessiblePaths", [])
+            assert "" not in raw_lines, f"{dropin_rel} must not reset base InaccessiblePaths="
+            tokens = {tok for line in raw_lines for tok in line.split()}
+            assert tokens == want_tokens, (
+                f"{dropin_rel} InaccessiblePaths mismatch: got={sorted(tokens)} "
+                f"vs expected={sorted(want_tokens)}"
+            )
+            assert all(tok.startswith("-/") for tok in tokens)
+
+        # Direct _render_dropin() call for Recorder also hides the deviating database with '-'.
+        rec_dropin = inst._render_dropin(env, owner)
+        assert rec_dropin is not None
+        rec_parsed = _parse_unit_text(rec_dropin.decode("utf-8"))
+        rec_tokens = {
+            tok
+            for line in rec_parsed["Service"].get("InaccessiblePaths", [])
+            for tok in line.split()
+        }
+        assert rec_tokens == {f"-{data_root}/database"}
+
+        # User-only deviation with default /var/lib/silvasonic adds no extra InaccessiblePaths=.
+        default_env = inst.StationEnv(
+            data_root="/var/lib/silvasonic", runtime_path="/run/silvasonic"
+        )
+        user_only_desired = inst._desired_host_files_from_mapping(
+            source_files, default_env, owner, stage2=True
+        )
+        assert (
+            "etc/systemd/system/silvasonic-memory-class.service.d/10-silvasonic-station.conf"
+            not in user_only_desired
+        )
+        assert (
+            "etc/systemd/system/caddy.service.d/10-silvasonic-station.conf" not in user_only_desired
+        )
+        for unit_name in (
+            "silvasonic-recorder@.service",
+            "silvasonic-fleet-agent.service",
+            "silvasonic-network-helper.service",
+        ):
+            dropin_rel = f"etc/systemd/system/{unit_name}.d/10-silvasonic-station.conf"
+            parsed = _parse_unit_text(user_only_desired[dropin_rel].decode("utf-8"))
+            assert "InaccessiblePaths" not in parsed["Service"]
 
     def test_m1_network_helper_dir_created_root_0700_never_via_station_owner(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -12135,13 +12228,15 @@ class TestAdr0056P2Review3Fixes:
         )
         assert rc1 == 0, out1
         st = json.loads(state.read_text(encoding="utf-8"))
-        st["post_exec_sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        st["post_exec_sleep_systemd_run"] = {
+            "silvasonic-database-migrate-pre-switch": _COMMIT_THEN_HANG_SLEEP_S
+        }
         state.write_text(json.dumps(st), encoding="utf-8")
         log.write_text("", encoding="utf-8")
 
         inst = _load_module("silvasonic_install_legacy_timeout", _INSTALL_SCRIPT)
         monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
-        monkeypatch.setattr(inst, "_DB_MIGRATE_TIMEOUT_S", 1.0)
+        monkeypatch.setattr(inst, "_DB_MIGRATE_TIMEOUT_S", _COMMIT_THEN_HANG_TIMEOUT_S)
         monkeypatch.setattr(inst, "_TRANSIENT_STOP_POLL_S", 0.02)
         rc = inst.main(["--root", str(root), "install", "--skip-models", str(tb2)])
         out = json.loads(capsys.readouterr().out)
@@ -12203,13 +12298,15 @@ class TestAdr0056P2Review3Fixes:
         )
 
         st_a = json.loads(state_a.read_text(encoding="utf-8"))
-        st_a["post_exec_sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        st_a["post_exec_sleep_systemd_run"] = {
+            "silvasonic-database-migrate-pre-switch": _COMMIT_THEN_HANG_SLEEP_S
+        }
         state_a.write_text(json.dumps(st_a), encoding="utf-8")
         log_a.write_text("", encoding="utf-8")
 
         inst_a = _load_module("silvasonic_install_r4_l2_a", _INSTALL_SCRIPT)
         monkeypatch.setenv("PATH", f"{bin_a}:{os.environ.get('PATH', '')}")
-        monkeypatch.setattr(inst_a, "_DB_MIGRATE_TIMEOUT_S", 1.0)
+        monkeypatch.setattr(inst_a, "_DB_MIGRATE_TIMEOUT_S", _COMMIT_THEN_HANG_TIMEOUT_S)
         monkeypatch.setattr(inst_a, "_TRANSIENT_STOP_POLL_S", 0.02)
         rc_a = inst_a.main(["--root", str(root_a), "install", "--skip-models", str(tb_a2)])
         out_a = json.loads(capsys.readouterr().out)
@@ -12269,13 +12366,15 @@ class TestAdr0056P2Review3Fixes:
 
         st_b = json.loads(state_b.read_text(encoding="utf-8"))
         st_b["post_exec_unlink_backups"] = True
-        st_b["post_exec_sleep_systemd_run"] = {"silvasonic-database-migrate-pre-switch": 5.0}
+        st_b["post_exec_sleep_systemd_run"] = {
+            "silvasonic-database-migrate-pre-switch": _COMMIT_THEN_HANG_SLEEP_S
+        }
         state_b.write_text(json.dumps(st_b), encoding="utf-8")
         log_b.write_text("", encoding="utf-8")
 
         inst_b = _load_module("silvasonic_install_r4_l2_b", _INSTALL_SCRIPT)
         monkeypatch.setenv("PATH", f"{bin_b}:{os.environ.get('PATH', '')}")
-        monkeypatch.setattr(inst_b, "_DB_MIGRATE_TIMEOUT_S", 1.0)
+        monkeypatch.setattr(inst_b, "_DB_MIGRATE_TIMEOUT_S", _COMMIT_THEN_HANG_TIMEOUT_S)
         monkeypatch.setattr(inst_b, "_TRANSIENT_STOP_POLL_S", 0.02)
         rc_b = inst_b.main(["--root", str(root_b), "install", "--skip-models", str(tb_b2)])
         out_b = json.loads(capsys.readouterr().out)

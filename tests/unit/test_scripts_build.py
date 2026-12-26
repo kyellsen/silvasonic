@@ -22,9 +22,7 @@ from build import CI_UNUSED_SERVICES, FLEET_SERVER, FLEET_SERVER_IMAGE, services
 _ROOT = Path(__file__).resolve().parents[2]
 
 #: Containerfiles in services/ that no compose service of the station builds.
-_NOT_IN_STATION_COMPOSE = {
-    "fleet": "the fleet server runs on its own host, not in the station's stack (ADR-0047)",
-}
+_NOT_IN_STATION_COMPOSE: dict[str, str] = {}
 
 
 def _compose_services() -> dict[str, dict[str, Any]]:
@@ -79,12 +77,13 @@ class TestCiBuildsTheFleet:
         assert "fleet-agent" in services_to_build(fleet=False, ci=True)
 
     def test_the_server_is_the_one_image_not_from_compose(self) -> None:
-        """No station builds it: compose.yml has no service for it (_NOT_IN_STATION_COMPOSE)."""
+        """No station builds it: compose.yml has no service for it (lives in central/fleet)."""
         ci = set(services_to_build(fleet=True, ci=True))
 
         assert ci - _built_services() == {FLEET_SERVER}
         assert _built_services() - ci == CI_UNUSED_SERVICES
-        assert FLEET_SERVER in _NOT_IN_STATION_COMPOSE
+        assert build.FLEET_SERVER_CONTAINERFILE == "central/fleet/Containerfile"
+        assert (_ROOT / build.FLEET_SERVER_CONTAINERFILE).is_file()
 
     def test_the_server_gets_the_name_the_tests_start_and_the_runs_label(
         self, monkeypatch: pytest.MonkeyPatch

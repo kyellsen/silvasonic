@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -363,7 +364,11 @@ class TestDBusNetworkManagerBackend:
         assert failed.connected is False
         assert failed.reason == "wrong_password"
 
-    async def test_system_dbus_client_raises_unavailable_without_dbus_fast(self) -> None:
+    async def test_system_dbus_client_raises_unavailable_without_dbus_fast(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The library is a declared dependency: without this the test would ask the live bus.
+        monkeypatch.setitem(sys.modules, "dbus_fast.aio", None)
         client = SystemDBusClient()
         with pytest.raises(NetworkManagerUnavailableError):
             await client.get_all_properties("org.freedesktop.NetworkManager", "/", "iface")

@@ -11,7 +11,7 @@
 #   4. the repo-wide unit suite on the clone's sources, run via the project's
 #      pytest script with arguments derived from scripts/test.py (cmd_unit)
 #   5. the integration suite (cmd_integration from scripts/test.py), when the
-#      package changed Python under packages/ or services/, a file under
+#      package changed Python under packages/, services/, or central/, a file under
 #      tests/integration/, a migration, or a file under fixtures/ (needs the
 #      user's Podman socket; skipped with one line without one)
 #   6. cargo fmt, clippy and test, when the package changed Rust; the Rust test
@@ -97,7 +97,7 @@ step "type-ignore rule" type_ignore.txt "$venv/python" -c \
   'import sys; sys.path.insert(0, "scripts"); import check; check.check_type_ignores()'
 
 source_dirs=()
-for dir in "$PWD"/packages/*/src "$PWD"/services/*/src; do
+for dir in "$PWD"/packages/*/src "$PWD"/services/*/src "$PWD"/central/*/src; do
   [ -d "$dir" ] && source_dirs+=("$dir")
 done
 
@@ -127,7 +127,7 @@ step "unit suite" unit.txt "${heavy[@]}" env \
   -rfEs -p no:cacheprovider --basetemp="$scratch/pytest"
 grep -E '^(FAILED|ERROR) ' "$out/unit.txt" | cut -c1-240 | head -n 20
 
-integration_trigger='^(packages|services)/.*\.py$|(^|/)tests/integration/|^(packages|services)/.*/migrations/|^migrations/|^(packages|services|tests)/(.*/)?fixtures/|^fixtures/'
+integration_trigger='^(packages|services|central)/.*\.py$|(^|/)tests/integration/|^(packages|services|central)/.*/migrations/|^migrations/|^(packages|services|central|tests)/(.*/)?fixtures/|^fixtures/'
 if touched "$integration_trigger"; then
   if [ -S "$socket" ]; then
     integration_args_raw=$(tier_args cmd_integration) || {
@@ -185,7 +185,7 @@ if touched '^web/'; then
   fi
 fi
 
-migration_or_db_fixture='^(packages|services)/.*/migrations/|^migrations/|^(packages|services|tests)/(.*/)?fixtures/database/|^fixtures/database/'
+migration_or_db_fixture='^(packages|services|central)/.*/migrations/|^migrations/|^(packages|services|central|tests)/(.*/)?fixtures/database/|^fixtures/database/'
 if touched "$migration_or_db_fixture"; then
   not_run_dirs=()
   for dir in tests/system tests/smoke; do

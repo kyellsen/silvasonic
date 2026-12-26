@@ -11,10 +11,12 @@ import Chart from "#lib/charts/Chart.svelte";
 import type { ChartOption } from "#lib/charts/echarts.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
 import Facts from "#lib/components/Facts.svelte";
+import { cleanupForecast } from "#lib/components/forecast.ts";
 import Panel from "#lib/components/Panel.svelte";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
 import StateDot from "#lib/components/StateDot.svelte";
+import StorageCard from "#lib/components/StorageCard.svelte";
 import FleetAlertsPanel from "#lib/fleet/FleetAlertsPanel.svelte";
 import { consoleHead } from "#lib/fleet/head.svelte.ts";
 import RemoveStationPanel from "#lib/fleet/RemoveStationPanel.svelte";
@@ -54,8 +56,6 @@ import {
 import { m } from "#lib/paraglide/messages.js";
 import { station as appStation, REFRESH_MS } from "#lib/shell/station.svelte.ts";
 import { viewport } from "#lib/shell/viewport.svelte.ts";
-import { cleanupForecast } from "#lib/station/forecast.ts";
-import StorageCard from "#lib/station/StorageCard.svelte";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
 

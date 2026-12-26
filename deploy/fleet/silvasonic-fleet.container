@@ -55,7 +55,7 @@ HealthRetries=3
 HealthStartPeriod=15s
 
 # Limits for a machine with other duties: measured with two stations
-# (services/fleet/README.md §4), the same as compose.yml.
+# (central/fleet/README.md §4), the same as compose.yml.
 # --stop-timeout=30 and --env=SILVASONIC_FLEET_SERVER_NOTIFY_URLS live in
 # PodmanArgs= so the unit loads and behaves identically on Podman 4.9 Quadlet
 # (Ubuntu 24.04 / Debian) and on Podman 5/6: 4.9 predates [Container] StopTimeout=

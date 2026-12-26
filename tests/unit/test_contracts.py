@@ -489,7 +489,7 @@ class TestFleetReportSharesStationApiStatus:
                 f"{[e.message for e in errors]}"
             )
 
-        frozen_dir = ROOT / "services" / "fleet" / "tests" / "fixtures" / "reports"
+        frozen_dir = ROOT / "central" / "fleet" / "tests" / "fixtures" / "reports"
         frozen_files = sorted(frozen_dir.glob("*.json"))
         assert frozen_files, f"Expected frozen fleet report fixtures under {frozen_dir}"
         contract_validator = _schema_validator(fleet_schema)

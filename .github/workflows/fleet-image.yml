@@ -64,7 +64,7 @@ jobs:
             --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
             -t "$IMAGE:$VERSION-${{ matrix.arch }}" \
-            -f services/fleet/Containerfile .
+            -f central/fleet/Containerfile .
 
       - name: Check that the image starts and answers health
         env:

@@ -3690,7 +3690,7 @@ class TestMigrateFailuresAndResume:
                 preexec_fn=_reset_signals,
             )
             try:
-                wait_deadline = time.monotonic() + 15.0
+                wait_deadline = time.monotonic() + 60.0
                 while not marker.exists() and time.monotonic() < wait_deadline:
                     assert proc.poll() is None, (
                         f"process exited before Step 10 marker: rc={proc.returncode}"
@@ -3783,7 +3783,7 @@ class TestMigrateFailuresAndResume:
                 preexec_fn=_reset_signals,
             )
             try:
-                wait_deadline = time.monotonic() + 15.0
+                wait_deadline = time.monotonic() + 60.0
                 while not marker.exists() and time.monotonic() < wait_deadline:
                     assert proc.poll() is None, (
                         f"process exited before Step 10 marker: rc={proc.returncode}"

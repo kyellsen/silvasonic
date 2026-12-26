@@ -484,7 +484,7 @@ class TestR2IntegrationTier:
             "packages/core/tests/integration/helper.sql",
             "services/api/tests/integration/test_added.py",
             "packages/core/src/silvasonic/core/database/migrations/0007_sample.sql",
-            "services/fleet/src/silvasonic/fleet/migrations/0004_sample.sql",
+            "central/fleet/src/silvasonic/fleet/migrations/0004_sample.sql",
             "packages/core/tests/fixtures/database/v0007.sql",
             "tests/fixtures/audio/sample.wav",
             "services/bats/tests/fixtures/sample.flac",

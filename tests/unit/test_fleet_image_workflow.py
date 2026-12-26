@@ -49,8 +49,8 @@ class TestFleetImageWorkflow:
             "amd64",
             "arm64",
         }
-        assert any("services/fleet/Containerfile" in step.get("run", "") for step in build["steps"])
-        assert (_ROOT / "services" / "fleet" / "Containerfile").is_file()
+        assert any("central/fleet/Containerfile" in step.get("run", "") for step in build["steps"])
+        assert (_ROOT / "central" / "fleet" / "Containerfile").is_file()
 
     def test_it_may_write_packages_and_nothing_else(self) -> None:
         workflow = _workflow()

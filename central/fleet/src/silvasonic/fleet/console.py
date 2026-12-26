@@ -1,7 +1,7 @@
 """The Console's static build, served by the listener for reading and administration.
 
 The image carries the build of ``web/`` under ``/srv/console``
-(``services/fleet/Containerfile``); :func:`silvasonic.fleet.app.admin_app`
+(``central/fleet/Containerfile``); :func:`silvasonic.fleet.app.admin_app`
 serves it when the directory holds an ``index.html`` at start.  It answers
 only what no route takes, neither fully nor by its path alone, and never a
 path under ``/api``, however written: so an unknown API path stays a

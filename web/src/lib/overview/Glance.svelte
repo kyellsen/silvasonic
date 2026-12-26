@@ -5,6 +5,7 @@
 import { onMount } from "svelte";
 import { api, call, type Schemas } from "#lib/api/client.ts";
 import { Query, type QueryState } from "#lib/api/query.svelte.ts";
+import { cleanupForecast } from "#lib/components/forecast.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import { newSpeciesHref } from "#lib/discover/grid.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
@@ -16,7 +17,6 @@ import { reportedLabel, retentionLabel } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
-import { cleanupForecast } from "#lib/station/forecast.ts";
 import { page } from "$app/state";
 import { analysisTileText } from "./analysis.ts";
 import Tile from "./Tile.svelte";
