@@ -825,7 +825,11 @@ class TestEnrolExecutionAndInvarianceR8:
             if point == "after_write_fleet_env":
                 script = tmp_path / "corrupt_r8.debugfs"
                 script.write_text(
-                    f'rm /identity/fleet.env\nwrite "{bad_env}" /identity/fleet.env\n',
+                    f"rm /identity/fleet.env\n"
+                    f'write "{bad_env}" /identity/fleet.env\n'
+                    f"set_inode_field /identity/fleet.env uid 0\n"
+                    f"set_inode_field /identity/fleet.env gid 450\n"
+                    f"set_inode_field /identity/fleet.env mode 0{stat.S_IFREG | 0o640:o}\n",
                     encoding="utf-8",
                 )
                 subprocess.run(
@@ -834,7 +838,9 @@ class TestEnrolExecutionAndInvarianceR8:
                     capture_output=True,
                 )
 
-        with pytest.raises(writer_child.ReadbackError, match=r"fleet\.env"):
+        with pytest.raises(
+            writer_child.ReadbackError, match=r"final read-back mismatch.*fleet\.env"
+        ):
             writer.enrol_station(
                 batch,
                 station_name="Offline One",
@@ -1125,7 +1131,11 @@ class TestReview1FindingF3AndF7EnrolRecovery:
                     raise RuntimeError("killed before readback")
                 script = tmp_path / "corrupt_fleet_env.debugfs"
                 script.write_text(
-                    f'rm /identity/fleet.env\nwrite "{bad_env}" /identity/fleet.env\n',
+                    f"rm /identity/fleet.env\n"
+                    f'write "{bad_env}" /identity/fleet.env\n'
+                    f"set_inode_field /identity/fleet.env uid 0\n"
+                    f"set_inode_field /identity/fleet.env gid 450\n"
+                    f"set_inode_field /identity/fleet.env mode 0{stat.S_IFREG | 0o640:o}\n",
                     encoding="utf-8",
                 )
                 subprocess.run(
