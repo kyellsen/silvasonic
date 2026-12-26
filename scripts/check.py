@@ -315,10 +315,28 @@ def check_release_consistency() -> None:
     print("version, ROADMAP.md, README.md and the milestone documents agree")
 
 
-def _normalize_rel_path(raw: str) -> str:
+def _normalize_rel_path(raw: str) -> str | None:
+    """Normalize ``raw`` relative to :data:`PROJECT_ROOT`; ``None`` if outside the project."""
     cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    candidate = Path(cleaned)
+    if candidate.is_absolute():
+        try:
+            rel = candidate.resolve().relative_to(PROJECT_ROOT.resolve())
+        except ValueError:
+            return None
+        rel_str = rel.as_posix()
+        return "." if rel_str == "." else rel_str
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
+    if cleaned == ".." or cleaned.startswith("../"):
+        try:
+            rel = (PROJECT_ROOT / cleaned).resolve().relative_to(PROJECT_ROOT.resolve())
+        except ValueError:
+            return None
+        rel_str = rel.as_posix()
+        return "." if rel_str == "." else rel_str
     return cleaned.lstrip("/")
 
 
@@ -327,7 +345,8 @@ def select_boundary_gates(changed_paths: Sequence[str] | None) -> tuple[tuple[st
 
     ``None`` fails closed and selects every boundary gate.  An explicit path list
     runs only the boundary gates affected by Python, systemd units/deploy,
-    contracts/OpenAPI, or ``web/`` changes.
+    contracts/OpenAPI, or ``web/`` changes.  Paths outside :data:`PROJECT_ROOT`
+    select nothing.
     """
     if changed_paths is None:
         return ALL_PYTHON_BOUNDARY_GATES, True
@@ -337,6 +356,8 @@ def select_boundary_gates(changed_paths: Sequence[str] | None) -> tuple[tuple[st
 
     for raw in changed_paths:
         norm = _normalize_rel_path(raw)
+        if norm is None:
+            continue
         if not norm or norm == ".":
             return ALL_PYTHON_BOUNDARY_GATES, True
 
@@ -383,9 +404,11 @@ def select_boundary_gates(changed_paths: Sequence[str] | None) -> tuple[tuple[st
 
 def _changed_paths_for_boundary_gates(targets: Sequence[str]) -> list[str] | None:
     """Resolve uncommitted and committed-since-merge-base paths for boundary gates."""
-    cleaned = [_normalize_rel_path(t) for t in targets if _normalize_rel_path(t)]
-    if cleaned and cleaned != ["."]:
-        return cleaned
+    non_empty = [t for t in targets if t.strip()]
+    if non_empty:
+        normalized = [_normalize_rel_path(t) for t in non_empty]
+        if normalized != ["."]:
+            return non_empty
     try:
         status = subprocess.run(
             ["git", "status", "--porcelain=v1", "-uall"],
@@ -485,6 +508,10 @@ def check_boundary_gates(
     )
     py_gates, run_web = select_boundary_gates(resolved_paths)
     if not py_gates and not run_web:
+        outside = [p for p in (resolved_paths or ()) if _normalize_rel_path(p) is None]
+        if outside and len(outside) == len([p for p in (resolved_paths or ()) if p.strip()]):
+            print(f"path(s) outside project root ({', '.join(outside)}) — skipping boundary gates")
+            return StageNote("outside project root")
         print("no Python, unit, contract, or web/ changes — skipping boundary gates")
         return StageNote("no matching changes")
 
