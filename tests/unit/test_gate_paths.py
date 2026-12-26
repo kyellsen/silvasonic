@@ -10,11 +10,11 @@ without the test utilities) with ``ast`` and checks two invariants:
     ``silvasonic.core.worker_marker.marker_path`` comes from a package listed
     in :data:`RESOLVER_OWNERSHIP` for that resolver (and for the named analyzer
     when calling ``analyzer_dir`` or ``models_dir``).  Where the calling
-    function, another method of the same class (via ``self.<attr>``), or a
-    function/method using a module-level constant performs a filesystem write
-    operation on the resolved path (across assignments, loops, ``with``
-    bindings, and comprehensions), the package must be in ``writers``, not
-    merely ``readers``.
+    function (including nested functions/closures), another method of the same
+    class (via ``self.<attr>``), or a function/method using a module-level
+    constant performs a filesystem write operation on the resolved path
+    (across assignments, loops, ``with`` bindings, and comprehensions), the
+    package must be in ``writers``, not merely ``readers``.
 2.  **No hand-built data-root paths:** outside ``silvasonic.core.paths``, no
     production module builds a path under ``/var/lib/silvasonic``, ``/data``,
     the ``DEFAULT_*`` / ``*_ENV`` constants or path environment variables of
@@ -464,16 +464,91 @@ def _is_dotdot_segment(expr: ast.AST) -> bool:
     return False
 
 
+def _child_functions(scope_node: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Return direct nested functions/methods under ``scope_node`` without descending past them."""
+    children: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    stack: list[ast.AST] = list(ast.iter_child_nodes(scope_node))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.FunctionDef | ast.AsyncFunctionDef):
+            children.append(cur)
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return children
+
+
+def _func_shadowed_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Return parameter/local names bound inside ``fn`` (excluding ``global``/``nonlocal``)."""
+    stmts = _scope_nodes(fn)
+    declared_outer: set[str] = set()
+    for node in stmts:
+        if isinstance(node, ast.Global | ast.Nonlocal):
+            declared_outer.update(node.names)
+
+    bound: set[str] = {
+        arg.arg
+        for arg in (
+            *fn.args.posonlyargs,
+            *fn.args.args,
+            *fn.args.kwonlyargs,
+            *([fn.args.vararg] if fn.args.vararg else ()),
+            *([fn.args.kwarg] if fn.args.kwarg else ()),
+        )
+    }
+    for node in stmts:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                bound.update(_target_names(target))
+        elif isinstance(node, ast.AnnAssign | ast.NamedExpr | ast.For | ast.AsyncFor):
+            bound.update(_target_names(node.target))
+        elif isinstance(node, ast.With | ast.AsyncWith):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    bound.update(_target_names(item.optional_vars))
+    return bound - declared_outer
+
+
+def _propagate_scope_tree(
+    root_scope: ast.AST,
+    seed_sources: Mapping[int, set[int]],
+    *,
+    initial_taint: Mapping[str, set[int]] | None = None,
+    stop_ids: Collection[int] = (),
+) -> dict[int, dict[str, set[int]]]:
+    """Compute tainted variable maps for ``root_scope`` and every nested function beneath it.
+
+    Each nested function inherits its enclosing scope's tainted names minus any
+    names the nested function itself shadows via parameters or local bindings.
+    """
+    result: dict[int, dict[str, set[int]]] = {}
+
+    def visit(scope: ast.AST, inherited: Mapping[str, set[int]] | None) -> None:
+        tainted = _propagate_taint(
+            _scope_nodes(scope),
+            seed_sources,
+            initial_taint=inherited,
+            stop_ids=stop_ids,
+        )
+        result[id(scope)] = tainted
+        for child in _child_functions(scope):
+            shadowed = _func_shadowed_names(child)
+            child_inherited = {k: v for k, v in tainted.items() if k not in shadowed}
+            visit(child, child_inherited)
+
+    visit(root_scope, initial_taint)
+    return result
+
+
 def _scan_scope_writes(
     scope_node: ast.AST,
     seed_sources: Mapping[int, set[int]],
     module_bindings: dict[str, str],
     *,
-    initial_taint: Mapping[str, set[int]] | None = None,
+    tainted_vars: Mapping[str, set[int]] | None = None,
 ) -> set[int]:
     """Return originating resolver call ids written to within ``scope_node``."""
     stmts = _scope_nodes(scope_node)
-    tainted_vars = _propagate_taint(stmts, seed_sources, initial_taint=initial_taint)
+    resolved_taint = _propagate_taint(stmts, seed_sources) if tainted_vars is None else tainted_vars
     written_ids: set[int] = set()
 
     def source_ids_of(expr: ast.AST) -> set[int]:
@@ -481,8 +556,8 @@ def _scan_scope_writes(
         for sub in ast.walk(expr):
             if id(sub) in seed_sources:
                 ids.update(seed_sources[id(sub)])
-            elif isinstance(sub, ast.Name) and sub.id in tainted_vars:
-                ids.update(tainted_vars[sub.id])
+            elif isinstance(sub, ast.Name) and sub.id in resolved_taint:
+                ids.update(resolved_taint[sub.id])
         return ids
 
     for node in stmts:
@@ -570,53 +645,67 @@ def _collect_class_tainted_self_attr_sources(
                 attr_load_sources[id(sub)] = set(tainted_attrs[attr])
         active_sources = {**seed_sources, **attr_load_sources}
         for method in methods:
-            stmts = _scope_nodes(method)
-            local_taint = _propagate_taint(
-                stmts,
+            method_shadowed = _func_shadowed_names(method)
+            method_inherited = (
+                {k: v for k, v in initial_taint.items() if k not in method_shadowed}
+                if initial_taint
+                else None
+            )
+            taint_by_scope = _propagate_scope_tree(
+                method,
                 active_sources,
-                initial_taint=initial_taint,
+                initial_taint=method_inherited,
                 stop_ids=stop_set,
             )
+            method_scopes: list[ast.AST] = [method]
+            method_scopes.extend(
+                n
+                for n in ast.walk(method)
+                if n is not method and isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+            )
+            for fn_scope in method_scopes:
+                stmts = _scope_nodes(fn_scope)
+                local_taint = taint_by_scope.get(id(fn_scope), {})
 
-            def expr_sources(
-                expr: ast.AST,
-                _sources: dict[int, set[int]] = active_sources,
-                _locals: dict[str, set[int]] = local_taint,
-            ) -> set[int]:
-                ids: set[int] = set()
-                stack: list[ast.AST] = [expr]
-                while stack:
-                    sub = stack.pop()
-                    if id(sub) in stop_set:
+                def expr_sources(
+                    expr: ast.AST,
+                    _sources: dict[int, set[int]] = active_sources,
+                    _locals: dict[str, set[int]] = local_taint,
+                ) -> set[int]:
+                    ids: set[int] = set()
+                    stack: list[ast.AST] = [expr]
+                    while stack:
+                        sub = stack.pop()
+                        if id(sub) in stop_set:
+                            continue
+                        if id(sub) in _sources:
+                            ids.update(_sources[id(sub)])
+                        elif isinstance(sub, ast.Name) and sub.id in _locals:
+                            ids.update(_locals[sub.id])
+                        stack.extend(ast.iter_child_nodes(sub))
+                    return ids
+
+                for node in stmts:
+                    targets: Sequence[ast.AST] = ()
+                    rhs: ast.AST | None = None
+                    if isinstance(node, ast.Assign):
+                        targets = node.targets
+                        rhs = node.value
+                    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                        targets = [node.target]
+                        rhs = node.value
+                    if rhs is None:
                         continue
-                    if id(sub) in _sources:
-                        ids.update(_sources[id(sub)])
-                    elif isinstance(sub, ast.Name) and sub.id in _locals:
-                        ids.update(_locals[sub.id])
-                    stack.extend(ast.iter_child_nodes(sub))
-                return ids
-
-            for node in stmts:
-                targets: Sequence[ast.AST] = ()
-                rhs: ast.AST | None = None
-                if isinstance(node, ast.Assign):
-                    targets = node.targets
-                    rhs = node.value
-                elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                    targets = [node.target]
-                    rhs = node.value
-                if rhs is None:
-                    continue
-                rhs_ids = expr_sources(rhs)
-                if not rhs_ids:
-                    continue
-                for target in targets:
-                    if (attr := is_self_attr(target)) is not None:
-                        cur = tainted_attrs.setdefault(attr, set())
-                        before = len(cur)
-                        cur.update(rhs_ids)
-                        if len(cur) != before:
-                            changed = True
+                    rhs_ids = expr_sources(rhs)
+                    if not rhs_ids:
+                        continue
+                    for target in targets:
+                        if (attr := is_self_attr(target)) is not None:
+                            cur = tainted_attrs.setdefault(attr, set())
+                            before = len(cur)
+                            cur.update(rhs_ids)
+                            if len(cur) != before:
+                                changed = True
         if not changed:
             break
 
@@ -833,13 +922,14 @@ def scan_module_paths(
 
     written_ids: set[int] = set()
     if call_sources:
+        call_taint_by_scope = _propagate_scope_tree(tree, call_sources)
         for scope_node in all_scopes:
             written_ids.update(
                 _scan_scope_writes(
                     scope_node,
                     call_sources,
                     bindings,
-                    initial_taint=module_call_taint if scope_node is not tree else None,
+                    tainted_vars=call_taint_by_scope.get(id(scope_node), {}),
                 )
             )
 
@@ -1050,37 +1140,27 @@ def scan_module_paths(
                     )
 
         if data_root_sources or dir_resolver_sources or file_resolver_sources:
+            root_taint_by_scope = (
+                _propagate_scope_tree(tree, data_root_sources) if data_root_sources else {}
+            )
+            dir_taint_by_scope = (
+                _propagate_scope_tree(
+                    tree,
+                    dir_resolver_sources,
+                    stop_ids=file_resolver_seed_ids,
+                )
+                if dir_resolver_sources
+                else {}
+            )
+            file_taint_by_scope = (
+                _propagate_scope_tree(tree, file_resolver_sources) if file_resolver_sources else {}
+            )
             reported_join_ids: set[int] = set()
             for scope_node in all_scopes:
                 scope_stmts = _scope_nodes(scope_node)
-                tainted_root = (
-                    _propagate_taint(
-                        scope_stmts,
-                        data_root_sources,
-                        initial_taint=module_root_taint if scope_node is not tree else None,
-                    )
-                    if data_root_sources
-                    else {}
-                )
-                tainted_dir_res = (
-                    _propagate_taint(
-                        scope_stmts,
-                        dir_resolver_sources,
-                        initial_taint=module_dir_res_taint if scope_node is not tree else None,
-                        stop_ids=file_resolver_seed_ids,
-                    )
-                    if dir_resolver_sources
-                    else {}
-                )
-                tainted_file_res = (
-                    _propagate_taint(
-                        scope_stmts,
-                        file_resolver_sources,
-                        initial_taint=module_file_res_taint if scope_node is not tree else None,
-                    )
-                    if file_resolver_sources
-                    else {}
-                )
+                tainted_root = root_taint_by_scope.get(id(scope_node), {})
+                tainted_dir_res = dir_taint_by_scope.get(id(scope_node), {})
+                tainted_file_res = file_taint_by_scope.get(id(scope_node), {})
 
                 def expr_is_data_root(
                     expr: ast.AST,
