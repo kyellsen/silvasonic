@@ -1689,6 +1689,7 @@ def _build_enrol_confirmation_prompt(
     needs_size_model_override: bool,
     has_unfinished_replace: bool = False,
     unfinished_replace_serials: Sequence[str] = (),
+    desktop_mounts: Sequence[str] = (),
 ) -> str:
     lines = [
         f"Target disk: {disk.describe()}",
@@ -1697,6 +1698,11 @@ def _build_enrol_confirmation_prompt(
         f"Contents:    {contents_summary}",
         f"Fleet URL:   {batch_spec.fleet_url}",
     ]
+    if desktop_mounts:
+        lines.append(
+            f"Mounted:     {', '.join(desktop_mounts)} "
+            "(medium is mounted and will be unmounted before checking and writing)"
+        )
     if has_unfinished_replace:
         ser_note = (
             f" (medium: {', '.join(unfinished_replace_serials)})"
@@ -1813,6 +1819,8 @@ def enrol_station(
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             _skip_checks_for_tests=overrides.pre_skip,
         )
+        desktop_mounts = disk.desktop_mountpoints()
+        has_desktop_mounts = bool(desktop_mounts)
         # F2: settle unrevoked older tokens left after a failed replace revocation.
         # F3: allow resuming an unfinished enrol on a `token_status: pending` station even
         #     when fleet.env was already written before a crash or read-back mismatch.
@@ -1822,7 +1830,7 @@ def enrol_station(
         )
         is_pending_enrol = reservation.last_token_status == "pending"
         allow_existing_fleet_env = is_pending_enrol or (
-            has_pending_revocations and pre_probe.has_fleet_env
+            has_pending_revocations and (pre_probe.has_fleet_env or has_desktop_mounts)
         )
         expected_gpt_guid = (
             reservation.previous_medium.gpt_guid
@@ -1832,15 +1840,44 @@ def enrol_station(
         station_already_minted = (
             reservation.last_token_status == "minted" and not has_pending_revocations
         )
-        disks.check_enrol_target_medium(
-            disk,
-            pre_probe,
-            expected_station_id=reservation.station_id,
-            allow_existing_fleet_env=allow_existing_fleet_env,
-            expected_gpt_guid=expected_gpt_guid,
-            station_already_minted=station_already_minted,
-        )
-        assert pre_probe.data_silvasonic_gid is not None
+        if has_desktop_mounts:
+            # Review 4 M1: a mounted read-write ext4 sets needs_recovery on disk; do not
+            # judge ext4 dirty flags or mounted ext4 reads in the parent. Enforce only
+            # ledger-only and GPT-header checks here; the child unmounts, drops cache, and
+            # runs full check_enrol_target_medium before modifying any byte.
+            if (
+                expected_gpt_guid is not None
+                and pre_probe.gpt_guid is not None
+                and pre_probe.gpt_guid.lower() != expected_gpt_guid.lower()
+            ):
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"{disk.path} does not match the station's current ledger medium "
+                    f"(GPT GUID {pre_probe.gpt_guid} != expected {expected_gpt_guid}); "
+                    "refusing to enrol an older or mismatched medium",
+                )
+            if station_already_minted:
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"station {reservation.station_id} already has a minted fleet token in the "
+                    "ledger with no pending revocations",
+                )
+            emit(
+                f"Notice: {disk.path} is mounted at {', '.join(desktop_mounts)}; it will be "
+                "unmounted before checking the data filesystem and writing fleet credentials."
+            )
+            parent_silvasonic_gid: int | None = None
+        else:
+            disks.check_enrol_target_medium(
+                disk,
+                pre_probe,
+                expected_station_id=reservation.station_id,
+                allow_existing_fleet_env=allow_existing_fleet_env,
+                expected_gpt_guid=expected_gpt_guid,
+                station_already_minted=station_already_minted,
+            )
+            assert pre_probe.data_silvasonic_gid is not None
+            parent_silvasonic_gid = pre_probe.data_silvasonic_gid
 
         # 4. Single confirmation showing the disk and the station found on it (R7).
         prompt = _build_enrol_confirmation_prompt(
@@ -1853,6 +1890,7 @@ def enrol_station(
             needs_size_model_override=overrides.needs_size_model,
             has_unfinished_replace=reservation.has_unfinished_replace,
             unfinished_replace_serials=reservation.unfinished_replace_serials,
+            desktop_mounts=desktop_mounts,
         )
         conf = _parse_confirmation_answer(ask(prompt), overrides, action_label="enrol")
         confirmed_serial = conf.confirmed_serial
@@ -1889,7 +1927,8 @@ def enrol_station(
         # F2 fast path: the medium already holds its minted token and we only need to revoke
         # leftover older tokens from an earlier replace whose revocation failed.
         if (
-            has_pending_revocations
+            not has_desktop_mounts
+            and has_pending_revocations
             and pre_probe.has_fleet_env
             and pre_probe.has_fleet_token
             and reservation.last_token_id is not None
@@ -2009,7 +2048,7 @@ def enrol_station(
             with staging.stage_fleet_credentials(
                 fleet_url=spec.fleet_url,
                 fleet_token=minted.token_secret,
-                silvasonic_gid=pre_probe.data_silvasonic_gid,
+                silvasonic_gid=parent_silvasonic_gid if parent_silvasonic_gid is not None else 0,
                 redactor=redactor,
             ) as staged_creds:
                 sentinel_path = staged_creds.root_dir / ENROL_FLEET_ENV_SENTINEL_NAME
@@ -2024,7 +2063,7 @@ def enrol_station(
                     expected_station_id=reservation.station_id,
                     fleet_env_path=str(staged_creds.fleet_env_path),
                     fleet_token_path=str(staged_creds.fleet_token_path),
-                    expected_silvasonic_gid=pre_probe.data_silvasonic_gid,
+                    expected_silvasonic_gid=parent_silvasonic_gid,
                     explicit_device=explicit_device,
                     confirmed_serial=confirmed_serial,
                     confirmed_model=confirmed_model,

@@ -511,7 +511,7 @@ class EnrolPlan:
     expected_station_id: str
     fleet_env_path: str
     fleet_token_path: str
-    expected_silvasonic_gid: int
+    expected_silvasonic_gid: int | None
     explicit_device: bool = False
     confirmed_serial: str | None = None
     confirmed_model: str | None = None
@@ -627,7 +627,7 @@ class EnrolPlan:
             expected_station_id=_req_str("expected_station_id"),
             fleet_env_path=_req_str("fleet_env_path"),
             fleet_token_path=_req_str("fleet_token_path"),
-            expected_silvasonic_gid=_req_int("expected_silvasonic_gid"),
+            expected_silvasonic_gid=_opt_int("expected_silvasonic_gid"),
             explicit_device=bool(doc.get("explicit_device", False)),
             confirmed_serial=_opt_str("confirmed_serial"),
             confirmed_model=_opt_str("confirmed_model"),
@@ -1179,10 +1179,11 @@ def _verify_inspected_medium_unchanged(
     *,
     redactor: SecretRedactor | None,
     include_mounts: bool,
+    check_station_probe_fields: bool = True,
 ) -> disks.ExistingStationProbe:
     """Re-read medium probe, summary, partitions, and diskseq; refuse on any difference (R1, R3)."""
     fresh_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
-    if fresh_probe.unreadable_io_error:
+    if check_station_probe_fields and fresh_probe.unreadable_io_error:
         raise disks.DiskRefusalError(
             disks.RULE_STATION_DATA,
             fresh_probe.probe_error or f"cannot read {disk.path} in writer child",
@@ -1203,13 +1204,13 @@ def _verify_inspected_medium_unchanged(
     if include_mounts:
         if disk.mountpoints != plan.expected_mountpoints:
             diffs.append(f"mounts expected {plan.expected_mountpoints!r}, got {disk.mountpoints!r}")
-        if plan.expected_contents_summary is not None:
+        if check_station_probe_fields and plan.expected_contents_summary is not None:
             fresh_summary = disks.summarize_disk_contents(disk, fresh_probe)
             if fresh_summary != plan.expected_contents_summary:
                 diffs.append(
                     f"contents expected {plan.expected_contents_summary!r}, got {fresh_summary!r}"
                 )
-    if (
+    if check_station_probe_fields and (
         fresh_probe.has_six_labels != plan.expected_has_six_labels
         or fresh_probe.station_id != plan.expected_station_id
         or fresh_probe.has_recordings != plan.expected_has_recordings
@@ -1314,15 +1315,21 @@ def _child_reverify_medium(
         *,
         include_mounts: bool,
         allow_desktop_unmount: bool,
+        run_extra_probe: bool = True,
+        check_station_probe_fields: bool = True,
     ) -> tuple[table.DiskLayout | None, disks.ExistingStationProbe | None]:
         probe: disks.ExistingStationProbe | None = None
         if plan.check_inspected_contents:
             probe = _verify_inspected_medium_unchanged(
-                plan, disk_obj, redactor=redactor, include_mounts=include_mounts
+                plan,
+                disk_obj,
+                redactor=redactor,
+                include_mounts=include_mounts,
+                check_station_probe_fields=check_station_probe_fields,
             )
-        elif extra_probe_check is not None:
+        elif extra_probe_check is not None and run_extra_probe:
             probe = disks.probe_existing_station_data(Path(disk_obj.real_path), redactor=redactor)
-        if extra_probe_check is not None:
+        if extra_probe_check is not None and run_extra_probe:
             assert probe is not None
             extra_probe_check(disk_obj, probe)
         layout = disks.validate_target_disk(
@@ -1346,18 +1353,24 @@ def _child_reverify_medium(
         return layout, probe
 
     all_disks, disk = _resolve_verified_disk()
+    will_unmount = bool(
+        plan.unmount_desktop_mounts
+        and disk.desktop_mountpoints()
+        and disks.RULE_MOUNTED not in _skip_checks_for_tests
+    )
+    # Review 4 M1: when enrolling a desktop-automounted medium, defer ext4 dirty/station-id
+    # probe checks until AFTER unmounting and dropping the device page cache.
+    defer_mounted_enrol_probe = extra_probe_check is not None and will_unmount
     layout, active_probe = _check_and_validate(
         all_disks,
         disk,
         include_mounts=True,
         allow_desktop_unmount=plan.unmount_desktop_mounts,
+        run_extra_probe=not defer_mounted_enrol_probe,
+        check_station_probe_fields=not defer_mounted_enrol_probe,
     )
 
-    if (
-        plan.unmount_desktop_mounts
-        and disk.desktop_mountpoints()
-        and disks.RULE_MOUNTED not in _skip_checks_for_tests
-    ):
+    if will_unmount:
         disks.unmount_desktop_mounts(
             disk,
             use_sudo=False,
@@ -1365,12 +1378,18 @@ def _child_reverify_medium(
             runner=unmount_runner,
         )
         handle.acquire(allow_defer_on_ebusy=False)
+        if extra_probe_check is not None:
+            # Review 4 M1: drop cached block pages after unmount so probe_existing_station_data
+            # and e2fsck -fn read the freshly unmounted on-disk superblock and ext4 metadata.
+            _drop_page_cache(handle.fd, 0, disk.size_bytes)
         all_disks, disk = _resolve_verified_disk()
         layout, active_probe = _check_and_validate(
             all_disks,
             disk,
             include_mounts=False,
             allow_desktop_unmount=False,
+            run_extra_probe=True,
+            check_station_probe_fields=not defer_mounted_enrol_probe,
         )
     else:
         handle.acquire(allow_defer_on_ebusy=False)
@@ -1972,7 +1991,10 @@ def execute_enrol_plan(
                     f"cannot determine numeric silvasonic GID from /silvasonic on "
                     f"{plan.device_path}",
                 )
-            if silv_gid != plan.expected_silvasonic_gid:
+            if (
+                plan.expected_silvasonic_gid is not None
+                and silv_gid != plan.expected_silvasonic_gid
+            ):
                 raise disks.DiskRefusalError(
                     disks.RULE_STATION_DATA,
                     f"numeric silvasonic GID on {plan.device_path} changed since inspection "
