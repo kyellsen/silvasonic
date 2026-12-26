@@ -170,8 +170,12 @@ class TestPureHelpers:
 
     def test_map_failure_reason(self) -> None:
         assert map_failure_reason(NM_DEVICE_STATE_REASON_NO_SECRETS) == "wrong_password"
+        assert map_failure_reason(8) == "wrong_password"
         assert map_failure_reason(53) == "not_in_reach"
-        assert map_failure_reason(16) == "no_address"
+        for code in (5, 15, 16, 17):
+            assert map_failure_reason(code) == "no_address", (
+                f"NM reason {code} must map to no_address"
+            )
         assert map_failure_reason(999) == "timeout"
 
     async def test_file_country_store(self, tmp_path: Path) -> None:

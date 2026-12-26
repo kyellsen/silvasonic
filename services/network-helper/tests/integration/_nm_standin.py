@@ -33,6 +33,7 @@ NM_OBJECT_PATH: Final = "/org/freedesktop/NetworkManager"
 NM_SETTINGS_PATH: Final = "/org/freedesktop/NetworkManager/Settings"
 
 NM_IFACE: Final = "org.freedesktop.NetworkManager"
+NM_CHECKPOINT_IFACE: Final = "org.freedesktop.NetworkManager.Checkpoint"
 NM_SETTINGS_IFACE: Final = "org.freedesktop.NetworkManager.Settings"
 NM_CONNECTION_IFACE: Final = "org.freedesktop.NetworkManager.Settings.Connection"
 NM_DEVICE_IFACE: Final = "org.freedesktop.NetworkManager.Device"
@@ -44,6 +45,10 @@ NM_IP4_CONFIG_IFACE: Final = "org.freedesktop.NetworkManager.IP4Config"
 NM_DEVICE_TYPE_ETHERNET: Final = 1
 NM_DEVICE_TYPE_WIFI: Final = 2
 
+NM_ACTIVE_CONNECTION_STATE_UNKNOWN: Final = 0
+NM_ACTIVE_CONNECTION_STATE_ACTIVATING: Final = 1
+NM_ACTIVE_CONNECTION_STATE_ACTIVATED: Final = 2
+
 NM_DEVICE_STATE_UNAVAILABLE: Final = 20
 NM_DEVICE_STATE_DISCONNECTED: Final = 30
 NM_DEVICE_STATE_PREPARE: Final = 40
@@ -51,9 +56,13 @@ NM_DEVICE_STATE_ACTIVATED: Final = 100
 NM_DEVICE_STATE_FAILED: Final = 120
 
 NM_DEVICE_STATE_REASON_NONE: Final = 0
+NM_DEVICE_STATE_REASON_IP_CONFIG_UNAVAILABLE: Final = 5
 NM_DEVICE_STATE_REASON_NO_SECRETS: Final = 7
+NM_DEVICE_STATE_REASON_SUPPLICANT_DISCONNECT: Final = 8
+NM_DEVICE_STATE_REASON_DHCP_START_FAILED: Final = 15
+NM_DEVICE_STATE_REASON_DHCP_ERROR: Final = 16
+NM_DEVICE_STATE_REASON_DHCP_FAILED: Final = 17
 NM_DEVICE_STATE_REASON_SSID_NOT_FOUND: Final = 53
-NM_DEVICE_STATE_REASON_DHCP_FAILED: Final = 16
 
 NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS: Final = 0x02
 
@@ -259,6 +268,7 @@ class StandinState:
     ethernet_gateway: str = "192.0.2.1"
 
     active_wifi_uuid: str | None = None
+    active_wifi_state: int = NM_ACTIVE_CONNECTION_STATE_UNKNOWN
     active_ap_uuid: str | None = None
     wifi_state: int = NM_DEVICE_STATE_DISCONNECTED
     wifi_state_reason: tuple[int, int] = (NM_DEVICE_STATE_DISCONNECTED, 0)
@@ -410,6 +420,7 @@ class NetworkManagerStandin:
         self._wifi_dev_iface: Any | None = None
         self._wifi_wireless_iface: Any | None = None
         self._conn_ifaces: dict[str, Any] = {}
+        self._checkpoint_ifaces: dict[str, Any] = {}
         self._activation_tasks: set[asyncio.Task[None]] = set()
         self._dbus_fast, self._dbus_aio, self._dbus_service, self._dbus_errors = load_dbus_fast()
 
@@ -462,12 +473,31 @@ class NetworkManagerStandin:
         if active:
             self.state.wireless_enabled = True
             self.state.active_wifi_uuid = pid
+            self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
             self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
             self.state.wifi_ipv4 = ipv4
         if self._bus is not None:
             self._export_connection(rec)
         return pid
+
+    def seed_foreign_checkpoint(self, *, devices: list[str] | None = None) -> str:
+        """Seed a foreign NetworkManager checkpoint (e.g. on Ethernet only)."""
+        cp_path = f"/org/freedesktop/NetworkManager/Checkpoint/{self.state.next_id()}"
+        rec = CheckpointRecord(
+            path=cp_path,
+            devices=list(devices) if devices is not None else [self.ETH_DEV_PATH],
+            rollback_timeout_s=0,
+            flags=0,
+            previous_wifi_enabled=self.state.wireless_enabled,
+            previous_active_wifi_uuid=self.state.active_wifi_uuid,
+            previous_wifi_state=self.state.wifi_state,
+            existing_profile_uuids=frozenset(p.uuid for p in self.state.profiles.values()),
+        )
+        self.state.checkpoints[cp_path] = rec
+        if self._bus is not None:
+            self._export_checkpoint(rec)
+        return cp_path
 
     def seed_non_wifi_profile(
         self,
@@ -545,12 +575,15 @@ class NetworkManagerStandin:
         self._bus = bus
         self._exported_paths.clear()
         self._conn_ifaces.clear()
+        self._checkpoint_ifaces.clear()
 
         self._export_root_objects()
         for rec in list(self.state.profiles.values()):
             self._export_connection(rec)
         for ap in list(self.state.access_points):
             self._export_ap(ap)
+        for cp in list(self.state.checkpoints.values()):
+            self._export_checkpoint(cp)
 
         await bus.request_name(NM_BUS_NAME)
 
@@ -575,6 +608,7 @@ class NetworkManagerStandin:
             self._bus = None
         self._exported_paths.clear()
         self._conn_ifaces.clear()
+        self._checkpoint_ifaces.clear()
 
     # --- Export helpers ----------------------------------------------------------
 
@@ -633,6 +667,7 @@ class NetworkManagerStandin:
                 st.wireless_enabled = bool(value)
                 if not st.wireless_enabled:
                     st.active_wifi_uuid = None
+                    st.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_UNKNOWN
                     st.wifi_ipv4 = None
                     st.wifi_state = NM_DEVICE_STATE_UNAVAILABLE
                     st.wifi_state_reason = (NM_DEVICE_STATE_UNAVAILABLE, 0)
@@ -716,6 +751,7 @@ class NetworkManagerStandin:
                     existing_profile_uuids=frozenset(p.uuid for p in st.profiles.values()),
                 )
                 st.checkpoints[cp_path] = rec
+                standin._export_checkpoint(rec)
                 st.checkpoints_created.append(
                     {
                         "path": cp_path,
@@ -743,6 +779,7 @@ class NetworkManagerStandin:
                         "org.freedesktop.NetworkManager.InvalidArguments",
                         f"Unknown checkpoint: {checkpoint}",
                     )
+                standin._unexport_checkpoint(rec.path)
                 if rec.timer_task is not None and not rec.timer_task.done():
                     rec.timer_task.cancel()
                 st.checkpoints_destroyed.append(str(checkpoint))
@@ -760,6 +797,7 @@ class NetworkManagerStandin:
                         "org.freedesktop.NetworkManager.InvalidArguments",
                         f"Unknown checkpoint: {checkpoint}",
                     )
+                standin._unexport_checkpoint(rec.path)
                 if rec.timer_task is not None and not rec.timer_task.done():
                     rec.timer_task.cancel()
                 return standin._apply_rollback(rec, auto=False)
@@ -793,6 +831,11 @@ class NetworkManagerStandin:
                     )
                 st.wireless_enabled = True
                 old_state = st.wifi_state
+                # Real NetworkManager 1.52 lists the activating connection immediately
+                # in ActiveConnections with State=1 (ACTIVATING) and no IPv4 yet.
+                st.active_wifi_uuid = rec.uuid
+                st.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATING
+                st.wifi_ipv4 = None
                 st.wifi_state = NM_DEVICE_STATE_PREPARE
                 st.wifi_state_reason = (NM_DEVICE_STATE_PREPARE, 0)
                 if standin._wifi_dev_iface is not None:
@@ -1025,7 +1068,9 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="State", sig="u", access=prop_access.READ)
             def state(self) -> Any:
-                return 2  # NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+                if self._kind == "wifi":
+                    return st.active_wifi_state
+                return NM_ACTIVE_CONNECTION_STATE_ACTIVATED
 
         class Ip4ConfigIface(dbus_service.ServiceInterface):
             def __init__(self, *, kind: str) -> None:
@@ -1107,10 +1152,38 @@ class NetworkManagerStandin:
         self._conn_ifaces[rec.path] = iface
         self._export(rec.path, iface)
 
+    def _export_checkpoint(self, rec: CheckpointRecord) -> None:
+        if self._bus is None:
+            return
+        dbus_service = self._dbus_service
+        prop_access = self._dbus_fast.PropertyAccess
+
+        class CheckpointIface(dbus_service.ServiceInterface):
+            def __init__(self) -> None:
+                super().__init__(NM_CHECKPOINT_IFACE)
+
+            @_dbus_prop(dbus_service, name="Devices", sig="ao", access=prop_access.READ)
+            def devices(self) -> Any:
+                return list(rec.devices)
+
+            @_dbus_prop(dbus_service, name="RollbackTimeout", sig="u", access=prop_access.READ)
+            def rollback_timeout(self) -> Any:
+                return rec.rollback_timeout_s
+
+        iface = CheckpointIface()
+        self._checkpoint_ifaces[rec.path] = iface
+        self._export(rec.path, iface)
+
+    def _unexport_checkpoint(self, path: str) -> None:
+        iface = self._checkpoint_ifaces.pop(path, None)
+        if iface is not None:
+            self._unexport(path, iface)
+
     def _delete_profile(self, rec: ProfileRecord) -> None:
         self.state.profiles.pop(rec.path, None)
         if self.state.active_wifi_uuid == rec.uuid:
             self.state.active_wifi_uuid = None
+            self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_UNKNOWN
             self.state.wifi_ipv4 = None
             self.state.wifi_state = NM_DEVICE_STATE_DISCONNECTED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_DISCONNECTED, 0)
@@ -1165,12 +1238,16 @@ class NetworkManagerStandin:
         old_state = self.state.wifi_state
         if plan.succeed:
             self.state.active_wifi_uuid = profile_uuid
+            self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
             self.state.wifi_ipv4 = plan.ipv4_address
             self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
             if self._wifi_dev_iface is not None:
                 self._wifi_dev_iface.state_changed(NM_DEVICE_STATE_ACTIVATED, old_state, 0)
         else:
+            self.state.active_wifi_uuid = None
+            self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_UNKNOWN
+            self.state.wifi_ipv4 = None
             self.state.wifi_state = NM_DEVICE_STATE_FAILED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_FAILED, plan.fail_reason)
             if self._wifi_dev_iface is not None:
@@ -1196,6 +1273,7 @@ class NetworkManagerStandin:
         await asyncio.sleep(delay_s)
         rec = self.state.checkpoints.pop(cp_path, None)
         if rec is not None:
+            self._unexport_checkpoint(cp_path)
             self._apply_rollback(rec, auto=True)
 
     def _apply_rollback(self, rec: CheckpointRecord, *, auto: bool) -> dict[str, int]:
@@ -1203,10 +1281,17 @@ class NetworkManagerStandin:
         if self.WIFI_DEV_PATH in rec.devices:
             st.wireless_enabled = rec.previous_wifi_enabled
             st.active_wifi_uuid = rec.previous_active_wifi_uuid
+            st.active_wifi_state = (
+                NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+                if rec.previous_active_wifi_uuid is not None
+                else NM_ACTIVE_CONNECTION_STATE_UNKNOWN
+            )
             st.wifi_state = rec.previous_wifi_state
             st.wifi_state_reason = (rec.previous_wifi_state, 0)
             if st.active_wifi_uuid is not None and st.wifi_ipv4 is None:
                 st.wifi_ipv4 = "192.0.2.55"
+            elif st.active_wifi_uuid is None:
+                st.wifi_ipv4 = None
         if rec.flags & NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS:
             for prof in list(st.profiles.values()):
                 if prof.uuid not in rec.existing_profile_uuids:
