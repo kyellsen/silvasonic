@@ -902,6 +902,121 @@ class TestEnrolDirtyJournalR9:
         assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
         disk_path.unlink(missing_ok=True)
 
+    @pytest.mark.parametrize("dirty_state", ["needs_recovery", "not_clean", "clean_with_errors"])
+    def test_l6_named_remedy_clears_each_dirty_ext4_state_and_enrol_succeeds(
+        self, tmp_path: Path, real_fleet_client: TestClient, dirty_state: str
+    ) -> None:
+        """L6 (review 4, probe p8): running the named e2fsck remedy clears every state for enrol."""
+        import re
+        import shlex
+
+        from _provision import disks, writer
+        from silvasonic_layout import table
+
+        _b, _c, batch, _s, disk_path, disk, _res = _write_offline_medium(
+            tmp_path, add_recording=True
+        )
+        parsed = table.parse_gpt(disk_path)
+        data_part = next(p for p in parsed.partitions if p.label == "data")
+        data_off = data_part.start_lba * parsed.sector_size
+        target = f"{disk_path}?offset={data_off}"
+
+        if dirty_state == "needs_recovery":
+            subprocess.run(["debugfs", "-w", "-R", "feature needs_recovery", target], check=True)
+        elif dirty_state == "not_clean":
+            subprocess.run(["debugfs", "-w", "-R", "set_super_value state 0", target], check=True)
+        else:
+            subprocess.run(["debugfs", "-w", "-R", "set_super_value state 3", target], check=True)
+
+        tr = _asgi_transport(real_fleet_client)
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: pytest.fail("must not prompt for dirty filesystem"),
+                enrol_child_runner=_enrol_child_for(disk),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_info.value.rule == disks.RULE_DIRTY_FS
+        msg = str(exc_info.value)
+        m_cmd = re.search(r"sudo\s+(e2fsck\s+[^'\"]+?)\s+<data-partition>", msg)
+        assert m_cmd is not None, f"expected 'sudo e2fsck ... <data-partition>' remedy in: {msg}"
+
+        # Extract the data partition sparsely via SEEK_DATA/SEEK_HOLE to a standalone file
+        # (offset 0, like a real /dev/sdX6 partition) so e2fsck's post-journal re-open does not
+        # stumble on ?offset=..., run the exact named command, and copy data extents back.
+        def _copy_sparse_extents(
+            src_path: Path, src_base: int, dst_path: Path, dst_base: int, length: int
+        ) -> None:
+            with src_path.open("rb") as sf, dst_path.open("r+b") as df:
+                sfd, dfd = sf.fileno(), df.fileno()
+                end = src_base + length
+                pos = src_base
+                while pos < end:
+                    try:
+                        d_start = os.lseek(sfd, pos, os.SEEK_DATA)
+                    except OSError:
+                        break
+                    if d_start >= end:
+                        break
+                    try:
+                        d_end = min(os.lseek(sfd, d_start, os.SEEK_HOLE), end)
+                    except OSError:
+                        d_end = end
+                    os.lseek(sfd, d_start, os.SEEK_SET)
+                    os.lseek(dfd, dst_base + (d_start - src_base), os.SEEK_SET)
+                    rem = d_end - d_start
+                    while rem > 0:
+                        buf = os.read(sfd, min(1024 * 1024, rem))
+                        if not buf:
+                            break
+                        os.write(dfd, buf)
+                        rem -= len(buf)
+                    pos = d_end
+
+        data_size = data_part.size_sectors * parsed.sector_size
+        part_img = tmp_path / "data_part.img"
+        with part_img.open("wb") as f:
+            f.truncate(data_size)
+        _copy_sparse_extents(disk_path, data_off, part_img, 0, data_size)
+
+        remedy_argv = [*shlex.split(m_cmd.group(1)), str(part_img)]
+        if dirty_state == "needs_recovery":
+            assert "journal_only" in remedy_argv, remedy_argv
+        else:
+            assert "-f" in remedy_argv and "journal_only" not in remedy_argv, remedy_argv
+
+        # Run the exact named command (non-interactively answering yes since pytest has no tty).
+        if "-y" not in remedy_argv and "-p" not in remedy_argv:
+            run_argv = [remedy_argv[0], "-y", *remedy_argv[1:]]
+        else:
+            run_argv = remedy_argv
+        proc = subprocess.run(run_argv, capture_output=True, text=True, check=False)
+        assert proc.returncode in {0, 1}, f"remedy {run_argv} failed: {proc.stdout}\n{proc.stderr}"
+
+        _copy_sparse_extents(part_img, 0, disk_path, data_off, data_size)
+        part_img.unlink(missing_ok=True)
+
+        # Enrol MUST now succeed and leave 1 live token on the server.
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [enrol_res.token_id]
+        disk_path.unlink(missing_ok=True)
+
 
 class TestEnrolCrashRecoveryAndLedgerR10R11:
     """R10: never fleet.env without usable token; killed at every step recovers cleanly. R11."""
