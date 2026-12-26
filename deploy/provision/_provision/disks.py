@@ -1049,6 +1049,7 @@ def check_enrol_target_medium(
     probe: ExistingStationProbe,
     *,
     expected_station_id: str,
+    allow_existing_fleet_env: bool = False,
 ) -> None:
     """Validate that *disk* is a cleanly unmounted, finished, pending medium for one station."""
     if probe.unreadable_io_error or probe.probe_error is not None:
@@ -1093,7 +1094,7 @@ def check_enrol_target_medium(
             f"{disk.path} carries station-id {probe.station_id}, which belongs to another "
             f"station (expected {expected_station_id})",
         )
-    if probe.has_fleet_env:
+    if probe.has_fleet_env and not allow_existing_fleet_env:
         raise DiskRefusalError(
             RULE_STATION_DATA,
             f"{disk.path} already has a fleet token on the medium "

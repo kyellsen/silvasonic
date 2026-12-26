@@ -876,6 +876,11 @@ class StationReservation:
     prior_bundle_sha256: str | None = None
     prior_ssh_host_key_fingerprints: Mapping[str, str] | None = None
     last_completed_event: LedgerEventKind | None = None
+    last_token_status: str | None = None
+    last_token_id: str | None = None
+    last_token_prefix: str | None = None
+    pending_revocation_token_ids: tuple[str, ...] = ()
+    last_token_may_exist_on_server: bool = False
 
 
 def _prior_interrupted_medium_serials(
@@ -1250,6 +1255,9 @@ def reserve_station_for_enrol(
                 )
             )
         )
+        pending_revocation_ids = tuple(
+            dict.fromkeys(tid for tid in last.unrevoked_token_ids if tid != last.token_id)
+        )
         _record_active_claim_unlocked(ledger_path, name, station_id=last.station_id)
         return StationReservation(
             name=name,
@@ -1264,6 +1272,11 @@ def reserve_station_for_enrol(
             prior_bundle_sha256=last.bundle_sha256,
             prior_ssh_host_key_fingerprints=last.ssh_host_key_fingerprints,
             last_completed_event=last.event,
+            last_token_status=last.token_status,
+            last_token_id=last.token_id,
+            last_token_prefix=last.token_prefix,
+            pending_revocation_token_ids=pending_revocation_ids,
+            last_token_may_exist_on_server=last.token_may_exist_on_server,
         )
 
 
@@ -1280,6 +1293,8 @@ def record_enrolled(
     token_id: str,
     token_prefix: str,
     ssh_host_key_fingerprints: Mapping[str, str] | None = None,
+    unrevoked_token_ids: Sequence[str] = (),
+    token_may_exist_on_server: bool = False,
     redactor: SecretRedactor | None = None,
 ) -> LedgerEvent:
     """Durably append an ``enrolled`` event after read-back and clear the active claim (R11)."""
@@ -1295,9 +1310,9 @@ def record_enrolled(
         token_id=token_id,
         token_prefix=token_prefix,
         token_status="minted",
-        token_may_exist_on_server=False,
+        token_may_exist_on_server=token_may_exist_on_server,
         token_pending_reason=None,
-        unrevoked_token_ids=(),
+        unrevoked_token_ids=tuple(dict.fromkeys(unrevoked_token_ids)),
         ssh_host_key_fingerprints=ssh_host_key_fingerprints,
         timestamp=utc_now_iso(),
     )

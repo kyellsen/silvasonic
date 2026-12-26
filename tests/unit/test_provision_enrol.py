@@ -1002,14 +1002,13 @@ class TestReview1FindingF3AndF7EnrolRecovery:
             if point == "after_write_fleet_env":
                 if mode == "killed_before_readback":
                     raise RuntimeError("killed before readback")
+                script = tmp_path / "corrupt_fleet_env.debugfs"
+                script.write_text(
+                    f'rm /identity/fleet.env\nwrite "{bad_env}" /identity/fleet.env\n',
+                    encoding="utf-8",
+                )
                 subprocess.run(
-                    [
-                        "debugfs",
-                        "-w",
-                        "-R",
-                        f'rm /identity/fleet.env\nwrite "{bad_env}" /identity/fleet.env',
-                        f"{disk_path}?offset={data_off}",
-                    ],
+                    ["debugfs", "-w", "-f", str(script), f"{disk_path}?offset={data_off}"],
                     check=True,
                     capture_output=True,
                 )

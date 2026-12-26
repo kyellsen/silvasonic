@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1490,10 +1491,22 @@ def enrol_station(
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             _skip_checks_for_tests=frozenset(pre_skip),
         )
+        # F2: settle unrevoked older tokens left after a failed replace revocation.
+        # F3: allow resuming an unfinished enrol on a `token_status: pending` station even
+        #     when fleet.env was already written before a crash or read-back mismatch.
+        has_pending_revocations = reservation.last_token_status == "minted" and (
+            bool(reservation.pending_revocation_token_ids)
+            or reservation.last_token_may_exist_on_server
+        )
+        is_pending_enrol = reservation.last_token_status == "pending"
+        allow_existing_fleet_env = is_pending_enrol or (
+            has_pending_revocations and pre_probe.has_fleet_env
+        )
         disks.check_enrol_target_medium(
             disk,
             pre_probe,
             expected_station_id=reservation.station_id,
+            allow_existing_fleet_env=allow_existing_fleet_env,
         )
         assert pre_probe.data_silvasonic_gid is not None
 
@@ -1535,7 +1548,7 @@ def enrol_station(
             _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
         )
 
-        # 5. Register (or find registered), revoke all existing server tokens, mint 1 token (R8).
+        # 5. Register (or verify existing) on the fleet server (R8, F2, F7).
         client = fleet_client.FleetAdminClient(
             resolved_admin_url,
             redactor=redactor,
@@ -1546,12 +1559,70 @@ def enrol_station(
             name=station_spec.name,
             group=spec.group,
         )
-        server_token_ids = client.list_tokens_for_station(reservation.station_id)
-        for old_tid in dict.fromkeys(
-            (*reservation.unrevoked_token_ids, *reservation.prior_token_ids, *server_token_ids)
-        ):
-            client.revoke_token(old_tid)
+        existing_server_token_ids = client.list_tokens_for_station(reservation.station_id)
 
+        # F2 fast path: the medium already holds its minted token and we only need to revoke
+        # leftover older tokens from an earlier replace whose revocation failed.
+        if (
+            has_pending_revocations
+            and pre_probe.has_fleet_env
+            and pre_probe.has_fleet_token
+            and reservation.last_token_id is not None
+            and reservation.last_token_id in existing_server_token_ids
+        ):
+            settle_start = time.monotonic()
+            keep_tid = reservation.last_token_id
+            to_revoke = list(
+                dict.fromkeys(
+                    (
+                        *reservation.pending_revocation_token_ids,
+                        *reservation.prior_token_ids,
+                        *existing_server_token_ids,
+                    )
+                )
+            )
+            for old_tid in to_revoke:
+                if old_tid == keep_tid:
+                    continue
+                client.revoke_token(old_tid)
+            medium_done = ledger.MediumRecord(
+                model=disk.model or None,
+                size_bytes=disk.size_bytes,
+                serial=disk.serial or None,
+                gpt_guid=pre_probe.gpt_guid,
+            )
+            ledger.record_enrolled(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=reservation.prior_bundle_release,
+                bundle_sha256=reservation.prior_bundle_sha256,
+                medium=medium_done,
+                token_id=keep_tid,
+                token_prefix=reservation.last_token_prefix or "",
+                ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+                unrevoked_token_ids=(),
+                token_may_exist_on_server=False,
+                redactor=redactor,
+            )
+            enrolled_recorded = True
+            return EnrolledMediumResult(
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                station_name=station_spec.name,
+                host=station_spec.host,
+                device_path=disk.path,
+                gpt_guid=pre_probe.gpt_guid or "",
+                token_id=keep_tid,
+                token_prefix=reservation.last_token_prefix or "",
+                token_status="minted",
+                total_seconds=time.monotonic() - settle_start,
+            )
+
+        # F7: mint the new token FIRST and keep any older server tokens valid until the
+        # medium holds and reads back the new token + fleet.env!
         minted = client.create_bound_token(
             name=station_spec.name,
             station_id=reservation.station_id,
@@ -1593,6 +1664,7 @@ def enrol_station(
                     expected_diskseq=disk.diskseq,
                     expected_has_six_labels=pre_probe.has_six_labels,
                     expected_has_recordings=pre_probe.has_recordings,
+                    allow_existing_fleet_env=allow_existing_fleet_env,
                 )
                 plan_path = staged_creds.root_dir / "enrol-plan.json"
                 save_enrol_plan(plan, plan_path)
@@ -1618,7 +1690,44 @@ def enrol_station(
                     client.revoke_token(minted.token_id)
             raise
 
-        # 7. Append `enrolled` to ledger ONLY after read-back succeeded (R11).
+        # 7. F7: NOW revoke every older token on the server AFTER read-back succeeded.
+        final_unrevoked: list[str] = []
+        token_may_exist_after = False
+        to_revoke_after = list(
+            dict.fromkeys(
+                (
+                    *reservation.unrevoked_token_ids,
+                    *reservation.prior_token_ids,
+                    *existing_server_token_ids,
+                )
+            )
+        )
+        try:
+            fresh_ids = client.list_tokens_for_station(reservation.station_id)
+            to_revoke_after = list(dict.fromkeys((*to_revoke_after, *fresh_ids)))
+        except fleet_client.FleetError as exc:
+            token_may_exist_after = True
+            emit(
+                f"Warning: could not list older fleet tokens for station "
+                f"{station_spec.name!r} ({reservation.station_id}) after enrol read-back "
+                f"({redactor.redact(str(exc))}); the next 'enrol' or 'replace' will revoke "
+                "any remaining older tokens."
+            )
+        for old_tid in to_revoke_after:
+            if old_tid == minted.token_id:
+                continue
+            try:
+                client.revoke_token(old_tid)
+            except fleet_client.FleetError as exc:
+                final_unrevoked.append(old_tid)
+                emit(
+                    f"Warning: failed to revoke older fleet token {old_tid} for station "
+                    f"{station_spec.name!r} ({reservation.station_id}) "
+                    f"({redactor.redact(str(exc))}); it remains recorded in the ledger and "
+                    "the next 'enrol' or 'replace' will revoke it."
+                )
+
+        # 8. Append `enrolled` to ledger ONLY after read-back succeeded (R11).
         medium_done = ledger.MediumRecord(
             model=disk.model or None,
             size_bytes=disk.size_bytes,
@@ -1637,6 +1746,8 @@ def enrol_station(
             token_id=minted.token_id,
             token_prefix=minted.token_prefix,
             ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+            unrevoked_token_ids=final_unrevoked,
+            token_may_exist_on_server=token_may_exist_after,
             redactor=redactor,
         )
         enrolled_recorded = True

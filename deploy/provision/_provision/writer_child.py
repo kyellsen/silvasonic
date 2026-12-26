@@ -518,6 +518,7 @@ class EnrolPlan:
     expected_diskseq: int | None = None
     expected_has_six_labels: bool = True
     expected_has_recordings: bool = False
+    allow_existing_fleet_env: bool = False
     wipe: bool = False
     confirmed_wipe_serial: str | None = None
     schema_version: int = 1
@@ -551,6 +552,7 @@ class EnrolPlan:
             "expected_diskseq": self.expected_diskseq,
             "expected_has_six_labels": self.expected_has_six_labels,
             "expected_has_recordings": self.expected_has_recordings,
+            "allow_existing_fleet_env": self.allow_existing_fleet_env,
         }
 
     @classmethod
@@ -634,6 +636,7 @@ class EnrolPlan:
             expected_diskseq=_opt_int("expected_diskseq"),
             expected_has_six_labels=bool(doc.get("expected_has_six_labels", True)),
             expected_has_recordings=bool(doc.get("expected_has_recordings", False)),
+            allow_existing_fleet_env=bool(doc.get("allow_existing_fleet_env", False)),
         )
 
 
@@ -1843,6 +1846,7 @@ def _child_reverify_enrol_plan(
         disk,
         fresh_probe,
         expected_station_id=plan.expected_station_id,
+        allow_existing_fleet_env=plan.allow_existing_fleet_env,
     )
     if plan.check_inspected_contents:
         fresh_probe = _verify_inspected_medium_unchanged(
@@ -1852,6 +1856,7 @@ def _child_reverify_enrol_plan(
             disk,
             fresh_probe,
             expected_station_id=plan.expected_station_id,
+            allow_existing_fleet_env=plan.allow_existing_fleet_env,
         )
 
     disks.validate_target_disk(
@@ -1904,6 +1909,7 @@ def _child_reverify_enrol_plan(
             disk,
             active_probe,
             expected_station_id=plan.expected_station_id,
+            allow_existing_fleet_env=plan.allow_existing_fleet_env,
         )
         disks.validate_target_disk(
             disk,
@@ -2026,9 +2032,14 @@ def execute_enrol_plan(
             safe_env_src = _assert_safe_debugfs_path(str(fleet_env_src))
             _emit_step("before_write_token")
 
-        # ── Step 1: write identity/credentials/fleet-token FIRST (R10) ──
+        # ── Step 1: write identity/credentials/fleet-token FIRST (R10, F3) ──
+        # On retry of an unfinished enrol where fleet.env already exists, remove the stale
+        # fleet.env BEFORE replacing fleet-token so a crash before Step 2 can never leave
+        # fleet.env beside a revoked token.
         _report(CHILD_WRITE_STARTED_MARKER)
         tok_cmds: list[str] = []
+        if active_probe.has_fleet_env:
+            tok_cmds.append("rm /identity/fleet.env")
         if active_probe.has_fleet_token:
             tok_cmds.append("rm /identity/credentials/fleet-token")
         tok_cmds.extend(
