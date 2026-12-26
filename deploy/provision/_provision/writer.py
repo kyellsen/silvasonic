@@ -266,9 +266,10 @@ def _run_sudo_child_json(
         stderr_text = "\n".join(stderr_lines)
 
     if returncode != 0:
-        refusal = _parse_child_refusal_json(stdout_bytes, redactor=redactor)
-        if refusal is not None:
-            raise refusal
+        if not saw_write_started:
+            refusal = _parse_child_refusal_json(stdout_bytes, redactor=redactor)
+            if refusal is not None:
+                raise refusal
         detail = stderr_text.strip() or f"exit status {returncode}"
         if not saw_write_started:
             raise disks.DiskRefusalError(
@@ -1070,6 +1071,15 @@ def _provision_full_medium(
             _revoke_new_token_best_effort()
 
         write_completed = False
+        saw_write_started = False
+
+        def _child_progress(line: str) -> None:
+            nonlocal saw_write_started
+            if line == CHILD_WRITE_STARTED_MARKER:
+                saw_write_started = True
+                return
+            emit(line)
+
         try:
             with staging.stage_station(
                 spec,
@@ -1135,7 +1145,7 @@ def _provision_full_medium(
 
                 runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
                 child_started = True
-                write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+                write_res = runner_fn(plan_path, redactor=redactor, progress_fn=_child_progress)
                 write_completed = True
 
                 medium_done = ledger.MediumRecord(
@@ -1333,11 +1343,16 @@ def _provision_full_medium(
                     total_seconds=write_res.total_seconds,
                     token_may_exist_on_server=token_may_exist_on_server,
                 )
-        except disks.DiskRefusalError:
-            # R1 (L1): every failure before the first byte is changed is a refusal;
-            # mark this started attempt untouched and revoke any freshly minted token.
-            _cleanup_pre_write_refusal()
-            raise
+        except disks.DiskRefusalError as exc:
+            # R1 (L1) & L7: only a refusal BEFORE the first byte is modified is a pre-write
+            # refusal; once CHILD_WRITE_STARTED_MARKER has been seen, every failure is an
+            # interrupted write (never marked refused in .claims.json).
+            if not saw_write_started:
+                _cleanup_pre_write_refusal()
+                raise
+            if is_replace and not write_completed:
+                _revoke_new_token_best_effort()
+            raise WriteError(f"write interrupted after modifying medium: {exc}") from exc
         except BaseException as exc:
             if not child_started or isinstance(exc, PreWriteInterruptError):
                 _cleanup_pre_write_refusal()

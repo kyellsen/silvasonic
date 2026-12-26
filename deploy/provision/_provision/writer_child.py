@@ -1480,6 +1480,7 @@ def execute_write_plan(
     )
     with _pre_write_refusal_guard(plan.device_path):
         handle = handle_cm.__enter__()
+    write_started = False
     try:
         with _pre_write_refusal_guard(plan.device_path):
             # R1: re-read facts, diskseq, partitions, contents summary, and station probe AFTER
@@ -1511,6 +1512,7 @@ def execute_write_plan(
 
         # ── Step 1: clear sector 0 and both GPT areas on O_EXCL fd, then BLKRRPART (R2, R5, L2) ──
         t0 = time.monotonic()
+        write_started = True
         _report(CHILD_WRITE_STARTED_MARKER)
         _clear_table_on_fd(handle.fd, layout)
         _emit_step("after_clear_table")
@@ -1813,6 +1815,13 @@ def execute_write_plan(
 
         _emit_step("after_gpt")
         _record_step("gpt", 68 * table.SECTOR_SIZE, t0)
+    except disks.DiskRefusalError as exc:
+        handle_cm.__exit__(*sys.exc_info())
+        if write_started:
+            raise WriterChildError(
+                f"write interrupted on {plan.device_path} after modifying medium: {exc}"
+            ) from exc
+        raise
     except BaseException:
         handle_cm.__exit__(*sys.exc_info())
         raise
@@ -1908,6 +1917,7 @@ def execute_enrol_plan(
     )
     with _pre_write_refusal_guard(plan.device_path):
         handle = handle_cm.__enter__()
+    write_started = False
     try:
         with _pre_write_refusal_guard(plan.device_path):
             _disk, active_probe = _child_reverify_enrol_plan(
@@ -1975,6 +1985,7 @@ def execute_enrol_plan(
         # On retry of an unfinished enrol where fleet.env already exists, remove the stale
         # fleet.env in its own debugfs invocation BEFORE replacing fleet-token so even a
         # partial flush before Step 2 can never leave fleet.env beside a revoked token.
+        write_started = True
         _report(CHILD_WRITE_STARTED_MARKER)
         if active_probe.has_fleet_env:
             with handle.yield_to_external_tool():
@@ -2089,6 +2100,13 @@ def execute_enrol_plan(
                 redactor=redactor,
             )
         _emit_step("after_readback")
+    except disks.DiskRefusalError as exc:
+        handle_cm.__exit__(*sys.exc_info())
+        if write_started:
+            raise WriterChildError(
+                f"enrol interrupted on {plan.device_path} after modifying medium: {exc}"
+            ) from exc
+        raise
     except BaseException:
         handle_cm.__exit__(*sys.exc_info())
         raise
