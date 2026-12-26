@@ -816,6 +816,22 @@ describe("web typed client boundary (R5, ADR-0032)", () => {
     expect(seeded.stale).toEqual(["lib/api/client.ts:API_BASE"]);
   });
 
+  it("catches self.fetch in TS and Svelte (Finding 9b)", () => {
+    const seeded = findTypedClientViolations(
+      {
+        "lib/station/self-ts.ts": 'export const load = () => self.fetch("/x");\n',
+        "lib/station/SelfSvelte.svelte": '<script lang="ts">const p = self.fetch("/x");</script>',
+      },
+      {},
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/self-ts.ts: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+    expect(seeded.violations).toContain(
+      "lib/station/SelfSvelte.svelte: uses fetch outside TYPED_CLIENT_ALLOWLIST",
+    );
+  });
+
   it("allows fetch, /api/v1, and API_BASE only in TYPED_CLIENT_ALLOWLIST across web/src", () => {
     const { violations, stale } = findTypedClientViolations(walkSources(SRC_ROOT));
     expect(violations).toEqual([]);
