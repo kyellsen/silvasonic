@@ -48,6 +48,7 @@ from _provision.writer_child import (
     EnrolPlan,
     EnrolResult,
     PlanManifestEntry,
+    PostWriteInterruptError,
     PreWriteInterruptError,
     WritePlan,
     WriteResult,
@@ -266,9 +267,10 @@ def _run_sudo_child_json(
         stderr_text = "\n".join(stderr_lines)
 
     if returncode != 0:
-        refusal = _parse_child_refusal_json(stdout_bytes, redactor=redactor)
-        if refusal is not None:
-            raise refusal
+        if not saw_write_started:
+            refusal = _parse_child_refusal_json(stdout_bytes, redactor=redactor)
+            if refusal is not None:
+                raise refusal
         detail = stderr_text.strip() or f"exit status {returncode}"
         if not saw_write_started:
             raise disks.DiskRefusalError(
@@ -707,11 +709,41 @@ def _provision_full_medium(
     if is_replace:
         if station_name is None:
             raise WriteError("--station <name> is required for replace")
+        allow_reported_started = False
+        started_only_sid = ledger.started_only_station_id_for_replace(
+            ledger_path,
+            batch_id=spec.batch_id,
+            candidates=candidates,
+            station_name=station_name,
+        )
+        if started_only_sid is not None and resolved_admin_url is not None:
+            # Review 4 L4: if the ledger only has `started` (e.g. lost `written` line) but
+            # the fleet server already has a report from this station_id, that report proves
+            # a medium was finished and `replace` is allowed.
+            probe_client = fleet_client.FleetAdminClient(
+                resolved_admin_url,
+                redactor=redactor,
+                transport=fleet_transport,
+            )
+            try:
+                st_doc = probe_client.get_station(started_only_sid)
+            except fleet_client.FleetError:
+                st_doc = None
+            if (
+                st_doc is not None
+                and st_doc.get("lifecycle") != "retired"
+                and (
+                    st_doc.get("lifecycle") == "reporting"
+                    or st_doc.get("first_report_at") is not None
+                )
+            ):
+                allow_reported_started = True
         reservation: ledger.StationReservation | None = ledger.reserve_station_for_replace(
             ledger_path,
             batch_id=spec.batch_id,
             candidates=candidates,
             station_name=station_name,
+            allow_reported_started=allow_reported_started,
         )
     else:
         reservation = ledger.reserve_station_for_write(
@@ -921,9 +953,18 @@ def _provision_full_medium(
                                 name=station_spec.name,
                                 group=spec.group,
                             )
-                    except fleet_client.FleetConflictError:
+                    except fleet_client.FleetConflictError as conflict_exc:
                         if not is_replace and not reservation.is_retry:
                             fleet_registered = False
+                        if not is_replace and conflict_exc.code == "station_already_reported":
+                            raise fleet_client.FleetConflictError(
+                                409,
+                                f"{conflict_exc}; station {station_spec.name!r} has already "
+                                "reported from a finished medium — use "
+                                f"'provision.py replace {batch_path} "
+                                f"--station {station_spec.name!r}' instead of 'write'",
+                                code=conflict_exc.code,
+                            ) from conflict_exc
                         raise
                     put_succeeded = True
 
@@ -1024,40 +1065,61 @@ def _provision_full_medium(
                             "once the server is reachable to revoke it."
                         )
 
+        def _revoke_new_token_best_effort() -> None:
+            if token_id is not None and active_fleet_client is not None:
+                try:
+                    active_fleet_client.revoke_token(token_id)
+                except Exception as rev_exc:
+                    cmd_hint = (
+                        f"provision.py replace {batch_path} --station {station_spec.name!r}"
+                        if is_replace
+                        else f"provision.py write {batch_path} --station {station_spec.name!r}"
+                    )
+                    ledger_note = (
+                        f"recorded in ledger {ledger_path.name}"
+                        if started_written
+                        else "not yet recorded in the ledger"
+                    )
+                    emit(
+                        f"Warning: failed to revoke freshly minted fleet token {token_id} for "
+                        f"station {station_spec.name!r} ({reservation.station_id}) "
+                        f"({redactor.redact(str(rev_exc))}); this token remains live on the "
+                        f"server ({ledger_note}). Run '{cmd_hint}' to revoke it."
+                    )
+
         # 7. Step 1 (ledger): append `started` IMMEDIATELY after registration/token minting
-        #    and BEFORE staging or touching the disk (H1 / R2 / N6).
+        #    and BEFORE staging or touching the disk (H1 / R2 / N6 / Review 4 L2).
         medium_start = ledger.MediumRecord(
             model=disk.model or None,
             size_bytes=disk.size_bytes,
             serial=disk.serial or None,
             gpt_guid=None,
         )
-        started_event = ledger.record_write_started(
-            ledger_path,
-            batch_id=spec.batch_id,
-            station_id=reservation.station_id,
-            name=station_spec.name,
-            host=station_spec.host,
-            bundle_release=prepared.bundle_manifest.release,
-            bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-            medium=medium_start,
-            token_id=token_id,
-            token_prefix=token_prefix,
-            token_status=token_status,
-            token_may_exist_on_server=token_may_exist_on_server,
-            token_pending_reason=token_pending_reason,
-            ssh_host_key_fingerprints=None,
-            redactor=redactor,
-        )
-        started_written = True
+        try:
+            started_event = ledger.record_write_started(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=prepared.bundle_manifest.release,
+                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                medium=medium_start,
+                token_id=token_id,
+                token_prefix=token_prefix,
+                token_status=token_status,
+                token_may_exist_on_server=token_may_exist_on_server,
+                token_pending_reason=token_pending_reason,
+                ssh_host_key_fingerprints=None,
+                redactor=redactor,
+            )
+            started_written = True
+        except BaseException:
+            _revoke_new_token_best_effort()
+            raise
 
         # 8. Stage 0700 in-memory tree, run single privileged child, and record completion.
         del unmount_runner  # retained in signature for compatibility; unmounting runs in child.
-
-        def _revoke_new_token_best_effort() -> None:
-            if token_id is not None and active_fleet_client is not None:
-                with contextlib.suppress(Exception):
-                    active_fleet_client.revoke_token(token_id)
 
         def _cleanup_pre_write_refusal() -> None:
             with contextlib.suppress(ledger.LedgerError):
@@ -1070,6 +1132,15 @@ def _provision_full_medium(
             _revoke_new_token_best_effort()
 
         write_completed = False
+        saw_write_started = False
+
+        def _child_progress(line: str) -> None:
+            nonlocal saw_write_started
+            if line == CHILD_WRITE_STARTED_MARKER:
+                saw_write_started = True
+                return
+            emit(line)
+
         try:
             with staging.stage_station(
                 spec,
@@ -1135,7 +1206,7 @@ def _provision_full_medium(
 
                 runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
                 child_started = True
-                write_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+                write_res = runner_fn(plan_path, redactor=redactor, progress_fn=_child_progress)
                 write_completed = True
 
                 medium_done = ledger.MediumRecord(
@@ -1192,9 +1263,9 @@ def _provision_full_medium(
                                 final_unrevoked.extend(
                                     tid for tid in older_token_ids_to_revoke if tid != token_id
                                 )
-                        except BaseException:
-                            # L1: replacement medium is already written & read back with
-                            # token_id; do NOT revoke token_id. Best-effort record `replaced`
+                        except BaseException as rev_exc:
+                            # L1 & Review 4 L3: replacement medium is already finished and verified
+                            # with token_id; do NOT revoke token_id. Best-effort record `replaced`
                             # with the still-unrevoked older token IDs so `enrol` can finish
                             # revoking them without leaving an orphan token or stale state.
                             if not listed_fresh:
@@ -1211,6 +1282,7 @@ def _provision_full_medium(
                                     )
                                 )
                             )
+                            recorded_ok = False
                             with contextlib.suppress(ledger.LedgerError):
                                 ledger.record_replaced(
                                     ledger_path,
@@ -1231,6 +1303,34 @@ def _provision_full_medium(
                                     ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
                                     redactor=redactor,
                                 )
+                                recorded_ok = True
+                            if isinstance(rev_exc, KeyboardInterrupt):
+                                open_parts: list[str] = []
+                                if remaining_unrevoked:
+                                    open_parts.append(
+                                        "older token(s) still unrevoked: "
+                                        + ", ".join(remaining_unrevoked)
+                                    )
+                                elif not listed_fresh:
+                                    open_parts.append("older server tokens could not be listed")
+                                if not recorded_ok:
+                                    open_parts.append("ledger 'replaced' entry was not written")
+                                open_summary = (
+                                    "; ".join(open_parts)
+                                    if open_parts
+                                    else "older token revocation was interrupted"
+                                )
+                                msg = (
+                                    f"Interrupted after replacement medium for station "
+                                    f"{station_spec.name!r} ({staged.station_id}) was finished "
+                                    f"and verified (new token {token_id} is valid on the medium). "
+                                    f"Still open: {open_summary}. Run "
+                                    f"'provision.py enrol {batch_path} "
+                                    f"--station {station_spec.name!r}' to revoke any remaining "
+                                    "older tokens."
+                                )
+                                emit(msg)
+                                raise PostWriteInterruptError(msg) from rev_exc
                             raise
 
                     known_hosts_remove = f"ssh-keygen -R {station_spec.host}"
@@ -1239,25 +1339,50 @@ def _provision_full_medium(
                         for algo, _ in staging.SSH_HOST_KEY_ALGORITHMS
                         if algo in staged.ssh_host_public_keys
                     )
-                    ledger.record_replaced(
-                        ledger_path,
-                        batch_id=spec.batch_id,
-                        station_id=staged.station_id,
-                        name=station_spec.name,
-                        host=station_spec.host,
-                        bundle_release=prepared.bundle_manifest.release,
-                        bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-                        medium=medium_done,
-                        previous_medium=reservation.previous_medium,
-                        token_id=token_id,
-                        token_prefix=token_prefix,
-                        token_status=token_status,
-                        token_may_exist_on_server=token_may_exist_on_server,
-                        token_pending_reason=token_pending_reason,
-                        unrevoked_token_ids=final_unrevoked,
-                        ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
-                        redactor=redactor,
-                    )
+                    try:
+                        ledger.record_replaced(
+                            ledger_path,
+                            batch_id=spec.batch_id,
+                            station_id=staged.station_id,
+                            name=station_spec.name,
+                            host=station_spec.host,
+                            bundle_release=prepared.bundle_manifest.release,
+                            bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                            medium=medium_done,
+                            previous_medium=reservation.previous_medium,
+                            token_id=token_id,
+                            token_prefix=token_prefix,
+                            token_status=token_status,
+                            token_may_exist_on_server=token_may_exist_on_server,
+                            token_pending_reason=token_pending_reason,
+                            unrevoked_token_ids=final_unrevoked,
+                            ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                            redactor=redactor,
+                        )
+                    except ledger.LedgerError as exc:
+                        open_extra = (
+                            f"; older token(s) still unrevoked: {', '.join(final_unrevoked)}"
+                            if final_unrevoked
+                            else ""
+                        )
+                        msg = (
+                            f"Replacement medium for station {station_spec.name!r} "
+                            f"({staged.station_id}) is finished and verified (new token "
+                            f"{token_id or 'pending'} kept valid), but appending 'replaced' to "
+                            f"ledger {ledger_path.name} failed ({redactor.redact(str(exc))})"
+                            f"{open_extra}. Still open: ledger update."
+                        )
+                        emit(msg)
+                        raise ledger.LedgerError(msg) from exc
+                    except KeyboardInterrupt as exc:
+                        msg = (
+                            f"Interrupted after replacement medium for station "
+                            f"{station_spec.name!r} ({staged.station_id}) was finished and "
+                            f"verified (new token {token_id or 'pending'} kept valid). Still "
+                            f"open: appending 'replaced' to ledger {ledger_path.name}."
+                        )
+                        emit(msg)
+                        raise PostWriteInterruptError(msg) from exc
                     if token_may_exist_on_server and token_status == "pending":
                         emit(
                             f"Notice: station {station_spec.name!r} ({staged.station_id}) "
@@ -1292,23 +1417,41 @@ def _provision_full_medium(
                     )
 
                 # Step 7 (ledger): durably append `written` and clear active claim.
-                ledger.record_write_completed(
-                    ledger_path,
-                    batch_id=spec.batch_id,
-                    station_id=staged.station_id,
-                    name=station_spec.name,
-                    host=station_spec.host,
-                    bundle_release=prepared.bundle_manifest.release,
-                    bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-                    medium=medium_done,
-                    token_id=token_id,
-                    token_prefix=token_prefix,
-                    token_status=token_status,
-                    token_may_exist_on_server=token_may_exist_on_server,
-                    token_pending_reason=token_pending_reason,
-                    ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
-                    redactor=redactor,
-                )
+                try:
+                    ledger.record_write_completed(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        station_id=staged.station_id,
+                        name=station_spec.name,
+                        host=station_spec.host,
+                        bundle_release=prepared.bundle_manifest.release,
+                        bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                        medium=medium_done,
+                        token_id=token_id,
+                        token_prefix=token_prefix,
+                        token_status=token_status,
+                        token_may_exist_on_server=token_may_exist_on_server,
+                        token_pending_reason=token_pending_reason,
+                        ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                        redactor=redactor,
+                    )
+                except ledger.LedgerError as exc:
+                    msg = (
+                        f"Medium for station {station_spec.name!r} ({staged.station_id}) is "
+                        f"finished and verified, but appending 'written' to ledger "
+                        f"{ledger_path.name} failed ({redactor.redact(str(exc))}). "
+                        "Still open: ledger update."
+                    )
+                    emit(msg)
+                    raise ledger.LedgerError(msg) from exc
+                except KeyboardInterrupt as exc:
+                    msg = (
+                        f"Interrupted after medium for station {station_spec.name!r} "
+                        f"({staged.station_id}) was finished and verified. Still open: "
+                        f"appending 'written' to ledger {ledger_path.name}."
+                    )
+                    emit(msg)
+                    raise PostWriteInterruptError(msg) from exc
                 if token_may_exist_on_server:
                     emit(
                         f"Notice: station {station_spec.name!r} ({staged.station_id}) is written "
@@ -1333,11 +1476,16 @@ def _provision_full_medium(
                     total_seconds=write_res.total_seconds,
                     token_may_exist_on_server=token_may_exist_on_server,
                 )
-        except disks.DiskRefusalError:
-            # R1 (L1): every failure before the first byte is changed is a refusal;
-            # mark this started attempt untouched and revoke any freshly minted token.
-            _cleanup_pre_write_refusal()
-            raise
+        except disks.DiskRefusalError as exc:
+            # R1 (L1) & L7: only a refusal BEFORE the first byte is modified is a pre-write
+            # refusal; once CHILD_WRITE_STARTED_MARKER has been seen, every failure is an
+            # interrupted write (never marked refused in .claims.json).
+            if not saw_write_started:
+                _cleanup_pre_write_refusal()
+                raise
+            if is_replace and not write_completed:
+                _revoke_new_token_best_effort()
+            raise WriteError(f"write interrupted after modifying medium: {exc}") from exc
         except BaseException as exc:
             if not child_started or isinstance(exc, PreWriteInterruptError):
                 _cleanup_pre_write_refusal()
@@ -1539,6 +1687,9 @@ def _build_enrol_confirmation_prompt(
     contents_summary: str,
     needs_serial_override: bool,
     needs_size_model_override: bool,
+    has_unfinished_replace: bool = False,
+    unfinished_replace_serials: Sequence[str] = (),
+    desktop_mounts: Sequence[str] = (),
 ) -> str:
     lines = [
         f"Target disk: {disk.describe()}",
@@ -1547,6 +1698,21 @@ def _build_enrol_confirmation_prompt(
         f"Contents:    {contents_summary}",
         f"Fleet URL:   {batch_spec.fleet_url}",
     ]
+    if desktop_mounts:
+        lines.append(
+            f"Mounted:     {', '.join(desktop_mounts)} "
+            "(medium is mounted and will be unmounted before checking and writing)"
+        )
+    if has_unfinished_replace:
+        ser_note = (
+            f" (medium: {', '.join(unfinished_replace_serials)})"
+            if unfinished_replace_serials
+            else ""
+        )
+        lines.append(
+            f"WARNING: An unfinished replacement for this station{ser_note} is being given up "
+            "(abandoned); that replacement medium must not be used."
+        )
     if needs_size_model_override:
         expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
         lines.append(
@@ -1653,6 +1819,8 @@ def enrol_station(
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             _skip_checks_for_tests=overrides.pre_skip,
         )
+        desktop_mounts = disk.desktop_mountpoints()
+        has_desktop_mounts = bool(desktop_mounts)
         # F2: settle unrevoked older tokens left after a failed replace revocation.
         # F3: allow resuming an unfinished enrol on a `token_status: pending` station even
         #     when fleet.env was already written before a crash or read-back mismatch.
@@ -1662,7 +1830,7 @@ def enrol_station(
         )
         is_pending_enrol = reservation.last_token_status == "pending"
         allow_existing_fleet_env = is_pending_enrol or (
-            has_pending_revocations and pre_probe.has_fleet_env
+            has_pending_revocations and (pre_probe.has_fleet_env or has_desktop_mounts)
         )
         expected_gpt_guid = (
             reservation.previous_medium.gpt_guid
@@ -1672,15 +1840,44 @@ def enrol_station(
         station_already_minted = (
             reservation.last_token_status == "minted" and not has_pending_revocations
         )
-        disks.check_enrol_target_medium(
-            disk,
-            pre_probe,
-            expected_station_id=reservation.station_id,
-            allow_existing_fleet_env=allow_existing_fleet_env,
-            expected_gpt_guid=expected_gpt_guid,
-            station_already_minted=station_already_minted,
-        )
-        assert pre_probe.data_silvasonic_gid is not None
+        if has_desktop_mounts:
+            # Review 4 M1: a mounted read-write ext4 sets needs_recovery on disk; do not
+            # judge ext4 dirty flags or mounted ext4 reads in the parent. Enforce only
+            # ledger-only and GPT-header checks here; the child unmounts, drops cache, and
+            # runs full check_enrol_target_medium before modifying any byte.
+            if (
+                expected_gpt_guid is not None
+                and pre_probe.gpt_guid is not None
+                and pre_probe.gpt_guid.lower() != expected_gpt_guid.lower()
+            ):
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"{disk.path} does not match the station's current ledger medium "
+                    f"(GPT GUID {pre_probe.gpt_guid} != expected {expected_gpt_guid}); "
+                    "refusing to enrol an older or mismatched medium",
+                )
+            if station_already_minted:
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"station {reservation.station_id} already has a minted fleet token in the "
+                    "ledger with no pending revocations",
+                )
+            emit(
+                f"Notice: {disk.path} is mounted at {', '.join(desktop_mounts)}; it will be "
+                "unmounted before checking the data filesystem and writing fleet credentials."
+            )
+            parent_silvasonic_gid: int | None = None
+        else:
+            disks.check_enrol_target_medium(
+                disk,
+                pre_probe,
+                expected_station_id=reservation.station_id,
+                allow_existing_fleet_env=allow_existing_fleet_env,
+                expected_gpt_guid=expected_gpt_guid,
+                station_already_minted=station_already_minted,
+            )
+            assert pre_probe.data_silvasonic_gid is not None
+            parent_silvasonic_gid = pre_probe.data_silvasonic_gid
 
         # 4. Single confirmation showing the disk and the station found on it (R7).
         prompt = _build_enrol_confirmation_prompt(
@@ -1691,6 +1888,9 @@ def enrol_station(
             contents_summary=inspection.contents_summary,
             needs_serial_override=overrides.needs_fixed_serial,
             needs_size_model_override=overrides.needs_size_model,
+            has_unfinished_replace=reservation.has_unfinished_replace,
+            unfinished_replace_serials=reservation.unfinished_replace_serials,
+            desktop_mounts=desktop_mounts,
         )
         conf = _parse_confirmation_answer(ask(prompt), overrides, action_label="enrol")
         confirmed_serial = conf.confirmed_serial
@@ -1727,7 +1927,8 @@ def enrol_station(
         # F2 fast path: the medium already holds its minted token and we only need to revoke
         # leftover older tokens from an earlier replace whose revocation failed.
         if (
-            has_pending_revocations
+            not has_desktop_mounts
+            and has_pending_revocations
             and pre_probe.has_fleet_env
             and pre_probe.has_fleet_token
             and reservation.last_token_id is not None
@@ -1791,13 +1992,63 @@ def enrol_station(
             station_id=reservation.station_id,
         )
 
+        def _revoke_minted_enrol_token_or_record() -> None:
+            try:
+                client.revoke_token(minted.token_id)
+            except Exception as rev_exc:
+                # Review 4 L1: never silently swallow failed revocation of a newly minted
+                # enrol token; record it durably in the ledger (marked refused so the medium
+                # stays enrollable) and name station, token_id, and command to the operator.
+                recorded = False
+                with contextlib.suppress(ledger.LedgerError):
+                    orphan_ev = ledger.record_write_started(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        station_id=reservation.station_id,
+                        name=station_spec.name,
+                        host=station_spec.host,
+                        bundle_release=reservation.prior_bundle_release,
+                        bundle_sha256=reservation.prior_bundle_sha256,
+                        medium=ledger.MediumRecord(
+                            model=disk.model or None,
+                            size_bytes=disk.size_bytes,
+                            serial=disk.serial or None,
+                            gpt_guid=pre_probe.gpt_guid,
+                        ),
+                        token_id=minted.token_id,
+                        token_prefix=minted.token_prefix,
+                        token_status="minted",
+                        token_may_exist_on_server=True,
+                        unrevoked_token_ids=(minted.token_id,),
+                        redactor=redactor,
+                    )
+                    ledger.mark_started_refused(
+                        ledger_path,
+                        reservation.name,
+                        orphan_ev.timestamp,
+                        attempt_id=orphan_ev.attempt_id,
+                    )
+                    recorded = True
+                note = (
+                    f"recorded in ledger {ledger_path.name}"
+                    if recorded
+                    else "could not be recorded in the ledger"
+                )
+                emit(
+                    f"Warning: failed to revoke freshly minted fleet token {minted.token_id} for "
+                    f"station {station_spec.name!r} ({reservation.station_id}) "
+                    f"({redactor.redact(str(rev_exc))}); this token remains live on the server "
+                    f"({note}). Run 'provision.py enrol {batch_path} "
+                    f"--station {station_spec.name!r}' to revoke it and finish enrolment."
+                )
+
         # 6. Stage credentials in 0700 RAM dir and run privileged root child (R8, R10).
         sentinel_path: Path | None = None
         try:
             with staging.stage_fleet_credentials(
                 fleet_url=spec.fleet_url,
                 fleet_token=minted.token_secret,
-                silvasonic_gid=pre_probe.data_silvasonic_gid,
+                silvasonic_gid=parent_silvasonic_gid if parent_silvasonic_gid is not None else 0,
                 redactor=redactor,
             ) as staged_creds:
                 sentinel_path = staged_creds.root_dir / ENROL_FLEET_ENV_SENTINEL_NAME
@@ -1812,7 +2063,7 @@ def enrol_station(
                     expected_station_id=reservation.station_id,
                     fleet_env_path=str(staged_creds.fleet_env_path),
                     fleet_token_path=str(staged_creds.fleet_token_path),
-                    expected_silvasonic_gid=pre_probe.data_silvasonic_gid,
+                    expected_silvasonic_gid=parent_silvasonic_gid,
                     explicit_device=explicit_device,
                     confirmed_serial=confirmed_serial,
                     confirmed_model=confirmed_model,
@@ -1845,14 +2096,12 @@ def enrol_station(
                     # the verified fleet-token, keep the token valid so medium never holds
                     # fleet.env with a revoked token.
                     if not sentinel_path.exists():
-                        with contextlib.suppress(Exception):
-                            client.revoke_token(minted.token_id)
+                        _revoke_minted_enrol_token_or_record()
                     raise
         except BaseException:
             # Staging failed before entering the child -> revoke minted token (R10).
             if sentinel_path is None:
-                with contextlib.suppress(Exception):
-                    client.revoke_token(minted.token_id)
+                _revoke_minted_enrol_token_or_record()
             raise
 
         # 7. F7: NOW revoke every older token on the server AFTER read-back succeeded.
@@ -1868,54 +2117,75 @@ def enrol_station(
             )
         )
         try:
-            fresh_ids = client.list_tokens_for_station(reservation.station_id)
-            to_revoke_after = list(dict.fromkeys((*to_revoke_after, *fresh_ids)))
-        except fleet_client.FleetError as exc:
-            token_may_exist_after = True
-            emit(
-                f"Warning: could not list older fleet tokens for station "
-                f"{station_spec.name!r} ({reservation.station_id}) after enrol read-back "
-                f"({redactor.redact(str(exc))}); the next 'enrol' or 'replace' will revoke "
-                "any remaining older tokens."
-            )
-        for old_tid in to_revoke_after:
-            if old_tid == minted.token_id:
-                continue
             try:
-                client.revoke_token(old_tid)
+                fresh_ids = client.list_tokens_for_station(reservation.station_id)
+                to_revoke_after = list(dict.fromkeys((*to_revoke_after, *fresh_ids)))
             except fleet_client.FleetError as exc:
-                final_unrevoked.append(old_tid)
+                token_may_exist_after = True
                 emit(
-                    f"Warning: failed to revoke older fleet token {old_tid} for station "
-                    f"{station_spec.name!r} ({reservation.station_id}) "
-                    f"({redactor.redact(str(exc))}); it remains recorded in the ledger and "
-                    "the next 'enrol' or 'replace' will revoke it."
+                    f"Warning: could not list older fleet tokens for station "
+                    f"{station_spec.name!r} ({reservation.station_id}) after enrol read-back "
+                    f"({redactor.redact(str(exc))}); the next 'enrol' or 'replace' will revoke "
+                    "any remaining older tokens."
                 )
+            for old_tid in to_revoke_after:
+                if old_tid == minted.token_id:
+                    continue
+                try:
+                    client.revoke_token(old_tid)
+                except fleet_client.FleetError as exc:
+                    final_unrevoked.append(old_tid)
+                    emit(
+                        f"Warning: failed to revoke older fleet token {old_tid} for station "
+                        f"{station_spec.name!r} ({reservation.station_id}) "
+                        f"({redactor.redact(str(exc))}); it remains recorded in the ledger and "
+                        "the next 'enrol' or 'replace' will revoke it."
+                    )
 
-        # 8. Append `enrolled` to ledger ONLY after read-back succeeded (R11).
-        medium_done = ledger.MediumRecord(
-            model=disk.model or None,
-            size_bytes=disk.size_bytes,
-            serial=disk.serial or None,
-            gpt_guid=enrol_res.gpt_guid,
-        )
-        ledger.record_enrolled(
-            ledger_path,
-            batch_id=spec.batch_id,
-            station_id=reservation.station_id,
-            name=station_spec.name,
-            host=station_spec.host,
-            bundle_release=reservation.prior_bundle_release,
-            bundle_sha256=reservation.prior_bundle_sha256,
-            medium=medium_done,
-            token_id=minted.token_id,
-            token_prefix=minted.token_prefix,
-            ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
-            unrevoked_token_ids=final_unrevoked,
-            token_may_exist_on_server=token_may_exist_after,
-            redactor=redactor,
-        )
-        enrolled_recorded = True
+            # 8. Append `enrolled` to ledger ONLY after read-back succeeded (R11).
+            medium_done = ledger.MediumRecord(
+                model=disk.model or None,
+                size_bytes=disk.size_bytes,
+                serial=disk.serial or None,
+                gpt_guid=enrol_res.gpt_guid,
+            )
+            ledger.record_enrolled(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=reservation.prior_bundle_release,
+                bundle_sha256=reservation.prior_bundle_sha256,
+                medium=medium_done,
+                token_id=minted.token_id,
+                token_prefix=minted.token_prefix,
+                ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+                unrevoked_token_ids=final_unrevoked,
+                token_may_exist_on_server=token_may_exist_after,
+                redactor=redactor,
+            )
+            enrolled_recorded = True
+        except ledger.LedgerError as exc:
+            msg = (
+                f"Enrolled medium for station {station_spec.name!r} ({reservation.station_id}) "
+                f"is finished and verified (new token {minted.token_id} installed), but "
+                f"appending 'enrolled' to ledger {ledger_path.name} failed "
+                f"({redactor.redact(str(exc))}). Still open: ledger update — re-run "
+                f"'provision.py enrol {batch_path} --station {station_spec.name!r}'."
+            )
+            emit(msg)
+            raise ledger.LedgerError(msg) from exc
+        except KeyboardInterrupt as exc:
+            msg = (
+                f"Interrupted after enrolled medium for station {station_spec.name!r} "
+                f"({reservation.station_id}) was finished and verified (new token "
+                f"{minted.token_id} installed). Still open: older token revocation or ledger "
+                f"'enrolled' update — re-run 'provision.py enrol {batch_path} "
+                f"--station {station_spec.name!r}'."
+            )
+            emit(msg)
+            raise PostWriteInterruptError(msg) from exc
 
         return EnrolledMediumResult(
             batch_id=spec.batch_id,

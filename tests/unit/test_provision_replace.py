@@ -1767,3 +1767,626 @@ class TestReview3FindingL1ReplacePostReadbackFailure:
         assert enrol_res.token_id != old_token_id
         old_path.unlink(missing_ok=True)
         new_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingL7RefusalAfterWriteMarker:
+    """Review 4 L7: after CHILD_WRITE_STARTED_MARKER, every failure is an interrupted write."""
+
+    def test_l7_child_refusal_json_after_marker_is_write_error(self, tmp_path: Path) -> None:
+        """L7 (child_refusal_after_marker): refusal JSON after marker raises WriteError."""
+        import subprocess
+
+        from _provision import writer, writer_child
+
+        def _runner(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                b'{"refusal_rule":"node_type","detail":"device inode changed at open"}\n',
+                (writer_child.CHILD_WRITE_STARTED_MARKER + "\n").encode("utf-8"),
+            )
+
+        with pytest.raises(writer.WriteError, match="failed"):
+            writer.run_sudo_writer_child(tmp_path / "plan.json", runner=_runner)
+
+    def test_l7_refusal_after_clear_table_is_interrupted_not_refused(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """L7 (probe p5): DiskRefusalError after table clear is NOT marked refused in claims."""
+        from _provision import disks, ledger, writer, writer_child
+
+        tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, _w = _write_offline_medium(
+            tmp_path,
+            station_names=("Refusal After",),
+            station_name="Refusal After",
+            serial="OLD-L7",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+        )
+        new_path = _make_sparse_disk(tmp_path / "new_l7.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-L7")
+
+        def _hook(point: str) -> None:
+            if point == "after_bootsel":
+                raise disks.DiskRefusalError(disks.RULE_NODE_TYPE, "device inode changed at open")
+
+        with pytest.raises((writer.WriteError, writer_child.WriterChildError)):
+            writer.replace_station(
+                batch,
+                station_name="Refusal After",
+                device=new_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(new_disk, _step_hook=_hook),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        claims_path = ledger._claims_path_for_ledger(ledger.ledger_path_for_batch(batch))
+        claims = json.loads(claims_path.read_text(encoding="utf-8"))
+        assert not claims.get("Refusal After", {}).get("refused_started_attempt_ids"), claims
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingL1AndL2OrphanTokens:
+    """Review 4 L1 & L2: orphan new tokens are revoked or loudly named + recorded in ledger."""
+
+    @pytest.mark.parametrize("point", ["before_clear_table", "after_bootsel"])
+    def test_l1_replace_failed_revocation_of_new_token_is_named_and_in_ledger(
+        self, tmp_path: Path, real_fleet_client: TestClient, point: str
+    ) -> None:
+        """L1 (probe p1): failed revocation of new token names station, token ID, cmd + ledger."""
+        from _provision import disks, fleet_client, ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _fail_delete(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "DELETE":
+                raise fleet_client.FleetUnavailableError("lost", reason_kind="unreachable")
+            return base_tr(m, u, h, b, t)
+
+        built, cache, batch, sec, old_path, _od, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Orphan Rep",),
+            station_name="Orphan Rep",
+            serial="OLD-P1",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        new_path = _make_sparse_disk(tmp_path / "new_p1.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-P1")
+        msgs: list[str] = []
+
+        def _boom(pt: str) -> None:
+            if pt == point:
+                raise RuntimeError("boom")
+
+        with pytest.raises((RuntimeError, disks.DiskRefusalError)) as exc_info:
+            writer.replace_station(
+                batch,
+                station_name="Orphan Rep",
+                device=new_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_fail_delete,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(new_disk, _step_hook=_boom),
+                progress_fn=msgs.append,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        new_toks = [tid for tid in live if tid != w_res.token_id]
+        assert len(new_toks) == 1
+        orphan_tid = new_toks[0]
+        combined = "\n".join([*msgs, str(exc_info.value)])
+        assert "Orphan Rep" in combined, combined
+        assert orphan_tid in combined, combined
+        assert "replace" in combined.lower() or "enrol" in combined.lower(), combined
+        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert any(
+            ev.token_id == orphan_tid or orphan_tid in ev.unrevoked_token_ids for ev in evs
+        ), evs
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize("exc_kind", ["ledger", "ctrlc"])
+    def test_l2_failure_recording_started_revokes_minted_token(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        exc_kind: str,
+    ) -> None:
+        """L2 (probe p3): failure recording `started` revokes freshly minted token."""
+        from _provision import ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Started Fail",),
+            station_name="Started Fail",
+            serial="OLD-P3",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        new_path = _make_sparse_disk(tmp_path / "new_p3.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-P3")
+
+        def _bad_started(*_a: Any, **_k: Any) -> Any:
+            if exc_kind == "ledger":
+                raise ledger.LedgerError("No space left on device")
+            raise KeyboardInterrupt("Ctrl-C during ledger started")
+
+        expected_exc = ledger.LedgerError if exc_kind == "ledger" else KeyboardInterrupt
+        with monkeypatch.context() as mp:
+            mp.setattr(ledger, "record_write_started", _bad_started)
+            with pytest.raises(expected_exc):
+                writer.replace_station(
+                    batch,
+                    station_name="Started Fail",
+                    device=new_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=base_tr,
+                    facts_reader=lambda: [new_disk],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(new_disk),
+                    _allow_sparse_file_for_tests=True,
+                )
+
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [w_res.token_id], f"freshly minted token left live: {live}"
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingL3PostReadbackMessages:
+    """Review 4 L3: once read-back succeeds, Ctrl-C and LedgerError say medium is finished."""
+
+    def test_l3_cli_ctrl_c_after_replace_readback_says_finished_and_what_is_open(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """L3 (probe p6): Ctrl-C during post-readback DELETE never says medium may be incomplete."""
+        import provision as cli
+        from _provision import writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, _w = _write_offline_medium(
+            tmp_path,
+            station_names=("Finished CtrlC",),
+            station_name="Finished CtrlC",
+            serial="OLD-P6",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        new_path = _make_sparse_disk(tmp_path / "new_p6.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-P6")
+
+        def _ctrlc_delete(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "DELETE":
+                raise KeyboardInterrupt("Ctrl-C during old token revocation")
+            return base_tr(m, u, h, b, t)
+
+        real_replace = writer.replace_station
+
+        def _patched(*_a: Any, **_k: Any) -> Any:
+            return real_replace(
+                batch,
+                station_name="Finished CtrlC",
+                device=new_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_ctrlc_delete,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(new_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(writer, "replace_station", _patched)
+            rc = cli.main(["replace", str(batch), "--station", "Finished CtrlC"])
+
+        err = capsys.readouterr().err
+        assert rc == 130
+        assert "incomplete" not in err.lower(), err
+        assert "finished" in err.lower() and "verified" in err.lower(), err
+        assert "enrol" in err.lower() or "revok" in err.lower(), err
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
+
+    def test_l3_replace_ledger_error_after_readback_says_finished_and_ledger_open(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """L3 (probe p7): LedgerError after read-back states medium is finished & verified."""
+        from _provision import ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, _w = _write_offline_medium(
+            tmp_path,
+            station_names=("Finished Ledger",),
+            station_name="Finished Ledger",
+            serial="OLD-P7",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        new_path = _make_sparse_disk(tmp_path / "new_p7.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-P7")
+        msgs: list[str] = []
+
+        def _boom(*_a: Any, **_k: Any) -> Any:
+            raise ledger.LedgerError("No space left on device")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ledger, "record_replaced", _boom)
+            with pytest.raises(ledger.LedgerError) as exc_info:
+                writer.replace_station(
+                    batch,
+                    station_name="Finished Ledger",
+                    device=new_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=base_tr,
+                    facts_reader=lambda: [new_disk],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(new_disk),
+                    progress_fn=msgs.append,
+                    _allow_sparse_file_for_tests=True,
+                )
+
+        combined = "\n".join([*msgs, str(exc_info.value)])
+        assert "finished" in combined.lower() and "verified" in combined.lower(), combined
+        assert "ledger" in combined.lower() and "no space left" in combined.lower(), combined
+        assert "incomplete" not in combined.lower(), combined
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingL4AndL5RecoveryFlows:
+    """Review 4 L4 (probe q2) & L5 (probe q1): lost written-line replace and old-card enrol."""
+
+    def test_l4_reported_started_only_station_refuses_write_naming_replace_and_accepts_replace(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """L4 (probe q2): reported started-only station refuses write->replace, allows replace."""
+        from _provision import fleet_client, ledger, writer
+
+        from tests.unit.test_provision_write import _setup_batch_and_cache
+
+        tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Lost Written",))
+        p1 = _make_sparse_disk(tmp_path / "m1.raw")
+        d1 = _disk_info_for_sparse(p1, serial="M1-Q2")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ledger,
+                "record_write_completed",
+                lambda *_a, **_k: (_ for _ in ()).throw(ledger.LedgerError("No space")),
+            )
+            with pytest.raises(ledger.LedgerError):
+                writer.write_station(
+                    batch,
+                    station_name="Lost Written",
+                    device=p1,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=tr,
+                    facts_reader=lambda: [d1],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(d1),
+                    _allow_sparse_file_for_tests=True,
+                )
+
+        evs_before = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert evs_before[-1].event == "started"
+        station_id = evs_before[-1].station_id
+
+        p2 = _make_sparse_disk(tmp_path / "m2.raw")
+        d2 = _disk_info_for_sparse(p2, serial="M2-Q2")
+
+        # 1. BEFORE the station has reported, `replace` MUST stay refused and name `write`.
+        with pytest.raises(ledger.LedgerError, match=r"write"):
+            writer.replace_station(
+                batch,
+                station_name="Lost Written",
+                device=p2,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: pytest.fail("must not prompt before station has reported"),
+                child_runner=_write_child_for(d2),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # 2. The finished card M1 boots and reports to the fleet server.
+        rep_resp = real_fleet_client.post(
+            "/api/v1/reports",
+            json=_make_station_report(station_id, station_name="Lost Written"),
+            headers={"Authorization": "Bearer " + _read_token_from_medium(p1)},
+        )
+        assert rep_resp.status_code == 204
+
+        # 3. `write` MUST stay refused and name `replace`.
+        with pytest.raises(fleet_client.FleetConflictError) as write_exc:
+            writer.write_station(
+                batch,
+                station_name="Lost Written",
+                device=p2,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d2),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert write_exc.value.code == "station_already_reported"
+        assert "replace" in str(write_exc.value).lower(), str(write_exc.value)
+
+        # 4. `replace` MUST now accept the reported station, keep station_id, leave 1 token.
+        rep_res = writer.replace_station(
+            batch,
+            station_name="Lost Written",
+            device=p2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep_res.station_id == station_id
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [rep_res.token_id]
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "replaced"
+        p1.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize("online", [False, True])
+    @pytest.mark.parametrize("sigkill_before_child", [False, True])
+    def test_l5_failed_replace_allows_enrol_of_intact_old_card_with_abandon_notice(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        online: bool,
+        sigkill_before_child: bool,
+    ) -> None:
+        """L5 (probe q1): after failed/killed replace, enrol accepts intact old card A."""
+        from _provision import disks, fleet_client, ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _offline(*_a: Any, **_k: Any) -> tuple[int, Mapping[str, str], bytes]:
+            raise fleet_client.FleetUnavailableError("down", reason_kind="unreachable")
+
+        built, cache, batch, sec, a_path, a_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Intact Old",),
+            station_name="Intact Old",
+            serial="CARD-A-Q1",
+            disk_name="a.raw",
+        )
+        b_path = _make_sparse_disk(tmp_path / "b.raw")
+        b_disk = _disk_info_for_sparse(b_path, serial="BAD-B-Q1")
+
+        def _boom(point: str) -> Any:
+            def _h(pt: str) -> None:
+                if pt == point:
+                    raise RuntimeError("replace killed")
+
+            return _h
+
+        if sigkill_before_child:
+            # Simulate SIGKILL before child: no refused mark is written to .claims.json.
+            with monkeypatch.context() as mp:
+                mp.setattr(ledger, "mark_started_refused", lambda *_a, **_k: None)
+                with pytest.raises((RuntimeError, disks.DiskRefusalError)):
+                    writer.replace_station(
+                        batch,
+                        station_name="Intact Old",
+                        device=b_path,
+                        keyring_path=built.keyring_path,
+                        cache_dir=cache,
+                        secret_command=[str(sec)],
+                        fleet_admin_url=ADMIN_URL,
+                        fleet_transport=base_tr if online else _offline,
+                        facts_reader=lambda: [b_disk],
+                        confirm_fn=lambda _p: "y",
+                        child_runner=_write_child_for(
+                            b_disk, _step_hook=_boom("before_clear_table")
+                        ),
+                        _allow_sparse_file_for_tests=True,
+                    )
+        else:
+            with pytest.raises(RuntimeError, match="replace killed"):
+                writer.replace_station(
+                    batch,
+                    station_name="Intact Old",
+                    device=b_path,
+                    keyring_path=built.keyring_path,
+                    cache_dir=cache,
+                    secret_command=[str(sec)],
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=base_tr if online else _offline,
+                    facts_reader=lambda: [b_disk],
+                    confirm_fn=lambda _p: "y",
+                    child_runner=_write_child_for(b_disk, _step_hook=_boom("after_bootsel")),
+                    _allow_sparse_file_for_tests=True,
+                )
+
+        # Enrol of intact old card A MUST succeed, warning that the unfinished replacement
+        # is given up and its medium must not be used.
+        prompts: list[str] = []
+
+        def _confirm(p: str) -> str:
+            prompts.append(p)
+            return "y"
+
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Intact Old",
+            device=a_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [a_disk],
+            confirm_fn=_confirm,
+            enrol_child_runner=_enrol_child_for(a_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert enrol_res.station_id == w_res.station_id
+        assert len(prompts) == 1
+        p_low = prompts[0].lower()
+        assert "unfinished replacement" in p_low, prompts[0]
+        assert "must not be used" in p_low, prompts[0]
+
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [enrol_res.token_id]
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
+        a_path.unlink(missing_ok=True)
+        b_path.unlink(missing_ok=True)
+
+
+class TestReview4SurvivingFaultsReplace:
+    """Review 4 mutation pins for replace post-write token listing (m04, m11)."""
+
+    def test_m04_replace_revokes_token_created_during_write_found_only_by_post_list(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m04: replace revokes a token minted out-of-band after pre-list via post-write list."""
+        from _provision import writer
+
+        tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Mid Token",),
+            station_name="Mid Token",
+            serial="OLD-M04",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+        )
+        p2 = _make_sparse_disk(tmp_path / "m2_m04.raw")
+        d2 = _disk_info_for_sparse(p2, serial="NEW-M04")
+        mid_created: list[str] = []
+
+        def _mint_during_write(point: str) -> None:
+            if point == "after_bootsel":
+                resp = real_fleet_client.post(
+                    "/api/v1/station-tokens",
+                    json={"name": "Mid Token", "station_id": w_res.station_id},
+                    headers={"X-Silvasonic-Csrf": "1"},
+                )
+                assert resp.status_code == 201
+                mid_created.append(resp.json()["id"])
+
+        rep = writer.replace_station(
+            batch,
+            station_name="Mid Token",
+            device=p2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(d2, _step_hook=_mint_during_write),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert len(mid_created) == 1
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [rep.token_id]
+        assert mid_created[0] not in live
+        old_path.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    def test_m11_replace_interrupted_before_post_list_flags_token_may_exist_on_server(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m11: Ctrl-C during post-write token listing sets token_may_exist_on_server in ledger."""
+        from _provision import ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _od, _w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("List CtrlC",),
+            station_name="List CtrlC",
+            serial="OLD-M11",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        p2 = _make_sparse_disk(tmp_path / "m2_m11.raw")
+        d2 = _disk_info_for_sparse(p2, serial="NEW-M11")
+        get_count = [0]
+
+        def _ctrlc_second_list(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "GET" and "station-tokens" in u:
+                get_count[0] += 1
+                if get_count[0] == 2:
+                    raise KeyboardInterrupt("Ctrl-C during post-write listing")
+            return base_tr(m, u, h, b, t)
+
+        with pytest.raises(KeyboardInterrupt):
+            writer.replace_station(
+                batch,
+                station_name="List CtrlC",
+                device=p2,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_ctrlc_second_list,
+                facts_reader=lambda: [d2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d2),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        ev = ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1]
+        assert ev.event == "replaced"
+        assert ev.token_may_exist_on_server is True  # kills m11
+        old_path.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)

@@ -1066,14 +1066,28 @@ def check_enrol_target_medium(
         )
     if probe.data_needs_recovery:
         state_desc = probe.data_fs_state or "needs_recovery"
-        raise DiskRefusalError(
-            RULE_DIRTY_FS,
-            f"data filesystem on {disk.path} was not cleanly unmounted "
-            f"(state={state_desc}; journal needs recovery); refusing to write or repair behind "
-            "your back because recordings may be present. Remedy: run "
-            "'sudo e2fsck -E journal_only <data-partition>' (or mount and cleanly unmount the "
-            "data partition), then re-run 'provision.py enrol'.",
-        )
+        fs_state_dirty = probe.data_fs_state is not None and probe.data_fs_state.lower() != "clean"
+        if fs_state_dirty:
+            remedy = (
+                "Remedy: run 'sudo e2fsck -f <data-partition>', then re-run 'provision.py enrol'."
+            )
+            detail = (
+                f"data filesystem on {disk.path} was not cleanly unmounted or has errors "
+                f"(state={state_desc}); refusing to write or repair behind your back because "
+                "recordings may be present. " + remedy
+            )
+        else:
+            remedy = (
+                "Remedy: run 'sudo e2fsck -E journal_only <data-partition>' "
+                "(or mount and cleanly unmount the data partition), then re-run "
+                "'provision.py enrol'."
+            )
+            detail = (
+                f"data filesystem on {disk.path} was not cleanly unmounted "
+                f"(state={state_desc}; journal needs recovery); refusing to write or repair "
+                "behind your back because recordings may be present. " + remedy
+            )
+        raise DiskRefusalError(RULE_DIRTY_FS, detail)
     if not probe.station_id:
         raise DiskRefusalError(
             RULE_STATION_DATA,

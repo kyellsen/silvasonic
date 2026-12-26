@@ -2793,9 +2793,15 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
 
         lp = ledger.ledger_path_for_batch(batch_file)
         assert not lp.exists() or ledger.read_ledger(lp) == []
+        # Under Review 4 L2, a failure recording `started` immediately revokes the freshly
+        # minted token while preserving the registered station_id in .claims.json for retry.
         toks1 = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
-        assert len(toks1) == 1
-        sid1 = toks1[0]["station_id"]
+        assert toks1 == []
+        prepared_stations = real_fleet_client.get("/api/v1/stations?lifecycle=prepared").json()[
+            "items"
+        ]
+        assert len(prepared_stations) == 1
+        sid1 = prepared_stations[0]["id"]
 
         claims_file = ledger._claims_path_for_ledger(lp)
         claims = json.loads(claims_file.read_text(encoding="utf-8"))

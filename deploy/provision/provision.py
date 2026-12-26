@@ -518,6 +518,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except writer_child.PreWriteInterruptError:
         print("cancelled before modifying medium (medium untouched)", file=sys.stderr)
         return 130
+    except writer_child.PostWriteInterruptError as exc:
+        print(redactor.redact(str(exc)), file=sys.stderr)
+        return 130
     except KeyboardInterrupt:
         if args.command == "check":
             print("interrupted", file=sys.stderr)

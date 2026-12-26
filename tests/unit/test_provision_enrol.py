@@ -902,6 +902,121 @@ class TestEnrolDirtyJournalR9:
         assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
         disk_path.unlink(missing_ok=True)
 
+    @pytest.mark.parametrize("dirty_state", ["needs_recovery", "not_clean", "clean_with_errors"])
+    def test_l6_named_remedy_clears_each_dirty_ext4_state_and_enrol_succeeds(
+        self, tmp_path: Path, real_fleet_client: TestClient, dirty_state: str
+    ) -> None:
+        """L6 (review 4, probe p8): running the named e2fsck remedy clears every state for enrol."""
+        import re
+        import shlex
+
+        from _provision import disks, writer
+        from silvasonic_layout import table
+
+        _b, _c, batch, _s, disk_path, disk, _res = _write_offline_medium(
+            tmp_path, add_recording=True
+        )
+        parsed = table.parse_gpt(disk_path)
+        data_part = next(p for p in parsed.partitions if p.label == "data")
+        data_off = data_part.start_lba * parsed.sector_size
+        target = f"{disk_path}?offset={data_off}"
+
+        if dirty_state == "needs_recovery":
+            subprocess.run(["debugfs", "-w", "-R", "feature needs_recovery", target], check=True)
+        elif dirty_state == "not_clean":
+            subprocess.run(["debugfs", "-w", "-R", "set_super_value state 0", target], check=True)
+        else:
+            subprocess.run(["debugfs", "-w", "-R", "set_super_value state 3", target], check=True)
+
+        tr = _asgi_transport(real_fleet_client)
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: pytest.fail("must not prompt for dirty filesystem"),
+                enrol_child_runner=_enrol_child_for(disk),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_info.value.rule == disks.RULE_DIRTY_FS
+        msg = str(exc_info.value)
+        m_cmd = re.search(r"sudo\s+(e2fsck\s+[^'\"]+?)\s+<data-partition>", msg)
+        assert m_cmd is not None, f"expected 'sudo e2fsck ... <data-partition>' remedy in: {msg}"
+
+        # Extract the data partition sparsely via SEEK_DATA/SEEK_HOLE to a standalone file
+        # (offset 0, like a real /dev/sdX6 partition) so e2fsck's post-journal re-open does not
+        # stumble on ?offset=..., run the exact named command, and copy data extents back.
+        def _copy_sparse_extents(
+            src_path: Path, src_base: int, dst_path: Path, dst_base: int, length: int
+        ) -> None:
+            with src_path.open("rb") as sf, dst_path.open("r+b") as df:
+                sfd, dfd = sf.fileno(), df.fileno()
+                end = src_base + length
+                pos = src_base
+                while pos < end:
+                    try:
+                        d_start = os.lseek(sfd, pos, os.SEEK_DATA)
+                    except OSError:
+                        break
+                    if d_start >= end:
+                        break
+                    try:
+                        d_end = min(os.lseek(sfd, d_start, os.SEEK_HOLE), end)
+                    except OSError:
+                        d_end = end
+                    os.lseek(sfd, d_start, os.SEEK_SET)
+                    os.lseek(dfd, dst_base + (d_start - src_base), os.SEEK_SET)
+                    rem = d_end - d_start
+                    while rem > 0:
+                        buf = os.read(sfd, min(1024 * 1024, rem))
+                        if not buf:
+                            break
+                        os.write(dfd, buf)
+                        rem -= len(buf)
+                    pos = d_end
+
+        data_size = data_part.size_sectors * parsed.sector_size
+        part_img = tmp_path / "data_part.img"
+        with part_img.open("wb") as f:
+            f.truncate(data_size)
+        _copy_sparse_extents(disk_path, data_off, part_img, 0, data_size)
+
+        remedy_argv = [*shlex.split(m_cmd.group(1)), str(part_img)]
+        if dirty_state == "needs_recovery":
+            assert "journal_only" in remedy_argv, remedy_argv
+        else:
+            assert "-f" in remedy_argv and "journal_only" not in remedy_argv, remedy_argv
+
+        # Run the exact named command (non-interactively answering yes since pytest has no tty).
+        if "-y" not in remedy_argv and "-p" not in remedy_argv:
+            run_argv = [remedy_argv[0], "-y", *remedy_argv[1:]]
+        else:
+            run_argv = remedy_argv
+        proc = subprocess.run(run_argv, capture_output=True, text=True, check=False)
+        assert proc.returncode in {0, 1}, f"remedy {run_argv} failed: {proc.stdout}\n{proc.stderr}"
+
+        _copy_sparse_extents(part_img, 0, disk_path, data_off, data_size)
+        part_img.unlink(missing_ok=True)
+
+        # Enrol MUST now succeed and leave 1 live token on the server.
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [enrol_res.token_id]
+        disk_path.unlink(missing_ok=True)
+
 
 class TestEnrolCrashRecoveryAndLedgerR10R11:
     """R10: never fleet.env without usable token; killed at every step recovers cleanly. R11."""
@@ -1435,4 +1550,625 @@ class TestReview1FindingF3AndF7EnrolRecovery:
         )
         assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
         assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "written"
+        disk_path.unlink(missing_ok=True)
+
+    def test_l1_enrol_failed_revocation_of_new_token_is_named_and_in_ledger(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """L1 (review 4, probe p2): failed enrol token revoke names station, token, cmd + ledger."""
+        from _provision import fleet_client, ledger, writer
+
+        _b, _c, batch, _s, disk_path, disk, _w_res = _write_offline_medium(tmp_path)
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _fail_delete(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "DELETE":
+                raise fleet_client.FleetUnavailableError("lost", reason_kind="unreachable")
+            return base_tr(m, u, h, b, t)
+
+        msgs: list[str] = []
+
+        def _boom(pt: str) -> None:
+            if pt == "before_token_readback":
+                raise RuntimeError("boom before readback")
+
+        with pytest.raises(RuntimeError, match="boom before readback") as exc_info:
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_fail_delete,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(disk, _step_hook=_boom),
+                progress_fn=msgs.append,
+                _allow_sparse_file_for_tests=True,
+            )
+
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert len(live) == 1
+        orphan_tid = live[0]
+        combined = "\n".join([*msgs, str(exc_info.value)])
+        assert "Offline One" in combined, combined
+        assert orphan_tid in combined, combined
+        assert "revoke" in combined.lower(), combined
+        assert "enrol" in combined.lower(), combined
+
+        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert any(
+            ev.token_id == orphan_tid or orphan_tid in ev.unrevoked_token_ids for ev in evs
+        ), evs
+
+        # A subsequent enrol revokes the recorded orphan and finishes with 1 live token.
+        res2 = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        live_final = [
+            t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        ]
+        assert live_final == [res2.token_id]
+        assert res2.token_id != orphan_tid
+        disk_path.unlink(missing_ok=True)
+
+
+class TestReview4FindingM1AutomountedEnrol:
+    """Review 4 M1 & fault m15: enrol defers ext4 checks on desktop-automounted media to child."""
+
+    @staticmethod
+    def _automounted_pair(disk_path: Path, serial: str = "M1-AUTO") -> tuple[Any, Any]:
+        import dataclasses
+
+        from _provision import disks
+
+        d = _disk_info_for_sparse(disk_path, serial=serial)
+        ch = disks.DiskChild(
+            path=f"{disk_path}6",
+            name="sdx6",
+            node_type="part",
+            fstype="ext4",
+            label="data",
+            partlabel="data",
+            size_bytes=1,
+            is_swap=False,
+            mountpoints=("/run/media/op/data",),
+        )
+        return (
+            dataclasses.replace(d, children=(ch,)),
+            dataclasses.replace(d, children=(dataclasses.replace(ch, mountpoints=()),)),
+        )
+
+    @pytest.mark.parametrize("dirty_while_mounted", [False, True])
+    def test_m1_enrol_automounted_medium_unmounts_drops_cache_and_succeeds(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        dirty_while_mounted: bool,
+    ) -> None:
+        """M1 (probe p4) & m15: mounted ext4 defers dirty flag to child after unmount + fadvise."""
+        from _provision import disks, writer
+
+        _b, _c, batch, _s, disk_path, _d, _w = _write_offline_medium(tmp_path)
+        mounted_d, unmounted_d = self._automounted_pair(disk_path)
+        state = {"d": mounted_d}
+        off = disks.probe_existing_station_data(disk_path).data_offset_bytes
+        assert off is not None
+        tgt = f"{disk_path}?offset={off}"
+        if dirty_while_mounted:
+            subprocess.run(["debugfs", "-w", "-R", "feature needs_recovery", tgt], check=True)
+
+        events: list[str] = []
+
+        def _umount(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            events.append("umount:" + " ".join(cmd))
+            state["d"] = unmounted_d
+            if dirty_while_mounted:
+                subprocess.run(["debugfs", "-w", "-R", "feature ^needs_recovery", tgt], check=True)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        real_fadvise = getattr(os, "posix_fadvise", None)
+
+        def _spy_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+            if advice == getattr(os, "POSIX_FADV_DONTNEED", 4):
+                events.append("fadvise_dontneed")
+            if real_fadvise is not None:
+                real_fadvise(fd, offset, length, advice)
+
+        prompts: list[str] = []
+
+        def _confirm(p: str) -> str:
+            prompts.append(p)
+            return "y"
+
+        tr = _asgi_transport(real_fleet_client)
+        with monkeypatch.context() as mp:
+            if real_fadvise is not None:
+                mp.setattr(os, "posix_fadvise", _spy_fadvise)
+            res = writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [state["d"]],
+                confirm_fn=_confirm,
+                enrol_child_runner=_enrol_child_for(lambda: [state["d"]], unmount_runner=_umount),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        assert any(ev.startswith("umount:") for ev in events), f"umount not called: {events}"
+        if real_fadvise is not None:
+            um_idx = next(i for i, ev in enumerate(events) if ev.startswith("umount:"))
+            assert any(ev == "fadvise_dontneed" for ev in events[um_idx + 1 :]), events
+        assert len(prompts) == 1
+        assert "mounted" in prompts[0].lower() and "unmount" in prompts[0].lower(), prompts[0]
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [res.token_id]
+        disk_path.unlink(missing_ok=True)
+
+    def test_m1_enrol_automounted_still_dirty_after_unmount_refuses_and_revokes_token(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """M1: if child still sees dirty ext4 after unmount, it refuses and revokes token."""
+        from _provision import disks, writer
+
+        _b, _c, batch, _s, disk_path, _d, _w = _write_offline_medium(tmp_path)
+        mounted_d, unmounted_d = self._automounted_pair(disk_path, serial="M1-DIRTY")
+        state = {"d": mounted_d}
+        off = disks.probe_existing_station_data(disk_path).data_offset_bytes
+        assert off is not None
+        tgt = f"{disk_path}?offset={off}"
+        subprocess.run(["debugfs", "-w", "-R", "feature needs_recovery", tgt], check=True)
+        before = _sparse_disk_fingerprint(disk_path)
+
+        umount_calls: list[list[str]] = []
+
+        def _umount_leaves_dirty(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            umount_calls.append(cmd)
+            state["d"] = unmounted_d
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        tr = _asgi_transport(real_fleet_client)
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [state["d"]],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(
+                    lambda: [state["d"]], unmount_runner=_umount_leaves_dirty
+                ),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        assert exc_info.value.rule == disks.RULE_DIRTY_FS
+        assert umount_calls, "child must unmount before judging dirty flag"
+        assert _sparse_disk_fingerprint(disk_path) == before
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+        disk_path.unlink(missing_ok=True)
+
+    def test_m1_enrol_automounted_unreadable_mounted_facts_decided_by_child_after_unmount(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """M1: unreadable station-id/gid while mounted are deferred to child after unmount."""
+        from _provision import disks, writer, writer_child
+
+        _b, _c, batch, _s, disk_path, _d, _w = _write_offline_medium(tmp_path)
+        mounted_d, unmounted_d = self._automounted_pair(disk_path, serial="M1-DEFER")
+        state = {"d": mounted_d}
+        real_probe = disks.probe_existing_station_data(disk_path)
+
+        # Simulate parent inspection seeing unreadable ext4 facts while mounted (only GPT intact).
+        mounted_probe = disks.ExistingStationProbe(
+            has_six_labels=True,
+            station_id=None,
+            probe_error="in-flight ext4 metadata while mounted",
+            data_needs_recovery=True,
+            data_silvasonic_gid=None,
+            gpt_guid=real_probe.gpt_guid,
+        )
+
+        def _fake_inspect(_path: Path, **_k: Any) -> writer_child.DiskInspection:
+            return writer_child.DiskInspection(
+                disk=mounted_d,
+                all_disks=(mounted_d,),
+                station_probe=mounted_probe,
+                contents_summary="mounted station disk",
+            )
+
+        def _umount(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[bytes]:
+            state["d"] = unmounted_d
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        tr = _asgi_transport(real_fleet_client)
+        res = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [state["d"]],
+            confirm_fn=lambda _p: "y",
+            inspector_runner=_fake_inspect,
+            enrol_child_runner=_enrol_child_for(lambda: [state["d"]], unmount_runner=_umount),
+            _allow_sparse_file_for_tests=True,
+        )
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [res.token_id]
+        disk_path.unlink(missing_ok=True)
+
+
+class TestReview4SurvivingFaultsEnrol:
+    """Review 4 mutation pins for enrol & child checks (m01, m02, m09, m10, m13, m14, m18, m21)."""
+
+    def test_m01_child_enrol_refuses_mismatched_gpt_guid(self, tmp_path: Path) -> None:
+        """m01: execute_enrol_plan enforces expected_gpt_guid even when check_inspected is off."""
+        from _provision import disks, staging, writer_child
+
+        _b, _c, _batch, _s, disk_path, disk, w_res = _write_offline_medium(tmp_path)
+        before = _sparse_disk_fingerprint(disk_path)
+        with staging.stage_fleet_credentials(
+            fleet_url="https://fleet.example.invalid",
+            fleet_token="sft_test_token_value_m01_12345",
+            silvasonic_gid=450,
+        ) as staged_creds:
+            plan = writer_child.EnrolPlan(
+                device_path=str(disk_path),
+                expected_real_path=str(disk_path.resolve()),
+                expected_model=disk.model,
+                expected_serial=disk.serial,
+                expected_size_bytes=disk.size_bytes,
+                expected_st_rdev=disk.st_rdev,
+                expected_st_ino=disk.st_ino,
+                expected_station_id=w_res.station_id,
+                fleet_env_path=str(staged_creds.fleet_env_path),
+                fleet_token_path=str(staged_creds.fleet_token_path),
+                expected_silvasonic_gid=450,
+                check_inspected_contents=False,
+                expected_gpt_guid=str(uuid.uuid4()),
+            )
+            with pytest.raises(disks.DiskRefusalError, match="GPT GUID"):
+                writer_child.execute_enrol_plan(
+                    plan,
+                    facts_reader=lambda: [disk],
+                    _allow_sparse_file_for_tests=True,
+                )
+        assert _sparse_disk_fingerprint(disk_path) == before
+        disk_path.unlink(missing_ok=True)
+
+    def test_m02_parent_enrol_refuses_wrong_typed_serial_for_fixed_disk_before_fleet_calls(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m02: parent enrol validates typed serial for a fixed disk before registering/minting."""
+        import dataclasses
+
+        from _provision import disks, writer
+
+        _b, _c, batch, _s, disk_path, disk, _w_res = _write_offline_medium(
+            tmp_path, serial="FIXED-M02"
+        )
+        fixed_disk = dataclasses.replace(disk, removable=False, tran="nvme")
+        base_tr = _asgi_transport(real_fleet_client)
+        fleet_calls: list[tuple[str, str]] = []
+
+        def _spy_tr(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            fleet_calls.append((m, u))
+            return base_tr(m, u, h, b, t)
+
+        with pytest.raises(disks.DiskRefusalError) as exc_info:
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_spy_tr,
+                facts_reader=lambda: [fixed_disk],
+                confirm_fn=lambda _p: "WRONG-SERIAL",
+                enrol_child_runner=_enrol_child_for(fixed_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_info.value.rule == disks.RULE_FIXED_DISK
+        assert fleet_calls == [], f"fleet API called despite wrong serial: {fleet_calls}"
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+        disk_path.unlink(missing_ok=True)
+
+    def test_m09_enrol_fast_path_checks_kept_token_still_exists_on_server(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m09 (probe q8): if kept token was revoked on server, enrol mints+writes a fresh one."""
+        from _provision import fleet_client, writer
+
+        from tests.unit.test_provision_replace import _make_station_report, _read_token_from_medium
+
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _fail_delete(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "DELETE":
+                raise fleet_client.FleetUnavailableError("down", reason_kind="unreachable")
+            return base_tr(m, u, h, b, t)
+
+        built, cache, batch, sec, old_path, _od, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Gone Kept",),
+            station_name="Gone Kept",
+            serial="OLD-M09",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        p2 = _make_sparse_disk(tmp_path / "m2_m09.raw")
+        d2 = _disk_info_for_sparse(p2, serial="NEW-M09")
+        rep = writer.replace_station(
+            batch,
+            station_name="Gone Kept",
+            device=p2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=_fail_delete,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep.token_id is not None
+
+        # Delete the replacement's kept token on the server out-of-band.
+        del_resp = real_fleet_client.delete(
+            f"/api/v1/station-tokens/{rep.token_id}",
+            headers={"X-Silvasonic-Csrf": "1"},
+        )
+        assert del_resp.status_code in {200, 204}
+
+        # Enrol MUST NOT take the fast path keeping the dead token; it must mint & write a new one.
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Gone Kept",
+            device=p2,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert enrol_res.token_id != rep.token_id
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [enrol_res.token_id]
+        post = real_fleet_client.post(
+            "/api/v1/reports",
+            json=_make_station_report(w_res.station_id, station_name="Gone Kept"),
+            headers={"Authorization": "Bearer " + _read_token_from_medium(p2)},
+        )
+        assert post.status_code == 204
+        old_path.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    def test_m10_and_m18_enrol_records_failed_post_list_and_settles_on_next_enrol(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m10 & m18 (probe q7): failed post-enrol list sets may_exist; next enrol settles it."""
+        from _provision import fleet_client, ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+
+        def _offline(*_a: Any, **_k: Any) -> tuple[int, Mapping[str, str], bytes]:
+            raise fleet_client.FleetUnavailableError("down", reason_kind="unreachable")
+
+        built, cache, batch, sec, old_path, _od, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("List Fail",),
+            station_name="List Fail",
+            serial="OLD-M10",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        p2 = _make_sparse_disk(tmp_path / "m2_m10.raw")
+        d2 = _disk_info_for_sparse(p2, serial="NEW-M10")
+        writer.replace_station(
+            batch,
+            station_name="List Fail",
+            device=p2,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=_offline,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+
+        get_count = [0]
+
+        def _fail_second_get(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "GET" and "station-tokens" in u:
+                get_count[0] += 1
+                if get_count[0] == 2:
+                    raise fleet_client.FleetUnavailableError("list timeout", reason_kind="timeout")
+            return base_tr(m, u, h, b, t)
+
+        r1 = writer.enrol_station(
+            batch,
+            station_name="List Fail",
+            device=p2,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=_fail_second_get,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+        ev1 = ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1]
+        assert ev1.event == "enrolled"
+        assert ev1.unrevoked_token_ids == ()
+        assert ev1.token_may_exist_on_server is True  # kills m10
+
+        # Create a stray token on server, then settle with second `enrol` (kills m18).
+        stray_resp = real_fleet_client.post(
+            "/api/v1/station-tokens",
+            json={"name": "List Fail", "station_id": w_res.station_id},
+            headers={"X-Silvasonic-Csrf": "1"},
+        )
+        assert stray_resp.status_code == 201
+        r2 = writer.enrol_station(
+            batch,
+            station_name="List Fail",
+            device=p2,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [d2],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(d2),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert r2.token_id == r1.token_id
+        live = [t["id"] for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]]
+        assert live == [r1.token_id]
+        ev2 = ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1]
+        assert ev2.token_may_exist_on_server is False
+        old_path.unlink(missing_ok=True)
+        p2.unlink(missing_ok=True)
+
+    def test_m13_child_enrol_refuses_mismatched_silvasonic_gid(self, tmp_path: Path) -> None:
+        """m13: execute_enrol_plan refuses if on-disk /silvasonic GID != expected_silvasonic_gid."""
+        from _provision import disks, staging, writer_child
+
+        _b, _c, _batch, _s, disk_path, disk, w_res = _write_offline_medium(tmp_path)
+        before = _sparse_disk_fingerprint(disk_path)
+        with staging.stage_fleet_credentials(
+            fleet_url="https://fleet.example.invalid",
+            fleet_token="sft_test_token_value_m13_12345",
+            silvasonic_gid=999,
+        ) as staged_creds:
+            plan = writer_child.EnrolPlan(
+                device_path=str(disk_path),
+                expected_real_path=str(disk_path.resolve()),
+                expected_model=disk.model,
+                expected_serial=disk.serial,
+                expected_size_bytes=disk.size_bytes,
+                expected_st_rdev=disk.st_rdev,
+                expected_st_ino=disk.st_ino,
+                expected_station_id=w_res.station_id,
+                fleet_env_path=str(staged_creds.fleet_env_path),
+                fleet_token_path=str(staged_creds.fleet_token_path),
+                expected_silvasonic_gid=999,
+                check_inspected_contents=False,
+                expected_gpt_guid=w_res.gpt_guid,
+            )
+            with pytest.raises(disks.DiskRefusalError, match="silvasonic GID"):
+                writer_child.execute_enrol_plan(
+                    plan,
+                    facts_reader=lambda: [disk],
+                    _allow_sparse_file_for_tests=True,
+                )
+        assert _sparse_disk_fingerprint(disk_path) == before
+        disk_path.unlink(missing_ok=True)
+
+    def test_m14_child_enrol_refuses_corrupt_ext4_failing_pre_fsck(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m14: execute_enrol_plan runs pre-write e2fsck -fn even when superblock says clean."""
+        from _provision import disks, writer
+        from silvasonic_layout import table
+
+        _b, _c, batch, _s, disk_path, disk, _w_res = _write_offline_medium(tmp_path)
+        parsed = table.parse_gpt(disk_path)
+        data_off = next(p for p in parsed.partitions if p.label == "data").start_lba * 512
+        target = f"{disk_path}?offset={data_off}"
+
+        # Introduce a structural inode refcount error while keeping Filesystem state = clean.
+        subprocess.run(
+            ["debugfs", "-w", "-R", "set_inode_field /update/state.json links_count 99", target],
+            check=True,
+            capture_output=True,
+        )
+        # Confirm superblock still looks clean to probe, while e2fsck -fn fails.
+        probe = disks.probe_existing_station_data(disk_path)
+        assert probe.data_needs_recovery is False
+        pre_fsck = subprocess.run(["e2fsck", "-fn", target], capture_output=True)
+        assert pre_fsck.returncode != 0
+
+        before = _sparse_disk_fingerprint(disk_path)
+        with pytest.raises(disks.DiskRefusalError, match="e2fsck -fn") as exc_info:
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(real_fleet_client),
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(disk),
+                _allow_sparse_file_for_tests=True,
+            )
+        assert exc_info.value.rule == disks.RULE_DIRTY_FS
+        assert _sparse_disk_fingerprint(disk_path) == before
+        assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
+        disk_path.unlink(missing_ok=True)
+
+    def test_m21_child_enrol_final_readback_verifies_fleet_env_owner_and_mode(
+        self, tmp_path: Path, real_fleet_client: TestClient
+    ) -> None:
+        """m21: final read-back catches wrong /identity/fleet.env mode even with exact bytes."""
+        from _provision import writer, writer_child
+        from silvasonic_layout import table
+
+        _b, _c, batch, _s, disk_path, disk, _w_res = _write_offline_medium(tmp_path)
+        parsed = table.parse_gpt(disk_path)
+        data_off = next(p for p in parsed.partitions if p.label == "data").start_lba * 512
+
+        def _chmod_fleet_env(point: str) -> None:
+            if point == "after_write_fleet_env":
+                subprocess.run(
+                    [
+                        "debugfs",
+                        "-w",
+                        "-R",
+                        f"set_inode_field /identity/fleet.env mode 0{stat.S_IFREG | 0o644:o}",
+                        f"{disk_path}?offset={data_off}",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+
+        with pytest.raises(writer_child.ReadbackError, match=r"fleet\.env.*0644"):
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(real_fleet_client),
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(disk, _step_hook=_chmod_fleet_env),
+                _allow_sparse_file_for_tests=True,
+            )
         disk_path.unlink(missing_ok=True)
