@@ -305,6 +305,22 @@ def _cmd_status(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     return report.exit_code
 
 
+def _cmd_deliver(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    result = lifecycle.deliver_batch(
+        batch_path,
+        station_name=args.station,
+        unseen=bool(args.unseen),
+        fleet_admin_url=args.fleet_admin_url,
+        redactor=redactor,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(redactor.redact(lifecycle.format_deliver_result(result)))
+    return result.exit_code
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``provision.py`` CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -533,6 +549,38 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output with UTC RFC 3339 timestamps.",
     )
+
+    p_deliver = sub.add_parser(
+        "deliver",
+        help=(
+            "Mark benched prepared stations as delivered at the server and in the ledger "
+            "(exit 0=all delivered, 3=not all went)."
+        ),
+    )
+    p_deliver.add_argument("batch", help="Path to the TOML batch file.")
+    p_deliver.add_argument(
+        "--station",
+        default=None,
+        help="Deliver only one named station of the batch.",
+    )
+    p_deliver.add_argument(
+        "--unseen",
+        action="store_true",
+        help=(
+            "Allow delivering a named station (--station required) that has never reported "
+            "(first alarm arms only after its first field report)."
+        ),
+    )
+    p_deliver.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_deliver.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     return parser
 
 
@@ -552,6 +600,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_replace(args, redactor=redactor)
         if args.command == "status":
             return _cmd_status(args, redactor=redactor)
+        if args.command == "deliver":
+            return _cmd_deliver(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
     except writer_child.PreWriteInterruptError:
         print("cancelled before modifying medium (medium untouched)", file=sys.stderr)

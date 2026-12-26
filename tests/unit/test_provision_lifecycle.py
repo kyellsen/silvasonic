@@ -1290,13 +1290,16 @@ class TestDeliverCommandR6ToR9AndN11:
             asyncio.run(app.state.watch.run_once())
             assert outbox.take() == []
 
-            # Advance 20 minutes: first 9 keep reporting, Station 10 is left off -> exactly 1 alarm!
-            clock.advance(minutes=20)
-            for name, sid, sec in stations[:9]:
-                assert (
-                    _submit_report(tc, sec, _make_report(sid, station_name=name, sent_at=clock.now))
-                    == 204
-                )
+            # Over 20 min, the first 9 report every 10 min while Station 10 is left off -> 1 alarm.
+            for _step in range(2):
+                clock.advance(minutes=10)
+                for name, sid, sec in stations[:9]:
+                    assert (
+                        _submit_report(
+                            tc, sec, _make_report(sid, station_name=name, sent_at=clock.now)
+                        )
+                        == 204
+                    )
             asyncio.run(app.state.watch.run_once())
             sent = outbox.take()
             active = tc.get("/api/v1/alerts?state=active").json()["items"]

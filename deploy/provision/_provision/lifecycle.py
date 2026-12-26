@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import datetime as dt
 import shlex
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from _provision import batch, fleet_client, ledger
 from _provision.secrets import SecretRedactor, sanitize_terminal_text
+
+ConfirmFn = Callable[[str], str]
+ProgressFn = Callable[[str], None]
 
 #: Exit codes documented in ``provision.py --help`` and ``docs/deployment/provisioning.md``.
 EXIT_OK: int = 0
@@ -820,4 +824,508 @@ def format_status_report(report: BatchStatusReport) -> str:
             assert row.action is not None
             lines.append(f"  {row.name}: {row.action}")
 
+    return "\n".join(lines)
+
+
+DeliverOutcomeStatus = Literal[
+    "delivered",
+    "healed_ledger",
+    "already_delivered",
+    "stayed_behind",
+    "recently_reported",
+    "failed",
+]
+
+#: Exact operator guidance when the server refuses delivery within 5 minutes of a report (R8).
+RECENTLY_REPORTED_MESSAGE: str = "still switched on: switch it off, wait five minutes"
+
+
+@dataclass(frozen=True)
+class DeliverStationOutcome:
+    """Per-station result of ``provision.py deliver`` (R6-R9)."""
+
+    name: str
+    station_id: str | None
+    status: DeliverOutcomeStatus
+    reason: str | None
+    server_lifecycle: str | None
+    ledger_appended: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys."""
+        return {
+            "name": self.name,
+            "station_id": self.station_id,
+            "status": self.status,
+            "reason": self.reason,
+            "server_lifecycle": self.server_lifecycle,
+            "ledger_appended": self.ledger_appended,
+        }
+
+
+@dataclass(frozen=True)
+class BatchDeliverResult:
+    """Aggregate result of ``provision.py deliver`` (R6-R9)."""
+
+    batch_id: str
+    delivered_at: str
+    outcomes: tuple[DeliverStationOutcome, ...]
+    exit_code: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys with UTC RFC 3339 timestamp."""
+        return {
+            "ok": self.exit_code == EXIT_OK,
+            "exit_code": self.exit_code,
+            "batch_id": self.batch_id,
+            "delivered_at": self.delivered_at,
+            "outcomes": [o.to_dict() for o in self.outcomes],
+        }
+
+
+def _classify_station_for_deliver(
+    *,
+    st_spec: batch.StationSpec,
+    summary: _LedgerStationSummary,
+    server_doc: Mapping[str, Any] | None,
+    single_station_mode: bool,
+    unseen: bool,
+    redactor: SecretRedactor,
+) -> tuple[str, str | None, str | None]:
+    """Return ``(plan_kind, reason, server_lifecycle)`` for one station in ``deliver``.
+
+    ``plan_kind`` is one of ``"deliver"``, ``"heal"``, ``"already"``, ``"stay"``, or
+    raises :class:`LifecycleError` for an explicitly named retired station (R11).
+    """
+    server_lifecycle = (
+        _clean_server_str(server_doc.get("lifecycle"), redactor=redactor)
+        if server_doc is not None
+        else None
+    )
+
+    if summary.is_retired or server_lifecycle == "retired":
+        if single_station_mode:
+            raise LifecycleError(f"station {st_spec.name!r} is retired and cannot be delivered")
+        return "stay", "retired", server_lifecycle
+
+    if summary.has_unfinished_write:
+        return "stay", "unfinished write in ledger (run 'provision.py write')", server_lifecycle
+    if not summary.written or summary.station_id is None:
+        return "stay", "not written yet (run 'provision.py write')", server_lifecycle
+    if summary.has_unfinished_replace:
+        return (
+            "stay",
+            "unfinished replacement in ledger (run 'provision.py replace')",
+            server_lifecycle,
+        )
+    if summary.token_status == "pending":
+        return "stay", "token is pending (run 'provision.py enrol')", server_lifecycle
+    if summary.has_open_revocation:
+        return (
+            "stay",
+            "token revocation still open (run 'provision.py enrol')",
+            server_lifecycle,
+        )
+
+    if server_doc is None:
+        return "stay", "not registered on the fleet server", None
+
+    if server_lifecycle in {"delivered", "reporting"}:
+        if summary.has_delivered_event:
+            return "already", f"already {server_lifecycle}", server_lifecycle
+        return "heal", f"already {server_lifecycle} on server; healing ledger", server_lifecycle
+
+    if server_lifecycle != "prepared":
+        return "stay", f"unexpected server lifecycle {server_lifecycle!r}", server_lifecycle
+
+    last_report_at = server_doc.get("last_report_at")
+    if last_report_at is None:
+        if single_station_mode and unseen:
+            return "deliver", "never seen (--unseen override)", server_lifecycle
+        return "stay", "never seen by the fleet server", server_lifecycle
+
+    recording, rec_count, exp_count = _extract_recording_info(
+        server_doc, min_expected=st_spec.microphones_expected
+    )
+    if recording is not True:
+        count_note = (
+            f" ({rec_count}/{exp_count})" if rec_count is not None and exp_count is not None else ""
+        )
+        return "stay", f"did not record in its last report{count_note}", server_lifecycle
+
+    return "deliver", None, server_lifecycle
+
+
+def _build_deliver_confirmation_prompt(
+    *,
+    batch_id: str,
+    to_deliver: Sequence[tuple[batch.StationSpec, _LedgerStationSummary, str | None]],
+    to_heal: Sequence[tuple[batch.StationSpec, _LedgerStationSummary, str | None]],
+    already: Sequence[tuple[batch.StationSpec, str | None]],
+    staying: Sequence[tuple[batch.StationSpec, str]],
+    unseen_override_name: str | None,
+) -> str:
+    lines: list[str] = [f"Delivery plan for batch {batch_id}:"]
+    if to_deliver:
+        lines.append("  Will deliver (prepared -> delivered):")
+        for st, summary, note in to_deliver:
+            extra = f" [{note}]" if note else ""
+            lines.append(f"    + {st.name} ({summary.station_id}){extra}")
+    if to_heal:
+        lines.append("  Will heal ledger (already delivered/reporting on server):")
+        for st, summary, note in to_heal:
+            extra = f" [{note}]" if note else ""
+            lines.append(f"    ~ {st.name} ({summary.station_id}){extra}")
+    if already:
+        lines.append("  Already delivered:")
+        for st, note in already:
+            lines.append(f"    = {st.name} ({note or 'delivered'})")
+    if staying:
+        lines.append("  Staying behind:")
+        for st, reason in staying:
+            lines.append(f"    - {st.name}: {reason}")
+    if unseen_override_name is not None:
+        lines.append("")
+        lines.append(
+            f"Warning: {unseen_override_name!r} has never been seen by the fleet server; "
+            "its first alarm comes only after its first report from the field."
+        )
+    lines.append("")
+    lines.append("Proceed? [y/N]: ")
+    return "\n".join(lines)
+
+
+def deliver_batch(
+    batch_path: Path,
+    *,
+    station_name: str | None = None,
+    unseen: bool = False,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    confirm_fn: ConfirmFn | None = None,
+    progress_fn: ProgressFn | None = None,
+    now: dt.datetime | None = None,
+    redactor: SecretRedactor | None = None,
+    _after_server_patch_hook: Callable[[str], None] | None = None,
+) -> BatchDeliverResult:
+    """Mark eligible ``prepared`` stations as ``delivered`` on server then ledger (R6-R9, R14)."""
+    active_redactor = redactor if redactor is not None else SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else input
+    now_dt = now.astimezone(dt.UTC) if now is not None else dt.datetime.now(dt.UTC)
+    delivered_at = format_utc_rfc3339(now_dt)
+    assert delivered_at is not None
+
+    if unseen and station_name is None:
+        raise LifecycleError("--unseen requires --station <name>")
+
+    spec, issues = batch.parse_and_validate_batch(batch_path, require_external_files=False)
+    if spec is None or issues:
+        formatted = "; ".join(active_redactor.redact(i.format_line(batch_path)) for i in issues)
+        raise LifecycleError(f"invalid batch file: {formatted}")
+
+    resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+    if resolved_admin_url is None:
+        raise fleet_client.FleetError(
+            "fleet administration listener URL is required for deliver "
+            "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+        )
+
+    if station_name is not None:
+        selected = [st for st in spec.stations if st.name == station_name]
+        if not selected:
+            raise LifecycleError(
+                f"station {station_name!r} is not listed in batch {spec.batch_id!r}"
+            )
+    else:
+        selected = list(spec.stations)
+
+    lp = ledger.ledger_path_for_batch(batch_path)
+    events = ledger.read_ledger(lp)
+    for ev in events:
+        if ev.batch_id != spec.batch_id:
+            raise ledger.LedgerError(
+                f"ledger {lp.name} belongs to batch {ev.batch_id!r}, not {spec.batch_id!r}"
+            )
+    claims_snapshot = ledger.read_claims_readonly(lp)
+    events_by_name: dict[str, list[ledger.LedgerEvent]] = {}
+    for ev in events:
+        events_by_name.setdefault(ev.name, []).append(ev)
+
+    client = fleet_client.FleetAdminClient(
+        resolved_admin_url,
+        redactor=active_redactor,
+        transport=fleet_transport,
+    )
+    station_docs = client.list_stations(lifecycles=ALL_LIFECYCLES)
+    server_by_id: dict[str, dict[str, Any]] = {}
+    for sdoc in station_docs:
+        sid = sdoc.get("id")
+        if isinstance(sid, str):
+            server_by_id[sid] = sdoc
+
+    single_mode = station_name is not None
+    to_deliver: list[tuple[batch.StationSpec, _LedgerStationSummary, str | None]] = []
+    to_heal: list[tuple[batch.StationSpec, _LedgerStationSummary, str | None]] = []
+    already: list[tuple[batch.StationSpec, str | None]] = []
+    staying: list[tuple[batch.StationSpec, str]] = []
+    summaries_by_name: dict[str, _LedgerStationSummary] = {}
+    lifecycles_by_name: dict[str, str | None] = {}
+    unseen_override_name: str | None = None
+
+    for st in selected:
+        summary = _summarize_ledger_station(
+            st.name, st.host, events_by_name.get(st.name, []), claims_snapshot.get(st.name, {})
+        )
+        summaries_by_name[st.name] = summary
+        sdoc = server_by_id.get(summary.station_id) if summary.station_id is not None else None
+        kind, reason, srv_lc = _classify_station_for_deliver(
+            st_spec=st,
+            summary=summary,
+            server_doc=sdoc,
+            single_station_mode=single_mode,
+            unseen=unseen,
+            redactor=active_redactor,
+        )
+        lifecycles_by_name[st.name] = srv_lc
+        if kind == "deliver":
+            if single_mode and unseen and sdoc is not None and sdoc.get("last_report_at") is None:
+                unseen_override_name = st.name
+            to_deliver.append((st, summary, reason))
+        elif kind == "heal":
+            to_heal.append((st, summary, reason))
+        elif kind == "already":
+            already.append((st, srv_lc))
+        else:
+            staying.append((st, reason or "not eligible"))
+
+    # R14: claim every station that will be changed (or the explicitly named station).
+    claim_targets = [st.name for st, _, _ in to_deliver] + [st.name for st, _, _ in to_heal]
+    if single_mode and station_name is not None and station_name not in claim_targets:
+        claim_targets.append(station_name)
+    claim_sids = {name: summaries_by_name[name].station_id for name in claim_targets}
+    claimed = ledger.reserve_stations_for_deliver(
+        lp,
+        batch_id=spec.batch_id,
+        station_names=claim_targets,
+        station_ids=claim_sids,
+    )
+
+    try:
+        outcomes_by_name: dict[str, DeliverStationOutcome] = {}
+        for st, srv_lc in already:
+            outcomes_by_name[st.name] = DeliverStationOutcome(
+                name=st.name,
+                station_id=summaries_by_name[st.name].station_id,
+                status="already_delivered",
+                reason=f"already {srv_lc or 'delivered'}",
+                server_lifecycle=srv_lc,
+                ledger_appended=False,
+            )
+        for st, reason in staying:
+            outcomes_by_name[st.name] = DeliverStationOutcome(
+                name=st.name,
+                station_id=summaries_by_name[st.name].station_id,
+                status="stayed_behind",
+                reason=reason,
+                server_lifecycle=lifecycles_by_name.get(st.name),
+                ledger_appended=False,
+            )
+
+        if to_deliver or to_heal:
+            if unseen_override_name is not None:
+                emit(
+                    f"Warning: {unseen_override_name!r} has never been seen by the fleet server; "
+                    "its first alarm comes only after its first report from the field."
+                )
+            prompt = _build_deliver_confirmation_prompt(
+                batch_id=spec.batch_id,
+                to_deliver=to_deliver,
+                to_heal=to_heal,
+                already=already,
+                staying=staying,
+                unseen_override_name=unseen_override_name,
+            )
+            answer = ask(prompt).strip().lower()
+            if answer not in {"y", "yes"}:
+                raise LifecycleError("delivery cancelled by operator")
+
+            for st, summary, _note in to_deliver:
+                assert summary.station_id is not None
+                anchor = summary.latest_completed
+                server_lc_after: str | None = None
+                try:
+                    updated = client.update_station_lifecycle(
+                        summary.station_id, lifecycle="delivered"
+                    )
+                    server_lc_after = _clean_server_str(
+                        updated.get("lifecycle"), redactor=active_redactor
+                    )
+                except fleet_client.FleetConflictError as exc:
+                    if exc.code == "station_recently_reported":
+                        emit(f"{st.name}: {RECENTLY_REPORTED_MESSAGE}")
+                        outcomes_by_name[st.name] = DeliverStationOutcome(
+                            name=st.name,
+                            station_id=summary.station_id,
+                            status="recently_reported",
+                            reason=RECENTLY_REPORTED_MESSAGE,
+                            server_lifecycle="prepared",
+                            ledger_appended=False,
+                        )
+                        continue
+                    if exc.code == "invalid_transition":
+                        # Check whether another actor delivered it concurrently.
+                        latest_doc = client.get_station(summary.station_id)
+                        latest_lc = (
+                            _clean_server_str(latest_doc.get("lifecycle"), redactor=active_redactor)
+                            if latest_doc is not None
+                            else None
+                        )
+                        if latest_lc in {"delivered", "reporting"}:
+                            _ev, appended = ledger.record_delivered(
+                                lp,
+                                batch_id=spec.batch_id,
+                                station_id=summary.station_id,
+                                name=st.name,
+                                host=summary.host,
+                                bundle_release=anchor.bundle_release if anchor else None,
+                                bundle_sha256=anchor.bundle_sha256 if anchor else None,
+                                medium=anchor.medium if anchor else None,
+                                token_id=anchor.token_id if anchor else None,
+                                token_prefix=anchor.token_prefix if anchor else None,
+                                token_status=anchor.token_status if anchor else "minted",
+                                ssh_host_key_fingerprints=(
+                                    anchor.ssh_host_key_fingerprints if anchor else None
+                                ),
+                                timestamp=delivered_at,
+                                redactor=active_redactor,
+                            )
+                            outcomes_by_name[st.name] = DeliverStationOutcome(
+                                name=st.name,
+                                station_id=summary.station_id,
+                                status="healed_ledger" if appended else "already_delivered",
+                                reason=f"already {latest_lc} on server",
+                                server_lifecycle=latest_lc,
+                                ledger_appended=appended,
+                            )
+                            continue
+                    reason_text = sanitize_terminal_text(active_redactor.redact(str(exc)))
+                    emit(f"{st.name}: {reason_text}")
+                    outcomes_by_name[st.name] = DeliverStationOutcome(
+                        name=st.name,
+                        station_id=summary.station_id,
+                        status="failed",
+                        reason=reason_text,
+                        server_lifecycle=lifecycles_by_name.get(st.name),
+                        ledger_appended=False,
+                    )
+                    continue
+                except fleet_client.FleetError as exc:
+                    reason_text = sanitize_terminal_text(active_redactor.redact(str(exc)))
+                    emit(f"{st.name}: {reason_text}")
+                    outcomes_by_name[st.name] = DeliverStationOutcome(
+                        name=st.name,
+                        station_id=summary.station_id,
+                        status="failed",
+                        reason=reason_text,
+                        server_lifecycle=lifecycles_by_name.get(st.name),
+                        ledger_appended=False,
+                    )
+                    continue
+
+                if _after_server_patch_hook is not None:
+                    _after_server_patch_hook(st.name)
+
+                _ev, appended = ledger.record_delivered(
+                    lp,
+                    batch_id=spec.batch_id,
+                    station_id=summary.station_id,
+                    name=st.name,
+                    host=summary.host,
+                    bundle_release=anchor.bundle_release if anchor else None,
+                    bundle_sha256=anchor.bundle_sha256 if anchor else None,
+                    medium=anchor.medium if anchor else None,
+                    token_id=anchor.token_id if anchor else None,
+                    token_prefix=anchor.token_prefix if anchor else None,
+                    token_status=anchor.token_status if anchor else "minted",
+                    ssh_host_key_fingerprints=(
+                        anchor.ssh_host_key_fingerprints if anchor else None
+                    ),
+                    timestamp=delivered_at,
+                    redactor=active_redactor,
+                )
+                outcomes_by_name[st.name] = DeliverStationOutcome(
+                    name=st.name,
+                    station_id=summary.station_id,
+                    status="delivered",
+                    reason=None,
+                    server_lifecycle=server_lc_after or "delivered",
+                    ledger_appended=appended,
+                )
+
+            for st, summary, _note in to_heal:
+                assert summary.station_id is not None
+                anchor = summary.latest_completed
+                _ev, appended = ledger.record_delivered(
+                    lp,
+                    batch_id=spec.batch_id,
+                    station_id=summary.station_id,
+                    name=st.name,
+                    host=summary.host,
+                    bundle_release=anchor.bundle_release if anchor else None,
+                    bundle_sha256=anchor.bundle_sha256 if anchor else None,
+                    medium=anchor.medium if anchor else None,
+                    token_id=anchor.token_id if anchor else None,
+                    token_prefix=anchor.token_prefix if anchor else None,
+                    token_status=anchor.token_status if anchor else "minted",
+                    ssh_host_key_fingerprints=(
+                        anchor.ssh_host_key_fingerprints if anchor else None
+                    ),
+                    timestamp=delivered_at,
+                    redactor=active_redactor,
+                )
+                srv_lc = lifecycles_by_name.get(st.name)
+                outcomes_by_name[st.name] = DeliverStationOutcome(
+                    name=st.name,
+                    station_id=summary.station_id,
+                    status="healed_ledger" if appended else "already_delivered",
+                    reason=f"healed ledger (server already {srv_lc or 'delivered'})",
+                    server_lifecycle=srv_lc,
+                    ledger_appended=appended,
+                )
+
+        ordered_outcomes = tuple(outcomes_by_name[st.name] for st in selected)
+        has_non_retired_stay = any(
+            o.status == "stayed_behind" and o.reason != "retired" for o in ordered_outcomes
+        )
+        has_recent = any(o.status == "recently_reported" for o in ordered_outcomes)
+        has_failed = any(o.status == "failed" for o in ordered_outcomes)
+        any_succeeded = any(
+            o.status in {"delivered", "healed_ledger", "already_delivered"}
+            for o in ordered_outcomes
+        )
+
+        if has_failed and not any_succeeded and not has_recent and not has_non_retired_stay:
+            exit_code = EXIT_ERROR
+        elif has_recent or has_non_retired_stay or has_failed:
+            exit_code = EXIT_ATTENTION
+        else:
+            exit_code = EXIT_OK
+
+        return BatchDeliverResult(
+            batch_id=spec.batch_id,
+            delivered_at=delivered_at,
+            outcomes=ordered_outcomes,
+            exit_code=exit_code,
+        )
+    finally:
+        ledger.release_stations_reservations(lp, claimed)
+
+
+def format_deliver_result(result: BatchDeliverResult) -> str:
+    """Render a human-readable summary of ``provision.py deliver`` (R6-R9)."""
+    lines: list[str] = [f"Delivery summary for batch {result.batch_id} ({result.delivered_at}):"]
+    for o in result.outcomes:
+        detail = f": {o.reason}" if o.reason else ""
+        lines.append(f"  {o.name} [{o.status}]{detail}")
     return "\n".join(lines)
