@@ -19,27 +19,34 @@ without the test utilities) with ``ast`` and checks two invariants:
     production module builds a path under ``/var/lib/silvasonic``, ``/data``,
     the ``DEFAULT_*`` / ``*_ENV`` constants or path environment variables of
     ``core/paths.py``, or joins derived from ``data_root()`` (via ``/``,
-    f-strings, ``.joinpath()``, ``os.path.join()``, ``Path(a, b, ...)``, or
-    ``+``, including through local variables, module-level constants, and
-    ``self.<attr>`` inside the same class), nor climbs out of a resolver
-    directory via ``.parent`` / ``.parents`` (for file resolvers
+    f-strings, ``.format()``, ``.joinpath()``, ``os.path.join()``,
+    ``Path(a, b, ...)``, or ``+``, including through local variables,
+    module-level constants, and ``self.<attr>`` inside the same class), nor
+    climbs out of a resolver directory via ``.parent`` / ``.parents``,
+    ``os.path.dirname()``, or ``".."`` path segments (for file resolvers
     ``database_path`` and ``marker_path``, one ``.parent`` is their own
     containing directory, while ``.parent.parent`` and ``.parents`` climb
     out), unless explicitly listed in the ratcheted allowlists with its reason.
 
-**Known limit of both rules:** this is a static lint for ordinary code, not a
-cross-module dataflow proof.  Paths passed onward through a settings attribute
-to another function or module cannot be tracked for either rule 1 (writes
-through ``Path(settings.RECORDINGS_DIR) / "x"``) or rule 2 (joins or ``.parent``
-on a settings attribute).  Today's known places of that kind are:
+**Known limits of both rules:** this is a static lint for ordinary code, not a
+cross-module dataflow proof.  In particular, it does not track:
 
-*   ``silvasonic.api.settings`` (``API_ANALYZER_WORKSPACES_PATH``, defaulting
-    to ``data_root() or DEFAULT_DATA_DIR``), whose value is joined with an
-    analyzer name in ``silvasonic.api.routes.detections`` and
-    ``silvasonic.api.routes.species``;
-*   ``silvasonic.processor.__main__`` and ``silvasonic.processor.janitor``,
-    which hold ``RECORDINGS_DIR`` from settings and take ``.parent`` as the
-    clip-cleanup root.
+*   paths passed onward through a settings attribute to another function or
+    module for either rule 1 (writes through
+    ``Path(settings.RECORDINGS_DIR) / "x"``) or rule 2 (joins or ``.parent``
+    on a settings attribute) — today's known places are
+    ``silvasonic.api.settings`` (``API_ANALYZER_WORKSPACES_PATH``, defaulting
+    to ``data_root() or DEFAULT_DATA_DIR``, joined with an analyzer name in
+    ``silvasonic.api.routes.detections`` and
+    ``silvasonic.api.routes.species``) and ``silvasonic.processor.__main__`` /
+    ``silvasonic.processor.janitor`` (taking ``.parent`` of settings
+    ``RECORDINGS_DIR`` as the clip-cleanup root);
+*   cross-function return values from local helper functions (e.g.
+    ``def _root(): return data_root()``) or default parameter values
+    (e.g. ``def f(r=data_root()): ...``);
+*   indirect or custom filesystem write wrappers outside
+    :data:`_WRITE_PATH_METHODS`, :data:`_WRITE_MODULE_FUNCS`, ``open()``, and
+    ``os.open()`` with write flags.
 
 Every entry in :data:`RESOLVER_OWNERSHIP`, :data:`HAND_BUILT_PATH_ALLOWLIST`,
 :data:`PATH_CONSTANT_ALLOWLIST`, and :data:`PATH_ENV_ALLOWLIST` is ratcheted:
@@ -100,12 +107,16 @@ _WRITE_MODULE_FUNCS: frozenset[str] = frozenset(
         "shutil.copytree",
         "shutil.move",
         "shutil.rmtree",
+        "soundfile.write",
         "tempfile.NamedTemporaryFile",
         "tempfile.mkstemp",
     }
 )
 
 _WRITE_OPEN_FLAGS = frozenset({"w", "a", "x", "+"})
+_WRITE_OS_OPEN_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
+_WRITE_TARGET_ARG_METHODS = frozenset({"replace", "rename"})
+_OS_PATH_DIRNAME_NAMES = frozenset({"os.path.dirname", "posixpath.dirname"})
 
 
 @dataclass(frozen=True)
@@ -437,6 +448,22 @@ def _propagate_taint(
     return tainted_vars
 
 
+def _has_os_open_write_flag(expr: ast.AST) -> bool:
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Attribute) and sub.attr in _WRITE_OS_OPEN_FLAGS:
+            return True
+        if isinstance(sub, ast.Name) and sub.id in _WRITE_OS_OPEN_FLAGS:
+            return True
+    return False
+
+
+def _is_dotdot_segment(expr: ast.AST) -> bool:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        parts = expr.value.replace("\\", "/").split("/")
+        return ".." in parts
+    return False
+
+
 def _scan_scope_writes(
     scope_node: ast.AST,
     seed_sources: Mapping[int, set[int]],
@@ -461,14 +488,26 @@ def _scan_scope_writes(
     for node in stmts:
         if not isinstance(node, ast.Call):
             continue
-        # 1. Method call on a path (`p.unlink()`, `p.write_text(...)`, `p.open("w")`)
+        # 1. Method call on a path (`p.unlink()`, `p.write_text(...)`, `p.open("w")`,
+        #    or destination argument of `tmp.replace(dest)` / `tmp.rename(dest)`)
         if isinstance(node.func, ast.Attribute):
             method = node.func.attr
             recv_ids = source_ids_of(node.func.value)
+            matched_write = False
             if recv_ids and (
                 method in _WRITE_PATH_METHODS or (method == "open" and _is_write_open_mode(node, 0))
             ):
                 written_ids.update(recv_ids)
+                matched_write = True
+            if method in _WRITE_TARGET_ARG_METHODS:
+                if node.args:
+                    written_ids.update(source_ids_of(node.args[0]))
+                    matched_write = True
+                for kw in node.keywords:
+                    if kw.arg == "target":
+                        written_ids.update(source_ids_of(kw.value))
+                        matched_write = True
+            if matched_write:
                 continue
 
         # 2. Builtin `open(path, "w")`
@@ -477,17 +516,20 @@ def _scan_scope_writes(
                 written_ids.update(source_ids_of(node.args[0]))
             continue
 
-        # 3. Module write functions (`os.unlink`, `shutil.rmtree`, `tempfile.NamedTemporaryFile`)
+        # 3. Module write functions (`os.unlink`, `shutil.rmtree`, `soundfile.write`, `os.open`)
         chain = _attr_chain(node.func)
         if not chain:
             continue
         root_bound = module_bindings.get(chain[0], chain[0])
         full = ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
+        if full == "os.open" and len(node.args) >= 2 and _has_os_open_write_flag(node.args[1]):
+            written_ids.update(source_ids_of(node.args[0]))
+            continue
         if full in _WRITE_MODULE_FUNCS:
             for arg in node.args:
                 written_ids.update(source_ids_of(arg))
             for kw in node.keywords:
-                if kw.arg in {"dir", "dst", "path", "src"}:
+                if kw.arg in {"dir", "dst", "file", "path", "src"}:
                     written_ids.update(source_ids_of(kw.value))
 
     return written_ids
@@ -1106,6 +1148,21 @@ def scan_module_paths(
                     elif (
                         isinstance(node, ast.BinOp)
                         and isinstance(node.op, ast.Div)
+                        and _is_dotdot_segment(node.right)
+                        and (expr_is_dir_resolver(node.left) or expr_is_file_resolver(node.left))
+                    ):
+                        reported_join_ids.add(id(node))
+                        hand_built.append(
+                            HandBuiltPath(
+                                module=module,
+                                line=node.lineno,
+                                detail=f"escapes resolver directory via '..': {ast.unparse(node)}",
+                                kind="join",
+                            )
+                        )
+                    elif (
+                        isinstance(node, ast.BinOp)
+                        and isinstance(node.op, ast.Div)
                         and expr_is_data_root(node.left)
                     ):
                         reported_join_ids.add(id(node))
@@ -1151,9 +1208,49 @@ def scan_module_paths(
                                     kind="join",
                                 )
                             )
+                        elif (
+                            isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "format"
+                            and isinstance(node.func.value, ast.Constant)
+                            and isinstance(node.func.value.value, str)
+                            and "/" in node.func.value.value
+                            and (
+                                any(expr_is_data_root(arg) for arg in node.args)
+                                or any(expr_is_data_root(kw.value) for kw in node.keywords)
+                            )
+                        ):
+                            reported_join_ids.add(id(node))
+                            hand_built.append(
+                                HandBuiltPath(
+                                    module=module,
+                                    line=node.lineno,
+                                    detail=(
+                                        f"hand-built format string under data_root: "
+                                        f"{ast.unparse(node)}"
+                                    ),
+                                    kind="join",
+                                )
+                            )
                         else:
                             call_full = _resolve_call_name(node.func, bindings)
                             if (
+                                call_full in _OS_PATH_DIRNAME_NAMES
+                                and node.args
+                                and expr_is_dir_resolver(node.args[0])
+                            ):
+                                reported_join_ids.add(id(node))
+                                hand_built.append(
+                                    HandBuiltPath(
+                                        module=module,
+                                        line=node.lineno,
+                                        detail=(
+                                            f"escapes resolver directory via os.path.dirname: "
+                                            f"{ast.unparse(node)}"
+                                        ),
+                                        kind="join",
+                                    )
+                                )
+                            elif (
                                 call_full in _OS_PATH_JOIN_NAMES
                                 and len(node.args) >= 2
                                 and any(expr_is_data_root(arg) for arg in node.args)
