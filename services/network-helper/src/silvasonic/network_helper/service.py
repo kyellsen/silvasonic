@@ -79,6 +79,13 @@ class TrialStateStore:
             with contextlib.suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
 
+    def clear(self) -> None:
+        """Remove any persisted trial record (best-effort on OS errors)."""
+        if self.path is None:
+            return
+        with contextlib.suppress(OSError):
+            self.path.unlink(missing_ok=True)
+
 
 _RECOVERY_POLL_INTERVAL_S = 0.2
 
@@ -129,8 +136,17 @@ class NetworkHelperService:
             checkpoints = None
 
         if checkpoints is not None and not checkpoints:
-            await self._finish_recovered_trial(trial, active_checkpoints=())
-            return
+            try:
+                connected = await self.backend.is_wifi_profile_connected(trial.network_id)
+            except Exception:
+                connected = None
+            if connected is not None:
+                await self._finish_recovered_trial(
+                    trial,
+                    connected=connected,
+                    active_checkpoints=(),
+                )
+                return
 
         self._trial_task = asyncio.create_task(
             self._monitor_recovered_trial(trial=trial),
@@ -193,14 +209,9 @@ class NetworkHelperService:
         self,
         trial: network.WifiTrial,
         *,
+        connected: bool,
         active_checkpoints: Sequence[str],
     ) -> None:
-        connected = False
-        try:
-            connected = await self.backend.is_wifi_profile_connected(trial.network_id)
-        except Exception:
-            connected = False
-
         if connected:
             finished = await self._commit_trial(trial, checkpoints=active_checkpoints)
         else:
@@ -235,18 +246,28 @@ class NetworkHelperService:
                     checkpoints = None
 
                 if checkpoints is not None:
-                    unreachable_since = None
-                    if not checkpoints:
-                        await self._finish_recovered_trial(trial, active_checkpoints=())
-                        return
+                    connected: bool | None
                     try:
-                        if await self.backend.is_wifi_profile_connected(trial.network_id):
+                        connected = await self.backend.is_wifi_profile_connected(trial.network_id)
+                    except Exception:
+                        connected = None
+
+                    if connected is None:
+                        now_mono = time.monotonic()
+                        if unreachable_since is None:
+                            unreachable_since = now_mono
+                        if now_mono - unreachable_since >= float(self.trial_timeout_s):
+                            self._mark_trial_rolled_back(trial)
+                            return
+                    else:
+                        unreachable_since = None
+                        if not checkpoints or connected:
                             await self._finish_recovered_trial(
-                                trial, active_checkpoints=checkpoints
+                                trial,
+                                connected=connected,
+                                active_checkpoints=checkpoints,
                             )
                             return
-                    except Exception:
-                        pass
                 else:
                     now_mono = time.monotonic()
                     if unreachable_since is None:
@@ -420,13 +441,7 @@ class NetworkHelperService:
         replaces_network_id: str | None,
         checkpoint_id: str,
     ) -> network.WifiTrial:
-        try:
-            await self.backend.activate_wifi_profile(network_id)
-        except Exception:
-            with contextlib.suppress(Exception):
-                await self.backend.rollback_checkpoint(checkpoint_id)
-            raise
-
+        prev_trial = self._last_trial
         trial = network.WifiTrial(
             network_id=network_id,
             replaces_network_id=replaces_network_id,
@@ -438,6 +453,18 @@ class NetworkHelperService:
         )
         self._last_trial = trial
         self._state_store.save(trial)
+        try:
+            await self.backend.activate_wifi_profile(network_id)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self.backend.rollback_checkpoint(checkpoint_id)
+            self._last_trial = prev_trial
+            if prev_trial is not None:
+                self._state_store.save(prev_trial)
+            else:
+                self._state_store.clear()
+            raise
+
         self._trial_task = asyncio.create_task(
             self._monitor_trial(trial=trial, checkpoint_id=checkpoint_id),
             name=f"wifi-trial-{network_id}",

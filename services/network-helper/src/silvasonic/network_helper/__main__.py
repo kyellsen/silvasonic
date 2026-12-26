@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import pwd
+import re
 import signal
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
 import structlog
 from silvasonic.core import sd_notify
@@ -29,6 +31,9 @@ from silvasonic.network_helper.service import NetworkHelperService
 log = structlog.get_logger()
 
 DEFAULT_STATE_PATH = network_helper_dir() / "last_trial.json"
+_ASCII_DEC_RE: Final = re.compile(r"^[0-9]+$")
+_ASCII_OCT_RE: Final = re.compile(r"^[0-7]{1,4}$")
+_MAX_UINT32: Final = (1 << 32) - 1
 
 
 class HelperStartupError(Exception):
@@ -50,6 +55,18 @@ class UnknownAllowedUserError(HelperConfigError):
         )
 
 
+def _parse_uint32_decimal(raw: str, *, env_name: str, min_value: int = 0) -> int:
+    """Parse a strict ASCII decimal uint32 (no underscores, signs, or non-ASCII digits)."""
+    if not _ASCII_DEC_RE.fullmatch(raw) or len(raw.lstrip("0")) > 10:
+        raise HelperConfigError(f"Invalid integer in {env_name}: {raw!r}")
+    val = int(raw, 10)
+    if val < min_value or val > _MAX_UINT32:
+        raise HelperConfigError(
+            f"{env_name} must be between {min_value} and {_MAX_UINT32}, got {val}"
+        )
+    return val
+
+
 def _parse_id_set(raw: str | None, *, env_name: str = "ID list") -> frozenset[int] | None:
     if raw is None or not raw.strip():
         return None
@@ -58,13 +75,7 @@ def _parse_id_set(raw: str | None, *, env_name: str = "ID list") -> frozenset[in
         cleaned = part.strip()
         if not cleaned:
             continue
-        try:
-            val = int(cleaned)
-        except ValueError as exc:
-            raise HelperConfigError(f"Invalid integer in {env_name}: {cleaned!r}") from exc
-        if val < 0:
-            raise HelperConfigError(f"Negative ID not allowed in {env_name}: {val}")
-        parsed.add(val)
+        parsed.add(_parse_uint32_decimal(cleaned, env_name=env_name, min_value=0))
     return frozenset(parsed)
 
 
@@ -108,12 +119,11 @@ class HelperConfig:
             os.environ.get("SILVASONIC_NETWORK_HELPER_SOCKET", str(network.DEFAULT_SOCKET))
         )
         mode_raw = os.environ.get("SILVASONIC_NETWORK_HELPER_SOCKET_MODE", "0660")
-        try:
-            socket_mode = int(mode_raw, 8)
-        except ValueError as exc:
+        if not _ASCII_OCT_RE.fullmatch(mode_raw):
             raise HelperConfigError(
                 f"Invalid octal mode in SILVASONIC_NETWORK_HELPER_SOCKET_MODE: {mode_raw!r}"
-            ) from exc
+            )
+        socket_mode = int(mode_raw, 8)
         if not (0 <= socket_mode <= 0o777):
             raise HelperConfigError(
                 f"Out-of-range octal mode in SILVASONIC_NETWORK_HELPER_SOCKET_MODE: {mode_raw!r}"
@@ -138,16 +148,11 @@ class HelperConfig:
         timeout_raw = os.environ.get(
             "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S", str(DEFAULT_TRIAL_TIMEOUT_S)
         )
-        try:
-            trial_timeout_s = int(timeout_raw)
-        except ValueError as exc:
-            raise HelperConfigError(
-                f"Invalid integer in SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S: {timeout_raw!r}"
-            ) from exc
-        if trial_timeout_s < 1:
-            raise HelperConfigError(
-                f"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S must be >= 1, got {trial_timeout_s}"
-            )
+        trial_timeout_s = _parse_uint32_decimal(
+            timeout_raw,
+            env_name="SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S",
+            min_value=1,
+        )
         return cls(
             socket_path=socket_path,
             socket_mode=socket_mode,
