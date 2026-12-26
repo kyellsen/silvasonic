@@ -17,7 +17,7 @@ from typing import Any, Literal
 import pytest
 import yaml
 from fastapi.testclient import TestClient
-from silvasonic.fleet.app import FleetServer, admin_app
+from silvasonic.fleet.app import FleetServer, admin_app, public_app
 from silvasonic.fleet.settings import FleetServerSettings
 
 from tests.unit.test_provision_write import (
@@ -2924,3 +2924,541 @@ ledger.release_station_reservation(lp, "Live Write")
             assert app1 is True and app2 is False
             assert ev1.timestamp == ev2.timestamp
             assert len(ledger.read_ledger(lp_idemp)) == 1
+
+
+class TestReview2FindingsF1ToF4:
+    """Red-first regression tests for Review 2 findings F1 (medium) and F2-F4 (low)."""
+
+    def test_r2_f1_retire_against_public_listener_refuses_while_deleted_on_admin_succeeds(
+        self, tmp_path: Path
+    ) -> None:
+        """F1 (R12): retire pointed at public_app (404) must refuse; deleted on admin succeeds."""
+        from _provision import fleet_client, ledger, lifecycle
+
+        t0 = dt.datetime(2027, 7, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        db_path = tmp_path / "f1_fleet.db"
+        settings = FleetServerSettings(
+            DB_PATH=db_path,
+            ADMIN_HOSTNAMES="fleet-admin.example.invalid,localhost,127.0.0.1",
+        )
+        server = FleetServer(settings, clock=clock)
+
+        @contextlib.asynccontextmanager
+        async def _lifespan(_app: Any) -> AsyncGenerator[None]:
+            try:
+                yield
+            finally:
+                await server._engine.dispose()
+                await server._reader.dispose()
+
+        adm_app = admin_app(server, lifespan=_lifespan)
+        pub_app = public_app(server)
+
+        with (
+            TestClient(adm_app, base_url=ADMIN_URL, follow_redirects=False) as adm_tc,
+            TestClient(
+                pub_app, base_url="https://fleet.example.invalid", follow_redirects=False
+            ) as pub_tc,
+        ):
+            batch = _write_batch_toml(
+                tmp_path / "f1.toml",
+                station_names=("Lost Unit", "Deleted Unit"),
+            )
+            sid_lost = ledger.generate_uuid7()
+            tid_lost, pref_lost, sec_lost = _register_and_mint(adm_tc, sid_lost, name="Lost Unit")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_lost,
+                name="Lost Unit",
+                host="silvasonic-lost-unit",
+                timestamp=_iso(t0),
+                token_id=tid_lost,
+                token_prefix=pref_lost,
+                token_status="minted",
+            )
+
+            sid_del = ledger.generate_uuid7()
+            tid_del, pref_del, _sec_del = _register_and_mint(adm_tc, sid_del, name="Deleted Unit")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_del,
+                name="Deleted Unit",
+                host="silvasonic-deleted-unit",
+                timestamp=_iso(t0),
+                token_id=tid_del,
+                token_prefix=pref_del,
+                token_status="minted",
+            )
+            assert (
+                adm_tc.delete(
+                    f"/api/v1/stations/{sid_del}",
+                    headers={"X-Silvasonic-Csrf": "1"},
+                ).status_code
+                == 204
+            )
+
+            lp = ledger.ledger_path_for_batch(batch)
+            before_bytes = lp.read_bytes()
+
+            # 1. Public listener answers 404 to /stations/{id} and /stations: MUST refuse,
+            #    never prompt, leave ledger unchanged, and leave station + token untouched.
+            with pytest.raises(fleet_client.FleetError):
+                lifecycle.retire_station(
+                    batch,
+                    station_name="Lost Unit",
+                    fleet_admin_url="https://fleet.example.invalid",
+                    fleet_transport=_asgi_transport(pub_tc),
+                    confirm_fn=lambda _p: pytest.fail("must refuse before prompt on public API"),
+                    now=clock.now,
+                )
+            assert lp.read_bytes() == before_bytes
+            assert adm_tc.get(f"/api/v1/stations/{sid_lost}").json()["lifecycle"] == "prepared"
+            assert (
+                _submit_report(
+                    pub_tc, sec_lost, _make_report(sid_lost, station_name="Lost Unit", sent_at=t0)
+                )
+                == 204
+            )
+
+            # 2. Real admin_app where Deleted Unit was deleted (404 on GET /stations/{id},
+            #    200 on GET /stations): retire still succeeds in ledger!
+            res_del = lifecycle.retire_station(
+                batch,
+                station_name="Deleted Unit",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(adm_tc),
+                confirm_fn=lambda _p: "Deleted Unit",
+                now=clock.now,
+            )
+            assert res_del.server_queried is True
+            assert res_del.server_existed is False
+            assert res_del.ledger_appended is True
+
+    def test_r2_f2_status_and_deliver_never_advise_enrol_where_enrol_refuses(
+        self, tmp_path: Path
+    ) -> None:
+        """F2 (R2): status/deliver never advise `enrol` on a state that `enrol` refuses."""
+        from _provision import disks, ledger, lifecycle, writer
+
+        t0 = dt.datetime(2027, 7, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            (tmp_path / "dummy.slot.tar").write_bytes(b"bundle")
+            batch = _write_batch_toml(
+                tmp_path / "f2.toml",
+                station_names=(
+                    "Deleted Server",
+                    "Refused Replace Stray",
+                    "Interrupted Replace Stray",
+                ),
+            )
+            lp = ledger.ledger_path_for_batch(batch)
+            csrf = {"X-Silvasonic-Csrf": "1"}
+
+            # 1. Station deleted at server, ledger has minted token -> status MUST advise `replace`,
+            #    not `enrol`, and `reserve_station_for_replace` accepts it.
+            sid_del = ledger.generate_uuid7()
+            tid_del, pref_del, _sec_del = _register_and_mint(tc, sid_del, name="Deleted Server")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_del,
+                name="Deleted Server",
+                host="silvasonic-deleted-server",
+                timestamp=_iso(t0),
+                token_id=tid_del,
+                token_prefix=pref_del,
+                token_status="minted",
+            )
+            assert tc.delete(f"/api/v1/stations/{sid_del}", headers=csrf).status_code == 204
+
+            # 2. Refused `replace` whose token request lost its answer (refused `started` line
+            #    carries `token_may_exist_on_server=True`; last completed `written` does not).
+            sid_ref = ledger.generate_uuid7()
+            tid_work, pref_work, sec_work = _register_and_mint(
+                tc, sid_ref, name="Refused Replace Stray"
+            )
+            stray_resp = tc.post(
+                "/api/v1/station-tokens",
+                json={"name": "Refused Replace Stray stray", "station_id": sid_ref},
+                headers=csrf,
+            )
+            assert stray_resp.status_code == 201
+            stray_tid = str(stray_resp.json()["id"])
+
+            gpt_guid = str(uuid.uuid4())
+            med = ledger.MediumRecord(
+                model="TestCard", size_bytes=32 * 1024**3, serial="SN-F2-REF", gpt_guid=gpt_guid
+            )
+            ledger.append_event(
+                lp,
+                ledger.LedgerEvent(
+                    event="written",
+                    batch_id="bench-2027",
+                    station_id=sid_ref,
+                    name="Refused Replace Stray",
+                    host="silvasonic-refused-replace-stray",
+                    bundle_release="0.14.0",
+                    bundle_sha256="a" * 64,
+                    medium=med,
+                    token_id=tid_work,
+                    token_prefix=pref_work,
+                    token_status="minted",
+                    timestamp=_iso(t0 - dt.timedelta(minutes=10)),
+                ),
+            )
+            res_ref = ledger.reserve_station_for_replace(
+                lp,
+                batch_id="bench-2027",
+                candidates=[("Refused Replace Stray", "silvasonic-refused-replace-stray")],
+                station_name="Refused Replace Stray",
+            )
+            assert res_ref.station_id == sid_ref
+            refused_attempt = ledger.generate_uuid7()
+            refused_ts = _iso(t0 - dt.timedelta(minutes=5))
+            ledger.append_event(
+                lp,
+                ledger.LedgerEvent(
+                    event="started",
+                    batch_id="bench-2027",
+                    station_id=sid_ref,
+                    name="Refused Replace Stray",
+                    host="silvasonic-refused-replace-stray",
+                    bundle_release="0.14.0",
+                    bundle_sha256="a" * 64,
+                    token_may_exist_on_server=True,
+                    timestamp=refused_ts,
+                    attempt_id=refused_attempt,
+                ),
+            )
+            ledger.mark_started_refused(
+                lp,
+                "Refused Replace Stray",
+                refused_ts,
+                attempt_id=refused_attempt,
+            )
+            ledger.release_station_reservation(lp, "Refused Replace Stray")
+            assert (
+                _submit_report(
+                    tc,
+                    sec_work,
+                    _make_report(
+                        sid_ref,
+                        station_name="Refused Replace Stray",
+                        sent_at=t0 - dt.timedelta(minutes=6),
+                    ),
+                )
+                == 204
+            )
+
+            # 3. Real interrupted (non-refused) `replace` whose `started` has stray token flag:
+            #    status must advise `replace`, NOT `enrol`.
+            sid_int = ledger.generate_uuid7()
+            tid_int, pref_int, sec_int = _register_and_mint(
+                tc, sid_int, name="Interrupted Replace Stray"
+            )
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_int,
+                name="Interrupted Replace Stray",
+                host="silvasonic-interrupted-replace-stray",
+                timestamp=_iso(t0 - dt.timedelta(minutes=10)),
+                token_id=tid_int,
+                token_prefix=pref_int,
+                token_status="minted",
+            )
+            ledger.append_event(
+                lp,
+                ledger.LedgerEvent(
+                    event="started",
+                    batch_id="bench-2027",
+                    station_id=sid_int,
+                    name="Interrupted Replace Stray",
+                    host="silvasonic-interrupted-replace-stray",
+                    bundle_release="0.14.0",
+                    bundle_sha256="a" * 64,
+                    token_may_exist_on_server=True,
+                    timestamp=_iso(t0 - dt.timedelta(minutes=2)),
+                    attempt_id=ledger.generate_uuid7(),
+                ),
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec_int,
+                    _make_report(
+                        sid_int,
+                        station_name="Interrupted Replace Stray",
+                        sent_at=t0 - dt.timedelta(minutes=6),
+                    ),
+                )
+                == 204
+            )
+
+            tr = _asgi_transport(tc)
+            rep = lifecycle.inspect_batch_status(
+                batch, fleet_admin_url=ADMIN_URL, fleet_transport=tr, now=t0
+            )
+            by_name = {r.name: r for r in rep.stations}
+
+            # Check 1: Deleted Server -> advises `replace` (not `enrol`), and replace accepts it.
+            act_del = by_name["Deleted Server"].action or ""
+            assert "provision.py replace" in act_del and "provision.py enrol" not in act_del, (
+                act_del
+            )
+            res_rep = ledger.reserve_station_for_replace(
+                lp,
+                batch_id="bench-2027",
+                candidates=[("Deleted Server", "silvasonic-deleted-server")],
+                station_name="Deleted Server",
+            )
+            assert res_rep.station_id == sid_del
+            ledger.release_station_reservation(lp, "Deleted Server")
+
+            # Check 3: Interrupted Replace Stray -> advises `replace` (NOT `enrol`).
+            act_int = by_name["Interrupted Replace Stray"].action or ""
+            assert "provision.py replace" in act_int and "provision.py enrol" not in act_int, (
+                act_int
+            )
+
+            # Check 2: Refused Replace Stray -> advises `enrol`, AND running real `enrol_station`
+            # succeeds (does NOT refuse with `station_already_minted`), revokes stray token,
+            # keeps working token, and unblocks `deliver`!
+            act_ref = by_name["Refused Replace Stray"].action or ""
+            assert "provision.py enrol" in act_ref, act_ref
+
+            fake_dev = tmp_path / "f2_card.img"
+            fake_dev.write_bytes(b"\x00" * 1024)
+            st_stat = fake_dev.stat()
+            fake_disk = disks.DiskInfo(
+                name="sdb",
+                path=str(fake_dev),
+                real_path=str(fake_dev.resolve()),
+                size_bytes=32 * 1024**3,
+                tran="usb",
+                removable=True,
+                disk_type="disk",
+                model="TestCard",
+                serial="SN-F2-REF",
+                is_block_device=False,
+                is_regular_file=True,
+                st_ino=st_stat.st_ino,
+            )
+            probe = disks.ExistingStationProbe(
+                has_six_labels=True,
+                station_id=sid_ref,
+                has_fleet_env=True,
+                has_fleet_token=True,
+                has_update_state=True,
+                has_credentials_dir=True,
+                data_silvasonic_gid=1000,
+                gpt_guid=gpt_guid,
+            )
+
+            enrolled = writer.enrol_station(
+                batch,
+                station_name="Refused Replace Stray",
+                device=fake_dev,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [fake_disk],
+                inspector_runner=lambda _d: probe,
+                confirm_fn=lambda _p: "y",
+                _allow_sparse_file_for_tests=True,
+            )
+            assert enrolled.token_id == tid_work
+            live_ids = {t["id"] for t in tc.get("/api/v1/station-tokens").json()["items"]}
+            assert tid_work in live_ids
+            assert stray_tid not in live_ids
+
+            # Now `deliver` accepts Refused Replace Stray!
+            deliv = lifecycle.deliver_batch(
+                batch,
+                station_name="Refused Replace Stray",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda _p: "y",
+                now=t0,
+            )
+            assert deliv.exit_code == lifecycle.EXIT_OK
+            assert deliv.outcomes[0].status == "delivered"
+
+    def test_r2_f3_deliver_delivers_free_station_and_leaves_claimed_station_in_progress(
+        self, tmp_path: Path
+    ) -> None:
+        """F3 (R6/R14): one claimed station stays behind with 'in progress'; free station goes."""
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 7, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(
+                tmp_path / "f3.toml", station_names=("Free Station", "Busy Station")
+            )
+            lp = ledger.ledger_path_for_batch(batch)
+            sids: dict[str, str] = {}
+            for name, host in (
+                ("Free Station", "silvasonic-free-station"),
+                ("Busy Station", "silvasonic-busy-station"),
+            ):
+                sid = ledger.generate_uuid7()
+                sids[name] = sid
+                tid, pref, sec = _register_and_mint(tc, sid, name=name)
+                _append_ledger_event(
+                    batch,
+                    event="written",
+                    station_id=sid,
+                    name=name,
+                    host=host,
+                    timestamp=_iso(t0),
+                    token_id=tid,
+                    token_prefix=pref,
+                    token_status="minted",
+                )
+                assert (
+                    _submit_report(tc, sec, _make_report(sid, station_name=name, sent_at=t0)) == 204
+                )
+            clock.advance(minutes=6)
+
+            ready = tmp_path / "f3_ready"
+            release = tmp_path / "f3_release"
+            holder = f"""
+import sys, time
+from pathlib import Path
+sys.path.insert(0, {str(PROVISION_DIR)!r})
+from _provision import ledger
+
+lp = Path({str(lp)!r})
+ledger.reserve_station_for_replace(
+    lp, batch_id="bench-2027",
+    candidates=[("Busy Station", "silvasonic-busy-station")],
+    station_name="Busy Station",
+)
+Path({str(ready)!r}).write_text("ready", encoding="ascii")
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline and not Path({str(release)!r}).exists():
+    time.sleep(0.05)
+ledger.release_station_reservation(lp, "Busy Station")
+"""
+            proc = subprocess.Popen(
+                [sys.executable, "-c", holder],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline and not ready.exists():
+                    time.sleep(0.02)
+                assert ready.exists()
+
+                prompts: list[str] = []
+
+                def _ask(prompt: str) -> str:
+                    prompts.append(prompt)
+                    return "y"
+
+                res = lifecycle.deliver_batch(
+                    batch,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_asgi_transport(tc),
+                    confirm_fn=_ask,
+                    now=clock.now,
+                )
+                assert res.exit_code == lifecycle.EXIT_ATTENTION
+                by_name = {o.name: o for o in res.outcomes}
+                assert by_name["Free Station"].status == "delivered"
+                assert by_name["Busy Station"].status == "stayed_behind"
+                assert "in progress" in (by_name["Busy Station"].reason or "").lower()
+                assert prompts and "in progress" in prompts[0].lower()
+                assert tc.get(f"/api/v1/stations/{sids['Free Station']}").json()["lifecycle"] == (
+                    "delivered"
+                )
+                assert tc.get(f"/api/v1/stations/{sids['Busy Station']}").json()["lifecycle"] == (
+                    "prepared"
+                )
+            finally:
+                release.write_text("go", encoding="ascii")
+                _out, err = proc.communicate(timeout=15)
+                assert proc.returncode == 0, err
+
+    def test_r2_f4_deliver_invalid_transition_lookup_failure_marks_failed_and_continues(
+        self, tmp_path: Path
+    ) -> None:
+        """F4 (R8): lookup error after 409 invalid_transition fails one station and continues."""
+        from _provision import fleet_client, ledger, lifecycle
+
+        t0 = dt.datetime(2027, 7, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(
+                tmp_path / "f4.toml", station_names=("Flaky First", "Healthy Second")
+            )
+            sids: dict[str, str] = {}
+            for name, host in (
+                ("Flaky First", "silvasonic-flaky-first"),
+                ("Healthy Second", "silvasonic-healthy-second"),
+            ):
+                sid = ledger.generate_uuid7()
+                sids[name] = sid
+                tid, pref, sec = _register_and_mint(tc, sid, name=name)
+                _append_ledger_event(
+                    batch,
+                    event="written",
+                    station_id=sid,
+                    name=name,
+                    host=host,
+                    timestamp=_iso(t0),
+                    token_id=tid,
+                    token_prefix=pref,
+                    token_status="minted",
+                )
+                assert (
+                    _submit_report(tc, sec, _make_report(sid, station_name=name, sent_at=t0)) == 204
+                )
+            clock.advance(minutes=6)
+
+            real_tr = _asgi_transport(tc)
+            sid_flaky = sids["Flaky First"]
+
+            def _faulty_tr(
+                method: str,
+                url: str,
+                headers: Mapping[str, str],
+                body: bytes | None,
+                timeout_s: float,
+            ) -> tuple[int, Mapping[str, str], bytes]:
+                if method == "PATCH" and url.endswith(f"/stations/{sid_flaky}"):
+                    return (
+                        409,
+                        {"content-type": "application/problem+json"},
+                        json.dumps(
+                            {"code": "invalid_transition", "detail": "concurrent state change"}
+                        ).encode("utf-8"),
+                    )
+                if method == "GET" and url.endswith(f"/stations/{sid_flaky}"):
+                    raise fleet_client.FleetUnavailableError("connection reset on lookup")
+                return real_tr(method, url, headers, body, timeout_s)
+
+            res = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_faulty_tr,
+                confirm_fn=lambda _p: "y",
+                now=clock.now,
+            )
+            assert res.exit_code == lifecycle.EXIT_ATTENTION
+            by_name = {o.name: o for o in res.outcomes}
+            assert by_name["Flaky First"].status == "failed"
+            assert "connection reset" in (by_name["Flaky First"].reason or "").lower()
+            assert by_name["Healthy Second"].status == "delivered"
+            assert tc.get(f"/api/v1/stations/{sids['Healthy Second']}").json()["lifecycle"] == (
+                "delivered"
+            )
