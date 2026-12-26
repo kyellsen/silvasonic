@@ -508,6 +508,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "replace":
             return _cmd_replace(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
     except Exception as exc:
         print(f"error: {redactor.redact(str(exc))}", file=sys.stderr)
         return EXIT_ERROR

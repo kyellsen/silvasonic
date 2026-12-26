@@ -96,6 +96,10 @@ class ReadbackError(WriterChildError):
     """Raised when read-back verification disagrees with what was supposed to be written (R4)."""
 
 
+class PreWriteInterruptError(KeyboardInterrupt):
+    """Raised on Ctrl-C before the first byte of the medium has been modified (R1, F4)."""
+
+
 @dataclass(frozen=True)
 class PlanManifestEntry:
     """Serialized numeric ownership and mode entry for one ``data/`` path."""
@@ -1390,11 +1394,13 @@ def _child_reverify_plan(
 
 @contextlib.contextmanager
 def _pre_write_refusal_guard(device_path: str) -> Any:
-    """Convert any non-DiskRefusalError Exception raised before first byte into a refusal (R1)."""
+    """Convert any failure or Ctrl-C before first byte into a pre-write refusal (R1, F4)."""
     try:
         yield
     except disks.DiskRefusalError:
         raise
+    except KeyboardInterrupt as exc:
+        raise PreWriteInterruptError(f"cancelled before touching {device_path}") from exc
     except Exception as exc:
         raise disks.DiskRefusalError(
             disks.RULE_PRE_WRITE,

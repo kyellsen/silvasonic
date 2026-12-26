@@ -5758,9 +5758,12 @@ with TestClient(app) as client:
             live_tokens = check_client.get("/api/v1/station-tokens").json()["items"]
             assert live_tokens == [], f"token not revoked on real SIGINT: {live_tokens}"
 
-            # Ledger started event MUST be marked refused and retry on CARD-B must NOT warn CARD-A.
-            evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
-            assert len(evs) == 1 and evs[0].event == "started" and evs[0].refused is True
+            # Started attempt MUST be marked refused and retry on CARD-B must NOT warn CARD-A.
+            lp = ledger.ledger_path_for_batch(batch)
+            evs = ledger.read_ledger(lp)
+            assert len(evs) == 1 and evs[0].event == "started" and evs[0].attempt_id is not None
+            claims_doc = json.loads(ledger._claims_path_for_ledger(lp).read_text(encoding="utf-8"))
+            assert evs[0].attempt_id in claims_doc["SigInt Pre"]["refused_started_attempt_ids"]
 
             p2 = _make_sparse_disk(tmp_path / "sigint_b.raw")
             d2 = _disk_info_for_sparse(p2, serial="CARD-B")
@@ -5818,8 +5821,11 @@ with TestClient(app) as client:
             )
         assert _sparse_disk_fingerprint(p) == before
         assert real_fleet_client.get("/api/v1/station-tokens").json()["items"] == []
-        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
-        assert len(evs) == 1 and evs[0].event == "started" and evs[0].refused is True
+        lp = ledger.ledger_path_for_batch(batch)
+        evs = ledger.read_ledger(lp)
+        assert len(evs) == 1 and evs[0].event == "started" and evs[0].attempt_id is not None
+        claims_doc = json.loads(ledger._claims_path_for_ledger(lp).read_text(encoding="utf-8"))
+        assert evs[0].attempt_id in claims_doc["Sudo CtrlC"]["refused_started_attempt_ids"]
 
         p2 = _make_sparse_disk(tmp_path / "sudo_b.raw")
         d2 = _disk_info_for_sparse(p2, serial="CARD-B")

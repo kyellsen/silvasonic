@@ -48,6 +48,7 @@ from _provision.writer_child import (
     EnrolPlan,
     EnrolResult,
     PlanManifestEntry,
+    PreWriteInterruptError,
     WritePlan,
     WriteResult,
     inspect_target_disk,
@@ -197,7 +198,14 @@ def _run_sudo_child_json(
     saw_write_started = False
     internal_markers = {CHILD_WRITE_STARTED_MARKER, CHILD_ENROL_FLEET_ENV_STARTED_MARKER}
     if runner is not None:
-        proc = runner(cmd, redactor=redactor, timeout=None)
+        try:
+            proc = runner(cmd, redactor=redactor, timeout=None)
+        except KeyboardInterrupt as exc:
+            if not saw_write_started:
+                raise PreWriteInterruptError(
+                    f"privileged {label} cancelled before modifying medium"
+                ) from exc
+            raise
         stderr_text = proc.stderr.decode("utf-8", errors="replace")
         if redactor is not None:
             stderr_text = redactor.redact(stderr_text)
@@ -229,20 +237,31 @@ def _run_sudo_child_json(
 
             out_thread = threading.Thread(target=_drain_stdout, daemon=True)
             out_thread.start()
-            for raw_line in popen.stderr:
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if redactor is not None:
-                    line = redactor.redact(line)
-                if line == CHILD_WRITE_STARTED_MARKER:
-                    saw_write_started = True
-                    continue
-                if line in internal_markers:
-                    continue
-                stderr_lines.append(line)
-                if progress_fn is not None and line:
-                    progress_fn(line)
-            out_thread.join()
-            returncode = popen.wait()
+            try:
+                for raw_line in popen.stderr:
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if redactor is not None:
+                        line = redactor.redact(line)
+                    if line == CHILD_WRITE_STARTED_MARKER:
+                        saw_write_started = True
+                        continue
+                    if line in internal_markers:
+                        continue
+                    stderr_lines.append(line)
+                    if progress_fn is not None and line:
+                        progress_fn(line)
+                out_thread.join()
+                returncode = popen.wait()
+            except KeyboardInterrupt as exc:
+                if popen.poll() is None:
+                    with contextlib.suppress(OSError):
+                        popen.terminate()
+                        popen.wait(timeout=2.0)
+                if not saw_write_started:
+                    raise PreWriteInterruptError(
+                        f"privileged {label} cancelled before modifying medium"
+                    ) from exc
+                raise
         stdout_bytes = b"".join(stdout_chunks)
         stderr_text = "\n".join(stderr_lines)
 
@@ -1171,8 +1190,8 @@ def _provision_full_medium(
             # mark this started attempt untouched and revoke any freshly minted token.
             _cleanup_pre_write_refusal()
             raise
-        except BaseException:
-            if not child_started:
+        except BaseException as exc:
+            if not child_started or isinstance(exc, PreWriteInterruptError):
                 _cleanup_pre_write_refusal()
             elif is_replace:
                 # R13: a replacement write that fails leaves the old medium's token valid and

@@ -217,7 +217,18 @@ def _cleanup_all_active() -> None:
         _force_rmtree(target)
 
 
-def _signal_cleanup_handler(signum: int, _frame: FrameType | None) -> None:
+def _signal_cleanup_handler(signum: int, frame: FrameType | None) -> None:
+    if signum == signal.SIGINT:
+        # Let Python unwind via KeyboardInterrupt so callers' pre-write refusal cleanup
+        # (token revocation, ledger refused mark) runs and the staging context manager
+        # removes its directory in finally (F4). Restore previous handler first so a
+        # second Ctrl-C during cleanup terminates promptly (atexit still sweeps dirs).
+        prev = _PREV_SIGNAL_HANDLERS.get(signal.SIGINT, signal.default_int_handler)
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(signal.SIGINT, prev if callable(prev) else signal.SIG_DFL)
+        if callable(prev):
+            prev(signum, frame)
+        raise KeyboardInterrupt
     _cleanup_all_active()
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
