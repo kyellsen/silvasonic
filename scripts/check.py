@@ -36,6 +36,7 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+import tiers
 from common import configure_podman_env, configure_test_tmpdir, ensure_initialized
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn, run_pipeline
@@ -376,7 +377,7 @@ def select_boundary_gates(changed_paths: Sequence[str] | None) -> tuple[tuple[st
 
 
 def _changed_paths_for_boundary_gates(targets: Sequence[str]) -> list[str] | None:
-    """Resolve paths to feed into :func:`select_boundary_gates`."""
+    """Resolve uncommitted and committed-since-merge-base paths for boundary gates."""
     cleaned = [_normalize_rel_path(t) for t in targets if _normalize_rel_path(t)]
     if cleaned and cleaned != ["."]:
         return cleaned
@@ -392,17 +393,28 @@ def _changed_paths_for_boundary_gates(targets: Sequence[str]) -> list[str] | Non
         return None
     if status.returncode != 0:
         return None
-    paths: list[str] = []
+    paths: set[str] = set()
     for line in status.stdout.splitlines():
         if len(line) < 4:
             continue
         entry = line[3:].strip()
         if " -> " in entry:
             old_p, new_p = entry.split(" -> ", 1)
-            paths.extend([old_p.strip(), new_p.strip()])
+            paths.add(old_p.strip())
+            paths.add(new_p.strip())
         elif entry:
-            paths.append(entry)
-    return paths or None
+            paths.add(entry)
+
+    # Also include committed changes since the merge base with main so a clean tree
+    # (pre-push) or a dirty doc file still reflects the branch's real changes.
+    base = tiers.default_push_base(cwd=PROJECT_ROOT)
+    if base:
+        committed = tiers.changed_paths(base, "HEAD", cwd=PROJECT_ROOT)
+        if committed is None:
+            return None
+        paths.update(committed)
+
+    return sorted(paths) if paths else None
 
 
 def _env_with_extra_tools() -> dict[str, str]:
@@ -426,6 +438,30 @@ def _web_boundary_cmd(env: dict[str, str]) -> list[str] | None:
     return None
 
 
+def _ensure_web_boundary_cmd(env: dict[str, str]) -> list[str] | None:
+    """Locate vitest for the web boundary test, installing from the offline store if needed."""
+    cmd = _web_boundary_cmd(env)
+    if cmd is not None:
+        return cmd
+    web_dir = PROJECT_ROOT / "web"
+    if not (web_dir / "package.json").is_file() or (web_dir / "node_modules").is_dir():
+        return None
+    pnpm = shutil.which("pnpm", path=env.get("PATH"))
+    if pnpm is None:
+        return None
+    install = subprocess.run(
+        [pnpm, "install", "--frozen-lockfile", "--prefer-offline"],
+        cwd=web_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if install.returncode != 0:
+        return None
+    return _web_boundary_cmd(env)
+
+
 _UNSET_PATHS: tuple[str, ...] = ("<unset>",)
 
 
@@ -445,8 +481,26 @@ def check_boundary_gates(
         print("no Python, unit, contract, or web/ changes — skipping boundary gates")
         return StageNote("no matching changes")
 
-    procs: list[tuple[str, list[str], subprocess.Popen[str]]] = []
+    # Resolve web tooling before spawning any subprocess so a missing web install
+    # never leaves a piped pytest child unread or hides its output.
+    web_env: dict[str, str] | None = None
+    web_cmd: list[str] | None = None
     web_skipped_note: StageNote | None = None
+    if run_web:
+        if os.environ.get(WEB_GATE_VAR, "").strip().lower() == "skip":
+            print(f"  ⚠️  {WEB_GATE_VAR}=skip: skipping web boundary gate.")
+            web_skipped_note = StageNote(f"web skipped by {WEB_GATE_VAR}=skip")
+        else:
+            web_env = _env_with_extra_tools()
+            web_cmd = _ensure_web_boundary_cmd(web_env)
+            if web_cmd is None:
+                print(
+                    "  ❌ web/node_modules (vitest) not found: run 'pnpm --dir web install' "
+                    f"or set {WEB_GATE_VAR}=skip."
+                )
+                sys.exit(1)
+
+    procs: list[tuple[str, list[str], subprocess.Popen[str]]] = []
 
     if py_gates:
         py_env = {
@@ -456,6 +510,7 @@ def check_boundary_gates(
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         basetemp = PROJECT_ROOT / ".tmp" / "pt-gates"
+        basetemp.parent.mkdir(parents=True, exist_ok=True)
         py_cmd = [
             *venv_tool_cmd("pytest", *py_gates),
             "-p",
@@ -480,35 +535,21 @@ def check_boundary_gates(
             )
         )
 
-    if run_web:
-        if os.environ.get(WEB_GATE_VAR, "").strip().lower() == "skip":
-            print(f"  ⚠️  {WEB_GATE_VAR}=skip: skipping web boundary gate.")
-            web_skipped_note = StageNote(f"web skipped by {WEB_GATE_VAR}=skip")
-        else:
-            web_env = _env_with_extra_tools()
-            web_cmd = _web_boundary_cmd(web_env)
-            if web_cmd is None:
-                for _, _, proc in procs:
-                    proc.wait()
-                print(
-                    "  ❌ web/node_modules (vitest) not found: run 'pnpm --dir web install' "
-                    f"or set {WEB_GATE_VAR}=skip."
-                )
-                sys.exit(1)
-            procs.append(
-                (
-                    "Web boundary gate",
+    if web_cmd is not None and web_env is not None:
+        procs.append(
+            (
+                "Web boundary gate",
+                web_cmd,
+                subprocess.Popen(
                     web_cmd,
-                    subprocess.Popen(
-                        web_cmd,
-                        cwd=PROJECT_ROOT / "web",
-                        env=web_env,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    ),
-                )
+                    cwd=PROJECT_ROOT / "web",
+                    env=web_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ),
             )
+        )
 
     failed_code = 0
     for label, cmd, proc in procs:
