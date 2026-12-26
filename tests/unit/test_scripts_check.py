@@ -896,3 +896,34 @@ class TestBoundaryGatesStage:
         assert resolved is not None
         assert "README.md" in resolved
         assert "services/api/src/silvasonic/api/app.py" in resolved
+
+    def test_r3_finding8_absolute_paths_inside_and_outside_project_root(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Review r3 F8: absolute paths inside PROJECT_ROOT match; outside select nothing."""
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+
+        inside_py = str(tmp_path / "services" / "api")
+        py_gates, run_web = check.select_boundary_gates([inside_py])
+        assert "tests/unit/test_gate_imports.py" in py_gates
+        assert run_web is False
+
+        inside_web = str(tmp_path / "web" / "src" / "lib" / "fleet" / "StationCard.svelte")
+        py_web, run_web_only = check.select_boundary_gates([inside_web])
+        assert py_web == ()
+        assert run_web_only is True
+
+        outside = str(tmp_path.parent / "other_project" / "services" / "api" / "app.py")
+        py_out, web_out = check.select_boundary_gates([outside])
+        assert py_out == ()
+        assert web_out is False
+
+        with patch("check.subprocess.Popen") as popen:
+            note = check.check_boundary_gates(targets=(outside,))
+        popen.assert_not_called()
+        assert note is not None
+        out = capsys.readouterr().out.lower()
+        assert "outside" in out
