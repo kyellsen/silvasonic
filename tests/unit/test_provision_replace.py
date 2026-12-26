@@ -1386,3 +1386,86 @@ class TestReview2FindingM1EnrolRefusesOldCardAfterOfflineReplace:
 
         old_path.unlink(missing_ok=True)
         new_path.unlink(missing_ok=True)
+
+
+class TestReview2FindingL1RefusedReplaceAllowsEnrol:
+    """L1 (low): a refused replace (no byte modified) leaves the pending medium enrollable."""
+
+    def test_l1_refused_replace_still_allows_enrol_of_pending_medium(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """L1 (review 2, probe q2): offline medium remains enrollable after a refused replace."""
+        from _provision import disks, ledger, writer
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, orig_path, orig_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Refused Rep",),
+            station_name="Refused Rep",
+            serial="ORIG-L1-1",
+            disk_name="orig_l1.raw",
+        )
+        assert w_res.token_status == "pending"
+
+        bad_path = _make_sparse_disk(tmp_path / "bad_l1.raw")
+        bad_disk = _disk_info_for_sparse(bad_path, serial="BAD-L1-2")
+
+        def _refuse_before_clear(point: str) -> None:
+            if point == "before_clear_table":
+                raise disks.DiskRefusalError(disks.RULE_PRE_WRITE, "busy reader before clear")
+
+        with pytest.raises(disks.DiskRefusalError):
+            writer.replace_station(
+                batch,
+                station_name="Refused Rep",
+                device=bad_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=base_tr,
+                facts_reader=lambda: [bad_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(bad_disk, _step_hook=_refuse_before_clear),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        # Even if an operator declines a subsequent replace retry before started (L3),
+        # the refused mark must persist and enrol MUST succeed on the untouched original medium!
+        with pytest.raises(writer.WriteAbortedError):
+            writer.replace_station(
+                batch,
+                station_name="Refused Rep",
+                device=bad_path,
+                keyring_path=built.keyring_path,
+                cache_dir=cache,
+                secret_command=[str(sec)],
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=base_tr,
+                facts_reader=lambda: [bad_disk],
+                confirm_fn=lambda _p: "n",
+                child_runner=_write_child_for(bad_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Refused Rep",
+            device=orig_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [orig_disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(orig_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert enrol_res.station_id == w_res.station_id
+        assert enrol_res.gpt_guid == w_res.gpt_guid
+        toks = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks] == [enrol_res.token_id]
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
+
+        orig_path.unlink(missing_ok=True)
+        bad_path.unlink(missing_ok=True)

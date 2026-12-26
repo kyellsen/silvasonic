@@ -5841,3 +5841,88 @@ with TestClient(app) as client:
         assert not any("CARD-A" in m for m in msgs), msgs
         p.unlink(missing_ok=True)
         p2.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize("mode", ["write", "replace"])
+    def test_l3_refused_mark_survives_declined_retry_on_write_and_replace(
+        self, tmp_path: Path, real_fleet_client: TestClient, mode: str
+    ) -> None:
+        """L3 (review 2, probes q6/q6b): refused mark survives a declined retry before started."""
+        from _provision import disks, writer
+
+        built, cache, batch, sec = _setup_batch_and_cache(tmp_path, station_names=("Refuse Keep",))
+        base: dict[str, Any] = dict(
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_asgi_transport(real_fleet_client),
+            _allow_sparse_file_for_tests=True,
+        )
+        field_path: Path | None = None
+        if mode == "replace":
+            field_path = _make_sparse_disk(tmp_path / "field.raw")
+            field_disk = _disk_info_for_sparse(field_path, serial="FIELD-1")
+            writer.write_station(
+                batch,
+                device=field_path,
+                facts_reader=lambda: [field_disk],
+                confirm_fn=lambda _p: "y",
+                child_runner=self._child_for(field_disk),
+                **base,
+            )
+
+        p_a = _make_sparse_disk(tmp_path / f"{mode}_a.raw")
+        d_a = _disk_info_for_sparse(p_a, serial="CARD-A")
+
+        def _refuse_before_clear(point: str) -> None:
+            if point == "before_clear_table":
+                raise disks.DiskRefusalError(disks.RULE_PRE_WRITE, "busy reader before clear")
+
+        def _call_cmd(
+            disk_p: Path,
+            disk_d: Any,
+            *,
+            confirm_ans: str,
+            step_hook: Any = None,
+            progress: Any = None,
+        ) -> Any:
+            if mode == "replace":
+                return writer.replace_station(
+                    batch,
+                    station_name="Refuse Keep",
+                    device=disk_p,
+                    facts_reader=lambda: [disk_d],
+                    confirm_fn=lambda _p: confirm_ans,
+                    child_runner=self._child_for(disk_d, _step_hook=step_hook),
+                    progress_fn=progress,
+                    **base,
+                )
+            return writer.write_station(
+                batch,
+                device=disk_p,
+                facts_reader=lambda: [disk_d],
+                confirm_fn=lambda _p: confirm_ans,
+                child_runner=self._child_for(disk_d, _step_hook=step_hook),
+                progress_fn=progress,
+                **base,
+            )
+
+        # 1. Refused before first byte on CARD-A.
+        with pytest.raises(disks.DiskRefusalError):
+            _call_cmd(p_a, d_a, confirm_ans="y", step_hook=_refuse_before_clear)
+
+        # 2. Next run declined at confirmation (stops before `started` -> releases reservation).
+        with pytest.raises(writer.WriteAbortedError):
+            _call_cmd(p_a, d_a, confirm_ans="n")
+
+        # 3. Third run on CARD-B succeeds and MUST NOT warn that untouched CARD-A was interrupted!
+        p_b = _make_sparse_disk(tmp_path / f"{mode}_b.raw")
+        d_b = _disk_info_for_sparse(p_b, serial="CARD-B")
+        msgs: list[str] = []
+        _call_cmd(p_b, d_b, confirm_ans="y", progress=msgs.append)
+        assert not any("CARD-A" in m for m in msgs), msgs
+
+        p_a.unlink(missing_ok=True)
+        p_b.unlink(missing_ok=True)
+        if field_path is not None:
+            field_path.unlink(missing_ok=True)
