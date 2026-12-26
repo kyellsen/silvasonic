@@ -1025,40 +1025,61 @@ def _provision_full_medium(
                             "once the server is reachable to revoke it."
                         )
 
+        def _revoke_new_token_best_effort() -> None:
+            if token_id is not None and active_fleet_client is not None:
+                try:
+                    active_fleet_client.revoke_token(token_id)
+                except Exception as rev_exc:
+                    cmd_hint = (
+                        f"provision.py replace {batch_path} --station {station_spec.name!r}"
+                        if is_replace
+                        else f"provision.py write {batch_path} --station {station_spec.name!r}"
+                    )
+                    ledger_note = (
+                        f"recorded in ledger {ledger_path.name}"
+                        if started_written
+                        else "not yet recorded in the ledger"
+                    )
+                    emit(
+                        f"Warning: failed to revoke freshly minted fleet token {token_id} for "
+                        f"station {station_spec.name!r} ({reservation.station_id}) "
+                        f"({redactor.redact(str(rev_exc))}); this token remains live on the "
+                        f"server ({ledger_note}). Run '{cmd_hint}' to revoke it."
+                    )
+
         # 7. Step 1 (ledger): append `started` IMMEDIATELY after registration/token minting
-        #    and BEFORE staging or touching the disk (H1 / R2 / N6).
+        #    and BEFORE staging or touching the disk (H1 / R2 / N6 / Review 4 L2).
         medium_start = ledger.MediumRecord(
             model=disk.model or None,
             size_bytes=disk.size_bytes,
             serial=disk.serial or None,
             gpt_guid=None,
         )
-        started_event = ledger.record_write_started(
-            ledger_path,
-            batch_id=spec.batch_id,
-            station_id=reservation.station_id,
-            name=station_spec.name,
-            host=station_spec.host,
-            bundle_release=prepared.bundle_manifest.release,
-            bundle_sha256=prepared.bundle_manifest.bundle_sha256,
-            medium=medium_start,
-            token_id=token_id,
-            token_prefix=token_prefix,
-            token_status=token_status,
-            token_may_exist_on_server=token_may_exist_on_server,
-            token_pending_reason=token_pending_reason,
-            ssh_host_key_fingerprints=None,
-            redactor=redactor,
-        )
-        started_written = True
+        try:
+            started_event = ledger.record_write_started(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=prepared.bundle_manifest.release,
+                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                medium=medium_start,
+                token_id=token_id,
+                token_prefix=token_prefix,
+                token_status=token_status,
+                token_may_exist_on_server=token_may_exist_on_server,
+                token_pending_reason=token_pending_reason,
+                ssh_host_key_fingerprints=None,
+                redactor=redactor,
+            )
+            started_written = True
+        except BaseException:
+            _revoke_new_token_best_effort()
+            raise
 
         # 8. Stage 0700 in-memory tree, run single privileged child, and record completion.
         del unmount_runner  # retained in signature for compatibility; unmounting runs in child.
-
-        def _revoke_new_token_best_effort() -> None:
-            if token_id is not None and active_fleet_client is not None:
-                with contextlib.suppress(Exception):
-                    active_fleet_client.revoke_token(token_id)
 
         def _cleanup_pre_write_refusal() -> None:
             with contextlib.suppress(ledger.LedgerError):
@@ -1806,6 +1827,56 @@ def enrol_station(
             station_id=reservation.station_id,
         )
 
+        def _revoke_minted_enrol_token_or_record() -> None:
+            try:
+                client.revoke_token(minted.token_id)
+            except Exception as rev_exc:
+                # Review 4 L1: never silently swallow failed revocation of a newly minted
+                # enrol token; record it durably in the ledger (marked refused so the medium
+                # stays enrollable) and name station, token_id, and command to the operator.
+                recorded = False
+                with contextlib.suppress(ledger.LedgerError):
+                    orphan_ev = ledger.record_write_started(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        station_id=reservation.station_id,
+                        name=station_spec.name,
+                        host=station_spec.host,
+                        bundle_release=reservation.prior_bundle_release,
+                        bundle_sha256=reservation.prior_bundle_sha256,
+                        medium=ledger.MediumRecord(
+                            model=disk.model or None,
+                            size_bytes=disk.size_bytes,
+                            serial=disk.serial or None,
+                            gpt_guid=pre_probe.gpt_guid,
+                        ),
+                        token_id=minted.token_id,
+                        token_prefix=minted.token_prefix,
+                        token_status="minted",
+                        token_may_exist_on_server=True,
+                        unrevoked_token_ids=(minted.token_id,),
+                        redactor=redactor,
+                    )
+                    ledger.mark_started_refused(
+                        ledger_path,
+                        reservation.name,
+                        orphan_ev.timestamp,
+                        attempt_id=orphan_ev.attempt_id,
+                    )
+                    recorded = True
+                note = (
+                    f"recorded in ledger {ledger_path.name}"
+                    if recorded
+                    else "could not be recorded in the ledger"
+                )
+                emit(
+                    f"Warning: failed to revoke freshly minted fleet token {minted.token_id} for "
+                    f"station {station_spec.name!r} ({reservation.station_id}) "
+                    f"({redactor.redact(str(rev_exc))}); this token remains live on the server "
+                    f"({note}). Run 'provision.py enrol {batch_path} "
+                    f"--station {station_spec.name!r}' to revoke it and finish enrolment."
+                )
+
         # 6. Stage credentials in 0700 RAM dir and run privileged root child (R8, R10).
         sentinel_path: Path | None = None
         try:
@@ -1860,14 +1931,12 @@ def enrol_station(
                     # the verified fleet-token, keep the token valid so medium never holds
                     # fleet.env with a revoked token.
                     if not sentinel_path.exists():
-                        with contextlib.suppress(Exception):
-                            client.revoke_token(minted.token_id)
+                        _revoke_minted_enrol_token_or_record()
                     raise
         except BaseException:
             # Staging failed before entering the child -> revoke minted token (R10).
             if sentinel_path is None:
-                with contextlib.suppress(Exception):
-                    client.revoke_token(minted.token_id)
+                _revoke_minted_enrol_token_or_record()
             raise
 
         # 7. F7: NOW revoke every older token on the server AFTER read-back succeeded.
