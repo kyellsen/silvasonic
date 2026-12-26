@@ -153,20 +153,21 @@ REEXPORTED_MODULES: dict[str, frozenset[str]] = {
 class LazyEdgeException:
     """One known lazy (non-load-time) edge excluded from a transitive rule.
 
-    Only function-level (non-eager) imports from ``importer`` to ``imported``
-    (by dotted prefix) are excluded from the transitive graph when evaluating
-    ``rule_name``.  A load-time (eager) import along the same edge is never
-    excepted and stays in the graph.
+    Only function-level (non-eager) imports in ``importer`` inside ``scope``
+    targeting ``imported`` (by dotted prefix) are excluded from the transitive
+    graph when evaluating ``rule_name``.  A load-time (eager) import or a lazy
+    import in any other scope is never excepted and stays in the graph.
     """
 
     rule_name: str
     importer: str
+    scope: str
     imported: str
 
 
 #: Lazy (function-level) edges excluded from a transitive rule today, by group;
 #: each group's name says why it is there and when it falls.  An eager
-#: (load-time) import along the same edge is never excepted.
+#: (load-time) import or an import in another scope is never excepted.
 EXCEPTIONS: dict[str, frozenset[LazyEdgeException]] = {
     (
         "SilvaService._refresh_config in core.service lazily imports core.database "
@@ -177,11 +178,13 @@ EXCEPTIONS: dict[str, frozenset[LazyEdgeException]] = {
             LazyEdgeException(
                 rule_name="the Fleet Agent reaches not core.database",
                 importer="silvasonic.core.service",
+                scope="SilvaService._refresh_config",
                 imported="silvasonic.core.database",
             ),
             LazyEdgeException(
                 rule_name="the Fleet Agent reaches not core.database",
                 importer="silvasonic.core.service",
+                scope="SilvaService._refresh_config",
                 imported="sqlalchemy",
             ),
         }
@@ -198,6 +201,7 @@ class Import:
     line: int
     eager: bool
     type_checking: bool = False
+    scope: str = "<module>"
 
 
 @dataclass(frozen=True)
@@ -499,26 +503,28 @@ def _scan_module(
 
     def visit(node: ast.AST, *, eager: bool, in_tc: bool = False) -> None:
         if isinstance(node, ast.Import):
+            scope = current_scope()
             for alias in node.names:
-                found.append(Import(module, alias.name, node.lineno, eager, in_tc))
+                found.append(Import(module, alias.name, node.lineno, eager, in_tc, scope))
                 if alias.asname:
                     bindings_stack[-1][alias.asname] = alias.name
                 else:
                     top = alias.name.split(".", 1)[0]
                     bindings_stack[-1][top] = top
         elif isinstance(node, ast.ImportFrom):
+            scope = current_scope()
             base = node.module or ""
             if node.level:
                 anchor = package.split(".")
                 anchor = anchor[: len(anchor) - (node.level - 1)]
                 base = ".".join([*anchor, base] if base else anchor)
-            found.append(Import(module, base, node.lineno, eager, in_tc))
+            found.append(Import(module, base, node.lineno, eager, in_tc, scope))
             for alias in node.names:
                 if alias.name == "*":
-                    found.append(Import(module, f"{base}.*", node.lineno, eager, in_tc))
+                    found.append(Import(module, f"{base}.*", node.lineno, eager, in_tc, scope))
                 else:
                     full_target = f"{base}.{alias.name}" if base else alias.name
-                    found.append(Import(module, full_target, node.lineno, eager, in_tc))
+                    found.append(Import(module, full_target, node.lineno, eager, in_tc, scope))
                     local = alias.asname or alias.name
                     bindings_stack[-1][local] = full_target
         elif isinstance(node, ast.Assign):
@@ -568,7 +574,9 @@ def _scan_module(
                     )
                 )
                 if literal_target is not None:
-                    found.append(Import(module, literal_target, node.lineno, eager, in_tc))
+                    found.append(
+                        Import(module, literal_target, node.lineno, eager, in_tc, current_scope())
+                    )
             elif is_getattr_call(node) and node.args:
                 obj_target = resolved_dynamic_target(node.args[0])
                 attr_arg = node.args[1] if len(node.args) >= 2 else None
@@ -623,7 +631,9 @@ def _scan_module(
                     if root_bound is not None:
                         full = ".".join([root_bound, *chain[1:]])
                         if full.startswith("silvasonic."):
-                            found.append(Import(module, full, node.lineno, eager, in_tc))
+                            found.append(
+                                Import(module, full, node.lineno, eager, in_tc, current_scope())
+                            )
                 visit(node.value, eager=eager, in_tc=in_tc)
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             bindings_stack.append({})
@@ -713,7 +723,7 @@ class Graph:
         self,
         *,
         include_lazy: bool,
-        excluded_lazy_edges: Collection[tuple[str, str]] = (),
+        excluded_lazy_edges: Collection[tuple[str, str, str]] = (),
     ) -> dict[str, set[str]]:
         adj: dict[str, set[str]] = {}
         for item in self.imports:
@@ -723,8 +733,10 @@ class Graph:
                 continue
             for imported in self.resolve_all(item.imported):
                 if not item.eager and any(
-                    item.importer == exc_importer and _under(imported, (exc_imported,))
-                    for exc_importer, exc_imported in excluded_lazy_edges
+                    item.importer == exc_importer
+                    and item.scope == exc_scope
+                    and _under(imported, (exc_imported,))
+                    for exc_importer, exc_scope, exc_imported in excluded_lazy_edges
                 ):
                     continue
                 targets = adj.setdefault(item.importer, set())
@@ -747,7 +759,7 @@ class Graph:
         forbidden: tuple[str, ...],
         *,
         include_lazy: bool = False,
-        excluded_lazy_edges: Collection[tuple[str, str]] = (),
+        excluded_lazy_edges: Collection[tuple[str, str, str]] = (),
     ) -> list[str] | None:
         """The shortest chain from ``start`` to a forbidden name.
 
@@ -798,7 +810,7 @@ def violations(
     graph: Graph,
     rule: Rule,
     *,
-    excluded_lazy_edges: Collection[tuple[str, str]] = (),
+    excluded_lazy_edges: Collection[tuple[str, str, str]] = (),
 ) -> set[tuple[str, str]]:
     """``(importer, imported)`` edges, or the start and end of a chain, that break ``rule``."""
     found: set[tuple[str, str]] = set()
@@ -1011,9 +1023,9 @@ def _excluded_lazy_edges(
     rule_name: str,
     *,
     skip: LazyEdgeException | None = None,
-) -> tuple[tuple[str, str], ...]:
+) -> tuple[tuple[str, str, str], ...]:
     return tuple(
-        (exc.importer, exc.imported)
+        (exc.importer, exc.scope, exc.imported)
         for edges in EXCEPTIONS.values()
         for exc in edges
         if exc.rule_name == rule_name and exc != skip
@@ -1087,7 +1099,7 @@ class TestImportRules:
         rules_by_name = {rule.name: rule for rule in RULES}
         stale: list[str] = []
         for group_name, edges in EXCEPTIONS.items():
-            for exc in sorted(edges, key=lambda e: (e.rule_name, e.importer, e.imported)):
+            for exc in sorted(edges, key=lambda e: (e.rule_name, e.importer, e.scope, e.imported)):
                 rule = rules_by_name.get(exc.rule_name)
                 assert rule is not None and rule.transitive, (
                     f"exception {exc!r} must target a transitive rule in RULES"
@@ -1099,7 +1111,7 @@ class TestImportRules:
                     excluded_lazy_edges=_excluded_lazy_edges(rule.name, skip=exc),
                 )
                 if not (without_exc - with_all):
-                    stale.append(f"{exc.importer} -> {exc.imported} ({group_name})")
+                    stale.append(f"{exc.importer}:{exc.scope} -> {exc.imported} ({group_name})")
         assert not stale, "exceptions no longer needed; strike them:\n" + "\n".join(stale)
 
     def test_every_service_has_modules(self, graph: Graph) -> None:
