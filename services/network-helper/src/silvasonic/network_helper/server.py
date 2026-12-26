@@ -208,6 +208,8 @@ class UnixSocketServer:
                 )
             self.socket_path.unlink()
 
+        await self.service.reconcile_startup_trial()
+
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         bound = False
         try:

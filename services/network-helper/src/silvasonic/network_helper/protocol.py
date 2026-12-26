@@ -94,10 +94,18 @@ def _field_errors_from_validation(error: ValidationError) -> list[network.Helper
     return fields
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard JSON constants (``NaN``, ``Infinity``, ``-Infinity``)."""
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
 def _parse_envelope_header(line: bytes) -> tuple[uuid.UUID | None, dict[str, Any] | None]:
-    """Best-effort parse of raw JSON to extract a canonical UUID ``id``."""
+    """Best-effort parse of strict UTF-8 JSON to extract a canonical UUID ``id``."""
+    if line.startswith(b"\xef\xbb\xbf"):
+        return None, None
     try:
-        decoded: Any = json.loads(line)
+        text = line.decode("utf-8")
+        decoded: Any = json.loads(text, parse_constant=_reject_json_constant)
     except ValueError, UnicodeDecodeError:
         return None, None
     if not isinstance(decoded, dict):

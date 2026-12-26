@@ -174,6 +174,10 @@ class NetworkManagerBackend(Protocol):
         """Roll back a checkpoint explicitly on trial failure."""
         ...
 
+    async def list_active_checkpoints(self) -> list[str]:
+        """Return the D-Bus object paths of currently active NetworkManager checkpoints."""
+        ...
+
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Activate a Wi-Fi client profile on the Wi-Fi device."""
         ...
@@ -513,6 +517,11 @@ class InMemoryNetworkManagerBackend:
             for pid in list(self.profiles.keys()):
                 if pid not in snapshot.existing_profile_ids:
                     del self.profiles[pid]
+
+    async def list_active_checkpoints(self) -> list[str]:
+        """Return currently active checkpoint IDs."""
+        self._require_available()
+        return list(self._active_checkpoints.keys())
 
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Begin activating ``network_id``."""

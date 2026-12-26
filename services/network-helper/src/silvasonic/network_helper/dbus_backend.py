@@ -8,11 +8,12 @@ All secrets are written as system-owned (``psk-flags = 0``) and never logged.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import re
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -27,6 +28,7 @@ from silvasonic.network_helper.backend import (
     NetworkManagerUnavailableError,
     ProfileNotFoundError,
     RadioState,
+    TrialFailureReason,
     TrialResult,
 )
 
@@ -504,6 +506,32 @@ class SystemDBusClient:
             raise
         return {k: unwrap_dbus_value(v) for k, v in raw.items()}
 
+    async def subscribe_signal(
+        self,
+        bus_name: str,
+        object_path: str,
+        interface: str,
+        signal_name: str,
+        callback: Callable[..., None],
+    ) -> Callable[[], None]:
+        """Subscribe to a D-Bus signal and return an idempotent unsubscribe callback."""
+        iface = await self._interface(bus_name, object_path, interface)
+        snake = _dbus_to_snake(signal_name)
+        on_fn = getattr(iface, f"on_{snake}")
+        off_fn = getattr(iface, f"off_{snake}")
+        on_fn(callback)
+        unsubscribed = False
+
+        def _unsubscribe() -> None:
+            nonlocal unsubscribed
+            if unsubscribed:
+                return
+            unsubscribed = True
+            with contextlib.suppress(Exception):
+                off_fn(callback)
+
+        return _unsubscribe
+
 
 def _dbus_to_snake(name: str) -> str:
     """Convert D-Bus PascalCase method/property names to snake_case."""
@@ -527,6 +555,37 @@ class DBusNetworkManagerBackend:
         self._country_store: CountryStore = (
             country_store if country_store is not None else FileCountryStore()
         )
+        self._state_events: list[tuple[int, int, int]] = []
+        self._state_wake: asyncio.Event | None = None
+        self._state_unsub: Callable[[], None] | None = None
+
+    def _clear_state_listener(self) -> None:
+        if self._state_unsub is not None:
+            self._state_unsub()
+            self._state_unsub = None
+        self._state_wake = None
+        self._state_events.clear()
+
+    async def _attach_state_listener(self, wifi_dev: str) -> None:
+        subscribe = getattr(self._dbus, "subscribe_signal", None)
+        if subscribe is None:
+            return
+        wake = asyncio.Event()
+        events: list[tuple[int, int, int]] = []
+
+        def _on_state_changed(new_state: int, old_state: int, reason: int) -> None:
+            events.append((int(new_state), int(old_state), int(reason)))
+            wake.set()
+
+        try:
+            unsub = await subscribe(
+                NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE, "StateChanged", _on_state_changed
+            )
+        except Exception:
+            return
+        self._state_events = events
+        self._state_wake = wake
+        self._state_unsub = unsub
 
     async def _find_wifi_device(self) -> str | None:
         """Return the D-Bus object path of the first Wi-Fi device, or ``None``."""
@@ -950,12 +1009,31 @@ class DBusNetworkManagerBackend:
         except Exception as exc:
             raise BackendInternalError("Could not roll back NetworkManager checkpoint") from exc
 
+    async def list_active_checkpoints(self) -> list[str]:
+        """Read ``Checkpoints`` from NetworkManager (empty list when none active)."""
+        try:
+            raw = await self._dbus.get_property(
+                NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "Checkpoints"
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise NetworkManagerUnavailableError() from exc
+        return [str(path) for path in raw] if isinstance(raw, Sequence) else []
+
     async def activate_wifi_profile(self, network_id: str) -> None:
-        """Activate a Wi-Fi client profile on the Wi-Fi device."""
+        """Activate a Wi-Fi client profile on the Wi-Fi device.
+
+        Subscribes to ``Device.StateChanged`` *before* calling
+        ``ActivateConnection`` so transient ``FAILED`` (120) -> ``DISCONNECTED``
+        (30) transitions are never missed by polling.
+        """
         wifi_dev = await self._find_wifi_device()
         if wifi_dev is None:
             raise BackendInternalError("No Wi-Fi device available")
         conn_path, _ = await self._find_connection_path(network_id)
+        self._clear_state_listener()
+        await self._attach_state_listener(wifi_dev)
         try:
             await self._dbus.call_method(
                 NM_BUS_NAME,
@@ -967,9 +1045,28 @@ class DBusNetworkManagerBackend:
                 "/",
             )
         except NetworkManagerUnavailableError:
+            self._clear_state_listener()
             raise
         except Exception as exc:
+            self._clear_state_listener()
             raise BackendInternalError("Could not activate Wi-Fi profile") from exc
+
+    @staticmethod
+    def _trial_failure_from_reason(reason_code: int) -> TrialResult:
+        mapped = map_failure_reason(reason_code)
+        reason: TrialFailureReason = (
+            mapped
+            if mapped in ("wrong_password", "not_in_reach", "no_address", "timeout")
+            else "timeout"
+        )
+        return TrialResult(connected=False, reason=reason)
+
+    def _pop_failed_signal(self) -> TrialResult | None:
+        while self._state_events:
+            new_state, _old_state, reason_code = self._state_events.pop(0)
+            if new_state == NM_DEVICE_STATE_FAILED:
+                return self._trial_failure_from_reason(reason_code)
+        return None
 
     async def wait_for_wifi_activation(
         self,
@@ -977,34 +1074,53 @@ class DBusNetworkManagerBackend:
         *,
         timeout_s: float,
     ) -> TrialResult:
-        """Poll NetworkManager until the Wi-Fi device activates with IPv4 or fails."""
+        """Watch ``StateChanged`` signals and poll until activated with IPv4 or failed."""
         wifi_dev = await self._find_wifi_device()
         if wifi_dev is None:
+            self._clear_state_listener()
             return TrialResult(connected=False, reason="not_in_reach")
+        if self._state_unsub is None:
+            await self._attach_state_listener(wifi_dev)
         deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            props = await self._dbus.get_all_properties(NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE)
-            state = int(props.get("State", 0))
-            if state == NM_DEVICE_STATE_ACTIVATED:
-                active_uuid = await self._active_wifi_uuid()
-                ip4_path = str(props.get("Ip4Config", "/"))
-                ipv4 = await self._read_ipv4(ip4_path)
-                if active_uuid == network_id and ipv4 is not None:
-                    return TrialResult(connected=True, reason=None)
-            if state == NM_DEVICE_STATE_FAILED:
-                state_reason = props.get("StateReason", (state, 0))
-                reason_code = (
-                    int(state_reason[1])
-                    if isinstance(state_reason, Sequence) and len(state_reason) >= 2
-                    else 0
-                )
-                mapped = map_failure_reason(reason_code)
-                if mapped == "wrong_password":
-                    return TrialResult(connected=False, reason="wrong_password")
-                if mapped == "not_in_reach":
-                    return TrialResult(connected=False, reason="not_in_reach")
-                if mapped == "no_address":
-                    return TrialResult(connected=False, reason="no_address")
-                return TrialResult(connected=False, reason="timeout")
-            await asyncio.sleep(_POLL_INTERVAL_S)
-        return TrialResult(connected=False, reason="timeout")
+        try:
+            while time.monotonic() < deadline:
+                failed = self._pop_failed_signal()
+                if failed is not None:
+                    return failed
+
+                props = await self._dbus.get_all_properties(NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE)
+                state = int(props.get("State", 0))
+                if state == NM_DEVICE_STATE_ACTIVATED:
+                    active_uuid = await self._active_wifi_uuid()
+                    ip4_path = str(props.get("Ip4Config", "/"))
+                    ipv4 = await self._read_ipv4(ip4_path)
+                    if active_uuid == network_id and ipv4 is not None:
+                        return TrialResult(connected=True, reason=None)
+                if state == NM_DEVICE_STATE_FAILED:
+                    state_reason = props.get("StateReason", (state, 0))
+                    reason_code = (
+                        int(state_reason[1])
+                        if isinstance(state_reason, Sequence) and len(state_reason) >= 2
+                        else 0
+                    )
+                    return self._trial_failure_from_reason(reason_code)
+
+                failed_after = self._pop_failed_signal()
+                if failed_after is not None:
+                    return failed_after
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait_s = min(_POLL_INTERVAL_S, remaining)
+                if self._state_wake is not None:
+                    self._state_wake.clear()
+                    if self._state_events:
+                        continue
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._state_wake.wait(), timeout=wait_s)
+                else:
+                    await asyncio.sleep(wait_s)
+            return TrialResult(connected=False, reason="timeout")
+        finally:
+            self._clear_state_listener()
