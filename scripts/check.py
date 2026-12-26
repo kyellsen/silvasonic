@@ -16,7 +16,7 @@ Runs (in order):
    10. Rust Static         - ``cargo fmt --check`` and ``cargo clippy -- -D warnings``
    11. Boundary Gates      - selective boundary tests when Python, units, contracts, or ``web/``
                              changed (omitted under ``--verify`` and in ``scripts/ci.py``, where
-                             ``Unit Tests`` and ``Web Gate`` already run them)
+                             ``Unit Tests`` and the full web pipeline already run them)
 
 Default ``just check`` (and ``--static``) runs the static stages plus selective
 Boundary Gates.  ``--verify`` (``just v``) replaces Boundary Gates with the
@@ -42,7 +42,6 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-import tiers
 from common import configure_podman_env, configure_test_tmpdir, ensure_initialized
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn, run_pipeline
@@ -413,6 +412,8 @@ def _changed_paths_for_boundary_gates(targets: Sequence[str]) -> list[str] | Non
 
     # Also include committed changes since the merge base with main so a clean tree
     # (pre-push) or a dirty doc file still reflects the branch's real changes.
+    import tiers
+
     base = tiers.default_push_base(cwd=PROJECT_ROOT)
     if base:
         committed = tiers.changed_paths(base, "HEAD", cwd=PROJECT_ROOT)
