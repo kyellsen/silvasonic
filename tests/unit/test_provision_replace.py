@@ -1093,3 +1093,132 @@ class TestReview1FindingF1FailedReplaceNeverOpensPlainWrite:
 
         for p in (old_path, bad_path, next_path, good_path):
             p.unlink(missing_ok=True)
+
+
+class TestReview1FindingF2EnrolSettlesUnrevokedTokens:
+    """F2 (medium): enrol settles unrevoked_token_ids left by a replace whose revocation failed."""
+
+    def test_f2_enrol_settles_unrevoked_tokens_after_replace_revocation_failure(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """F2: enrol settles unrevoked older tokens left after a failed replace revocation."""
+        from _provision import disks, ledger, writer
+        from silvasonic_layout import table
+
+        base_tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _old_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Settle Me",),
+            station_name="Settle Me",
+            serial="OLD-F2-1",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+        )
+        old_token_id = w_res.token_id
+        assert old_token_id is not None
+
+        old_parsed = table.parse_gpt(old_path)
+        old_data_off = next(p for p in old_parsed.partitions if p.label == "data").start_lba * 512
+        old_token_secret = (
+            _debugfs_cat(old_path, old_data_off, "/identity/credentials/fleet-token")
+            .decode("ascii")
+            .strip()
+        )
+
+        # Replace while DELETE of the older token fails with 503.
+        def _fail_delete(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+            timeout_s: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if method == "DELETE" and f"/station-tokens/{old_token_id}" in url:
+                return 503, {"content-type": "application/json"}, b'{"detail":"busy"}'
+            return base_tr(method, url, headers, body, timeout_s)
+
+        new_path = _make_sparse_disk(tmp_path / "new_f2.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-F2-2")
+        rep = writer.replace_station(
+            batch,
+            station_name="Settle Me",
+            device=new_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=_fail_delete,
+            facts_reader=lambda: [new_disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(new_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep.token_id is not None
+        assert old_token_id in rep.unrevoked_token_ids
+        assert len(real_fleet_client.get("/api/v1/station-tokens").json()["items"]) == 2
+
+        # Run `enrol` on the replacement medium (as instructed by the warning and guide).
+        enrol_res = writer.enrol_station(
+            batch,
+            station_name="Settle Me",
+            device=new_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=base_tr,
+            facts_reader=lambda: [new_disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(new_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert enrol_res.station_id == w_res.station_id
+        assert enrol_res.token_status == "minted"
+
+        # Exactly ONE live token remains on the server: the replacement medium's token.
+        toks_final = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(toks_final) == 1
+        assert toks_final[0]["id"] == enrol_res.token_id
+
+        new_parsed = table.parse_gpt(new_path)
+        new_data_off = next(p for p in new_parsed.partitions if p.label == "data").start_lba * 512
+        new_token_secret = (
+            _debugfs_cat(new_path, new_data_off, "/identity/credentials/fleet-token")
+            .decode("ascii")
+            .strip()
+        )
+        assert (
+            real_fleet_client.post(
+                "/api/v1/reports",
+                json=_make_station_report(w_res.station_id, station_name="Settle Me"),
+                headers={"Authorization": f"Bearer {old_token_secret}"},
+            ).status_code
+            == 401
+        )
+        assert (
+            real_fleet_client.post(
+                "/api/v1/reports",
+                json=_make_station_report(w_res.station_id, station_name="Settle Me"),
+                headers={"Authorization": f"Bearer {new_token_secret}"},
+            ).status_code
+            == 204
+        )
+
+        # Ledger ends with `enrolled` and no unrevoked tokens; another enrol is now refused.
+        evs = ledger.read_ledger(ledger.ledger_path_for_batch(batch))
+        assert evs[-1].event == "enrolled"
+        assert evs[-1].unrevoked_token_ids == ()
+        with pytest.raises(disks.DiskRefusalError, match="already has a fleet token"):
+            writer.enrol_station(
+                batch,
+                station_name="Settle Me",
+                device=new_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=base_tr,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: pytest.fail("must refuse once settled"),
+                enrol_child_runner=_enrol_child_for(new_disk),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)

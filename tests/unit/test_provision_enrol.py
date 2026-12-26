@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -844,26 +844,31 @@ class TestEnrolCrashRecoveryAndLedgerR10R11:
             )
             assert tok_on_disk.startswith(server_tokens[0]["token_prefix"])
 
-        # For every incomplete state (without fleet.env), the next enrol finishes it cleanly
-        # and leaves EXACTLY ONE token on the server matching the medium.
-        if not has_env:
-            res2 = writer.enrol_station(
-                batch,
-                station_name="Offline One",
-                device=disk_path,
-                fleet_admin_url=ADMIN_URL,
-                fleet_transport=tr,
-                facts_reader=lambda: [disk],
-                confirm_fn=lambda _p: "y",
-                enrol_child_runner=_enrol_child_for(disk),
-                _allow_sparse_file_for_tests=True,
-            )
-            assert _debugfs_exists(disk_path, data_off, "/identity/fleet.env")
-            assert _debugfs_exists(disk_path, data_off, "/identity/credentials/fleet-token")
-            toks_final = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
-            assert len(toks_final) == 1
-            assert toks_final[0]["id"] == res2.token_id
-            assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
+        # For EVERY kill point (including after_write_fleet_env, F3), the next enrol finishes
+        # cleanly and leaves EXACTLY ONE token on the server matching the medium.
+        res2 = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert _debugfs_exists(disk_path, data_off, "/identity/fleet.env")
+        assert _debugfs_exists(disk_path, data_off, "/identity/credentials/fleet-token")
+        toks_final = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(toks_final) == 1
+        assert toks_final[0]["id"] == res2.token_id
+        tok_final_disk = (
+            _debugfs_cat(disk_path, data_off, "/identity/credentials/fleet-token")
+            .decode("ascii")
+            .strip()
+        )
+        assert tok_final_disk.startswith(res2.token_prefix)
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
         disk_path.unlink(missing_ok=True)
 
     def test_r10_staging_failure_after_minting_revokes_token(
@@ -969,3 +974,189 @@ class TestEnrolCrashRecoveryAndLedgerR10R11:
         )
         assert rep_claim.station_id == write_res.station_id
         disk_path.unlink(missing_ok=True)
+
+
+class TestReview1FindingF3AndF7EnrolRecovery:
+    """F3 (medium) & F7 (low): enrol post-fleet.env recovery and revoke-after-readback order."""
+
+    @pytest.mark.parametrize("mode", ["killed_before_readback", "readback_mismatch"])
+    def test_f3_enrol_stopped_after_fleet_env_or_readback_mismatch_recovers_on_next_enrol(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        mode: str,
+    ) -> None:
+        """F3: post-fleet.env stop or readback mismatch is unfinished enrol; next run finishes."""
+        from _provision import ledger, writer, writer_child
+        from silvasonic_layout import table
+
+        _b, _c, batch, _s, disk_path, disk, write_res = _write_offline_medium(tmp_path)
+        parsed = table.parse_gpt(disk_path)
+        data_off = next(p for p in parsed.partitions if p.label == "data").start_lba * 512
+        tr = _asgi_transport(real_fleet_client)
+
+        bad_env = tmp_path / "corrupt_fleet.env"
+        bad_env.write_text("SILVASONIC_FLEET_URL=\n", encoding="utf-8")
+
+        def _hook(point: str) -> None:
+            if point == "after_write_fleet_env":
+                if mode == "killed_before_readback":
+                    raise RuntimeError("killed before readback")
+                subprocess.run(
+                    [
+                        "debugfs",
+                        "-w",
+                        "-R",
+                        f'rm /identity/fleet.env\nwrite "{bad_env}" /identity/fleet.env',
+                        f"{disk_path}?offset={data_off}",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+
+        expected_exc = (
+            RuntimeError if mode == "killed_before_readback" else writer_child.ReadbackError
+        )
+        with pytest.raises(expected_exc):
+            writer.enrol_station(
+                batch,
+                station_name="Offline One",
+                device=disk_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(disk, _step_hook=_hook),
+                _allow_sparse_file_for_tests=True,
+            )
+
+        assert _debugfs_exists(disk_path, data_off, "/identity/fleet.env")
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "written"
+
+        # Next `enrol` MUST accept the unfinished medium, rewrite both files, leave 1 token,
+        # and append `enrolled`.
+        res2 = writer.enrol_station(
+            batch,
+            station_name="Offline One",
+            device=disk_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert res2.station_id == write_res.station_id
+        env_text = _debugfs_cat(disk_path, data_off, "/identity/fleet.env").decode("utf-8")
+        assert "SILVASONIC_FLEET_URL=https://fleet.example.invalid\n" in env_text
+        tok_secret = (
+            _debugfs_cat(disk_path, data_off, "/identity/credentials/fleet-token")
+            .decode("ascii")
+            .strip()
+        )
+        assert tok_secret.startswith(res2.token_prefix)
+        toks_final = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert len(toks_final) == 1
+        assert toks_final[0]["id"] == res2.token_id
+        assert ledger.read_ledger(ledger.ledger_path_for_batch(batch))[-1].event == "enrolled"
+        disk_path.unlink(missing_ok=True)
+
+    def test_f7_enrol_keeps_old_token_valid_on_failure_and_revokes_only_after_readback(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """F7: offline replace + failed enrol keeps old token; success revokes after readback."""
+        from _provision import disks, fleet_client, writer
+
+        tr = _asgi_transport(real_fleet_client)
+        built, cache, batch, sec, old_path, _old_disk, w_res = _write_offline_medium(
+            tmp_path,
+            station_names=("Order Enrol",),
+            station_name="Order Enrol",
+            serial="OLD-F7-1",
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+        )
+        old_token_id = w_res.token_id
+        assert old_token_id is not None
+
+        def _offline(
+            method: str,
+            url: str,
+            headers: Mapping[str, str],
+            body: bytes | None,
+            timeout_s: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            raise fleet_client.FleetUnavailableError("server offline", reason_kind="unreachable")
+
+        new_path = _make_sparse_disk(tmp_path / "new_f7.raw")
+        new_disk = _disk_info_for_sparse(new_path, serial="NEW-F7-2")
+        rep = writer.replace_station(
+            batch,
+            station_name="Order Enrol",
+            device=new_path,
+            keyring_path=built.keyring_path,
+            cache_dir=cache,
+            secret_command=[str(sec)],
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=_offline,
+            facts_reader=lambda: [new_disk],
+            confirm_fn=lambda _p: "y",
+            child_runner=_write_child_for(new_disk),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert rep.token_status == "pending"
+
+        # 1. Enrol fails in child before touching disk -> new token revoked, OLD token stays valid!
+        def _refuse_in_child(point: str) -> None:
+            if point == "before_write_token":
+                raise disks.DiskRefusalError(disks.RULE_PRE_WRITE, "write-protected reader")
+
+        with pytest.raises(disks.DiskRefusalError):
+            writer.enrol_station(
+                batch,
+                station_name="Order Enrol",
+                device=new_path,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                facts_reader=lambda: [new_disk],
+                confirm_fn=lambda _p: "y",
+                enrol_child_runner=_enrol_child_for(new_disk, _step_hook=_refuse_in_child),
+                _allow_sparse_file_for_tests=True,
+            )
+        toks_after_fail = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks_after_fail] == [old_token_id]
+
+        # 2. Succeeding enrol keeps old token live until read-back finishes, then revokes it.
+        tokens_mid_write: list[set[str]] = []
+
+        def _spy_mid_enrol(point: str) -> None:
+            if point == "after_write_fleet_env":
+                tokens_mid_write.append(
+                    {
+                        t["id"]
+                        for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                    }
+                )
+
+        res = writer.enrol_station(
+            batch,
+            station_name="Order Enrol",
+            device=new_path,
+            fleet_admin_url=ADMIN_URL,
+            fleet_transport=tr,
+            facts_reader=lambda: [new_disk],
+            confirm_fn=lambda _p: "y",
+            enrol_child_runner=_enrol_child_for(new_disk, _step_hook=_spy_mid_enrol),
+            _allow_sparse_file_for_tests=True,
+        )
+        assert len(tokens_mid_write) == 1
+        assert old_token_id in tokens_mid_write[0]
+        assert res.token_id in tokens_mid_write[0]
+        assert len(tokens_mid_write[0]) == 2
+
+        toks_final = real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+        assert [t["id"] for t in toks_final] == [res.token_id]
+        old_path.unlink(missing_ok=True)
+        new_path.unlink(missing_ok=True)
