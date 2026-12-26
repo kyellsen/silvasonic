@@ -489,6 +489,7 @@ def _validate_ssh_key_file(
     field: str,
     line: int,
     issues: list[ValidationIssue],
+    require_exists: bool = True,
 ) -> Path | None:
     if not isinstance(raw_entry, str) or not raw_entry.strip():
         issues.append(
@@ -519,6 +520,8 @@ def _validate_ssh_key_file(
     path = Path(entry)
     resolved = path.resolve() if path.is_absolute() else (base_dir / path).resolve()
     if not resolved.exists() or not resolved.is_file():
+        if not require_exists:
+            return resolved
         issues.append(
             ValidationIssue(
                 line,
@@ -723,6 +726,7 @@ def _validate_shared_fields(
     known_profiles: Set[str] | None,
     max_microphones: int | None,
     issues: list[ValidationIssue],
+    require_external_files: bool = True,
 ) -> dict[str, Any]:
     """Validate any station/defaults keys present in *source* and return normalized values."""
     out: dict[str, Any] = {}
@@ -905,6 +909,7 @@ def _validate_shared_fields(
                     field=f"{prefix}.ssh_keys",
                     line=item_line,
                     issues=issues,
+                    require_exists=require_external_files,
                 )
                 if resolved is not None:
                     resolved_keys.append(resolved)
@@ -995,6 +1000,7 @@ def parse_and_validate_batch(
     max_microphones: int | None = None,
     ledger_used_names: Set[str] | None = None,
     ledger_used_hosts: Set[str] | None = None,
+    require_external_files: bool = True,
 ) -> tuple[BatchSpec | None, list[ValidationIssue]]:
     """Parse and validate a TOML batch file, returning ``(spec_or_none, all_issues)``."""
     issues: list[ValidationIssue] = []
@@ -1084,7 +1090,9 @@ def parse_and_validate_batch(
         else:
             cand = Path(raw_bundle.strip())
             resolved_bundle = cand.resolve() if cand.is_absolute() else (base_dir / cand).resolve()
-            if not resolved_bundle.exists() or not resolved_bundle.is_file():
+            if require_external_files and (
+                not resolved_bundle.exists() or not resolved_bundle.is_file()
+            ):
                 issues.append(
                     ValidationIssue(
                         bundle_line,
@@ -1186,6 +1194,7 @@ def parse_and_validate_batch(
                 known_profiles=known_profiles,
                 max_microphones=max_microphones,
                 issues=issues,
+                require_external_files=require_external_files,
             )
 
     # ── [[stations]] ─────────────────────────────────────────────────────────
@@ -1234,6 +1243,7 @@ def parse_and_validate_batch(
                 known_profiles=known_profiles,
                 max_microphones=max_microphones,
                 issues=issues,
+                require_external_files=require_external_files,
             )
 
             # Name (required, 1..100 chars trimmed, no Cc/Cf control chars, unique)

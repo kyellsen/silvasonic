@@ -1,0 +1,1936 @@
+"""Fleet lifecycle commands: ``status``, ``deliver``, and ``retire`` (ADR-0057 §2.1, §2.7).
+
+Standard library only (Python 3.12+). None of the three commands touches a
+storage medium, starts a root child, or invokes ``sudo``. All ledger reads,
+writes, claims, fleet HTTP calls, and secret/control-character sanitization
+reuse the existing modules in ``deploy/provision/_provision/``.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import shlex
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from _provision import batch, fleet_client, ledger
+from _provision.secrets import SecretRedactor, sanitize_terminal_text
+
+ConfirmFn = Callable[[str], str]
+ProgressFn = Callable[[str], None]
+
+#: Exit codes documented in ``provision.py --help`` and ``docs/deployment/provisioning.md``.
+EXIT_OK: int = 0
+EXIT_ERROR: int = 1
+EXIT_USAGE: int = 2
+#: ``status``: one or more stations need attention (or torn ledger tail); ``deliver``: not all went.
+EXIT_ATTENTION: int = 3
+#: ``status``: the fleet server could not be asked (unreachable, auth refused, or unconfigured).
+EXIT_SERVER_UNAVAILABLE: int = 4
+
+#: Threshold after which an unseen written/replaced station points to the bootloader first (§2.6).
+UNSEEN_BOOTLOADER_THRESHOLD: dt.timedelta = dt.timedelta(minutes=10)
+
+#: All lifecycle values accepted by ``GET /api/v1/stations?lifecycle=...``.
+ALL_LIFECYCLES: tuple[str, ...] = ("prepared", "delivered", "reporting", "retired")
+
+_COMPLETED_EVENT_KINDS: frozenset[str] = frozenset(
+    {"written", "enrolled", "delivered", "replaced", "retired"}
+)
+
+
+class LifecycleError(RuntimeError):
+    """Raised when a lifecycle command fails validation or is aborted."""
+
+
+def format_utc_rfc3339(value: dt.datetime | str | None) -> str | None:
+    """Format an aware timestamp or ISO string as UTC RFC 3339 with trailing ``Z``."""
+    if value is None:
+        return None
+    if isinstance(value, dt.datetime):
+        return value.astimezone(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    parsed = parse_utc_timestamp(value)
+    if parsed is None:
+        return None
+    return parsed.astimezone(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_utc_timestamp(raw: str | None) -> dt.datetime | None:
+    """Parse an RFC 3339 / ISO-8601 timestamp string into an aware UTC ``datetime``."""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.UTC)
+    return parsed.astimezone(dt.UTC)
+
+
+def _is_seen_since_written(*, written_at: str | None, last_seen_at: str | None) -> bool:
+    """Return True iff the server has a report at or after the medium's write/replace (M3)."""
+    last_seen_dt = parse_utc_timestamp(last_seen_at)
+    if last_seen_dt is None:
+        return False
+    written_dt = parse_utc_timestamp(written_at)
+    return written_dt is None or last_seen_dt >= written_dt
+
+
+def _clean_server_str(value: Any, *, redactor: SecretRedactor) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return sanitize_terminal_text(redactor.redact(value))
+
+
+def _prompt_stderr(prompt: str) -> str:
+    """Write interactive confirmation *prompt* to stderr so stdout stays pure (L7)."""
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if line == "":
+        raise EOFError("EOF when reading confirmation response")
+    return line.rstrip("\r\n")
+
+
+@dataclass(frozen=True)
+class _LedgerStationSummary:
+    """Derived ledger facts for one station."""
+
+    name: str
+    host: str
+    station_id: str | None
+    written: bool
+    written_at: str | None
+    ledger_state: str
+    token_status: str
+    has_unfinished_write: bool
+    has_unfinished_replace: bool
+    has_open_revocation: bool
+    has_delivered_event: bool
+    is_retired: bool
+    latest_completed: ledger.LedgerEvent | None
+    last_event: ledger.LedgerEvent | None
+    in_progress: bool = False
+    in_progress_pid: int | None = None
+
+
+def _summarize_ledger_station(
+    name: str,
+    host: str,
+    events: Sequence[ledger.LedgerEvent],
+    claim_rec: Mapping[str, Any],
+    *,
+    exclude_self_claim: bool = False,
+) -> _LedgerStationSummary:
+    live_claim = ledger.is_live_claim_entry(claim_rec, exclude_self=exclude_self_claim)
+    raw_pid = claim_rec.get("pid") if live_claim else None
+    live_pid = raw_pid if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+
+    if not events:
+        if live_claim:
+            claim_sid = (
+                claim_rec.get("station_id")
+                if isinstance(claim_rec.get("station_id"), str)
+                else None
+            )
+            return _LedgerStationSummary(
+                name=name,
+                host=host,
+                station_id=claim_sid,
+                written=False,
+                written_at=None,
+                ledger_state="in_progress",
+                token_status="none",
+                has_unfinished_write=False,
+                has_unfinished_replace=False,
+                has_open_revocation=False,
+                has_delivered_event=False,
+                is_retired=False,
+                latest_completed=None,
+                last_event=None,
+                in_progress=True,
+                in_progress_pid=live_pid,
+            )
+        return _LedgerStationSummary(
+            name=name,
+            host=host,
+            station_id=None,
+            written=False,
+            written_at=None,
+            ledger_state="not_written",
+            token_status="none",
+            has_unfinished_write=False,
+            has_unfinished_replace=False,
+            has_open_revocation=False,
+            has_delivered_event=False,
+            is_retired=False,
+            latest_completed=None,
+            last_event=None,
+        )
+
+    last = events[-1]
+    station_id = last.station_id
+    completed_indices = [i for i, ev in enumerate(events) if ev.event in _COMPLETED_EVENT_KINDS]
+    has_delivered = any(ev.event == "delivered" for ev in events)
+    is_retired = last.event == "retired"
+
+    if not completed_indices:
+        if live_claim:
+            return _LedgerStationSummary(
+                name=name,
+                host=last.host,
+                station_id=station_id,
+                written=False,
+                written_at=None,
+                ledger_state="in_progress",
+                token_status="none",
+                has_unfinished_write=False,
+                has_unfinished_replace=False,
+                has_open_revocation=False,
+                has_delivered_event=False,
+                is_retired=False,
+                latest_completed=None,
+                last_event=last,
+                in_progress=True,
+                in_progress_pid=live_pid,
+            )
+        non_refused_started = [
+            ev
+            for ev in events
+            if ev.event == "started" and not ledger.is_started_event_refused(ev, claim_rec)
+        ]
+        if non_refused_started:
+            return _LedgerStationSummary(
+                name=name,
+                host=last.host,
+                station_id=station_id,
+                written=False,
+                written_at=None,
+                ledger_state="interrupted_write",
+                token_status="none",
+                has_unfinished_write=True,
+                has_unfinished_replace=False,
+                has_open_revocation=False,
+                has_delivered_event=False,
+                is_retired=False,
+                latest_completed=None,
+                last_event=last,
+            )
+        # Only pre-write refused attempts exist: medium was never written.
+        return _LedgerStationSummary(
+            name=name,
+            host=host,
+            station_id=station_id,
+            written=False,
+            written_at=None,
+            ledger_state="not_written",
+            token_status="none",
+            has_unfinished_write=False,
+            has_unfinished_replace=False,
+            has_open_revocation=False,
+            has_delivered_event=False,
+            is_retired=False,
+            latest_completed=None,
+            last_event=last,
+        )
+
+    last_completed_idx = completed_indices[-1]
+    last_completed = events[last_completed_idx]
+    tail_events = events[last_completed_idx + 1 :]
+    tail_started = [ev for ev in tail_events if ev.event == "started"]
+    has_unfinished_replace = (
+        (not is_retired)
+        and (not live_claim)
+        and any(not ledger.is_started_event_refused(ev, claim_rec) for ev in tail_started)
+    )
+
+    # Current medium written timestamp: latest `written` or `replaced` event.
+    written_at_raw: str | None = None
+    for ev in reversed(events):
+        if ev.event in {"written", "replaced"}:
+            written_at_raw = ev.timestamp
+            break
+    if written_at_raw is None:
+        written_at_raw = last_completed.timestamp
+    written_at = format_utc_rfc3339(written_at_raw)
+
+    # Effective token status on the medium.
+    if is_retired:
+        token_status = "revoked"
+    else:
+        raw_ts = last_completed.token_status
+        if raw_ts is None:
+            for ev in reversed(events[: last_completed_idx + 1]):
+                if ev.token_status is not None:
+                    raw_ts = ev.token_status
+                    break
+        if raw_ts == "minted":
+            token_status = "on_medium"
+        elif raw_ts == "pending":
+            token_status = "pending"
+        else:
+            token_status = "none"
+
+    # Open revocations: unrevoked older tokens or possible stray server token from the last
+    # completed event or a refused (pre-write) replace attempt; non-refused interrupted replaces
+    # are already routed to `replace` (which revokes stray tokens itself, Review 2 F2).
+    pending_rev_ids = [
+        tid for tid in last_completed.unrevoked_token_ids if tid != last_completed.token_id
+    ]
+    refused_tail_started = [
+        ev for ev in tail_started if ledger.is_started_event_refused(ev, claim_rec)
+    ]
+    tail_has_stray = any(
+        ev.token_may_exist_on_server or bool(ev.unrevoked_token_ids) for ev in refused_tail_started
+    )
+    has_open_revocation = (not is_retired) and (
+        bool(pending_rev_ids) or last_completed.token_may_exist_on_server or tail_has_stray
+    )
+
+    return _LedgerStationSummary(
+        name=name,
+        host=last.host,
+        station_id=station_id,
+        written=True,
+        written_at=written_at,
+        ledger_state=last_completed.event,
+        token_status=token_status,
+        has_unfinished_write=False,
+        has_unfinished_replace=has_unfinished_replace,
+        has_open_revocation=has_open_revocation,
+        has_delivered_event=has_delivered,
+        is_retired=is_retired,
+        latest_completed=last_completed,
+        last_event=last,
+        in_progress=live_claim,
+        in_progress_pid=live_pid,
+    )
+
+
+def _extract_recording_info(
+    server_doc: Mapping[str, Any] | None, *, min_expected: int
+) -> tuple[bool | None, int | None, int | None]:
+    """Return ``(is_recording, recording_count, expected_count)`` from ``FleetStation``."""
+    if server_doc is None or server_doc.get("last_report_at") is None:
+        return None, None, None
+    report = server_doc.get("report")
+    if not isinstance(report, Mapping):
+        return False, None, None
+    status = report.get("status")
+    rec = status.get("recording") if isinstance(status, Mapping) else None
+    if not isinstance(rec, Mapping):
+        return False, None, None
+    raw_rec = rec.get("recording_count")
+    raw_exp = rec.get("expected_count")
+    rec_count = raw_rec if isinstance(raw_rec, int) and not isinstance(raw_rec, bool) else None
+    exp_count = raw_exp if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) else None
+    if rec_count is None or exp_count is None:
+        return False, rec_count, exp_count
+
+    any_bad_mic = False
+    raw_mics = report.get("microphones")
+    if isinstance(raw_mics, list):
+        for mic in raw_mics:
+            if not isinstance(mic, Mapping):
+                continue
+            if (
+                mic.get("enabled") is True
+                and mic.get("enrollment_state") == "enrolled"
+                and mic.get("connection_state") == "connected"
+            ):
+                mic_rec = mic.get("recording")
+                if not isinstance(mic_rec, Mapping) or mic_rec.get("state") != "recording":
+                    any_bad_mic = True
+                    break
+
+    target = max(exp_count, min_expected)
+    if target == 0:
+        is_rec = not any_bad_mic
+    else:
+        is_rec = rec_count >= target and rec_count > 0 and not any_bad_mic
+    return is_rec, rec_count, exp_count
+
+
+def _extract_version_and_slot(
+    server_doc: Mapping[str, Any] | None, *, redactor: SecretRedactor
+) -> tuple[str | None, str | None, bool | None]:
+    """Extract ``(software.version, software.slot.booted, software.slot.accepted)``."""
+    if server_doc is None or server_doc.get("last_report_at") is None:
+        return None, None, None
+    report = server_doc.get("report")
+    if not isinstance(report, Mapping):
+        return None, None, None
+    station = report.get("station")
+    if not isinstance(station, Mapping):
+        return None, None, None
+    software = station.get("software")
+    if not isinstance(software, Mapping):
+        return None, None, None
+    version = _clean_server_str(software.get("version"), redactor=redactor)
+    slot_raw = software.get("slot")
+    if isinstance(slot_raw, Mapping):
+        booted = slot_raw.get("booted")
+        accepted = slot_raw.get("accepted")
+        if booted in {"a", "b"} and isinstance(accepted, bool):
+            return version, str(booted), accepted
+    return version, None, None
+
+
+@dataclass(frozen=True)
+class StationStatusRow:
+    """One station's combined ledger and fleet-server status (R1, R2, R5)."""
+
+    name: str
+    host: str
+    station_id: str | None
+    in_batch: bool
+    written: bool
+    written_at: str | None
+    ledger_state: str
+    token_status: str
+    lifecycle: str | None
+    last_seen_at: str | None
+    recording: bool | None
+    recording_count: int | None
+    expected_count: int | None
+    version: str | None
+    slot: str | None
+    slot_accepted: bool | None
+    duplicate_alert_active: bool
+    needs_attention: bool
+    action: str | None
+    silent: bool = False
+    silent_since: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys with UTC RFC 3339 timestamps."""
+        return {
+            "name": self.name,
+            "host": self.host,
+            "station_id": self.station_id,
+            "in_batch": self.in_batch,
+            "written": self.written,
+            "written_at": self.written_at,
+            "ledger_state": self.ledger_state,
+            "token_status": self.token_status,
+            "lifecycle": self.lifecycle,
+            "last_seen_at": self.last_seen_at,
+            "recording": self.recording,
+            "recording_count": self.recording_count,
+            "expected_count": self.expected_count,
+            "version": self.version,
+            "slot": self.slot,
+            "slot_accepted": self.slot_accepted,
+            "silent": self.silent,
+            "silent_since": self.silent_since,
+            "duplicate_alert_active": self.duplicate_alert_active,
+            "needs_attention": self.needs_attention,
+            "action": self.action,
+        }
+
+
+@dataclass(frozen=True)
+class BatchStatusReport:
+    """Complete read-only status report for a batch against the fleet server (R1-R5)."""
+
+    batch_id: str
+    batch_path: Path
+    checked_at: str
+    server_queried: bool
+    server_status: str
+    server_error: str | None
+    ledger_tail_warning: str | None
+    stations: tuple[StationStatusRow, ...]
+    extra_ledger_stations: tuple[StationStatusRow, ...]
+    exit_code: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys (R5)."""
+        return {
+            "ok": self.exit_code == EXIT_OK,
+            "exit_code": self.exit_code,
+            "batch_id": self.batch_id,
+            "checked_at": self.checked_at,
+            "server_queried": self.server_queried,
+            "server_status": self.server_status,
+            "server_error": self.server_error,
+            "ledger_tail_warning": self.ledger_tail_warning,
+            "stations": [row.to_dict() for row in self.stations],
+            "extra_ledger_stations": [row.to_dict() for row in self.extra_ledger_stations],
+        }
+
+
+def _build_station_status_row(
+    *,
+    summary: _LedgerStationSummary,
+    in_batch: bool,
+    min_expected_mics: int,
+    batch_path: Path,
+    server_queried: bool,
+    server_doc: Mapping[str, Any] | None,
+    duplicate_alert: Mapping[str, Any] | None,
+    now_dt: dt.datetime,
+    redactor: SecretRedactor,
+) -> StationStatusRow:
+    batch_arg = shlex.quote(str(batch_path))
+    st_arg = shlex.quote(summary.name)
+
+    if server_queried and server_doc is not None:
+        lifecycle = _clean_server_str(server_doc.get("lifecycle"), redactor=redactor)
+        last_seen_at = format_utc_rfc3339(
+            server_doc.get("last_report_at")
+            if isinstance(server_doc.get("last_report_at"), str)
+            else None
+        )
+        server_state = _clean_server_str(server_doc.get("state"), redactor=redactor)
+        raw_silent_since = format_utc_rfc3339(
+            server_doc.get("silent_since")
+            if isinstance(server_doc.get("silent_since"), str)
+            else None
+        )
+        is_silent = (lifecycle == "reporting") and (
+            server_state == "silent" or raw_silent_since is not None
+        )
+        silent_since = raw_silent_since if is_silent else None
+        if is_silent:
+            recording, rec_count, exp_count = None, None, None
+        else:
+            recording, rec_count, exp_count = _extract_recording_info(
+                server_doc, min_expected=min_expected_mics
+            )
+        version, slot, slot_accepted = _extract_version_and_slot(server_doc, redactor=redactor)
+    else:
+        lifecycle = None
+        last_seen_at = None
+        is_silent = False
+        silent_since = None
+        recording, rec_count, exp_count = None, None, None
+        version, slot, slot_accepted = None, None, None
+
+    duplicate_active = server_queried and duplicate_alert is not None
+    action_parts: list[str] = []
+
+    if summary.in_progress:
+        pid_note = (
+            f" (PID {summary.in_progress_pid})" if summary.in_progress_pid is not None else ""
+        )
+        if not summary.written:
+            action_parts.append(
+                f"write in progress{pid_note}: wait for it to finish and re-check with "
+                f"'provision.py status {batch_arg}'"
+            )
+        else:
+            action_parts.append(
+                f"operation in progress{pid_note}: wait for it to finish and re-check with "
+                f"'provision.py status {batch_arg}'"
+            )
+    elif summary.has_unfinished_write:
+        if server_queried and lifecycle == "retired":
+            action_parts.append(
+                f"server says retired while ledger has unfinished write: run "
+                f"'provision.py retire {batch_arg} --station {st_arg}'"
+            )
+        elif server_queried and (
+            last_seen_at is not None or lifecycle in {"delivered", "reporting"}
+        ):
+            action_parts.append(
+                f"station already reported on server ({lifecycle or 'seen'}) while ledger has "
+                f"unfinished write: run 'provision.py replace {batch_arg} --station {st_arg}'"
+            )
+        else:
+            action_parts.append(
+                f"unfinished or interrupted write: run 'provision.py write {batch_arg} "
+                f"--station {st_arg}'"
+            )
+    elif not summary.written and in_batch:
+        action_parts.append(
+            f"not written yet: run 'provision.py write {batch_arg} --station {st_arg}'"
+        )
+
+    if summary.has_unfinished_replace:
+        action_parts.append(
+            f"unfinished replace: run 'provision.py replace {batch_arg} --station {st_arg}'"
+        )
+    if summary.written and not summary.is_retired and summary.token_status == "pending":
+        action_parts.append(
+            f"written without a fleet token: run 'provision.py enrol {batch_arg} "
+            f"--station {st_arg}'"
+        )
+    if summary.has_open_revocation:
+        action_parts.append(
+            f"token revocation still open: run 'provision.py enrol {batch_arg} --station {st_arg}'"
+        )
+
+    if server_queried:
+        # Lifecycle disagreement between server and ledger (R2).
+        if summary.is_retired:
+            if lifecycle in {"prepared", "delivered", "reporting"}:
+                action_parts.append(
+                    f"ledger says retired but server says {lifecycle}: run "
+                    f"'provision.py retire {batch_arg} --station {st_arg}'"
+                )
+        elif summary.written:
+            if lifecycle == "retired":
+                action_parts.append(
+                    f"server says retired but ledger says {summary.ledger_state}: run "
+                    f"'provision.py retire {batch_arg} --station {st_arg}'"
+                )
+            elif summary.has_delivered_event and lifecycle == "prepared":
+                action_parts.append(
+                    f"ledger says delivered but server says prepared: run "
+                    f"'provision.py deliver {batch_arg} --station {st_arg}'"
+                )
+            elif not summary.has_delivered_event and lifecycle in {"delivered", "reporting"}:
+                action_parts.append(
+                    f"server says {lifecycle} but ledger has no delivered event: run "
+                    f"'provision.py deliver {batch_arg} --station {st_arg}'"
+                )
+            elif summary.token_status == "on_medium" and server_doc is None:
+                action_parts.append(
+                    f"not registered on the fleet server: run 'provision.py replace {batch_arg} "
+                    f"--station {st_arg}'"
+                )
+            elif summary.token_status == "none" and last_seen_at is None:
+                action_parts.append(
+                    "written without a fleet token and never seen on the fleet server: "
+                    f"set fleet_url and run 'provision.py enrol {batch_arg} --station {st_arg}' "
+                    f"or re-check with 'provision.py status {batch_arg}'"
+                )
+
+        # Unseen / bootloader diagnostic (only when server was queried, R2 & R3!).
+        written_dt = parse_utc_timestamp(summary.written_at)
+        unseen_since_write = not _is_seen_since_written(
+            written_at=summary.written_at, last_seen_at=last_seen_at
+        )
+        if (
+            summary.written
+            and not summary.is_retired
+            and summary.token_status == "on_medium"
+            and server_doc is not None
+            and unseen_since_write
+        ):
+            if written_dt is not None and (now_dt - written_dt) > UNSEEN_BOOTLOADER_THRESHOLD:
+                action_parts.append(
+                    "written more than 10 minutes ago and not seen: check Raspberry Pi 5 "
+                    "bootloader date (>= 2025-03-10, update bootloader first), then power, "
+                    f"network, and microphone; re-check with 'provision.py status {batch_arg}' "
+                    f"or re-image with 'provision.py replace {batch_arg} --station {st_arg}'"
+                )
+            else:
+                action_parts.append(
+                    "not seen yet: wait for first boot and re-check with "
+                    f"'provision.py status {batch_arg}'"
+                )
+
+        # Silent reporting station (Review 3 L3: follow server state/silent_since only).
+        if not summary.is_retired and is_silent:
+            since_label = silent_since or last_seen_at or "unknown"
+            action_parts.append(
+                f"station is silent (last seen {since_label}): check power, network, and "
+                f"microphone, then re-check with 'provision.py status {batch_arg}'"
+            )
+
+        # Seen but not recording (R2).
+        if not summary.is_retired and last_seen_at is not None and recording is False:
+            count_note = (
+                f"{rec_count}/{exp_count}"
+                if rec_count is not None and exp_count is not None
+                else "0"
+            )
+            action_parts.append(
+                f"seen but not recording ({count_note}): check microphone and recorder, then "
+                f"re-check with 'provision.py status {batch_arg}'"
+            )
+
+        # Unaccepted A/B slot (when reported by the station).
+        if not summary.is_retired and slot_accepted is False:
+            action_parts.append(
+                f"slot {slot} is not accepted: check first-boot acceptance or re-image with "
+                f"'provision.py replace {batch_arg} --station {st_arg}'"
+            )
+
+        # station.duplicate open alert (R2).
+        if duplicate_active and duplicate_alert is not None:
+            params = duplicate_alert.get("params")
+            serial_note = ""
+            if isinstance(params, Mapping):
+                cur_ser = _clean_server_str(params.get("board_serial"), redactor=redactor)
+                prev_ser = _clean_server_str(params.get("previous_board_serial"), redactor=redactor)
+                if cur_ser and prev_ser:
+                    serial_note = f" ({prev_ser} vs {cur_ser})"
+            action_parts.append(
+                f"station.duplicate alert open{serial_note}: power off the duplicate board and "
+                f"re-image it or run 'provision.py replace {batch_arg} --station {st_arg}'"
+            )
+
+    if action_parts:
+        joined_actions = "; ".join(action_parts)
+        if not in_batch:
+            action_line = (
+                f"removed from batch file (re-add {st_arg} to {batch_arg} before running "
+                f"station commands): {joined_actions}"
+            )
+        else:
+            action_line = joined_actions
+    else:
+        action_line = None
+    needs_attention = action_line is not None
+    return StationStatusRow(
+        name=sanitize_terminal_text(summary.name),
+        host=sanitize_terminal_text(summary.host),
+        station_id=summary.station_id,
+        in_batch=in_batch,
+        written=summary.written,
+        written_at=summary.written_at,
+        ledger_state=summary.ledger_state,
+        token_status=summary.token_status,
+        lifecycle=lifecycle,
+        last_seen_at=last_seen_at,
+        recording=recording,
+        recording_count=rec_count,
+        expected_count=exp_count,
+        version=version,
+        slot=slot,
+        slot_accepted=slot_accepted,
+        duplicate_alert_active=duplicate_active,
+        needs_attention=needs_attention,
+        action=action_line,
+        silent=is_silent,
+        silent_since=silent_since,
+    )
+
+
+def _has_unclaimed_started(
+    events: Sequence[ledger.LedgerEvent], claims: Mapping[str, Mapping[str, Any]]
+) -> bool:
+    """Return True if any station has a non-refused ``started`` tail without a live claim (L2)."""
+    by_name: dict[str, list[ledger.LedgerEvent]] = {}
+    for ev in events:
+        by_name.setdefault(ev.name, []).append(ev)
+    for name, st_events in by_name.items():
+        claim_rec = claims.get(name, {})
+        if ledger.is_live_claim_entry(claim_rec, exclude_self=False):
+            continue
+        completed_indices = [
+            i for i, ev in enumerate(st_events) if ev.event in _COMPLETED_EVENT_KINDS
+        ]
+        tail = st_events if not completed_indices else st_events[completed_indices[-1] + 1 :]
+        if any(
+            ev.event == "started" and not ledger.is_started_event_refused(ev, claim_rec)
+            for ev in tail
+        ):
+            return True
+    return False
+
+
+def inspect_batch_status(
+    batch_path: Path,
+    *,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    now: dt.datetime | None = None,
+    redactor: SecretRedactor | None = None,
+) -> BatchStatusReport:
+    """Read-only comparison of ``<batch>`` and its ledger against the fleet server (R1-R5)."""
+    active_redactor = redactor if redactor is not None else SecretRedactor()
+    now_dt = now.astimezone(dt.UTC) if now is not None else dt.datetime.now(dt.UTC)
+    checked_at = format_utc_rfc3339(now_dt)
+    assert checked_at is not None
+
+    spec, issues = batch.parse_and_validate_batch(batch_path, require_external_files=False)
+    if spec is None or issues:
+        formatted = "; ".join(active_redactor.redact(i.format_line(batch_path)) for i in issues)
+        raise LifecycleError(f"invalid batch file: {formatted}")
+
+    # R4 & Review 3 L2: read claims BEFORE the ledger, and re-read once if any station shows
+    # a non-refused `started` tail without a live claim (avoids false `interrupted_write` when
+    # a concurrent writer finishes or starts between the two lock-free reads).
+    lp = ledger.ledger_path_for_batch(batch_path)
+    claims = ledger.read_claims_readonly(lp)
+    events, tail_warning = ledger.read_ledger_lenient_tail(lp)
+    if _has_unclaimed_started(events, claims):
+        claims = ledger.read_claims_readonly(lp)
+        events, tail_warning = ledger.read_ledger_lenient_tail(lp)
+    for ev in events:
+        if ev.batch_id != spec.batch_id:
+            raise ledger.LedgerError(
+                f"ledger {lp.name} belongs to batch {ev.batch_id!r}, not {spec.batch_id!r}"
+            )
+
+    events_by_name: dict[str, list[ledger.LedgerEvent]] = {}
+    ledger_order: list[str] = []
+    for ev in events:
+        if ev.name not in events_by_name:
+            ledger_order.append(ev.name)
+            events_by_name[ev.name] = []
+        events_by_name[ev.name].append(ev)
+
+    # Query fleet server (strictly GET only; R3 handles unreachable or auth refusal cleanly).
+    server_queried = False
+    server_status = "unconfigured"
+    server_error: str | None = None
+    server_by_id: dict[str, dict[str, Any]] = {}
+    duplicate_by_id: dict[str, dict[str, Any]] = {}
+
+    try:
+        resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+    except fleet_client.FleetError as exc:
+        resolved_admin_url = None
+        server_status = "error"
+        server_error = sanitize_terminal_text(active_redactor.redact(str(exc)))
+
+    if resolved_admin_url is None:
+        if server_error is None:
+            server_error = (
+                "fleet administration URL is not configured "
+                "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+            )
+    else:
+        client = fleet_client.FleetAdminClient(
+            resolved_admin_url,
+            redactor=active_redactor,
+            transport=fleet_transport,
+        )
+        try:
+            station_docs = client.list_stations(lifecycles=ALL_LIFECYCLES)
+            alert_docs = client.list_active_alerts()
+            for sdoc in station_docs:
+                sid = sdoc.get("id")
+                if isinstance(sid, str):
+                    server_by_id[sid] = sdoc
+            for adoc in alert_docs:
+                if adoc.get("code") == "station.duplicate":
+                    sid = adoc.get("station_id")
+                    if isinstance(sid, str) and sid not in duplicate_by_id:
+                        duplicate_by_id[sid] = adoc
+            server_queried = True
+            server_status = "ok"
+        except fleet_client.FleetAuthError as exc:
+            server_queried = False
+            server_status = "auth_refused"
+            server_error = sanitize_terminal_text(active_redactor.redact(str(exc)))
+        except fleet_client.FleetUnavailableError as exc:
+            server_queried = False
+            server_status = "unreachable"
+            server_error = sanitize_terminal_text(active_redactor.redact(str(exc)))
+        except fleet_client.FleetError as exc:
+            server_queried = False
+            server_status = "error"
+            server_error = sanitize_terminal_text(active_redactor.redact(str(exc)))
+
+    # Batch stations in exact batch file order (R1).
+    batch_names: set[str] = set()
+    station_rows: list[StationStatusRow] = []
+    for st in spec.stations:
+        batch_names.add(st.name)
+        st_events = events_by_name.get(st.name, [])
+        summary = _summarize_ledger_station(st.name, st.host, st_events, claims.get(st.name, {}))
+        sdoc = server_by_id.get(summary.station_id) if summary.station_id is not None else None
+        dup = duplicate_by_id.get(summary.station_id) if summary.station_id is not None else None
+        station_rows.append(
+            _build_station_status_row(
+                summary=summary,
+                in_batch=True,
+                min_expected_mics=st.microphones_expected,
+                batch_path=batch_path,
+                server_queried=server_queried,
+                server_doc=sdoc,
+                duplicate_alert=dup,
+                now_dt=now_dt,
+                redactor=active_redactor,
+            )
+        )
+
+    # Extra stations known to ledger but no longer listed in batch file (R1).
+    extra_rows: list[StationStatusRow] = []
+    for name in ledger_order:
+        if name in batch_names:
+            continue
+        st_events = events_by_name[name]
+        summary = _summarize_ledger_station(
+            name, st_events[-1].host, st_events, claims.get(name, {})
+        )
+        sdoc = server_by_id.get(summary.station_id) if summary.station_id is not None else None
+        dup = duplicate_by_id.get(summary.station_id) if summary.station_id is not None else None
+        extra_rows.append(
+            _build_station_status_row(
+                summary=summary,
+                in_batch=False,
+                min_expected_mics=0,
+                batch_path=batch_path,
+                server_queried=server_queried,
+                server_doc=sdoc,
+                duplicate_alert=dup,
+                now_dt=now_dt,
+                redactor=active_redactor,
+            )
+        )
+
+    if not server_queried:
+        exit_code = EXIT_SERVER_UNAVAILABLE
+    elif (
+        tail_warning is not None
+        or any(r.needs_attention for r in station_rows)
+        or any(r.needs_attention for r in extra_rows)
+    ):
+        exit_code = EXIT_ATTENTION
+    else:
+        exit_code = EXIT_OK
+
+    return BatchStatusReport(
+        batch_id=spec.batch_id,
+        batch_path=batch_path,
+        checked_at=checked_at,
+        server_queried=server_queried,
+        server_status=server_status,
+        server_error=server_error,
+        ledger_tail_warning=tail_warning,
+        stations=tuple(station_rows),
+        extra_ledger_stations=tuple(extra_rows),
+        exit_code=exit_code,
+    )
+
+
+def _format_table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+    lines = ["  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))]
+    lines.append("  ".join("-" * widths[i] for i in range(len(headers))))
+    for row in rows:
+        lines.append("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    return lines
+
+
+def _format_status_cells(row: StationStatusRow, *, server_queried: bool) -> tuple[str, ...]:
+    if row.written and row.written_at:
+        written_cell = row.written_at
+    elif row.ledger_state == "in_progress":
+        written_cell = "in progress"
+    elif row.ledger_state == "interrupted_write":
+        written_cell = "interrupted"
+    else:
+        written_cell = "not written"
+
+    token_map = {
+        "on_medium": "on medium",
+        "pending": "pending",
+        "revoked": "revoked",
+        "none": "-",
+    }
+    token_cell = token_map.get(row.token_status, row.token_status)
+
+    if not server_queried:
+        lifecycle_cell = "unavailable"
+        last_seen_cell = "unavailable"
+        records_cell = "unavailable"
+        version_cell = "unavailable"
+        slot_cell = "unavailable"
+    else:
+        lifecycle_cell = row.lifecycle or "-"
+        last_seen_cell = row.last_seen_at if row.last_seen_at is not None else "never"
+        if row.silent:
+            records_cell = "unknown"
+        elif row.recording is True:
+            if row.recording_count is not None and row.expected_count is not None:
+                records_cell = f"yes ({row.recording_count}/{row.expected_count})"
+            else:
+                records_cell = "yes"
+        elif row.recording is False:
+            if row.recording_count is not None and row.expected_count is not None:
+                records_cell = f"no ({row.recording_count}/{row.expected_count})"
+            else:
+                records_cell = "no"
+        else:
+            records_cell = "-"
+        version_cell = row.version or "-"
+        if row.slot is not None and row.slot_accepted is not None:
+            acc = "accepted" if row.slot_accepted else "unaccepted"
+            slot_cell = f"{row.slot} ({acc})"
+        else:
+            slot_cell = "-"
+
+    return (
+        row.name,
+        written_cell,
+        token_cell,
+        lifecycle_cell,
+        last_seen_cell,
+        records_cell,
+        version_cell,
+        slot_cell,
+    )
+
+
+def format_status_report(report: BatchStatusReport) -> str:
+    """Render a human-readable table and single-line action list (R1, R2, R3)."""
+    lines: list[str] = [f"Batch {report.batch_id} (checked {report.checked_at})"]
+    if not report.server_queried:
+        lines.append(
+            f"Fleet server unavailable ({report.server_status}): {report.server_error or 'error'}"
+        )
+    if report.ledger_tail_warning is not None:
+        lines.append(f"Warning: {report.ledger_tail_warning}")
+
+    headers = (
+        "STATION",
+        "WRITTEN",
+        "TOKEN",
+        "LIFECYCLE",
+        "LAST SEEN",
+        "RECORDS",
+        "VERSION",
+        "SLOT",
+    )
+    rows = [_format_status_cells(r, server_queried=report.server_queried) for r in report.stations]
+    lines.extend(_format_table(headers, rows))
+
+    if report.extra_ledger_stations:
+        lines.append("")
+        lines.append("Stations in ledger no longer in batch:")
+        extra_cells = [
+            _format_status_cells(r, server_queried=report.server_queried)
+            for r in report.extra_ledger_stations
+        ]
+        lines.extend(_format_table(headers, extra_cells))
+
+    actions = [r for r in (*report.stations, *report.extra_ledger_stations) if r.action is not None]
+    if actions:
+        lines.append("")
+        lines.append("Action needed:")
+        for row in actions:
+            assert row.action is not None
+            lines.append(f"  {row.name}: {row.action}")
+
+    return "\n".join(lines)
+
+
+DeliverOutcomeStatus = Literal[
+    "delivered",
+    "healed_ledger",
+    "already_delivered",
+    "stayed_behind",
+    "recently_reported",
+    "failed",
+]
+
+#: Exact operator guidance when the server refuses delivery within 5 minutes of a report (R8).
+RECENTLY_REPORTED_MESSAGE: str = "still switched on: switch it off, wait five minutes"
+
+
+@dataclass(frozen=True)
+class DeliverStationOutcome:
+    """Per-station result of ``provision.py deliver`` (R6-R9)."""
+
+    name: str
+    station_id: str | None
+    status: DeliverOutcomeStatus
+    reason: str | None
+    server_lifecycle: str | None
+    ledger_appended: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys."""
+        return {
+            "name": self.name,
+            "station_id": self.station_id,
+            "status": self.status,
+            "reason": self.reason,
+            "server_lifecycle": self.server_lifecycle,
+            "ledger_appended": self.ledger_appended,
+        }
+
+
+@dataclass(frozen=True)
+class BatchDeliverResult:
+    """Aggregate result of ``provision.py deliver`` (R6-R9)."""
+
+    batch_id: str
+    delivered_at: str
+    outcomes: tuple[DeliverStationOutcome, ...]
+    exit_code: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys with UTC RFC 3339 timestamp."""
+        return {
+            "ok": self.exit_code == EXIT_OK,
+            "exit_code": self.exit_code,
+            "batch_id": self.batch_id,
+            "delivered_at": self.delivered_at,
+            "outcomes": [o.to_dict() for o in self.outcomes],
+        }
+
+
+def _classify_station_for_deliver(
+    *,
+    st_spec: batch.StationSpec,
+    summary: _LedgerStationSummary,
+    server_doc: Mapping[str, Any] | None,
+    single_station_mode: bool,
+    unseen: bool,
+    redactor: SecretRedactor,
+) -> tuple[str, str | None, str | None]:
+    """Return ``(plan_kind, reason, server_lifecycle)`` for one station in ``deliver``.
+
+    ``plan_kind`` is one of ``"deliver"``, ``"heal"``, ``"already"``, ``"stay"``, or
+    raises :class:`LifecycleError` for an explicitly named retired station (R11).
+    """
+    server_lifecycle = (
+        _clean_server_str(server_doc.get("lifecycle"), redactor=redactor)
+        if server_doc is not None
+        else None
+    )
+
+    if summary.is_retired or server_lifecycle == "retired":
+        if single_station_mode:
+            raise LifecycleError(f"station {st_spec.name!r} is retired and cannot be delivered")
+        return "stay", "retired", server_lifecycle
+
+    if summary.has_unfinished_write:
+        return "stay", "unfinished write in ledger (run 'provision.py write')", server_lifecycle
+    if not summary.written or summary.station_id is None:
+        return "stay", "not written yet (run 'provision.py write')", server_lifecycle
+    if summary.has_unfinished_replace:
+        return (
+            "stay",
+            "unfinished replacement in ledger (run 'provision.py replace')",
+            server_lifecycle,
+        )
+    if summary.token_status == "pending":
+        return "stay", "token is pending (run 'provision.py enrol')", server_lifecycle
+    if summary.has_open_revocation:
+        return (
+            "stay",
+            "token revocation still open (run 'provision.py enrol')",
+            server_lifecycle,
+        )
+
+    if server_doc is None:
+        return "stay", "not registered on the fleet server (run 'provision.py replace')", None
+
+    if server_lifecycle in {"delivered", "reporting"}:
+        if summary.has_delivered_event:
+            return "already", f"already {server_lifecycle}", server_lifecycle
+        return "heal", f"already {server_lifecycle} on server; healing ledger", server_lifecycle
+
+    if server_lifecycle != "prepared":
+        return "stay", f"unexpected server lifecycle {server_lifecycle!r}", server_lifecycle
+
+    last_report_raw = server_doc.get("last_report_at")
+    last_report_at = last_report_raw if isinstance(last_report_raw, str) else None
+    if not _is_seen_since_written(written_at=summary.written_at, last_seen_at=last_report_at):
+        if single_station_mode and unseen:
+            return "deliver", "never seen (--unseen override)", server_lifecycle
+        if last_report_at is None:
+            return "stay", "never seen by the fleet server", server_lifecycle
+        return (
+            "stay",
+            "replacement medium never seen by the fleet server since replaced",
+            server_lifecycle,
+        )
+
+    recording, rec_count, exp_count = _extract_recording_info(
+        server_doc, min_expected=st_spec.microphones_expected
+    )
+    if recording is not True:
+        count_note = (
+            f" ({rec_count}/{exp_count})" if rec_count is not None and exp_count is not None else ""
+        )
+        unseen_note = (
+            " (--unseen only applies to stations that have never reported)"
+            if single_station_mode and unseen
+            else ""
+        )
+        return (
+            "stay",
+            f"did not record in its last report{count_note}{unseen_note}: "
+            "attach the microphone and wait for the next report",
+            server_lifecycle,
+        )
+
+    return "deliver", None, server_lifecycle
+
+
+def _build_deliver_confirmation_prompt(
+    *,
+    batch_id: str,
+    to_deliver: Sequence[tuple[batch.StationSpec, _LedgerStationSummary, str | None]],
+    to_heal: Sequence[tuple[batch.StationSpec, _LedgerStationSummary, str | None]],
+    already: Sequence[tuple[batch.StationSpec, str | None]],
+    staying: Sequence[tuple[batch.StationSpec, str]],
+    unseen_override_name: str | None,
+) -> str:
+    lines: list[str] = [f"Delivery plan for batch {batch_id}:"]
+    if to_deliver:
+        lines.append("  Will deliver (prepared -> delivered):")
+        for st, summary, note in to_deliver:
+            extra = f" [{note}]" if note else ""
+            lines.append(f"    + {st.name} ({summary.station_id}){extra}")
+    if to_heal:
+        lines.append("  Will heal ledger (already delivered/reporting on server):")
+        for st, summary, note in to_heal:
+            extra = f" [{note}]" if note else ""
+            lines.append(f"    ~ {st.name} ({summary.station_id}){extra}")
+    if already:
+        lines.append("  Already delivered:")
+        for st, note in already:
+            lines.append(f"    = {st.name} ({note or 'delivered'})")
+    if staying:
+        lines.append("  Staying behind:")
+        for st, reason in staying:
+            lines.append(f"    - {st.name}: {reason}")
+    if unseen_override_name is not None:
+        lines.append("")
+        lines.append(
+            f"Warning: {unseen_override_name!r} has never been seen by the fleet server; "
+            "its first alarm comes only after its first report from the field."
+        )
+    lines.append("")
+    lines.append("Proceed? [y/N]: ")
+    return "\n".join(lines)
+
+
+def deliver_batch(
+    batch_path: Path,
+    *,
+    station_name: str | None = None,
+    unseen: bool = False,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    confirm_fn: ConfirmFn | None = None,
+    progress_fn: ProgressFn | None = None,
+    now: dt.datetime | None = None,
+    redactor: SecretRedactor | None = None,
+    _after_server_patch_hook: Callable[[str], None] | None = None,
+) -> BatchDeliverResult:
+    """Mark eligible ``prepared`` stations as ``delivered`` on server then ledger (R6-R9, R14)."""
+    active_redactor = redactor if redactor is not None else SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else _prompt_stderr
+    now_dt = now.astimezone(dt.UTC) if now is not None else dt.datetime.now(dt.UTC)
+    delivered_at = format_utc_rfc3339(now_dt)
+    assert delivered_at is not None
+
+    if unseen and station_name is None:
+        raise LifecycleError("--unseen requires --station <name>")
+
+    spec, issues = batch.parse_and_validate_batch(batch_path, require_external_files=False)
+    if spec is None or issues:
+        formatted = "; ".join(active_redactor.redact(i.format_line(batch_path)) for i in issues)
+        raise LifecycleError(f"invalid batch file: {formatted}")
+
+    resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+    if resolved_admin_url is None:
+        raise fleet_client.FleetError(
+            "fleet administration listener URL is required for deliver "
+            "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+        )
+
+    if station_name is not None:
+        selected = [st for st in spec.stations if st.name == station_name]
+        if not selected:
+            raise LifecycleError(
+                f"station {station_name!r} is not listed in batch {spec.batch_id!r}"
+            )
+    else:
+        selected = list(spec.stations)
+
+    lp = ledger.ledger_path_for_batch(batch_path)
+    events = ledger.read_ledger(lp)
+    for ev in events:
+        if ev.batch_id != spec.batch_id:
+            raise ledger.LedgerError(
+                f"ledger {lp.name} belongs to batch {ev.batch_id!r}, not {spec.batch_id!r}"
+            )
+    claims_snapshot = ledger.read_claims_readonly(lp)
+    events_by_name: dict[str, list[ledger.LedgerEvent]] = {}
+    for ev in events:
+        events_by_name.setdefault(ev.name, []).append(ev)
+
+    client = fleet_client.FleetAdminClient(
+        resolved_admin_url,
+        redactor=active_redactor,
+        transport=fleet_transport,
+    )
+    station_docs = client.list_stations(lifecycles=ALL_LIFECYCLES)
+    server_by_id: dict[str, dict[str, Any]] = {}
+    for sdoc in station_docs:
+        sid = sdoc.get("id")
+        if isinstance(sid, str):
+            server_by_id[sid] = sdoc
+
+    single_mode = station_name is not None
+    to_deliver: list[tuple[batch.StationSpec, _LedgerStationSummary, str | None]] = []
+    to_heal: list[tuple[batch.StationSpec, _LedgerStationSummary, str | None]] = []
+    already: list[tuple[batch.StationSpec, str | None]] = []
+    staying: list[tuple[batch.StationSpec, str]] = []
+    in_progress_names: list[str] = []
+    summaries_by_name: dict[str, _LedgerStationSummary] = {}
+    lifecycles_by_name: dict[str, str | None] = {}
+    unseen_override_name: str | None = None
+
+    for st in selected:
+        summary = _summarize_ledger_station(
+            st.name,
+            st.host,
+            events_by_name.get(st.name, []),
+            claims_snapshot.get(st.name, {}),
+            exclude_self_claim=True,
+        )
+        summaries_by_name[st.name] = summary
+        sdoc = server_by_id.get(summary.station_id) if summary.station_id is not None else None
+        if summary.in_progress:
+            in_progress_names.append(st.name)
+            srv_lc = (
+                _clean_server_str(sdoc.get("lifecycle"), redactor=active_redactor)
+                if sdoc is not None
+                else None
+            )
+            lifecycles_by_name[st.name] = srv_lc
+            pid_note = (
+                f" (PID {summary.in_progress_pid})" if summary.in_progress_pid is not None else ""
+            )
+            staying.append((st, f"operation in progress in another process{pid_note}"))
+            continue
+        kind, reason, srv_lc = _classify_station_for_deliver(
+            st_spec=st,
+            summary=summary,
+            server_doc=sdoc,
+            single_station_mode=single_mode,
+            unseen=unseen,
+            redactor=active_redactor,
+        )
+        lifecycles_by_name[st.name] = srv_lc
+        if kind == "deliver":
+            last_rep = (
+                sdoc.get("last_report_at")
+                if sdoc is not None and isinstance(sdoc.get("last_report_at"), str)
+                else None
+            )
+            if (
+                single_mode
+                and unseen
+                and not _is_seen_since_written(written_at=summary.written_at, last_seen_at=last_rep)
+            ):
+                unseen_override_name = st.name
+            to_deliver.append((st, summary, reason))
+        elif kind == "heal":
+            to_heal.append((st, summary, reason))
+        elif kind == "already":
+            already.append((st, srv_lc))
+        else:
+            staying.append((st, reason or "not eligible"))
+
+    # R14, M4 & Review 2 F3:
+    # - In --station mode (or when every station in the batch is claimed by another live process),
+    #   refuse with LedgerError so concurrent work on the target station is never silently skipped.
+    # - In a multi-station batch where some stations are free and another is in progress, leave the
+    #   in-progress station behind in the plan (exit 3) and deliver the free ones.
+    # - Claim ONLY stations that will actually be modified (preserving pre-started station_id).
+    if in_progress_names and (single_mode or len(in_progress_names) == len(selected)):
+        ledger.assert_no_live_claims(lp, batch_id=spec.batch_id, station_names=in_progress_names)
+    claim_targets = [st.name for st, _, _ in to_deliver] + [st.name for st, _, _ in to_heal]
+    if single_mode and station_name is not None and station_name not in claim_targets:
+        ledger.assert_no_live_claims(lp, batch_id=spec.batch_id, station_names=(station_name,))
+    claim_sids = {name: summaries_by_name[name].station_id for name in claim_targets}
+    claimed = ledger.reserve_stations_for_deliver(
+        lp,
+        batch_id=spec.batch_id,
+        station_names=claim_targets,
+        station_ids=claim_sids,
+    )
+
+    try:
+        # M2: re-read the ledger WHILE HOLDING THE CLAIMS and re-classify every claimed
+        # station so a concurrent `replace` or `retire` finishing during `list_stations` can
+        # never leave `deliver` acting on a stale medium/token or appending after `retired`.
+        if claimed:
+            fresh_events = ledger.read_ledger(lp)
+            fresh_claims = ledger.read_claims_readonly(lp)
+            fresh_by_name: dict[str, list[ledger.LedgerEvent]] = {}
+            for ev in fresh_events:
+                fresh_by_name.setdefault(ev.name, []).append(ev)
+
+            claimed_set = set(claimed)
+            verified_to_deliver: list[
+                tuple[batch.StationSpec, _LedgerStationSummary, str | None]
+            ] = []
+            verified_to_heal: list[tuple[batch.StationSpec, _LedgerStationSummary, str | None]] = []
+            unseen_override_name = None
+
+            for st in selected:
+                if st.name not in claimed_set:
+                    continue
+                prior_summary = summaries_by_name[st.name]
+                fresh_summary = _summarize_ledger_station(
+                    st.name,
+                    st.host,
+                    fresh_by_name.get(st.name, []),
+                    fresh_claims.get(st.name, {}),
+                    exclude_self_claim=True,
+                )
+                ledger_changed = fresh_summary != prior_summary
+                summaries_by_name[st.name] = fresh_summary
+                if ledger_changed and fresh_summary.station_id is not None:
+                    sdoc = client.get_station(fresh_summary.station_id)
+                else:
+                    sdoc = (
+                        server_by_id.get(fresh_summary.station_id)
+                        if fresh_summary.station_id is not None
+                        else None
+                    )
+                kind, reason, srv_lc = _classify_station_for_deliver(
+                    st_spec=st,
+                    summary=fresh_summary,
+                    server_doc=sdoc,
+                    single_station_mode=single_mode,
+                    unseen=unseen,
+                    redactor=active_redactor,
+                )
+                lifecycles_by_name[st.name] = srv_lc
+                if kind == "deliver":
+                    last_rep = (
+                        sdoc.get("last_report_at")
+                        if sdoc is not None and isinstance(sdoc.get("last_report_at"), str)
+                        else None
+                    )
+                    if (
+                        single_mode
+                        and unseen
+                        and not _is_seen_since_written(
+                            written_at=fresh_summary.written_at, last_seen_at=last_rep
+                        )
+                    ):
+                        unseen_override_name = st.name
+                    verified_to_deliver.append((st, fresh_summary, reason))
+                elif kind == "heal":
+                    verified_to_heal.append((st, fresh_summary, reason))
+                elif kind == "already":
+                    already.append((st, srv_lc))
+                else:
+                    staying.append((st, reason or "not eligible"))
+
+            to_deliver = verified_to_deliver
+            to_heal = verified_to_heal
+
+        outcomes_by_name: dict[str, DeliverStationOutcome] = {}
+        for st, srv_lc in already:
+            outcomes_by_name[st.name] = DeliverStationOutcome(
+                name=st.name,
+                station_id=summaries_by_name[st.name].station_id,
+                status="already_delivered",
+                reason=f"already {srv_lc or 'delivered'}",
+                server_lifecycle=srv_lc,
+                ledger_appended=False,
+            )
+        for st, reason in staying:
+            outcomes_by_name[st.name] = DeliverStationOutcome(
+                name=st.name,
+                station_id=summaries_by_name[st.name].station_id,
+                status="stayed_behind",
+                reason=reason,
+                server_lifecycle=lifecycles_by_name.get(st.name),
+                ledger_appended=False,
+            )
+
+        if to_deliver or to_heal:
+            if unseen_override_name is not None:
+                emit(
+                    f"Warning: {unseen_override_name!r} has never been seen by the fleet server; "
+                    "its first alarm comes only after its first report from the field."
+                )
+            prompt = _build_deliver_confirmation_prompt(
+                batch_id=spec.batch_id,
+                to_deliver=to_deliver,
+                to_heal=to_heal,
+                already=already,
+                staying=staying,
+                unseen_override_name=unseen_override_name,
+            )
+            answer = ask(prompt).strip().lower()
+            if answer not in {"y", "yes"}:
+                raise LifecycleError("delivery cancelled by operator")
+
+            for st, summary, _note in to_deliver:
+                assert summary.station_id is not None
+                anchor = summary.latest_completed
+                server_lc_after: str | None = None
+                try:
+                    updated = client.update_station_lifecycle(
+                        summary.station_id, lifecycle="delivered"
+                    )
+                    server_lc_after = _clean_server_str(
+                        updated.get("lifecycle"), redactor=active_redactor
+                    )
+                except fleet_client.FleetConflictError as exc:
+                    if exc.code == "station_recently_reported":
+                        emit(f"{st.name}: {RECENTLY_REPORTED_MESSAGE}")
+                        outcomes_by_name[st.name] = DeliverStationOutcome(
+                            name=st.name,
+                            station_id=summary.station_id,
+                            status="recently_reported",
+                            reason=RECENTLY_REPORTED_MESSAGE,
+                            server_lifecycle="prepared",
+                            ledger_appended=False,
+                        )
+                        continue
+                    if exc.code == "invalid_transition":
+                        # Check whether another actor delivered it concurrently.
+                        try:
+                            latest_doc = client.get_station(summary.station_id)
+                        except fleet_client.FleetError as lookup_exc:
+                            reason_text = sanitize_terminal_text(
+                                active_redactor.redact(str(lookup_exc))
+                            )
+                            emit(f"{st.name}: {reason_text}")
+                            outcomes_by_name[st.name] = DeliverStationOutcome(
+                                name=st.name,
+                                station_id=summary.station_id,
+                                status="failed",
+                                reason=reason_text,
+                                server_lifecycle=lifecycles_by_name.get(st.name),
+                                ledger_appended=False,
+                            )
+                            continue
+                        latest_lc = (
+                            _clean_server_str(latest_doc.get("lifecycle"), redactor=active_redactor)
+                            if latest_doc is not None
+                            else None
+                        )
+                        if latest_lc in {"delivered", "reporting"}:
+                            _ev, appended = ledger.record_delivered(
+                                lp,
+                                batch_id=spec.batch_id,
+                                station_id=summary.station_id,
+                                name=st.name,
+                                host=summary.host,
+                                bundle_release=anchor.bundle_release if anchor else None,
+                                bundle_sha256=anchor.bundle_sha256 if anchor else None,
+                                medium=anchor.medium if anchor else None,
+                                token_id=anchor.token_id if anchor else None,
+                                token_prefix=anchor.token_prefix if anchor else None,
+                                token_status=anchor.token_status if anchor else "minted",
+                                ssh_host_key_fingerprints=(
+                                    anchor.ssh_host_key_fingerprints if anchor else None
+                                ),
+                                timestamp=delivered_at,
+                                redactor=active_redactor,
+                            )
+                            outcomes_by_name[st.name] = DeliverStationOutcome(
+                                name=st.name,
+                                station_id=summary.station_id,
+                                status="healed_ledger" if appended else "already_delivered",
+                                reason=f"already {latest_lc} on server",
+                                server_lifecycle=latest_lc,
+                                ledger_appended=appended,
+                            )
+                            continue
+                    reason_text = sanitize_terminal_text(active_redactor.redact(str(exc)))
+                    emit(f"{st.name}: {reason_text}")
+                    outcomes_by_name[st.name] = DeliverStationOutcome(
+                        name=st.name,
+                        station_id=summary.station_id,
+                        status="failed",
+                        reason=reason_text,
+                        server_lifecycle=lifecycles_by_name.get(st.name),
+                        ledger_appended=False,
+                    )
+                    continue
+                except fleet_client.FleetError as exc:
+                    reason_text = sanitize_terminal_text(active_redactor.redact(str(exc)))
+                    emit(f"{st.name}: {reason_text}")
+                    outcomes_by_name[st.name] = DeliverStationOutcome(
+                        name=st.name,
+                        station_id=summary.station_id,
+                        status="failed",
+                        reason=reason_text,
+                        server_lifecycle=lifecycles_by_name.get(st.name),
+                        ledger_appended=False,
+                    )
+                    continue
+
+                if _after_server_patch_hook is not None:
+                    _after_server_patch_hook(st.name)
+
+                _ev, appended = ledger.record_delivered(
+                    lp,
+                    batch_id=spec.batch_id,
+                    station_id=summary.station_id,
+                    name=st.name,
+                    host=summary.host,
+                    bundle_release=anchor.bundle_release if anchor else None,
+                    bundle_sha256=anchor.bundle_sha256 if anchor else None,
+                    medium=anchor.medium if anchor else None,
+                    token_id=anchor.token_id if anchor else None,
+                    token_prefix=anchor.token_prefix if anchor else None,
+                    token_status=anchor.token_status if anchor else "minted",
+                    ssh_host_key_fingerprints=(
+                        anchor.ssh_host_key_fingerprints if anchor else None
+                    ),
+                    timestamp=delivered_at,
+                    redactor=active_redactor,
+                )
+                outcomes_by_name[st.name] = DeliverStationOutcome(
+                    name=st.name,
+                    station_id=summary.station_id,
+                    status="delivered",
+                    reason=None,
+                    server_lifecycle=server_lc_after or "delivered",
+                    ledger_appended=appended,
+                )
+
+            for st, summary, _note in to_heal:
+                assert summary.station_id is not None
+                anchor = summary.latest_completed
+                _ev, appended = ledger.record_delivered(
+                    lp,
+                    batch_id=spec.batch_id,
+                    station_id=summary.station_id,
+                    name=st.name,
+                    host=summary.host,
+                    bundle_release=anchor.bundle_release if anchor else None,
+                    bundle_sha256=anchor.bundle_sha256 if anchor else None,
+                    medium=anchor.medium if anchor else None,
+                    token_id=anchor.token_id if anchor else None,
+                    token_prefix=anchor.token_prefix if anchor else None,
+                    token_status=anchor.token_status if anchor else "minted",
+                    ssh_host_key_fingerprints=(
+                        anchor.ssh_host_key_fingerprints if anchor else None
+                    ),
+                    timestamp=delivered_at,
+                    redactor=active_redactor,
+                )
+                srv_lc = lifecycles_by_name.get(st.name)
+                outcomes_by_name[st.name] = DeliverStationOutcome(
+                    name=st.name,
+                    station_id=summary.station_id,
+                    status="healed_ledger" if appended else "already_delivered",
+                    reason=f"healed ledger (server already {srv_lc or 'delivered'})",
+                    server_lifecycle=srv_lc,
+                    ledger_appended=appended,
+                )
+
+        ordered_outcomes = tuple(outcomes_by_name[st.name] for st in selected)
+        has_non_retired_stay = any(
+            o.status == "stayed_behind" and o.reason != "retired" for o in ordered_outcomes
+        )
+        has_recent = any(o.status == "recently_reported" for o in ordered_outcomes)
+        has_failed = any(o.status == "failed" for o in ordered_outcomes)
+        any_succeeded = any(
+            o.status in {"delivered", "healed_ledger", "already_delivered"}
+            for o in ordered_outcomes
+        )
+
+        if has_failed and not any_succeeded and not has_recent and not has_non_retired_stay:
+            exit_code = EXIT_ERROR
+        elif has_recent or has_non_retired_stay or has_failed:
+            exit_code = EXIT_ATTENTION
+        else:
+            exit_code = EXIT_OK
+
+        return BatchDeliverResult(
+            batch_id=spec.batch_id,
+            delivered_at=delivered_at,
+            outcomes=ordered_outcomes,
+            exit_code=exit_code,
+        )
+    finally:
+        ledger.release_stations_reservations(lp, claimed)
+
+
+def format_deliver_result(result: BatchDeliverResult) -> str:
+    """Render a human-readable summary of ``provision.py deliver`` (R6-R9)."""
+    lines: list[str] = [f"Delivery summary for batch {result.batch_id} ({result.delivered_at}):"]
+    for o in result.outcomes:
+        detail = f": {o.reason}" if o.reason else ""
+        lines.append(f"  {o.name} [{o.status}]{detail}")
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class RetireStationResult:
+    """Result of ``provision.py retire <batch> --station <name>`` (R10-R13)."""
+
+    batch_id: str
+    station_id: str
+    name: str
+    host: str
+    retired_at: str
+    server_existed: bool
+    server_retired: bool
+    ledger_appended: bool
+    already_retired: bool
+    previous_lifecycle: str | None
+    last_seen_at: str | None
+    server_queried: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys with UTC RFC 3339 timestamps."""
+        return {
+            "ok": True,
+            "batch_id": self.batch_id,
+            "station_id": self.station_id,
+            "name": self.name,
+            "host": self.host,
+            "retired_at": self.retired_at,
+            "server_queried": self.server_queried,
+            "server_existed": self.server_existed,
+            "server_retired": self.server_retired,
+            "ledger_appended": self.ledger_appended,
+            "already_retired": self.already_retired,
+            "previous_lifecycle": self.previous_lifecycle,
+            "last_seen_at": self.last_seen_at,
+        }
+
+
+def _build_retire_confirmation_prompt(
+    *,
+    name: str,
+    station_id: str,
+    lifecycle_label: str,
+    last_seen_label: str,
+) -> str:
+    return "\n".join(
+        [
+            "Retire station (FINAL — cannot be undone):",
+            f"  Name:       {name}",
+            f"  Identifier: {station_id}",
+            f"  Lifecycle:  {lifecycle_label}",
+            f"  Last seen:  {last_seen_label}",
+            "",
+            "This revokes all fleet tokens for the station permanently.",
+            "What retire does NOT do:",
+            "  - The medium keeps its Wi-Fi key and recordings (wipe or destroy it separately).",
+            "  - The station name stays taken until the station is deleted at the server.",
+            "",
+            f"Type the station name '{name}' to retire it: ",
+        ]
+    )
+
+
+def retire_station(
+    batch_path: Path,
+    *,
+    station_name: str,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    confirm_fn: ConfirmFn | None = None,
+    progress_fn: ProgressFn | None = None,
+    now: dt.datetime | None = None,
+    redactor: SecretRedactor | None = None,
+    _after_server_patch_hook: Callable[[str], None] | None = None,
+) -> RetireStationResult:
+    """Permanently retire one station on the fleet server first, then in the ledger (R10-R14)."""
+    active_redactor = redactor if redactor is not None else SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else _prompt_stderr
+    now_dt = now.astimezone(dt.UTC) if now is not None else dt.datetime.now(dt.UTC)
+    retired_at = format_utc_rfc3339(now_dt)
+    assert retired_at is not None
+
+    spec, issues = batch.parse_and_validate_batch(batch_path, require_external_files=False)
+    if spec is None or issues:
+        formatted = "; ".join(active_redactor.redact(i.format_line(batch_path)) for i in issues)
+        raise LifecycleError(f"invalid batch file: {formatted}")
+
+    resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+    if resolved_admin_url is None and spec.fleet_url is not None:
+        raise fleet_client.FleetError(
+            "fleet administration listener URL is required for retire "
+            "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+        )
+
+    lp = ledger.ledger_path_for_batch(batch_path)
+    candidates = [(st.name, st.host) for st in spec.stations]
+    reservation = ledger.reserve_station_for_retire(
+        lp,
+        batch_id=spec.batch_id,
+        candidates=candidates,
+        station_name=station_name,
+    )
+    retired_recorded = False
+    try:
+        # L5: refuse retiring ledger-only when the ledger records a minted or possible server token.
+        if resolved_admin_url is None and (
+            reservation.prior_token_ids
+            or reservation.last_token_status == "minted"
+            or reservation.prior_token_may_exist_on_server
+        ):
+            raise fleet_client.FleetError(
+                "fleet administration listener URL is required for retire because the ledger "
+                "records a fleet token for this station "
+                "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+            )
+
+        client: fleet_client.FleetAdminClient | None = None
+        server_doc: dict[str, Any] | None = None
+        server_queried = resolved_admin_url is not None
+        if resolved_admin_url is not None:
+            client = fleet_client.FleetAdminClient(
+                resolved_admin_url,
+                redactor=active_redactor,
+                transport=fleet_transport,
+            )
+            # R12: an unreachable server or auth refusal raises here and writes nothing.
+            server_doc = client.get_station(reservation.station_id)
+            if server_doc is None:
+                # Review 2 F1: confirm we reached the administration stations API before trusting
+                # HTTP 404 (the public listener answers 404 to every /stations path).
+                client.verify_admin_stations_api()
+
+        server_existed = server_doc is not None
+        server_lifecycle = (
+            _clean_server_str(server_doc.get("lifecycle"), redactor=active_redactor)
+            if server_doc is not None
+            else None
+        )
+        last_seen_at = (
+            format_utc_rfc3339(
+                server_doc.get("last_report_at")
+                if isinstance(server_doc.get("last_report_at"), str)
+                else None
+            )
+            if server_doc is not None
+            else None
+        )
+
+        # Already retired on both server (or absent) and ledger -> idempotent no-op.
+        ledger_already_retired = reservation.last_completed_event == "retired"
+        if ledger_already_retired and (not server_existed or server_lifecycle == "retired"):
+            return RetireStationResult(
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=reservation.name,
+                host=reservation.host,
+                retired_at=retired_at,
+                server_existed=server_existed,
+                server_retired=server_existed,
+                ledger_appended=False,
+                already_retired=True,
+                previous_lifecycle=server_lifecycle,
+                last_seen_at=last_seen_at,
+                server_queried=server_queried,
+            )
+
+        if not server_queried:
+            lifecycle_label = "no fleet server configured (not asked)"
+        elif not server_existed:
+            lifecycle_label = "not registered on server"
+        elif server_lifecycle == "retired":
+            lifecycle_label = "retired (on server; ledger update pending)"
+        else:
+            lifecycle_label = server_lifecycle or "unknown"
+        last_seen_label = last_seen_at if last_seen_at is not None else "never"
+
+        prompt = _build_retire_confirmation_prompt(
+            name=sanitize_terminal_text(reservation.name),
+            station_id=reservation.station_id,
+            lifecycle_label=lifecycle_label,
+            last_seen_label=last_seen_label,
+        )
+        answer = ask(prompt).rstrip("\r\n")
+        if answer != reservation.name:
+            raise LifecycleError(
+                f"station name mismatch; {reservation.name!r} was not retired (nothing changed)"
+            )
+
+        # R11: server first, then ledger.
+        server_retired = False
+        if server_existed:
+            if server_lifecycle == "retired":
+                server_retired = True
+            else:
+                assert client is not None
+                try:
+                    client.update_station_lifecycle(reservation.station_id, lifecycle="retired")
+                    server_retired = True
+                except fleet_client.FleetConflictError as exc:
+                    if exc.code == "station_retired":
+                        server_retired = True
+                    else:
+                        raise
+                except fleet_client.FleetNotFoundError:
+                    server_existed = False
+                    server_retired = False
+
+        if _after_server_patch_hook is not None:
+            _after_server_patch_hook(reservation.name)
+
+        _ev, appended = ledger.record_retired(
+            lp,
+            batch_id=spec.batch_id,
+            station_id=reservation.station_id,
+            name=reservation.name,
+            host=reservation.host,
+            bundle_release=reservation.prior_bundle_release,
+            bundle_sha256=reservation.prior_bundle_sha256,
+            medium=reservation.previous_medium,
+            ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+            timestamp=retired_at,
+            redactor=active_redactor,
+        )
+        retired_recorded = True
+        if not server_queried:
+            emit(
+                f"Notice: no fleet server configured (server was not asked) for station "
+                f"{reservation.name!r} ({reservation.station_id}); recorded in ledger only."
+            )
+        elif not server_existed:
+            emit(
+                f"Notice: station {reservation.name!r} ({reservation.station_id}) was not "
+                "registered on the fleet server; nothing changed at the server."
+            )
+        return RetireStationResult(
+            batch_id=spec.batch_id,
+            station_id=reservation.station_id,
+            name=reservation.name,
+            host=reservation.host,
+            retired_at=retired_at,
+            server_existed=server_existed,
+            server_retired=server_retired,
+            ledger_appended=appended,
+            already_retired=False,
+            previous_lifecycle=server_lifecycle,
+            last_seen_at=last_seen_at,
+            server_queried=server_queried,
+        )
+    finally:
+        if not retired_recorded:
+            ledger.release_station_reservation(lp, reservation.name)
+
+
+def format_retire_result(result: RetireStationResult) -> str:
+    """Render a human-readable summary of ``provision.py retire`` including R12 & R13 caveats."""
+    lines: list[str] = []
+    if result.already_retired:
+        lines.append(
+            f"Station {result.name} ({result.station_id}) is already retired (nothing changed)."
+        )
+    elif result.server_existed:
+        lines.append(
+            f"Retired: {result.name} ({result.station_id}) — server set to retired "
+            "(all fleet tokens revoked) and recorded in ledger."
+        )
+    elif not result.server_queried:
+        lines.append(
+            f"Retired: {result.name} ({result.station_id}) — recorded in ledger only "
+            "(no fleet server configured; server was not asked)."
+        )
+    else:
+        lines.append(
+            f"Retired: {result.name} ({result.station_id}) — recorded in ledger "
+            "(station was not registered on the fleet server; nothing was at the server)."
+        )
+    lines.append(
+        "Note: retire does not wipe the medium — the medium keeps its Wi-Fi key and recordings."
+    )
+    lines.append("Note: the station name stays taken until the station is deleted at the server.")
+    return "\n".join(lines)

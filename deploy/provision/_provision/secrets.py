@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import subprocess
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,27 @@ _SECRET_ENV_KEY_RE: re.Pattern[str] = re.compile(
 #: WPA-PSK raw 64-hex key pattern.
 WPA_HEX_PSK_RE: re.Pattern[str] = re.compile(r"^[0-9a-fA-F]{64}$")
 _WPA_HEX_PSK_RE: re.Pattern[str] = WPA_HEX_PSK_RE
+
+#: ANSI/VT escape sequences stripped from untrusted server text before terminal output (R15).
+_ANSI_ESCAPE_RE: re.Pattern[str] = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+)
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """Strip ANSI escape sequences and control/format characters from untrusted text (R15)."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    out: list[str] = []
+    for ch in cleaned:
+        if ch in {"\r", "\n", "\t"}:
+            out.append(" ")
+            continue
+        cat = unicodedata.category(ch)
+        if cat in {"Cc", "Cf"}:
+            continue
+        out.append(ch)
+    return "".join(out)
 
 
 class SecretLeakError(RuntimeError):

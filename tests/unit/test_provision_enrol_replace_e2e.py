@@ -690,34 +690,28 @@ class TestCliJsonHelpAndDocsR20:
         assert "silvasonic-alpha ssh-ed25519 AAAAC3NzaTest" in human_out
 
     def test_r20_provisioning_guide_marks_enrol_and_replace_as_is_and_rest_to_be(self) -> None:
-        """R20: provisioning.md documents enrol & replace AS-IS; status/deliver/retire TO-BE."""
+        """R20 / R17: guide marks enrol, replace, status, deliver, retire AS-IS; Console TO-BE."""
         doc = (REPO_ROOT / "docs" / "deployment" / "provisioning.md").read_text(encoding="utf-8")
-        assert "provision.py enrol" in doc
-        assert "provision.py replace" in doc
-        # Enrol and replace must be AS-IS sections, NOT listed under TO-BE.
-        assert "`enrol`" in doc and "`replace`" in doc
-        # Locate the TO-BE section and confirm enrol/replace moved to AS-IS while the rest stay.
-        to_be_idx = doc.index("## 6. Batch Tracking and Lifecycle (TO-BE)")
+        for cmd in ("enrol", "replace", "status", "deliver", "retire"):
+            assert f"provision.py {cmd}" in doc
+            assert f"`{cmd}`" in doc
+        # Locate the remaining TO-BE section (Fleet Console) and confirm all CLI commands are AS-IS.
+        to_be_idx = doc.index("## 9. Fleet Console Views (TO-BE)")
         as_is_part = doc[:to_be_idx]
         to_be_part = doc[to_be_idx:]
-        assert "enrol" in as_is_part.lower()
-        assert "replace" in as_is_part.lower()
         assert "AS-IS" in as_is_part
-        enrol_headings = [
-            line
-            for line in as_is_part.splitlines()
-            if line.startswith("#") and "provision.py enrol" in line
-        ]
-        replace_headings = [
-            line
-            for line in as_is_part.splitlines()
-            if line.startswith("#") and "provision.py replace" in line
-        ]
-        assert enrol_headings and all("AS-IS" in h and "TO-BE" not in h for h in enrol_headings)
-        assert replace_headings and all("AS-IS" in h and "TO-BE" not in h for h in replace_headings)
-        assert "status" in to_be_part and "deliver" in to_be_part and "retire" in to_be_part
-        assert "provision.py enrol" not in to_be_part
-        assert "provision.py replace" not in to_be_part
+        for cmd in ("enrol", "replace", "status", "deliver", "retire"):
+            headings = [
+                line
+                for line in as_is_part.splitlines()
+                if line.startswith("#") and f"provision.py {cmd}" in line
+            ]
+            assert headings and all("AS-IS" in h and "TO-BE" not in h for h in headings), (
+                cmd,
+                headings,
+            )
+            assert f"provision.py {cmd}" not in to_be_part
+        assert "Fleet Console" in to_be_part
         # L2/L3 review_pv3c fixes reflected in the guide.
         assert "flock" in as_is_part
         assert "the next online run revokes it before minting a replacement" not in doc

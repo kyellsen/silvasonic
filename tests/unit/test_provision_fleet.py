@@ -450,3 +450,26 @@ class TestFleetClientEdgeCasesAndTransport:
         assert exc_tls.value.reason_kind == "tls_error"
         assert "certificate refused" not in str(exc_tls.value).lower()
         assert "tls" in str(exc_tls.value).lower()
+
+    def test_l8_list_stations_follows_next_cursor_across_pages_on_real_fleet_app(
+        self, real_fleet_client: TestClient
+    ) -> None:
+        """L8 (m13): list_stations follows next_cursor across multiple pages against real fleet."""
+        from _provision import fleet_client
+
+        client = fleet_client.FleetAdminClient(
+            "https://fleet-admin.example.invalid",
+            transport=_asgi_transport(real_fleet_client),
+        )
+        # DEFAULT_LIMIT in central/fleet is 50; registering 55 stations forces 2 pages.
+        expected_ids: set[str] = set()
+        for idx in range(55):
+            sid = str(uuid.uuid4())
+            client.register_station(sid, name=f"Paged Station {idx:03d}", group="field-north")
+            expected_ids.add(sid)
+
+        listed = client.list_stations(lifecycles=("prepared", "delivered", "reporting", "retired"))
+        found_ids = {str(item["id"]) for item in listed}
+        assert expected_ids.issubset(found_ids), (
+            f"missing {len(expected_ids - found_ids)} stations from paginated list_stations"
+        )

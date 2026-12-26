@@ -1,9 +1,24 @@
 # Provisioning New Stations
 
-> **Status:** Partial — **AS-IS** for batch validation (`check`), writing and verifying SD cards and NVMe SSDs (`write`), enrolling offline-written media (`enrol`), replacing media (`replace`), fleet pre-registration and bound token minting, and first-boot slot A/B acceptance; **TO-BE** for remaining batch lifecycle commands (`status`, `deliver`, `retire`) and Fleet Console lifecycle views.
+> **Status:** Implemented for the workstation provisioning CLI — **AS-IS** for all seven commands (`check`, `write`, `enrol`, `replace`, `status`, `deliver`, `retire`), fleet pre-registration, bound token minting, and first-boot slot A/B acceptance; **TO-BE** for Fleet Console lifecycle views.
 > **Specification:** [ADR-0057: Provisioning New Stations](../adr/0057-provisioning-new-stations.md)
 
-This page walks an operator from a blank SD card or NVMe SSD to a recording A/B station registered in the fleet, using `deploy/provision/provision.py` on a Linux workstation (Python 3.12+, standard library only).
+This page walks an operator from a blank SD card or NVMe SSD to a recording A/B station registered in the fleet and delivered to the field, using `deploy/provision/provision.py` on a Linux workstation (Python 3.12+, standard library only).
+
+## Bench Flow at a Glance (AS-IS)
+
+| Step | Command / Action | What it does |
+| --- | --- | --- |
+| 0 | `provision.py check <batch>` | Once per batch: validate TOML, verify signed slot bundle and models, validate ledger |
+| 1 | Insert blank SD card / NVMe | One card per reader (or `--rpiboot` for NVMe on a Pi 5 HAT) |
+| 2 | `provision.py write <batch>` | Pre-register station, mint bound token, write & read back both A/B slots and `data` |
+| 3 | Label & power on Pi 5 | Stick printed label on enclosure, insert medium, attach microphone & network, power on |
+| 4 | First boot (~5 min) | Slot A verifies recording, runs one trial into slot B, commits slot B, reports as `prepared` |
+| 5 | `provision.py status <batch>` | Read-only batch table vs. fleet server (written, token, lifecycle, last seen, recording, version, slot) |
+| 6 | Power off, wait >= 5 min, `provision.py deliver <batch>` | Transition verified stations from `prepared` to `delivered`; field alarms arm on first field report |
+| — | `provision.py enrol <batch> --station <name>` | Register an offline-written (`token: pending`) medium and install its token without mounting |
+| — | `provision.py replace <batch> --station <name>` | Write a replacement medium keeping `station-id`, rotating tokens and SSH host keys |
+| — | `provision.py retire <batch> --station <name>` | Permanently retire a station, revoking all tokens on the server and recording `retired` in the ledger |
 
 ---
 
@@ -121,12 +136,12 @@ Useful flags for `write`: `--station <name>`, `--device <path>`, `--wipe`, `--rp
 
 ---
 
-## 4. First Boot at the Bench (AS-IS / TO-BE)
+## 4. First Boot at the Bench (AS-IS)
 
-1. Remove the medium, stick the printed label on the enclosure, insert the medium into the Raspberry Pi 5, attach a microphone and Ethernet (or rely on the configured Wi-Fi), and power on (**AS-IS**).
-2. Slot A boots plainly (`autoboot.txt` selects partition 3). `silvasonic-slot-first-boot.service` verifies that the expected number of microphones are recording, records slot A as passed in `/data/update/provisioned.json`, arms slot B once (`reboot '0 tryboot'`), and verifies and commits slot B before removing the mark (**AS-IS**).
-3. If the fleet token was minted during `write`, the station reports to `batch.fleet_url` while staying in the `prepared` lifecycle so bench shutdowns do not trigger silence alarms (**AS-IS**).
-4. Surfacing `software.slot` (`booted_slot` + `accepted`) in the Station API and applying `identity/station-seed.yml` on first database creation arrive in the next package (**TO-BE**, ND6).
+1. Remove the medium, stick the printed label on the enclosure, insert the medium into the Raspberry Pi 5, attach a microphone and Ethernet (or rely on the configured Wi-Fi), and power on.
+2. On first database creation, `ConfigSeeder` reads `identity/station-id` and `identity/station-seed.yml` (applying `name`, `latitude`, `longitude`, and `timezone` once without overwriting later changes).
+3. Slot A boots plainly (`autoboot.txt` selects partition 3). `silvasonic-slot-first-boot.service` verifies that the expected number of microphones are recording, records slot A as passed in `/data/update/provisioned.json`, arms slot B once (`reboot '0 tryboot'`), and verifies and commits slot B before removing the mark.
+4. If the fleet token was minted during `write`, the station reports to `batch.fleet_url` — including `software.slot` (`booted` + `accepted`) from `/run/silvasonic-slot/status.json` — while staying in the `prepared` lifecycle so bench shutdowns do not trigger silence alarms.
 
 ---
 
@@ -144,10 +159,11 @@ python3 deploy/provision/provision.py enrol path/to/spring-2027.toml --station "
 What `enrol` checks and does:
 
 - **Same disk discovery, inspection, and safety refusals as `write`:** Validates the batch file and `SILVASONIC_FLEET_ADMIN_URL` before confirmation, discovers the disk (wait-for-new-disk, `--device`, or `--rpiboot`), inspects it read-only via `--inspect`, holds the station claim under the ledger lock and the disk lock in the root child, and asks once showing the disk and station found on it.
-- **Strict medium and ledger refusals (nothing written and nothing registered):**
+- **Strict medium and ledger refusals (nothing written; pre-registration vs. post-registration on mounted media):**
+  - On an **unmounted** medium, every ledger and medium check below runs in the parent before confirmation, so any refusal leaves the medium untouched and registers nothing on the fleet server.
+  - On a **desktop-automounted** medium (mounted under `/run/media/` or `/media/`), only ledger eligibility and the GPT disk GUID check run before registration. Because a mounted read-write ext4 sets `needs_recovery` on disk, ext4 dirty-flag (`needs_recovery` / `e2fsck -fn`) and ext4 content checks (`station-id`, existing `fleet.env`, required directories) are deferred to the root child after unmounting and dropping the page cache — which runs **after the station has been registered (`prepared`)** and a token has been minted and immediately revoked. The medium still stays untouched and zero tokens remain live on the server.
   - Refuses a station that is `retired`, never written, already holds a `minted` token with no pending revocations, or has an unfinished (`started`) write in the ledger (naming `write`). After an unfinished `replace`, `enrol` still accepts the station's intact prior pending medium (matching the last completed ledger entry's GPT GUID) with a confirmation notice stating that the unfinished replacement is abandoned and its medium must not be used; once a `replace` completes, the old card stays refused.
   - Refuses a medium carrying another station's `identity/station-id`, a medium whose GPT disk GUID does not match the station's current ledger medium (blocking any old card after an online or offline `replace`, even if that card has no `fleet.env`), a medium without an identifier, an unreadable medium, an unfinished medium (missing the six Silvasonic partitions, `/update/state.json`, or `/identity/credentials`), or a medium that already has `identity/fleet.env` on it (unless the ledger still lists `token_status: "pending"` from an interrupted `enrol` or lists unrevoked older tokens from a previous `replace` whose revocation failed).
-  - If the desktop has automounted a partition of the medium, the parent announces that it will be unmounted and defers ext4 dirty-flag and content checks to the root child, which unmounts the partition, drops the device page cache, and then runs the full medium and dirty-filesystem checks before modifying any byte (revoking any freshly minted token if the unmounted filesystem is still dirty).
   - Refuses a `data` ext4 filesystem that was not cleanly unmounted (`needs_recovery` in superblock features, non-`clean` state, or failing read-only `e2fsck -fn`), printing the matching manual recovery remedy (`sudo e2fsck -E journal_only <data-partition>` or clean mount/unmount when only journal recovery is needed, or `sudo e2fsck -f <data-partition>` when the filesystem state is `not clean` or has errors) without modifying or repairing the medium behind your back, because the station may already hold recordings.
 - **No-mount credential write and crash safety:** Registers the station (or verifies an already-registered/already-reported station, refusing `retired` or name conflicts). If the unmounted medium already carries its active minted token (still valid on the server) and only older tokens from a failed `replace` revocation remain in the ledger, `enrol` revokes those older tokens on the server without modifying the medium and appends `enrolled`. Otherwise it mints one fresh token **first** (keeping any older server token valid until the medium holds the new one), and invokes the root child (`--enrol-plan`) which repeats every medium check on the opened device (after unmounting any desktop automount and dropping page cache). The child removes any stale `identity/fleet.env` from a prior interrupted `enrol` in its own `debugfs` call, writes `identity/credentials/fleet-token` (`0:0`, `0600`) **first**, drops the page cache and reads it back, and only then writes `identity/fleet.env` (`0:<silvasonic-gid>`, `0640`), followed by a page-cache-dropped `e2fsck -fn` and full stat + byte read-back of both files. No other file, inode owner, or partition changes. Only after read-back succeeds does `enrol` revoke every older token on the server for that station. At no point can the medium hold `fleet.env` without a usable token; any failure before `fleet.env` is written revokes the freshly minted token (or warns naming station, token ID, and `enrol`, and records it in the ledger if revocation fails) while leaving any older token valid, and re-running `enrol` finishes cleanly (including after a stop or read-back mismatch post-`fleet.env`) with one token on the server.
 - **Ledger update:** Appends `enrolled` to `<batch>.ledger.jsonl` only after read-back succeeds. The station then counts as written with a token for `check`, `write`, and `replace`.
@@ -174,11 +190,72 @@ Useful flags for `replace`: `--station <name>` (required), `--device <path>`, `-
 
 ---
 
-## 6. Batch Tracking and Lifecycle (TO-BE)
+## 6. Check Batch Status (`provision.py status`, AS-IS)
 
-The following commands and views are planned in upcoming packages (ADR-0057 §2.1, §2.7, §6):
+Compare the batch file and `<batch>.ledger.jsonl` against the fleet server without modifying any disk, ledger, or server state (no `sudo`, strictly `GET` requests):
 
-- **`provision.py status <batch>` (TO-BE, ND4):** Compare the batch ledger against the fleet server (written, first seen, recording count, release, active slot).
-- **`provision.py deliver <batch>` (TO-BE, ND4):** Mark benched stations as `delivered` once powered off for at least five minutes so field silence alarms arm on the first field report.
-- **`provision.py retire <batch> --station <name>` (TO-BE, ND4):** Permanently retire a station and revoke its tokens.
-- **Fleet Console lifecycle views (TO-BE, ND7):** Filter prepared, delivered, reporting, and retired stations and show bench acceptance status.
+```bash
+export SILVASONIC_FLEET_ADMIN_URL="https://fleet-admin.example.invalid"
+python3 deploy/provision/provision.py status path/to/spring-2027.toml
+```
+
+What `status` shows and checks:
+
+- **One line per batch station, in batch file order:** station name, written timestamp (or `not written` / `interrupted`), token (`on medium`, `pending`, `revoked`, or `-`), server lifecycle (`prepared`, `delivered`, `reporting`, `retired`), last seen (UTC RFC 3339 or `never`), recording (`yes (N/M)` or `no (N/M)`), reported software version, and active A/B slot (`b (accepted)`, `a (unaccepted)`, or `-` when a station does not report `software.slot`). Stations known to the ledger that were removed from the batch file appear after a separate heading (`Stations in ledger no longer in batch:`).
+- **One action line per station needing a hand:** names an existing command for every open condition — unwritten (`write`), unfinished or interrupted write (`write`), unfinished replacement (`replace`), written without a token (`enrol`), open token revocation (`enrol`), written or replaced more than 10 minutes ago and not seen (names the **Raspberry Pi 5 bootloader** date >= 2025-03-10 first per ADR-0057 §2.6, then power, network, and microphone), seen but not recording, server/ledger lifecycle disagreement (`deliver`, `retire`, or `replace`), unaccepted slot, or an active `station.duplicate` alert.
+- **Safe beside live writes:** `status` does not wait for the ledger write lock, leaves the ledger file untouched byte-for-byte, and tolerates a half-written last line in `<batch>.ledger.jsonl` (printing a warning while still reporting all earlier complete lines).
+- **Server unreachable or login refused (`401`/`403`):** still prints the ledger columns and marks server columns `unavailable`; it never claims a station is "not seen" when it could not ask the server.
+- **Exit codes and `--json`:**
+  - `0`: every station is written, seen, recording, and needs no action.
+  - `3`: one or more stations need attention (or the ledger has a half-written last line).
+  - `4`: the fleet server could not be reached, refused login, or `SILVASONIC_FLEET_ADMIN_URL` is not configured.
+  - `1`: local error (invalid batch file or interior ledger corruption).
+  - `--json` emits the same facts with stable keys and all timestamps in UTC RFC 3339 (`Z`).
+
+---
+
+## 7. Deliver Benched Stations (`provision.py deliver`, AS-IS)
+
+After stations have passed first-boot acceptance at the bench, switch them off, wait at least five minutes, and mark them `delivered`:
+
+```bash
+export SILVASONIC_FLEET_ADMIN_URL="https://fleet-admin.example.invalid"
+python3 deploy/provision/provision.py deliver path/to/spring-2027.toml
+```
+
+What `deliver` checks and does:
+
+- **Single confirmation with full plan:** Shows which `prepared` stations will transition to `delivered`, which are already `delivered`/`reporting`, and which stay behind with the exact reason, then asks once (`y`/`yes`) before sending any `PATCH` request.
+- **Eligibility guards:** Stations that were never seen, did not record in their last report, have a `pending` token, have an unfinished write/replace or open revocation, or are `retired` stay behind. To deliver one named station that has never reported (with a minted token on the medium), pass `--station <name> --unseen`; `deliver` warns that its first alarm will arm only after its first report from the field. `--unseen` applies only to a station that has never reported; a station that already reported without recording stays behind until its microphone is attached and its next report shows it recording.
+- **Five-minute quiet guard:** The server refuses any station that reported within the last five minutes (`409 station_recently_reported`). `deliver` prints `still switched on: switch it off, wait five minutes` for that station, continues delivering the remaining eligible stations, and returns exit code `3` (partial) so you know not all stations went.
+- **Order, claims, and crash healing:** Sets `delivered` at the server first (`PATCH /api/v1/stations/{station_id}`), then appends one `delivered` line to `<batch>.ledger.jsonl` while holding the same per-station claims as `write`. Already `delivered` or `reporting` stations are no error (exit `0`), and a lost server answer or crash between server and ledger is healed on the next run with exactly one `delivered` line per delivery.
+
+Useful flags for `deliver`: `--station <name>`, `--unseen` (requires `--station`), `--fleet-admin-url <url>`, `--json`.
+
+---
+
+## 8. Retire a Station (`provision.py retire`, AS-IS)
+
+Permanently retire one station (for example, lost hardware or decommissioned unit) so its tokens are immediately revoked on the fleet server:
+
+```bash
+export SILVASONIC_FLEET_ADMIN_URL="https://fleet-admin.example.invalid"
+python3 deploy/provision/provision.py retire path/to/spring-2027.toml --station "Meadow North"
+```
+
+What `retire` checks and does:
+
+- **Final, one station at a time:** `--station <name>` is required and there is no option to skip confirmation. `retire` displays the station's name, identifier, server lifecycle, and last seen timestamp and asks you to type the station's exact name; any other input changes nothing.
+- **Server first, then ledger:** Transitions the station to `retired` at the server (`PATCH /api/v1/stations/{station_id}`), which atomically revokes all of its tokens (`POST /reports` returns `401`, `PUT /stations/{id}` and `POST /station-tokens` return `409`), and then appends `retired` to `<batch>.ledger.jsonl` under the station claim. A lost server answer is healed by the next run with one `retired` line. Afterwards `write`, `enrol`, `replace`, and `deliver` each refuse the station with their own message.
+- **Offline-written stations vs. unreachable server:** A station written offline and never enrolled (`404` on the server) can still be retired — `retire` records `retired` in the ledger and notes that nothing was at the server. If the fleet server cannot be reached or refuses login, `retire` refuses and writes nothing.
+- **What `retire` does NOT do:**
+  - It does **not** wipe the storage medium: the medium keeps its Wi-Fi key and recordings (wipe or destroy the medium and rotate exposed credentials if the card was lost).
+  - It does **not** free the station name at the server: the station name stays taken until the station is explicitly deleted at the server (`DELETE /api/v1/stations/{station_id}`).
+
+Useful flags for `retire`: `--station <name>` (required), `--fleet-admin-url <url>`, `--json`.
+
+---
+
+## 9. Fleet Console Views (TO-BE)
+
+- **Fleet Console lifecycle views (TO-BE, ND7):** Filter `prepared`, `delivered`, `reporting`, and `retired` stations in the Fleet Console UI and display bench acceptance status.
