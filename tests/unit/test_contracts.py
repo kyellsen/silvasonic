@@ -2234,25 +2234,25 @@ class TestNetworkHelperContract:
         )
         vector_rules = {
             case["rule"]
-            for section in ("helper_cases", "operator_cases")
+            for section in ("helper_cases", "operator_cases", "client_cases")
             for case in vectors[section]
+            if "rule" in case
         }
 
         # 1. Every top-level normative bullet in §2-§10 must carry a [rule: ...] tag,
-        #    and every cited rule ID must exist in wire_vectors.json (F2).
+        #    and every normative table row in §4, §6, and §9 must carry a Rule cell
+        #    naming at least one rule ID from wire_vectors.json (F2, Decision 8).
         section_lines = prose_spec.splitlines()
-        in_normative_section = False
+        current_section = 0
         untagged_bullets: list[str] = []
+        untagged_table_rows: list[str] = []
         cited_rules: set[str] = set()
         for line_no, line in enumerate(section_lines, start=1):
             heading = re.match(r"^## (\d+)\.\s", line)
             if heading is not None:
-                sec_num = int(heading.group(1))
-                in_normative_section = 2 <= sec_num <= 10
+                current_section = int(heading.group(1))
                 continue
-            if not in_normative_section:
-                continue
-            if re.match(r"^(?:\*   |\d+\.\s{2})", line):
+            if 2 <= current_section <= 10 and re.match(r"^(?:\*   |\d+\.\s{2})", line):
                 tag_match = re.search(r"\[rule:\s*([^\]]+)\]", line)
                 if tag_match is None:
                     untagged_bullets.append(f"L{line_no}: {line[:80]}")
@@ -2260,9 +2260,23 @@ class TestNetworkHelperContract:
                     cited_rules.update(
                         re.findall(r"`([a-z0-9_]+\.[a-z0-9_]+)`", tag_match.group(1))
                     )
+            if current_section in (4, 6, 9) and line.startswith("|"):
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                if cells and not all(set(c) <= {"-", " ", ":"} for c in cells):
+                    if cells[-1] == "Rule":
+                        continue
+                    row_rules = re.findall(r"`([a-z0-9_]+\.[a-z0-9_]+)`", cells[-1])
+                    if not row_rules:
+                        untagged_table_rows.append(f"L{line_no}: {line[:80]}")
+                    else:
+                        cited_rules.update(row_rules)
         assert not untagged_bullets, (
             "Normative bullets in network_helper.md §2-§10 without [rule: ...] tag:\n"
             + "\n".join(untagged_bullets)
+        )
+        assert not untagged_table_rows, (
+            "Normative table rows in network_helper.md §4/§6/§9 without rule tag:\n"
+            + "\n".join(untagged_table_rows)
         )
         assert cited_rules <= vector_rules, (
             f"Rules cited in §2-§10 missing from wire_vectors.json: "
