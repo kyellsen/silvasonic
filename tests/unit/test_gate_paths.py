@@ -12,15 +12,32 @@ without the test utilities) with ``ast`` and checks two invariants:
     when calling ``analyzer_dir`` or ``models_dir``).  Where the calling
     function performs a filesystem write operation on the resolved path (across
     assignments, loops, ``with`` bindings, and comprehensions), the package
-    must be in ``writers``, not merely ``readers``.  Writes performed indirectly
-    through an already-constructed settings attribute in another function or
-    module (e.g. ``Path(settings.RECORDINGS_DIR) / "x"``) are outside
-    single-function taint tracking.
+    must be in ``writers``, not merely ``readers``.
 2.  **No hand-built data-root paths:** outside ``silvasonic.core.paths``, no
     production module builds a path under ``/var/lib/silvasonic``, ``/data``,
     the ``DEFAULT_*`` / ``*_ENV`` constants or path environment variables of
-    ``core/paths.py``, or joins/f-strings derived from ``data_root()``, unless
-    explicitly listed in the ratcheted allowlists with its reason.
+    ``core/paths.py``, or joins derived from ``data_root()`` (via ``/``,
+    f-strings, ``.joinpath()``, ``os.path.join()``, ``Path(a, b, ...)``, or
+    ``+``, including through ``self.<attr>`` inside the same class), nor
+    climbs out of a resolver directory via ``.parent`` / ``.parents`` (for
+    file resolvers ``database_path`` and ``marker_path``, one ``.parent`` is
+    their own containing directory, while ``.parent.parent`` and ``.parents``
+    climb out), unless explicitly listed in the ratcheted allowlists with its
+    reason.
+
+**Known limit of both rules:** this is a static lint for ordinary code, not a
+cross-module dataflow proof.  Paths passed onward through a settings attribute
+to another function or module cannot be tracked for either rule 1 (writes
+through ``Path(settings.RECORDINGS_DIR) / "x"``) or rule 2 (joins or ``.parent``
+on a settings attribute).  Today's known places of that kind are:
+
+*   ``silvasonic.api.settings`` (``API_ANALYZER_WORKSPACES_PATH``, defaulting
+    to ``data_root() or DEFAULT_DATA_DIR``), whose value is joined with an
+    analyzer name in ``silvasonic.api.routes.detections`` and
+    ``silvasonic.api.routes.species``;
+*   ``silvasonic.processor.__main__`` and ``silvasonic.processor.janitor``,
+    which hold ``RECORDINGS_DIR`` from settings and take ``.parent`` as the
+    clip-cleanup root.
 
 Every entry in :data:`RESOLVER_OWNERSHIP`, :data:`HAND_BUILT_PATH_ALLOWLIST`,
 :data:`PATH_CONSTANT_ALLOWLIST`, and :data:`PATH_ENV_ALLOWLIST` is ratcheted:
@@ -42,6 +59,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 #: Resolvers whose first positional argument selects an analyzer workspace.
 ANALYZER_SCOPED_RESOLVERS: frozenset[str] = frozenset({"analyzer_dir", "models_dir"})
+
+#: Resolvers that return a file path inside an owned directory (so one ``.parent``
+#: stays in that directory, whereas ``.parent.parent`` or ``.parents`` climbs out).
+FILE_PATH_RESOLVERS: frozenset[str] = frozenset({"database_path", "marker_path"})
 
 #: Path methods that mutate the filesystem.
 _WRITE_PATH_METHODS: frozenset[str] = frozenset(
@@ -349,17 +370,28 @@ def _target_names(target: ast.AST) -> list[str]:
     return []
 
 
-def _propagate_taint(stmts: list[ast.AST], seed_ids: set[int]) -> dict[str, set[int]]:
+def _propagate_taint(
+    stmts: list[ast.AST],
+    seed_ids: set[int],
+    *,
+    stop_ids: Collection[int] = (),
+) -> dict[str, set[int]]:
     """Propagate node-id taint across assignments, loops, ``with`` bindings, and comprehensions."""
     tainted_vars: dict[str, set[int]] = {}
+    stop_set = set(stop_ids)
 
     def source_ids_of(expr: ast.AST) -> set[int]:
         ids: set[int] = set()
-        for sub in ast.walk(expr):
+        stack: list[ast.AST] = [expr]
+        while stack:
+            sub = stack.pop()
+            if id(sub) in stop_set:
+                continue
             if id(sub) in seed_ids:
                 ids.add(id(sub))
             elif isinstance(sub, ast.Name) and sub.id in tainted_vars:
                 ids.update(tainted_vars[sub.id])
+            stack.extend(ast.iter_child_nodes(sub))
         return ids
 
     def bind_target(target: ast.AST, src: set[int]) -> bool:
@@ -455,6 +487,94 @@ def _scan_function_writes(
     return written_ids
 
 
+def _collect_class_tainted_self_attr_ids(
+    class_node: ast.ClassDef,
+    seed_ids: set[int],
+) -> set[int]:
+    """Return node ids of ``self.<attr>`` loads in ``class_node`` tainted by ``seed_ids``."""
+    methods = [
+        node for node in class_node.body if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+    ]
+    tainted_attrs: set[str] = set()
+
+    def is_self_attr(node: ast.AST) -> str | None:
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "self"
+        ):
+            return node.attr
+        return None
+
+    for _ in range(4):
+        changed = False
+        attr_load_ids = {
+            id(sub)
+            for sub in ast.walk(class_node)
+            if isinstance(sub, ast.Attribute)
+            and isinstance(sub.ctx, ast.Load)
+            and is_self_attr(sub) in tainted_attrs
+        }
+        active_seeds = seed_ids | attr_load_ids
+        for method in methods:
+            stmts = list(ast.walk(method))
+            local_taint = _propagate_taint(stmts, active_seeds)
+
+            def expr_tainted(
+                expr: ast.AST,
+                _seeds: set[int] = active_seeds,
+                _locals: dict[str, set[int]] = local_taint,
+            ) -> bool:
+                return any(
+                    id(sub) in _seeds or (isinstance(sub, ast.Name) and sub.id in _locals)
+                    for sub in ast.walk(expr)
+                )
+
+            for node in stmts:
+                targets: Sequence[ast.AST] = ()
+                rhs: ast.AST | None = None
+                if isinstance(node, ast.Assign):
+                    targets = node.targets
+                    rhs = node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets = [node.target]
+                    rhs = node.value
+                if rhs is None or not expr_tainted(rhs):
+                    continue
+                for target in targets:
+                    if (attr := is_self_attr(target)) is not None and attr not in tainted_attrs:
+                        tainted_attrs.add(attr)
+                        changed = True
+        if not changed:
+            break
+
+    if not tainted_attrs:
+        return set()
+    return {
+        id(sub)
+        for sub in ast.walk(class_node)
+        if isinstance(sub, ast.Attribute)
+        and isinstance(sub.ctx, ast.Load)
+        and is_self_attr(sub) in tainted_attrs
+    }
+
+
+_PATH_CONSTRUCTORS: frozenset[str] = frozenset(
+    {
+        "Path",
+        "PurePath",
+        "PosixPath",
+        "PurePosixPath",
+        "pathlib.Path",
+        "pathlib.PurePath",
+        "pathlib.PosixPath",
+        "pathlib.PurePosixPath",
+    }
+)
+
+_OS_PATH_JOIN_NAMES: frozenset[str] = frozenset({"os.path.join", "posixpath.join"})
+
+
 def _resolve_full_name(node: ast.AST, bindings: Mapping[str, str]) -> str | None:
     chain = _attr_chain(node)
     if not chain:
@@ -462,6 +582,28 @@ def _resolve_full_name(node: ast.AST, bindings: Mapping[str, str]) -> str | None
     root_bound = bindings.get(chain[0])
     if root_bound is None:
         return None
+    return ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
+
+
+def _scope_nodes(scope_node: ast.AST) -> list[ast.AST]:
+    """Return AST nodes belonging to ``scope_node`` without descending into nested functions."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [scope_node]
+    while stack:
+        cur = stack.pop()
+        nodes.append(cur)
+        for child in ast.iter_child_nodes(cur):
+            if cur is not scope_node and isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            stack.append(child)
+    return nodes
+
+
+def _resolve_call_name(node: ast.AST, bindings: Mapping[str, str]) -> str | None:
+    chain = _attr_chain(node)
+    if not chain:
+        return None
+    root_bound = bindings.get(chain[0], chain[0])
     return ".".join([root_bound, *chain[1:]]) if len(chain) > 1 else root_bound
 
 
@@ -733,31 +875,105 @@ def scan_module_paths(
                             )
                         )
 
-        # 4. Joins (`r / "sub"`) and f-strings (`f"{r}/sub"`) derived from data_root()
-        #    or DEFAULT_DATA_DIR, including through local variables/loops/with bindings.
+        # 4. Joins derived from data_root() or DEFAULT_DATA_DIR (`/`, f-strings,
+        #    `.joinpath`, `os.path.join`, `Path(a, b, ...)`, `+` on strings) and
+        #    `.parent` / `.parents` escapes from resolver results, including
+        #    through local variables, loops, `with` bindings, and `self.<attr>`
+        #    within a class.
         data_root_seed_ids: set[int] = set()
+        dir_resolver_seed_ids: set[int] = set()
+        file_resolver_seed_ids: set[int] = set()
         for node in all_nodes:
-            if (isinstance(node, ast.Call) and resolve_called_resolver(node) == "data_root") or (
+            if isinstance(node, ast.Call):
+                rname = resolve_called_resolver(node)
+                if rname is not None:
+                    if rname in FILE_PATH_RESOLVERS:
+                        file_resolver_seed_ids.add(id(node))
+                    else:
+                        dir_resolver_seed_ids.add(id(node))
+                    if rname == "data_root":
+                        data_root_seed_ids.add(id(node))
+            elif (
                 isinstance(node, ast.Name | ast.Attribute)
                 and _resolve_full_name(node, bindings) == "silvasonic.core.paths.DEFAULT_DATA_DIR"
             ):
                 data_root_seed_ids.add(id(node))
 
-        if data_root_seed_ids:
+        for cls_node in all_nodes:
+            if isinstance(cls_node, ast.ClassDef):
+                if data_root_seed_ids:
+                    data_root_seed_ids.update(
+                        _collect_class_tainted_self_attr_ids(cls_node, data_root_seed_ids)
+                    )
+                if dir_resolver_seed_ids:
+                    dir_resolver_seed_ids.update(
+                        _collect_class_tainted_self_attr_ids(cls_node, dir_resolver_seed_ids)
+                    )
+                if file_resolver_seed_ids:
+                    file_resolver_seed_ids.update(
+                        _collect_class_tainted_self_attr_ids(cls_node, file_resolver_seed_ids)
+                    )
+
+        if data_root_seed_ids or dir_resolver_seed_ids or file_resolver_seed_ids:
             scopes: list[ast.AST] = [tree]
             scopes.extend(
                 n for n in all_nodes if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
             )
             reported_join_ids: set[int] = set()
             for scope_node in scopes:
-                scope_stmts = list(ast.walk(scope_node))
-                tainted = _propagate_taint(scope_stmts, data_root_seed_ids)
+                scope_stmts = _scope_nodes(scope_node)
+                tainted_root = (
+                    _propagate_taint(scope_stmts, data_root_seed_ids) if data_root_seed_ids else {}
+                )
+                tainted_dir_res = (
+                    _propagate_taint(
+                        scope_stmts,
+                        dir_resolver_seed_ids,
+                        stop_ids=file_resolver_seed_ids,
+                    )
+                    if dir_resolver_seed_ids
+                    else {}
+                )
+                tainted_file_res = (
+                    _propagate_taint(scope_stmts, file_resolver_seed_ids)
+                    if file_resolver_seed_ids
+                    else {}
+                )
 
                 def expr_is_data_root(
-                    expr: ast.AST, _tainted: dict[str, set[int]] = tainted
+                    expr: ast.AST,
+                    _tainted: dict[str, set[int]] = tainted_root,
                 ) -> bool:
-                    return any(
+                    return bool(data_root_seed_ids) and any(
                         id(sub) in data_root_seed_ids
+                        or (isinstance(sub, ast.Name) and sub.id in _tainted)
+                        for sub in ast.walk(expr)
+                    )
+
+                def expr_is_dir_resolver(
+                    expr: ast.AST,
+                    _tainted: dict[str, set[int]] = tainted_dir_res,
+                ) -> bool:
+                    if not dir_resolver_seed_ids:
+                        return False
+                    stack: list[ast.AST] = [expr]
+                    while stack:
+                        sub = stack.pop()
+                        if id(sub) in file_resolver_seed_ids:
+                            continue
+                        if id(sub) in dir_resolver_seed_ids or (
+                            isinstance(sub, ast.Name) and sub.id in _tainted
+                        ):
+                            return True
+                        stack.extend(ast.iter_child_nodes(sub))
+                    return False
+
+                def expr_is_file_resolver(
+                    expr: ast.AST,
+                    _tainted: dict[str, set[int]] = tainted_file_res,
+                ) -> bool:
+                    return bool(file_resolver_seed_ids) and any(
+                        id(sub) in file_resolver_seed_ids
                         or (isinstance(sub, ast.Name) and sub.id in _tainted)
                         for sub in ast.walk(expr)
                     )
@@ -765,7 +981,29 @@ def scan_module_paths(
                 for node in scope_stmts:
                     if id(node) in reported_join_ids:
                         continue
-                    if (
+                    if isinstance(node, ast.Attribute) and (
+                        (node.attr in {"parent", "parents"} and expr_is_dir_resolver(node.value))
+                        or (node.attr == "parents" and expr_is_file_resolver(node.value))
+                        or (
+                            node.attr == "parent"
+                            and isinstance(node.value, ast.Attribute)
+                            and node.value.attr == "parent"
+                            and expr_is_file_resolver(node.value.value)
+                        )
+                    ):
+                        reported_join_ids.add(id(node))
+                        hand_built.append(
+                            HandBuiltPath(
+                                module=module,
+                                line=node.lineno,
+                                detail=(
+                                    f"escapes resolver directory via .{node.attr}: "
+                                    f"{ast.unparse(node)}"
+                                ),
+                                kind="join",
+                            )
+                        )
+                    elif (
                         isinstance(node, ast.BinOp)
                         and isinstance(node.op, ast.Div)
                         and expr_is_data_root(node.left)
@@ -779,6 +1017,63 @@ def scan_module_paths(
                                 kind="join",
                             )
                         )
+                    elif (
+                        isinstance(node, ast.BinOp)
+                        and isinstance(node.op, ast.Add)
+                        and (expr_is_data_root(node.left) or expr_is_data_root(node.right))
+                    ):
+                        reported_join_ids.add(id(node))
+                        hand_built.append(
+                            HandBuiltPath(
+                                module=module,
+                                line=node.lineno,
+                                detail=(
+                                    f"hand-built string join under data_root: {ast.unparse(node)}"
+                                ),
+                                kind="join",
+                            )
+                        )
+                    elif isinstance(node, ast.Call):
+                        if (
+                            isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "joinpath"
+                            and node.args
+                            and expr_is_data_root(node.func.value)
+                        ):
+                            reported_join_ids.add(id(node))
+                            hand_built.append(
+                                HandBuiltPath(
+                                    module=module,
+                                    line=node.lineno,
+                                    detail=(
+                                        f"hand-built subpath under data_root: {ast.unparse(node)}"
+                                    ),
+                                    kind="join",
+                                )
+                            )
+                        else:
+                            call_full = _resolve_call_name(node.func, bindings)
+                            if (
+                                call_full in _OS_PATH_JOIN_NAMES
+                                and len(node.args) >= 2
+                                and any(expr_is_data_root(arg) for arg in node.args)
+                            ) or (
+                                call_full in _PATH_CONSTRUCTORS
+                                and len(node.args) >= 2
+                                and any(expr_is_data_root(arg) for arg in node.args)
+                            ):
+                                reported_join_ids.add(id(node))
+                                hand_built.append(
+                                    HandBuiltPath(
+                                        module=module,
+                                        line=node.lineno,
+                                        detail=(
+                                            f"hand-built subpath under data_root: "
+                                            f"{ast.unparse(node)}"
+                                        ),
+                                        kind="join",
+                                    )
+                                )
                     elif isinstance(node, ast.JoinedStr):
                         has_root = any(
                             isinstance(part, ast.FormattedValue) and expr_is_data_root(part.value)
