@@ -475,21 +475,29 @@ class _StationAction:
     command: Literal["write", "enrol", "replace", "deliver", "retire", "status"]
     reason: str
     prefix: str = "run"
-    include_status_fallback: bool = False
+    alt_command: Literal["write", "enrol", "replace", "deliver", "retire", "status"] | None = None
+    alt_prefix: str = "or re-check with"
+    separator: str = ":"
 
     def format_for_status(self, *, batch_arg: str, st_arg: str) -> str:
         """Render the full command line for ``provision.py status``."""
         cmd = _format_provision_command(self.command, batch_arg=batch_arg, st_arg=st_arg)
-        suffix = (
-            f" or re-check with 'provision.py status {batch_arg}'"
-            if self.include_status_fallback
-            else ""
-        )
-        return f"{self.reason}: {self.prefix} '{cmd}'{suffix}"
+        alt = ""
+        if self.alt_command is not None:
+            alt_cmd = _format_provision_command(
+                self.alt_command, batch_arg=batch_arg, st_arg=st_arg
+            )
+            alt = f" {self.alt_prefix} '{alt_cmd}'"
+        return f"{self.reason}{self.separator} {self.prefix} '{cmd}'{alt}"
 
     def format_for_deliver(self) -> str:
         """Render the compact stay-behind reason for ``provision.py deliver``."""
-        return f"{self.reason} ({self.prefix} 'provision.py {self.command}')"
+        alt = (
+            f" {self.alt_prefix} 'provision.py {self.alt_command}'"
+            if self.alt_command is not None
+            else ""
+        )
+        return f"{self.reason} ({self.prefix} 'provision.py {self.command}'{alt})"
 
 
 def _format_provision_command(
@@ -511,11 +519,21 @@ def _decide_station_actions(
     server_doc: Mapping[str, Any] | None,
     lifecycle: str | None,
     last_seen_at: str | None,
+    now_dt: dt.datetime,
+    is_silent: bool = False,
+    silent_since: str | None = None,
+    recording: bool | None = None,
+    rec_count: int | None = None,
+    exp_count: int | None = None,
+    slot: str | None = None,
+    slot_accepted: bool | None = None,
+    duplicate_alert: Mapping[str, Any] | None = None,
+    redactor: SecretRedactor | None = None,
 ) -> list[_StationAction]:
-    """Decide which ``provision.py`` command helps a station (shared by ``status`` & ``deliver``).
+    """Decide every ``provision.py`` command for a station (shared by ``status`` and ``deliver``).
 
-    Returns every remediation action implied by the ledger and server state so that
-    ``status`` and ``deliver`` always name the exact same next command (R3).
+    Every state in which either ``status`` or ``deliver`` names a command is decided
+    here so neither command can drift from the other (R3).
     """
     if summary.in_progress:
         pid_note = (
@@ -640,7 +658,113 @@ def _decide_station_actions(
                     command="enrol",
                     reason="written without a fleet token and never seen on the fleet server",
                     prefix="set fleet_url and run",
-                    include_status_fallback=True,
+                    alt_command="status",
+                    alt_prefix="or re-check with",
+                )
+            )
+
+        # Unseen / bootloader diagnostic (only when server was queried, R2 & R3).
+        written_dt = parse_utc_timestamp(summary.written_at)
+        unseen_since_write = not _is_seen_since_written(
+            written_at=summary.written_at, last_seen_at=last_seen_at
+        )
+        if summary.token_status == "on_medium" and server_doc is not None and unseen_since_write:
+            replaced_unseen = last_seen_at is not None
+            if written_dt is not None and (now_dt - written_dt) > UNSEEN_BOOTLOADER_THRESHOLD:
+                unseen_head = (
+                    "replacement medium written more than 10 minutes ago and not seen "
+                    "(never seen since replaced)"
+                    if replaced_unseen
+                    else "written more than 10 minutes ago and not seen "
+                    "(never seen by the fleet server)"
+                )
+                actions.append(
+                    _StationAction(
+                        kind="unseen_bootloader",
+                        command="status",
+                        reason=(
+                            f"{unseen_head}: check Raspberry Pi 5 bootloader date "
+                            "(>= 2025-03-10, update bootloader first), then power, "
+                            "network, and microphone"
+                        ),
+                        prefix="re-check with",
+                        alt_command="replace",
+                        alt_prefix="or re-image with",
+                        separator=";",
+                    )
+                )
+            else:
+                fresh_head = (
+                    "replacement medium not seen yet (never seen since replaced)"
+                    if replaced_unseen
+                    else "not seen yet (never seen by the fleet server)"
+                )
+                actions.append(
+                    _StationAction(
+                        kind="unseen_fresh",
+                        command="status",
+                        reason=fresh_head,
+                        prefix="wait for first boot and re-check with",
+                    )
+                )
+
+        # Silent reporting station (Review 3 L3: follow server state/silent_since only).
+        if is_silent:
+            since_label = silent_since or last_seen_at or "unknown"
+            actions.append(
+                _StationAction(
+                    kind="silent",
+                    command="status",
+                    reason=f"station is silent (last seen {since_label})",
+                    prefix="check power, network, and microphone, then re-check with",
+                )
+            )
+
+        # Seen but not recording (R2 & R3).
+        if last_seen_at is not None and recording is False:
+            count_note = (
+                f"{rec_count}/{exp_count}"
+                if rec_count is not None and exp_count is not None
+                else "0"
+            )
+            actions.append(
+                _StationAction(
+                    kind="not_recording",
+                    command="status",
+                    reason=f"seen but not recording ({count_note})",
+                    prefix=(
+                        "check microphone and recorder, wait for the next report, "
+                        "then re-check with"
+                    ),
+                )
+            )
+
+        # Unaccepted A/B slot (when reported by the station).
+        if slot_accepted is False:
+            actions.append(
+                _StationAction(
+                    kind="slot_unaccepted",
+                    command="replace",
+                    reason=f"slot {slot} is not accepted",
+                    prefix="check first-boot acceptance or re-image with",
+                )
+            )
+
+        # station.duplicate open alert (R2).
+        if duplicate_alert is not None:
+            params = duplicate_alert.get("params")
+            serial_note = ""
+            if isinstance(params, Mapping) and redactor is not None:
+                cur_ser = _clean_server_str(params.get("board_serial"), redactor=redactor)
+                prev_ser = _clean_server_str(params.get("previous_board_serial"), redactor=redactor)
+                if cur_ser and prev_ser:
+                    serial_note = f" ({prev_ser} vs {cur_ser})"
+            actions.append(
+                _StationAction(
+                    kind="duplicate_alert",
+                    command="replace",
+                    reason=f"station.duplicate alert open{serial_note}",
+                    prefix="power off the duplicate board and re-image it or run",
                 )
             )
 
@@ -702,77 +826,20 @@ def _build_station_status_row(
         server_doc=server_doc,
         lifecycle=lifecycle,
         last_seen_at=last_seen_at,
+        now_dt=now_dt,
+        is_silent=is_silent,
+        silent_since=silent_since,
+        recording=recording,
+        rec_count=rec_count,
+        exp_count=exp_count,
+        slot=slot,
+        slot_accepted=slot_accepted,
+        duplicate_alert=duplicate_alert if duplicate_active else None,
+        redactor=redactor,
     )
     action_parts: list[str] = [
         action.format_for_status(batch_arg=batch_arg, st_arg=st_arg) for action in shared_actions
     ]
-
-    if server_queried:
-        # Unseen / bootloader diagnostic (only when server was queried, R2 & R3!).
-        written_dt = parse_utc_timestamp(summary.written_at)
-        unseen_since_write = not _is_seen_since_written(
-            written_at=summary.written_at, last_seen_at=last_seen_at
-        )
-        if (
-            summary.written
-            and not summary.is_retired
-            and summary.token_status == "on_medium"
-            and server_doc is not None
-            and unseen_since_write
-        ):
-            if written_dt is not None and (now_dt - written_dt) > UNSEEN_BOOTLOADER_THRESHOLD:
-                action_parts.append(
-                    "written more than 10 minutes ago and not seen: check Raspberry Pi 5 "
-                    "bootloader date (>= 2025-03-10, update bootloader first), then power, "
-                    f"network, and microphone; re-check with 'provision.py status {batch_arg}' "
-                    f"or re-image with 'provision.py replace {batch_arg} --station {st_arg}'"
-                )
-            else:
-                action_parts.append(
-                    "not seen yet: wait for first boot and re-check with "
-                    f"'provision.py status {batch_arg}'"
-                )
-
-        # Silent reporting station (Review 3 L3: follow server state/silent_since only).
-        if not summary.is_retired and is_silent:
-            since_label = silent_since or last_seen_at or "unknown"
-            action_parts.append(
-                f"station is silent (last seen {since_label}): check power, network, and "
-                f"microphone, then re-check with 'provision.py status {batch_arg}'"
-            )
-
-        # Seen but not recording (R2).
-        if not summary.is_retired and last_seen_at is not None and recording is False:
-            count_note = (
-                f"{rec_count}/{exp_count}"
-                if rec_count is not None and exp_count is not None
-                else "0"
-            )
-            action_parts.append(
-                f"seen but not recording ({count_note}): check microphone and recorder, then "
-                f"re-check with 'provision.py status {batch_arg}'"
-            )
-
-        # Unaccepted A/B slot (when reported by the station).
-        if not summary.is_retired and slot_accepted is False:
-            action_parts.append(
-                f"slot {slot} is not accepted: check first-boot acceptance or re-image with "
-                f"'provision.py replace {batch_arg} --station {st_arg}'"
-            )
-
-        # station.duplicate open alert (R2).
-        if duplicate_active and duplicate_alert is not None:
-            params = duplicate_alert.get("params")
-            serial_note = ""
-            if isinstance(params, Mapping):
-                cur_ser = _clean_server_str(params.get("board_serial"), redactor=redactor)
-                prev_ser = _clean_server_str(params.get("previous_board_serial"), redactor=redactor)
-                if cur_ser and prev_ser:
-                    serial_note = f" ({prev_ser} vs {cur_ser})"
-            action_parts.append(
-                f"station.duplicate alert open{serial_note}: power off the duplicate board and "
-                f"re-image it or run 'provision.py replace {batch_arg} --station {st_arg}'"
-            )
 
     if action_parts:
         joined_actions = "; ".join(action_parts)
@@ -1173,6 +1240,20 @@ class BatchDeliverResult:
         }
 
 
+_DELIVER_NON_BLOCKING_ACTION_KINDS: frozenset[str] = frozenset(
+    {
+        "ledger_delivered_server_prepared",
+        "server_delivered_ledger_missing",
+        "unseen_bootloader",
+        "unseen_fresh",
+        "not_recording",
+        "silent",
+        "slot_unaccepted",
+        "duplicate_alert",
+    }
+)
+
+
 def _classify_station_for_deliver(
     *,
     st_spec: batch.StationSpec,
@@ -1180,14 +1261,16 @@ def _classify_station_for_deliver(
     server_doc: Mapping[str, Any] | None,
     single_station_mode: bool,
     unseen: bool,
+    now_dt: dt.datetime,
     redactor: SecretRedactor,
 ) -> tuple[str, str | None, str | None]:
     """Return ``(plan_kind, reason, server_lifecycle)`` for one station in ``deliver``.
 
     ``plan_kind`` is one of ``"deliver"``, ``"heal"``, ``"already"``, ``"stay"``, or
     raises :class:`LifecycleError` for an explicitly named retired station (R11).
-    Uses :func:`_decide_station_actions` so ``deliver`` and ``status`` always name the
-    exact same next command (R3).
+    Uses :func:`_decide_station_actions` so every command named by ``deliver`` matches
+    ``status``; diagnostics that do not block delivery (``silent``, ``slot_unaccepted``,
+    ``duplicate_alert``) are left to ``status`` without changing eligibility (R3).
     """
     server_lifecycle = (
         _clean_server_str(server_doc.get("lifecycle"), redactor=redactor)
@@ -1196,6 +1279,9 @@ def _classify_station_for_deliver(
     )
     last_report_raw = server_doc.get("last_report_at") if server_doc is not None else None
     last_report_at = last_report_raw if isinstance(last_report_raw, str) else None
+    recording, rec_count, exp_count = _extract_recording_info(
+        server_doc, min_expected=st_spec.microphones_expected
+    )
 
     shared_actions = _decide_station_actions(
         summary=summary,
@@ -1204,7 +1290,13 @@ def _classify_station_for_deliver(
         server_doc=server_doc,
         lifecycle=server_lifecycle,
         last_seen_at=last_report_at,
+        now_dt=now_dt,
+        recording=recording,
+        rec_count=rec_count,
+        exp_count=exp_count,
+        redactor=redactor,
     )
+    actions_by_kind = {action.kind: action for action in shared_actions}
 
     if summary.in_progress:
         return "stay", shared_actions[0].format_for_deliver(), server_lifecycle
@@ -1217,10 +1309,7 @@ def _classify_station_for_deliver(
         return "stay", "retired", server_lifecycle
 
     blocking_actions = [
-        action
-        for action in shared_actions
-        if action.kind
-        not in {"ledger_delivered_server_prepared", "server_delivered_ledger_missing"}
+        action for action in shared_actions if action.kind not in _DELIVER_NON_BLOCKING_ACTION_KINDS
     ]
     if blocking_actions:
         return "stay", blocking_actions[0].format_for_deliver(), server_lifecycle
@@ -1245,6 +1334,11 @@ def _classify_station_for_deliver(
                 "replacement medium not seen since replaced (--unseen override)",
                 server_lifecycle,
             )
+        unseen_action = actions_by_kind.get("unseen_bootloader") or actions_by_kind.get(
+            "unseen_fresh"
+        )
+        if unseen_action is not None:
+            return "stay", unseen_action.format_for_deliver(), server_lifecycle
         if last_report_at is None:
             return "stay", "never seen by the fleet server", server_lifecycle
         return (
@@ -1253,18 +1347,18 @@ def _classify_station_for_deliver(
             server_lifecycle,
         )
 
-    recording, rec_count, exp_count = _extract_recording_info(
-        server_doc, min_expected=st_spec.microphones_expected
-    )
     if recording is not True:
-        count_note = (
-            f" ({rec_count}/{exp_count})" if rec_count is not None and exp_count is not None else ""
-        )
         unseen_note = (
             " (--unseen only applies to stations that have never reported or whose "
             "replacement medium has not been seen)"
             if single_station_mode and unseen
             else ""
+        )
+        not_rec_action = actions_by_kind.get("not_recording")
+        if not_rec_action is not None:
+            return "stay", f"{not_rec_action.format_for_deliver()}{unseen_note}", server_lifecycle
+        count_note = (
+            f" ({rec_count}/{exp_count})" if rec_count is not None and exp_count is not None else ""
         )
         return (
             "stay",
@@ -1424,6 +1518,7 @@ def deliver_batch(
             server_doc=sdoc,
             single_station_mode=single_mode,
             unseen=unseen,
+            now_dt=now_dt,
             redactor=active_redactor,
         )
         lifecycles_by_name[st.name] = srv_lc
@@ -1511,6 +1606,7 @@ def deliver_batch(
                     server_doc=sdoc,
                     single_station_mode=single_mode,
                     unseen=unseen,
+                    now_dt=now_dt,
                     redactor=active_redactor,
                 )
                 lifecycles_by_name[st.name] = srv_lc
