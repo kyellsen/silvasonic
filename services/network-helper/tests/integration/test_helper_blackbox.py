@@ -3137,15 +3137,48 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             assert (await helper.stop()).returncode == 0
 
-    async def test_trial_with_ethernet_up_requires_wifi_gateway(
+    async def test_trial_with_ethernet_up_succeeds_when_wifi_has_gateway(
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
     ) -> None:
-        """With Ethernet carrying the default route, a Wi-Fi trial needs a Wi-Fi gateway."""
+        """With Ethernet carrying the default route, a Wi-Fi trial with a gateway succeeds."""
         work_dir, daemon, standin = nm_env
         standin.state.ethernet_up = True
         with_gw_id = standin.seed_wifi_profile(ssid="eth-up-with-gw", password="example-password")
+        standin.state.next_activation = ActivationPlan(
+            succeed=True,
+            delay_s=0.05,
+            ipv4_address="192.0.2.55",
+            has_default_route=True,
+            gateway="192.0.2.1",
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            conn = await helper.call_op("connect", {"network_id": with_gw_id})
+            assert conn["ok"] is True
+            final = await _poll_trial_finished(helper, timeout_s=10.0)
+            assert final["outcome"] == "connected"
+            assert final["reason"] is None
+        finally:
+            assert (await helper.stop()).returncode == 0
+
+    async def test_trial_with_ethernet_up_without_wifi_gateway_rolls_back(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """With Ethernet carrying the default route, a Wi-Fi trial without a gateway rolls back."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = True
         no_gw_id = standin.seed_wifi_profile(ssid="eth-up-no-gw", password="example-password")
+        standin.state.next_activation = ActivationPlan(
+            succeed=True,
+            delay_s=0.05,
+            ipv4_address="192.0.2.56",
+            has_default_route=False,
+            gateway="",
+        )
 
         helper = HelperProcess(
             work_dir=work_dir,
@@ -3154,33 +3187,11 @@ class TestOperationsAndSafetyThroughProcess:
         )
         await helper.start()
         try:
-            # Wi-Fi has IPv4 + gateway while Ethernet is default -> must succeed
-            standin.state.next_activation = ActivationPlan(
-                succeed=True,
-                delay_s=0.05,
-                ipv4_address="192.0.2.55",
-                has_default_route=True,
-                gateway="192.0.2.1",
-            )
-            conn1 = await helper.call_op("connect", {"network_id": with_gw_id})
-            assert conn1["ok"] is True
-            final1 = await _poll_trial_finished(helper, timeout_s=6.0)
-            assert final1["outcome"] == "connected"
-            assert final1["reason"] is None
-
-            # Wi-Fi has IPv4 but no gateway while Ethernet is default -> must roll back
-            standin.state.next_activation = ActivationPlan(
-                succeed=True,
-                delay_s=0.05,
-                ipv4_address="192.0.2.56",
-                has_default_route=False,
-                gateway="",
-            )
-            conn2 = await helper.call_op("connect", {"network_id": no_gw_id})
-            assert conn2["ok"] is True
-            final2 = await _poll_trial_finished(helper, timeout_s=10.0)
-            assert final2["outcome"] == "rolled_back"
-            assert final2["reason"] == "timeout"
+            conn = await helper.call_op("connect", {"network_id": no_gw_id})
+            assert conn["ok"] is True
+            final = await _poll_trial_finished(helper, timeout_s=10.0)
+            assert final["outcome"] == "rolled_back"
+            assert final["reason"] == "timeout"
         finally:
             assert (await helper.stop()).returncode == 0
 
