@@ -2669,18 +2669,11 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             assert (await helper.stop()).returncode == 0
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "ADR-0048 §2.4 deviation: helper checks IPv4 address only without requiring "
-            "a default route when Ethernet is down; decision tracked in ready.md"
-        ),
-    )
     async def test_trial_without_default_route_rolls_back_per_adr_0048(
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
     ) -> None:
-        """ADR-0048 §2.4 requires an address and a default route (xfailed pending decision)."""
+        """ADR-0048 §2.4 requires an IPv4 address and a default route."""
         work_dir, daemon, standin = nm_env
         standin.state.ethernet_up = False
         target_id = standin.seed_wifi_profile(ssid="no-gateway-net", password="example-password")
@@ -2873,12 +2866,17 @@ class TestOperationsAndSafetyThroughProcess:
             )
             c1 = await helper.call_op("connect", {"network_id": net_gw})
             assert c1["ok"] is True
+            fault_deadline = asyncio.get_running_loop().time() + 10.0
+            while any(standin.state.fail_next_property_reads.values()):
+                if asyncio.get_running_loop().time() >= fault_deadline:
+                    raise AssertionError("Trial never triggered injected Gateway fault")
+                await asyncio.sleep(0.02)
             f1 = await _poll_trial_finished(helper, timeout_s=6.0)
             assert f1["outcome"] == "connected"
             assert f1["reason"] is None
-            assert not standin.state.fail_next_property_reads.get((NM_IP4_CONFIG_IFACE, "Gateway"))
 
-            # 2. Ethernet down -> Default read fails once then succeeds.
+            # 2. Ethernet down -> Default read fails once during trial poll then succeeds
+            # (skip_first=1 skips connect's pre-trial get_wifi_profile read of ActiveConnection).
             standin.state.ethernet_up = False
             standin.state.next_activation = ActivationPlan(
                 succeed=True, delay_s=0.05, ipv4_address="192.0.2.56", gateway=""
@@ -2887,13 +2885,18 @@ class TestOperationsAndSafetyThroughProcess:
                 NM_ACTIVE_CONN_IFACE,
                 "Default",
                 error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+                skip_first=1,
             )
             c2 = await helper.call_op("connect", {"network_id": net_def})
             assert c2["ok"] is True
+            fault_deadline = asyncio.get_running_loop().time() + 10.0
+            while any(standin.state.fail_next_property_reads.values()):
+                if asyncio.get_running_loop().time() >= fault_deadline:
+                    raise AssertionError("Trial never triggered injected Default fault")
+                await asyncio.sleep(0.02)
             f2 = await _poll_trial_finished(helper, timeout_s=6.0)
             assert f2["outcome"] == "connected"
             assert f2["reason"] is None
-            assert not standin.state.fail_next_property_reads.get((NM_ACTIVE_CONN_IFACE, "Default"))
         finally:
             assert (await helper.stop()).returncode == 0
 

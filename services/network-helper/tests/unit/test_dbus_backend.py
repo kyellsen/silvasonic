@@ -31,6 +31,7 @@ from silvasonic.network_helper.dbus_backend import (
     classify_ap_security,
     decode_ssid,
     frequency_to_band,
+    is_valid_ipv4_gateway,
     is_wifi_client_profile,
     map_failure_reason,
     marshal_nm_settings,
@@ -85,6 +86,15 @@ class TestPureHelpers:
         assert normalize_country("00") is None
         assert normalize_country("de\n") == "DE"
         assert normalize_country("invalid") is None
+
+    def test_is_valid_ipv4_gateway(self) -> None:
+        assert is_valid_ipv4_gateway("192.0.2.1") is True
+        assert is_valid_ipv4_gateway("10.0.0.1") is True
+        assert is_valid_ipv4_gateway("") is False
+        assert is_valid_ipv4_gateway("   ") is False
+        assert is_valid_ipv4_gateway("0.0.0.0") is False
+        assert is_valid_ipv4_gateway("not-an-ip") is False
+        assert is_valid_ipv4_gateway(None) is False
 
     def test_wifi_client_profile_filtering(self) -> None:
         assert is_wifi_client_profile(

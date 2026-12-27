@@ -179,7 +179,7 @@ class NetworkManagerBackend(Protocol):
         ...
 
     async def is_wifi_profile_connected(self, network_id: str) -> bool:
-        """Return True iff ``network_id`` is fully activated on Wi-Fi with an IPv4 address."""
+        """Return True iff ``network_id`` is activated on Wi-Fi with IPv4 and a default route."""
         ...
 
     async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
@@ -265,7 +265,9 @@ class InMemoryNetworkManagerBackend:
     ethernet_metered: bool = False
 
     active_wifi_id: str | None = None
-    wifi_ipv4: IPv4Address = field(default_factory=lambda: IPv4Address("192.0.2.55"))
+    wifi_ipv4: IPv4Address | None = field(default_factory=lambda: IPv4Address("192.0.2.55"))
+    wifi_has_default_route: bool = True
+    wifi_gateway: IPv4Address | None = field(default_factory=lambda: IPv4Address("192.0.2.1"))
     wifi_connected_at: datetime | None = None
     wifi_signal_percent: int | None = 72
     wifi_band: str | None = "5ghz"
@@ -366,7 +368,7 @@ class InMemoryNetworkManagerBackend:
                 ipv4_address=self.ethernet_ipv4,
                 metered=self.ethernet_metered,
             )
-        elif wifi_link is not None:
+        elif wifi_link is not None and self.wifi_has_default_route:
             uplink = network.NetworkUplink(
                 type="wifi",
                 connected_at=self.wifi_connected_at,
@@ -531,13 +533,19 @@ class InMemoryNetworkManagerBackend:
         self._require_available()
         return list(self._active_checkpoints.keys())
 
+    def _wifi_has_route(self) -> bool:
+        return (not self.ethernet_up and self.wifi_has_default_route) or (
+            self.wifi_gateway is not None
+        )
+
     async def is_wifi_profile_connected(self, network_id: str) -> bool:
-        """Return True iff ``network_id`` is activated on Wi-Fi."""
+        """Return True iff ``network_id`` is activated on Wi-Fi with IPv4 and default route."""
         self._require_available()
         return (
             self.wifi_enabled
             and self.active_wifi_id == network_id
-            and self.wifi_connected_at is not None
+            and self.wifi_ipv4 is not None
+            and self._wifi_has_route()
         )
 
     async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
@@ -564,6 +572,8 @@ class InMemoryNetworkManagerBackend:
         outcome = self.next_trial_result
         if outcome.connected:
             profile = self._require_wifi_client(network_id)
+            if self.wifi_ipv4 is None or not self._wifi_has_route():
+                return TrialResult(connected=False, reason="timeout")
             self._usage_seq += 1
             profile.last_used = self._usage_seq
             self.active_wifi_id = network_id

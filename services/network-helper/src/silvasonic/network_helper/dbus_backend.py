@@ -226,6 +226,20 @@ def classify_ap_security(flags: int, wpa_flags: int, rsn_flags: int) -> str:
     return "open"
 
 
+def is_valid_ipv4_gateway(raw: object) -> bool:
+    """Return True iff ``raw`` is a non-zero IPv4 gateway address string."""
+    if not isinstance(raw, str):
+        return False
+    cleaned = raw.strip()
+    if not cleaned:
+        return False
+    try:
+        addr = IPv4Address(cleaned)
+    except ValueError:
+        return False
+    return not addr.is_unspecified
+
+
 def normalize_country(raw: str | None) -> str | None:
     """Normalize an OS regulatory country code; ``"00"`` or blank becomes ``None``."""
     if raw is None:
@@ -683,8 +697,10 @@ class DBusNetworkManagerBackend:
                 return path, settings
         raise ProfileNotFoundError()
 
-    async def _active_wifi_uuid(self) -> str | None:
-        """Return the UUID of the currently activated Wi-Fi client connection, if any."""
+    async def _active_wifi_connection(
+        self, network_id: str | None = None
+    ) -> tuple[str, bool, str] | None:
+        """Return ``(uuid, is_default, ip4_config_path)`` of an activated Wi-Fi connection."""
         active_paths: list[str] = await self._dbus.get_property(
             NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "ActiveConnections"
         )
@@ -703,9 +719,21 @@ class DBusNetworkManagerBackend:
             if int(state) != NM_ACTIVE_CONNECTION_STATE_ACTIVATED:
                 continue
             conn_uuid = props.get("Uuid")
-            if isinstance(conn_uuid, str) and conn_uuid:
-                return conn_uuid
+            if not isinstance(conn_uuid, str) or not conn_uuid:
+                continue
+            if network_id is not None and conn_uuid != network_id:
+                continue
+            return (
+                conn_uuid,
+                bool(props.get("Default", False)),
+                str(props.get("Ip4Config", "/")),
+            )
         return None
+
+    async def _active_wifi_uuid(self) -> str | None:
+        """Return the UUID of the currently activated Wi-Fi client connection, if any."""
+        active = await self._active_wifi_connection()
+        return active[0] if active is not None else None
 
     async def get_radio_state(self) -> RadioState:
         """Read uplink, Wi-Fi radio, active Wi-Fi link, and Ethernet link status."""
@@ -785,24 +813,28 @@ class DBusNetworkManagerBackend:
         )
         return RadioState(uplink=uplink, wifi=radio, ethernet_up=ethernet_up)
 
-    async def _read_ipv4(self, ip4_path: str) -> IPv4Address | None:
+    async def _read_ipv4_and_gateway(self, ip4_path: str) -> tuple[IPv4Address | None, bool]:
         if not ip4_path or ip4_path == "/":
-            return None
+            return None, False
         try:
             props = await self._dbus.get_all_properties(NM_BUS_NAME, ip4_path, NM_IP4_CONFIG_IFACE)
         except Exception as exc:
             if _is_vanished_object_error(exc):
-                return None
+                return None, False
             raise
+        addr: IPv4Address | None = None
         addr_data = props.get("AddressData", [])
         if isinstance(addr_data, list) and addr_data:
             first = addr_data[0]
             if isinstance(first, Mapping) and isinstance(first.get("address"), str):
-                try:
-                    return IPv4Address(first["address"])
-                except ValueError:
-                    return None
-        return None
+                with contextlib.suppress(ValueError):
+                    addr = IPv4Address(first["address"])
+        has_gateway = is_valid_ipv4_gateway(props.get("Gateway"))
+        return addr, has_gateway
+
+    async def _read_ipv4(self, ip4_path: str) -> IPv4Address | None:
+        addr, _ = await self._read_ipv4_and_gateway(ip4_path)
+        return addr
 
     async def _read_connection_mode(self, conn_path: str) -> str:
         if not conn_path or conn_path == "/":
@@ -1144,19 +1176,26 @@ class DBusNetworkManagerBackend:
                 wifi_checkpoints.append(cp_path)
         return wifi_checkpoints
 
+    async def _check_wifi_connected(self, network_id: str, dev_props: Mapping[str, Any]) -> bool:
+        """Return True iff Wi-Fi is activated on ``network_id`` with IPv4 and a default route."""
+        if int(dev_props.get("State", 0)) != NM_DEVICE_STATE_ACTIVATED:
+            return False
+        active = await self._active_wifi_connection(network_id)
+        if active is None:
+            return False
+        _conn_uuid, is_default, active_ip4_path = active
+        dev_ip4_path = str(dev_props.get("Ip4Config", "/"))
+        ip4_path = dev_ip4_path if dev_ip4_path and dev_ip4_path != "/" else active_ip4_path
+        ipv4, has_gateway = await self._read_ipv4_and_gateway(ip4_path)
+        return ipv4 is not None and (is_default or has_gateway)
+
     async def is_wifi_profile_connected(self, network_id: str) -> bool:
-        """Return True iff Wi-Fi is ``ACTIVATED`` on ``network_id`` with an IPv4 address."""
+        """Return True iff Wi-Fi is ``ACTIVATED`` on ``network_id`` with IPv4 and default route."""
         wifi_dev = await self._find_wifi_device()
         if wifi_dev is None:
             return False
         props = await self._dbus.get_all_properties(NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE)
-        if int(props.get("State", 0)) != NM_DEVICE_STATE_ACTIVATED:
-            return False
-        active_uuid = await self._active_wifi_uuid()
-        if active_uuid != network_id:
-            return False
-        ip4_path = str(props.get("Ip4Config", "/"))
-        return await self._read_ipv4(ip4_path) is not None
+        return await self._check_wifi_connected(network_id, props)
 
     async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
         """Return True iff ``network_id`` is currently activating (1) or activated (2)."""
@@ -1265,12 +1304,10 @@ class DBusNetworkManagerBackend:
                                 NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE
                             )
                             state = int(props.get("State", 0))
-                            if state == NM_DEVICE_STATE_ACTIVATED:
-                                active_uuid = await self._active_wifi_uuid()
-                                ip4_path = str(props.get("Ip4Config", "/"))
-                                ipv4 = await self._read_ipv4(ip4_path)
-                                if active_uuid == network_id and ipv4 is not None:
-                                    return TrialResult(connected=True, reason=None)
+                            if state == NM_DEVICE_STATE_ACTIVATED and (
+                                await self._check_wifi_connected(network_id, props)
+                            ):
+                                return TrialResult(connected=True, reason=None)
                             if state == NM_DEVICE_STATE_FAILED:
                                 state_reason = props.get("StateReason", (state, 0))
                                 reason_code = (
