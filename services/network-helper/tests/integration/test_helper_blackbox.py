@@ -224,6 +224,37 @@ class TestBlackboxBoundary:
             ):
                 require_rust_network_helper_binary(repo_root=tmp_path)
 
+    def test_invalid_rust_binary_override_fails_instead_of_falling_back(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """L3: an explicit SILVASONIC_NETWORK_HELPER_BIN that is missing/non-exec must fail."""
+        debug_bin = tmp_path / "target" / "debug" / "silvasonic-network-helper"
+        debug_bin.parent.mkdir(parents=True)
+        debug_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        debug_bin.chmod(0o755)
+
+        monkeypatch.delenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", raising=False)
+        monkeypatch.delenv("SILVASONIC_BUILT_SERVICES", raising=False)
+        monkeypatch.delenv("CI", raising=False)
+
+        missing = tmp_path / "target" / "relase" / "silvasonic-network-helper"
+        monkeypatch.setenv(HELPER_BIN_ENV, str(missing))
+        with pytest.raises(pytest.fail.Exception) as exc_info:
+            require_rust_network_helper_binary(repo_root=tmp_path)
+        assert HELPER_BIN_ENV in str(exc_info.value)
+        assert str(missing) in str(exc_info.value)
+
+        non_exec = tmp_path / "not-executable"
+        non_exec.write_text("plain", encoding="utf-8")
+        non_exec.chmod(0o644)
+        monkeypatch.setenv(HELPER_BIN_ENV, str(non_exec))
+        with pytest.raises(pytest.fail.Exception) as exc_info_2:
+            require_rust_network_helper_binary(repo_root=tmp_path)
+        assert HELPER_BIN_ENV in str(exc_info_2.value)
+        assert str(non_exec) in str(exc_info_2.value)
+
 
 # --- R5: Private bus isolation, strict NM 1.52 signatures, missing dbus-daemon ---
 
