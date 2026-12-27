@@ -2335,6 +2335,805 @@
       "result_fields": {
         "ssid": "📡"
       }
+    },
+    {
+      "name": "trial_activated_without_default_route_rolls_back",
+      "rule": "trial.requires_default_route",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"
+      },
+      "given": {
+        "ethernet_up": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "old-password-1",
+            "priority": 10,
+            "active": true
+          }
+        ],
+        "next_activation": {
+          "succeed": true,
+          "delay_s": 0.05,
+          "ipv4_address": "192.0.2.55",
+          "has_default_route": false
+        }
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8c\",\"op\":\"update_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"password\":\"new-password-2\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8c",
+        "ok": true
+      },
+      "expect_trial_final": {
+        "outcome": "rolled_back",
+        "reason": "timeout"
+      },
+      "expect_profile_uuids_after_trial": [
+        "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e"
+      ]
+    },
+    {
+      "name": "trial_succeeds_with_wifi_gateway_while_ethernet_is_default",
+      "rule": "trial.requires_default_route",
+      "given": {
+        "ethernet_up": true,
+        "profiles": [
+          {
+            "uuid": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "password": "example-password"
+          }
+        ],
+        "next_activation": {
+          "succeed": true,
+          "delay_s": 0.05,
+          "ipv4_address": "192.0.2.55",
+          "has_default_route": true,
+          "gateway": "192.0.2.1"
+        }
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8d\",\"op\":\"connect\",\"args\":{\"network_id\":\"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8d",
+        "ok": true
+      },
+      "expect_trial_final": {
+        "outcome": "connected",
+        "reason": null
+      }
+    },
+    {
+      "name": "trial_with_ethernet_up_and_no_wifi_gateway_rolls_back",
+      "rule": "trial.requires_default_route",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"
+      },
+      "given": {
+        "ethernet_up": true,
+        "profiles": [
+          {
+            "uuid": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "password": "example-password"
+          }
+        ],
+        "next_activation": {
+          "succeed": true,
+          "delay_s": 0.05,
+          "ipv4_address": "192.0.2.55",
+          "has_default_route": false,
+          "gateway": ""
+        }
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8e\",\"op\":\"connect\",\"args\":{\"network_id\":\"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8e",
+        "ok": true
+      },
+      "expect_trial_final": {
+        "outcome": "rolled_back",
+        "reason": "timeout"
+      }
+    },
+    {
+      "name": "trial_succeeds_when_default_connection_has_no_gateway",
+      "rule": "trial.requires_default_route",
+      "given": {
+        "ethernet_up": false,
+        "profiles": [
+          {
+            "uuid": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+            "ssid": "example-guest",
+            "password": "example-password"
+          }
+        ],
+        "next_activation": {
+          "succeed": true,
+          "delay_s": 0.05,
+          "ipv4_address": "192.0.2.55",
+          "has_default_route": true,
+          "gateway": ""
+        }
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8f\",\"op\":\"connect\",\"args\":{\"network_id\":\"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8f",
+        "ok": true
+      },
+      "expect_trial_final": {
+        "outcome": "connected",
+        "reason": null
+      }
+    },
+    {
+      "name": "trial_password_change_copies_all_stored_settings_and_drops_nm_metadata",
+      "rule": "trial.password_change_preserves_fields",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-static",
+            "password": "old-secret-canary-1",
+            "priority": 10,
+            "hidden": true,
+            "timestamp": 1700000000,
+            "autoconnect": false,
+            "active": true,
+            "extra_settings": {
+              "connection": {
+                "interface-name": {
+                  "sig": "s",
+                  "value": "wlan0"
+                },
+                "permissions": {
+                  "sig": "as",
+                  "value": [
+                    "user:operator:"
+                  ]
+                },
+                "metered": {
+                  "sig": "i",
+                  "value": 1
+                }
+              },
+              "802-11-wireless": {
+                "seen-bssids": {
+                  "sig": "as",
+                  "value": [
+                    "02:00:00:00:00:01"
+                  ]
+                },
+                "powersave": {
+                  "sig": "u",
+                  "value": 2
+                }
+              },
+              "802-1x": {
+                "eap": {
+                  "sig": "as",
+                  "value": [
+                    "peap"
+                  ]
+                },
+                "identity": {
+                  "sig": "s",
+                  "value": "station-user"
+                }
+              },
+              "ipv4": {
+                "method": {
+                  "sig": "s",
+                  "value": "manual"
+                },
+                "address-data": {
+                  "sig": "aa{sv}",
+                  "value": [
+                    {
+                      "address": {
+                        "sig": "s",
+                        "value": "192.0.2.50"
+                      },
+                      "prefix": {
+                        "sig": "u",
+                        "value": 24
+                      }
+                    }
+                  ]
+                },
+                "gateway": {
+                  "sig": "s",
+                  "value": "192.0.2.1"
+                },
+                "dns": {
+                  "sig": "au",
+                  "value": [
+                    889323712
+                  ]
+                },
+                "dns-search": {
+                  "sig": "as",
+                  "value": [
+                    "example.invalid"
+                  ]
+                },
+                "route-metric": {
+                  "sig": "x",
+                  "value": 600
+                }
+              },
+              "ipv6": {
+                "method": {
+                  "sig": "s",
+                  "value": "disabled"
+                }
+              },
+              "user": {
+                "data": {
+                  "sig": "a{ss}",
+                  "value": {
+                    "silvasonic.note": "keep-me"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "next_activation": {
+          "succeed": true,
+          "delay_s": 0.05
+        }
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e90\",\"op\":\"update_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"password\":\"new-secret-canary-2\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e90",
+        "ok": true
+      },
+      "forbidden_substrings": [
+        "old-secret-canary-1",
+        "new-secret-canary-2"
+      ],
+      "expect_trial_final": {
+        "outcome": "connected",
+        "reason": null
+      },
+      "expect_no_get_secrets": true,
+      "expect_stored_profile_settings": {
+        "autoconnect": false,
+        "mode": "infrastructure",
+        "ipv4_method": "manual",
+        "ipv6_method": "disabled",
+        "key_mgmt": "wpa-psk",
+        "psk_flags": 0,
+        "psk": "new-secret-canary-2",
+        "absent_sections": [
+          "802-1x"
+        ],
+        "absent_keys": [
+          "connection.timestamp",
+          "802-11-wireless.seen-bssids"
+        ],
+        "exact_variants": {
+          "connection.interface-name": {
+            "sig": "s",
+            "value": "wlan0"
+          },
+          "connection.permissions": {
+            "sig": "as",
+            "value": [
+              "user:operator:"
+            ]
+          },
+          "connection.metered": {
+            "sig": "i",
+            "value": 1
+          },
+          "802-11-wireless.powersave": {
+            "sig": "u",
+            "value": 2
+          },
+          "ipv4.address-data": {
+            "sig": "aa{sv}",
+            "value": [
+              {
+                "address": {
+                  "sig": "s",
+                  "value": "192.0.2.50"
+                },
+                "prefix": {
+                  "sig": "u",
+                  "value": 24
+                }
+              }
+            ]
+          },
+          "ipv4.gateway": {
+            "sig": "s",
+            "value": "192.0.2.1"
+          },
+          "ipv4.dns": {
+            "sig": "au",
+            "value": [
+              889323712
+            ]
+          },
+          "ipv4.dns-search": {
+            "sig": "as",
+            "value": [
+              "example.invalid"
+            ]
+          },
+          "ipv4.route-metric": {
+            "sig": "x",
+            "value": 600
+          },
+          "user.data": {
+            "sig": "a{ss}",
+            "value": {
+              "silvasonic.note": "keep-me"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "trial_password_change_to_null_removes_security_and_keeps_settings",
+      "rule": "trial.password_change_preserves_fields",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-open-switch",
+            "password": "old-secret-canary-3",
+            "priority": 10,
+            "hidden": true,
+            "timestamp": 1700000000,
+            "autoconnect": false,
+            "active": true,
+            "extra_settings": {
+              "connection": {
+                "interface-name": {
+                  "sig": "s",
+                  "value": "wlan0"
+                }
+              },
+              "802-11-wireless": {
+                "seen-bssids": {
+                  "sig": "as",
+                  "value": [
+                    "02:00:00:00:00:02"
+                  ]
+                }
+              },
+              "802-1x": {
+                "eap": {
+                  "sig": "as",
+                  "value": [
+                    "tls"
+                  ]
+                },
+                "identity": {
+                  "sig": "s",
+                  "value": "station-user"
+                }
+              },
+              "ipv4": {
+                "method": {
+                  "sig": "s",
+                  "value": "manual"
+                },
+                "gateway": {
+                  "sig": "s",
+                  "value": "192.0.2.1"
+                }
+              }
+            }
+          }
+        ],
+        "next_activation": {
+          "succeed": true,
+          "delay_s": 0.05
+        }
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e91\",\"op\":\"update_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"password\":null,\"priority\":3,\"hidden\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e91",
+        "ok": true
+      },
+      "forbidden_substrings": [
+        "old-secret-canary-3"
+      ],
+      "expect_trial_final": {
+        "outcome": "connected",
+        "reason": null
+      },
+      "expect_no_get_secrets": true,
+      "expect_profiles_after_trial": [
+        {
+          "ssid": "example-open-switch",
+          "priority": 3,
+          "hidden": false
+        }
+      ],
+      "expect_stored_profile_settings": {
+        "autoconnect": false,
+        "mode": "infrastructure",
+        "ipv4_method": "manual",
+        "psk": null,
+        "absent_sections": [
+          "802-11-wireless-security",
+          "802-1x"
+        ],
+        "absent_keys": [
+          "connection.timestamp",
+          "802-11-wireless.seen-bssids"
+        ],
+        "exact_variants": {
+          "connection.interface-name": {
+            "sig": "s",
+            "value": "wlan0"
+          },
+          "ipv4.gateway": {
+            "sig": "s",
+            "value": "192.0.2.1"
+          }
+        }
+      }
+    },
+    {
+      "name": "error_last_uplink_update_wifi_without_default_route",
+      "rule": "error.last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "wifi_has_default_route": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e92\",\"op\":\"update_wifi\",\"args\":{\"enabled\":false,\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e92",
+        "ok": false,
+        "error": {
+          "code": "last_uplink"
+        }
+      },
+      "expect_profiles_unchanged": true
+    },
+    {
+      "name": "error_last_uplink_remove_network_without_default_route",
+      "rule": "error.last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "wifi_has_default_route": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e93\",\"op\":\"remove_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e93",
+        "ok": false,
+        "error": {
+          "code": "last_uplink"
+        }
+      },
+      "expect_profiles_unchanged": true
+    },
+    {
+      "name": "error_last_uplink_update_wifi_while_activating",
+      "rule": "error.last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "activating": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e94\",\"op\":\"update_wifi\",\"args\":{\"enabled\":false,\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e94",
+        "ok": false,
+        "error": {
+          "code": "last_uplink"
+        }
+      },
+      "expect_profiles_unchanged": true
+    },
+    {
+      "name": "error_last_uplink_remove_network_while_activating",
+      "rule": "error.last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "activating": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e95\",\"op\":\"remove_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e95",
+        "ok": false,
+        "error": {
+          "code": "last_uplink"
+        }
+      },
+      "expect_profiles_unchanged": true
+    },
+    {
+      "name": "op_confirm_true_lifts_last_uplink_update_wifi_without_default_route",
+      "rule": "ops.confirm_last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "wifi_has_default_route": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e96\",\"op\":\"update_wifi\",\"args\":{\"enabled\":false,\"confirm\":true}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e96",
+        "ok": true
+      },
+      "result_equals": {
+        "enabled": false,
+        "country": null,
+        "access_point_open": false,
+        "link": null
+      }
+    },
+    {
+      "name": "op_confirm_true_lifts_last_uplink_remove_network_while_activating",
+      "rule": "ops.confirm_last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "activating": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e97\",\"op\":\"remove_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"confirm\":true}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e97",
+        "ok": true
+      },
+      "result_equals": {}
+    },
+    {
+      "name": "op_ethernet_up_allows_remove_network_without_confirm",
+      "rule": "ops.confirm_last_uplink",
+      "given": {
+        "ethernet_up": true,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e98\",\"op\":\"remove_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e98",
+        "ok": true
+      },
+      "result_equals": {}
+    },
+    {
+      "name": "op_status_ethernet_metered_yes",
+      "rule": "ops.status_metered",
+      "given": {
+        "ethernet_up": true,
+        "ethernet_metered": 1
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e99\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e99",
+        "ok": true
+      },
+      "result_fields": {
+        "uplink": {
+          "type": "ethernet",
+          "connected_at": null,
+          "ipv4_address": "192.0.2.40",
+          "metered": true
+        }
+      }
+    },
+    {
+      "name": "op_status_ethernet_metered_guess_yes",
+      "rule": "ops.status_metered",
+      "given": {
+        "ethernet_up": true,
+        "ethernet_metered": 3
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9a\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9a",
+        "ok": true
+      },
+      "result_fields": {
+        "uplink": {
+          "type": "ethernet",
+          "connected_at": null,
+          "ipv4_address": "192.0.2.40",
+          "metered": true
+        }
+      }
+    },
+    {
+      "name": "op_status_ethernet_metered_guess_no",
+      "rule": "ops.status_metered",
+      "given": {
+        "ethernet_up": true,
+        "ethernet_metered": 4
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9b\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9b",
+        "ok": true
+      },
+      "result_fields": {
+        "uplink": {
+          "type": "ethernet",
+          "connected_at": null,
+          "ipv4_address": "192.0.2.40",
+          "metered": false
+        }
+      }
+    },
+    {
+      "name": "op_status_wifi_metered_yes",
+      "rule": "ops.status_metered",
+      "given": {
+        "ethernet_up": false,
+        "wifi_metered": 1,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9c\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9c",
+        "ok": true
+      },
+      "result_fields": {
+        "uplink": {
+          "type": "wifi",
+          "connected_at": null,
+          "ipv4_address": "192.0.2.55",
+          "metered": true
+        }
+      }
+    },
+    {
+      "name": "op_status_wifi_metered_guess_yes",
+      "rule": "ops.status_metered",
+      "given": {
+        "ethernet_up": false,
+        "wifi_metered": 3,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9d\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9d",
+        "ok": true
+      },
+      "result_fields": {
+        "uplink": {
+          "type": "wifi",
+          "connected_at": null,
+          "ipv4_address": "192.0.2.55",
+          "metered": true
+        }
+      }
+    },
+    {
+      "name": "op_status_wifi_metered_unknown_is_false",
+      "rule": "ops.status_metered",
+      "given": {
+        "ethernet_up": false,
+        "wifi_metered": 0,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9e\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9e",
+        "ok": true
+      },
+      "result_fields": {
+        "uplink": {
+          "type": "wifi",
+          "connected_at": null,
+          "ipv4_address": "192.0.2.55",
+          "metered": false
+        }
+      }
     }
   ],
   "operator_cases": [
@@ -2836,6 +3635,39 @@
       "expected_exit_code": 0,
       "expected_last_trial_outcome": "rolled_back",
       "expected_last_trial_reason": "timeout"
+    },
+    {
+      "name": "restart_recovery_without_default_route_waits_and_rolls_back",
+      "rule": "trial.requires_default_route",
+      "recovery_scenario": "no_default_route_rollback",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"
+      },
+      "expected_exit_code": 0,
+      "expected_last_trial_outcome": "rolled_back",
+      "expected_last_trial_reason": "timeout"
+    },
+    {
+      "name": "restart_recovery_transient_gateway_error_commits_connected",
+      "rule": "operator.live_checkpoint_recovery",
+      "recovery_scenario": "transient_gateway_error",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"
+      },
+      "expected_exit_code": 0,
+      "expected_last_trial_outcome": "connected",
+      "expected_last_trial_reason": null
+    },
+    {
+      "name": "restart_recovery_transient_default_error_commits_connected",
+      "rule": "operator.live_checkpoint_recovery",
+      "recovery_scenario": "transient_default_error",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"
+      },
+      "expected_exit_code": 0,
+      "expected_last_trial_outcome": "connected",
+      "expected_last_trial_reason": null
     }
   ],
   "client_cases": [

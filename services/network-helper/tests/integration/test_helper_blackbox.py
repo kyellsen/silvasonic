@@ -404,6 +404,21 @@ def _snapshot_standin_profiles(
     return snap
 
 
+def _build_variant_from_spec(spec: Any, variant_cls: Any) -> Any:
+    """Materialize language-neutral ``{"sig": ..., "value": ...}`` objects into D-Bus Variants."""
+    if isinstance(spec, dict) and set(spec.keys()) == {"sig", "value"}:
+        sig = str(spec["sig"])
+        val = _build_variant_from_spec(spec["value"], variant_cls)
+        if sig == "ay" and isinstance(val, str):
+            val = val.encode("utf-8")
+        return variant_cls(sig, val)
+    if isinstance(spec, list):
+        return [_build_variant_from_spec(item, variant_cls) for item in spec]
+    if isinstance(spec, dict):
+        return {k: _build_variant_from_spec(v, variant_cls) for k, v in spec.items()}
+    return spec
+
+
 def _apply_given_state(
     standin: NetworkManagerStandin,
     given: dict[str, Any],
@@ -412,6 +427,12 @@ def _apply_given_state(
     """Apply a language-neutral ``given`` fixture block onto the D-Bus stand-in."""
     if "ethernet_up" in given:
         standin.state.ethernet_up = bool(given["ethernet_up"])
+    if "ethernet_metered" in given:
+        standin.state.ethernet_metered = int(given["ethernet_metered"])
+    if "wifi_metered" in given:
+        standin.state.wifi_metered = int(given["wifi_metered"])
+    if "wifi_has_default_route" in given:
+        standin.state.wifi_has_default_route = bool(given["wifi_has_default_route"])
     if "wireless_enabled" in given:
         standin.state.wireless_enabled = bool(given["wireless_enabled"])
     if "fail_scan" in given:
@@ -424,10 +445,22 @@ def _apply_given_state(
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "wifi-country").write_text(f"{given['country']}\n", encoding="utf-8")
 
+    dbus_fast, _aio, _svc, _err = load_dbus_fast()
+    variant_cls = dbus_fast.Variant
+
     for prof in given.get("profiles", ()):
         conn_type = prof.get("type", "802-11-wireless")
         mode = prof.get("mode", "infrastructure")
         if conn_type == "802-11-wireless" and mode in ("", "infrastructure"):
+            extra_raw = prof.get("extra_settings")
+            extra_settings = (
+                {
+                    sec: {k: _build_variant_from_spec(v, variant_cls) for k, v in sec_vals.items()}
+                    for sec, sec_vals in extra_raw.items()
+                }
+                if isinstance(extra_raw, dict)
+                else None
+            )
             standin.seed_wifi_profile(
                 profile_uuid=prof.get("uuid"),
                 ssid=prof["ssid"],
@@ -435,7 +468,10 @@ def _apply_given_state(
                 hidden=bool(prof.get("hidden", False)),
                 priority=int(prof.get("priority", 0)),
                 timestamp=int(prof.get("timestamp", 0)),
+                autoconnect=bool(prof.get("autoconnect", True)),
                 active=bool(prof.get("active", False)),
+                activating=bool(prof.get("activating", False)),
+                extra_settings=extra_settings,
             )
         else:
             standin.seed_non_wifi_profile(
@@ -489,6 +525,8 @@ def _apply_given_state(
             fail_reason=int(na.get("fail_reason", NM_DEVICE_STATE_REASON_NO_SECRETS)),
             hang=bool(na.get("hang", False)),
             ipv4_address=str(na.get("ipv4_address", "192.0.2.55")),
+            has_default_route=bool(na.get("has_default_route", True)),
+            gateway=str(na["gateway"]) if "gateway" in na else None,
         )
 
 
@@ -673,6 +711,11 @@ class TestWireVectorsThroughProcess:
                     actual_uuids = sorted(rec.uuid for rec in standin.state.profiles.values())
                     assert actual_uuids == sorted(case["expect_profile_uuids_after_trial"])
 
+                if case.get("expect_no_get_secrets"):
+                    assert not any(
+                        method == "GetSecrets" for _, method in standin.state.method_log
+                    ), f"Helper called GetSecrets: {standin.state.method_log}"
+
                 if "expect_stored_profile_settings" in case:
                     expected_cfg = case["expect_stored_profile_settings"]
                     wifi_recs = [
@@ -702,6 +745,24 @@ class TestWireVectorsThroughProcess:
                         assert sec_sec["psk-flags"].value == expected_cfg["psk_flags"]
                     if "psk" in expected_cfg:
                         assert rec.psk == expected_cfg["psk"]
+                    for absent_sec in expected_cfg.get("absent_sections", ()):
+                        assert absent_sec not in rec.settings, (
+                            f"Expected section {absent_sec!r} absent, got {rec.settings}"
+                        )
+                    for absent_key in expected_cfg.get("absent_keys", ()):
+                        sec_name, key_name = absent_key.split(".", 1)
+                        assert key_name not in rec.settings.get(sec_name, {}), (
+                            f"Expected key {absent_key!r} absent"
+                        )
+                    if "exact_variants" in expected_cfg:
+                        dbus_fast, _aio, _svc, _err = load_dbus_fast()
+                        for dotted_key, var_spec in expected_cfg["exact_variants"].items():
+                            sec_name, key_name = dotted_key.split(".", 1)
+                            expected_var = _build_variant_from_spec(var_spec, dbus_fast.Variant)
+                            actual_var = rec.settings.get(sec_name, {}).get(key_name)
+                            assert actual_var == expected_var, (
+                                f"Mismatch on {dotted_key}: {actual_var!r} != {expected_var!r}"
+                            )
 
                 if "expect_country_file_contents" in case:
                     country_file = helper.state_dir / "wifi-country"
@@ -820,11 +881,20 @@ class TestWireVectorsThroughProcess:
                 "transient_checkpoint_devices_error",
                 "transient_active_conn_error",
                 "transient_ip4_error",
+                "transient_gateway_error",
+                "transient_default_error",
             ):
                 live_cp = scenario in (
                     "transient_device_type_error",
                     "transient_checkpoint_devices_error",
                 )
+                if scenario == "transient_gateway_error":
+                    standin.state.ethernet_up = True
+                    standin.state.wifi_gateway = "192.0.2.1"
+                elif scenario == "transient_default_error":
+                    standin.state.ethernet_up = False
+                    standin.state.wifi_has_default_route = True
+                    standin.state.wifi_gateway = ""
                 old_id = standin.seed_wifi_profile(
                     ssid="household-wifi",
                     password="old-password-1",
@@ -863,10 +933,22 @@ class TestWireVectorsThroughProcess:
                         "Type",
                         error_name="org.freedesktop.DBus.Error.LimitsExceeded",
                     )
-                else:
+                elif scenario == "transient_ip4_error":
                     standin.fail_next_property_read(
                         NM_IP4_CONFIG_IFACE,
                         "AddressData",
+                        error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+                    )
+                elif scenario == "transient_gateway_error":
+                    standin.fail_next_property_read(
+                        NM_IP4_CONFIG_IFACE,
+                        "Gateway",
+                        error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+                    )
+                else:
+                    standin.fail_next_property_read(
+                        NM_ACTIVE_CONN_IFACE,
+                        "Default",
                         error_name="org.freedesktop.DBus.Error.LimitsExceeded",
                     )
 
@@ -1286,6 +1368,15 @@ class TestWireVectorsThroughProcess:
                     # Wait past the old buggy 1.5s fallback while the 30s checkpoint lives
                     await asyncio.sleep(1.7)
                     assert standin.state.checkpoints, "precondition: checkpoint still live"
+                elif scenario == "no_default_route_rollback":
+                    standin.complete_activation(
+                        target_id,
+                        ipv4_address="192.0.2.55",
+                        has_default_route=False,
+                        gateway="",
+                    )
+                    await asyncio.sleep(0.6)
+                    assert standin.state.checkpoints, "unrouted trial must not destroy checkpoint"
 
                 st_live = await helper2.call_op("status")
                 assert st_live["ok"] is True
