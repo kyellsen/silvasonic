@@ -480,6 +480,14 @@ def _journal_file_date(name: str) -> date | None:
         return None
 
 
+# Same-run clock_reanchor overlap tolerance (matching services/processor/.../indexer.py):
+# rate-tracked starts follow the microphone's true rate (up to ±1,000 ppm) while stored
+# durations stay nominal, plus bounded phase pull-in (<= 1 ms/s): up to 2 ms per second
+# of segment duration, floored at 20 ms.
+_SAME_RUN_BOUNDARY_TOLERANCE_S = 0.020
+_SAME_RUN_BOUNDARY_TOLERANCE_PPM = 2_000
+
+
 def _parse_clock_reanchor(
     entry: dict[str, Any], *, run_id: str, sequence: int, clock_synced: bool
 ) -> tuple[int, float] | None:
@@ -643,14 +651,19 @@ def _read_journal_segments_all(
             has_overlap = False
             for cand in candidates:
                 c_start = cand.start + offset_s
-                c_end = c_start + (cand.audio_s if cand.audio_s is not None else cand.duration_s)
+                c_dur_s = cand.audio_s if cand.audio_s is not None else cand.duration_s
+                c_end = c_start + c_dur_s
+                same_run_tol_s = max(
+                    _SAME_RUN_BOUNDARY_TOLERANCE_S,
+                    c_dur_s * _SAME_RUN_BOUNDARY_TOLERANCE_PPM / 1_000_000,
+                )
                 for other in others:
                     o_start = other.start
                     o_end = o_start + (
                         other.audio_s if other.audio_s is not None else other.duration_s
                     )
                     overlap_s = min(c_end, o_end) - max(c_start, o_start)
-                    threshold_s = 0.001 if other.run == run_id else 0.0
+                    threshold_s = same_run_tol_s if other.run == run_id else 0.0
                     if overlap_s > threshold_s:
                         has_overlap = True
                         break

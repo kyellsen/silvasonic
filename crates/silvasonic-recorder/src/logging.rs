@@ -16,6 +16,31 @@ use crate::clock::{format_hms, format_rfc3339, now_utc_parts};
 static DEV_MODE: AtomicBool = AtomicBool::new(false);
 static STDOUT_LOCK: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LOG_SINK: std::cell::RefCell<Option<Vec<Value>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Capture structured JSON log objects emitted on the current thread during `f`.
+#[cfg(test)]
+pub(crate) fn capture_thread_logs<R, F: FnOnce() -> R>(f: F) -> (R, Vec<Value>) {
+    TEST_LOG_SINK.with(|sink| {
+        *sink.borrow_mut() = Some(Vec::new());
+    });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_LOG_SINK.with(|sink| {
+                *sink.borrow_mut() = None;
+            });
+        }
+    }
+    let _reset = Reset;
+    let out = f();
+    let logs = TEST_LOG_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default());
+    (out, logs)
+}
+
 /// Configure console (`development_mode = true`) vs JSON (`false`) logging.
 pub fn init(development_mode: bool) {
     DEV_MODE.store(development_mode, Ordering::Relaxed);
@@ -62,6 +87,30 @@ pub fn format_log_line(
 /// Never call this from the real-time ALSA capture hot loop.
 pub fn log_event(level: &str, event: &str, fields: &[(&str, Value)]) {
     let (secs, micros) = now_utc_parts();
+    #[cfg(test)]
+    {
+        let captured = TEST_LOG_SINK.with(|sink| {
+            if let Some(buf) = sink.borrow_mut().as_mut() {
+                let mut map = Map::with_capacity(fields.len() + 3);
+                map.insert(
+                    "timestamp".to_string(),
+                    Value::String(format_rfc3339(secs, micros)),
+                );
+                map.insert("level".to_string(), Value::String(level.to_string()));
+                map.insert("event".to_string(), Value::String(event.to_string()));
+                for (k, v) in fields {
+                    map.insert((*k).to_string(), v.clone());
+                }
+                buf.push(Value::Object(map));
+                true
+            } else {
+                false
+            }
+        });
+        if captured {
+            return;
+        }
+    }
     let line = format_log_line(
         DEV_MODE.load(Ordering::Relaxed),
         secs,

@@ -1,12 +1,21 @@
 """Unit tests: coverage arithmetic (buckets, gaps, spreading) and serving files."""
 
-from datetime import UTC, datetime
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
 import pytest
-from silvasonic.api.coverage import Island, bucket_starts, expected_since, gaps_of, spread
+from silvasonic.api import coverage
+from silvasonic.api.coverage import (
+    Island,
+    bucket_starts,
+    expected_since,
+    gaps_of,
+    spread,
+)
 from silvasonic.api.media import (
     OpenFile,
     analyzer_workspace,
@@ -18,7 +27,12 @@ from silvasonic.api.media import (
     stored_basename,
 )
 from silvasonic.apikit.problems import ApiError
-from silvasonic.core.database.models import Microphone
+from silvasonic.core.database.models import Microphone, Recording
+from silvasonic.core.database.schema import migrate
+from silvasonic.core.database.session import create_station_engine
+from silvasonic.core.database.types import to_epoch_us
+from silvasonic.core.ids import uuid7
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 
 S = 1_000_000  # one second in µs
@@ -99,6 +113,92 @@ class TestGapsAndSpreading:
         starts = bucket_starts(utc(1970, 1, 1), utc(2026, 1, 1), "hour", zone, limit=24)
         assert len(starts) == 25
         assert len(bucket_starts(utc(2026, 1, 1), utc(2026, 1, 2), "hour", zone, limit=24)) == 24
+
+    @pytest.mark.parametrize("ppm_key", ["178", "-178"])
+    async def test_rate_tracked_178_ppm_runs_have_no_false_gaps(
+        self, tmp_path: Path, ppm_key: str
+    ) -> None:
+        """R10: 6 h of real Recorder ±178 ppm starts form one island with zero gaps."""
+        assert coverage.GAP_TOLERANCE.total_seconds() == 2.0
+        fixture_path = (
+            Path(__file__).resolve().parents[4]
+            / "tests"
+            / "fixtures"
+            / "clk1_r10_starts_178ppm.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        offsets_us: list[int] = fixture["runs"][ppm_key]
+        assert len(offsets_us) == 2_160
+
+        db_path = tmp_path / f"coverage_{ppm_key}.db"
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        migrate(conn)
+        conn.close()
+
+        t0 = datetime.fromtimestamp(fixture["wall_origin_us"] / 1_000_000, tz=UTC)
+        mic = Microphone(
+            id=uuid7(),
+            hardware_id=f"hw-clk1-{ppm_key}",
+            name="Rate-Tracked Mic",
+            serial_number=f"SN-CLK1-{ppm_key}",
+            model="UltraMic 384K EVO",
+            connection_state="connected",
+            enrollment_state="enrolled",
+            enabled=True,
+            first_seen_at=t0,
+            last_seen_at=t0 + timedelta(hours=6),
+            hardware={},
+        )
+        run_id = "c1a70001"
+        recordings = [
+            Recording(
+                id=uuid7(),
+                microphone_id=mic.id,
+                run_id=run_id,
+                sequence=k,
+                started_at=t0 + timedelta(microseconds=offset_us),
+                duration_s=10.0,
+                sample_rate_hz=384_000,
+                channels=1,
+                raw_path=f"{mic.hardware_id}/data/raw/seg_{k:08d}.flac",
+                raw_size_bytes=3_900_000,
+                clock_synced=True,
+                time_quality="synced",
+                analysis_state={},
+            )
+            for k, offset_us in enumerate(offsets_us)
+        ]
+
+        engine = create_station_engine(db_path)
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                session.add(mic)
+                await session.flush()
+                session.add_all(recordings)
+                await session.commit()
+
+            # Judge the interior 5 full hours (well before the run end and LIVE_LAG).
+            window_end = t0 + timedelta(hours=5)
+            async with AsyncSession(engine) as session:
+                islands = await coverage.islands_by_microphone(
+                    session, to_epoch_us(t0), to_epoch_us(window_end), [mic.id]
+                )
+                buckets = await coverage.recording_coverage(
+                    session,
+                    bucket="hour",
+                    start=t0,
+                    end=window_end,
+                    zone=ZoneInfo("UTC"),
+                    microphone_ids=[mic.id],
+                    now=t0 + timedelta(hours=8),
+                )
+
+            assert len(islands[mic.id]) == 1
+            assert buckets is not None
+            assert len(buckets) == 5
+            assert all(b.gap_count == 0 for b in buckets)
+        finally:
+            await engine.dispose()
 
 
 def _request(**headers: str) -> Request:
