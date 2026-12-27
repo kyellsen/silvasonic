@@ -603,6 +603,8 @@ class FleetAdminClient:
         raw_id = doc.get("id")
         raw_prefix = doc.get("token_prefix")
         raw_station = doc.get("station_id")
+        if raw_station is not None and raw_station != station_id:
+            raise FleetError("fleet server returned mismatched station_id for bound station token")
         if (
             not isinstance(raw_id, str)
             or not isinstance(raw_prefix, str)
@@ -610,11 +612,17 @@ class FleetAdminClient:
             or not raw_secret.startswith("sft_")
             or raw_station != station_id
         ):
-            raise FleetError("fleet server returned incomplete or mismatched bound station token")
+            raise FleetUnavailableError(
+                "fleet server returned incomplete bound station token (HTTP 201)",
+                reason_kind="unreadable_response",
+            )
         try:
             uuid.UUID(raw_id)
         except ValueError as exc:
-            raise FleetError("fleet server returned invalid token identifier UUID") from exc
+            raise FleetUnavailableError(
+                "fleet server returned invalid token identifier UUID (HTTP 201)",
+                reason_kind="unreadable_response",
+            ) from exc
 
         return MintedToken(
             token_id=raw_id,
