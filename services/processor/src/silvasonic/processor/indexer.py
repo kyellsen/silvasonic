@@ -144,9 +144,11 @@ _MAX_RUN_REANCHORS = 256
 
 #: Maximum segment length assumed when bounding overlap-guard index seeks.
 _OVERLAP_LOOKBACK_US = 3600 * 1_000_000
-# Sub-millisecond rounding tolerance when checking corrected seq < at_sequence
-# against the same run's synced suffix (sequence >= at_sequence).
-_SAME_RUN_BOUNDARY_TOLERANCE_US = 1_000
+# Tolerance when checking corrected seq < at_sequence against the same run's
+# synced suffix (sequence >= at_sequence): rate-tracked segment starts follow
+# the microphone's true rate while duration stays nominal (frames / sample_rate),
+# so a fast microphone's nominal end may overlap the next start by up to 20 ms.
+_SAME_RUN_BOUNDARY_TOLERANCE_US = 20_000
 
 
 @dataclass(slots=True)
