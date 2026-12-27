@@ -3917,3 +3917,58 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             result = await helper.stop()
             assert result.returncode == 0
+
+    async def test_wrong_dbus_property_type_reports_internal_and_never_commits_trial(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """M3: wrongly typed ActiveConnection.State returns internal and never commits a trial."""
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="example-wrong-type",
+            password="old-password-1",
+            active=True,
+            ipv4="192.0.2.20",
+        )
+        standin.set_wrong_active_wifi_state_type(True)
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"},
+        )
+        await helper.start()
+        try:
+            # 1. status must reject the wrongly typed State with error.code == "internal".
+            st = await helper.call_op("status")
+            assert st["ok"] is False, f"Expected internal error on wrong D-Bus State type: {st!r}"
+            assert st["error"]["code"] == "internal"
+
+            # 2. During a trial, wrongly typed ActiveConnection.State must NEVER commit or
+            #    delete the old profile, even if Device.State is ACTIVATED with IPv4.
+            standin.set_wrong_active_wifi_state_type(False)
+            standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+            upd = await helper.call_op(
+                "update_network",
+                {"network_id": old_id, "password": "new-password-2"},
+            )
+            assert upd["ok"] is True
+            standin.set_wrong_active_wifi_state_type(True)
+            # Poll last_trial.json on disk while ActiveConnection.State is broken (status itself
+            # returns internal while the property is wrong-typed).
+            deadline = asyncio.get_running_loop().time() + 6.0
+            finished: dict[str, Any] | None = None
+            while asyncio.get_running_loop().time() < deadline:
+                if helper.state_path.is_file():
+                    data = json.loads(helper.state_path.read_text(encoding="utf-8"))
+                    if data.get("outcome") != "running":
+                        finished = data
+                        break
+                await asyncio.sleep(0.05)
+            assert finished is not None, "Trial did not finish within 6s"
+            assert finished["outcome"] == "rolled_back"
+            assert finished["reason"] == "timeout"
+            assert standin.find_profile_by_uuid(old_id) is not None
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
