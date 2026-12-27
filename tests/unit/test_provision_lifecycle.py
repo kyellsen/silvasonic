@@ -4039,6 +4039,58 @@ class TestPv8LifecycleFindings:
         assert "replacement medium" in eligibility.lower(), eligibility
         assert "never reported" in eligibility.lower(), eligibility
 
+    def test_r2_l1_deliver_unseen_on_reported_not_recording_names_replacement_medium_too(
+        self, tmp_path: Path
+    ) -> None:
+        """L1 (R2): --unseen refusal on reported 0/1 station names replacement medium too."""
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 9, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(tmp_path / "l1.toml", station_names=("No Mic L1",))
+            sid = ledger.generate_uuid7()
+            tid, pref, sec = _register_and_mint(tc, sid, name="No Mic L1")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid,
+                name="No Mic L1",
+                host="silvasonic-no-mic-l1",
+                timestamp=_iso(t0 - dt.timedelta(hours=1)),
+                token_id=tid,
+                token_prefix=pref,
+                token_status="minted",
+            )
+            assert (
+                _submit_report(
+                    tc,
+                    sec,
+                    _make_report(
+                        sid,
+                        station_name="No Mic L1",
+                        sent_at=t0 - dt.timedelta(minutes=30),
+                        recording_count=0,
+                        expected_count=1,
+                    ),
+                )
+                == 204
+            )
+            res = lifecycle.deliver_batch(
+                batch,
+                station_name="No Mic L1",
+                unseen=True,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_asgi_transport(tc),
+                confirm_fn=lambda _p: pytest.fail("must not deliver reported 0/1 with --unseen"),
+                now=t0,
+            )
+            assert res.outcomes[0].status == "stayed_behind"
+            reason = (res.outcomes[0].reason or "").lower()
+            assert "--unseen" in reason and "never reported" in reason, reason
+            assert "replacement medium" in reason, reason
+
     def test_r3_l3_deliver_and_status_name_same_next_command_for_every_state(
         self, tmp_path: Path
     ) -> None:
