@@ -168,6 +168,26 @@ def _make_fake_recorder_bytes(
     return script.encode("utf-8")
 
 
+def _make_fake_network_helper_bytes(
+    reported_version: str,
+    *,
+    exit_code: int = 0,
+    stderr_msg: str = "",
+) -> bytes:
+    script = (
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if '--version' in sys.argv:\n"
+        f"    if {exit_code} != 0:\n"
+        f"        sys.stderr.write({stderr_msg!r} + '\\n')\n"
+        f"        sys.exit({exit_code})\n"
+        f"    sys.stdout.write('silvasonic-network-helper {reported_version}\\n')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n"
+    )
+    return script.encode("utf-8")
+
+
 def _make_fake_venv_python_bytes(
     *,
     fail_import: bool = False,
@@ -1873,6 +1893,205 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
         assert _tree_digest(root_b / "etc") == etc_b_before
         assert _read_db_summary(db_b)[0] == 1
         assert not [c for c in _read_calls(log_b) if c["tool"] == "systemctl"]
+
+    def test_nhc3_refuses_stage2_bundle_missing_network_helper_when_unit_starts_it(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: refuse Stage 2 bundle without bin/silvasonic-network-helper when unit starts it."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        etc_before = _tree_digest(root / "etc")
+        log_file.write_text("", encoding="utf-8")
+
+        rust_unit = (
+            (_NATIVE_DIR / "stage2" / "systemd" / "silvasonic-network-helper.service")
+            .read_text(encoding="utf-8")
+            .replace(
+                "ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper",
+                "ExecStart=/opt/silvasonic/current/bin/silvasonic-network-helper",
+            )
+            .encode("utf-8")
+        )
+        tb, _ = _build_stage2_tarball(
+            tmp_path / "missing-nh",
+            stage=2,
+            commit="a" * 40,
+            extra_files={
+                "deploy/native/stage2/systemd/silvasonic-network-helper.service": (
+                    rust_unit,
+                    False,
+                )
+            },
+            exclude_paths={"bin/silvasonic-network-helper"},
+        )
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 4, out
+        assert out["ok"] is False
+        assert "bin/silvasonic-network-helper" in out["error"]
+        assert not (root / "opt" / "silvasonic" / "current").exists()
+        assert _tree_digest(root / "etc") == etc_before
+        assert not [c for c in _read_calls(log_file) if c["tool"] == "systemctl"]
+
+    def test_nhc3_accepts_older_stage2_bundle_without_network_helper_binary(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: older Stage 2 bundle whose unit starts Python verifies and installs without binary."""
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _log_file, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+
+        python_unit = (
+            (_NATIVE_DIR / "stage2" / "systemd" / "silvasonic-network-helper.service")
+            .read_text(encoding="utf-8")
+            .replace(
+                "ExecStart=/opt/silvasonic/current/bin/silvasonic-network-helper",
+                "ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper",
+            )
+            .encode("utf-8")
+        )
+        tb, rel_id = _build_stage2_tarball(
+            tmp_path / "old-python-nh",
+            stage=2,
+            commit="b" * 40,
+            extra_files={
+                "deploy/native/stage2/systemd/silvasonic-network-helper.service": (
+                    python_unit,
+                    False,
+                )
+            },
+            exclude_paths={"bin/silvasonic-network-helper"},
+        )
+        code, out = _run_installer(
+            bin_dir, ["--root", str(root), "install", "--skip-models", str(tb)]
+        )
+        assert code == 0, out
+        assert out["ok"] is True
+        assert (root / "opt" / "silvasonic" / "current").resolve().name == rel_id
+
+    def test_nhc3_refuses_network_helper_wrong_release_id_or_nonzero_version_exit(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: after unpacking, --version of bin/silvasonic-network-helper must match release id."""
+        rust_unit = (
+            (_NATIVE_DIR / "stage2" / "systemd" / "silvasonic-network-helper.service")
+            .read_text(encoding="utf-8")
+            .replace(
+                "ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper",
+                "ExecStart=/opt/silvasonic/current/bin/silvasonic-network-helper",
+            )
+            .encode("utf-8")
+        )
+
+        # Case A: wrong release id reported by bin/silvasonic-network-helper --version.
+        ca = tmp_path / "wrong-id"
+        ca.mkdir()
+        root_a, _ = _setup_station_root(ca)
+        bin_a, log_a, _ = _install_fake_tools(ca, root=root_a)
+        _init_station_env(bin_a, root_a)
+        etc_a_before = _tree_digest(root_a / "etc")
+        log_a.write_text("", encoding="utf-8")
+
+        tb_wrong, _ = _build_stage2_tarball(
+            ca,
+            version="0.14.0",
+            commit="c" * 40,
+            stage=2,
+            extra_files={
+                "deploy/native/stage2/systemd/silvasonic-network-helper.service": (
+                    rust_unit,
+                    False,
+                ),
+                "bin/silvasonic-network-helper": (
+                    _make_fake_network_helper_bytes("0.99.9+deadbeef"),
+                    True,
+                ),
+            },
+        )
+        code_a, out_a = _run_installer(
+            bin_a, ["--root", str(root_a), "install", "--skip-models", str(tb_wrong)]
+        )
+        assert code_a == 4, out_a
+        assert out_a["ok"] is False
+        assert not (root_a / "opt" / "silvasonic" / "current").exists()
+        assert _tree_digest(root_a / "etc") == etc_a_before
+        assert not [c for c in _read_calls(log_a) if c["tool"] == "systemctl"]
+
+        # Case B: non-zero exit from bin/silvasonic-network-helper --version.
+        cb = tmp_path / "nonzero"
+        cb.mkdir()
+        root_b, _ = _setup_station_root(cb)
+        bin_b, log_b, _ = _install_fake_tools(cb, root=root_b)
+        _init_station_env(bin_b, root_b)
+        etc_b_before = _tree_digest(root_b / "etc")
+        log_b.write_text("", encoding="utf-8")
+
+        tb_fail, _ = _build_stage2_tarball(
+            cb,
+            version="0.14.0",
+            commit="d" * 40,
+            stage=2,
+            extra_files={
+                "deploy/native/stage2/systemd/silvasonic-network-helper.service": (
+                    rust_unit,
+                    False,
+                ),
+                "bin/silvasonic-network-helper": (
+                    _make_fake_network_helper_bytes("0.14.0+dddddddd", exit_code=2),
+                    True,
+                ),
+            },
+        )
+        code_b, out_b = _run_installer(
+            bin_b, ["--root", str(root_b), "install", "--skip-models", str(tb_fail)]
+        )
+        assert code_b == 4, out_b
+        assert out_b["ok"] is False
+        assert not (root_b / "opt" / "silvasonic" / "current").exists()
+        assert _tree_digest(root_b / "etc") == etc_b_before
+        assert not [c for c in _read_calls(log_b) if c["tool"] == "systemctl"]
+
+        # Case C: matching release id succeeds and invokes runuser on helper --version.
+        cc = tmp_path / "matching"
+        cc.mkdir()
+        root_c, _ = _setup_station_root(cc)
+        bin_c, log_c, _ = _install_fake_tools(cc, root=root_c)
+        _init_station_env(bin_c, root_c)
+        log_c.write_text("", encoding="utf-8")
+
+        rel_c = "0.14.0+eeeeeeee"
+        tb_ok, _ = _build_stage2_tarball(
+            cc,
+            version="0.14.0",
+            commit="e" * 40,
+            stage=2,
+            extra_files={
+                "deploy/native/stage2/systemd/silvasonic-network-helper.service": (
+                    rust_unit,
+                    False,
+                ),
+                "bin/silvasonic-network-helper": (
+                    _make_fake_network_helper_bytes(rel_c),
+                    True,
+                ),
+            },
+        )
+        code_c, out_c = _run_installer(
+            bin_c, ["--root", str(root_c), "install", "--skip-models", str(tb_ok)]
+        )
+        assert code_c == 0, out_c
+        assert out_c["ok"] is True
+        assert (root_c / "opt" / "silvasonic" / "current").resolve().name == rel_c
+        nh_calls = [
+            c
+            for c in _read_calls(log_c)
+            if c["tool"] == "runuser"
+            and any("bin/silvasonic-network-helper" in a for a in c["args"])
+            and "--version" in c["args"]
+        ]
+        assert nh_calls, _read_calls(log_c)
 
     def test_rv1_l1_b4_venv_import_check_prevents_pyc_without_env_var(self, tmp_path: Path) -> None:
         """RV1 L1/B4: -B alone prevents .pyc creation even when PYTHONDONTWRITEBYTECODE is unset."""
