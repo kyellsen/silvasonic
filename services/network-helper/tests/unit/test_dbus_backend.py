@@ -91,7 +91,7 @@ class TestPureHelpers:
 
     def test_is_valid_ipv4_gateway(self) -> None:
         assert is_valid_ipv4_gateway("192.0.2.1") is True
-        assert is_valid_ipv4_gateway("10.0.0.1") is True
+        assert is_valid_ipv4_gateway("198.51.100.1") is True
         assert is_valid_ipv4_gateway("") is False
         assert is_valid_ipv4_gateway("   ") is False
         assert is_valid_ipv4_gateway("0.0.0.0") is False
