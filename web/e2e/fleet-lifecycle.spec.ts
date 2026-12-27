@@ -798,10 +798,12 @@ test("L4: a bench device switched off for weeks shows last reported with a hollo
   const cards = page.getByTestId("fleet-station");
   await expect(cards).toHaveCount(2);
 
-  // Switched-off bench station (server sends state: "ok" with 21-day-old last_report_at) is quiet, not green or red.
+  // Switched-off bench station (server sends state: "ok" with 21-day-old last_report_at) is quiet, not green or red, and marks its facts as last reported (L4 / L2-r2).
   const switchedOffCard = cards.nth(0);
   await expect(switchedOffCard.getByRole("heading")).toHaveText("Heide Alt");
   await expect(switchedOffCard).toContainText("Last reported: In order");
+  await expect(switchedOffCard).toContainText("Last reported: 1 of 1 microphones");
+  await expect(switchedOffCard).toContainText("Last reported: Synchronised");
   await expect(switchedOffCard.locator('[data-tone="unknown"]')).toHaveCount(1);
   await expect(switchedOffCard.locator('[data-tone="success"]')).toHaveCount(0);
   await expect(switchedOffCard.locator('[data-tone="danger"]')).toHaveCount(0);
@@ -992,6 +994,39 @@ test("L1-r2: hanging count reads clear the old badge once the timeout fires", as
   await expect(page.getByTestId("fleet-lifecycle-count-prepared")).toHaveCount(0);
   await expect(page.getByTestId("fleet-lifecycle-count-delivered")).toHaveCount(0);
   await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+});
+
+test("L3-r2: retired station detail page mutes dropped reports, full storage bar, and live badges", async ({
+  page,
+}) => {
+  const retiredWithFaults: FleetSchemas["FleetStation"] = {
+    ...retiredStation,
+    report: {
+      ...retiredStation.report,
+      dropped_count: 4,
+      storage: {
+        ...retiredStation.report.storage,
+        used_percent: 88,
+        retention_level: "critical",
+      },
+    },
+  };
+  await mountFleet(page, { stations: [retiredWithFaults], alerts: [], tokens: [] });
+
+  await page.goto(`/stations/${retiredWithFaults.id}`);
+  const detail = page.getByTestId("fleet-station-detail");
+  await expect(detail).toHaveAttribute("data-state", "retired");
+
+  // Dropped reports uses muted unknown tone (never warning).
+  const dropped = detail.getByTestId("fleet-detail-dropped");
+  await expect(dropped).toHaveAttribute("data-tone", "unknown");
+  await expect(dropped.locator('[data-tone="warning"]')).toHaveCount(0);
+
+  // Storage bar has no destructive/warning alarm colour and panels drop the live "Now" badge.
+  await expect(detail.locator(".bg-destructive")).toHaveCount(0);
+  await expect(detail.locator(".bg-warning")).toHaveCount(0);
+  await expect(detail.locator(".bg-warning-soft")).toHaveCount(0);
+  await expect(detail.locator('[data-follows="now"]')).toHaveCount(0);
 });
 
 test.describe("German and 320 px phone layout", () => {

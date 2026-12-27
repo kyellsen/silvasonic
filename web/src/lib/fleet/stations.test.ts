@@ -16,16 +16,20 @@ import {
   droppedReportsTone,
   fetchStationPages,
   fieldEmptyKind,
+  formatBenchFacts,
   formatClockSummary,
   formatSlotSummary,
   isBenchIdle,
   isFieldLifecycle,
+  isHistoricalDetail,
   isUnknownLifecycle,
   microphoneNameIn,
   nextLifecycleCounts,
   type StationListSnapshot,
   softwareVersionOf,
   stateTone,
+  stationCardDataState,
+  stationCardTone,
   stationNamesOf,
   stationsCutText,
   viewQueryState,
@@ -574,5 +578,85 @@ describe("the Console's stations", () => {
 
     // Superseded run (view switched or unmounted) does not touch current counts.
     expect(nextLifecycleCounts(previous, "both", { kind: "unreachable" }, true)).toEqual(previous);
+  });
+
+  it("keeps retired cards neutral/retired and delivered cards unknown regardless of last report state (R6)", () => {
+    const now = new Date("2026-12-05T18:50:00Z");
+    const retiredOk = station("Wald Alt", "ok", {}, { lifecycle: "retired" });
+    const retiredErr = station("Wald Alt 2", "error", {}, { lifecycle: "retired" });
+    const deliveredOk = station("Moor 01", "ok", {}, { lifecycle: "delivered" });
+    const fieldOk = station("Garten", "ok", {}, { lifecycle: "reporting" });
+
+    expect(stationCardTone(retiredOk, now, false)).toBe("neutral");
+    expect(stationCardTone(retiredErr, now, false)).toBe("neutral");
+    expect(stationCardDataState(retiredOk)).toBe("retired");
+    expect(stationCardDataState(retiredErr)).toBe("retired");
+
+    expect(stationCardTone(deliveredOk, now, false)).toBe("unknown");
+    expect(stationCardTone(fieldOk, now, false)).toBe("success");
+    expect(stationCardTone(fieldOk, now, true)).toBe("unknown");
+    expect(stationCardDataState(fieldOk)).toBe("ok");
+  });
+
+  it("marks bench card microphone and clock facts as last reported when idle or stale (L2-r2)", () => {
+    const now = new Date("2026-12-05T18:50:00Z");
+    const activeBench = station(
+      "Heide 02",
+      "ok",
+      {
+        status: {
+          clock: { synced: true },
+          recording: { recording_count: 1, expected_count: 1, last_segment_at: null },
+        } as never,
+      },
+      { lifecycle: "prepared", last_report_at: "2026-12-05T18:48:00Z" },
+    );
+    const switchedOffBench = {
+      ...activeBench,
+      last_report_at: "2026-11-14T18:50:00Z",
+    };
+
+    expect(formatBenchFacts(activeBench, now, "en", false)).toEqual({
+      recording: "1 of 1 microphones",
+      clock: "Synchronised",
+    });
+    expect(formatBenchFacts(switchedOffBench, now, "en", false)).toEqual({
+      recording: "Last reported: 1 of 1 microphones",
+      clock: "Last reported: Synchronised",
+    });
+    expect(formatBenchFacts(activeBench, now, "en", true)).toEqual({
+      recording: "Last reported: 1 of 1 microphones",
+      clock: "Last reported: Synchronised",
+    });
+  });
+
+  it("treats retired, delivered, idle bench, silent, and stale stations as historical on detail page (L3-r2)", () => {
+    const now = new Date("2026-12-05T18:50:00Z");
+    expect(isHistoricalDetail(station("R", "ok", {}, { lifecycle: "retired" }), now, false)).toBe(
+      true,
+    );
+    expect(isHistoricalDetail(station("D", "ok", {}, { lifecycle: "delivered" }), now, false)).toBe(
+      true,
+    );
+    expect(
+      isHistoricalDetail(
+        station("B", "ok", {}, { lifecycle: "prepared", last_report_at: "2026-11-14T18:50:00Z" }),
+        now,
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      isHistoricalDetail(
+        station("B2", "ok", {}, { lifecycle: "prepared", last_report_at: "2026-12-05T18:48:00Z" }),
+        now,
+        false,
+      ),
+    ).toBe(false);
+    expect(isHistoricalDetail(station("F", "ok", {}, { lifecycle: "reporting" }), now, false)).toBe(
+      false,
+    );
+    expect(isHistoricalDetail(station("F", "ok", {}, { lifecycle: "reporting" }), now, true)).toBe(
+      true,
+    );
   });
 });
