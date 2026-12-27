@@ -467,6 +467,186 @@ class BatchStatusReport:
         }
 
 
+@dataclass(frozen=True)
+class _StationAction:
+    """Single-source-of-truth remediation command shared by ``status`` and ``deliver`` (R3)."""
+
+    kind: str
+    command: Literal["write", "enrol", "replace", "deliver", "retire", "status"]
+    reason: str
+    prefix: str = "run"
+    include_status_fallback: bool = False
+
+    def format_for_status(self, *, batch_arg: str, st_arg: str) -> str:
+        """Render the full command line for ``provision.py status``."""
+        cmd = _format_provision_command(self.command, batch_arg=batch_arg, st_arg=st_arg)
+        suffix = (
+            f" or re-check with 'provision.py status {batch_arg}'"
+            if self.include_status_fallback
+            else ""
+        )
+        return f"{self.reason}: {self.prefix} '{cmd}'{suffix}"
+
+    def format_for_deliver(self) -> str:
+        """Render the compact stay-behind reason for ``provision.py deliver``."""
+        return f"{self.reason} ({self.prefix} 'provision.py {self.command}')"
+
+
+def _format_provision_command(
+    command: Literal["write", "enrol", "replace", "deliver", "retire", "status"],
+    *,
+    batch_arg: str,
+    st_arg: str,
+) -> str:
+    if command == "status":
+        return f"provision.py status {batch_arg}"
+    return f"provision.py {command} {batch_arg} --station {st_arg}"
+
+
+def _decide_station_actions(
+    *,
+    summary: _LedgerStationSummary,
+    in_batch: bool,
+    server_queried: bool,
+    server_doc: Mapping[str, Any] | None,
+    lifecycle: str | None,
+    last_seen_at: str | None,
+) -> list[_StationAction]:
+    """Decide which ``provision.py`` command helps a station (shared by ``status`` & ``deliver``).
+
+    Returns every remediation action implied by the ledger and server state so that
+    ``status`` and ``deliver`` always name the exact same next command (R3).
+    """
+    if summary.in_progress:
+        pid_note = (
+            f" (PID {summary.in_progress_pid})" if summary.in_progress_pid is not None else ""
+        )
+        label = "write in progress" if not summary.written else "operation in progress"
+        return [
+            _StationAction(
+                kind="in_progress",
+                command="status",
+                reason=f"{label}{pid_note}",
+                prefix="wait for it to finish and re-check with",
+            )
+        ]
+
+    if summary.is_retired:
+        if server_queried and lifecycle in {"prepared", "delivered", "reporting"}:
+            return [
+                _StationAction(
+                    kind="ledger_retired_server_active",
+                    command="retire",
+                    reason=f"ledger says retired but server says {lifecycle}",
+                )
+            ]
+        return []
+
+    if server_queried and lifecycle == "retired":
+        if summary.has_unfinished_write:
+            reason = "server says retired while ledger has unfinished write"
+            kind = "unfinished_write_server_retired"
+        else:
+            reason = f"server says retired but ledger says {summary.ledger_state}"
+            kind = "server_retired_ledger_active"
+        return [_StationAction(kind=kind, command="retire", reason=reason)]
+
+    if summary.has_unfinished_write:
+        if server_queried and (last_seen_at is not None or lifecycle in {"delivered", "reporting"}):
+            return [
+                _StationAction(
+                    kind="unfinished_write_reported",
+                    command="replace",
+                    reason=(
+                        f"station already reported on server ({lifecycle or 'seen'}) while "
+                        "ledger has unfinished write"
+                    ),
+                )
+            ]
+        return [
+            _StationAction(
+                kind="unfinished_write",
+                command="write",
+                reason="unfinished or interrupted write",
+            )
+        ]
+
+    if not summary.written:
+        if in_batch:
+            return [
+                _StationAction(
+                    kind="not_written",
+                    command="write",
+                    reason="not written yet",
+                )
+            ]
+        return []
+
+    actions: list[_StationAction] = []
+    if summary.has_unfinished_replace:
+        actions.append(
+            _StationAction(
+                kind="unfinished_replace",
+                command="replace",
+                reason="unfinished replacement",
+            )
+        )
+    if summary.token_status == "pending":
+        actions.append(
+            _StationAction(
+                kind="token_pending",
+                command="enrol",
+                reason="written without a fleet token (token pending)",
+            )
+        )
+    if summary.has_open_revocation:
+        actions.append(
+            _StationAction(
+                kind="open_revocation",
+                command="enrol",
+                reason="token revocation still open",
+            )
+        )
+
+    if server_queried:
+        if summary.has_delivered_event and lifecycle == "prepared":
+            actions.append(
+                _StationAction(
+                    kind="ledger_delivered_server_prepared",
+                    command="deliver",
+                    reason="ledger says delivered but server says prepared",
+                )
+            )
+        elif not summary.has_delivered_event and lifecycle in {"delivered", "reporting"}:
+            actions.append(
+                _StationAction(
+                    kind="server_delivered_ledger_missing",
+                    command="deliver",
+                    reason=f"server says {lifecycle} but ledger has no delivered event",
+                )
+            )
+        elif summary.token_status == "on_medium" and server_doc is None:
+            actions.append(
+                _StationAction(
+                    kind="missing_on_server",
+                    command="replace",
+                    reason="not registered on the fleet server",
+                )
+            )
+        elif summary.token_status == "none" and last_seen_at is None:
+            actions.append(
+                _StationAction(
+                    kind="no_token_unseen",
+                    command="enrol",
+                    reason="written without a fleet token and never seen on the fleet server",
+                    prefix="set fleet_url and run",
+                    include_status_fallback=True,
+                )
+            )
+
+    return actions
+
+
 def _build_station_status_row(
     *,
     summary: _LedgerStationSummary,
@@ -515,95 +695,19 @@ def _build_station_status_row(
         version, slot, slot_accepted = None, None, None
 
     duplicate_active = server_queried and duplicate_alert is not None
-    action_parts: list[str] = []
-
-    if summary.in_progress:
-        pid_note = (
-            f" (PID {summary.in_progress_pid})" if summary.in_progress_pid is not None else ""
-        )
-        if not summary.written:
-            action_parts.append(
-                f"write in progress{pid_note}: wait for it to finish and re-check with "
-                f"'provision.py status {batch_arg}'"
-            )
-        else:
-            action_parts.append(
-                f"operation in progress{pid_note}: wait for it to finish and re-check with "
-                f"'provision.py status {batch_arg}'"
-            )
-    elif summary.has_unfinished_write:
-        if server_queried and lifecycle == "retired":
-            action_parts.append(
-                f"server says retired while ledger has unfinished write: run "
-                f"'provision.py retire {batch_arg} --station {st_arg}'"
-            )
-        elif server_queried and (
-            last_seen_at is not None or lifecycle in {"delivered", "reporting"}
-        ):
-            action_parts.append(
-                f"station already reported on server ({lifecycle or 'seen'}) while ledger has "
-                f"unfinished write: run 'provision.py replace {batch_arg} --station {st_arg}'"
-            )
-        else:
-            action_parts.append(
-                f"unfinished or interrupted write: run 'provision.py write {batch_arg} "
-                f"--station {st_arg}'"
-            )
-    elif not summary.written and in_batch:
-        action_parts.append(
-            f"not written yet: run 'provision.py write {batch_arg} --station {st_arg}'"
-        )
-
-    if summary.has_unfinished_replace:
-        action_parts.append(
-            f"unfinished replace: run 'provision.py replace {batch_arg} --station {st_arg}'"
-        )
-    if summary.written and not summary.is_retired and summary.token_status == "pending":
-        action_parts.append(
-            f"written without a fleet token: run 'provision.py enrol {batch_arg} "
-            f"--station {st_arg}'"
-        )
-    if summary.has_open_revocation:
-        action_parts.append(
-            f"token revocation still open: run 'provision.py enrol {batch_arg} --station {st_arg}'"
-        )
+    shared_actions = _decide_station_actions(
+        summary=summary,
+        in_batch=in_batch,
+        server_queried=server_queried,
+        server_doc=server_doc,
+        lifecycle=lifecycle,
+        last_seen_at=last_seen_at,
+    )
+    action_parts: list[str] = [
+        action.format_for_status(batch_arg=batch_arg, st_arg=st_arg) for action in shared_actions
+    ]
 
     if server_queried:
-        # Lifecycle disagreement between server and ledger (R2).
-        if summary.is_retired:
-            if lifecycle in {"prepared", "delivered", "reporting"}:
-                action_parts.append(
-                    f"ledger says retired but server says {lifecycle}: run "
-                    f"'provision.py retire {batch_arg} --station {st_arg}'"
-                )
-        elif summary.written:
-            if lifecycle == "retired":
-                action_parts.append(
-                    f"server says retired but ledger says {summary.ledger_state}: run "
-                    f"'provision.py retire {batch_arg} --station {st_arg}'"
-                )
-            elif summary.has_delivered_event and lifecycle == "prepared":
-                action_parts.append(
-                    f"ledger says delivered but server says prepared: run "
-                    f"'provision.py deliver {batch_arg} --station {st_arg}'"
-                )
-            elif not summary.has_delivered_event and lifecycle in {"delivered", "reporting"}:
-                action_parts.append(
-                    f"server says {lifecycle} but ledger has no delivered event: run "
-                    f"'provision.py deliver {batch_arg} --station {st_arg}'"
-                )
-            elif summary.token_status == "on_medium" and server_doc is None:
-                action_parts.append(
-                    f"not registered on the fleet server: run 'provision.py replace {batch_arg} "
-                    f"--station {st_arg}'"
-                )
-            elif summary.token_status == "none" and last_seen_at is None:
-                action_parts.append(
-                    "written without a fleet token and never seen on the fleet server: "
-                    f"set fleet_url and run 'provision.py enrol {batch_arg} --station {st_arg}' "
-                    f"or re-check with 'provision.py status {batch_arg}'"
-                )
-
         # Unseen / bootloader diagnostic (only when server was queried, R2 & R3!).
         written_dt = parse_utc_timestamp(summary.written_at)
         unseen_since_write = not _is_seen_since_written(
@@ -1082,39 +1186,47 @@ def _classify_station_for_deliver(
 
     ``plan_kind`` is one of ``"deliver"``, ``"heal"``, ``"already"``, ``"stay"``, or
     raises :class:`LifecycleError` for an explicitly named retired station (R11).
+    Uses :func:`_decide_station_actions` so ``deliver`` and ``status`` always name the
+    exact same next command (R3).
     """
     server_lifecycle = (
         _clean_server_str(server_doc.get("lifecycle"), redactor=redactor)
         if server_doc is not None
         else None
     )
+    last_report_raw = server_doc.get("last_report_at") if server_doc is not None else None
+    last_report_at = last_report_raw if isinstance(last_report_raw, str) else None
+
+    shared_actions = _decide_station_actions(
+        summary=summary,
+        in_batch=True,
+        server_queried=True,
+        server_doc=server_doc,
+        lifecycle=server_lifecycle,
+        last_seen_at=last_report_at,
+    )
+
+    if summary.in_progress:
+        return "stay", shared_actions[0].format_for_deliver(), server_lifecycle
 
     if summary.is_retired or server_lifecycle == "retired":
         if single_station_mode:
             raise LifecycleError(f"station {st_spec.name!r} is retired and cannot be delivered")
+        if shared_actions:
+            return "stay", shared_actions[0].format_for_deliver(), server_lifecycle
         return "stay", "retired", server_lifecycle
 
-    if summary.has_unfinished_write:
-        return "stay", "unfinished write in ledger (run 'provision.py write')", server_lifecycle
-    if not summary.written or summary.station_id is None:
-        return "stay", "not written yet (run 'provision.py write')", server_lifecycle
-    if summary.has_unfinished_replace:
-        return (
-            "stay",
-            "unfinished replacement in ledger (run 'provision.py replace')",
-            server_lifecycle,
-        )
-    if summary.token_status == "pending":
-        return "stay", "token is pending (run 'provision.py enrol')", server_lifecycle
-    if summary.has_open_revocation:
-        return (
-            "stay",
-            "token revocation still open (run 'provision.py enrol')",
-            server_lifecycle,
-        )
+    blocking_actions = [
+        action
+        for action in shared_actions
+        if action.kind
+        not in {"ledger_delivered_server_prepared", "server_delivered_ledger_missing"}
+    ]
+    if blocking_actions:
+        return "stay", blocking_actions[0].format_for_deliver(), server_lifecycle
 
     if server_doc is None:
-        return "stay", "not registered on the fleet server (run 'provision.py replace')", None
+        return "stay", "not registered on the fleet server", None
 
     if server_lifecycle in {"delivered", "reporting"}:
         if summary.has_delivered_event:
@@ -1124,8 +1236,6 @@ def _classify_station_for_deliver(
     if server_lifecycle != "prepared":
         return "stay", f"unexpected server lifecycle {server_lifecycle!r}", server_lifecycle
 
-    last_report_raw = server_doc.get("last_report_at")
-    last_report_at = last_report_raw if isinstance(last_report_raw, str) else None
     if not _is_seen_since_written(written_at=summary.written_at, last_seen_at=last_report_at):
         if single_station_mode and unseen:
             if last_report_at is None:
@@ -1307,17 +1417,6 @@ def deliver_batch(
         sdoc = server_by_id.get(summary.station_id) if summary.station_id is not None else None
         if summary.in_progress:
             in_progress_names.append(st.name)
-            srv_lc = (
-                _clean_server_str(sdoc.get("lifecycle"), redactor=active_redactor)
-                if sdoc is not None
-                else None
-            )
-            lifecycles_by_name[st.name] = srv_lc
-            pid_note = (
-                f" (PID {summary.in_progress_pid})" if summary.in_progress_pid is not None else ""
-            )
-            staying.append((st, f"operation in progress in another process{pid_note}"))
-            continue
         kind, reason, srv_lc = _classify_station_for_deliver(
             st_spec=st,
             summary=summary,
