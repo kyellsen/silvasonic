@@ -1,0 +1,23 @@
+[package]
+name = "silvasonic-network-helper"
+version = "0.9.6"
+edition = "2021"
+rust-version = "1.85"
+description = "The station's network helper: Wi-Fi through NetworkManager for the Station API, over one Unix socket"
+license-file = "../../LICENCE"
+
+[[bin]]
+name = "silvasonic-network-helper"
+path = "src/main.rs"
+
+[dependencies]
+nix = { version = "0.31", default-features = false, features = ["fs", "user"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing", "macros"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -317,6 +317,7 @@ class StandinState:
     fail_next_checkpoint_destroy_with_rollback: bool = False
     fail_next_property_reads: dict[tuple[str, str], list[str | None]] = field(default_factory=dict)
     activate_call_delay_s: float = 0.0
+    wifi_state_reads: int = 0
     next_activation: ActivationPlan = field(default_factory=ActivationPlan)
     checkpoints_created: list[dict[str, Any]] = field(default_factory=list)
     checkpoints_destroyed: list[str] = field(default_factory=list)
@@ -465,6 +466,8 @@ class NetworkManagerStandin:
         self._settings_iface: Any | None = None
         self._wifi_dev_iface: Any | None = None
         self._wifi_wireless_iface: Any | None = None
+        self._wifi_active_iface: Any | None = None
+        self._wifi_active_wrong_state_iface: Any | None = None
         self._conn_ifaces: dict[str, Any] = {}
         self._checkpoint_ifaces: dict[str, Any] = {}
         self._activation_tasks: set[asyncio.Task[None]] = set()
@@ -541,6 +544,17 @@ class NetworkManagerStandin:
         assert self._bus is not None
         self._bus.add_message_handler(lambda _msg: True)
 
+    def set_wrong_active_wifi_state_type(self, enabled: bool) -> None:
+        """Swap Wi-Fi ActiveConnection.State between valid ``u`` and wrong-type ``s`` ('oops')."""
+        assert self._bus is not None
+        assert self._wifi_active_iface is not None
+        assert self._wifi_active_wrong_state_iface is not None
+        current = self._wifi_active_iface if enabled else self._wifi_active_wrong_state_iface
+        replacement = self._wifi_active_wrong_state_iface if enabled else self._wifi_active_iface
+        with contextlib.suppress(Exception):
+            self._bus.unexport(self.WIFI_ACTIVE_PATH, current)
+        self._bus.export(self.WIFI_ACTIVE_PATH, replacement)
+
     def trigger_checkpoint_rollback(self, cp_path: str | None = None) -> None:
         """Fire checkpoint rollback immediately (deterministic alternative to wall-clock timers)."""
         targets = [cp_path] if cp_path is not None else list(self.state.checkpoints.keys())
@@ -553,6 +567,16 @@ class NetworkManagerStandin:
                 rec.timer_task.cancel()
             self._unexport_checkpoint(path)
             self._apply_rollback(rec, auto=True)
+
+    def emit_wifi_state_changed(
+        self,
+        new_state: int,
+        old_state: int,
+        reason: int = 0,
+    ) -> None:
+        """Emit a ``Device.StateChanged`` signal on the Wi-Fi device."""
+        assert self._wifi_dev_iface is not None
+        self._wifi_dev_iface.state_changed(new_state, old_state, reason)
 
     def complete_activation(
         self,
@@ -1157,6 +1181,7 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="State", sig="u", access=prop_access.READ)
             def state(self) -> Any:
+                st.wifi_state_reads += 1
                 return st.wifi_state
 
             @_dbus_prop(dbus_service, name="StateReason", sig="(uu)", access=prop_access.READ)
@@ -1299,6 +1324,11 @@ class NetworkManagerStandin:
                     return st.active_wifi_state
                 return NM_ACTIVE_CONNECTION_STATE_ACTIVATED
 
+        class ActiveConnWrongStateIface(ActiveConnIface):
+            @_dbus_prop(dbus_service, name="State", sig="s", access=prop_access.READ)
+            def state(self) -> Any:
+                return "oops"
+
         class Ip4ConfigIface(dbus_service.ServiceInterface):
             def __init__(self, *, kind: str) -> None:
                 super().__init__(NM_IP4_CONFIG_IFACE)
@@ -1332,8 +1362,10 @@ class NetworkManagerStandin:
         self._export(self.ETH_DEV_PATH, EthDeviceIface())
         self._export(self.WIFI_DEV_PATH, self._wifi_dev_iface)
         self._export(self.WIFI_DEV_PATH, self._wifi_wireless_iface)
+        self._wifi_active_iface = ActiveConnIface(kind="wifi")
+        self._wifi_active_wrong_state_iface = ActiveConnWrongStateIface(kind="wifi")
         self._export(self.ETH_ACTIVE_PATH, ActiveConnIface(kind="eth"))
-        self._export(self.WIFI_ACTIVE_PATH, ActiveConnIface(kind="wifi"))
+        self._export(self.WIFI_ACTIVE_PATH, self._wifi_active_iface)
         self._export(self.AP_ACTIVE_PATH, ActiveConnIface(kind="ap"))
         self._export(self.ETH_IP4_PATH, Ip4ConfigIface(kind="eth"))
         self._export(self.WIFI_IP4_PATH, Ip4ConfigIface(kind="wifi"))

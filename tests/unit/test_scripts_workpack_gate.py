@@ -814,6 +814,43 @@ class TestR3NotRunHereNotice:
         assert cargo[0][0] == "test"
         assert cargo[0][-4:] == ["-p", "silvasonic-recorder", "--test", "native_units"]
 
+    def test_network_helper_crate_change_builds_binary_before_integration_suite(
+        self, tmp_path: Path
+    ) -> None:
+        """Changing ``crates/silvasonic-network-helper/`` builds the binary before integration."""
+        harness = _build_harness(tmp_path)
+        harness.commit({"Cargo.toml": "[workspace]\n"})
+        base = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=harness.clone,
+            env=_clean_git_env(),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        harness.commit({"crates/silvasonic-network-helper/src/lib.rs": "// edited\n"})
+
+        result, calls, _socket = harness.run_gate(
+            with_socket=True, extra_env={"WORKPACK_GATE_BASE": base}
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        build_idx = next(
+            idx
+            for idx, call in enumerate(calls)
+            if call["tool"] == "cargo"
+            and call["argv"]
+            == ["build", "--bin", "silvasonic-network-helper", "--offline", "--locked"]
+        )
+        int_idx = next(
+            idx
+            for idx, call in enumerate(calls)
+            if call["tool"] == "pytest"
+            and "-m" in call["argv"]
+            and call["argv"][call["argv"].index("-m") + 1] == "integration"
+        )
+        assert build_idx < int_idx, calls
+
 
 @pytest.mark.unit
 class TestR9VenvSyncCheck:

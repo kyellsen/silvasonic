@@ -21,9 +21,12 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
+
+import pytest
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[4]
 CONTRACTS_DIR: Final = REPO_ROOT / "contracts" / "network-helper"
@@ -49,6 +52,69 @@ def make_short_clone_dir(prefix: str = "nh-") -> Path:
     return created
 
 
+def python_helper_command() -> list[str]:
+    """Return the command vector for the Python network-helper implementation."""
+    return [sys.executable, "-m", "silvasonic.network_helper"]
+
+
+def find_rust_network_helper_binary(repo_root: Path | None = None) -> Path | None:
+    """Locate the native Rust ``silvasonic-network-helper`` binary.
+
+    Search order:
+    1. ``SILVASONIC_NETWORK_HELPER_BIN`` when set (never falls through if invalid).
+    2. ``<repo_root>/target/debug/silvasonic-network-helper``.
+    3. ``<repo_root>/target/release/silvasonic-network-helper``.
+    4. ``silvasonic-network-helper`` on ``PATH``.
+    """
+    override = os.environ.get(HELPER_BIN_ENV, "").strip()
+    if override:
+        candidate = Path(override)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        return None
+    root = REPO_ROOT if repo_root is None else repo_root
+    for rel in (
+        "target/debug/silvasonic-network-helper",
+        "target/release/silvasonic-network-helper",
+    ):
+        candidate = root / rel
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    on_path = shutil.which("silvasonic-network-helper")
+    return Path(on_path) if on_path else None
+
+
+def is_native_helper_required() -> bool:
+    """Return True when CI demands hard failures instead of skipping a missing Rust binary."""
+    return (
+        os.environ.get("SILVASONIC_REQUIRE_NATIVE_TOOLS", "").strip().lower()
+        in ("1", "true", "yes")
+        or bool(os.environ.get("SILVASONIC_BUILT_SERVICES", "").strip())
+        or os.environ.get("CI", "").strip().lower() == "true"
+    )
+
+
+def require_rust_network_helper_binary(repo_root: Path | None = None) -> Path:
+    """Return the Rust ``silvasonic-network-helper`` binary, skipping locally or failing in CI."""
+    override = os.environ.get(HELPER_BIN_ENV, "").strip()
+    if override:
+        candidate = Path(override)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        pytest.fail(f"{HELPER_BIN_ENV} points to a missing or non-executable file: {override}")
+    binary = find_rust_network_helper_binary(repo_root=repo_root)
+    if binary is None:
+        message = (
+            "Native silvasonic-network-helper binary not built "
+            "(build with `cargo build -p silvasonic-network-helper` or set "
+            f"{HELPER_BIN_ENV})"
+        )
+        if is_native_helper_required():
+            pytest.fail(message)
+        pytest.skip(message)
+    return binary
+
+
 def helper_command() -> list[str]:
     """Resolve the network-helper command from ``SILVASONIC_NETWORK_HELPER_BIN`` or Python."""
     override = os.environ.get(HELPER_BIN_ENV, "").strip()
@@ -56,7 +122,7 @@ def helper_command() -> list[str]:
         if Path(override).exists():
             return [override]
         return shlex.split(override)
-    return [sys.executable, "-m", "silvasonic.network_helper"]
+    return python_helper_command()
 
 
 def _pythonpath_for_subprocess() -> str:
@@ -173,6 +239,7 @@ class HelperProcess:
         state_dir: Path | None = None,
         state_path: Path | None = None,
         socket_path: Path | None = None,
+        command: Sequence[str] | None = None,
     ) -> None:
         self.work_dir = work_dir
         self.socket_path = socket_path or (work_dir / "helper.sock")
@@ -181,6 +248,7 @@ class HelperProcess:
         self.notify_path = str(work_dir / "n.sock")
         self.dbus_address = dbus_address
         self.extra_env = dict(extra_env or {})
+        self._command = list(command) if command is not None else None
         self._notify_sock: socket.socket | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._stdout_path = work_dir / "helper.stdout.log"
@@ -226,7 +294,7 @@ class HelperProcess:
         )
         self._stdout_file = self._stdout_path.open("w", encoding="utf-8")
         self._stderr_file = self._stderr_path.open("w", encoding="utf-8")
-        self._argv = helper_command()
+        self._argv = list(self._command) if self._command is not None else helper_command()
         self._proc = subprocess.Popen(
             self._argv,
             stdout=self._stdout_file,

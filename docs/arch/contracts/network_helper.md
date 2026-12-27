@@ -11,7 +11,7 @@
 
 **AS-IS:** The network helper is the single privileged host daemon that talks to NetworkManager over the system D-Bus to read station uplink state, scan for Wi-Fi networks, manage Wi-Fi client profiles, toggle the Wi-Fi radio, persist the regulatory country, and run checkpoint-guarded connection trials. The Station API is its sole client over a local Unix domain socket.
 
-This contract defines the complete process boundary — wire schema, framing, check order, error mapping, strictness, secret hygiene, socket hardening, environment variables, exit codes, readiness signalling, and on-disk state files — so any implementation (Python today, Rust in ADR-0059 step 1) is drop-in interchangeable without touching the Station API.
+This contract defines the complete process boundary — wire schema, framing, check order, error mapping, strictness, secret hygiene, socket hardening, environment variables, exit codes, readiness signalling, and on-disk state files — so implementations are drop-in interchangeable without touching the Station API. Two implementations exist and pass the black-box integration suite (`services/network-helper/tests/integration/`): the Python implementation (`services/network-helper`) and the Rust implementation (`crates/silvasonic-network-helper`, [ADR-0059](../../adr/0059-station-services-to-rust.md) step 1). Stations currently run the Python implementation; once stations switch to the Rust binary, the Python implementation is removed in the release after the exchange (**TO-BE**).
 
 ## 2. Transport & Framing (AS-IS)
 

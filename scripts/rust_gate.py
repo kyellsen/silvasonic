@@ -89,6 +89,11 @@ def cmd_rust_build_recorder(cargo: str = "cargo") -> list[str]:
     return [cargo, "build", "--bin", "silvasonic-recorder", "--locked"]
 
 
+def cmd_rust_build_network_helper(cargo: str = "cargo") -> list[str]:
+    """Build the ``cargo build`` command for the native network-helper binary."""
+    return [cargo, "build", "--bin", "silvasonic-network-helper", "--locked"]
+
+
 def _skip_note(label: str) -> StageNote | None:
     """Return a StageNote if Rust checks are delegated or skipped, else None.
 
@@ -185,6 +190,30 @@ def build_recorder_binary() -> StageNote | None:
     return None
 
 
+def build_network_helper_binary() -> StageNote | None:
+    """Build ``target/debug/silvasonic-network-helper`` for Integration tests.
+
+    Never delegates to the GitHub ``rust`` job: the ``ci`` job runs Integration
+    tests directly against ``target/debug/silvasonic-network-helper`` even when
+    ``Rust Static`` and ``Rust Tests`` run in the parallel ``rust`` job.
+    """
+    cargo = find_tool("cargo")
+    if cargo is None:
+        print(
+            "  ❌ cargo not found: native silvasonic-network-helper binary cannot be built "
+            "for Integration tests. Put cargo on PATH."
+        )
+        sys.exit(1)
+
+    env = rust_env()
+    cmd = cmd_rust_build_network_helper(cargo)
+    print_step(f"Build Network Helper: {' '.join(cmd)}")
+    result = run_capped(cmd, stage="Build Network Helper", cwd=PROJECT_ROOT, env=env)
+    if result.returncode != 0:
+        sys.exit(result.returncode)
+    return None
+
+
 def main() -> None:
     """CLI entry point for ``just check-rust`` and ``just test-rust``."""
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
@@ -197,16 +226,23 @@ def main() -> None:
         run_rust_tests()
         print_success("Rust tests passed.")
     elif mode == "build":
-        print_header("Build Native Recorder Binary")
+        print_header("Build Native Rust Binaries")
         build_recorder_binary()
-        print_success("Native Recorder binary built.")
+        build_network_helper_binary()
+        print_success("Native Rust binaries built.")
+    elif mode == "build-network-helper":
+        print_header("Build Native Network Helper Binary")
+        build_network_helper_binary()
+        print_success("Native Network Helper binary built.")
     elif mode == "all":
         print_header("Rust Static Checks + Tests")
         check_rust_static()
         run_rust_tests()
         print_success("Rust static checks and tests passed.")
     else:
-        print_error("Usage: python3 scripts/rust_gate.py <static|test|build|all>")
+        print_error(
+            "Usage: python3 scripts/rust_gate.py <static|test|build|build-network-helper|all>"
+        )
         sys.exit(2)
 
 

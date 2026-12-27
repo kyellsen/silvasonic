@@ -246,6 +246,7 @@ class TestOptInCoverage:
         with (
             patch.object(test_runner, "ensure_initialized"),
             patch.object(test_runner, "configure_podman_env"),
+            patch.object(test_runner, "build_network_helper_for_tests", return_value=0),
             patch.object(test_runner, "_pytest", side_effect=fake_pytest),
             patch.object(test_runner, "run_rust", return_value=0),
             pytest.raises(SystemExit) as ended,
@@ -737,12 +738,16 @@ class TestTierFilteredJustTest:
         monkeypatch.delenv("GITHUB_REF", raising=False)
         with (
             patch.object(tiers, "changed_paths", return_value=(changed_path,)),
+            patch.object(
+                test_runner, "build_network_helper_for_tests", return_value=0
+            ) as mock_build_nh,
             patch.object(test_runner, "_pytest", return_value=0) as mock_pytest,
             patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
         ):
             code = test_runner.run_test()
 
         assert code == 0
+        mock_build_nh.assert_called_once()
         mock_pytest.assert_called_once()
         mock_rust.assert_called_once()
 
@@ -752,14 +757,37 @@ class TestTierFilteredJustTest:
         monkeypatch.delenv("TIERS_BASE", raising=False)
         monkeypatch.delenv("GITHUB_REF", raising=False)
         with (
+            patch.object(
+                test_runner, "build_network_helper_for_tests", return_value=0
+            ) as mock_build_nh,
             patch.object(test_runner, "_pytest", return_value=0) as mock_pytest,
             patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
         ):
             code = test_runner.run_test()
 
         assert code == 0
+        mock_build_nh.assert_called_once()
         mock_pytest.assert_called_once()
         mock_rust.assert_called_once()
+
+    def test_run_integration_builds_network_helper_before_pytest(self) -> None:
+        events: list[str] = []
+
+        def fake_build() -> int:
+            events.append("build")
+            return 0
+
+        def fake_pytest(_marker: str, _cmd: list[str]) -> int:
+            events.append("pytest")
+            return 0
+
+        with (
+            patch.object(test_runner, "build_network_helper_for_tests", side_effect=fake_build),
+            patch.object(test_runner, "_pytest", side_effect=fake_pytest),
+        ):
+            assert test_runner.run_integration() == 0
+
+        assert events == ["build", "pytest"]
 
     def test_local_tag_at_head_runs_full_dev_test_suite_without_github_ref(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -816,6 +844,7 @@ class TestTierFilteredJustTest:
         monkeypatch.delenv("GITHUB_REF", raising=False)
         with (
             patch.object(test_runner, "PROJECT_ROOT", repo),
+            patch.object(test_runner, "build_network_helper_for_tests", return_value=0),
             patch.object(test_runner, "_pytest", return_value=0) as mock_pytest,
             patch.object(test_runner, "run_rust", return_value=0) as mock_rust,
         ):

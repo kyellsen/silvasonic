@@ -1,9 +1,10 @@
-"""Container-free integration tests for native network-helper daemon (ADR-0042, S9-3).
+"""Container-free integration tests for native network-helper daemon (ADR-0042, ADR-0059).
 
-Boots ``python -m silvasonic.network_helper`` as a real subprocess with
-``SILVASONIC_DEVELOPMENT_MODE=false``, ``SILVASONIC_NETWORK_HELPER_ALLOWED_USERS``,
-a nested socket directory emulating ``/run/silvasonic/network-helper/network-helper.sock``,
-and a real ``AF_UNIX`` ``NOTIFY_SOCKET``.
+Boots the selected helper implementation (Python or Rust via ``helper_cmd``) as a
+real subprocess with ``SILVASONIC_DEVELOPMENT_MODE=false``,
+``SILVASONIC_NETWORK_HELPER_ALLOWED_USERS``, a nested socket directory emulating
+``/run/silvasonic/network-helper/network-helper.sock``, and a real ``AF_UNIX``
+``NOTIFY_SOCKET``.
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import signal
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 import uuid
 from collections.abc import Iterator
@@ -78,7 +78,7 @@ class TestNativeNetworkHelperSubprocess:
     """Real subprocess checks for ALLOWED_USERS, sd_notify, nested 0660 socket, and JSON logs."""
 
     def test_native_daemon_notifies_ready_serves_allowed_user_emits_json_and_stops(
-        self, short_tmp_dir: Path, tmp_path: Path
+        self, helper_cmd: list[str], short_tmp_dir: Path, tmp_path: Path
     ) -> None:
         current_user = pwd.getpwuid(os.getuid()).pw_name
         nested_dir = short_tmp_dir / "silvasonic" / "network-helper"
@@ -101,7 +101,7 @@ class TestNativeNetworkHelperSubprocess:
                 }
             )
             proc = subprocess.Popen(
-                [sys.executable, "-m", "silvasonic.network_helper"],
+                helper_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -156,7 +156,7 @@ class TestNativeNetworkHelperSubprocess:
                     proc.wait(timeout=5.0)
 
     def test_unknown_allowed_user_exits_nonzero_with_json_error_and_never_binds_socket(
-        self, short_tmp_dir: Path, tmp_path: Path
+        self, helper_cmd: list[str], short_tmp_dir: Path, tmp_path: Path
     ) -> None:
         nested_dir = short_tmp_dir / "silvasonic" / "network-helper"
         nested_dir.mkdir(parents=True)
@@ -177,7 +177,7 @@ class TestNativeNetworkHelperSubprocess:
                 }
             )
             result = subprocess.run(
-                [sys.executable, "-m", "silvasonic.network_helper"],
+                helper_cmd,
                 capture_output=True,
                 text=True,
                 env=env,
@@ -210,7 +210,7 @@ class TestNativeNetworkHelperSubprocess:
 
     @pytest.mark.skipif(os.getuid() == 0, reason="requires non-root caller to differ from root")
     def test_allowed_users_root_rejects_non_root_peer_differing_from_default_self_uid(
-        self, short_tmp_dir: Path, tmp_path: Path
+        self, helper_cmd: list[str], short_tmp_dir: Path, tmp_path: Path
     ) -> None:
         """L5: ALLOWED_USERS=root resolves uid 0 and rejects a non-root caller via SO_PEERCRED."""
         nested_dir = short_tmp_dir / "silvasonic" / "network-helper"
@@ -233,7 +233,7 @@ class TestNativeNetworkHelperSubprocess:
                 }
             )
             proc = subprocess.Popen(
-                [sys.executable, "-m", "silvasonic.network_helper"],
+                helper_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -265,3 +265,74 @@ class TestNativeNetworkHelperSubprocess:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=5.0)
+
+    def test_non_utf8_env_vars_never_panic_startup(
+        self, helper_cmd: list[str], short_tmp_dir: Path, tmp_path: Path
+    ) -> None:
+        """M5: unrelated non-UTF-8 env var is ignored; invalid-UTF-8 helper var exits 1 JSON."""
+        current_user = pwd.getpwuid(os.getuid()).pw_name
+        nested_dir = short_tmp_dir / "silvasonic" / "network-helper"
+        nested_dir.mkdir(parents=True)
+        os.chmod(nested_dir, 0o750)
+        sock_path = nested_dir / "network-helper.sock"
+        notify_path = str(short_tmp_dir / "n.sock")
+        non_utf8 = os.fsdecode(b"a\xff")
+
+        # 1. Unrelated non-UTF-8 variable must not disrupt startup at all.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify_sock:
+            notify_sock.bind(notify_path)
+            env = _subprocess_env(
+                {
+                    "SILVASONIC_DEVELOPMENT_MODE": "false",
+                    "SILVASONIC_NETWORK_HELPER_SOCKET": str(sock_path),
+                    "SILVASONIC_NETWORK_HELPER_SOCKET_MODE": "0660",
+                    "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS": current_user,
+                    "SILVASONIC_NETWORK_HELPER_STATE_PATH": str(tmp_path / "last_trial.json"),
+                    "NOTIFY_SOCKET": notify_path,
+                    "UNRELATED_BAD_UTF8": non_utf8,
+                }
+            )
+            proc = subprocess.Popen(
+                helper_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                assert _recv_datagram(notify_sock, timeout=10.0) == b"READY=1"
+                proc.send_signal(signal.SIGTERM)
+                assert _recv_datagram(notify_sock, timeout=5.0) == b"STOPPING=1"
+                _stdout, stderr = proc.communicate(timeout=5.0)
+                assert proc.returncode == 0, f"stderr={stderr!r}"
+                assert stderr == ""
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+
+        # 2. Non-UTF-8 value on one of our own vars exits 1 with JSON invalid_config, empty stderr.
+        bad_env = _subprocess_env(
+            {
+                "SILVASONIC_DEVELOPMENT_MODE": "false",
+                "SILVASONIC_NETWORK_HELPER_SOCKET": str(sock_path),
+                "SILVASONIC_NETWORK_HELPER_STATE_PATH": str(tmp_path / "last_trial.json"),
+                "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": non_utf8,
+            }
+        )
+        res = subprocess.run(
+            helper_cmd,
+            capture_output=True,
+            text=True,
+            env=bad_env,
+            timeout=10.0,
+            check=False,
+        )
+        assert res.returncode == 1, f"rc={res.returncode}, stderr={res.stderr!r}"
+        assert res.stderr == ""
+        parsed = [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
+        assert any(
+            entry.get("service") == "network-helper"
+            and entry.get("event") == "network_helper.invalid_config"
+            for entry in parsed
+        )

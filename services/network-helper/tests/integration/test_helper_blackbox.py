@@ -39,6 +39,7 @@ from ._harness import (
     load_wire_vectors,
     make_short_clone_dir,
     remove_tree,
+    require_rust_network_helper_binary,
 )
 from ._nm_standin import (
     NM_802_11_AP_FLAGS_PRIVACY,
@@ -50,6 +51,7 @@ from ._nm_standin import (
     NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS,
     NM_CHECKPOINT_IFACE,
     NM_DEVICE_IFACE,
+    NM_DEVICE_STATE_ACTIVATED,
     NM_DEVICE_STATE_REASON_DHCP_ERROR,
     NM_DEVICE_STATE_REASON_DHCP_FAILED,
     NM_DEVICE_STATE_REASON_DHCP_START_FAILED,
@@ -192,6 +194,67 @@ class TestBlackboxBoundary:
             result = await helper.stop()
             assert result.returncode == 0
 
+    def test_missing_rust_binary_skips_locally_and_fails_in_ci(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.delenv(HELPER_BIN_ENV, raising=False)
+        monkeypatch.delenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", raising=False)
+        monkeypatch.delenv("SILVASONIC_BUILT_SERVICES", raising=False)
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+        with pytest.raises(
+            pytest.skip.Exception, match=r"cargo build -p silvasonic-network-helper"
+        ):
+            require_rust_network_helper_binary(repo_root=tmp_path)
+
+        for env_key, env_val in (
+            ("SILVASONIC_REQUIRE_NATIVE_TOOLS", "1"),
+            ("SILVASONIC_BUILT_SERVICES", "api"),
+            ("CI", "true"),
+        ):
+            monkeypatch.delenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", raising=False)
+            monkeypatch.delenv("SILVASONIC_BUILT_SERVICES", raising=False)
+            monkeypatch.delenv("CI", raising=False)
+            monkeypatch.setenv(env_key, env_val)
+            with pytest.raises(
+                pytest.fail.Exception, match=r"cargo build -p silvasonic-network-helper"
+            ):
+                require_rust_network_helper_binary(repo_root=tmp_path)
+
+    def test_invalid_rust_binary_override_fails_instead_of_falling_back(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """L3: an explicit SILVASONIC_NETWORK_HELPER_BIN that is missing/non-exec must fail."""
+        debug_bin = tmp_path / "target" / "debug" / "silvasonic-network-helper"
+        debug_bin.parent.mkdir(parents=True)
+        debug_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        debug_bin.chmod(0o755)
+
+        monkeypatch.delenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", raising=False)
+        monkeypatch.delenv("SILVASONIC_BUILT_SERVICES", raising=False)
+        monkeypatch.delenv("CI", raising=False)
+
+        missing = tmp_path / "target" / "relase" / "silvasonic-network-helper"
+        monkeypatch.setenv(HELPER_BIN_ENV, str(missing))
+        with pytest.raises(pytest.fail.Exception) as exc_info:
+            require_rust_network_helper_binary(repo_root=tmp_path)
+        assert HELPER_BIN_ENV in str(exc_info.value)
+        assert str(missing) in str(exc_info.value)
+
+        non_exec = tmp_path / "not-executable"
+        non_exec.write_text("plain", encoding="utf-8")
+        non_exec.chmod(0o644)
+        monkeypatch.setenv(HELPER_BIN_ENV, str(non_exec))
+        with pytest.raises(pytest.fail.Exception) as exc_info_2:
+            require_rust_network_helper_binary(repo_root=tmp_path)
+        assert HELPER_BIN_ENV in str(exc_info_2.value)
+        assert str(non_exec) in str(exc_info_2.value)
+
 
 # --- R5: Private bus isolation, strict NM 1.52 signatures, missing dbus-daemon ---
 
@@ -200,6 +263,7 @@ class TestBlackboxBoundary:
 class TestPrivateBusAndStandin:
     """Proves private bus isolation, strict NM 1.52 type checks, and skip/CI-fail rules."""
 
+    @pytest.mark.usefixtures("helper_cmd")
     async def test_never_reaches_host_system_bus(
         self,
         private_bus: tuple[Path, PrivateDBusDaemon],
@@ -577,6 +641,7 @@ class TestWireVectorsThroughProcess:
             "internal",
         }
 
+    @pytest.mark.usefixtures("helper_cmd")
     @pytest.mark.parametrize("case", _HELPER_CASES, ids=lambda c: c["name"])
     async def test_helper_wire_case(
         self,
@@ -796,6 +861,7 @@ class TestWireVectorsThroughProcess:
                 assert forbidden not in result.stdout
                 assert forbidden not in result.stderr
 
+    @pytest.mark.usefixtures("helper_cmd")
     @pytest.mark.parametrize("case", _OPERATOR_CASES, ids=lambda c: c["name"])
     async def test_operator_case(
         self,
@@ -1637,6 +1703,7 @@ def _send_golden_bytes(payload: dict[str, Any]) -> bytes:
 
 
 @pytest.mark.integration
+@pytest.mark.usefixtures("helper_cmd")
 class TestGoldenAnswersThroughProcess:
     """Holds the live helper binary to every golden response & error file (exact key sets)."""
 
@@ -1949,6 +2016,7 @@ class TestGoldenAnswersThroughProcess:
 
 
 @pytest.mark.integration
+@pytest.mark.usefixtures("helper_cmd")
 class TestOperationsAndSafetyThroughProcess:
     """Full end-to-end behavioural coverage through the external helper process and D-Bus."""
 
@@ -3424,7 +3492,22 @@ class TestOperationsAndSafetyThroughProcess:
             assert (final["outcome"], final["reason"]) == ("rolled_back", "wrong_password")
             # The outcome is reported once the station is back, not before.
             st = await helper.call_op("status")
+            assert st["ok"] is True
             assert st["result"]["wifi"]["link"]["network_id"] == old_id
+
+            # H1: emit far more than zbus's 64-message signal queue after way-back activation
+            # and verify the helper remains responsive on subsequent requests.
+            for _ in range(200):
+                standin.emit_wifi_state_changed(
+                    NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_ACTIVATED, 0
+                )
+            await asyncio.sleep(0.05)
+            for _ in range(3):
+                st_after = await helper.call_op("status", timeout_s=15.0)
+                assert st_after["ok"] is True, (
+                    f"Helper went deaf after 200 post-way-back StateChanged signals: {st_after!r}"
+                )
+                assert st_after["result"]["wifi"]["link"]["network_id"] == old_id
         finally:
             assert (await helper.stop()).returncode == 0
 
@@ -3828,6 +3911,301 @@ class TestOperationsAndSafetyThroughProcess:
             assert st["result"]["wifi"]["access_point_open"] is True
             assert st["result"]["wifi"]["link"] is None
             assert st["result"]["last_trial"] is None
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_bus_restart_during_trial_does_not_spin_and_recovers_trial(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """M1: cutting and restarting the D-Bus daemon mid-trial must not spin."""
+        work_dir, daemon, standin = nm_env
+        pid = standin.seed_wifi_profile(ssid="example-bus-cut", password="secret-password-1")
+        standin.state.next_activation = ActivationPlan(hang=True)
+
+        # Omit ,guid=... so the client can reconnect cleanly after the daemon restarts.
+        path_address = f"unix:path={daemon.socket_path}"
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=path_address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+        )
+        await helper.start()
+        try:
+            conn = await helper.call_op("connect", {"network_id": pid})
+            assert conn["ok"] is True
+            assert conn["result"]["outcome"] == "running"
+
+            # Wait briefly so the trial watcher is actively waiting on StateChanged,
+            # then cut the D-Bus daemon and bring it back on the same socket path.
+            await asyncio.sleep(0.2)
+            await standin.stop()
+            daemon.stop()
+            daemon.socket_path.unlink(missing_ok=True)
+            daemon.start()
+            standin.bus_address = daemon.address
+            standin.state.wifi_state_reads = 0
+            await standin.start()
+
+            # Let the trial watcher poll across the recovered bus for ~1.5 s.
+            # At 0.5 s poll cadence, healthy watchers do ~3-6 reads; a spin does thousands.
+            await asyncio.sleep(1.5)
+            reads_after_reconnect = standin.state.wifi_state_reads
+            assert reads_after_reconnect <= 20, (
+                f"Trial watcher spun after D-Bus reconnect: {reads_after_reconnect} State reads "
+                "in 1.5 s (expected ~3 at 0.5 s poll interval)"
+            )
+
+            # Once activation finishes on the restarted bus, the trial must complete cleanly.
+            standin.complete_activation(pid)
+            finished = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert finished["outcome"] == "connected"
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_wrong_dbus_property_type_reports_internal_and_never_commits_trial(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """M3: wrongly typed ActiveConnection.State returns internal and never commits a trial."""
+        work_dir, daemon, standin = nm_env
+        old_id = standin.seed_wifi_profile(
+            ssid="example-wrong-type",
+            password="old-password-1",
+            active=True,
+            ipv4="192.0.2.20",
+        )
+        standin.set_wrong_active_wifi_state_type(True)
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"},
+        )
+        await helper.start()
+        try:
+            # 1. status must reject the wrongly typed State with error.code == "internal".
+            st = await helper.call_op("status")
+            assert st["ok"] is False, f"Expected internal error on wrong D-Bus State type: {st!r}"
+            assert st["error"]["code"] == "internal"
+
+            # 2. During a trial, wrongly typed ActiveConnection.State must NEVER commit or
+            #    delete the old profile, even if Device.State is ACTIVATED with IPv4.
+            standin.set_wrong_active_wifi_state_type(False)
+            standin.state.next_activation = ActivationPlan(hang=True)
+            upd = await helper.call_op(
+                "update_network",
+                {"network_id": old_id, "password": "new-password-2"},
+            )
+            assert upd["ok"] is True
+            new_id = upd["result"]["trial"]["network_id"]
+            standin.set_wrong_active_wifi_state_type(True)
+            standin.complete_activation(new_id)
+            # Poll last_trial.json on disk while ActiveConnection.State is broken (status itself
+            # returns internal while the property is wrong-typed).
+            deadline = asyncio.get_running_loop().time() + 10.0
+            finished: dict[str, Any] | None = None
+            while asyncio.get_running_loop().time() < deadline:
+                if helper.state_path.is_file():
+                    data = json.loads(helper.state_path.read_text(encoding="utf-8"))
+                    if data.get("outcome") != "running":
+                        finished = data
+                        break
+                await asyncio.sleep(0.05)
+            assert finished is not None, "Trial did not finish within 6s"
+            assert finished["outcome"] == "rolled_back"
+            assert finished["reason"] == "timeout"
+            assert standin.find_profile_by_uuid(old_id) is not None
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_limits_exceeded_on_status_emits_unexpected_error_json_log(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """M6: unexpected D-Bus errors during a request emit network_helper.unexpected_error."""
+        work_dir, daemon, standin = nm_env
+        standin.seed_wifi_profile(
+            ssid="example-limits",
+            password="secret-password-1",
+            active=True,
+            ipv4="192.0.2.30",
+        )
+        standin.fail_next_property_read(
+            NM_ACTIVE_CONN_IFACE,
+            "Type",
+            error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        req_id = str(uuid.uuid4())
+        try:
+            st = await helper.call_op("status", req_id=req_id)
+            assert st["ok"] is False
+            assert st["error"]["code"] == "internal"
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+        entries = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        matched = [
+            e
+            for e in entries
+            if e.get("service") == "network-helper"
+            and e.get("level") == "error"
+            and e.get("event") == "network_helper.unexpected_error"
+            and e.get("op") == "status"
+            and e.get("request_id") == req_id
+            and isinstance(e.get("error"), str)
+            and e.get("error")
+            and " " not in e.get("error", "")
+        ]
+        assert matched, f"Expected network_helper.unexpected_error JSON line, got: {entries!r}"
+
+    async def test_expected_backend_internal_error_does_not_emit_unexpected_error_log(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """L1: expected BackendInternalError (e.g. refused scan) must not log unexpected_error."""
+        work_dir, daemon, standin = nm_env
+        standin.state.fail_scan = True
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            reply = await helper.call_op("scan")
+            assert reply["ok"] is False
+            assert reply["error"]["code"] == "internal"
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+        entries = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        unexpected = [e for e in entries if e.get("event") == "network_helper.unexpected_error"]
+        assert not unexpected, (
+            f"Expected no network_helper.unexpected_error for refused scan, got: {unexpected!r}"
+        )
+        assert any(
+            e.get("event") == "network_helper.request"
+            and e.get("op") == "scan"
+            and e.get("outcome") == "internal"
+            for e in entries
+        ), f"Expected network_helper.request outcome=internal log, got: {entries!r}"
+
+    async def test_scan_preserves_discovery_order_for_equal_signal_strength(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """L2: equal-strength APs stay in GetAllAccessPoints discovery order across scans."""
+        work_dir, daemon, standin = nm_env
+        expected = [f"equal-ap-{i:02d}" for i in range(1, 9)]
+        for ssid in expected:
+            standin.seed_access_point(ssid=ssid.encode("utf-8"), strength=70)
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            for _ in range(3):
+                reply = await helper.call_op("scan")
+                assert reply["ok"] is True
+                got = [item["ssid"] for item in reply["result"]["items"]]
+                assert got == expected, (
+                    f"Equal-strength scan order drifted: {got!r} != {expected!r}"
+                )
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_restart_recovery_does_not_hang_after_many_wifi_signals(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """H1: startup return_after_restart must not leave an unpolled StateChanged stream."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        old_id = standin.seed_wifi_profile(
+            ssid="stable-restart-net",
+            password="stable-password-1",
+            active=False,
+        )
+        new_id = standin.seed_wifi_profile(
+            ssid="candidate-restart-net",
+            password="candidate-password-1",
+            active=False,
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        helper.state_dir.mkdir(parents=True, exist_ok=True)
+        helper.state_path.write_text(
+            json.dumps(
+                {
+                    "network_id": new_id,
+                    "ssid": "candidate-restart-net",
+                    "outcome": "running",
+                    "reason": None,
+                    "started_at": "2026-12-27T08:00:00Z",
+                    "finished_at": None,
+                    "replaces_network_id": old_id,
+                }
+            ),
+            encoding="utf-8",
+        )
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+
+        await helper.start()
+        try:
+            final = await _poll_trial_finished(helper, timeout_s=15.0)
+            assert final["outcome"] == "rolled_back"
+            st = await helper.call_op("status", timeout_s=15.0)
+            assert st["ok"] is True
+            assert st["result"]["wifi"]["link"]["network_id"] == old_id
+
+            for _ in range(200):
+                standin.emit_wifi_state_changed(
+                    NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_ACTIVATED, 0
+                )
+            await asyncio.sleep(0.05)
+            for _ in range(3):
+                st_after = await helper.call_op("status", timeout_s=15.0)
+                assert st_after["ok"] is True, (
+                    "Helper went deaf after 200 post-restart-recovery StateChanged signals: "
+                    f"{st_after!r}"
+                )
+                assert st_after["result"]["wifi"]["link"]["network_id"] == old_id
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_bus_restart_while_idle_does_not_fail_next_status(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """L4: restarting the bus while idle must not fail the very first subsequent status."""
+        work_dir, daemon, standin = nm_env
+        path_address = f"unix:path={daemon.socket_path}"
+        helper = HelperProcess(work_dir=work_dir, dbus_address=path_address)
+        await helper.start()
+        try:
+            st1 = await helper.call_op("status")
+            assert st1["ok"] is True
+
+            await standin.stop()
+            daemon.stop()
+            daemon.socket_path.unlink(missing_ok=True)
+            daemon.start()
+            standin.bus_address = daemon.address
+            await standin.start()
+            await asyncio.sleep(0.05)
+
+            for attempt in range(3):
+                st = await helper.call_op("status")
+                assert st["ok"] is True, (
+                    f"status call #{attempt + 1} after idle bus restart failed: {st!r}"
+                )
         finally:
             result = await helper.stop()
             assert result.returncode == 0
