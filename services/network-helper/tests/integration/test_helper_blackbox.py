@@ -2184,6 +2184,210 @@ class TestOperationsAndSafetyThroughProcess:
             result = await helper.stop()
             assert result.returncode == 0
 
+    async def test_active_password_change_copies_all_stored_settings_with_dbus_types(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """R2: active password change copies all stored settings and strips NM metadata/802-1x."""
+        work_dir, daemon, standin = nm_env
+        dbus_fast, _aio, _svc, _err = load_dbus_fast()
+        variant = dbus_fast.Variant
+        old_pw = "old-secret-canary-42"
+        new_pw = "new-secret-canary-99"
+        old_id = standin.seed_wifi_profile(
+            ssid="static-ip-net",
+            password=old_pw,
+            hidden=True,
+            priority=10,
+            timestamp=1_700_000_000,
+            autoconnect=False,
+            active=True,
+            extra_settings={
+                "connection": {
+                    "interface-name": variant("s", "wlan0"),
+                    "permissions": variant("as", ["user:operator:"]),
+                    "metered": variant("i", 1),
+                },
+                "802-11-wireless": {
+                    "seen-bssids": variant("as", ["02:00:00:00:00:01"]),
+                    "powersave": variant("u", 2),
+                    "cloned-mac-address": variant("s", "preserve"),
+                },
+                "802-1x": {
+                    "eap": variant("as", ["peap"]),
+                    "identity": variant("s", "station-user"),
+                },
+                "ipv4": {
+                    "method": variant("s", "manual"),
+                    "address-data": variant(
+                        "aa{sv}",
+                        [
+                            {
+                                "address": variant("s", "192.0.2.50"),
+                                "prefix": variant("u", 24),
+                            }
+                        ],
+                    ),
+                    "gateway": variant("s", "192.0.2.1"),
+                    "dns": variant("au", [0x350200C0]),
+                    "dns-search": variant("as", ["example.invalid"]),
+                    "route-metric": variant("x", 600),
+                },
+                "ipv6": {
+                    "method": variant("s", "disabled"),
+                },
+                "user": {
+                    "data": variant("a{ss}", {"silvasonic.note": "keep-me"}),
+                },
+            },
+        )
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            resp = await helper.call_op(
+                "update_network",
+                {"network_id": old_id, "password": new_pw},
+            )
+            assert resp["ok"] is True
+            assert old_pw not in json.dumps(resp)
+            assert new_pw not in json.dumps(resp)
+            new_id = resp["result"]["trial"]["network_id"]
+            assert new_id != old_id
+
+            final = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert final["outcome"] == "connected"
+            assert final["reason"] is None
+
+            assert standin.find_profile_by_uuid(old_id) is None
+            rec = standin.find_profile_by_uuid(new_id)
+            assert rec is not None
+
+            # Never asked NetworkManager for the old secret
+            assert not any(method == "GetSecrets" for _, method in standin.state.method_log)
+
+            # New UUID + security section
+            assert rec.settings["connection"]["uuid"] == variant("s", new_id)
+            assert rec.settings["802-11-wireless-security"]["key-mgmt"] == variant("s", "wpa-psk")
+            assert rec.settings["802-11-wireless-security"]["psk-flags"] == variant("u", 0)
+            assert rec.psk == new_pw
+
+            # Stripped NM-owned metadata and 802-1x
+            assert "timestamp" not in rec.settings["connection"]
+            assert "seen-bssids" not in rec.settings["802-11-wireless"]
+            assert "802-1x" not in rec.settings
+
+            # Preserved settings with exact D-Bus Variant signatures and values
+            assert rec.settings["connection"]["autoconnect"] == variant("b", False)
+            assert rec.settings["connection"]["autoconnect-priority"] == variant("i", 10)
+            assert rec.settings["connection"]["interface-name"] == variant("s", "wlan0")
+            assert rec.settings["connection"]["permissions"] == variant("as", ["user:operator:"])
+            assert rec.settings["connection"]["metered"] == variant("i", 1)
+            assert rec.settings["802-11-wireless"]["hidden"] == variant("b", True)
+            assert rec.settings["802-11-wireless"]["powersave"] == variant("u", 2)
+            assert rec.settings["802-11-wireless"]["cloned-mac-address"] == variant("s", "preserve")
+            assert rec.settings["ipv4"]["method"] == variant("s", "manual")
+            assert rec.settings["ipv4"]["address-data"].signature == "aa{sv}"
+            assert rec.settings["ipv4"]["address-data"].value == [
+                {"address": variant("s", "192.0.2.50"), "prefix": variant("u", 24)}
+            ]
+            assert rec.settings["ipv4"]["gateway"] == variant("s", "192.0.2.1")
+            assert rec.settings["ipv4"]["dns"] == variant("au", [0x350200C0])
+            assert rec.settings["ipv4"]["dns-search"] == variant("as", ["example.invalid"])
+            assert rec.settings["ipv4"]["route-metric"] == variant("x", 600)
+            assert rec.settings["ipv6"]["method"] == variant("s", "disabled")
+            assert rec.settings["user"]["data"] == variant("a{ss}", {"silvasonic.note": "keep-me"})
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+            assert old_pw not in result.stdout and old_pw not in result.stderr
+            assert new_pw not in result.stdout and new_pw not in result.stderr
+
+    async def test_active_password_change_to_null_removes_security_and_keeps_other_settings(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """R2: setting password=null on active profile drops security/802-1x and keeps settings."""
+        work_dir, daemon, standin = nm_env
+        dbus_fast, _aio, _svc, _err = load_dbus_fast()
+        variant = dbus_fast.Variant
+        old_id = standin.seed_wifi_profile(
+            ssid="open-upgrade-net",
+            password="old-secret-canary-77",
+            hidden=True,
+            priority=10,
+            timestamp=1_700_000_000,
+            autoconnect=False,
+            active=True,
+            extra_settings={
+                "connection": {
+                    "interface-name": variant("s", "wlan0"),
+                    "permissions": variant("as", ["user:operator:"]),
+                },
+                "802-11-wireless": {
+                    "seen-bssids": variant("as", ["02:00:00:00:00:02"]),
+                },
+                "802-1x": {
+                    "eap": variant("as", ["tls"]),
+                    "identity": variant("s", "station-user"),
+                },
+                "ipv4": {
+                    "method": variant("s", "manual"),
+                    "address-data": variant(
+                        "aa{sv}",
+                        [{"address": variant("s", "192.0.2.60"), "prefix": variant("u", 24)}],
+                    ),
+                    "gateway": variant("s", "192.0.2.1"),
+                    "dns": variant("au", [0x350200C0]),
+                },
+                "user": {
+                    "data": variant("a{ss}", {"silvasonic.note": "open-keep"}),
+                },
+            },
+        )
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            resp = await helper.call_op(
+                "update_network",
+                {"network_id": old_id, "password": None, "priority": 3, "hidden": False},
+            )
+            assert resp["ok"] is True
+            new_id = resp["result"]["trial"]["network_id"]
+            assert new_id != old_id
+
+            final = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert final["outcome"] == "connected"
+            assert standin.find_profile_by_uuid(old_id) is None
+
+            rec = standin.find_profile_by_uuid(new_id)
+            assert rec is not None
+            assert not any(method == "GetSecrets" for _, method in standin.state.method_log)
+            assert "802-11-wireless-security" not in rec.settings
+            assert rec.psk is None
+            assert "802-1x" not in rec.settings
+            assert "timestamp" not in rec.settings["connection"]
+            assert "seen-bssids" not in rec.settings["802-11-wireless"]
+            assert rec.settings["connection"]["autoconnect"] == variant("b", False)
+            assert rec.settings["connection"]["autoconnect-priority"] == variant("i", 3)
+            assert rec.settings["802-11-wireless"]["hidden"] == variant("b", False)
+            assert rec.settings["connection"]["interface-name"] == variant("s", "wlan0")
+            assert rec.settings["connection"]["permissions"] == variant("as", ["user:operator:"])
+            assert rec.settings["ipv4"]["method"] == variant("s", "manual")
+            assert rec.settings["ipv4"]["gateway"] == variant("s", "192.0.2.1")
+            assert rec.settings["ipv4"]["dns"] == variant("au", [0x350200C0])
+            assert rec.settings["user"]["data"] == variant(
+                "a{ss}", {"silvasonic.note": "open-keep"}
+            )
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+            assert "old-secret-canary-77" not in result.stdout
+            assert "old-secret-canary-77" not in result.stderr
+
     async def test_trial_rolls_back_after_short_timeout_and_persists_state_file(
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],

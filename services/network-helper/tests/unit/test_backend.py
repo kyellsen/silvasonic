@@ -173,3 +173,46 @@ class TestTrialStateStoreAndStartupRecovery:
         )
         pid4 = backend_def.seed_wifi_profile(ssid="default-no-gw-net", active=True)
         assert await backend_def.is_wifi_profile_connected(pid4) is True
+
+    async def test_in_memory_active_password_change_copies_settings_and_drops_nm_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        """InMemoryNetworkManagerBackend copies extra settings and drops NM metadata/802-1x."""
+        from pydantic import SecretStr
+
+        backend = InMemoryNetworkManagerBackend()
+        old_id = backend.seed_wifi_profile(
+            ssid="static-inmem",
+            password="old-password-1",
+            hidden=True,
+            priority=10,
+            autoconnect=False,
+            extra_settings={
+                "connection": {"timestamp": 1_700_000_000, "interface-name": "wlan0"},
+                "802-11-wireless": {"seen-bssids": ["02:00:00:00:00:01"]},
+                "802-1x": {"eap": ["peap"], "identity": "station-user"},
+                "ipv4": {"method": "manual", "gateway": "192.0.2.1"},
+                "user": {"data": {"note": "keep-me"}},
+            },
+            active=True,
+        )
+        service = NetworkHelperService(backend, state_path=tmp_path / "r2.json")
+        res = await service.update_network(
+            network.UpdateNetworkArgs(network_id=old_id, password=SecretStr("new-password-2"))
+        )
+        assert res.trial is not None
+        new_id = res.trial.network_id
+        await service.wait_for_trial_completion()
+        assert service.last_trial is not None
+        assert service.last_trial.outcome == "connected"
+        assert old_id not in backend.profiles
+        cloned = backend.profiles[new_id]
+        assert cloned.autoconnect is False
+        assert cloned.hidden is True
+        assert cloned.priority == 10
+        assert cloned.extra_settings["connection"]["interface-name"] == "wlan0"
+        assert "timestamp" not in cloned.extra_settings.get("connection", {})
+        assert "seen-bssids" not in cloned.extra_settings.get("802-11-wireless", {})
+        assert "802-1x" not in cloned.extra_settings
+        assert cloned.extra_settings["ipv4"] == {"method": "manual", "gateway": "192.0.2.1"}
+        assert cloned.extra_settings["user"] == {"data": {"note": "keep-me"}}

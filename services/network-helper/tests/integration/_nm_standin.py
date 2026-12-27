@@ -82,14 +82,26 @@ NM_1_52_SETTING_SIGNATURES: Final[dict[tuple[str, str], str]] = {
     ("connection", "timestamp"): "t",
     ("connection", "interface-name"): "s",
     ("connection", "permissions"): "as",
+    ("connection", "metered"): "i",
     ("802-11-wireless", "ssid"): "ay",
     ("802-11-wireless", "mode"): "s",
     ("802-11-wireless", "hidden"): "b",
+    ("802-11-wireless", "seen-bssids"): "as",
+    ("802-11-wireless", "powersave"): "u",
+    ("802-11-wireless", "cloned-mac-address"): "s",
     ("802-11-wireless-security", "key-mgmt"): "s",
     ("802-11-wireless-security", "psk"): "s",
     ("802-11-wireless-security", "psk-flags"): "u",
+    ("802-1x", "eap"): "as",
+    ("802-1x", "identity"): "s",
     ("ipv4", "method"): "s",
+    ("ipv4", "address-data"): "aa{sv}",
+    ("ipv4", "gateway"): "s",
+    ("ipv4", "dns"): "au",
+    ("ipv4", "dns-search"): "as",
+    ("ipv4", "route-metric"): "x",
     ("ipv6", "method"): "s",
+    ("user", "data"): "a{ss}",
 }
 
 
@@ -403,6 +415,14 @@ def _validate_nm_settings(
             clean_sec[key] = variant
         public[section] = clean_sec
 
+    if "802-1x" in public:
+        sec_sec = public.get("802-11-wireless-security", {})
+        km_var = sec_sec.get("key-mgmt")
+        if km_var is None or str(km_var.value) != "wpa-eap":
+            raise dbus_errors.DBusError(
+                "org.freedesktop.NetworkManager.Settings.InvalidConnection",
+                "802-1x section is invalid without key-mgmt=wpa-eap",
+            )
     uuid_var = public.get("connection", {}).get("uuid")
     if uuid_var is None or not str(uuid_var.value):
         raise dbus_errors.DBusError(
@@ -451,6 +471,7 @@ class NetworkManagerStandin:
         hidden: bool = False,
         priority: int = 0,
         timestamp: int = 0,
+        autoconnect: bool = True,
         active: bool = False,
         activating: bool = False,
         ipv4: str | None = "192.0.2.55",
@@ -465,7 +486,7 @@ class NetworkManagerStandin:
                 "id": variant("s", ssid),
                 "uuid": variant("s", pid),
                 "type": variant("s", "802-11-wireless"),
-                "autoconnect": variant("b", True),
+                "autoconnect": variant("b", autoconnect),
                 "autoconnect-priority": variant("i", priority),
                 "timestamp": variant("t", timestamp),
             },
@@ -1320,6 +1341,15 @@ class NetworkManagerStandin:
             def get_settings(self) -> Any:
                 st.method_log.append((rec.path, "GetSettings"))
                 return {sec: dict(vals) for sec, vals in rec.settings.items()}
+
+            @_dbus_method(
+                dbus_service,
+                name="GetSecrets",
+                annotations={"setting_name": "s", "return": "a{sa{sv}}"},
+            )
+            def get_secrets(self, setting_name: Any) -> Any:
+                st.method_log.append((rec.path, "GetSecrets"))
+                return {}
 
             @_dbus_method(
                 dbus_service,
