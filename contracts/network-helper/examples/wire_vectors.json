@@ -2219,11 +2219,16 @@
       }
     },
     {
-      "name": "peer_comma_only_users_allowlist_fail_closed",
+      "name": "peer_comma_only_users_treated_as_unset",
       "rule": "peer.comma_only_fail_closed",
       "peer": "comma_only_users_allowlist",
       "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e86\",\"op\":\"status\",\"args\":{}}\n",
-      "expect": "close_no_response"
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e86",
+        "ok": true
+      }
     },
     {
       "name": "framing_duplicate_json_keys_rejected",

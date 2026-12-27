@@ -384,7 +384,12 @@ def _validate_nm_settings(
                     f"{section}.{key} must be a D-Bus Variant",
                 )
             expected_sig = NM_1_52_SETTING_SIGNATURES.get((section, key))
-            if expected_sig is not None and sig != expected_sig:
+            if expected_sig is None:
+                raise dbus_errors.DBusError(
+                    "org.freedesktop.NetworkManager.Settings.InvalidProperty",
+                    f"Unknown NetworkManager setting property: {section}.{key}",
+                )
+            if sig != expected_sig:
                 raise dbus_errors.DBusError(
                     "org.freedesktop.NetworkManager.Settings.InvalidProperty",
                     f"{section}.{key} expects signature '{expected_sig}', got '{sig}'",

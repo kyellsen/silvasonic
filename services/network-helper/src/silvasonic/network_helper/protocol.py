@@ -152,6 +152,16 @@ def _parse_json_int(token: str) -> int:
     return int(token)
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject JSON objects containing duplicate keys (RFC 8259 §4)."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON object key not allowed: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _parse_envelope_header(line: bytes) -> tuple[uuid.UUID | None, dict[str, Any] | None]:
     """Best-effort parse of strict UTF-8 JSON to extract a canonical UUID ``id``."""
     if line.startswith(b"\xef\xbb\xbf"):
@@ -162,6 +172,7 @@ def _parse_envelope_header(line: bytes) -> tuple[uuid.UUID | None, dict[str, Any
             text,
             parse_constant=_reject_json_constant,
             parse_int=_parse_json_int,
+            object_pairs_hook=_reject_duplicate_keys,
         )
     except ValueError, UnicodeDecodeError, RecursionError:
         return None, None
