@@ -623,6 +623,28 @@ class TestCiReleaseJobAndJustfile:
         for forbidden in ("gh release", "podman push", "docker push", "ghcr.io"):
             assert forbidden not in commands
 
+    def test_ci_release_job_builds_and_abi_checks_network_helper_without_new_actions(
+        self,
+    ) -> None:
+        """R6: ci.yml builds and Debian-13 ABI-checks silvasonic-network-helper beside Recorder."""
+        workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
+
+        rust_commands = "\n".join(step.get("run", "") for step in workflow["jobs"]["rust"]["steps"])
+        assert "--bin silvasonic-recorder" in rust_commands
+        assert "--bin silvasonic-network-helper" in rust_commands
+
+        release_steps = workflow["jobs"]["release"]["steps"]
+        uses_steps = [step["uses"] for step in release_steps if "uses" in step]
+        assert len(uses_steps) == 2, f"no new action allowed in ci.yml release job: {uses_steps}"
+        build_step = next(
+            step for step in release_steps if "scripts/build_release.py" in step.get("run", "")
+        )
+        run_text = str(build_step["run"])
+        assert "silvasonic-network-helper" in run_text
+        assert "verify_network_helper_debian13_abi" in run_text
+        assert "SILVASONIC_RELEASE_VERSION" in run_text
+        assert "--version" in run_text
+
     def test_o6_resolve_commit_refuses_mismatched_commit_against_git_checkout(
         self, tmp_path: Path
     ) -> None:

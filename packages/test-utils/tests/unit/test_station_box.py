@@ -325,6 +325,39 @@ class TestPinnedDigestsAndContentKeys:
         k2 = compute_bundle_content_key(repo, arch="amd64", builder_containerfile=cf)
         assert k2 != k1
 
+    def test_bundle_and_slot_image_keys_change_when_network_helper_source_changes(
+        self, tmp_path: Path
+    ) -> None:
+        """R6: editing crates/silvasonic-network-helper busts both bundle and slot image keys."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import compute_slot_rehearsal_key
+
+        repo = tmp_path / "repo"
+        helper_src = repo / "crates" / "silvasonic-network-helper" / "src"
+        helper_src.mkdir(parents=True)
+        main_rs = helper_src / "main.rs"
+        build_rs = repo / "crates" / "silvasonic-network-helper" / "build.rs"
+        main_rs.write_text("fn main() {}\n", encoding="utf-8")
+        build_rs.write_text("fn main() {}\n", encoding="utf-8")
+
+        b1 = compute_bundle_content_key(repo, arch="amd64")
+        s1 = compute_slot_rehearsal_key(repo, arch="amd64", bundle_key=b1, cert_sha256="a" * 64)
+
+        # Changing Rust source busts both bundle cache key and slot image/bundle key.
+        main_rs.write_text("fn main() { /* changed */ }\n", encoding="utf-8")
+        b2 = compute_bundle_content_key(repo, arch="amd64")
+        s2 = compute_slot_rehearsal_key(repo, arch="amd64", bundle_key=b2, cert_sha256="a" * 64)
+        assert b2 != b1
+        assert s2 != s1
+
+        # Changing build.rs also busts both keys.
+        build_rs.write_text(
+            'fn main() { println!("cargo:rerun-if-env-changed=X"); }\n', encoding="utf-8"
+        )
+        b3 = compute_bundle_content_key(repo, arch="amd64")
+        s3 = compute_slot_rehearsal_key(repo, arch="amd64", bundle_key=b3, cert_sha256="a" * 64)
+        assert b3 != b2
+        assert s3 != s2
+
     def test_web_build_freshness_rejects_stale_build_and_accepts_fresh(
         self, tmp_path: Path
     ) -> None:

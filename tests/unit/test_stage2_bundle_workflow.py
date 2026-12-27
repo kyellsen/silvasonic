@@ -122,8 +122,12 @@ def _derive_stage2_entry_modules() -> set[str]:
     ]
     assert stage2_units, "expected Stage 2 systemd service units in REQUIRED_STAGE2_FILES"
     for rel in stage2_units:
-        if rel == "deploy/native/stage2/systemd/silvasonic-memory-class.service":
-            # Plain systemd oneshot calling /usr/bin/systemctl, no Python (ADR-0056 §2.7 P6b).
+        if rel in (
+            "deploy/native/stage2/systemd/silvasonic-memory-class.service",
+            "deploy/native/stage2/systemd/silvasonic-network-helper.service",
+        ):
+            # Plain systemd oneshot (memory-class, ADR-0056 §2.7 P6b) and native Rust binary
+            # (network-helper, ADR-0059 step 1) do not start through Python.
             continue
         unit_text = (_ROOT / rel).read_text(encoding="utf-8")
         matches = [
@@ -695,6 +699,10 @@ class TestStage2BundleWorkflow:
             for alias in node.names
         }
         assert imported_modules == derived_modules
+        assert "bin/silvasonic-network-helper" in proof_run
+        assert '"$RELEASE_DIR/bin/silvasonic-network-helper" --version' in proof_run
+        assert '"opt/silvasonic/current/bin/silvasonic-network-helper"' in proof_run
+        assert 'entries["bin/silvasonic-network-helper"]' in proof_run
 
         assert 'install -m 0755 /usr/bin/caddy "$FAKE_ROOT/usr/bin/caddy"' in proof_run
         assert "$FAKE_BIN/caddy" not in proof_run
