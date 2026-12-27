@@ -1,6 +1,7 @@
 """BirdNET analyses calls that a segment boundary cuts in two."""
 
 import asyncio
+import itertools
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 import soundfile as sf
 from silvasonic.birdnet.engine import LiteRtEngine
 from silvasonic.birdnet.service import (
+    CONTIGUITY_TOLERANCE_S,
     INPUT_SR,
     SEAM_SAMPLES,
     WINDOW_SAMPLES,
@@ -93,6 +95,23 @@ class TestIsContiguous:
     def test_contiguity(self, start: datetime, expected: bool) -> None:
         """Only a segment starting where the previous one ended counts."""
         assert is_contiguous(T0, 10.0, start) is expected
+
+    @pytest.mark.parametrize("ppm", [178.0, -178.0])
+    def test_rate_tracked_run_stays_contiguous_at_178_ppm(self, ppm: float) -> None:
+        """R10: Every pair of a rate-tracked ±178 ppm run stays contiguous; tolerance unchanged."""
+        assert CONTIGUITY_TOLERANCE_S == 1.0
+        # 6 hours (2,160 x 10 s segments, spanning past the old 3 h 7 min 2 s re-anchor step):
+        # each start advances by the microphone's true duration 10 / (1 + ppm * 1e-6) with
+        # bounded small filter corrections (within ±5 ms).
+        step_s = 10.0 / (1.0 + ppm * 1e-6)
+        starts = [
+            T0 + timedelta(seconds=k * step_s + 0.004 * ((k % 5) - 2) / 2.0) for k in range(2_160)
+        ]
+        for prev_start, next_start in itertools.pairwise(starts):
+            assert is_contiguous(prev_start, 10.0, next_start) is True
+        # Contrast: an old 2.0 s re-anchor step still breaks the 1.0 s contiguity window.
+        assert is_contiguous(T0, 10.0, T0 + timedelta(seconds=8.0)) is False
+        assert is_contiguous(T0, 10.0, T0 + timedelta(seconds=12.0)) is False
 
 
 @pytest.mark.unit

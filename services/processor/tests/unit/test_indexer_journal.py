@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import uuid
 import wave
 from datetime import UTC, datetime, timedelta
@@ -29,7 +30,13 @@ import numpy as np
 import pytest
 import soundfile as sf
 import structlog.testing
+from silvasonic.core.database.models.recordings import Recording
+from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.database.schema import migrate
+from silvasonic.core.database.session import create_station_engine
 from silvasonic.processor import indexer
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 MIC_ID = uuid.UUID("0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e5f")
 SHA_RAW = "0123456789abcdef" * 4
@@ -2001,3 +2008,165 @@ class TestJournalClockReanchorParsing:
         gap_logs2 = [evt for evt in logs2 if evt.get("event") == "indexer.cross_run_gap"]
         assert len(gap_logs2) == 1
         assert gap_logs2[0]["gap_s"] == pytest.approx(20.0, abs=0.01)
+
+    async def test_reanchor_accepts_rate_tracked_same_run_overlap_and_rejects_excess(
+        self, tmp_path: Path
+    ) -> None:
+        """R4: Nominal duration overlaps rate-tracked starts up to 20 ms; excess is rejected."""
+        db_path = tmp_path / "station.db"
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        migrate(conn)
+        conn.close()
+
+        engine = create_station_engine(db_path)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_ok = "mic-clk1-r4-ok"
+            ws_bad = "mic-clk1-r4-bad"
+            async with factory() as session:
+                session.add_all(
+                    [
+                        Microphone(
+                            hardware_id="hw-clk1-r4-ok",
+                            name="CLK1 R4 OK Mic",
+                            serial_number="SN-CLK1-1",
+                            model="Test",
+                            hardware={},
+                            workspace_name=ws_ok,
+                        ),
+                        Microphone(
+                            hardware_id="hw-clk1-r4-bad",
+                            name="CLK1 R4 Bad Mic",
+                            serial_number="SN-CLK1-2",
+                            model="Test",
+                            hardware={},
+                            workspace_name=ws_bad,
+                        ),
+                    ]
+                )
+                await session.commit()
+
+            # Case 1: +500 ppm microphone -> 10 s nominal segment takes 9.995 s true time,
+            # so corrected seq 1 nominal end overlaps seq 2 start by 5 ms (5_000 us > old 1_000 us).
+            rec_root = tmp_path / "recordings"
+            raw_ok = rec_root / ws_ok / "data" / "raw"
+            raw_ok.mkdir(parents=True)
+            jdir_ok = rec_root / ws_ok / "journal"
+            jdir_ok.mkdir(parents=True)
+            jpath_ok = jdir_ok / "segments-2026-12-17.jsonl"
+
+            stems_ok = [
+                (
+                    "2026-12-17T22-28-47Z_10s_c1000001_00000000_unsynced",
+                    0,
+                    "2026-12-17T22:28:47.000000Z",
+                    False,
+                    None,
+                ),
+                (
+                    "2026-12-17T22-28-56Z_10s_c1000001_00000001_unsynced",
+                    1,
+                    "2026-12-17T22:28:56.995000Z",
+                    False,
+                    None,
+                ),
+                (
+                    "2026-12-17T22-31-54Z_10s_c1000001_00000002",
+                    2,
+                    "2026-12-17T22:31:54.866000Z",
+                    True,
+                    {"run_id": "c1000001", "at_sequence": 2, "offset_s": 167.876},
+                ),
+            ]
+            for stem, seq, started_at, synced, reanchor in stems_ok:
+                (raw_ok / f"{stem}.flac").write_bytes(b"a" * 64)
+                _append_journal_line(
+                    jpath_ok,
+                    _make_journal_entry(
+                        stem=stem,
+                        run_id="c1000001",
+                        sequence=seq,
+                        started_at=started_at,
+                        clock_synced=synced,
+                        include_processed=False,
+                        raw_size_bytes=64,
+                        extra_top={"clock_reanchor": reanchor} if reanchor is not None else None,
+                    ),
+                )
+
+            # Case 2: 25 ms overlap (exceeds R2's 20 ms bound) must still be rejected.
+            raw_bad = rec_root / ws_bad / "data" / "raw"
+            raw_bad.mkdir(parents=True)
+            jdir_bad = rec_root / ws_bad / "journal"
+            jdir_bad.mkdir(parents=True)
+            jpath_bad = jdir_bad / "segments-2026-12-17.jsonl"
+
+            stems_bad = [
+                (
+                    "2026-12-17T22-28-47Z_10s_c1000002_00000000_unsynced",
+                    0,
+                    "2026-12-17T22:28:47.000000Z",
+                    False,
+                    None,
+                ),
+                (
+                    "2026-12-17T22-31-44Z_10s_c1000002_00000001",
+                    1,
+                    "2026-12-17T22:31:44.851000Z",
+                    True,
+                    {"run_id": "c1000002", "at_sequence": 1, "offset_s": 167.876},
+                ),
+            ]
+            for stem, seq, started_at, synced, reanchor in stems_bad:
+                (raw_bad / f"{stem}.flac").write_bytes(b"b" * 64)
+                _append_journal_line(
+                    jpath_bad,
+                    _make_journal_entry(
+                        stem=stem,
+                        run_id="c1000002",
+                        sequence=seq,
+                        started_at=started_at,
+                        clock_synced=synced,
+                        include_processed=False,
+                        raw_size_bytes=64,
+                        extra_top={"clock_reanchor": reanchor} if reanchor is not None else None,
+                    ),
+                )
+
+            with structlog.testing.capture_logs() as logs:
+                async with factory() as session:
+                    await indexer.index_recordings(session, rec_root, state=indexer.IndexerState())
+
+            async with factory() as session:
+                ok_rows = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "c1000001")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                bad_rows = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "c1000002")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+
+            assert [r.time_quality for r in ok_rows] == ["corrected", "corrected", "synced"]
+            assert ok_rows[1].started_at == datetime(2026, 12, 17, 22, 31, 44, 871000, tzinfo=UTC)
+            assert [r.time_quality for r in bad_rows] == ["unsynced", "synced"]
+            assert any(
+                e.get("event") == "indexer.clock_reanchor_overlap" and e.get("run_id") == "c1000002"
+                for e in logs
+            )
+        finally:
+            await engine.dispose()

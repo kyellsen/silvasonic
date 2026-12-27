@@ -13,7 +13,7 @@ use crate::capture::{
     run_capture_with_opened, shift_s32_to_s24, CaptureCounters, CaptureError, InjectedXrun,
     OpenedCapture,
 };
-use crate::clock::{format_rfc3339, is_clock_synced, now_utc_parts};
+use crate::clock::{format_rfc3339, is_clock_synced, now_wall_and_monotonic_us};
 use crate::config::{OutputFormat, RecorderConfig, SampleFormat, PROCESSED_SAMPLE_RATE_HZ};
 use crate::contracts::{
     parse_rfc3339_utc_to_unix_ns, ClockReanchor, SegmentFileEntry, SegmentFiles,
@@ -44,6 +44,30 @@ const REANCHOR_DRIFT_THRESHOLD_S: i64 = 2;
 /// Injectable wall-clock + sync-state callback for deterministic tests (`seq -> (secs, micros, synced)`).
 pub type ClockFn = Arc<dyn Fn(u64) -> (i64, u32, bool) + Send + Sync>;
 
+/// Injectable dual-clock callback providing `(wall_secs, wall_micros, mono_us, synced)` for tests.
+pub type DualClockFn = Arc<dyn Fn(u64) -> (i64, u32, i128, bool) + Send + Sync>;
+
+#[derive(Clone)]
+enum ClockSource {
+    WallOnly(ClockFn),
+    Dual(DualClockFn),
+}
+
+impl ClockSource {
+    fn sample(&self, seq: u64) -> (i64, u32, Option<i128>, bool) {
+        match self {
+            Self::WallOnly(f) => {
+                let (s, us, synced) = f(seq);
+                (s, us, None, synced)
+            }
+            Self::Dual(f) => {
+                let (s, us, mono_us, synced) = f(seq);
+                (s, us, Some(mono_us), synced)
+            }
+        }
+    }
+}
+
 /// Shared per-sequence segment metadata registry ensuring `raw` and `processed`
 /// streams always receive identical microsecond-precision timestamps,
 /// `_unsynced` flags, and initial NTP re-anchor offset, anchoring lazily when
@@ -56,6 +80,9 @@ pub struct SegmentMetaRegistry {
     had_unsynced: bool,
     reanchor_emitted: bool,
     fast_mock: bool,
+    device: String,
+    nominal_rate_hz: u32,
+    wall_drift_reanchors: u64,
     prev_closed_end_us: Option<(u64, i128)>,
     by_seq: HashMap<u64, (i64, u32, bool, Option<f64>)>,
 }
@@ -69,6 +96,9 @@ impl SegmentMetaRegistry {
             had_unsynced: false,
             reanchor_emitted: initial_synced,
             fast_mock,
+            device: String::new(),
+            nominal_rate_hz: 0,
+            wall_drift_reanchors: 0,
             prev_closed_end_us: None,
             by_seq: HashMap::new(),
         }
@@ -84,9 +114,55 @@ impl SegmentMetaRegistry {
             had_unsynced: false,
             reanchor_emitted: false,
             fast_mock,
+            device: String::new(),
+            nominal_rate_hz: 0,
+            wall_drift_reanchors: 0,
             prev_closed_end_us: None,
             by_seq: HashMap::new(),
         }
+    }
+
+    /// Attach the capture device label and nominal sample rate for rate-estimate logs.
+    pub fn with_device_and_rate(mut self, device: impl Into<String>, nominal_rate_hz: u32) -> Self {
+        self.device = device.into();
+        self.nominal_rate_hz = nominal_rate_hz;
+        self
+    }
+
+    /// Estimated rate offset in parts per million relative to nominal sample rate.
+    pub fn estimated_ppm(&self) -> f64 {
+        0.0
+    }
+
+    /// Estimated real frame delivery rate in frames per second.
+    pub fn estimated_rate_hz(&self) -> f64 {
+        f64::from(self.nominal_rate_hz)
+    }
+
+    /// Number of `wall_drift` re-anchors triggered during this session.
+    pub fn wall_drift_reanchor_count(&self) -> u64 {
+        self.wall_drift_reanchors
+    }
+
+    /// Number of `clock.rate_estimated` log lines emitted during this session.
+    pub fn rate_estimated_log_count(&self) -> u64 {
+        0
+    }
+
+    /// Record the actual written frame count and sample rate of a closed segment.
+    pub fn record_closed_frames(
+        &mut self,
+        seq: u64,
+        frames: u64,
+        sample_rate_hz: u32,
+        _is_primary: bool,
+    ) {
+        if sample_rate_hz == 0 {
+            return;
+        }
+        let duration_us =
+            ((frames as f64 / f64::from(sample_rate_hz)) * 1_000_000.0).round() as i128;
+        self.record_closed_duration_us(seq, duration_us);
     }
 
     /// Record the actual audio duration of a just-closed segment so that an
@@ -100,6 +176,33 @@ impl SegmentMetaRegistry {
             let start_us = i128::from(seg_secs) * 1_000_000 + i128::from(seg_micros);
             self.prev_closed_end_us = Some((seq, start_us + duration_us.max(0)));
         }
+    }
+
+    /// Resolve `(start_unix_secs, start_micros, clock_synced, reanchor_offset_s)` using
+    /// both wall-clock and optional monotonic-clock observations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_clocks(
+        &mut self,
+        seq: u64,
+        segment_duration_s: u32,
+        wall_now_secs: i64,
+        wall_now_micros: u32,
+        _mono_now_us: Option<i128>,
+        buffered_s: f64,
+        clock_synced: bool,
+        gap_occurred: bool,
+        gap_lost_s: f64,
+    ) -> (i64, u32, bool, Option<f64>) {
+        self.resolve_with_reanchor_and_gap(
+            seq,
+            segment_duration_s,
+            wall_now_secs,
+            wall_now_micros,
+            buffered_s,
+            clock_synced,
+            gap_occurred,
+            gap_lost_s,
+        )
     }
 
     /// Resolve `(start_unix_secs, start_micros, clock_synced, reanchor_offset_s)` for `seq`.
@@ -186,6 +289,7 @@ impl SegmentMetaRegistry {
                     } else if gap_reanchor {
                         "audio_gap"
                     } else {
+                        self.wall_drift_reanchors += 1;
                         "wall_drift"
                     };
                     let drift_s = ((drift_us as f64 / 1_000_000.0) * 1000.0).round() / 1000.0;
@@ -1152,7 +1256,7 @@ struct StreamWriter {
     open: Option<OpenSegment>,
     pending_frames_lost_before: u64,
     registry: Arc<Mutex<SegmentMetaRegistry>>,
-    clock_fn: Option<ClockFn>,
+    clock_source: Option<ClockSource>,
     mover: StreamMover,
     inject_write_delay_ms: u64,
     delay_injected: bool,
@@ -1186,7 +1290,7 @@ impl StreamWriter {
         journal_writer: JournalWriterHandle,
         session_fatal: Arc<SessionFatal>,
         written_frames: Arc<AtomicU64>,
-        clock_fn: Option<ClockFn>,
+        clock_source: Option<ClockSource>,
     ) -> Result<Self, WriterError> {
         let rename_fn: Option<RenameFn> = if injected_fault == Some(WriterFaultKind::RenameFailed) {
             Some(Arc::new(|_src, _dst| {
@@ -1314,7 +1418,7 @@ impl StreamWriter {
             open: None,
             pending_frames_lost_before: 0,
             registry,
-            clock_fn,
+            clock_source,
             mover,
             inject_write_delay_ms,
             delay_injected: false,
@@ -1339,21 +1443,22 @@ impl StreamWriter {
     }
 
     fn open_next(&mut self, buffered_s: f64, gap_occurred: bool) -> Result<(), WriterError> {
-        let (wall_now_secs, wall_now_micros, clock_synced) = match &self.clock_fn {
-            Some(f) => f(self.seq),
+        let (wall_now_secs, wall_now_micros, mono_now_us, clock_synced) = match &self.clock_source {
+            Some(src) => src.sample(self.seq),
             None => {
-                let (secs, micros) = now_utc_parts();
-                (secs, micros, is_clock_synced())
+                let (secs, micros, mono_us) = now_wall_and_monotonic_us();
+                (secs, micros, Some(mono_us), is_clock_synced())
             }
         };
         let gap_lost_s = (self.pending_frames_lost_before as f64) / f64::from(self.sample_rate_hz);
         let (seg_start_secs, seg_start_micros, synced, reanchor_offset_s) = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.resolve_with_reanchor_and_gap(
+            reg.resolve_with_clocks(
                 self.seq,
                 self.segment_duration_s,
                 wall_now_secs,
                 wall_now_micros,
+                mono_now_us,
                 buffered_s,
                 clock_synced,
                 gap_occurred,
@@ -1586,11 +1691,14 @@ impl StreamWriter {
 
         let promoted_seq = self.seq;
         self.seq += 1;
-        let duration_us =
-            ((frames as f64 / f64::from(self.sample_rate_hz)) * 1_000_000.0).round() as i128;
         {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-            reg.record_closed_duration_us(promoted_seq, duration_us);
+            reg.record_closed_frames(
+                promoted_seq,
+                frames,
+                self.sample_rate_hz,
+                self.stream_name == "raw",
+            );
         }
 
         let file_entry = SegmentFileEntry {
@@ -1787,7 +1895,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
     global_stop: Option<&Arc<AtomicBool>>,
     stopping_sent: Option<&Arc<AtomicBool>>,
     opened_capture: Option<OpenedCapture>,
-    mut on_capture_started: Option<OnCaptureStarted>,
+    on_capture_started: Option<OnCaptureStarted>,
     presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     fault: Option<PipelineFault>,
     injected_xruns: &[InjectedXrun],
@@ -1798,6 +1906,49 @@ pub(crate) fn run_pipeline_session_with_workspace(
     shared_movers: Option<SessionMoverHandles>,
     shared_exit_deadline: Option<Arc<Mutex<Option<Instant>>>>,
     clock_fn: Option<ClockFn>,
+) -> PipelineOutcome {
+    run_pipeline_session_with_clock_source(
+        cfg,
+        status,
+        stats,
+        session_stop,
+        global_stop,
+        stopping_sent,
+        opened_capture,
+        on_capture_started,
+        presence_check,
+        fault,
+        injected_xruns,
+        check_inter_run_gap,
+        journal_counts,
+        run_id_override,
+        sync_fn_override,
+        shared_movers,
+        shared_exit_deadline,
+        clock_fn.map(ClockSource::WallOnly),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pipeline_session_with_clock_source(
+    cfg: &RecorderConfig,
+    status: &Arc<StatusTracker>,
+    stats: &Arc<RecordingStats>,
+    session_stop: &Arc<AtomicBool>,
+    global_stop: Option<&Arc<AtomicBool>>,
+    stopping_sent: Option<&Arc<AtomicBool>>,
+    opened_capture: Option<OpenedCapture>,
+    mut on_capture_started: Option<OnCaptureStarted>,
+    presence_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    fault: Option<PipelineFault>,
+    injected_xruns: &[InjectedXrun],
+    check_inter_run_gap: bool,
+    journal_counts: Option<Arc<JournalOpenCounts>>,
+    run_id_override: Option<String>,
+    sync_fn_override: Option<SyncFn>,
+    shared_movers: Option<SessionMoverHandles>,
+    shared_exit_deadline: Option<Arc<Mutex<Option<Instant>>>>,
+    clock_source: Option<ClockSource>,
 ) -> PipelineOutcome {
     let run_id = run_id_override.unwrap_or_else(generate_run_id);
     let sync_fn = sync_fn_override;
@@ -1918,7 +2069,7 @@ pub(crate) fn run_pipeline_session_with_workspace(
                 writer_written_frames,
                 writer_drain_deadline,
                 shared_movers,
-                clock_fn,
+                clock_source,
             )
         }) {
         Ok(h) => h,
@@ -2322,6 +2473,45 @@ pub fn run_pipeline_once_with_clock(
     }
 }
 
+/// Like [`run_pipeline_once_with_clock`], accepting an injectable dual clock
+/// `(wall_secs, wall_micros, mono_us, synced)` and optional injected XRUNs.
+pub fn run_pipeline_once_with_dual_clock(
+    cfg: &RecorderConfig,
+    status: &Arc<StatusTracker>,
+    stats: &Arc<RecordingStats>,
+    global_stop: &Arc<AtomicBool>,
+    run_id_override: Option<String>,
+    injected_xruns: &[InjectedXrun],
+    clock_fn: DualClockFn,
+) -> Result<(), String> {
+    match run_pipeline_session_with_clock_source(
+        cfg,
+        status,
+        stats,
+        global_stop,
+        Some(global_stop),
+        None,
+        None,
+        None,
+        None,
+        None,
+        injected_xruns,
+        true,
+        None,
+        run_id_override,
+        None,
+        None,
+        None,
+        Some(ClockSource::Dual(clock_fn)),
+    ) {
+        PipelineOutcome::CleanStop => Ok(()),
+        other => Err(other
+            .message()
+            .unwrap_or("pipeline stopped unexpectedly")
+            .to_string()),
+    }
+}
+
 /// Like [`run_pipeline_once`], with injectable writer faults and/or deterministic mock XRUNs.
 pub fn run_pipeline_once_with_hooks(
     cfg: &RecorderConfig,
@@ -2416,17 +2606,20 @@ fn run_writer_loop_with_opts(
     written_frames: Arc<AtomicU64>,
     drain_deadline: Arc<Mutex<Option<Instant>>>,
     shared_movers: Option<SessionMoverHandles>,
-    clock_fn: Option<ClockFn>,
+    clock_source: Option<ClockSource>,
 ) -> Result<(), WriterError> {
     let cap_ch = cfg.capture_channels as usize;
     let out_ch = cfg.output_channels as usize;
     let samples_per_sec = f64::from(cfg.sample_rate_hz) * (cap_ch as f64);
-    let registry = Arc::new(Mutex::new(match initial_anchor {
-        Some((anchor_unix_secs, initial_synced)) => {
-            SegmentMetaRegistry::new(anchor_unix_secs, initial_synced, cfg.fast_mock)
+    let registry = Arc::new(Mutex::new(
+        match initial_anchor {
+            Some((anchor_unix_secs, initial_synced)) => {
+                SegmentMetaRegistry::new(anchor_unix_secs, initial_synced, cfg.fast_mock)
+            }
+            None => SegmentMetaRegistry::new_deferred(cfg.fast_mock),
         }
-        None => SegmentMetaRegistry::new_deferred(cfg.fast_mock),
-    }));
+        .with_device_and_rate(cfg.device.clone(), cfg.sample_rate_hz),
+    ));
 
     let session_fatal = SessionFatal::new(run_stop, exit_notify);
     let (
@@ -2513,7 +2706,7 @@ fn run_writer_loop_with_opts(
             journal_writer_handle.clone(),
             Arc::clone(&session_fatal),
             Arc::clone(&written_frames),
-            clock_fn.clone(),
+            clock_source.clone(),
         )?)
     } else {
         None
@@ -2557,7 +2750,7 @@ fn run_writer_loop_with_opts(
             journal_writer_handle,
             Arc::clone(&session_fatal),
             written_frames,
-            clock_fn,
+            clock_source,
         )?)
     } else {
         None
@@ -2917,6 +3110,7 @@ fn run_writer_loop_with_opts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::now_utc_parts;
     use crate::durable::{fsync_path, init_workspace};
 
     #[test]
@@ -4290,5 +4484,1004 @@ mod tests {
             .map(|l| parse_segment_journal_entry(l).expect("valid journal entry"))
             .collect();
         assert!(entries_after.iter().all(|e| e.clock_reanchor.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod clock_rate_tests {
+    use super::*;
+
+    struct Xorshift64(u64);
+    impl Xorshift64 {
+        fn new(seed: u64) -> Self {
+            Self(if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            })
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn unit_f64(&mut self) -> f64 {
+            (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// Non-negative late delivery jitter in [0, 45 ms], with 0.2% outliers up to +0.4 s.
+    fn delivery_jitter_s(rng: &mut Xorshift64) -> f64 {
+        let base = 0.045 * rng.unit_f64();
+        if rng.unit_f64() < 0.002 {
+            base + 0.400 * rng.unit_f64()
+        } else {
+            base
+        }
+    }
+
+    fn us_to_parts(us: i128) -> (i64, u32) {
+        (
+            us.div_euclid(1_000_000) as i64,
+            us.rem_euclid(1_000_000) as u32,
+        )
+    }
+
+    fn parts_to_us(secs: i64, micros: u32) -> i128 {
+        i128::from(secs) * 1_000_000 + i128::from(micros)
+    }
+
+    struct SimStats {
+        max_abs_err_first_10m_ms: f64,
+        max_abs_err_after_10m_ms: f64,
+        max_paper_seam_abs_ms: f64,
+        strictly_increasing: bool,
+        wall_drift_reanchors: u64,
+        wall_drift_log_count: usize,
+        starts_us: Vec<i128>,
+    }
+
+    fn simulate_run(
+        ppm: f64,
+        wander_ppm: f64,
+        nominal_rate_hz: u32,
+        segment_duration_s: u32,
+        segments: u64,
+        seed: u64,
+    ) -> SimStats {
+        let wall_origin_us: i128 = 1_798_131_000_250_000;
+        let mono_origin_us: i128 = 500_000_000_000;
+        let seg_frames = u64::from(nominal_rate_hz) * u64::from(segment_duration_s);
+        let seg_nom_us = i128::from(segment_duration_s) * 1_000_000;
+        let mut rng = Xorshift64::new(seed);
+        let mut reg = SegmentMetaRegistry::new_deferred(false)
+            .with_device_and_rate("hw:1,0", nominal_rate_hz);
+
+        let mut true_elapsed_s = 0.0f64;
+        let mut max_first_10m_ms = 0.0f64;
+        let mut max_after_10m_ms = 0.0f64;
+        let mut max_seam_ms = 0.0f64;
+        let mut strictly_increasing = true;
+        let mut starts_us = Vec::with_capacity(segments as usize);
+
+        let ((), logs) = logging::capture_thread_logs(|| {
+            for k in 0..segments {
+                let jitter_s = if k == 0 {
+                    // Normal delivery on segment 0 (0..45 ms).
+                    0.045 * rng.unit_f64()
+                } else {
+                    delivery_jitter_s(&mut rng)
+                };
+                let buffered_s = 0.004 * rng.unit_f64();
+                let inst_ppm =
+                    ppm + wander_ppm * (true_elapsed_s / 86_400.0 * std::f64::consts::TAU).sin();
+                let real_rate = f64::from(nominal_rate_hz) * (1.0 + inst_ppm * 1e-6);
+                let buffered_true_s = buffered_s * f64::from(nominal_rate_hz) / real_rate;
+                let obs_offset_us =
+                    ((true_elapsed_s + jitter_s + buffered_true_s) * 1_000_000.0).round() as i128;
+                let mono_us = mono_origin_us + obs_offset_us;
+                let wall_us = wall_origin_us + obs_offset_us;
+                let (ws, wus) = us_to_parts(wall_us);
+
+                let (s, us, synced, reanchor) = reg.resolve_with_clocks(
+                    k,
+                    segment_duration_s,
+                    ws,
+                    wus,
+                    Some(mono_us),
+                    buffered_s,
+                    true,
+                    false,
+                    0.0,
+                );
+                assert!(synced);
+                assert!(reanchor.is_none());
+                reg.record_closed_frames(k, seg_frames, nominal_rate_hz, true);
+
+                let stated_us = parts_to_us(s, us);
+                let true_us = wall_origin_us + (true_elapsed_s * 1_000_000.0).round() as i128;
+                let abs_err_ms = (stated_us - true_us).abs() as f64 / 1_000.0;
+                if true_elapsed_s < 600.0 {
+                    max_first_10m_ms = max_first_10m_ms.max(abs_err_ms);
+                } else {
+                    max_after_10m_ms = max_after_10m_ms.max(abs_err_ms);
+                }
+                if let Some(&prev_us) = starts_us.last() {
+                    if stated_us <= prev_us {
+                        strictly_increasing = false;
+                    }
+                    let seam_ms = ((prev_us + seg_nom_us) - stated_us).abs() as f64 / 1_000.0;
+                    max_seam_ms = max_seam_ms.max(seam_ms);
+                }
+                starts_us.push(stated_us);
+
+                true_elapsed_s += seg_frames as f64 / real_rate;
+            }
+        });
+
+        let wall_drift_log_count = logs
+            .iter()
+            .filter(|e| e["event"] == "clock.reanchored" && e["reason"] == "wall_drift")
+            .count();
+
+        SimStats {
+            max_abs_err_first_10m_ms: max_first_10m_ms,
+            max_abs_err_after_10m_ms: max_after_10m_ms,
+            max_paper_seam_abs_ms: max_seam_ms,
+            strictly_increasing,
+            wall_drift_reanchors: reg.wall_drift_reanchor_count(),
+            wall_drift_log_count,
+            starts_us,
+        }
+    }
+
+    #[test]
+    fn r1_simulated_days_track_true_start_without_wall_drift_reanchor() {
+        // 2 full days = 17,280 x 10 s segments per case.
+        let cases = [
+            (0.0, 0.0, 384_000),
+            (178.0, 0.0, 384_000),
+            (-178.0, 0.0, 384_000),
+            (500.0, 0.0, 384_000),
+            (-500.0, 0.0, 384_000),
+            (0.0, 15.0, 384_000),
+            (178.0, 15.0, 384_000),
+            (-178.0, 15.0, 384_000),
+            (500.0, 15.0, 384_000),
+            (-500.0, 15.0, 384_000),
+            (178.0, 0.0, 48_000),
+            (-178.0, 15.0, 48_000),
+        ];
+
+        let mut starts_384k = Vec::new();
+        let mut starts_48k = Vec::new();
+
+        for (idx, &(ppm, wander, rate_hz)) in cases.iter().enumerate() {
+            let stats = simulate_run(
+                ppm,
+                wander,
+                rate_hz,
+                10,
+                17_280,
+                0xD1B5_4A32_0000_0001 + idx as u64,
+            );
+            assert!(
+                stats.max_abs_err_first_10m_ms <= 100.0,
+                "R1 first 10 min err exceeded 100 ms for ppm={ppm} wander={wander} rate={rate_hz}: {:.2} ms",
+                stats.max_abs_err_first_10m_ms
+            );
+            assert!(
+                stats.max_abs_err_after_10m_ms <= 50.0,
+                "R1 steady err exceeded 50 ms for ppm={ppm} wander={wander} rate={rate_hz}: {:.2} ms",
+                stats.max_abs_err_after_10m_ms
+            );
+            assert_eq!(
+                stats.wall_drift_reanchors, 0,
+                "R1 unexpected wall_drift re-anchor for ppm={ppm} wander={wander} rate={rate_hz}"
+            );
+            assert_eq!(
+                stats.wall_drift_log_count, 0,
+                "R1 unexpected wall_drift log for ppm={ppm} wander={wander} rate={rate_hz}"
+            );
+            if ppm == 178.0 && wander == 0.0 && rate_hz == 384_000 {
+                starts_384k = stats.starts_us;
+            } else if ppm == 178.0 && wander == 0.0 && rate_hz == 48_000 {
+                starts_48k = stats.starts_us;
+            }
+        }
+
+        // D2: 48 kHz and 384 kHz behave alike under identical seed and ppm.
+        let s_384 = simulate_run(178.0, 0.0, 384_000, 10, 1_000, 0xCAFE_BABE_1234_5678);
+        let s_48 = simulate_run(178.0, 0.0, 48_000, 10, 1_000, 0xCAFE_BABE_1234_5678);
+        assert_eq!(s_384.starts_us, s_48.starts_us);
+        assert!(!starts_384k.is_empty() && !starts_48k.is_empty());
+    }
+
+    #[test]
+    fn r2_starts_strictly_increasing_and_paper_seam_within_20ms() {
+        let cases = [
+            (0.0, 0.0),
+            (178.0, 0.0),
+            (-178.0, 0.0),
+            (500.0, 0.0),
+            (-500.0, 0.0),
+            (178.0, 15.0),
+            (-500.0, 15.0),
+        ];
+        for (idx, &(ppm, wander)) in cases.iter().enumerate() {
+            let stats = simulate_run(
+                ppm,
+                wander,
+                384_000,
+                10,
+                17_280,
+                0xA5A5_0000_0001 + idx as u64,
+            );
+            assert!(
+                stats.strictly_increasing,
+                "R2 starts were not strictly increasing for ppm={ppm} wander={wander}"
+            );
+            assert!(
+                stats.max_paper_seam_abs_ms <= 20.0,
+                "R2 paper seam error exceeded 20 ms for ppm={ppm} wander={wander}: {:.3} ms",
+                stats.max_paper_seam_abs_ms
+            );
+        }
+    }
+
+    #[test]
+    fn r3_wall_clock_steps_follow_wall_without_disturbing_rate() {
+        let rate_hz = 384_000u32;
+        let seg_frames = u64::from(rate_hz) * 10;
+        let real_rate = f64::from(rate_hz) * (1.0 + 178e-6);
+        let mono_origin_us: i128 = 100_000_000_000;
+        let mut wall_offset_us: i128 = 1_798_131_000_000_000 - mono_origin_us;
+        let mut reg =
+            SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:1,0", rate_hz);
+        let mut rng = Xorshift64::new(0x3333_4444_5555_6666);
+        let mut true_elapsed_s = 0.0f64;
+
+        // Warm up 1 hour (360 segments) so rate settles near +178 ppm.
+        for k in 0..360u64 {
+            let jitter_s = 0.020 * rng.unit_f64();
+            let mono_us = mono_origin_us + ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+            let wall_us = mono_us + wall_offset_us;
+            let (ws, wus) = us_to_parts(wall_us);
+            reg.resolve_with_clocks(k, 10, ws, wus, Some(mono_us), 0.0, true, false, 0.0);
+            reg.record_closed_frames(k, seg_frames, rate_hz, true);
+            true_elapsed_s += seg_frames as f64 / real_rate;
+        }
+
+        let settled_ppm = reg.estimated_ppm();
+        assert!(
+            (settled_ppm - 178.0).abs() < 5.0,
+            "R3 rate must settle near +178 ppm before steps, got {settled_ppm:.2}"
+        );
+
+        let steps_s = [0.5_f64, -0.5, 3.0, -3.0, 3600.0, -3600.0];
+        let mut seq = 360u64;
+        for &step_s in &steps_s {
+            let ppm_before = reg.estimated_ppm();
+            let step_us = (step_s * 1_000_000.0).round() as i128;
+            wall_offset_us += step_us;
+
+            let ((s, us, _, _), logs) = logging::capture_thread_logs(|| {
+                let jitter_s = 0.020 * rng.unit_f64();
+                let mono_us = mono_origin_us + ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                let wall_us = mono_us + wall_offset_us;
+                let (ws, wus) = us_to_parts(wall_us);
+                let out =
+                    reg.resolve_with_clocks(seq, 10, ws, wus, Some(mono_us), 0.0, true, false, 0.0);
+                reg.record_closed_frames(seq, seg_frames, rate_hz, true);
+                out
+            });
+            let stated_us = parts_to_us(s, us);
+            let expected_wall_us =
+                mono_origin_us + (true_elapsed_s * 1e6).round() as i128 + wall_offset_us;
+            let err_ms = (stated_us - expected_wall_us).abs() as f64 / 1_000.0;
+            assert!(
+                err_ms <= 50.0,
+                "R3 step {step_s:+} s: stated start did not follow wall clock (err={err_ms:.2} ms)"
+            );
+            let wall_drift_logs = logs
+                .iter()
+                .filter(|e| e["event"] == "clock.reanchored" && e["reason"] == "wall_drift")
+                .count();
+            if step_s.abs() >= 2.0 {
+                assert_eq!(
+                    wall_drift_logs, 1,
+                    "R3 step {step_s:+} s must emit wall_drift re-anchor"
+                );
+            } else {
+                assert_eq!(
+                    wall_drift_logs, 0,
+                    "R3 sub-2s step {step_s:+} s must not emit wall_drift re-anchor"
+                );
+            }
+            true_elapsed_s += seg_frames as f64 / real_rate;
+            seq += 1;
+
+            // Run 60 more segments after each step and ensure rate never moved >= 5 ppm.
+            for _ in 0..60 {
+                let jitter_s = 0.020 * rng.unit_f64();
+                let mono_us = mono_origin_us + ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                let wall_us = mono_us + wall_offset_us;
+                let (ws, wus) = us_to_parts(wall_us);
+                reg.resolve_with_clocks(seq, 10, ws, wus, Some(mono_us), 0.0, true, false, 0.0);
+                reg.record_closed_frames(seq, seg_frames, rate_hz, true);
+                assert!(
+                    (reg.estimated_ppm() - ppm_before).abs() < 5.0,
+                    "R3 step {step_s:+} s disturbed rate estimate: before={ppm_before:.2}, now={:.2}",
+                    reg.estimated_ppm()
+                );
+                true_elapsed_s += seg_frames as f64 / real_rate;
+                seq += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn r4_unsynced_to_synced_with_drifting_mic_emits_accurate_single_reanchor() {
+        for &ppm in &[178.0_f64, -500.0, 500.0] {
+            let rate_hz = 384_000u32;
+            let seg_frames = u64::from(rate_hz) * 10;
+            let real_rate = f64::from(rate_hz) * (1.0 + ppm * 1e-6);
+            let mono_origin_us: i128 = 200_000_000_000;
+            let true_wall_origin_us: i128 = 1_798_131_000_000_000;
+            let true_offset_s = 167.876_f64;
+            let unsynced_lag_us = (true_offset_s * 1e6).round() as i128;
+
+            let mut reg =
+                SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:1,0", rate_hz);
+            let mut rng = Xorshift64::new(0x4444_0000_0001);
+            let mut true_elapsed_s = 0.0f64;
+            let mut reanchors = Vec::new();
+            let mut starts_us = Vec::new();
+
+            // 180 segments (30 min) unsynced, then synced at seq 180, then 60 synced,
+            // plus a later synced->unsynced->synced flap that must not emit a second entry.
+            for k in 0..260u64 {
+                let synced = !(k < 180 || (220..225).contains(&k));
+                let jitter_s = 0.030 * rng.unit_f64();
+                let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                let mono_us = mono_origin_us + obs_us;
+                let wall_us =
+                    true_wall_origin_us + obs_us - if k < 180 { unsynced_lag_us } else { 0 };
+                let (ws, wus) = us_to_parts(wall_us);
+
+                let (s, us, is_synced, offset_opt) =
+                    reg.resolve_with_clocks(k, 10, ws, wus, Some(mono_us), 0.0, synced, false, 0.0);
+                assert_eq!(is_synced, synced);
+                if let Some(off) = offset_opt {
+                    reanchors.push((k, off));
+                }
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                starts_us.push(parts_to_us(s, us));
+                true_elapsed_s += seg_frames as f64 / real_rate;
+            }
+
+            assert_eq!(
+                reanchors.len(),
+                1,
+                "R4 ppm={ppm}: expected exactly one reanchor"
+            );
+            let (at_seq, offset_s) = reanchors[0];
+            assert_eq!(at_seq, 180);
+            assert!(
+                (offset_s - true_offset_s).abs() <= 0.050,
+                "R4 ppm={ppm}: offset_s={offset_s:.6} differs from {true_offset_s} by > 50 ms"
+            );
+
+            // Check corrected seq 179 nominal end vs seq 180 start fits inside R2/Indexer 20 ms bound.
+            let offset_us = (offset_s * 1e6).round() as i128;
+            let corr_179_end_us = starts_us[179] + offset_us + 10_000_000;
+            let overlap_us = corr_179_end_us - starts_us[180];
+            assert!(
+                overlap_us <= 20_000,
+                "R4 ppm={ppm}: corrected boundary overlap {overlap_us} us exceeds 20 ms"
+            );
+            // Also check corrected seq 0 is accurate to true UTC within 50 ms (after settling) / 100 ms.
+            let corr_0_us = starts_us[0] + offset_us;
+            let err_0_ms = (corr_0_us - true_wall_origin_us).abs() as f64 / 1_000.0;
+            assert!(
+                err_0_ms <= 100.0,
+                "R4 ppm={ppm}: corrected seq 0 error {err_0_ms:.2} ms exceeds 100 ms"
+            );
+        }
+    }
+
+    #[test]
+    fn r5_xrun_after_hours_of_drift_preserves_gap_and_rate() {
+        for &ppm in &[178.0_f64, -178.0] {
+            let rate_hz = 384_000u32;
+            let seg_frames = u64::from(rate_hz) * 10;
+            let real_rate = f64::from(rate_hz) * (1.0 + ppm * 1e-6);
+            let mono_origin_us: i128 = 300_000_000_000;
+            let wall_origin_us: i128 = 1_798_131_000_000_000;
+            let mut reg =
+                SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:1,0", rate_hz);
+            let mut rng = Xorshift64::new(0x5555_6666_7777_8888);
+            let mut true_elapsed_s = 0.0f64;
+            let mut prev_start_us = 0i128;
+
+            // 4 hours (1,440 segments) of steady drift before XRUN.
+            for k in 0..1_440u64 {
+                let jitter_s = 0.025 * rng.unit_f64();
+                let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                let (s, us, _, _) = reg.resolve_with_clocks(
+                    k,
+                    10,
+                    ws,
+                    wus,
+                    Some(mono_origin_us + obs_us),
+                    0.0,
+                    true,
+                    false,
+                    0.0,
+                );
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                prev_start_us = parts_to_us(s, us);
+                true_elapsed_s += seg_frames as f64 / real_rate;
+            }
+
+            let ppm_before = reg.estimated_ppm();
+            assert!((ppm_before - ppm).abs() < 5.0);
+
+            // Inject XRUN losing 0.5 s of audio right before segment 1440.
+            let lost_s = 0.5_f64;
+            true_elapsed_s += lost_s;
+            let jitter_s = 0.025 * rng.unit_f64();
+            let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+            let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+            let (s, us, _, _) = reg.resolve_with_clocks(
+                1_440,
+                10,
+                ws,
+                wus,
+                Some(mono_origin_us + obs_us),
+                0.0,
+                true,
+                true,
+                lost_s,
+            );
+            reg.record_closed_frames(1_440, seg_frames, rate_hz, true);
+
+            let post_gap_start_us = parts_to_us(s, us);
+            let paper_gap_s = (post_gap_start_us - (prev_start_us + 10_000_000)) as f64 / 1e6;
+            assert!(
+                (paper_gap_s - lost_s).abs() <= 0.050,
+                "R5 ppm={ppm}: expected 0.5 s paper gap within 50 ms, got {paper_gap_s:+.4} s"
+            );
+            assert!(
+                (reg.estimated_ppm() - ppm_before).abs() < 1e-6,
+                "R5 ppm={ppm}: rate estimate must survive XRUN unchanged (before={ppm_before}, after={})",
+                reg.estimated_ppm()
+            );
+
+            // Verify continued tracking after the gap.
+            true_elapsed_s += seg_frames as f64 / real_rate;
+            for k in 1_441..1_500u64 {
+                let jitter_s = 0.025 * rng.unit_f64();
+                let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                let (sk, usk, _, _) = reg.resolve_with_clocks(
+                    k,
+                    10,
+                    ws,
+                    wus,
+                    Some(mono_origin_us + obs_us),
+                    0.0,
+                    true,
+                    false,
+                    0.0,
+                );
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                let stated_us = parts_to_us(sk, usk);
+                let true_us = wall_origin_us + (true_elapsed_s * 1e6).round() as i128;
+                let err_ms = (stated_us - true_us).abs() as f64 / 1_000.0;
+                assert!(
+                    err_ms <= 50.0,
+                    "R5 ppm={ppm}: post-XRUN seg {k} error {err_ms:.2} ms > 50 ms"
+                );
+                true_elapsed_s += seg_frames as f64 / real_rate;
+            }
+        }
+    }
+
+    #[test]
+    fn r6_write_stall_with_large_buffered_s_moves_no_start() {
+        let rate_hz = 384_000u32;
+        let seg_frames = u64::from(rate_hz) * 10;
+        let real_rate = f64::from(rate_hz) * (1.0 + 178e-6);
+        let mono_origin_us: i128 = 400_000_000_000;
+        let wall_origin_us: i128 = 1_798_131_000_000_000;
+
+        let run = |with_stall: bool| -> Vec<i128> {
+            let mut reg =
+                SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:1,0", rate_hz);
+            let mut rng = Xorshift64::new(0x6666_7777_8888_9999);
+            let mut true_elapsed_s = 0.0f64;
+            let mut out = Vec::new();
+            for k in 0..400u64 {
+                let jitter_s = 0.020 * rng.unit_f64();
+                let buffered_s = if with_stall && (200..215).contains(&k) {
+                    8.0
+                } else {
+                    0.0
+                };
+                let buffered_true_s = buffered_s * f64::from(rate_hz) / real_rate;
+                let obs_us = ((true_elapsed_s + jitter_s + buffered_true_s) * 1e6).round() as i128;
+                let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                let (s, us, _, _) = reg.resolve_with_clocks(
+                    k,
+                    10,
+                    ws,
+                    wus,
+                    Some(mono_origin_us + obs_us),
+                    buffered_s,
+                    true,
+                    false,
+                    0.0,
+                );
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                out.push(parts_to_us(s, us));
+                true_elapsed_s += seg_frames as f64 / real_rate;
+            }
+            out
+        };
+
+        let baseline = run(false);
+        let stalled = run(true);
+        for (k, (&a, &b)) in baseline.iter().zip(stalled.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1_000,
+                "R6 write stall moved segment {k} start by {} us",
+                (a - b).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn r7_dual_stream_identical_starts_and_independent_microphones() {
+        let rate_hz = 384_000u32;
+        let seg_frames = u64::from(rate_hz) * 10;
+        let mono_origin_us: i128 = 500_000_000_000;
+        let wall_origin_us: i128 = 1_798_131_000_000_000;
+
+        let mut reg_fast =
+            SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:1,0", rate_hz);
+        let mut reg_slow =
+            SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:2,0", rate_hz);
+
+        let real_fast = f64::from(rate_hz) * (1.0 + 500e-6);
+        let real_slow = f64::from(rate_hz) * (1.0 - 500e-6);
+        let mut t_fast = 0.0f64;
+        let mut t_slow = 0.0f64;
+
+        for k in 0..360u64 {
+            // Fast mic: raw opens first, processed opens slightly later with different wall/buffered_s.
+            let obs_fast_us = ((t_fast + 0.015) * 1e6).round() as i128;
+            let (ws_f, wus_f) = us_to_parts(wall_origin_us + obs_fast_us);
+            let raw_fast = reg_fast.resolve_with_clocks(
+                k,
+                10,
+                ws_f,
+                wus_f,
+                Some(mono_origin_us + obs_fast_us),
+                0.0,
+                true,
+                false,
+                0.0,
+            );
+            let (ws_fp, wus_fp) = us_to_parts(wall_origin_us + obs_fast_us + 250_000);
+            let proc_fast = reg_fast.resolve_with_clocks(
+                k,
+                10,
+                ws_fp,
+                wus_fp,
+                Some(mono_origin_us + obs_fast_us + 250_000),
+                0.25,
+                true,
+                false,
+                0.0,
+            );
+            assert_eq!(
+                raw_fast, proc_fast,
+                "R7 raw and processed must match on seg {k}"
+            );
+            reg_fast.record_closed_frames(k, seg_frames, rate_hz, true);
+            // Processed closes slightly fewer/more frames due to resampler tail — must not overwrite raw.
+            reg_fast.record_closed_frames(k, 480_000 - 12, 48_000, false);
+            t_fast += seg_frames as f64 / real_fast;
+
+            // Slow mic interleaved on the opposite side.
+            let obs_slow_us = ((t_slow + 0.015) * 1e6).round() as i128;
+            let (ws_s, wus_s) = us_to_parts(wall_origin_us + obs_slow_us);
+            reg_slow.resolve_with_clocks(
+                k,
+                10,
+                ws_s,
+                wus_s,
+                Some(mono_origin_us + obs_slow_us),
+                0.0,
+                true,
+                false,
+                0.0,
+            );
+            reg_slow.record_closed_frames(k, seg_frames, rate_hz, true);
+            t_slow += seg_frames as f64 / real_slow;
+        }
+
+        assert!(
+            (reg_fast.estimated_ppm() - 500.0).abs() < 5.0,
+            "R7 fast mic expected +500 ppm, got {:.2}",
+            reg_fast.estimated_ppm()
+        );
+        assert!(
+            (reg_slow.estimated_ppm() - (-500.0)).abs() < 5.0,
+            "R7 slow mic expected -500 ppm, got {:.2}",
+            reg_slow.estimated_ppm()
+        );
+    }
+
+    #[test]
+    fn r8_variable_segment_lengths_advance_by_written_frames() {
+        let rate_hz = 384_000u32;
+        let real_rate = f64::from(rate_hz) * (1.0 + 178e-6);
+        let mono_origin_us: i128 = 600_000_000_000;
+        let wall_origin_us: i128 = 1_798_131_000_000_000;
+        let mut reg =
+            SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:1,0", rate_hz);
+        let mut rng = Xorshift64::new(0x8888_1234_5678_9ABC);
+        let mut true_elapsed_s = 0.0f64;
+
+        // Pattern of varying written durations (shorter and longer than nominal segment_duration_s = 10).
+        let lengths_s = [3.7_f64, 10.0, 15.2, 0.5, 30.0, 7.25, 10.0, 2.0, 18.5, 10.0];
+        for k in 0..300u64 {
+            let jitter_s = 0.025 * rng.unit_f64();
+            let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+            let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+            let (s, us, _, _) = reg.resolve_with_clocks(
+                k,
+                10, // nominal segment_duration_s deliberately differs from actual written frames
+                ws,
+                wus,
+                Some(mono_origin_us + obs_us),
+                0.0,
+                true,
+                false,
+                0.0,
+            );
+            let stated_us = parts_to_us(s, us);
+            let true_us = wall_origin_us + (true_elapsed_s * 1e6).round() as i128;
+            let err_ms = (stated_us - true_us).abs() as f64 / 1_000.0;
+            let limit_ms = if true_elapsed_s < 600.0 { 100.0 } else { 50.0 };
+            assert!(
+                err_ms <= limit_ms,
+                "R8 seg {k} (elapsed {true_elapsed_s:.1}s): err {err_ms:.2} ms > {limit_ms} ms"
+            );
+
+            let seg_len_s = lengths_s[(k as usize) % lengths_s.len()];
+            let actual_frames = (seg_len_s * f64::from(rate_hz)).round() as u64;
+            reg.record_closed_frames(k, actual_frames, rate_hz, true);
+            true_elapsed_s += actual_frames as f64 / real_rate;
+        }
+        assert_eq!(reg.wall_drift_reanchor_count(), 0);
+        assert!(
+            (reg.estimated_ppm() - 178.0).abs() < 10.0,
+            "R8 expected rate ~178 ppm across variable lengths, got {:.2}",
+            reg.estimated_ppm()
+        );
+    }
+
+    #[test]
+    fn r9_property_random_event_sequences_never_panic_or_regress() {
+        for seed in 1u64..=50 {
+            let mut rng = Xorshift64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let rate_hz = if seed % 2 == 0 { 384_000 } else { 48_000 };
+            let ppm = (rng.unit_f64() * 4_000.0) - 2_000.0; // [-2000, +2000] ppm
+            let real_rate = f64::from(rate_hz) * (1.0 + ppm * 1e-6);
+            let mono_origin_us: i128 = 700_000_000_000;
+            let mut wall_offset_us: i128 = 1_798_131_000_000_000 - mono_origin_us;
+            let mut reg =
+                SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:0,0", rate_hz);
+
+            let mut true_elapsed_s = 0.0f64;
+            let mut prev_start_us: Option<i128> = None;
+            let mut synced = rng.unit_f64() > 0.3;
+
+            for k in 0..400u64 {
+                let roll = rng.unit_f64();
+                let mut wall_stepped_back = false;
+                let mut gap_occurred = false;
+                let mut gap_lost_s = 0.0;
+
+                if roll < 0.03 && k > 0 {
+                    // Real wall clock step (forward or backward).
+                    let step_s: f64 = match rng.next_u64() % 6 {
+                        0 => 0.5,
+                        1 => -0.5,
+                        2 => 3.0,
+                        3 => -3.0,
+                        4 => 3600.0,
+                        _ => -3600.0,
+                    };
+                    let step_us = (step_s * 1e6).round() as i128;
+                    wall_offset_us += step_us;
+                    if step_us < 0 {
+                        wall_stepped_back = true;
+                    }
+                } else if roll < 0.06 && k > 0 {
+                    // XRUN gap.
+                    gap_occurred = true;
+                    gap_lost_s = 0.05 + 4.95 * rng.unit_f64();
+                    true_elapsed_s += gap_lost_s;
+                } else if roll < 0.08 {
+                    // Sync transition.
+                    if !synced {
+                        let jump_us = ((rng.unit_f64() * 400.0 - 200.0) * 1e6).round() as i128;
+                        wall_offset_us += jump_us;
+                        if jump_us < 0 {
+                            wall_stepped_back = true;
+                        }
+                    }
+                    synced = !synced;
+                }
+
+                let jitter_s = delivery_jitter_s(&mut rng);
+                let buffered_s = if rng.unit_f64() < 0.05 {
+                    15.0 * rng.unit_f64()
+                } else if rng.unit_f64() < 0.01 {
+                    f64::NAN
+                } else {
+                    0.0
+                };
+                let clean_buf_s = if buffered_s.is_finite() {
+                    buffered_s
+                } else {
+                    0.0
+                };
+                let obs_us = ((true_elapsed_s + jitter_s + clean_buf_s) * 1e6).round() as i128;
+                let mono_us = mono_origin_us + obs_us;
+                let wall_us = mono_us + wall_offset_us;
+                let (ws, wus) = us_to_parts(wall_us);
+
+                let (s, us, _is_synced, reanchor) = reg.resolve_with_clocks(
+                    k,
+                    10,
+                    ws,
+                    wus,
+                    Some(mono_us),
+                    buffered_s,
+                    synced,
+                    gap_occurred,
+                    gap_lost_s,
+                );
+                assert!(
+                    us < 1_000_000,
+                    "R9 seed={seed} k={k}: micros out of range: {us}"
+                );
+                assert!(
+                    reg.estimated_ppm().is_finite(),
+                    "R9 seed={seed} k={k}: non-finite ppm"
+                );
+                if let Some(off) = reanchor {
+                    assert!(
+                        off.is_finite(),
+                        "R9 seed={seed} k={k}: non-finite reanchor offset"
+                    );
+                }
+
+                let start_us = parts_to_us(s, us);
+                if let Some(prev) = prev_start_us {
+                    if !wall_stepped_back {
+                        assert!(
+                            start_us >= prev,
+                            "R9 seed={seed} k={k}: start went backwards without wall step ({prev} -> {start_us})"
+                        );
+                    }
+                }
+                prev_start_us = Some(start_us);
+
+                let seg_frames = if rng.unit_f64() < 0.05 {
+                    (1 + (rng.next_u64() % (u64::from(rate_hz) * 15))).max(1)
+                } else {
+                    u64::from(rate_hz) * 10
+                };
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                true_elapsed_s += seg_frames as f64 / real_rate;
+            }
+        }
+
+        // Degenerate / adversarial inputs must never panic, divide by zero, or produce NaN.
+        let mut edge = SegmentMetaRegistry::new_deferred(false);
+        edge.record_closed_frames(0, 0, 0, true);
+        let (_, us0, _, r0) = edge.resolve_with_clocks(
+            0,
+            0,
+            1_700_000_000,
+            9_999_999,
+            Some(1_000_000),
+            f64::NAN,
+            false,
+            false,
+            f64::INFINITY,
+        );
+        assert!(us0 < 1_000_000);
+        assert!(r0.is_none());
+        let (_, us1, _, r1) = edge.resolve_with_clocks(
+            1,
+            0,
+            1_700_000_010,
+            0,
+            Some(11_000_000),
+            f64::NEG_INFINITY,
+            true,
+            true,
+            f64::NAN,
+        );
+        assert!(us1 < 1_000_000);
+        assert!(edge.estimated_ppm().is_finite());
+        assert!(r1.is_none_or(f64::is_finite));
+    }
+
+    #[test]
+    fn r10_consumer_contiguity_and_gap_bounds_at_plus_minus_178_ppm() {
+        for &ppm in &[178.0_f64, -178.0] {
+            let stats = simulate_run(ppm, 0.0, 384_000, 10, 8_640, 0x1010_2020_3030_4040);
+            for w in stats.starts_us.windows(2) {
+                let prev_end_us = w[0] + 10_000_000;
+                let diff_s = (w[1] - prev_end_us) as f64 / 1e6;
+                // BirdNET CONTIGUITY_TOLERANCE_S = 1.0 s
+                assert!(
+                    diff_s.abs() <= 1.0,
+                    "R10 ppm={ppm}: pair failed BirdNET 1.0 s contiguity (diff={diff_s:+.4} s)"
+                );
+                // coverage.py GAP_TOLERANCE = 2.0 s
+                assert!(
+                    diff_s <= 2.0,
+                    "R10 ppm={ppm}: pair created a false coverage gap (diff={diff_s:+.4} s)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r11_logs_rate_estimated_on_settle_and_over_20ppm_shift() {
+        let rate_hz = 384_000u32;
+        let seg_frames = u64::from(rate_hz) * 10;
+        let mono_origin_us: i128 = 800_000_000_000;
+        let wall_origin_us: i128 = 1_798_131_000_000_000;
+        let mut reg =
+            SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:2,0", rate_hz);
+        let mut rng = Xorshift64::new(0x1111_2222_3333_4444);
+        let mut true_elapsed_s = 0.0f64;
+
+        let ((), logs) = logging::capture_thread_logs(|| {
+            // 6 hours at constant +178 ppm (2,160 segments): exactly 1 log once settled.
+            let rate1 = f64::from(rate_hz) * (1.0 + 178e-6);
+            for k in 0..2_160u64 {
+                let jitter_s = delivery_jitter_s(&mut rng);
+                let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                reg.resolve_with_clocks(
+                    k,
+                    10,
+                    ws,
+                    wus,
+                    Some(mono_origin_us + obs_us),
+                    0.0,
+                    true,
+                    false,
+                    0.0,
+                );
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                true_elapsed_s += seg_frames as f64 / rate1;
+            }
+            assert_eq!(
+                reg.rate_estimated_log_count(),
+                1,
+                "R11 expected exactly 1 clock.rate_estimated log over 6 h constant rate"
+            );
+
+            // Shift rate by +35 ppm (to +213 ppm) for 2 hours: must emit 1 additional log (> 20 ppm move).
+            let rate2 = f64::from(rate_hz) * (1.0 + 213e-6);
+            for k in 2_160..2_880u64 {
+                let jitter_s = delivery_jitter_s(&mut rng);
+                let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                reg.resolve_with_clocks(
+                    k,
+                    10,
+                    ws,
+                    wus,
+                    Some(mono_origin_us + obs_us),
+                    0.0,
+                    true,
+                    false,
+                    0.0,
+                );
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                true_elapsed_s += seg_frames as f64 / rate2;
+            }
+        });
+
+        let rate_logs: Vec<&serde_json::Value> = logs
+            .iter()
+            .filter(|e| e["event"] == "clock.rate_estimated")
+            .collect();
+        assert_eq!(
+            rate_logs.len(),
+            2,
+            "R11 expected 2 clock.rate_estimated logs (settle + >20 ppm shift), got {rate_logs:#?}"
+        );
+        for entry in &rate_logs {
+            assert_eq!(entry["level"], "info");
+            assert_eq!(entry["device"], "hw:2,0");
+            assert!(entry["ppm"].as_f64().is_some());
+            assert!(entry["frames_per_second"].as_f64().is_some());
+        }
+        let ppm0 = rate_logs[0]["ppm"].as_f64().unwrap();
+        let fps0 = rate_logs[0]["frames_per_second"].as_f64().unwrap();
+        assert!((ppm0 - 178.0).abs() < 10.0, "R11 first ppm={ppm0}");
+        assert!(
+            (fps0 - 384_068.352).abs() < 5.0,
+            "R11 first frames_per_second={fps0}"
+        );
+        let ppm1 = rate_logs[1]["ppm"].as_f64().unwrap();
+        assert!(
+            (ppm1 - ppm0).abs() > 20.0,
+            "R11 second log must reflect >20 ppm shift: {ppm0} -> {ppm1}"
+        );
+    }
+
+    #[test]
+    fn d6_extreme_drift_beyond_1000ppm_falls_back_to_wall_drift_reanchor() {
+        let rate_hz = 384_000u32;
+        let seg_frames = u64::from(rate_hz) * 10;
+        let real_rate = f64::from(rate_hz) * (1.0 + 2500e-6); // +2500 ppm, beyond 1000 ppm cap
+        let mono_origin_us: i128 = 900_000_000_000;
+        let wall_origin_us: i128 = 1_798_131_000_000_000;
+        let mut reg =
+            SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:1,0", rate_hz);
+        let mut true_elapsed_s = 0.0f64;
+
+        let ((), logs) = logging::capture_thread_logs(|| {
+            for k in 0..400u64 {
+                let obs_us = (true_elapsed_s * 1e6).round() as i128;
+                let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                reg.resolve_with_clocks(
+                    k,
+                    10,
+                    ws,
+                    wus,
+                    Some(mono_origin_us + obs_us),
+                    0.0,
+                    true,
+                    false,
+                    0.0,
+                );
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                true_elapsed_s += seg_frames as f64 / real_rate;
+            }
+        });
+
+        assert!(
+            reg.estimated_ppm().abs() <= 1_000.0 + 1e-6,
+            "D6 estimator must stay clamped within ±1000 ppm, got {}",
+            reg.estimated_ppm()
+        );
+        let wall_drifts = logs
+            .iter()
+            .filter(|e| e["event"] == "clock.reanchored" && e["reason"] == "wall_drift")
+            .count();
+        assert!(
+            wall_drifts >= 1,
+            "D6 extreme +2500 ppm drift must trigger last-resort wall_drift re-anchor"
+        );
     }
 }

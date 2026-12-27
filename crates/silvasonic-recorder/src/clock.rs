@@ -34,6 +34,37 @@ pub fn now_utc_parts() -> (i64, u32) {
     }
 }
 
+/// Read `CLOCK_MONOTONIC` in microseconds (NTP-frequency-steered, never steps).
+pub fn now_monotonic_us() -> i128 {
+    // SAFETY: `libc::timespec` is a plain C struct; `CLOCK_MONOTONIC` is read-only.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    i128::from(ts.tv_sec)
+        .saturating_mul(1_000_000)
+        .saturating_add(i128::from(ts.tv_nsec) / 1_000)
+}
+
+/// Read `(wall_secs, wall_micros, mono_us)` together with minimal skew by
+/// bracketing `CLOCK_REALTIME` between two `CLOCK_MONOTONIC` reads.
+pub fn now_wall_and_monotonic_us() -> (i64, u32, i128) {
+    for _ in 0..2 {
+        let m1 = now_monotonic_us();
+        let (ws, wus) = now_utc_parts();
+        let m2 = now_monotonic_us();
+        if m2 >= m1 && (m2 - m1) <= 1_000 {
+            return (ws, wus, m1 + (m2 - m1) / 2);
+        }
+    }
+    let m1 = now_monotonic_us();
+    let (ws, wus) = now_utc_parts();
+    let m2 = now_monotonic_us();
+    let mono = if m2 >= m1 { m1 + (m2 - m1) / 2 } else { m1 };
+    (ws, wus, mono)
+}
+
 /// Convert Unix days since 1970-01-01 to `(year, month, day)` in the proleptic
 /// Gregorian calendar (Howard Hinnant's civil-from-days algorithm).
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
