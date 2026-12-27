@@ -4826,3 +4826,84 @@ class TestPv8LifecycleFindings:
             assert "check the fleet administration server address" not in p_prompt_low
             assert "nothing was at the server" in p_result_low, p_result_low
             assert "check the fleet administration server address" not in p_result_low
+
+    def test_r6_l3_l4_retire_404_warns_prompt_and_result_only_and_distinguishes_may_exist(
+        self, tmp_path: Path
+    ) -> None:
+        """L3 & L4 (R6): warn once in prompt and once in result (not progress); may-exist text."""
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 9, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, wrong_tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with wrong_tc:
+            batch = _write_batch_toml(
+                tmp_path / "r6_l3_l4.toml",
+                station_names=("Minted Twice", "May Exist Only"),
+            )
+            sid_m = ledger.generate_uuid7()
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_m,
+                name="Minted Twice",
+                host="silvasonic-minted-twice",
+                timestamp=_iso(t0),
+                token_id=ledger.generate_uuid7(),
+                token_prefix="sft_MINT",
+                token_status="minted",
+            )
+            sid_me = ledger.generate_uuid7()
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_me,
+                name="May Exist Only",
+                host="silvasonic-may-exist-only",
+                timestamp=_iso(t0),
+                token_status="pending",
+                token_may_exist_on_server=True,
+            )
+            tr = _asgi_transport(wrong_tc)
+
+            # L3: minted token warning appears once in prompt, never in progress, once in result.
+            m_prompts: list[str] = []
+            m_msgs: list[str] = []
+            res_m = lifecycle.retire_station(
+                batch,
+                station_name="Minted Twice",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda p: (m_prompts.append(p), "Minted Twice")[1],
+                progress_fn=m_msgs.append,
+                now=clock.now,
+            )
+            m_result = lifecycle.format_retire_result(res_m)
+            needle = "check the fleet administration server address"
+            assert m_prompts[0].lower().count(needle) == 1, m_prompts[0]
+            assert sum(msg.lower().count(needle) for msg in m_msgs) == 0, m_msgs
+            assert m_result.lower().count(needle) == 1, m_result
+
+            # L4: token_may_exist_on_server alone says "may exist" (not "minted token"), twice.
+            me_prompts: list[str] = []
+            me_msgs: list[str] = []
+            res_me = lifecycle.retire_station(
+                batch,
+                station_name="May Exist Only",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda p: (me_prompts.append(p), "May Exist Only")[1],
+                progress_fn=me_msgs.append,
+                now=clock.now,
+            )
+            assert res_me.server_existed is False
+            assert res_me.ledger_appended is True
+            me_result = lifecycle.format_retire_result(res_me)
+            for label, text in (
+                ("prompt", me_prompts[0].lower()),
+                ("result", me_result.lower()),
+            ):
+                assert "may exist" in text, f"{label}: {text}"
+                assert "minted token" not in text, f"{label}: {text}"
+                assert needle in text, f"{label}: {text}"
+            assert sum(msg.lower().count(needle) for msg in me_msgs) == 0, me_msgs
