@@ -1323,6 +1323,9 @@ class TestStage2BundleWorkflow:
         fake_bin = tmp_path / "silvasonic-recorder"
         fake_bin.write_bytes(b"#!/bin/sh\necho 0.13.0+aaaaaaaa\n")
         fake_bin.chmod(0o755)
+        fake_helper_bin = tmp_path / "silvasonic-network-helper"
+        fake_helper_bin.write_bytes(b"#!/bin/sh\necho silvasonic-network-helper 0.13.0+aaaaaaaa\n")
+        fake_helper_bin.chmod(0o755)
 
         python_dir = tmp_path / "python"
         (python_dir / "bin").mkdir(parents=True)
@@ -1358,6 +1361,7 @@ class TestStage2BundleWorkflow:
         pkg = build_release.package_release(
             repo_root=_ROOT,
             binary_path=fake_bin,
+            network_helper_binary_path=fake_helper_bin,
             arch="arm64",
             commit=commit,
             output_dir=tmp_path / "out",

@@ -369,10 +369,14 @@ def _make_stage2_fixture(
     binary = base / "silvasonic-recorder"
     binary.write_bytes(b"\x7fELFfake-recorder-binary-bytes")
     binary.chmod(0o755)
+    helper_binary = base / "silvasonic-network-helper"
+    helper_binary.write_bytes(b"\x7fELFfake-network-helper-binary-bytes")
+    helper_binary.chmod(0o755)
 
     return {
         "repo": repo,
         "binary": binary,
+        "network_helper_binary": helper_binary,
         "python_dir": python_dir,
         "venv_dir": venv_dir,
         "web_dir": web_dir,
@@ -487,6 +491,7 @@ class TestStage2ReleasePackaging:
         result = build_release.package_release(
             repo_root=fx["repo"],
             binary_path=fx["binary"],
+            network_helper_binary_path=fx["network_helper_binary"],
             arch="arm64",
             commit=_COMMIT,
             output_dir=out_dir,
@@ -529,6 +534,7 @@ class TestStage2ReleasePackaging:
                 "manifest.json",
                 "release.env",
                 "bin/silvasonic-recorder",
+                "bin/silvasonic-network-helper",
                 "python/bin/python3",
                 "venv/bin/python",
                 "venv/bin/uvicorn",
@@ -592,6 +598,8 @@ class TestStage2ReleasePackaging:
             assert [a["path"] for a in manifest["artifacts"]] == sorted(by_path)
             assert by_path["bin/silvasonic-recorder"]["kind"] == "binary"
             assert by_path["bin/silvasonic-recorder"]["executable"] is True
+            assert by_path["bin/silvasonic-network-helper"]["kind"] == "binary"
+            assert by_path["bin/silvasonic-network-helper"]["executable"] is True
             assert by_path["venv/bin/python"]["kind"] == "python_env"
             assert by_path["venv/bin/python"]["executable"] is True
             assert by_path["python/bin/python3"]["kind"] == "python_env"
@@ -670,6 +678,7 @@ class TestStage2ReleasePackaging:
         res1 = build_release.package_release(
             repo_root=fx["repo"],
             binary_path=fx["binary"],
+            network_helper_binary_path=fx["network_helper_binary"],
             arch="amd64",
             commit=_COMMIT,
             output_dir=tmp_path / "out1",
@@ -684,6 +693,7 @@ class TestStage2ReleasePackaging:
         res2 = build_release.package_release(
             repo_root=fx["repo"],
             binary_path=fx["binary"],
+            network_helper_binary_path=fx["network_helper_binary"],
             arch="amd64",
             commit=_COMMIT,
             output_dir=tmp_path / "out2",
@@ -711,6 +721,7 @@ class TestStage2ReleasePackaging:
         res = build_release.package_release(
             repo_root=fx["repo"],
             binary_path=fx["binary"],
+            network_helper_binary_path=fx["network_helper_binary"],
             arch="amd64",
             commit=_COMMIT,
             output_dir=tmp_path / "out-ok",
@@ -789,6 +800,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
         res = build_release.package_release(
             repo_root=fx["repo"],
             binary_path=fx["binary"],
+            network_helper_binary_path=fx["network_helper_binary"],
             arch="amd64",
             commit=_COMMIT,
             output_dir=tmp_path / "out",
@@ -824,6 +836,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
             build_release.package_release(
                 repo_root=fx["repo"],
                 binary_path=fx["binary"],
+                network_helper_binary_path=fx["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=out_dir,
@@ -856,6 +869,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
             build_release.package_release(
                 repo_root=fx["repo"],
                 binary_path=fx["binary"],
+                network_helper_binary_path=fx["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out-stale",
@@ -877,6 +891,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
             build_release.package_release(
                 repo_root=fx["repo"],
                 binary_path=fx["binary"],
+                network_helper_binary_path=fx["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out-ts",
@@ -908,6 +923,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
         res = build_release.package_release(
             repo_root=fx["repo"],
             binary_path=fx["binary"],
+            network_helper_binary_path=fx["network_helper_binary"],
             arch="amd64",
             commit=_COMMIT,
             output_dir=tmp_path / "out",
@@ -1001,6 +1017,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
         res = build_release.package_release(
             repo_root=fx["repo"],
             binary_path=fx["binary"],
+            network_helper_binary_path=fx["network_helper_binary"],
             arch=build_release._default_arch(),
             commit=_COMMIT,
             output_dir=tmp_path / "out-real",
@@ -1027,6 +1044,7 @@ class TestStage2BytecodePackingAndUnpackedVerification:
             build_release.package_release(
                 repo_root=fx["repo"],
                 binary_path=fx["binary"],
+                network_helper_binary_path=fx["network_helper_binary"],
                 arch=build_release._default_arch(),
                 commit=_COMMIT,
                 output_dir=tmp_path / "out-real-fail",
@@ -1110,6 +1128,7 @@ class TestStage2MissingArtifactsAndValidation:
             build_release.package_release(
                 repo_root=fx1["repo"],
                 binary_path=fx1["binary"],
+                network_helper_binary_path=fx1["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out1",
@@ -1128,6 +1147,7 @@ class TestStage2MissingArtifactsAndValidation:
             build_release.package_release(
                 repo_root=fx2["repo"],
                 binary_path=fx2["binary"],
+                network_helper_binary_path=fx2["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out2",
@@ -1147,6 +1167,7 @@ class TestStage2MissingArtifactsAndValidation:
             build_release.package_release(
                 repo_root=fx3["repo"],
                 binary_path=fx3["binary"],
+                network_helper_binary_path=fx3["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out3",
@@ -1165,6 +1186,7 @@ class TestStage2MissingArtifactsAndValidation:
             build_release.package_release(
                 repo_root=fx4["repo"],
                 binary_path=fx4["binary"],
+                network_helper_binary_path=fx4["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out4",
@@ -1185,6 +1207,7 @@ class TestStage2MissingArtifactsAndValidation:
             build_release.package_release(
                 repo_root=fx5["repo"],
                 binary_path=fx5["binary"],
+                network_helper_binary_path=fx5["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out5",
@@ -1207,6 +1230,7 @@ class TestStage2MissingArtifactsAndValidation:
             build_release.package_release(
                 repo_root=fx6["repo"],
                 binary_path=fx6["binary"],
+                network_helper_binary_path=fx6["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out6",
@@ -1236,6 +1260,7 @@ class TestStage2MissingArtifactsAndValidation:
             build_release.package_release(
                 repo_root=fx["repo"],
                 binary_path=fx["binary"],
+                network_helper_binary_path=fx["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=out_dir,
@@ -1259,6 +1284,7 @@ class TestStage2MissingArtifactsAndValidation:
             build_release.package_release(
                 repo_root=fx["repo"],
                 binary_path=fx["binary"],
+                network_helper_binary_path=fx["network_helper_binary"],
                 arch="amd64",
                 commit=_COMMIT,
                 output_dir=out_dir_nobin,
@@ -1315,6 +1341,8 @@ class TestStage2CliAndFallbacks:
                 _COMMIT,
                 "--binary",
                 str(fx["binary"]),
+                "--network-helper-binary",
+                str(fx["network_helper_binary"]),
                 "--python-dir",
                 str(fx["python_dir"]),
                 "--venv-dir",
@@ -1446,6 +1474,8 @@ class TestStage2CliAndFallbacks:
                 _COMMIT,
                 "--binary",
                 str(fx["binary"]),
+                "--network-helper-binary",
+                str(fx["network_helper_binary"]),
                 "--build-venv",
                 "--release-root",
                 str(tmp_path / "relroot"),
@@ -1488,6 +1518,8 @@ class TestStage2CliAndFallbacks:
                 _COMMIT,
                 "--binary",
                 str(fx["binary"]),
+                "--network-helper-binary",
+                str(fx["network_helper_binary"]),
                 "--build-venv",
                 "--python-dir",
                 str(fx["python_dir"]),
@@ -1515,6 +1547,7 @@ class TestStage2CliAndFallbacks:
             build_release.package_release(
                 repo_root=fx["repo"],
                 binary_path=fx["binary"],
+                network_helper_binary_path=fx["network_helper_binary"],
                 arch="arm64",
                 commit=_COMMIT,
                 output_dir=tmp_path / "out-missing-sysusers",
@@ -1610,8 +1643,9 @@ class TestStage2CliAndFallbacks:
         # both binaries with their respective checks.
         cargo_calls: list[tuple[list[str], dict[str, str]]] = []
         target_dir = tmp_path / "cargo-target"
+        real_run = subprocess.run
 
-        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
             if cmd and cmd[0] == "cargo":
                 cargo_calls.append((list(cmd), dict(kwargs.get("env") or {})))
                 rel_dir = target_dir / "release"
@@ -1619,7 +1653,7 @@ class TestStage2CliAndFallbacks:
                 (rel_dir / "silvasonic-recorder").write_bytes(fx["binary"].read_bytes())
                 (rel_dir / "silvasonic-network-helper").write_bytes(helper_bin.read_bytes())
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            raise AssertionError(f"unexpected subprocess.run: {cmd!r}")
+            return real_run(cmd, **kwargs)
 
         abi_checked: list[tuple[str, Path, str | None]] = []
 

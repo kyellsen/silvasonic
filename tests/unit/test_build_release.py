@@ -450,11 +450,14 @@ Version needs section '.gnu.version_r' contains 3 entries:
 
     def test_network_helper_abi_check_allows_libc_gcc_loader_and_rejects_audio_libs(self) -> None:
         """R3: helper ABI list allows only libc family, libgcc_s, and dynamic loader."""
-        assert build_release.DEBIAN13_REQUIRED_NEEDED == frozenset(
+        recorder_required = build_release.DEBIAN13_REQUIRED_NEEDED
+        helper_required = build_release.DEBIAN13_NETWORK_HELPER_REQUIRED_NEEDED
+        helper_allowed = build_release.DEBIAN13_NETWORK_HELPER_ALLOWED_NEEDED
+        assert recorder_required == frozenset(
             {"libasound.so.2", "libFLAC.so.14", "libsoxr.so.0", "libc.so.6"}
         )
-        assert build_release.DEBIAN13_NETWORK_HELPER_REQUIRED_NEEDED == frozenset({"libc.so.6"})
-        assert build_release.DEBIAN13_NETWORK_HELPER_ALLOWED_NEEDED == frozenset(
+        assert helper_required == frozenset({"libc.so.6"})
+        assert helper_allowed == frozenset(
             {
                 "libc.so.6",
                 "libm.so.6",
