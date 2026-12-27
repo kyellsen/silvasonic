@@ -1261,7 +1261,8 @@ def _classify_station_for_deliver(
             f" ({rec_count}/{exp_count})" if rec_count is not None and exp_count is not None else ""
         )
         unseen_note = (
-            " (--unseen only applies to stations that have never reported)"
+            " (--unseen only applies to stations that have never reported or whose "
+            "replacement medium has not been seen)"
             if single_station_mode and unseen
             else ""
         )
