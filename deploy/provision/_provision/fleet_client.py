@@ -584,10 +584,16 @@ class FleetAdminClient:
         try:
             doc = json.loads(resp_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise FleetError("fleet server returned invalid JSON for minted token") from exc
+            raise FleetUnavailableError(
+                "fleet server returned unreadable body for minted token (HTTP 201)",
+                reason_kind="unreadable_response",
+            ) from exc
 
         if not isinstance(doc, dict):
-            raise FleetError("fleet server returned non-object response for minted token")
+            raise FleetUnavailableError(
+                "fleet server returned non-object response for minted token (HTTP 201)",
+                reason_kind="unreadable_response",
+            )
 
         # Register the token secret immediately before any further validation so it can never leak.
         raw_secret = doc.get("token")
