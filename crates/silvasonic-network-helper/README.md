@@ -1,8 +1,8 @@
 # `silvasonic-network-helper` (Rust)
 
-> **Status:** partial (ADR-0059 step 1 — implemented and tested beside Python; stations still run Python)
+> **Status:** partial (ADR-0059 step 1 — shipped in Stage 2 releases and started by the Stage 2 unit; not yet run on a physical station's Wi-Fi chip)
 
-**AS-IS:** Native Rust implementation of the `network-helper` host daemon ([ADR-0059](../../docs/adr/0059-station-services-to-rust.md) step 1), running as a single-threaded Tokio (`current_thread`) process with `#![forbid(unsafe_code)]` and `zbus` (without its internal executor thread). The normative wire protocol, framing, peer authentication, D-Bus safety rules, environment variables, and state files are defined in [`docs/arch/contracts/network_helper.md`](../../docs/arch/contracts/network_helper.md) and [`contracts/network-helper/`](../../contracts/network-helper/). Stations currently run the Python implementation (`services/network-helper`); the Python implementation leaves in the release after the exchange (**TO-BE**).
+**AS-IS:** Native Rust implementation of the `network-helper` host daemon ([ADR-0059](../../docs/adr/0059-station-services-to-rust.md) step 1), running as a single-threaded Tokio (`current_thread`) process with `#![forbid(unsafe_code)]` and `zbus` (without its internal executor thread). The normative wire protocol, framing, peer authentication, D-Bus safety rules, environment variables, and state files are defined in [`docs/arch/contracts/network_helper.md`](../../docs/arch/contracts/network_helper.md) and [`contracts/network-helper/`](../../contracts/network-helper/). **Stage 2 stations run this Rust binary** (`/opt/silvasonic/current/bin/silvasonic-network-helper`, packed in Stage 2 releases beside the Recorder; `MemoryHigh=24M`, `MemoryMax=32M`, off by default behind `/etc/silvasonic/network-helper.enabled`). `--version` prints `silvasonic-network-helper <release id>` compiled from `SILVASONIC_RELEASE_VERSION` (matching the Recorder) and exits `0` without reading the environment or touching the socket or D-Bus. The Python implementation (`services/network-helper`) stays in the repository and in the Stage 2 release's venv for one more release (started by no Stage 2 station unit, kept to compare with and as the judge in the suites) and leaves in the release after the one that proves the exchange on a station (**TO-BE**).
 
 ---
 
@@ -37,8 +37,10 @@ When no built binary is found, the `[rust]` parameter skips locally (naming `car
 
 | Module | Responsibility |
 | --- | --- |
-| `src/main.rs` | Entry point: logging setup, startup config validation, startup trial recovery, socket bind, accept loop |
+| `build.rs` | Captures `SILVASONIC_RELEASE_VERSION` at build time into `SILVASONIC_EFFECTIVE_VERSION` (fallback `<crate>-dev`) |
+| `src/main.rs` | Entry point: `--version` fast path, logging setup, startup config validation, startup trial recovery, socket bind, accept loop |
 | `src/lib.rs` | Crate root with `#![forbid(unsafe_code)]` and strict non-test lint denials |
+| `src/version.rs` | Compiled-in release identifier (`std::hint::black_box` for bundle retagging) and `--version` formatter |
 | `src/config.rs` | Environment parsing (`SILVASONIC_NETWORK_HELPER_*`, `SILVASONIC_DEVELOPMENT_MODE`) and user/group lookup via `nix` |
 | `src/logging.rs` | Structured JSON-lines (`SILVASONIC_DEVELOPMENT_MODE=false`) and dev console logger matching Recorder fields |
 | `src/sd_notify.rs` | Safe `AF_UNIX` `SOCK_DGRAM` `NOTIFY_SOCKET` client (`READY=1`, `STOPPING=1`) |
@@ -61,7 +63,7 @@ Measured on the reference station on 2026-12-27 with release `0.9.6`, idle, thre
 | Implementation | Status | Pss | VmRSS | Startup CPU time | Time to socket ready |
 | --- | --- | --- | --- | --- | --- |
 | Python (`services/network-helper`) | Measured (2026-12-27, release `0.9.6`) | `28.7 MB` | `43.9 MB` | `0.33 s` | `0.37 s` |
-| Rust (`crates/silvasonic-network-helper`) | Open (measured on the station later) | — | — | — | — |
+| Rust (`crates/silvasonic-network-helper`) | Open on reference station (peaked at `2 MB` in a virtual station) | — | — | — | — |
 
 ---
 
