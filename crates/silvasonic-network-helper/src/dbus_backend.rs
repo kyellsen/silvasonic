@@ -931,7 +931,8 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                 .map(|p| p.ssid)
                 .collect();
 
-            let mut best_by_ssid: HashMap<String, VisibleWifiNetwork> = HashMap::new();
+            let mut items: Vec<VisibleWifiNetwork> = Vec::new();
+            let mut index_by_ssid: HashMap<String, usize> = HashMap::new();
             for ap_path in ap_paths {
                 let ap_props = match self
                     .get_all_properties_raw(ap_path.as_str(), NM_AP_IFACE)
@@ -960,15 +961,19 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                     security: classify_ap_security(flags, wpa_flags, rsn_flags).to_string(),
                     known,
                 };
-                match best_by_ssid.get(&ssid) {
-                    Some(prev) if candidate.signal_percent <= prev.signal_percent => {}
-                    _ => {
-                        best_by_ssid.insert(ssid, candidate);
+                if let Some(&idx) = index_by_ssid.get(&ssid) {
+                    if let Some(prev) = items.get_mut(idx) {
+                        if candidate.signal_percent > prev.signal_percent {
+                            *prev = candidate;
+                        }
                     }
+                } else {
+                    let idx = items.len();
+                    index_by_ssid.insert(ssid, idx);
+                    items.push(candidate);
                 }
             }
 
-            let mut items: Vec<VisibleWifiNetwork> = best_by_ssid.into_values().collect();
             items.sort_by_key(|a| std::cmp::Reverse(a.signal_percent));
             Ok(items)
         })
