@@ -254,6 +254,7 @@ class ActivationPlan:
     fail_reason: int = NM_DEVICE_STATE_REASON_NO_SECRETS
     hang: bool = False  # stays in PREPARE so checkpoint timeout triggers rollback
     ipv4_address: str = "192.0.2.55"
+    has_default_route: bool = True
 
 
 @dataclass
@@ -273,6 +274,7 @@ class StandinState:
     wifi_state: int = NM_DEVICE_STATE_DISCONNECTED
     wifi_state_reason: tuple[int, int] = (NM_DEVICE_STATE_DISCONNECTED, 0)
     wifi_ipv4: str | None = None
+    wifi_has_default_route: bool = True
     wifi_gateway: str = "192.0.2.1"
     wifi_bitrate_kbps: int = 433_000
     wifi_active_ap: str = "/"
@@ -1191,7 +1193,11 @@ class NetworkManagerStandin:
                     return st.ethernet_up
                 if self._kind == "ap":
                     return False
-                return (not st.ethernet_up) and st.active_wifi_uuid is not None
+                return (
+                    (not st.ethernet_up)
+                    and st.active_wifi_uuid is not None
+                    and st.wifi_has_default_route
+                )
 
             @_dbus_prop(dbus_service, name="Uuid", sig="s", access=prop_access.READ)
             def conn_uuid(self) -> Any:
@@ -1417,6 +1423,7 @@ class NetworkManagerStandin:
             self.state.active_wifi_uuid = profile_uuid
             self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
             self.state.wifi_ipv4 = plan.ipv4_address or None
+            self.state.wifi_has_default_route = plan.has_default_route
             self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
             if self._wifi_dev_iface is not None:

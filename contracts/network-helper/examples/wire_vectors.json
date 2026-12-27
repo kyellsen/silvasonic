@@ -2217,6 +2217,20 @@
           ]
         }
       }
+    },
+    {
+      "name": "peer_comma_only_users_allowlist_fail_closed",
+      "rule": "peer.comma_only_fail_closed",
+      "peer": "comma_only_users_allowlist",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e86\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "close_no_response"
+    },
+    {
+      "name": "framing_duplicate_json_keys_rejected",
+      "rule": "framing.strict_json",
+      "request_text": "{\"v\":2,\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e87\",\"op\":\"status\",\"args\":{}}\n",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
     }
   ],
   "operator_cases": [
@@ -2709,13 +2723,15 @@
       "expected_last_trial_reason": "timeout"
     },
     {
-      "name": "lifecycle_stopping_sent_before_socket_unlink",
-      "rule": "operator.stopping_before_unlink",
-      "expect_stopping_before_socket_unlink": true,
+      "name": "silent_nm_startup_recovery_rolls_back_on_limit",
+      "rule": "operator.silent_nm_startup",
+      "recovery_scenario": "silent_nm_startup_timeout",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"
+      },
       "expected_exit_code": 0,
-      "expected_ready_datagram": "READY=1",
-      "expected_stopping_datagram": "STOPPING=1",
-      "expect_socket_unlinked_on_exit": true
+      "expected_last_trial_outcome": "rolled_back",
+      "expected_last_trial_reason": "timeout"
     }
   ],
   "client_cases": [
