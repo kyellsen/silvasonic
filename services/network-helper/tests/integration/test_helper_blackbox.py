@@ -310,6 +310,18 @@ class TestPrivateBusAndStandin:
             with pytest.raises(dbus_errors.DBusError) as exc4:
                 await settings_iface.call_add_connection(unknown_prop)
             assert exc4.value.type == "org.freedesktop.NetworkManager.Settings.InvalidProperty"
+
+            # NM 1.52: string MAC assignment is assigned-mac-address (s), not cloned-mac-address
+            bad_cloned_mac = base_settings()
+            bad_cloned_mac["802-11-wireless"]["cloned-mac-address"] = variant("s", "preserve")
+            with pytest.raises(dbus_errors.DBusError) as exc5:
+                await settings_iface.call_add_connection(bad_cloned_mac)
+            assert exc5.value.type == "org.freedesktop.NetworkManager.Settings.InvalidProperty"
+
+            good_assigned_mac = base_settings()
+            good_assigned_mac["802-11-wireless"]["assigned-mac-address"] = variant("s", "preserve")
+            added_path = await settings_iface.call_add_connection(good_assigned_mac)
+            assert added_path.startswith("/org/freedesktop/NetworkManager/Settings/")
         finally:
             bus.disconnect()
 
