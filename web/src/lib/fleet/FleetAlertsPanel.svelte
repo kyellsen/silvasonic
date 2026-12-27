@@ -42,6 +42,7 @@ let {
   place,
   href,
   notSent,
+  live = true,
   containerTestId,
   emptyTestId = "alerts-none",
   cutTestId,
@@ -56,6 +57,8 @@ let {
   place?: (alert: FleetAlert) => string | null;
   href?: (alert: FleetAlert) => string | null;
   notSent?: (alert: FleetAlert) => string | null;
+  /** False on retired stations so the panel drops its live "Now" badge. */
+  live?: boolean;
   containerTestId?: string;
   emptyTestId?: string;
   cutTestId?: string;
@@ -129,7 +132,7 @@ let emptyMessage = $derived.by(() => {
 });
 </script>
 
-<Panel {title} follows={filter === "active" && !listing.paged ? "now" : undefined}>
+<Panel {title} follows={live && filter === "active" && !listing.paged ? "now" : undefined}>
   <div data-testid={containerTestId}>
     <fieldset class="mb-3">
       <legend class="sr-only">{m.fc_alerts_filter_label()}</legend>

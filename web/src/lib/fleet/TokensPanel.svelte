@@ -137,7 +137,7 @@ async function revokeToken(tokenId: string): Promise<void> {
 }
 </script>
 
-<Panel title={m.fleet_tokens_title()} follows="now">
+<Panel title={m.fleet_tokens_title()} follows={retired ? undefined : "now"}>
   <div class="space-y-4" data-testid="fleet-detail-tokens">
     {#if created}
       <div

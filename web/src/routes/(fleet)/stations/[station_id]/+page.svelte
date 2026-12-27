@@ -33,16 +33,17 @@ import {
 import RemoveStationPanel from "#lib/fleet/RemoveStationPanel.svelte";
 import { canRemoveStation } from "#lib/fleet/remove.ts";
 import {
-  benchStateTone,
   detectionsToday,
   droppedReportsCount,
   droppedReportsTone,
   formatClockSummary,
   formatSlotSummary,
   isBenchIdle,
+  isHistoricalDetail,
   microphoneNameIn,
   softwareVersionOf,
-  stateTone,
+  stationCardDataState,
+  stationCardTone,
   stationNamesOf,
   zoneOf,
 } from "#lib/fleet/stations.ts";
@@ -287,6 +288,8 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
       {@const isRetired = lifecycle === "retired"}
       {@const silent = !isBench && !isDelivered && !isRetired && station.state === "silent"}
       {@const past = stale !== null}
+      {@const historical = isHistoricalDetail(station, now, past)}
+      {@const inactiveLifecycle = isRetired || isDelivered}
       {@const unreportedNotice = unreportedDetailNotice(station)}
       {@const names = stationNamesOf(station)}
       {@const group = groupOf(station)}
@@ -295,7 +298,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
       {@const slotText = formatSlotSummary(station)}
       {@const today = detectionsToday(station, now)}
       {@const dropped = droppedReportsCount(station)}
-      {@const droppedTone = droppedReportsTone(dropped, past)}
+      {@const droppedTone = droppedReportsTone(dropped, historical)}
       {@const forecast =
         report?.storage?.retention_level === "normal" &&
         report.storage.days_until_cleanup !== null &&
@@ -307,15 +310,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
             )
           : null}
       {@const resources = report?.status?.resources ?? null}
-      {@const headerTone = isRetired
-        ? ("neutral" as const)
-        : isDelivered
-          ? ("unknown" as const)
-          : isBench
-            ? benchStateTone(station.state, past, benchIdle)
-            : past
-              ? ("unknown" as const)
-              : stateTone(station.state)}
+      {@const headerTone = stationCardTone(station, now, past)}
       {@const showAlertsPanel =
         report !== null ||
         station.first_report_at !== null ||
@@ -328,7 +323,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
       <div
         class="space-y-4"
         data-testid="fleet-station-detail"
-        data-state={isRetired ? "retired" : station.state}
+        data-state={stationCardDataState(station)}
         data-lifecycle={lifecycle ?? "reporting"}
       >
         {#if deliveredNotice}
@@ -458,7 +453,10 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
         {/if}
 
         <div class="grid gap-4 {report !== null ? 'lg:grid-cols-2' : ''}">
-          <Panel title={m.fleet_station_status_title()} follows={report !== null ? "now" : undefined}>
+          <Panel
+            title={m.fleet_station_status_title()}
+            follows={report !== null && !inactiveLifecycle ? "now" : undefined}
+          >
             <div data-testid="fleet-detail-status">
               {#if unreportedNotice}
                 <p class="mb-3 text-sm text-muted-foreground" data-testid="fleet-detail-unreported">
@@ -569,7 +567,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                     <dd class="num min-w-0 text-right">
                       {#if droppedTone}
                         <span
-                          class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium {past
+                          class="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium {historical
                             ? 'bg-muted text-muted-foreground'
                             : 'bg-warning-soft text-warning-text'}"
                         >
@@ -590,7 +588,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           </Panel>
 
           {#if report !== null}
-            <Panel title={m.status_microphones()} follows="now">
+            <Panel title={m.status_microphones()} follows={inactiveLifecycle ? undefined : "now"}>
               <div data-testid="fleet-detail-microphones">
                 {#if report.microphones && report.microphones.length > 0}
                   <ul class="divide-y text-sm">
@@ -598,12 +596,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                       {@const activity = microphone.recording}
                       <li class="flex flex-wrap items-center gap-2 py-2.5">
                         <StateDot
-                          tone={isRetired ||
-                          isDelivered ||
-                          benchIdle ||
-                          silent ||
-                          past ||
-                          activity.state === "unknown"
+                          tone={historical || activity.state === "unknown"
                             ? "unknown"
                             : recordingTone(activity)}
                         />
@@ -616,7 +609,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                         <span class="shrink-0 text-muted-foreground">
                           {reportedLabel(
                             recordingStateLabel(activity.state),
-                            isRetired || isDelivered || benchIdle || silent || past,
+                            historical,
                           )}{#if activity.last_segment_at}{" · "}{formatRelative(
                               new Date(activity.last_segment_at),
                               now,
@@ -643,20 +636,21 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                 <StorageCard
                   state={storageState(report.storage)}
                   archived={report.storage.held_for_archive_bytes > 0}
+                  muted={inactiveLifecycle}
                 />
-                {#if forecast}
+                {#if forecast && !inactiveLifecycle}
                   <p class="mt-2 px-1 text-sm text-muted-foreground">
                     {m.storage_forecast()}: {forecast}
                   </p>
                 {/if}
               {:else}
-                <Panel title={m.storage_usage()} follows="now">
+                <Panel title={m.storage_usage()} follows={inactiveLifecycle ? undefined : "now"}>
                   <p class="text-sm text-muted-foreground">{m.fleet_storage_unreported()}</p>
                 </Panel>
               {/if}
             </div>
 
-            <Panel title={m.fleet_timeline_title()} follows="now">
+            <Panel title={m.fleet_timeline_title()} follows={inactiveLifecycle ? undefined : "now"}>
               <div data-testid="fleet-detail-timeline">
                 {#if shouldShowBucketPicker()}
                   <div class="mb-3 max-w-xs">
@@ -711,6 +705,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
             microphoneName={(id) => microphoneNameIn([station], id)}
             zoneFor={() => zone}
             notSent={() => alertNotSentNote(station.lifecycle)}
+            live={!isRetired}
             containerTestId="fleet-detail-alerts"
             emptyTestId="fleet-detail-alerts-none"
             radioName="fleet-station-alerts-filter"

@@ -26,14 +26,15 @@ import {
 import { m } from "#lib/paraglide/messages.js";
 import { groupOf } from "./filters.ts";
 import {
-  benchStateTone,
   detectionsToday,
+  formatBenchFacts,
   formatClockSummary,
   formatSlotSummary,
   isBenchIdle,
   isUnknownLifecycle,
   softwareVersionOf,
-  stateTone,
+  stationCardDataState,
+  stationCardTone,
   stationNamesOf,
   zoneOf,
 } from "./stations.ts";
@@ -72,19 +73,14 @@ let forecast = $derived.by(() => {
 let pending = $derived(report?.status?.sync?.pending_count ?? null);
 let zone = $derived(zoneOf(station));
 let clockText = $derived(formatClockSummary(station, i18n.locale));
+let benchFacts = $derived(formatBenchFacts(station, now, i18n.locale, past));
 let slotText = $derived(formatSlotSummary(station));
 let softwareVersion = $derived(softwareVersionOf(station));
 let today = $derived(detectionsToday(station, now));
 let stateId = $derived(`station-state-${station.id}`);
 
-let dotTone = $derived.by(() => {
-  if (isRetired) return "neutral" as const;
-  if (isDelivered) return "unknown" as const;
-  if (isBench) return benchStateTone(station.state, past, benchIdle);
-  return past ? ("unknown" as const) : stateTone(station.state);
-});
-
-let cardDataState = $derived(isRetired ? "retired" : station.state);
+let dotTone = $derived(stationCardTone(station, now, past));
+let cardDataState = $derived(stationCardDataState(station));
 
 /** What the last report said, as such while the station is out of contact or the list is old. */
 function reported(text: string): string {
@@ -200,16 +196,8 @@ function silentSince(since: string): string {
       <Facts
         rows={[
           { term: m.fc_station_group(), value: group },
-          {
-            term: m.status_microphones(),
-            value: recording
-              ? m.status_recording_count({
-                  recording: recording.recording_count,
-                  expected: recording.expected_count,
-                })
-              : null,
-          },
-          { term: m.fleet_clock(), value: clockText },
+          { term: m.status_microphones(), value: benchFacts.recording },
+          { term: m.fleet_clock(), value: benchFacts.clock },
           { term: m.identity_software(), value: softwareVersion },
           { term: m.fc_slot(), value: slotText },
         ]}

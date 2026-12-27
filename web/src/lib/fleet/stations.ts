@@ -6,7 +6,7 @@ import type { FleetSchemas } from "#lib/api/fleet.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import { formatNumber } from "#lib/format/number.ts";
 import { knownZone } from "#lib/format/time.ts";
-import type { Tone } from "#lib/labels.ts";
+import { reportedLabel, type Tone } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import type { StationLifecycleView, StationStateFilter } from "./filters.ts";
 
@@ -141,6 +141,78 @@ export function isBenchIdle(
 export function benchStateTone(state: string, past = false, idle = false): Tone | "unknown" {
   if (past || idle || state === "silent" || state === "pending") return "unknown";
   return stateTone(state);
+}
+
+/**
+ * Header dot tone for any station card or detail page: retired stations are
+ * always neutral (never coloured as a present state), delivered stations are
+ * hollow unknown, bench stations respect idle/silence rules, and field stations
+ * use their live state tone.
+ */
+export function stationCardTone(
+  station: Pick<FleetStation, "lifecycle" | "state" | "last_report_at">,
+  now: Date,
+  past = false,
+): Tone | "unknown" {
+  if (station.lifecycle === "retired") return "neutral";
+  if (station.lifecycle === "delivered") return "unknown";
+  if (station.lifecycle === "prepared") {
+    return benchStateTone(station.state, past, isBenchIdle(station, now));
+  }
+  return past ? "unknown" : stateTone(station.state);
+}
+
+/** `data-state` attribute for a station card or detail page (`retired` is never `ok`). */
+export function stationCardDataState(station: Pick<FleetStation, "lifecycle" | "state">): string {
+  return station.lifecycle === "retired" ? "retired" : station.state;
+}
+
+/**
+ * Whether a station's last report values represent historical data rather than
+ * live state (retired, delivered, switched-off bench device, silent field
+ * station, or stale list after a failed refresh).
+ */
+export function isHistoricalDetail(
+  station: Pick<FleetStation, "lifecycle" | "state" | "last_report_at">,
+  now: Date,
+  past = false,
+): boolean {
+  if (past || station.lifecycle === "retired" || station.lifecycle === "delivered") return true;
+  if (station.lifecycle === "prepared") return isBenchIdle(station, now);
+  return station.state === "silent";
+}
+
+export interface BenchFacts {
+  recording: string | null;
+  clock: string | null;
+}
+
+/**
+ * Microphone recording count and clock summary for a `prepared` bench card,
+ * marked as "Last reported" whenever the device is switched off (`isBenchIdle`)
+ * or the list is stale (`past`).
+ */
+export function formatBenchFacts(
+  station: FleetStation,
+  now: Date,
+  locale: string,
+  past = false,
+): BenchFacts {
+  const historical = past || isBenchIdle(station, now);
+  const recording = station.report?.status?.recording ?? null;
+  const clock = formatClockSummary(station, locale);
+  return {
+    recording: recording
+      ? reportedLabel(
+          m.status_recording_count({
+            recording: recording.recording_count,
+            expected: recording.expected_count,
+          }),
+          historical,
+        )
+      : null,
+    clock: clock ? reportedLabel(clock, historical) : null,
+  };
 }
 
 export type StationPageFetcher = (
