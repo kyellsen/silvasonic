@@ -434,4 +434,22 @@ mod tests {
             JsonValue::Int(JsonInt::Exact(1))
         );
     }
+
+    #[test]
+    fn debug_output_never_reveals_string_values_or_lengths() {
+        let canary = "top-secret-canary-42";
+        let val = JsonValue::Object(vec![(
+            "password".to_string(),
+            JsonValue::String(canary.to_string()),
+        )]);
+        let rendered = format!("{val:?}");
+        assert!(
+            !rendered.contains(canary),
+            "JsonValue Debug leaked string value: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&canary.len().to_string()),
+            "JsonValue Debug leaked string length: {rendered}"
+        );
+    }
 }

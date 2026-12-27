@@ -849,6 +849,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn frame_read_debug_never_reveals_raw_request_bytes_or_length() {
+        let payload = br#"{"password":"top-secret-canary-42"}
+"#;
+        let frame = FrameRead::Line(payload.to_vec());
+        let rendered = format!("{frame:?}");
+        assert!(
+            !rendered.contains("top-secret-canary-42")
+                && !rendered.contains("116, 111, 112")
+                && !rendered.contains(&payload.len().to_string()),
+            "FrameRead Debug leaked raw frame bytes or length: {rendered}"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn panicking_connection_task_releases_write_lock_and_next_request_succeeds() {
         use crate::backend::{
