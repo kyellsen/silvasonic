@@ -404,7 +404,7 @@ class TestCiWorkflowRustMatrix:
         return packages
 
     def test_ci_job_full_tier_installs_rust_job_packages_flac_and_toolchain(self) -> None:
-        """Job ``ci`` installs native audio libs + Rust only when ``need_recorder == 'true'``."""
+        """Job ``ci`` has audio libs when ``need_recorder == 'true'`` and Rust in every run."""
         workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
         rust_steps: list[dict[str, Any]] = workflow["jobs"]["rust"]["steps"]
         ci_steps: list[dict[str, Any]] = workflow["jobs"]["ci"]["steps"]
@@ -439,9 +439,12 @@ class TestCiWorkflowRustMatrix:
         assert "rustup" not in fast_runs
 
         recorder_runs = "\n".join(str(step.get("run", "")) for step in recorder_steps)
-        assert "https://sh.rustup.rs" in recorder_runs
-        assert "command -v cargo" in recorder_runs
         assert "ffmpeg" not in recorder_runs
+        # Integration alone builds the network helper: the toolchain must not hang on the Recorder.
+        toolchain = [step for step in ci_steps if "https://sh.rustup.rs" in str(step.get("run"))]
+        assert len(toolchain) == 1
+        assert "command -v cargo" in toolchain[0]["run"]
+        assert "if" not in toolchain[0]
         # Stale io-cgroup delegation for the deleted write_stall utility must be gone.
         ci_all_runs = "\n".join(str(step.get("run", "")) for step in ci_steps)
         assert "write_stall" not in ci_all_runs

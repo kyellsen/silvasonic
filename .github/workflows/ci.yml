@@ -215,15 +215,19 @@ jobs:
           # machines' version. The runner image has Ansible but not this.
           pipx install ansible-lint==26.11.1
 
-      - name: Install native audio libraries and Rust toolchain
+      - name: Install native audio libraries
         if: needs.plan.outputs.need_recorder == 'true'
         run: |
-          # Native audio headers and flac CLI (Build Network Helper, Build Recorder,
-          # and integration/system/smoke tests; matches the rust job's package list).
+          # Native audio headers and flac CLI (Build Recorder and system/smoke tests;
+          # matches the rust job's package list).
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             build-essential libasound2-dev libflac-dev libsoxr-dev flac pkg-config
-          # Rust toolchain for Build Network Helper and Build Recorder (same setup as the rust job)
+
+      - name: Install Rust toolchain
+        run: |
+          # No condition: the integration tests judge the network helper's Rust program, and
+          # the Recorder is built for system and smoke (same setup as the rust job).
           if ! command -v cargo >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --profile minimal
