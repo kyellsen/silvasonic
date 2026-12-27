@@ -3867,3 +3867,53 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             result = await helper.stop()
             assert result.returncode == 0
+
+    async def test_bus_restart_during_trial_does_not_spin_and_recovers_trial(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """M1: cutting and restarting the D-Bus daemon mid-trial must not spin."""
+        work_dir, daemon, standin = nm_env
+        pid = standin.seed_wifi_profile(ssid="example-bus-cut", password="secret-password-1")
+        standin.state.next_activation = ActivationPlan(hang=True)
+
+        # Omit ,guid=... so the client can reconnect cleanly after the daemon restarts.
+        path_address = f"unix:path={daemon.socket_path}"
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=path_address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+        )
+        await helper.start()
+        try:
+            conn = await helper.call_op("connect", {"network_id": pid})
+            assert conn["ok"] is True
+            assert conn["result"]["outcome"] == "running"
+
+            # Wait briefly so the trial watcher is actively waiting on StateChanged,
+            # then cut the D-Bus daemon and bring it back on the same socket path.
+            await asyncio.sleep(0.2)
+            await standin.stop()
+            daemon.stop()
+            daemon.socket_path.unlink(missing_ok=True)
+            daemon.start()
+            standin.bus_address = daemon.address
+            standin.state.wifi_state_reads = 0
+            await standin.start()
+
+            # Let the trial watcher poll across the recovered bus for ~1.5 s.
+            # At 0.5 s poll cadence, healthy watchers do ~3-6 reads; a spin does thousands.
+            await asyncio.sleep(1.5)
+            reads_after_reconnect = standin.state.wifi_state_reads
+            assert reads_after_reconnect <= 20, (
+                f"Trial watcher spun after D-Bus reconnect: {reads_after_reconnect} State reads "
+                "in 1.5 s (expected ~3 at 0.5 s poll interval)"
+            )
+
+            # Once activation finishes on the restarted bus, the trial must complete cleanly.
+            standin.complete_activation(pid)
+            finished = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert finished["outcome"] == "connected"
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0

@@ -317,6 +317,7 @@ class StandinState:
     fail_next_checkpoint_destroy_with_rollback: bool = False
     fail_next_property_reads: dict[tuple[str, str], list[str | None]] = field(default_factory=dict)
     activate_call_delay_s: float = 0.0
+    wifi_state_reads: int = 0
     next_activation: ActivationPlan = field(default_factory=ActivationPlan)
     checkpoints_created: list[dict[str, Any]] = field(default_factory=list)
     checkpoints_destroyed: list[str] = field(default_factory=list)
@@ -1157,6 +1158,7 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="State", sig="u", access=prop_access.READ)
             def state(self) -> Any:
+                st.wifi_state_reads += 1
                 return st.wifi_state
 
             @_dbus_prop(dbus_service, name="StateReason", sig="(uu)", access=prop_access.READ)
