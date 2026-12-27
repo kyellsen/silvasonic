@@ -2170,3 +2170,160 @@ class TestJournalClockReanchorParsing:
             )
         finally:
             await engine.dispose()
+
+    async def test_reanchor_scales_same_run_overlap_tolerance_with_segment_length(
+        self, tmp_path: Path
+    ) -> None:
+        """F3: Longer segments (60 s, 120 s) scale same-run tolerance up to 2 ms/s; excess fails."""
+        db_path = tmp_path / "station_long.db"
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        migrate(conn)
+        conn.close()
+
+        engine = create_station_engine(db_path)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            ws_120_ok = "mic-clk1-f3-120-ok"
+            ws_120_bad = "mic-clk1-f3-120-bad"
+            async with factory() as session:
+                session.add_all(
+                    [
+                        Microphone(
+                            hardware_id="hw-clk1-f3-120-ok",
+                            name="CLK1 F3 120s OK",
+                            serial_number="SN-CLK1-F3-1",
+                            model="Test",
+                            hardware={},
+                            workspace_name=ws_120_ok,
+                        ),
+                        Microphone(
+                            hardware_id="hw-clk1-f3-120-bad",
+                            name="CLK1 F3 120s Bad",
+                            serial_number="SN-CLK1-F3-2",
+                            model="Test",
+                            hardware={},
+                            workspace_name=ws_120_bad,
+                        ),
+                    ]
+                )
+                await session.commit()
+
+            rec_root = tmp_path / "recordings_long"
+            # Case 1: 120 s segments at +178 ppm -> true duration is 119.97864 s, so corrected
+            # seq 0 nominal end (120.0 s) overlaps seq 1 start by 21.36 ms (> old fixed 20 ms).
+            raw_ok = rec_root / ws_120_ok / "data" / "raw"
+            raw_ok.mkdir(parents=True)
+            jdir_ok = rec_root / ws_120_ok / "journal"
+            jdir_ok.mkdir(parents=True)
+            jpath_ok = jdir_ok / "segments-2026-12-17.jsonl"
+
+            frames_120s = 48_000 * 120
+            for stem, seq, started_at, synced, reanchor in [
+                (
+                    "2026-12-17T22-28-00Z_120s_f3000001_00000000_unsynced",
+                    0,
+                    "2026-12-17T22:28:00.000000Z",
+                    False,
+                    None,
+                ),
+                (
+                    "2026-12-17T22-32-47Z_120s_f3000001_00000001",
+                    1,
+                    "2026-12-17T22:32:47.854640Z",
+                    True,
+                    {"run_id": "f3000001", "at_sequence": 1, "offset_s": 167.876},
+                ),
+            ]:
+                (raw_ok / f"{stem}.flac").write_bytes(b"a" * 64)
+                _append_journal_line(
+                    jpath_ok,
+                    _make_journal_entry(
+                        stem=stem,
+                        run_id="f3000001",
+                        sequence=seq,
+                        started_at=started_at,
+                        clock_synced=synced,
+                        raw_rate=48_000,
+                        raw_frames=frames_120s,
+                        include_processed=False,
+                        raw_size_bytes=64,
+                        extra_top={"clock_reanchor": reanchor} if reanchor is not None else None,
+                    ),
+                )
+
+            # Case 2: 120 s segment with 300 ms overlap (> 240 ms = 2 ms/s) must be rejected.
+            raw_bad = rec_root / ws_120_bad / "data" / "raw"
+            raw_bad.mkdir(parents=True)
+            jdir_bad = rec_root / ws_120_bad / "journal"
+            jdir_bad.mkdir(parents=True)
+            jpath_bad = jdir_bad / "segments-2026-12-17.jsonl"
+
+            for stem, seq, started_at, synced, reanchor in [
+                (
+                    "2026-12-17T22-28-00Z_120s_f3000002_00000000_unsynced",
+                    0,
+                    "2026-12-17T22:28:00.000000Z",
+                    False,
+                    None,
+                ),
+                (
+                    "2026-12-17T22-32-47Z_120s_f3000002_00000001",
+                    1,
+                    "2026-12-17T22:32:47.576000Z",
+                    True,
+                    {"run_id": "f3000002", "at_sequence": 1, "offset_s": 167.876},
+                ),
+            ]:
+                (raw_bad / f"{stem}.flac").write_bytes(b"b" * 64)
+                _append_journal_line(
+                    jpath_bad,
+                    _make_journal_entry(
+                        stem=stem,
+                        run_id="f3000002",
+                        sequence=seq,
+                        started_at=started_at,
+                        clock_synced=synced,
+                        raw_rate=48_000,
+                        raw_frames=frames_120s,
+                        include_processed=False,
+                        raw_size_bytes=64,
+                        extra_top={"clock_reanchor": reanchor} if reanchor is not None else None,
+                    ),
+                )
+
+            with structlog.testing.capture_logs() as logs:
+                async with factory() as session:
+                    await indexer.index_recordings(session, rec_root, state=indexer.IndexerState())
+
+            async with factory() as session:
+                ok_rows = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "f3000001")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                bad_rows = (
+                    (
+                        await session.execute(
+                            select(Recording)
+                            .where(Recording.run_id == "f3000002")
+                            .order_by(Recording.sequence)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+
+            assert [r.time_quality for r in ok_rows] == ["corrected", "synced"]
+            assert [r.time_quality for r in bad_rows] == ["unsynced", "synced"]
+            assert any(
+                e.get("event") == "indexer.clock_reanchor_overlap" and e.get("run_id") == "f3000002"
+                for e in logs
+            )
+        finally:
+            await engine.dispose()
