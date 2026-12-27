@@ -62,9 +62,7 @@ impl From<BusCallError> for DomainError {
     fn from(err: BusCallError) -> Self {
         match err {
             BusCallError::Unavailable => DomainError::nm_unavailable(),
-            BusCallError::Vanished | BusCallError::Other => {
-                DomainError::internal("Internal network backend failure")
-            }
+            BusCallError::Vanished | BusCallError::Other => DomainError::unexpected("DBusError"),
         }
     }
 }
@@ -657,8 +655,8 @@ fn owned_object_path_str(val: &OwnedValue) -> Option<String> {
         .map(|p| p.to_string())
 }
 
-fn invalid_dbus_prop(key: &str) -> DomainError {
-    DomainError::internal(format!("Invalid D-Bus property type for {key}"))
+fn invalid_dbus_prop(_key: &str) -> DomainError {
+    DomainError::unexpected("ValueError")
 }
 
 fn prop_opt_u32(

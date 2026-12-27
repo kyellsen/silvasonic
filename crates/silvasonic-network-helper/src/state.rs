@@ -185,7 +185,7 @@ impl FileCountryStore {
 
         if write_result.is_err() {
             let _ = fs::remove_file(&tmp_path);
-            return Err(DomainError::internal("Could not persist Wi-Fi country"));
+            return Err(DomainError::unexpected("OSError"));
         }
         Ok(())
     }

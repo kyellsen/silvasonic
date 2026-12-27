@@ -55,6 +55,10 @@ pub struct DomainError {
     pub code: &'static str,
     pub detail: String,
     pub errors: Option<Vec<HelperFieldError>>,
+    /// Error class name when this represents an unexpected internal failure (equivalent to an
+    /// uncaught non-`HelperDomainError` exception in Python) that emits
+    /// `network_helper.unexpected_error`.
+    pub unexpected_class: Option<&'static str>,
 }
 
 impl DomainError {
@@ -63,6 +67,7 @@ impl DomainError {
             code: "networkmanager_unavailable",
             detail: "NetworkManager does not answer on D-Bus".to_string(),
             errors: None,
+            unexpected_class: None,
         }
     }
 
@@ -71,6 +76,7 @@ impl DomainError {
             code: "not_found",
             detail: "No Wi-Fi client profile with this id".to_string(),
             errors: None,
+            unexpected_class: None,
         }
     }
 
@@ -79,6 +85,7 @@ impl DomainError {
             code: "last_uplink",
             detail: "Wi-Fi carries the station's only uplink".to_string(),
             errors: None,
+            unexpected_class: None,
         }
     }
 
@@ -87,6 +94,7 @@ impl DomainError {
             code: "trial_running",
             detail: "A trial of a network is running".to_string(),
             errors: None,
+            unexpected_class: None,
         }
     }
 
@@ -95,6 +103,16 @@ impl DomainError {
             code: "internal",
             detail: detail.into(),
             errors: None,
+            unexpected_class: None,
+        }
+    }
+
+    pub fn unexpected(error_class: &'static str) -> Self {
+        Self {
+            code: "internal",
+            detail: "Unexpected internal helper error".to_string(),
+            errors: None,
+            unexpected_class: Some(error_class),
         }
     }
 

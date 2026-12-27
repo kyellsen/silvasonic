@@ -662,13 +662,13 @@ pub async fn handle_raw_request<B: NetworkManagerBackend + 'static>(
             Some(op_name),
         ),
         Err(err) => {
-            if err.code == "internal" {
+            if let Some(error_class) = err.unexpected_class {
                 logging::error(
                     "network_helper.unexpected_error",
                     &[
                         ("op", json!(op_name)),
                         ("request_id", json!(req_id)),
-                        ("error", json!(err.detail)),
+                        ("error", json!(error_class)),
                     ],
                 );
             }
@@ -681,7 +681,7 @@ pub async fn handle_raw_request<B: NetworkManagerBackend + 'static>(
 }
 
 fn to_json_result<T: serde::Serialize>(val: &T) -> Result<Value, DomainError> {
-    serde_json::to_value(val).map_err(|_| DomainError::internal("Unexpected internal helper error"))
+    serde_json::to_value(val).map_err(|_| DomainError::unexpected("SerializeError"))
 }
 
 #[cfg(test)]
