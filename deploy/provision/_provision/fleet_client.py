@@ -148,6 +148,27 @@ def resolve_fleet_admin_url(
     return cleaned.rstrip("/")
 
 
+def _transport_error(exc: BaseException) -> FleetUnavailableError:
+    """Wrap a low-level transport/TLS exception with terminal-sanitized peer text (R1)."""
+    detail = sanitize_terminal_text(str(exc))
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return FleetUnavailableError(
+            f"fleet administration listener TLS certificate refused ({exc.__class__.__name__}: "
+            f"{detail})",
+            reason_kind="certificate_refused",
+        )
+    if isinstance(exc, ssl.SSLError):
+        return FleetUnavailableError(
+            f"fleet administration listener TLS handshake/protocol error "
+            f"({exc.__class__.__name__}: {detail})",
+            reason_kind="tls_error",
+        )
+    return FleetUnavailableError(
+        f"fleet administration listener unreachable ({exc.__class__.__name__}: {detail})",
+        reason_kind="unreachable",
+    )
+
+
 def _stdlib_http_transport(
     method: str,
     url: str,
@@ -184,23 +205,8 @@ def _stdlib_http_transport(
         resp_body = resp.read()
         resp_headers = dict(resp.getheaders())
         return resp.status, resp_headers, resp_body
-    except ssl.SSLCertVerificationError as exc:
-        raise FleetUnavailableError(
-            f"fleet administration listener TLS certificate refused ({exc.__class__.__name__}: "
-            f"{exc})",
-            reason_kind="certificate_refused",
-        ) from exc
-    except ssl.SSLError as exc:
-        raise FleetUnavailableError(
-            f"fleet administration listener TLS handshake/protocol error "
-            f"({exc.__class__.__name__}: {exc})",
-            reason_kind="tls_error",
-        ) from exc
-    except (OSError, http.client.HTTPException, TimeoutError) as exc:
-        raise FleetUnavailableError(
-            f"fleet administration listener unreachable ({exc.__class__.__name__}: {exc})",
-            reason_kind="unreachable",
-        ) from exc
+    except (ssl.SSLError, OSError, http.client.HTTPException, TimeoutError) as exc:
+        raise _transport_error(exc) from exc
     finally:
         conn.close()
 
@@ -270,9 +276,12 @@ class FleetAdminClient:
             headers["Content-Type"] = "application/json"
             body_bytes = json.dumps(dict(json_body), ensure_ascii=False).encode("utf-8")
 
-        status, _resp_headers, resp_body = self._transport(
-            method.upper(), url, headers, body_bytes, self.timeout_s
-        )
+        try:
+            status, _resp_headers, resp_body = self._transport(
+                method.upper(), url, headers, body_bytes, self.timeout_s
+            )
+        except (ssl.SSLError, OSError, http.client.HTTPException, TimeoutError) as exc:
+            raise _transport_error(exc) from exc
         # Never follow redirects; never log response headers or bodies.
         if 300 <= status < 400:
             raise FleetRedirectError(

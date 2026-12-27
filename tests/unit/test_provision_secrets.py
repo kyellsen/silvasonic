@@ -761,8 +761,8 @@ gateway_login = "bench-gw"
 
         # TLS errors carrying peer control characters are also sanitized where created.
         for exc_obj, expected_kind in (
-            (ssl.SSLCertVerificationError("\x1b[31mcert\x07 bad"), "certificate_refused"),
-            (ssl.SSLError("\x1b]0;tls\x07 handshake"), "tls_error"),
+            (ssl.SSLCertVerificationError(1, "\x1b[31mcert\x07 bad"), "certificate_refused"),
+            (ssl.SSLError(1, "\x1b]0;tls\x07 handshake"), "tls_error"),
         ):
 
             class _FakeTlsConn:
