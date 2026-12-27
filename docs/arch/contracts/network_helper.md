@@ -17,9 +17,10 @@ This contract defines the complete process boundary — wire schema, framing, ch
 
 *   **Transport:** Stream Unix domain socket (`AF_UNIX`, `SOCK_STREAM`). [rule: `operator.readiness_and_mode`]
 *   **One request per connection:** The client opens a connection, writes one UTF-8 JSON object terminated by LF (`\n`, `0x0a`), reads one compact UTF-8 JSON object terminated by LF (`\n`), and the helper closes the connection immediately after writing and draining the response. [rule: `framing.one_request_per_connection`]
-*   **Maximum message size (`MAX_MESSAGE_BYTES = 65536` bytes, 64 KiB, LF included):** [rule: `framing.size_limit`]
+*   **Maximum message size (`MAX_MESSAGE_BYTES = 65536` bytes, 64 KiB, LF included):** [rule: `framing.size_limit`, `framing.max_response_and_errors_limit`]
     *   A request of up to and including `65536` bytes (at most `65535` payload bytes plus `\n`) is accepted.
     *   A request exceeding `65536` bytes (more than `65535` bytes before `\n`, or `65537+` bytes total) is rejected with `unreadable.error` (`{"v":1,"id":null,"ok":false,"error":{"code":"invalid","detail":"The request is not a JSON object with an id"}}\n`) and the connection is closed.
+    *   A helper response NEVER exceeds `65536` bytes (LF included), and validation `error.errors` contains at most `20` entries (`MAX_FIELD_ERRORS = 20`); if an error response would still exceed `65536` bytes, `errors` is dropped, and any other oversized response falls back to a compact `internal` error envelope.
     *   The Station API client refuses to send any encoded request larger than `65536` bytes before touching the socket (`422 validation_failed`), and treats any response larger than `65536` bytes as `503 network_unavailable`.
 *   **Second line on the same connection:** Ignored. The helper reads exactly one line, writes one response line, and closes the connection; any second line written on the same socket is never parsed or executed. [rule: `framing.one_request_per_connection`]
 *   **Half line (EOF before `\n`):** The helper closes the connection with **no response** (0 bytes). [rule: `framing.half_line`]
@@ -61,7 +62,7 @@ The Station API client **never** forwards `error.detail` from the helper; it emi
 
 ### 4.2 Field Validation Codes (`error.errors`)
 
-When `error.code == "invalid"` on a request with a readable `id`, `error.errors` is a list of `{"field": "<name>", "code": "<code>"}` objects (never containing values):
+When `error.code == "invalid"` on a request with a readable `id`, `error.errors` is a list of at most `20` `{"field": "<name>", "code": "<code>"}` objects (never containing values; capped so oversized error arrays never exceed `65536` bytes):
 
 | Fault | `field` | `code` | Rule |
 | --- | --- | --- | --- |
@@ -84,14 +85,16 @@ The Station API client maps `network_id` and `confirm` to bare parameter names a
 *   **Unknown fields (asymmetric by design, ADR-0048 & B-2):** Requests (`*Request`, `*Args`) set `additionalProperties: false` (`extra="forbid"`) and refuse unknown fields with `not_allowed`, whereas responses (`*Response`, `ErrorResponse`, result models) and `last_trial.json` (`WifiTrial`) ignore unknown fields at every level within major version `1`. [rule: `strict.unknown_field`]
 *   **Null vs absent arguments:** Only `password` (in `add_network` and `update_network`) accepts `null` (open network); in `update_network`, absent `password` preserves the stored password while `"password": null` removes Wi-Fi security; optional arguments left unset are omitted rather than sent as `null`; on `status`, `scan`, and `list_networks`, omitting `"args"` is accepted as `{}`. [rule: `strict.null_guard`, `strict.password_null_vs_absent`, `strict.omit_args_on_reads`]
 *   **Domain value rules:** `ssid` is 1..32 UTF-8 bytes on input (non-UTF-8 bytes from NetworkManager decode with U+FFFD replacement and empty SSIDs are omitted from `scan`); `password` is 8..63 printable ASCII (`0x20`–`0x7E`) or 64 hex digits; `country` is `^[A-Z]{2}$` (unset or `"00"` reports `null`); `priority` is `[-999, 999]` and `list_networks` orders by `(priority desc, timestamp desc)` while reporting a still-`ACTIVATING` (`ActiveConnection.State == 1`) profile as `active: false`; `scan` deduplicates by SSID keeping strongest signal and sorts by `signal_percent desc`; read operations (`status`, `list_networks`, `scan`) skip NetworkManager profiles, active connections, and access points that vanish between listing and property read rather than failing with `internal`. [rule: `error.field_mapping`, `ops.scan_normalization`, `ops.list_ordering`, `ops.activating_not_active`, `operator.wifi_country`]
+*   **Password change on active profile preserves untouched fields:** When `update_network` changes `password` on the currently active Wi-Fi profile and creates a replacement profile for a checkpoint-guarded trial, the replacement keeps the existing profile's `priority` and `hidden` values unless the request explicitly sets them. [rule: `trial.password_change_preserves_fields`]
 
 ## 6. Time Limits & Trial Outcomes (AS-IS)
 
 | Limit | Default | Configurable via | Behaviour on expiry | Rule |
 | --- | --- | --- | --- | --- |
 | Helper request read timeout | `5.0 s` | Internal (`DEFAULT_READ_TIMEOUT_S`) | Closes connection with no response | `framing.read_timeout` |
+| NetworkManager D-Bus call timeout | `10.0 s` | Internal (`DEFAULT_DBUS_CALL_TIMEOUT_S`, capped by `trial_timeout_s` when shorter) | Counts as NetworkManager not answering: answers `networkmanager_unavailable` for requests, and elapsed time counts toward `trial_timeout_s` | `operator.dbus_timeout` |
 | Connection trial rollback timeout | `90 s` | `SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S` | NetworkManager rolls back checkpoint autonomously (even if helper died); helper records `outcome: "rolled_back", reason: "timeout"` | `trial.default_timeout`, `trial.outcomes` |
-| Helper activation watch & poll interval | `0.5 s` | Internal (`_POLL_INTERVAL_S`) | Subscribes to `Device.StateChanged` before `ActivateConnection` (so transient `FAILED` (120) → `DISCONNECTED` (30) transitions are never missed) and polls monotonically until `Device.State == 100` (`ACTIVATED`), `ActiveConnection.State == 2` (`ACTIVATED`), matching UUID, and valid IPv4, or failed, or timeout | `trial.outcomes` |
+| Helper activation watch & poll interval | `0.5 s` | Internal (`_POLL_INTERVAL_S`) | Subscribes to `Device.StateChanged` before `ActivateConnection` (so transient `FAILED` (120) → `DISCONNECTED` (30) transitions are never missed) and polls monotonically until `Device.State == 100` (`ACTIVATED`), `ActiveConnection.State == 2` (`ACTIVATED`), matching UUID, and valid IPv4 (never counting activated-without-IPv4 as connected), or failed, or timeout | `trial.outcomes`, `trial.requires_ipv4` |
 | Station API client timeout (normal ops) | `10.0 s` | `NetworkHelper(timeout_s=...)` | Client raises `503 network_unavailable` | `client.timeout` |
 | Station API client timeout (`scan`) | `20.0 s` | `NetworkHelper(scan_timeout_s=...)` | Client raises `503 network_unavailable` | `client.timeout` |
 
@@ -105,7 +108,7 @@ A Wi-Fi password exists in plain text **only** in the single request line on the
 
 ## 8. Socket Ownership, Mode & Peer Authentication (AS-IS)
 
-*   **Default path & mode:** Default path `/run/silvasonic-network-helper/network-helper.sock`; bound under a process `umask` matching `SILVASONIC_NETWORK_HELPER_SOCKET_MODE` (default `0660`), restoring the previous `umask` immediately; the helper never calls `chmod` on the socket or parent directory. [rule: `operator.readiness_and_mode`]
+*   **Default path & mode:** Default path `/run/silvasonic-network-helper/network-helper.sock`; bound under a process `umask` matching `SILVASONIC_NETWORK_HELPER_SOCKET_MODE` (default `0660`, honours non-default modes such as `0600`), restoring the previous `umask` immediately; the helper never calls `chmod` on the socket or parent directory. [rule: `operator.readiness_and_mode`, `operator.socket_mode`]
 *   **Group ownership:** When `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP` is set (group name or ASCII numeric GID), the helper resolves it before binding and calls `chown(path, -1, gid, follow_symlinks=False)` (`lchown`) after bind and before `listen()` / `READY=1`. Unknown or invalid group values (including Unicode digits such as `²`) abort startup with exit `1`. [rule: `operator.socket_group`, `operator.exit_codes`, `operator.invalid_config`]
 *   **Parent directory & socket-path hardening:** Running as `root` (`euid == 0`), the immediate parent must already exist as a real directory (not a symlink), owned by `uid 0`, and not group- or world-writable (`mode & 0o022 == 0`); running unprivileged, an existing parent must be a real directory (not a symlink) owned by `euid`, and a missing parent is created only beneath an existing real directory owned by `euid`. An existing file at the socket path is unlinked only if `S_ISSOCK`; any regular file, directory, symlink, or overlong path (> 108 bytes) aborts startup with exit `1` untouched. [rule: `operator.socket_hardening`]
 *   **Peer authentication (`SO_PEERCRED`):** Reads kernel `(pid, uid, gid)` on every accepted connection. If `ALLOWED_USERS`, `ALLOWED_UIDS`, and `ALLOWED_GIDS` are all unset/blank, only the helper's own UID is permitted; `ALLOWED_USERS` usernames resolve via `pwd.getpwnam` at startup and union with `ALLOWED_UIDS` (unknown usernames exit `1`); when both UID and GID allowlists are configured, a peer must satisfy **both** (primary GID only); comma-only strings (`" , "`) produce an empty allowlist (fail-closed). [rule: `order.peer_first`, `peer.uid_and_gid_both_required`, `peer.comma_only_fail_closed`, `peer.users_and_uids_union`, `operator.exit_codes`]
@@ -115,7 +118,7 @@ A Wi-Fi password exists in plain text **only** in the single request line on the
 | Variable | Default | Semantics | Rule |
 | --- | --- | --- | --- |
 | `SILVASONIC_NETWORK_HELPER_SOCKET` | `/run/silvasonic-network-helper/network-helper.sock` | Unix domain socket path | `operator.readiness_and_mode`, `operator.socket_hardening` |
-| `SILVASONIC_NETWORK_HELPER_SOCKET_MODE` | `0660` | Strict ASCII octal permission mode (`0000`–`0777`, 1–4 digits `0`–`7`, no `0o` prefix or underscores) applied via `umask` at `bind()` | `operator.readiness_and_mode`, `operator.invalid_config` |
+| `SILVASONIC_NETWORK_HELPER_SOCKET_MODE` | `0660` | Strict ASCII octal permission mode (`0000`–`0777`, 1–4 digits `0`–`7`, no `0o` prefix or underscores) applied via `umask` at `bind()` | `operator.readiness_and_mode`, `operator.socket_mode`, `operator.invalid_config` |
 | `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP` | Unset | Group name or ASCII numeric GID for `lchown` before `listen()` | `operator.socket_group`, `operator.exit_codes`, `operator.invalid_config` |
 | `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS` | Unset | Comma-separated usernames resolved via `pwd.getpwnam` and unioned with `ALLOWED_UIDS` | `peer.users_and_uids_union`, `operator.exit_codes` |
 | `SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS` | Unset | Comma-separated strict ASCII decimal `uint32` UIDs (`0`–`4294967295`, no underscores or non-ASCII digits) permitted by `SO_PEERCRED` | `peer.comma_only_fail_closed`, `operator.invalid_config` |
@@ -127,7 +130,7 @@ A Wi-Fi password exists in plain text **only** in the single request line on the
 | `NOTIFY_SOCKET` | Unset | systemd `sd_notify` datagram socket path (no-op when unset/blank) | `operator.readiness_and_mode`, `operator.signals` |
 | `DBUS_SYSTEM_BUS_ADDRESS` | System bus default | Standard D-Bus address read by the system D-Bus client (used by tests for private bus isolation) | `error.networkmanager_unavailable` |
 
-*   **Readiness signal (`sd_notify`) & signals:** Emits `READY=1` to `NOTIFY_SOCKET` strictly **after** socket bind, `lchown`, and `listen()` succeed. Emits `STOPPING=1` on `SIGTERM` or `SIGINT` strictly **before** closing and unlinking the socket, then exits `0`. [rule: `operator.readiness_and_mode`, `operator.signals`]
+*   **Readiness signal (`sd_notify`) & signals:** Emits `READY=1` to `NOTIFY_SOCKET` strictly **after** socket bind, `lchown`, and `listen()` succeed, without blocking startup on NetworkManager (even if NetworkManager is absent or silent). Emits `STOPPING=1` on `SIGTERM` or `SIGINT` strictly **before** closing and unlinking the socket, then exits `0`. [rule: `operator.readiness_and_mode`, `operator.signals`, `operator.silent_nm_startup`]
 *   **Configuration & startup exit codes:** Exit `0` on clean `SIGTERM`/`SIGINT` shutdown; **every** startup failure (non-ASCII-octal/out-of-range `SOCKET_MODE`, non-ASCII-decimal/out-of-range `ALLOWED_UIDS`/`ALLOWED_GIDS`, non-ASCII-decimal or out-of-range `TRIAL_TIMEOUT_S`, unknown `ALLOWED_USERS`, unknown/invalid `SOCKET_GROUP`, hardened parent failure, non-socket/overlong socket path, any bind `OSError`, or any unexpected startup error) emits **one** structured JSON error log event (`network_helper.invalid_config`, `network_helper.unknown_allowed_user`, `network_helper.socket_setup_failed`, or `network_helper.startup_failed`), leaves stderr empty (no traceback), and exits `1` without binding the socket or sending `READY=1`. [rule: `operator.exit_codes`, `operator.invalid_config`, `operator.socket_hardening`]
 
 ## 10. On-Disk State Files (AS-IS)
@@ -135,7 +138,9 @@ A Wi-Fi password exists in plain text **only** in the single request line on the
 ### 10.1 `last_trial.json`
 
 *   **Schema, location, atomic write & permissions:** Validated by `#/$defs/WifiTrial` in `contracts/network-helper/schema.json` (never contains a password). Stored at `SILVASONIC_NETWORK_HELPER_STATE_PATH` (default `<STATE_DIR>/last_trial.json`) by writing to a temporary file in the same directory opened with mode `0600`, flushing and `fsync`ing, and replacing the target atomically via rename. State persistence is best-effort: on any write or rename failure, the helper removes the temporary file (leaving no temporary file behind in the state directory), logs `network_helper.state_save_failed`, and never aborts the request or skips trial monitoring. [rule: `operator.state_path`, `operator.unwritable_state_dir`, `operator.last_trial_recovery`]
-*   **Lifecycle, commit ordering & crash / kill recovery:** Written on trial start (`outcome: "running"`, `finished_at: null`) as soon as the checkpoint and target profile exist and **before** `ActivateConnection` is called (if `ActivateConnection` fails immediately, the helper rolls back the checkpoint and restores the previous `last_trial` record), and updated on completion (`connected` or `rolled_back`). On startup, if `last_trial.json` exists with `outcome == "running"`, the helper inspects NetworkManager's `Checkpoints` property (filtering strictly to checkpoints whose `org.freedesktop.NetworkManager.Checkpoint.Devices` includes the Wi-Fi device — foreign checkpoints on other devices are ignored and never destroyed) before announcing `READY=1`. A trial counts as `connected` **only** under the same full activation condition as a normal trial (`Device.State == 100 ACTIVATED`, `ActiveConnection.State == 2 ACTIVATED`, matching UUID, and valid IPv4 — never while still `ACTIVATING` `State == 1`); only D-Bus vanished-object errors (`UnknownObject`, `UnknownInterface`, `UnknownMethod`, `UnknownProperty`, or `InterfaceNotFoundError`) skip a vanished entry, whereas any other transient D-Bus read error (for example `LimitsExceeded` on `DeviceType`, `Checkpoint.Devices`, an active connection, or `IP4Config`) is never treated as an empty checkpoint list or as `rolled_back` and is retried on the next poll. In both normal trials and recovery, the old profile (`replaces_network_id`) is deleted **only after** `CheckpointDestroy` succeeds; if `CheckpointDestroy` fails, the helper records `rolled_back` and deletes nothing (if a clean read confirms no Wi-Fi checkpoint is listed any more and the replacement profile is already connected, the commit already happened before the restart and the helper removes the old profile and records `connected`). While NetworkManager lists the trial's Wi-Fi checkpoint, the helper stays `running` and refuses writes regardless of wall-clock `started_at`; `trial_timeout_s` counts only while NetworkManager does not answer, using a monotonic clock from when waiting began. Missing, unreadable, non-UTF-8, or corrupt JSON reports `last_trial: null`, logs `network_helper.state_load_failed`, and never prevents startup. [rule: `operator.last_trial_recovery`, `operator.live_checkpoint_recovery`, `operator.corrupt_last_trial`]
+*   **Trial start & immediate failure cleanup:** On trial start, `last_trial.json` (`outcome: "running"`, `finished_at: null`) is written as soon as the checkpoint and target profile exist and **before** `ActivateConnection` is called. If `AddConnection` fails after `CheckpointCreate` during an active-profile password change, the helper rolls back the checkpoint immediately, answers `internal`, and accepts subsequent writes. If `ActivateConnection` fails immediately, the helper rolls back the checkpoint, restores the previous `last_trial` record in memory and on disk (or removes `last_trial.json` if none existed), answers `internal`, and accepts subsequent writes. [rule: `trial.add_failure_rollback`, `trial.activate_failure_rollback`, `trial.activate_failure_restores_last_trial`]
+*   **Non-blocking startup recovery & silent NetworkManager:** Startup never blocks on NetworkManager: if `last_trial.json` exists with `outcome == "running"`, the helper binds the Unix socket, emits `READY=1`, and reconciles the trial in the background. Until background recovery resolves the trial, write operations answer `trial_running`. Recovery inspects NetworkManager's `Checkpoints` property (filtering strictly to checkpoints whose `org.freedesktop.NetworkManager.Checkpoint.Devices` includes the Wi-Fi device — foreign checkpoints on other devices are ignored and never destroyed). While NetworkManager lists the trial's Wi-Fi checkpoint, the helper stays `running` and refuses writes regardless of wall-clock `started_at`; `trial_timeout_s` counts only while NetworkManager does not answer (whether absent or silent past the `10 s` D-Bus call timeout), using a monotonic clock from when the unanswered call began. [rule: `operator.silent_nm_startup`, `operator.dbus_timeout`, `operator.last_trial_recovery`, `operator.live_checkpoint_recovery`]
+*   **Commit ordering, vanished vs transient errors & orphan replacement cleanup:** A trial counts as `connected` **only** under the same full activation condition as a normal trial (`Device.State == 100 ACTIVATED`, `ActiveConnection.State == 2 ACTIVATED`, matching UUID, and valid IPv4 — never while still `ACTIVATING` `State == 1` or without IPv4); only D-Bus vanished-object errors (`UnknownObject`, `UnknownInterface`, `UnknownMethod`, `UnknownProperty`, or `InterfaceNotFoundError`) skip a vanished entry, whereas any other transient D-Bus read error (for example `LimitsExceeded` on `DeviceType`, `Checkpoint.Devices`, an active connection, or `IP4Config`) is never treated as an empty checkpoint list or as `rolled_back` and is retried on the next poll. In both normal trials and recovery, the old profile (`replaces_network_id`) is deleted **only after** `CheckpointDestroy` succeeds; if `CheckpointDestroy` fails, the helper records `rolled_back` and deletes nothing (if a clean read confirms no Wi-Fi checkpoint is listed any more and the replacement profile is already connected, the commit already happened before the restart and the helper removes the old profile and records `connected`). Conversely, when a trial with `replaces_network_id` ends as `rolled_back` and no Wi-Fi checkpoint exists any more (for example after a power loss during a password change), the helper removes the replacement profile (`network_id`) **only if** the old profile (`replaces_network_id`) still exists **and** the replacement is neither active (`ACTIVATED`) nor being activated (`ACTIVATING`); in every other case nothing is deleted. Missing, unreadable, non-UTF-8, or corrupt JSON reports `last_trial: null`, logs `network_helper.state_load_failed`, and never prevents startup. [rule: `operator.live_checkpoint_recovery`, `operator.rolled_back_orphan_cleanup`, `operator.corrupt_last_trial`]
 
 ### 10.2 `wifi-country`
 
@@ -163,6 +168,7 @@ Every normative rule bullet in §2–§10 and every normative table row in §4, 
 | `framing.strict_json` | §2 Strict RFC 8259 JSON (no `NaN`/`Infinity`) |
 | `framing.one_request_per_connection` | §2 Second line on same socket ignored |
 | `framing.size_limit` | §2 Exact 64 KiB boundary (`65536` ok, `65537` rejected) |
+| `framing.max_response_and_errors_limit` | §2 / §4.2 Validation `error.errors` capped at `20` entries and helper responses never exceed `65536` bytes |
 | `framing.read_timeout` | §3 / §6 Per-connection read timeout closes with 0 bytes |
 | `peer.uid_and_gid_both_required` | §8 Both UID and primary GID must match when both configured |
 | `peer.comma_only_fail_closed` | §8 Comma-only allowlist fails closed |
@@ -194,6 +200,11 @@ Every normative rule bullet in §2–§10 and every normative table row in §4, 
 | `ops.confirm_last_uplink` | §3 `confirm: true` lifts `last_uplink` refusal |
 | `trial.default_timeout` | §6 / §9 Default checkpoint rollback timeout is `90 s` when env unset |
 | `trial.outcomes` | §6 Trial completion (`connected`) and failure reasons (`timeout`, `wrong_password`, `not_in_reach`, `no_address`) |
+| `trial.requires_ipv4` | §6 Normal trial without IPv4 rolls back and keeps the old profile |
+| `trial.add_failure_rollback` | §10.1 Failed `AddConnection` after checkpoint rolls back immediately and unblocks writes |
+| `trial.activate_failure_rollback` | §10.1 Failed `ActivateConnection` rolls back checkpoint and restores prior `last_trial` |
+| `trial.activate_failure_restores_last_trial` | §10.1 Failed `ActivateConnection` clears `last_trial.json` when no prior trial existed |
+| `trial.password_change_preserves_fields` | §5 Password change on active profile preserves `priority` and `hidden` unless set |
 | `client.timeout` | §6 Station API client maps socket read timeouts (`timeout_s`, `scan_timeout_s`) to `503 network_unavailable` |
 | `error.field_mapping` | §4.2 Every per-field validation code |
 | `error.last_uplink` | §4.1 `last_uplink` refusal on `update_wifi` and `remove_network` |
@@ -204,13 +215,17 @@ Every normative rule bullet in §2–§10 and every normative table row in §4, 
 | `operator.exit_codes` | §9 Exit code `1` on unknown user / unknown socket group |
 | `operator.invalid_config` | §9 Invalid config (numeric, Unicode digit group) logs one JSON error and exits `1` with empty stderr |
 | `operator.socket_hardening` | §8 Non-socket file, symlink, symlink parent, or overlong path exits `1` untouched with empty stderr |
-| `operator.socket_group` | §8 `SOCKET_GROUP` sets socket group via `lchown` |
+| `operator.socket_group` | §8 `SOCKET_GROUP` sets socket group to a non-primary supplementary GID via `lchown` |
+| `operator.socket_mode` | §8 / §9 `SOCKET_MODE=0600` applies non-default octal socket permissions via `umask` |
 | `operator.readiness_and_mode` | §8 / §9 `READY=1`, `0660`, `STOPPING=1`, exit `0`, unlink |
 | `operator.signals` | §9 `SIGINT` emits `STOPPING=1`, unlinks socket, exits `0` |
+| `operator.dbus_timeout` | §6 / §10.1 Silent NetworkManager trips D-Bus call timeout (`networkmanager_unavailable` and monotonic trial rollback) |
+| `operator.silent_nm_startup` | §9 / §10.1 Startup binds socket and emits `READY=1` even when NetworkManager is silent; writes answer `trial_running` |
 | `operator.state_path` | §10.1 `STATE_PATH` override persists trial file (`0600`) |
 | `operator.unwritable_state_dir` | §10.1 Read-only state dir or failed rename leaves no temp file and logs warning without wedging trials |
 | `operator.last_trial_recovery` | §10.1 Orphaned `running` trial recovered atomically (`0600`) |
-| `operator.live_checkpoint_recovery` | §10.1 Restart during live checkpoint stays `running` regardless of wall clock, then commits/rolls back |
+| `operator.live_checkpoint_recovery` | §10.1 Restart during live checkpoint stays `running` regardless of wall clock, retries transient D-Bus errors, then commits/rolls back |
+| `operator.rolled_back_orphan_cleanup` | §10.1 Rolled-back replacement removed when no checkpoint exists iff old profile exists and replacement is neither active nor activating |
 | `operator.corrupt_last_trial` | §10.1 Corrupt or non-UTF-8 `last_trial.json` starts cleanly and reports `last_trial: null` |
 | `operator.wifi_country` | §10.2 `00` or non-UTF-8 reads as `null`; `update_wifi(country)` persists `<CC>\n` and cleans up its temp file on failed rename |
 
@@ -243,6 +258,7 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `helper_cases.request_padded_json` | Object `{payload, total_bytes}` padded with trailing ASCII spaces + `\n` to exact `total_bytes` |
 | `request_padded_json.payload` | JSON object serialized compactly before padding |
 | `request_padded_json.total_bytes` | Exact total byte length including trailing `\n` |
+| `helper_cases.request_many_unknown_fields` | Object `{id, op, count}` generating a request with `count` unknown top-level keys (`k0`..`k<count-1>`) |
 | `helper_cases.request_mode` | Optional socket send mode: `"half_line_timeout"` sends bytes without closing write half and waits for server read-timeout EOF |
 | `helper_cases.expect` | `"response"` (single JSON line + `\n`) or `"close_no_response"` (0 bytes + EOF) |
 | `helper_cases.response_exact_golden` | Stem of golden file in `contracts/network-helper/messages/` the reply must equal verbatim |
@@ -253,6 +269,11 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `response_shape.error` | Expected error object (`code`, optional `errors`) |
 | `response_shape.error.code` | Expected wire `error.code` string |
 | `response_shape.error.errors` | Expected exact list of `{field, code}` objects |
+| `helper_cases.expect_max_response_bytes` | Assert encoded response frame length (LF included) is `<=` this byte ceiling |
+| `helper_cases.expect_error_entries_count` | Assert `len(reply.error.errors)` equals this exact integer |
+| `helper_cases.expect_profiles_unchanged` | When `true`, assert stored profiles and `WirelessEnabled` are unchanged after a refused write |
+| `helper_cases.expect_checkpoint_rolled_back` | When `true`, assert no live checkpoint remains and `checkpoints_rolled_back` has 1 entry |
+| `helper_cases.expect_followup_write_ok` | When `true`, clear injected backend faults and assert a subsequent `add_network` succeeds |
 | `helper_cases.result_equals` | Expected exact `result` JSON object |
 | `helper_cases.result_fields` | Expected subset of key/value pairs inside `result` |
 | `helper_cases.forbidden_substrings` | Strings that must not appear in reply bytes, helper stdout, or helper stderr |
@@ -260,6 +281,8 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `helper_cases.expect_trial_final` | After an `ok: true` trial start, poll `status` until finished and assert `{outcome, reason}` |
 | `expect_trial_final.outcome` | Expected final `WifiTrial.outcome` (`"connected"` or `"rolled_back"`) |
 | `expect_trial_final.reason` | Expected final `WifiTrial.reason` (`null`, `"timeout"`, `"wrong_password"`, `"not_in_reach"`, `"no_address"`) |
+| `helper_cases.expect_profiles_after_trial` | Expected list of `{ssid, priority, hidden}` profiles reported by `list_networks` after trial completion |
+| `helper_cases.expect_profile_uuids_after_trial` | Expected exact set of profile UUIDs stored in NetworkManager after trial completion |
 | `helper_cases.expect_checkpoint_timeout_s` | Expected `rollback_timeout` seconds passed to NetworkManager's `CheckpointCreate` |
 
 ### 13.3 `given` Stand-In State Keys
@@ -269,12 +292,15 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `given.nm_running` | Boolean (default `true`); `false` stops the NetworkManager stand-in before the request |
 | `given.ethernet_up` | Boolean (default `false`); whether Ethernet carries an active default uplink |
 | `given.fail_scan` | Boolean (default `false`); `true` makes `RequestScan` return a D-Bus error |
+| `given.fail_add_connection` | Boolean (default `false`); `true` makes `Settings.AddConnection` return a D-Bus error |
+| `given.fail_activate_call` | Boolean (default `false`); `true` makes `ActivateConnection` return a D-Bus error |
 | `given.trial_running` | Boolean (default `false`); `true` starts a hanging trial on `profiles[0]` before sending the case's request |
 | `given.profiles` | Array of pre-seeded NetworkManager connection profiles |
 | `given.profiles[].uuid` | Profile UUID string |
 | `given.profiles[].type` | NM connection type (default `"802-11-wireless"`, e.g. `"802-3-ethernet"`) |
 | `given.profiles[].ssid` | Wi-Fi SSID string |
 | `given.profiles[].password` | Optional PSK string or `null` for open profile |
+| `given.profiles[].hidden` | Boolean `802-11-wireless.hidden` flag (default `false`) |
 | `given.profiles[].priority` | Integer `autoconnect-priority` (default `0`) |
 | `given.profiles[].timestamp` | Integer `connection.timestamp` (default `0`) |
 | `given.profiles[].active` | Boolean (default `false`); whether this Wi-Fi profile starts active |
@@ -288,10 +314,11 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `given.vanished_active_connections` | Integer count of active connection paths listed by `ActiveConnections` whose D-Bus objects are already unexported |
 | `given.vanished_profiles` | Integer count of settings profile paths listed by `ListConnections` whose D-Bus objects are already unexported |
 | `given.next_activation` | Scripted outcome for the next `ActivateConnection` call |
-| `given.next_activation.succeed` | Boolean (default `true`); whether activation reaches `ACTIVATED` (100) with IPv4 |
+| `given.next_activation.succeed` | Boolean (default `true`); whether activation reaches `ACTIVATED` (100) |
 | `given.next_activation.delay_s` | Seconds before activation completes/fails (default `0.05`) |
 | `given.next_activation.fail_reason` | libnm `NMDeviceStateReason` integer emitted on `StateChanged(120, ...)` |
 | `given.next_activation.hang` | Boolean (default `false`); `true` stays `ACTIVATING` (`State=1`, `PREPARE`) until checkpoint rollback |
+| `given.next_activation.ipv4_address` | Optional IPv4 address string assigned on activation (default `"192.0.2.55"`; `""` simulates activated without IPv4) |
 
 ### 13.4 `operator_cases` Keys
 
@@ -304,14 +331,14 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `operator_cases.precreate_symlink_at_socket` | Create a symlink at the socket path pointing to a target file with this text |
 | `operator_cases.precreate_parent_symlink` | Place the socket path beneath a symlinked parent directory |
 | `operator_cases.overlong_socket_path` | Use a socket path longer than Linux's 108-byte `sun_path` limit |
-| `operator_cases.use_current_gid_as_socket_group` | Set `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP` to the test process's current GID |
+| `operator_cases.use_non_primary_gid_as_socket_group` | Set `SILVASONIC_NETWORK_HELPER_SOCKET_GROUP` to a supplementary GID from `os.getgroups()` distinct from the test process's primary GID (skip locally if none available, fail in CI) |
 | `operator_cases.custom_state_path_name` | Set `SILVASONIC_NETWORK_HELPER_STATE_PATH` to `<state_dir>/<name>` and run a quick trial |
 | `operator_cases.readonly_state_dir` | `chmod 0555` on `state_dir` before start and run a hanging trial |
 | `operator_cases.precreate_dir_at_state_path` | Create a directory at `last_trial.json` so temp-file write succeeds but atomic rename fails with `OSError` |
 | `operator_cases.precreate_dir_at_country_path` | Create a directory at `wifi-country` so temp-file write succeeds but atomic rename fails with `OSError` |
 | `operator_cases.expect_country_update_error` | Expected wire `error.code` (e.g. `"internal"`) when `update_wifi(country)` fails |
 | `operator_cases.expect_no_temp_files_in_state_dir` | Assert no leftover temporary file remains in `state_dir` after a failed write/rename |
-| `operator_cases.recovery_scenario` | Live-checkpoint crash-recovery scenario: `"rollback"` (hangs until NM rollback), `"rollback_past_started_at"` (same with `started_at` 3 h in the past), `"rollback_future_started_at"` (same with `started_at` 3 h in the future), `"nm_absent_timeout"` (NM absent with `started_at` 3 h in the past, waiting monotonic `trial_timeout_s` before rolling back), `"transient_device_type_error"` / `"transient_checkpoint_devices_error"` (one `LimitsExceeded` on `DeviceType` or `Checkpoint.Devices` with live checkpoint and connected replacement, verifying `CheckpointDestroy` runs before old-profile deletion and replacement survives past rollback timeout), `"transient_active_conn_error"` / `"transient_ip4_error"` (one `LimitsExceeded` on active connection or `IP4Config` after commit, verifying retry and `connected`), or `"connected"` (activates after helper restart) |
+| `operator_cases.recovery_scenario` | Crash/recovery/timeout scenario: `"rollback"`, `"rollback_past_started_at"`, `"rollback_future_started_at"`, `"nm_absent_timeout"`, `"transient_device_type_error"`, `"transient_checkpoint_devices_error"`, `"transient_active_conn_error"`, `"transient_ip4_error"`, `"activate_failure_rollback_and_restore"`, `"activate_failure_clears_absent_trial"`, `"silent_nm_running_trial"`, `"silent_nm_startup"`, `"silent_nm_request"`, `"reboot_orphan_removed"`, `"reboot_orphan_kept_old_gone"`, `"reboot_orphan_kept_active"`, `"reboot_orphan_kept_activating"`, or `"connected"` |
 | `operator_cases.seed_last_trial` | JSON object written to `last_trial.json` before start |
 | `operator_cases.seed_corrupt_last_trial` | Raw corrupt UTF-8 text written to `last_trial.json` before start |
 | `operator_cases.seed_last_trial_hex` | Raw hex-encoded bytes written to `last_trial.json` before start (for non-UTF-8 tests) |
@@ -320,7 +347,7 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `operator_cases.stop_signal` | Shutdown signal sent to helper (`"SIGTERM"` default or `"SIGINT"`) |
 | `operator_cases.expected_exit_code` | Expected process exit code (`0` or `1`) |
 | `operator_cases.expect_socket_created` | When `false`, assert no socket file was created |
-| `operator_cases.expect_socket_gid_matches_current` | Assert socket `st_gid` equals test process's current GID |
+| `operator_cases.expect_socket_gid_matches_non_primary` | Assert socket `st_gid` equals the non-primary supplementary GID configured via `SOCKET_GROUP` |
 | `operator_cases.expect_socket_unlinked_on_exit` | Assert socket path is removed on clean exit |
 | `operator_cases.expect_regular_file_intact` | Assert pre-existing regular file at socket path was untouched |
 | `operator_cases.expect_symlink_target_intact` | Assert pre-existing symlink and its target file were untouched |
