@@ -4177,3 +4177,33 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             result = await helper.stop()
             assert result.returncode == 0
+
+    async def test_bus_restart_while_idle_does_not_fail_next_status(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """L4: restarting the bus while idle must not fail the very first subsequent status."""
+        work_dir, daemon, standin = nm_env
+        path_address = f"unix:path={daemon.socket_path}"
+        helper = HelperProcess(work_dir=work_dir, dbus_address=path_address)
+        await helper.start()
+        try:
+            st1 = await helper.call_op("status")
+            assert st1["ok"] is True
+
+            await standin.stop()
+            daemon.stop()
+            daemon.socket_path.unlink(missing_ok=True)
+            daemon.start()
+            standin.bus_address = daemon.address
+            await standin.start()
+            await asyncio.sleep(0.05)
+
+            for attempt in range(3):
+                st = await helper.call_op("status")
+                assert st["ok"] is True, (
+                    f"status call #{attempt + 1} after idle bus restart failed: {st!r}"
+                )
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
