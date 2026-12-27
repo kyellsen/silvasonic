@@ -878,6 +878,122 @@ test("R11: retiring shows localized refusal wording for 403 writes_disabled and 
   }
 });
 
+test("M1-r2: switching between lifecycle views shows loading instead of a false empty state", async ({
+  page,
+}) => {
+  let delayNextStations = false;
+  let releaseDelayed: (() => void) | null = null;
+  const all = [healthy, benchUnreported];
+
+  await playBack(page, {
+    ...fleet,
+    "/alerts": { items: [], next_cursor: null },
+  });
+  await page.route(
+    (url) => url.pathname === "/api/v1/stations",
+    async (route) => {
+      const url = new URL(route.request().url());
+      const lifecycles = listParam(url, "lifecycle");
+      const items = all.filter((station) =>
+        lifecycles.length === 0
+          ? station.first_report_at !== null
+          : lifecycles.includes(station.lifecycle ?? "reporting"),
+      );
+      const isMainRead = lifecycles.length <= 1;
+      if (delayNextStations && isMainRead) {
+        delayNextStations = false;
+        await new Promise<void>((resolve) => {
+          releaseDelayed = resolve;
+        });
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items, next_cursor: null }),
+      });
+    },
+  );
+
+  // Field -> Bench (slow): while bench loads, must NOT flash "No station on the bench".
+  await page.goto("/stations");
+  await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+  await expect(page.getByTestId("fleet-lifecycle-count-prepared")).toHaveText("1");
+
+  delayNextStations = true;
+  await page.getByTestId("fleet-lifecycle-filter").getByText("On the bench").click();
+  await expect.poll(() => releaseDelayed !== null).toBe(true);
+  await expect(page.getByText("No station on the bench")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-station")).toHaveCount(0);
+  (releaseDelayed as (() => void) | null)?.();
+  releaseDelayed = null;
+  await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+  await expect(page.getByTestId("fleet-station").first()).toContainText("Heide 01");
+
+  // Bench -> Field (slow): while field loads, must NOT flash "No station in the field".
+  delayNextStations = true;
+  await page.getByTestId("fleet-lifecycle-filter").getByText("In the field").click();
+  await expect.poll(() => releaseDelayed !== null).toBe(true);
+  await expect(page.getByText("No station in the field")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-station")).toHaveCount(0);
+  (releaseDelayed as (() => void) | null)?.();
+  releaseDelayed = null;
+  await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+  await expect(page.getByTestId("fleet-station").first()).toContainText(healthy.name);
+});
+
+test("L1-r2: hanging count reads clear the old badge once the timeout fires", async ({ page }) => {
+  let hangCounts = false;
+  await playBack(
+    page,
+    {
+      ...fleet,
+      "/alerts": { items: [], next_cursor: null },
+    },
+    { ticking: true },
+  );
+  await page.route(
+    (url) => url.pathname === "/api/v1/stations",
+    async (route) => {
+      const url = new URL(route.request().url());
+      const lifecycles = listParam(url, "lifecycle");
+      if (lifecycles.includes("prepared") && lifecycles.includes("delivered")) {
+        if (hangCounts) {
+          // Never answer: wait until aborted/closed.
+          await new Promise(() => {});
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            items: [benchUnreported, benchReported, deliveredStation],
+            next_cursor: null,
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: [healthy], next_cursor: null }),
+      });
+    },
+  );
+
+  await page.goto("/stations");
+  await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+  await expect(page.getByTestId("fleet-lifecycle-count-prepared")).toHaveText("2");
+  await expect(page.getByTestId("fleet-lifecycle-count-delivered")).toHaveText("1");
+
+  // Next poll round hangs on counts -> after 30 s timeout the old counts disappear (never kept).
+  hangCounts = true;
+  await page.clock.runFor(30_000);
+  await page.clock.runFor(31_000);
+  await expect(page.getByTestId("fleet-lifecycle-count-prepared")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-lifecycle-count-delivered")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+});
+
 test.describe("German and 320 px phone layout", () => {
   test.use({ locale: "de-DE" });
 

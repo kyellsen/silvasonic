@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ApiResult } from "#lib/api/client.ts";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
+import type { QueryState } from "#lib/api/query.svelte.ts";
 import {
   BENCH_IDLE_MS,
   benchStateTone,
@@ -21,10 +22,13 @@ import {
   isFieldLifecycle,
   isUnknownLifecycle,
   microphoneNameIn,
+  nextLifecycleCounts,
   softwareVersionOf,
+  type StationListSnapshot,
   stateTone,
   stationNamesOf,
   stationsCutText,
+  viewQueryState,
   zoneOf,
 } from "./stations.ts";
 
@@ -518,5 +522,57 @@ describe("the Console's stations", () => {
     expect(emptyCut).toContain("2,000");
     expect(emptyCut).toContain("more stations");
     expect(emptyCut).not.toContain("0 shown");
+  });
+
+  it("shows loading instead of a previous view's data while switching lifecycle or state filter (M1-r2)", () => {
+    const bench = station("Heide 01", "pending", {}, { id: "b1", lifecycle: "prepared" });
+    const benchState: QueryState<StationListSnapshot> = {
+      kind: "ok",
+      data: { view: "prepared", state: "all", page: { items: [bench], next_cursor: null } },
+    };
+
+    // Same view & state -> returns ok with page data.
+    expect(viewQueryState(benchState, "prepared", "all")).toEqual({
+      kind: "ok",
+      data: { items: [bench], next_cursor: null },
+    });
+
+    // Switched to field view before field response arrives -> loading (never false empty state!).
+    expect(viewQueryState(benchState, "reporting", "all")).toEqual({ kind: "loading" });
+
+    // Switched state filter within field view -> loading until narrowed response arrives.
+    const fieldState: QueryState<StationListSnapshot> = {
+      kind: "ok",
+      data: { view: "reporting", state: "all", page: { items: [], next_cursor: null } },
+    };
+    expect(viewQueryState(fieldState, "reporting", "silent")).toEqual({ kind: "loading" });
+
+    // Non-ok states pass through unchanged.
+    expect(viewQueryState({ kind: "unreachable" }, "reporting", "all")).toEqual({
+      kind: "unreachable",
+    });
+  });
+
+  it("clears old counts to null when a read times out or fails, and ignores superseded runs (L1-r2)", () => {
+    const previous = { prepared: 3, delivered: 1 };
+
+    // Timed-out combined read (not superseded) clears both counts to null — never keeps 3!
+    expect(nextLifecycleCounts(previous, "both", { kind: "unreachable" }, false)).toEqual({
+      prepared: null,
+      delivered: null,
+    });
+
+    // Timed-out single-lifecycle read clears only that lifecycle's count.
+    expect(nextLifecycleCounts(previous, "prepared", { kind: "unreachable" }, false)).toEqual({
+      prepared: null,
+      delivered: 1,
+    });
+    expect(nextLifecycleCounts(previous, "delivered", { kind: "unreachable" }, false)).toEqual({
+      prepared: 3,
+      delivered: null,
+    });
+
+    // Superseded run (view switched or unmounted) does not touch current counts.
+    expect(nextLifecycleCounts(previous, "both", { kind: "unreachable" }, true)).toEqual(previous);
   });
 });
