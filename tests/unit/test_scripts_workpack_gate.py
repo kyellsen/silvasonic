@@ -328,7 +328,11 @@ def _build_harness(tmp_path: Path) -> GateHarness:
     _write_executable(
         stub_bin / "uv",
         f"#!{sys.executable}\n"
-        'TOOL = "uv"\n' + logger_helper + 'if os.environ.get("FAKE_UV_FAIL") == "1":\n'
+        'TOOL = "uv"\n' + logger_helper + 'if os.environ.get("FAKE_UV_ERROR"):\n'
+        '    sys.stderr.write("context line before error\\n")\n'
+        '    sys.stderr.write(os.environ["FAKE_UV_ERROR"] + "\\n")\n'
+        '    raise SystemExit(int(os.environ.get("FAKE_UV_EXIT", "2")))\n'
+        'if os.environ.get("FAKE_UV_FAIL") == "1":\n'
         '    sys.stderr.write("error: The virtual environment is out of sync with uv.lock\\n")\n'
         "    raise SystemExit(1)\n"
         'print("uv ok")\n',
@@ -913,3 +917,29 @@ class TestR9VenvSyncCheck:
         assert len(uv_notice_lines) == 1, result.stdout + result.stderr
         assert not [c for c in calls if c["tool"] == "uv"]
         assert _pytest_calls(calls, "unit")
+
+    @pytest.mark.parametrize("uv_exit", ["2", "1"])
+    def test_uv_other_error_stops_with_exit_2_and_names_uv_last_line_not_out_of_step(
+        self, tmp_path: Path, uv_exit: str
+    ) -> None:
+        """L5 (R9): non-mismatch uv failures report uv's last line, never 'out of step'."""
+        harness = _build_harness(tmp_path)
+        harness.commit({"docs/index.md": "# Docs updated\n"})
+
+        result, calls, _socket = harness.run_gate(
+            with_socket=False,
+            extra_env={
+                "FAKE_UV_ERROR": "error: Failed to initialize cache at /proc/nope",
+                "FAKE_UV_EXIT": uv_exit,
+            },
+        )
+
+        assert result.returncode == 2, result.stdout + result.stderr
+        output_lines = [
+            line for line in (result.stdout + result.stderr).splitlines() if line.strip()
+        ]
+        assert len(output_lines) == 1, output_lines
+        line = output_lines[0]
+        assert "Failed to initialize cache at /proc/nope" in line, line
+        assert "out of step" not in line.lower(), line
+        assert len(calls) == 1 and calls[0]["tool"] == "uv", calls
