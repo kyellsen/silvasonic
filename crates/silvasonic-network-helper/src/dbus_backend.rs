@@ -574,40 +574,80 @@ impl DBusNetworkManagerBackend {
     }
 
     async fn pop_failed_signal(&self) -> Option<TrialResult> {
-        let mut guard = self.state_watcher.lock().await;
-        let watcher = guard.as_mut()?;
+        let mut stream_ended = false;
+        let result = {
+            let mut guard = self.state_watcher.lock().await;
+            let watcher = guard.as_mut()?;
 
-        // Drain any already-arrived signals without waiting.
-        while let Ok(Some(msg)) = timeout(Duration::ZERO, next_signal(&mut watcher.stream)).await {
-            if let Ok(triple) = msg.body().deserialize::<(u32, u32, u32)>() {
-                watcher.buffered.push_back(triple);
+            // Drain any already-arrived signals without waiting.
+            loop {
+                match timeout(Duration::ZERO, next_signal(&mut watcher.stream)).await {
+                    Ok(Some(msg)) => {
+                        if let Ok(triple) = msg.body().deserialize::<(u32, u32, u32)>() {
+                            watcher.buffered.push_back(triple);
+                        }
+                    }
+                    Ok(None) => {
+                        stream_ended = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
             }
-        }
-        while let Some((new_state, _old_state, reason_code)) = watcher.buffered.pop_front() {
-            if new_state == NM_DEVICE_STATE_FAILED {
-                return Some(TrialResult {
-                    connected: false,
-                    reason: Some(map_failure_reason(reason_code)),
-                });
+            let mut failed: Option<TrialResult> = None;
+            while let Some((new_state, _old_state, reason_code)) = watcher.buffered.pop_front() {
+                if new_state == NM_DEVICE_STATE_FAILED {
+                    failed = Some(TrialResult {
+                        connected: false,
+                        reason: Some(map_failure_reason(reason_code)),
+                    });
+                    break;
+                }
             }
+            if stream_ended {
+                *guard = None;
+            }
+            failed
+        };
+        if stream_ended {
+            let mut conn_guard = self.conn_slot.lock().await;
+            *conn_guard = None;
         }
-        None
+        result
     }
 
     async fn wait_for_signal_or_sleep(&self, wait_dur: Duration) {
-        let mut guard = self.state_watcher.lock().await;
-        if let Some(watcher) = guard.as_mut() {
-            if !watcher.buffered.is_empty() {
-                return;
-            }
-            if let Ok(Some(msg)) = timeout(wait_dur, next_signal(&mut watcher.stream)).await {
-                if let Ok(triple) = msg.body().deserialize::<(u32, u32, u32)>() {
-                    watcher.buffered.push_back(triple);
+        let started = Instant::now();
+        let mut stream_ended = false;
+        {
+            let mut guard = self.state_watcher.lock().await;
+            if let Some(watcher) = guard.as_mut() {
+                if !watcher.buffered.is_empty() {
+                    return;
+                }
+                match timeout(wait_dur, next_signal(&mut watcher.stream)).await {
+                    Ok(Some(msg)) => {
+                        if let Ok(triple) = msg.body().deserialize::<(u32, u32, u32)>() {
+                            watcher.buffered.push_back(triple);
+                        }
+                        return;
+                    }
+                    Ok(None) => {
+                        // Bus connection dropped; drop dead stream so we sleep and reattach.
+                        *guard = None;
+                        stream_ended = true;
+                    }
+                    Err(_) => return,
                 }
             }
-        } else {
-            drop(guard);
-            tokio::time::sleep(wait_dur).await;
+        }
+        if stream_ended {
+            let mut conn_guard = self.conn_slot.lock().await;
+            *conn_guard = None;
+        }
+        let remaining = wait_dur.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            tokio::time::sleep(remaining).await;
         }
     }
 }
@@ -1339,6 +1379,10 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                 }
 
                 if let Some(dev) = wifi_dev.as_deref() {
+                    let has_watcher = self.state_watcher.lock().await.is_some();
+                    if !has_watcher {
+                        self.attach_state_listener(dev).await;
+                    }
                     let budget = deadline
                         .saturating_duration_since(Instant::now())
                         .max(Duration::from_millis(50));
