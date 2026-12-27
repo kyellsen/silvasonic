@@ -130,8 +130,9 @@ WINDOW_SAMPLES = int(WINDOW_SECS * INPUT_SR)
 MIN_CHUNK_SAMPLES = int(1.5 * INPUT_SR)
 # The seam window spans a segment boundary: this much audio on either side.
 SEAM_SAMPLES = WINDOW_SAMPLES // 2
-# Segment names are rounded to the second, so consecutive segments of one
-# run may appear up to this far apart.
+# Legacy whole-second filenames and pre-rate-tracking journals may differ by up
+# to 1 s at segment boundaries (rate-tracked runs stay within 20 ms); keep 1.0 s
+# so older recordings remain contiguous.
 CONTIGUITY_TOLERANCE_S = 1.0
 
 #: Model directory resolved at import time via

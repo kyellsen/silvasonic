@@ -21,7 +21,9 @@ Definitions, per microphone and bucket:
 *   ``gap_count`` — stretches of the expected time without recordings
     longer than :data:`GAP_TOLERANCE`, counted in every bucket they touch.
 
-Segment start times have a resolution of one second, hence the tolerance.
+Legacy filename timestamps have one-second resolution and pre-rate-tracking
+journals contain up to 2 s drift steps, so :data:`GAP_TOLERANCE` stays at 2 s
+for backwards compatibility even though rate-tracked segments stay within 20 ms.
 The window and its number of buckets are settled before the islands are
 read: with ``from`` without the database, without it from the first
 recording and first sight.  A request beyond :data:`MAX_BUCKETS` is
