@@ -36,10 +36,188 @@ use crate::status::StatusTracker;
 use crate::wav::WavWriter;
 
 /// Wall-clock vs sample-counter drift threshold (seconds) above which real-time
-/// segment timestamps re-anchor to the capture wall clock (covers NTP steps,
-/// ALSA XRUNs, and long-term USB crystal drift while ignoring write stalls
-/// compensated by `buffered_s`).
+/// segment timestamps re-anchor to the capture wall clock as a last resort
+/// (covers real NTP wall steps `>= 2 s` and devices beyond `MAX_RATE_OFFSET`).
 const REANCHOR_DRIFT_THRESHOLD_S: i64 = 2;
+
+/// Maximum fractional microphone rate offset the estimator will trust (±1,000 ppm, D6).
+const MAX_RATE_OFFSET: f64 = 1_000e-6;
+
+/// Positive delivery-jitter threshold (s) above which an arrival is treated as a
+/// late-delivery outlier (e.g., scheduling stall or full ALSA buffer) and ignored
+/// by the loop (D4: delivery can only be late, never early).
+const OUTLIER_POS_S: f64 = 0.100;
+
+/// Second-order loop natural time constant during initial lock (s) and steady state (s).
+/// Starts at `TAU_INIT_S` (100 s) so ±500 ppm locks cleanly within 10 minutes with peak
+/// transient phase lag ~18 ms (R1), then widens smoothly to `TAU_STEADY_S` (900 s) so
+/// steady-state rate noise stays <1 ppm (no spurious >20 ppm re-logs in R11) while
+/// tracking ±15 ppm/day wander with <1 ms lag.
+const TAU_INIT_S: f64 = 100.0;
+const TAU_STEADY_S: f64 = 900.0;
+const TAU_HOLD_S: f64 = 300.0;
+const TAU_RAMP_S: f64 = 1_500.0;
+const LOOP_DAMPING: f64 = 0.85;
+
+/// Innovation clamp and per-segment phase-correction ceiling keeping paper seams
+/// within ±20 ms (R2) while allowing fast lock within 10 minutes (R1).
+const INNOVATION_CLAMP_STARTUP_S: f64 = 0.045;
+const INNOVATION_CLAMP_STEADY_S: f64 = 0.030;
+const MAX_PHASE_STEP_STARTUP_S: f64 = 0.010;
+const MAX_PHASE_STEP_STEADY_S: f64 = 0.004;
+
+/// Settling & hysteresis thresholds for `clock.rate_estimated` logging (R11).
+const SETTLE_ELAPSED_S: f64 = 900.0;
+const SETTLE_MIN_UPDATES: u64 = 10;
+const RATE_LOG_HYSTERESIS_PPM: f64 = 20.0;
+
+/// Second-order delay-locked loop (PI filter on phase and fractional sample-rate offset)
+/// mapping written audio frames (in nominal seconds `frames / nominal_rate_hz`) to
+/// `CLOCK_MONOTONIC`.
+///
+/// Why a second-order loop (D2): a first-order filter retains a permanent steady-state
+/// phase lag under any constant crystal frequency offset, whereas a Type II (second-order)
+/// loop drives steady-state phase error to zero for constant drift up to ±1,000 ppm and
+/// tracks slow daily temperature wander (±15 ppm/day) with sub-millisecond lag using O(1)
+/// allocation-free `f64` arithmetic independent of nominal sample rate.
+#[derive(Debug, Clone)]
+struct ClockRateEstimator {
+    initialized: bool,
+    mono_origin_us: i128,
+    est_mono_s: f64,
+    rate_offset: f64,
+    clean_elapsed_s: f64,
+    clean_updates: u64,
+}
+
+impl ClockRateEstimator {
+    fn new() -> Self {
+        Self {
+            initialized: false,
+            mono_origin_us: 0,
+            est_mono_s: 0.0,
+            rate_offset: 0.0,
+            clean_elapsed_s: 0.0,
+            clean_updates: 0,
+        }
+    }
+
+    fn init(&mut self, mono_origin_us: i128) {
+        self.initialized = true;
+        self.mono_origin_us = mono_origin_us;
+        self.est_mono_s = 0.0;
+    }
+
+    fn rate_offset(&self) -> f64 {
+        if self.rate_offset.is_finite() {
+            self.rate_offset.clamp(-MAX_RATE_OFFSET, MAX_RATE_OFFSET)
+        } else {
+            0.0
+        }
+    }
+
+    fn rate_ppm(&self) -> f64 {
+        self.rate_offset() * 1_000_000.0
+    }
+
+    fn predict_mono_s(&self, dt_nom: f64) -> f64 {
+        let safe_dt = if dt_nom.is_finite() && dt_nom > 0.0 {
+            dt_nom
+        } else {
+            0.0
+        };
+        let scale = 1.0 + self.rate_offset();
+        let next = self.est_mono_s + safe_dt / scale;
+        if next.is_finite() {
+            next
+        } else {
+            self.est_mono_s
+        }
+    }
+
+    fn advance_nominal(&mut self, dt_nom: f64) {
+        let safe_dt = if dt_nom.is_finite() && dt_nom > 0.0 {
+            dt_nom
+        } else {
+            0.0
+        };
+        let next = self.est_mono_s + safe_dt;
+        if next.is_finite() {
+            self.est_mono_s = next;
+        }
+    }
+
+    fn update_normal(&mut self, dt_nom: f64, cap_mono_rel_s: f64) {
+        let pred = self.predict_mono_s(dt_nom);
+        if !dt_nom.is_finite() || dt_nom <= 0.0 || !cap_mono_rel_s.is_finite() {
+            self.est_mono_s = pred;
+            return;
+        }
+        let err = cap_mono_rel_s - pred;
+        if !err.is_finite() {
+            self.est_mono_s = pred;
+            return;
+        }
+        // D4: delivery can only be late, never early. Large positive residuals are late
+        // delivery outliers (up to a full ALSA buffer) and must not pull phase or rate.
+        if err > OUTLIER_POS_S {
+            self.est_mono_s = pred;
+            return;
+        }
+
+        let progress = ((self.clean_elapsed_s - TAU_HOLD_S) / TAU_RAMP_S).clamp(0.0, 1.0);
+        let tau = TAU_INIT_S + progress * (TAU_STEADY_S - TAU_INIT_S);
+        let omega = 1.0 / tau;
+        let wd = (omega * dt_nom).clamp(0.0, 0.5);
+        let alpha = (2.0 * LOOP_DAMPING * wd).clamp(0.0, 0.6);
+        let e_clamp = INNOVATION_CLAMP_STARTUP_S
+            + progress * (INNOVATION_CLAMP_STEADY_S - INNOVATION_CLAMP_STARTUP_S);
+        let max_phase_step = (MAX_PHASE_STEP_STARTUP_S
+            + progress * (MAX_PHASE_STEP_STEADY_S - MAX_PHASE_STEP_STARTUP_S))
+            .min(0.45 * dt_nom);
+
+        let e_phase = err.clamp(-e_clamp, e_clamp);
+        let delta_t = (alpha * e_phase).clamp(-max_phase_step, max_phase_step);
+        let next_mono = pred + delta_t;
+        if next_mono.is_finite() {
+            self.est_mono_s = next_mono;
+        } else {
+            self.est_mono_s = pred;
+        }
+
+        // If segment 0 itself arrived late, the first few segments see a large negative
+        // phase residual; pull phase down without poisoning the rate estimate.
+        if err >= -OUTLIER_POS_S || self.clean_updates >= 5 {
+            let e_rate = err.clamp(-e_clamp, e_clamp);
+            let delta_r = -(omega * omega * dt_nom.min(60.0)) * e_rate;
+            let next_r = self.rate_offset() + delta_r;
+            self.rate_offset = if next_r.is_finite() {
+                next_r.clamp(-MAX_RATE_OFFSET, MAX_RATE_OFFSET)
+            } else {
+                0.0
+            };
+        }
+
+        self.clean_elapsed_s = (self.clean_elapsed_s + dt_nom).min(1e12);
+        self.clean_updates = self.clean_updates.saturating_add(1);
+    }
+
+    fn reanchor_phase(&mut self, cap_mono_rel_s: f64, keep_monotonic: bool) {
+        if !cap_mono_rel_s.is_finite() {
+            return;
+        }
+        let prev = self.est_mono_s;
+        self.est_mono_s = if keep_monotonic && cap_mono_rel_s <= prev {
+            prev + 1e-6
+        } else {
+            cap_mono_rel_s
+        };
+    }
+
+    fn is_settled(&self) -> bool {
+        self.clean_elapsed_s >= SETTLE_ELAPSED_S && self.clean_updates >= SETTLE_MIN_UPDATES
+    }
+}
 
 /// Injectable wall-clock + sync-state callback for deterministic tests (`seq -> (secs, micros, synced)`).
 pub type ClockFn = Arc<dyn Fn(u64) -> (i64, u32, bool) + Send + Sync>;
@@ -68,21 +246,39 @@ impl ClockSource {
     }
 }
 
+fn i128_us_to_parts(us: i128) -> (i64, u32) {
+    let secs = us
+        .div_euclid(1_000_000)
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    let micros = us.rem_euclid(1_000_000) as u32;
+    (secs, micros)
+}
+
 /// Shared per-sequence segment metadata registry ensuring `raw` and `processed`
 /// streams always receive identical microsecond-precision timestamps,
-/// `_unsynced` flags, and initial NTP re-anchor offset, anchoring lazily when
-/// the first audio frames arrive (C-6) and re-anchoring on NTP sync transitions,
-/// XRUN/overrun gaps, or wall drift `>= REANCHOR_DRIFT_THRESHOLD_S` (2 s).
+/// `_unsynced` flags, and initial NTP re-anchor offset.
+///
+/// Maps actual written frames to `CLOCK_MONOTONIC` via a per-session second-order
+/// loop (`ClockRateEstimator`) and adds the live `CLOCK_REALTIME - CLOCK_MONOTONIC`
+/// offset beside it so crystal drift is tracked smoothly while wall-clock steps
+/// (NTP steps) move segment starts without disturbing the rate estimate.
 pub struct SegmentMetaRegistry {
     anchor: Option<(i64, u32)>,
     anchor_seq: u64,
+    last_seq: u64,
     last_synced: bool,
     had_unsynced: bool,
     reanchor_emitted: bool,
     fast_mock: bool,
     device: String,
     nominal_rate_hz: u32,
+    estimator: ClockRateEstimator,
+    tracked_offset_us: i128,
+    last_emitted_us: Option<i128>,
     wall_drift_reanchors: u64,
+    rate_estimated_logs: u64,
+    last_logged_rate_ppm: Option<f64>,
+    closed_duration_s: Option<(u64, f64, bool)>,
     prev_closed_end_us: Option<(u64, i128)>,
     by_seq: HashMap<u64, (i64, u32, bool, Option<f64>)>,
 }
@@ -92,13 +288,20 @@ impl SegmentMetaRegistry {
         Self {
             anchor: Some((anchor_unix_secs, 0)),
             anchor_seq: 0,
+            last_seq: 0,
             last_synced: initial_synced,
             had_unsynced: false,
             reanchor_emitted: initial_synced,
             fast_mock,
             device: String::new(),
             nominal_rate_hz: 0,
+            estimator: ClockRateEstimator::new(),
+            tracked_offset_us: 0,
+            last_emitted_us: None,
             wall_drift_reanchors: 0,
+            rate_estimated_logs: 0,
+            last_logged_rate_ppm: None,
+            closed_duration_s: None,
             prev_closed_end_us: None,
             by_seq: HashMap::new(),
         }
@@ -110,13 +313,20 @@ impl SegmentMetaRegistry {
         Self {
             anchor: None,
             anchor_seq: 0,
+            last_seq: 0,
             last_synced: false,
             had_unsynced: false,
             reanchor_emitted: false,
             fast_mock,
             device: String::new(),
             nominal_rate_hz: 0,
+            estimator: ClockRateEstimator::new(),
+            tracked_offset_us: 0,
+            last_emitted_us: None,
             wall_drift_reanchors: 0,
+            rate_estimated_logs: 0,
+            last_logged_rate_ppm: None,
+            closed_duration_s: None,
             prev_closed_end_us: None,
             by_seq: HashMap::new(),
         }
@@ -131,12 +341,12 @@ impl SegmentMetaRegistry {
 
     /// Estimated rate offset in parts per million relative to nominal sample rate.
     pub fn estimated_ppm(&self) -> f64 {
-        0.0
+        self.estimator.rate_ppm()
     }
 
     /// Estimated real frame delivery rate in frames per second.
     pub fn estimated_rate_hz(&self) -> f64 {
-        f64::from(self.nominal_rate_hz)
+        f64::from(self.nominal_rate_hz) * (1.0 + self.estimator.rate_offset())
     }
 
     /// Number of `wall_drift` re-anchors triggered during this session.
@@ -146,36 +356,93 @@ impl SegmentMetaRegistry {
 
     /// Number of `clock.rate_estimated` log lines emitted during this session.
     pub fn rate_estimated_log_count(&self) -> u64 {
-        0
+        self.rate_estimated_logs
     }
 
-    /// Record the actual written frame count and sample rate of a closed segment.
+    /// Record the actual written frame count and sample rate of a closed segment
+    /// so the next segment advances the frame-to-time mapping by the frames really
+    /// written rather than assuming `segment_duration_s` (R8).
     pub fn record_closed_frames(
         &mut self,
         seq: u64,
         frames: u64,
         sample_rate_hz: u32,
-        _is_primary: bool,
+        is_primary: bool,
     ) {
         if sample_rate_hz == 0 {
             return;
         }
-        let duration_us =
-            ((frames as f64 / f64::from(sample_rate_hz)) * 1_000_000.0).round() as i128;
-        self.record_closed_duration_us(seq, duration_us);
+        if self.nominal_rate_hz == 0 && is_primary {
+            self.nominal_rate_hz = sample_rate_hz;
+        }
+        let dur_s = frames as f64 / f64::from(sample_rate_hz);
+        if !dur_s.is_finite() || dur_s < 0.0 {
+            return;
+        }
+        if let Some((stored_seq, _, stored_primary)) = self.closed_duration_s {
+            if seq < stored_seq || (seq == stored_seq && stored_primary && !is_primary) {
+                return;
+            }
+        }
+        self.closed_duration_s = Some((seq, dur_s, is_primary));
+        let duration_us = (dur_s * 1_000_000.0).round() as i128;
+        if let Some(&(seg_secs, seg_micros, _, _)) = self.by_seq.get(&seq) {
+            let start_us = i128::from(seg_secs)
+                .saturating_mul(1_000_000)
+                .saturating_add(i128::from(seg_micros));
+            self.prev_closed_end_us = Some((seq, start_us.saturating_add(duration_us.max(0))));
+        }
     }
 
     /// Record the actual audio duration of a just-closed segment so that an
     /// NTP re-anchor at `seq + 1` measures pure clock shift rather than a
     /// short-segment deficit (for example after an XRUN cut).
     pub fn record_closed_duration_us(&mut self, seq: u64, duration_us: i128) {
-        if self.prev_closed_end_us.is_some_and(|(s, _)| s == seq) {
+        let clamped_us = duration_us.max(0);
+        let dur_s = clamped_us as f64 / 1_000_000.0;
+        if let Some((stored_seq, _, _)) = self.closed_duration_s {
+            if seq <= stored_seq {
+                return;
+            }
+        }
+        self.closed_duration_s = Some((seq, dur_s, true));
+        if let Some(&(seg_secs, seg_micros, _, _)) = self.by_seq.get(&seq) {
+            let start_us = i128::from(seg_secs)
+                .saturating_mul(1_000_000)
+                .saturating_add(i128::from(seg_micros));
+            self.prev_closed_end_us = Some((seq, start_us.saturating_add(clamped_us)));
+        }
+    }
+
+    fn maybe_log_rate_estimated(&mut self) {
+        if self.fast_mock || !self.estimator.is_settled() {
             return;
         }
-        if let Some(&(seg_secs, seg_micros, _, _)) = self.by_seq.get(&seq) {
-            let start_us = i128::from(seg_secs) * 1_000_000 + i128::from(seg_micros);
-            self.prev_closed_end_us = Some((seq, start_us + duration_us.max(0)));
+        let ppm = self.estimator.rate_ppm();
+        let should_log = match self.last_logged_rate_ppm {
+            None => true,
+            Some(prev_ppm) => (ppm - prev_ppm).abs() > RATE_LOG_HYSTERESIS_PPM,
+        };
+        if !should_log {
+            return;
         }
+        let ppm_rounded = (ppm * 10.0).round() / 10.0;
+        let fps_rounded = if self.nominal_rate_hz > 0 {
+            let fps = f64::from(self.nominal_rate_hz) * (1.0 + self.estimator.rate_offset());
+            (fps * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        logging::info(
+            "clock.rate_estimated",
+            &[
+                ("device", json!(self.device)),
+                ("ppm", json!(ppm_rounded)),
+                ("frames_per_second", json!(fps_rounded)),
+            ],
+        );
+        self.last_logged_rate_ppm = Some(ppm);
+        self.rate_estimated_logs += 1;
     }
 
     /// Resolve `(start_unix_secs, start_micros, clock_synced, reanchor_offset_s)` using
@@ -187,22 +454,243 @@ impl SegmentMetaRegistry {
         segment_duration_s: u32,
         wall_now_secs: i64,
         wall_now_micros: u32,
-        _mono_now_us: Option<i128>,
+        mono_now_us: Option<i128>,
         buffered_s: f64,
         clock_synced: bool,
         gap_occurred: bool,
         gap_lost_s: f64,
     ) -> (i64, u32, bool, Option<f64>) {
-        self.resolve_with_reanchor_and_gap(
-            seq,
-            segment_duration_s,
-            wall_now_secs,
-            wall_now_micros,
-            buffered_s,
-            clock_synced,
-            gap_occurred,
-            gap_lost_s,
-        )
+        if let Some(&cached) = self.by_seq.get(&seq) {
+            return cached;
+        }
+
+        let wall_us = i128::from(wall_now_secs)
+            .saturating_mul(1_000_000)
+            .saturating_add(i128::from(wall_now_micros.min(999_999)));
+        let has_separate_mono = mono_now_us.is_some();
+        let mono_us = mono_now_us.unwrap_or(wall_us);
+        let obs_offset_us = wall_us.saturating_sub(mono_us);
+
+        let safe_buffered_s = if buffered_s.is_finite() {
+            buffered_s.clamp(0.0, 86_400.0)
+        } else {
+            0.0
+        };
+        let safe_gap_lost_s = if gap_lost_s.is_finite() {
+            gap_lost_s.clamp(0.0, 1e9)
+        } else {
+            0.0
+        };
+
+        let scale = 1.0 + self.estimator.rate_offset();
+        let buffered_true_s = safe_buffered_s / scale;
+        let buf_us = (buffered_true_s * 1_000_000.0).round() as i128;
+        let cap_mono_us = mono_us.saturating_sub(buf_us);
+        let cap_wall_us = wall_us.saturating_sub(buf_us);
+
+        // First segment initialization (deferred or pre-anchored).
+        if !self.estimator.initialized {
+            match self.anchor {
+                None => {
+                    self.estimator.init(cap_mono_us);
+                    self.tracked_offset_us = obs_offset_us;
+                    self.last_seq = seq;
+                    let (cap_secs, cap_micros) = i128_us_to_parts(cap_wall_us);
+                    self.anchor = Some((cap_secs, cap_micros));
+                    self.anchor_seq = seq;
+                    self.last_emitted_us = Some(cap_wall_us);
+                    if clock_synced {
+                        self.reanchor_emitted = true;
+                    } else {
+                        self.had_unsynced = true;
+                    }
+                    self.last_synced = clock_synced;
+                    self.by_seq
+                        .insert(seq, (cap_secs, cap_micros, clock_synced, None));
+                    return (cap_secs, cap_micros, clock_synced, None);
+                }
+                Some((anchor_secs, anchor_micros)) => {
+                    let anchor_us = i128::from(anchor_secs)
+                        .saturating_mul(1_000_000)
+                        .saturating_add(i128::from(anchor_micros));
+                    self.estimator.init(if has_separate_mono {
+                        cap_mono_us
+                    } else {
+                        anchor_us
+                    });
+                    self.tracked_offset_us = if has_separate_mono {
+                        anchor_us.saturating_sub(cap_mono_us)
+                    } else {
+                        0
+                    };
+                    self.last_seq = self.anchor_seq;
+                    self.last_emitted_us = Some(anchor_us);
+                    if seq == self.anchor_seq {
+                        if !clock_synced {
+                            self.had_unsynced = true;
+                        } else {
+                            self.reanchor_emitted = true;
+                        }
+                        self.last_synced = clock_synced;
+                        self.by_seq
+                            .insert(seq, (anchor_secs, anchor_micros, clock_synced, None));
+                        return (anchor_secs, anchor_micros, clock_synced, None);
+                    }
+                }
+            }
+        }
+
+        let dt_nom = match self.closed_duration_s {
+            Some((closed_seq, dur_s, _)) if closed_seq.saturating_add(1) == seq => dur_s,
+            _ => {
+                let step_segs = seq.saturating_sub(self.last_seq);
+                (step_segs as f64) * f64::from(segment_duration_s)
+            }
+        };
+        let dt_nom = if dt_nom.is_finite() && dt_nom > 0.0 {
+            dt_nom
+        } else {
+            0.0
+        };
+
+        let prev_offset_us = self.tracked_offset_us;
+        let offset_step_us = obs_offset_us.saturating_sub(prev_offset_us);
+        let wall_stepped_backward = has_separate_mono && offset_step_us < 0;
+
+        let cap_mono_rel_s =
+            (cap_mono_us.saturating_sub(self.estimator.mono_origin_us)) as f64 / 1_000_000.0;
+        let pred_mono_s = self.estimator.predict_mono_s(dt_nom);
+        let pred_mono_us = self
+            .estimator
+            .mono_origin_us
+            .saturating_add((pred_mono_s * 1_000_000.0).round() as i128);
+        let pred_wall_us = pred_mono_us.saturating_add(prev_offset_us);
+        let mono_err_us = cap_mono_us.saturating_sub(pred_mono_us);
+
+        let drift_threshold_us = i128::from(REANCHOR_DRIFT_THRESHOLD_S) * 1_000_000;
+        let ntp_just_synced = !self.last_synced && clock_synced;
+        let gap_reanchor = !self.fast_mock && gap_occurred;
+        let wall_step_reanchor =
+            !self.fast_mock && has_separate_mono && offset_step_us.abs() >= drift_threshold_us;
+        let mono_drift_reanchor = !self.fast_mock && mono_err_us.abs() >= drift_threshold_us;
+
+        if self.fast_mock {
+            if ntp_just_synced && !has_separate_mono {
+                self.estimator.reanchor_phase(cap_mono_rel_s, false);
+            } else {
+                self.estimator.advance_nominal(dt_nom);
+            }
+        } else if gap_reanchor {
+            // D5: after an xrun or audio gap, restart phase from clock and keep rate.
+            self.estimator
+                .reanchor_phase(cap_mono_rel_s, !wall_stepped_backward);
+        } else if ntp_just_synced && !has_separate_mono {
+            self.estimator.reanchor_phase(cap_mono_rel_s, false);
+        } else if mono_drift_reanchor {
+            // D6: last resort for a device beyond ±1,000 ppm (or wall-only >= 2 s step).
+            self.estimator
+                .reanchor_phase(cap_mono_rel_s, !wall_stepped_backward);
+        } else {
+            self.estimator.update_normal(dt_nom, cap_mono_rel_s);
+        }
+
+        if !self.fast_mock || ntp_just_synced {
+            self.tracked_offset_us = obs_offset_us;
+        }
+
+        let est_mono_us = self
+            .estimator
+            .mono_origin_us
+            .saturating_add((self.estimator.est_mono_s * 1_000_000.0).round() as i128);
+        let mut seg_us = est_mono_us.saturating_add(self.tracked_offset_us);
+
+        // Enforce strict monotonicity whenever no real backward wall-clock step occurred (R2, R9).
+        let allow_backward = wall_stepped_backward || (ntp_just_synced && !has_separate_mono);
+        if !allow_backward {
+            if let Some(prev_us) = self.last_emitted_us {
+                if seg_us <= prev_us && dt_nom > 0.0 {
+                    seg_us = prev_us.saturating_add(1);
+                    let adj_mono_us = seg_us.saturating_sub(self.tracked_offset_us);
+                    self.estimator.est_mono_s =
+                        (adj_mono_us.saturating_sub(self.estimator.mono_origin_us)) as f64
+                            / 1_000_000.0;
+                }
+            }
+        }
+
+        let (seg_secs, seg_micros) = i128_us_to_parts(seg_us);
+        let reanchor_offset_s =
+            if ntp_just_synced || gap_reanchor || wall_step_reanchor || mono_drift_reanchor {
+                let reason = if ntp_just_synced {
+                    "ntp_synced"
+                } else if gap_reanchor {
+                    "audio_gap"
+                } else {
+                    self.wall_drift_reanchors += 1;
+                    "wall_drift"
+                };
+                let (nominal_secs, _) = i128_us_to_parts(pred_wall_us);
+                let drift_us = seg_us.saturating_sub(pred_wall_us);
+                let drift_s = ((drift_us as f64 / 1_000_000.0) * 1000.0).round() / 1000.0;
+                logging::info(
+                    "clock.reanchored",
+                    &[
+                        ("reason", json!(reason)),
+                        ("seq", json!(seq)),
+                        ("nominal_unix_s", json!(nominal_secs)),
+                        ("reanchored_unix_s", json!(seg_secs)),
+                        ("drift_s", json!(drift_s)),
+                    ],
+                );
+                if ntp_just_synced && self.had_unsynced && !self.reanchor_emitted && seq >= 1 {
+                    self.reanchor_emitted = true;
+                    let clock_offset_us = if has_separate_mono {
+                        offset_step_us
+                    } else {
+                        let base_unsynced_us = match self.prev_closed_end_us {
+                            Some((prev_seq, prev_end_us)) if prev_seq.saturating_add(1) == seq => {
+                                prev_end_us
+                            }
+                            _ => pred_wall_us,
+                        };
+                        let gap_lost_us = (safe_gap_lost_s * 1_000_000.0).round() as i128;
+                        seg_us.saturating_sub(base_unsynced_us.saturating_add(gap_lost_us))
+                    };
+                    let offset_s = clock_offset_us as f64 / 1_000_000.0;
+                    if offset_s.is_finite() {
+                        Some(offset_s)
+                    } else {
+                        None
+                    }
+                } else {
+                    if clock_synced {
+                        self.reanchor_emitted = true;
+                    } else {
+                        self.had_unsynced = true;
+                    }
+                    None
+                }
+            } else {
+                if !clock_synced {
+                    self.had_unsynced = true;
+                } else {
+                    self.reanchor_emitted = true;
+                }
+                None
+            };
+
+        self.maybe_log_rate_estimated();
+
+        self.last_seq = seq;
+        self.last_synced = clock_synced;
+        self.last_emitted_us = Some(seg_us);
+        self.by_seq
+            .insert(seq, (seg_secs, seg_micros, clock_synced, reanchor_offset_s));
+        if self.by_seq.len() > 64 {
+            let cutoff = seq.saturating_sub(16);
+            self.by_seq.retain(|&k, _| k >= cutoff);
+        }
+        (seg_secs, seg_micros, clock_synced, reanchor_offset_s)
     }
 
     /// Resolve `(start_unix_secs, start_micros, clock_synced, reanchor_offset_s)` for `seq`.
@@ -223,11 +711,12 @@ impl SegmentMetaRegistry {
         clock_synced: bool,
         gap_occurred: bool,
     ) -> (i64, u32, bool, Option<f64>) {
-        self.resolve_with_reanchor_and_gap(
+        self.resolve_with_clocks(
             seq,
             segment_duration_s,
             wall_now_secs,
             wall_now_micros,
+            None,
             buffered_s,
             clock_synced,
             gap_occurred,
@@ -250,102 +739,17 @@ impl SegmentMetaRegistry {
         gap_occurred: bool,
         gap_lost_s: f64,
     ) -> (i64, u32, bool, Option<f64>) {
-        if let Some(&cached) = self.by_seq.get(&seq) {
-            return cached;
-        }
-
-        let wall_us =
-            i128::from(wall_now_secs) * 1_000_000 + i128::from(wall_now_micros.min(999_999));
-        let buf_us = (buffered_s.max(0.0) * 1_000_000.0).round() as i128;
-        let cap_us = wall_us - buf_us;
-        let cap_secs = cap_us.div_euclid(1_000_000) as i64;
-        let cap_micros = cap_us.rem_euclid(1_000_000) as u32;
-
-        let (seg_secs, seg_micros, reanchor_offset_s) = match self.anchor {
-            None => {
-                self.anchor = Some((cap_secs, cap_micros));
-                self.anchor_seq = seq;
-                if clock_synced {
-                    self.reanchor_emitted = true;
-                } else {
-                    self.had_unsynced = true;
-                }
-                (cap_secs, cap_micros, None)
-            }
-            Some((anchor_secs, anchor_micros)) => {
-                let nominal_secs = anchor_secs
-                    + (seq as i64 - self.anchor_seq as i64) * i64::from(segment_duration_s);
-                let nominal_us = i128::from(nominal_secs) * 1_000_000 + i128::from(anchor_micros);
-                let drift_us = cap_us - nominal_us;
-
-                let ntp_just_synced = !self.last_synced && clock_synced;
-                let drift_exceeded = !self.fast_mock
-                    && drift_us.abs() >= i128::from(REANCHOR_DRIFT_THRESHOLD_S) * 1_000_000;
-                let gap_reanchor = !self.fast_mock && gap_occurred;
-
-                if ntp_just_synced || gap_reanchor || drift_exceeded {
-                    let reason = if ntp_just_synced {
-                        "ntp_synced"
-                    } else if gap_reanchor {
-                        "audio_gap"
-                    } else {
-                        self.wall_drift_reanchors += 1;
-                        "wall_drift"
-                    };
-                    let drift_s = ((drift_us as f64 / 1_000_000.0) * 1000.0).round() / 1000.0;
-                    logging::info(
-                        "clock.reanchored",
-                        &[
-                            ("reason", json!(reason)),
-                            ("seq", json!(seq)),
-                            ("nominal_unix_s", json!(nominal_secs)),
-                            ("reanchored_unix_s", json!(cap_secs)),
-                            ("drift_s", json!(drift_s)),
-                        ],
-                    );
-                    self.anchor = Some((cap_secs, cap_micros));
-                    self.anchor_seq = seq;
-                    let offset_opt = if ntp_just_synced
-                        && self.had_unsynced
-                        && !self.reanchor_emitted
-                        && seq >= 1
-                    {
-                        self.reanchor_emitted = true;
-                        let base_unsynced_us = match self.prev_closed_end_us {
-                            Some((prev_seq, prev_end_us)) if prev_seq + 1 == seq => prev_end_us,
-                            _ => nominal_us,
-                        };
-                        let gap_lost_us = (gap_lost_s.max(0.0) * 1_000_000.0).round() as i128;
-                        let clock_offset_us = cap_us - (base_unsynced_us + gap_lost_us);
-                        Some(clock_offset_us as f64 / 1_000_000.0)
-                    } else {
-                        if clock_synced {
-                            self.reanchor_emitted = true;
-                        } else {
-                            self.had_unsynced = true;
-                        }
-                        None
-                    };
-                    (cap_secs, cap_micros, offset_opt)
-                } else {
-                    if !clock_synced {
-                        self.had_unsynced = true;
-                    } else {
-                        self.reanchor_emitted = true;
-                    }
-                    (nominal_secs, anchor_micros, None)
-                }
-            }
-        };
-
-        self.last_synced = clock_synced;
-        self.by_seq
-            .insert(seq, (seg_secs, seg_micros, clock_synced, reanchor_offset_s));
-        if self.by_seq.len() > 64 {
-            let cutoff = seq.saturating_sub(16);
-            self.by_seq.retain(|&k, _| k >= cutoff);
-        }
-        (seg_secs, seg_micros, clock_synced, reanchor_offset_s)
+        self.resolve_with_clocks(
+            seq,
+            segment_duration_s,
+            wall_now_secs,
+            wall_now_micros,
+            None,
+            buffered_s,
+            clock_synced,
+            gap_occurred,
+            gap_lost_s,
+        )
     }
 
     /// Resolve `(start_unix_secs, start_micros, clock_synced)` for `seq`.
@@ -4667,6 +5071,13 @@ mod clock_rate_tests {
                 10,
                 17_280,
                 0xD1B5_4A32_0000_0001 + idx as u64,
+            );
+            eprintln!(
+                "R1 case ppm={ppm:+6.0} wander=±{wander:2.0} rate={rate_hz:6}: first_10m_max={:5.2} ms, after_10m_max={:5.2} ms, seam_max={:5.2} ms, wall_drift={}",
+                stats.max_abs_err_first_10m_ms,
+                stats.max_abs_err_after_10m_ms,
+                stats.max_paper_seam_abs_ms,
+                stats.wall_drift_reanchors
             );
             assert!(
                 stats.max_abs_err_first_10m_ms <= 100.0,

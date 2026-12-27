@@ -204,4 +204,13 @@ mod tests {
         assert!(!is_timex_synced(-1, 0));
         assert!(!is_timex_synced(libc::TIME_ERROR, 0));
     }
+
+    #[test]
+    fn reads_monotonic_and_wall_clocks_consistently() {
+        let (ws1, wus1, m1) = now_wall_and_monotonic_us();
+        let (ws2, wus2, m2) = now_wall_and_monotonic_us();
+        assert!(wus1 < 1_000_000 && wus2 < 1_000_000);
+        assert!(ws1 > 0 && ws2 >= ws1);
+        assert!(m1 > 0 && m2 >= m1);
+    }
 }
