@@ -316,6 +316,24 @@ def _seconds_since(start: Any, end: datetime) -> int | None:
     return max(0, int((end - began).total_seconds()))
 
 
+def _can_push_condition(station: models.Station, code: str) -> bool:
+    """Whether an active alert of ``station`` may leave as a push notification.
+
+    Stations outside ``reporting`` never push. Once ``reporting``, a
+    ``station.duplicate`` alert pushes only when a duplicate was seen after the
+    station's first report from the field (``reporting_since``); a duplicate
+    seen only on the bench stays raised and shown without pushing.
+    """
+    if (station.lifecycle or Lifecycle.REPORTING.value) != Lifecycle.REPORTING.value:
+        return False
+    if code == AlertCode.STATION_DUPLICATE.value:
+        if station.duplicate_seen_at is None:
+            return False
+        if station.reporting_since is not None:
+            return station.duplicate_seen_at > station.reporting_since
+    return True
+
+
 def _ended_at(alert: models.Alert, station: models.Station, now: datetime | None) -> datetime:
     """When a report-backed alert stopped being present, excluding any resolve hold."""
     if alert.absent_since is not None:
@@ -588,7 +606,7 @@ async def judge(
                     source_alert_id=condition.source_alert_id,
                     params=condition.params,
                     raised_at=now,
-                    suppress_push=station_lifecycle != Lifecycle.REPORTING.value,
+                    suppress_push=not _can_push_condition(station, code_value),
                 )
             )
             raised += 1
@@ -635,7 +653,7 @@ def _changes_of(
         if key in wanted:
             if alert.absent_since is not None:
                 absent_updates.append((alert, None))
-            if lifecycle == Lifecycle.REPORTING.value and alert.suppress_push:
+            if alert.suppress_push and _can_push_condition(station, alert.code):
                 unsuppress.append(alert)
             matched = wanted[key]
             if (
