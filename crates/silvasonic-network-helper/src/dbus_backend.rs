@@ -159,6 +159,15 @@ impl DBusNetworkManagerBackend {
         Ok(cloned)
     }
 
+    async fn invalidate_connection(&self) {
+        {
+            let mut watcher_guard = self.state_watcher.lock().await;
+            *watcher_guard = None;
+        }
+        let mut conn_guard = self.conn_slot.lock().await;
+        *conn_guard = None;
+    }
+
     async fn invalidate_connection_on_io(&self, err: &zbus::Error) {
         let disconnected = match err {
             zbus::Error::InputOutput(_) | zbus::Error::Handshake(_) => true,
@@ -168,8 +177,7 @@ impl DBusNetworkManagerBackend {
             _ => false,
         };
         if disconnected {
-            let mut guard = self.conn_slot.lock().await;
-            *guard = None;
+            self.invalidate_connection().await;
         }
     }
 
@@ -192,7 +200,12 @@ impl DBusNetworkManagerBackend {
                 self.invalidate_connection_on_io(&err).await;
                 Err(classify_zbus_error(&err))
             }
-            Err(_) => Err(BusCallError::Unavailable),
+            Err(_) => {
+                // Drop the cached connection on timeout so a wedged or half-open D-Bus
+                // connection cannot poison subsequent requests permanently.
+                self.invalidate_connection().await;
+                Err(BusCallError::Unavailable)
+            }
         }
     }
 
@@ -1319,16 +1332,23 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
         })
     }
 
-    fn activate_wifi_profile(&self, network_id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+    fn activate_wifi_profile(
+        &self,
+        network_id: String,
+        watch_state: bool,
+    ) -> BoxFuture<'_, Result<(), DomainError>> {
         Box::pin(async move {
             let Some(wifi_dev) = self.find_wifi_device().await? else {
                 return Err(DomainError::internal("No Wi-Fi device available"));
             };
             let (conn_path, _) = self.find_connection_path(&network_id).await?;
-            // Subscribe to Device.StateChanged BEFORE calling ActivateConnection so transient
-            // FAILED (120) -> DISCONNECTED (30) transitions are never missed by polling.
+            // Always drop any prior listener; only attach Device.StateChanged when the caller
+            // will immediately poll wait_for_wifi_activation (leaving an unpolled zbus stream
+            // attached blocks zbus's socket reader once its 64-message queue fills).
             self.clear_state_listener().await;
-            self.attach_state_listener(&wifi_dev).await;
+            if watch_state {
+                self.attach_state_listener(&wifi_dev).await;
+            }
 
             let conn_obj = ObjectPath::try_from(conn_path.as_str())
                 .map_err(|_| DomainError::internal("Could not activate Wi-Fi profile"))?;
@@ -1353,6 +1373,12 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                 });
             }
             Ok(())
+        })
+    }
+
+    fn clear_state_listener(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            DBusNetworkManagerBackend::clear_state_listener(self).await;
         })
     }
 

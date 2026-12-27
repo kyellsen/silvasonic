@@ -76,6 +76,7 @@ impl<B: NetworkManagerBackend + 'static> Drop for TrialRunningGuard<B> {
                     trial: trial.clone(),
                     completed: false,
                 };
+                service.backend.clear_state_listener().await;
                 if let Some(cp_id) = checkpoint_id {
                     let _ = service.backend.rollback_checkpoint(cp_id).await;
                 } else if let Ok(cps) = service.backend.list_active_checkpoints().await {
@@ -372,7 +373,7 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
         };
         panic_guard.previous = previous.clone();
 
-        if let Err(err) = self.backend.activate_wifi_profile(network_id).await {
+        if let Err(err) = self.backend.activate_wifi_profile(network_id, true).await {
             let _ = self.backend.rollback_checkpoint(checkpoint_id).await;
             if let Some(prev_id) = previous {
                 self.return_to(&prev_id, false).await;
@@ -522,7 +523,7 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
                         ],
                     );
                     self.backend
-                        .activate_wifi_profile(network_id.to_string())
+                        .activate_wifi_profile(network_id.to_string(), false)
                         .await?;
                 }
                 Ok(ReturnStep::Continue)
@@ -921,7 +922,11 @@ mod tests {
         ) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
             Box::pin(async { Ok(None) })
         }
-        fn activate_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+        fn activate_wifi_profile(
+            &self,
+            _id: String,
+            _watch_state: bool,
+        ) -> BoxFuture<'_, Result<(), DomainError>> {
             let should_panic = self.panic_on_activate;
             Box::pin(async move {
                 if should_panic {
@@ -1152,7 +1157,11 @@ mod tests {
             ) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
                 Box::pin(async { Ok(None) })
             }
-            fn activate_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            fn activate_wifi_profile(
+                &self,
+                _id: String,
+                _watch_state: bool,
+            ) -> BoxFuture<'_, Result<(), DomainError>> {
                 let count = self.activations.fetch_add(1, Ordering::SeqCst) + 1;
                 if count == 3 {
                     *self.third_at.lock().expect("lock") = Some(Instant::now());

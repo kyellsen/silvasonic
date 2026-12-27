@@ -801,7 +801,11 @@ mod tests {
             ) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
                 Box::pin(async { Ok(None) })
             }
-            fn activate_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            fn activate_wifi_profile(
+                &self,
+                _id: String,
+                _watch_state: bool,
+            ) -> BoxFuture<'_, Result<(), DomainError>> {
                 Box::pin(async { Ok(()) })
             }
             fn wait_for_wifi_activation(
@@ -995,7 +999,11 @@ mod tests {
             ) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
                 Box::pin(async { Ok(None) })
             }
-            fn activate_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            fn activate_wifi_profile(
+                &self,
+                _id: String,
+                _watch_state: bool,
+            ) -> BoxFuture<'_, Result<(), DomainError>> {
                 Box::pin(async { Ok(()) })
             }
             fn wait_for_wifi_activation(

@@ -186,7 +186,14 @@ pub trait NetworkManagerBackend: Send + Sync {
         &self,
         exclude: String,
     ) -> BoxFuture<'_, Result<Option<String>, DomainError>>;
-    fn activate_wifi_profile(&self, network_id: String) -> BoxFuture<'_, Result<(), DomainError>>;
+    fn activate_wifi_profile(
+        &self,
+        network_id: String,
+        watch_state: bool,
+    ) -> BoxFuture<'_, Result<(), DomainError>>;
+    fn clear_state_listener(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn wait_for_wifi_activation(
         &self,
         network_id: String,
