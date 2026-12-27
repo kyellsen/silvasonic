@@ -220,6 +220,11 @@ WifiPassword = Annotated[
 def _ssid_bytes(value: str) -> str:
     if len(value.encode("utf-8")) > 32:
         raise PydanticCustomError("string_too_long", "A network name has at most 32 bytes")
+    if "\x00" in value:
+        raise PydanticCustomError(
+            "string_pattern_mismatch",
+            "A network name cannot contain a NUL character",
+        )
     return value
 
 

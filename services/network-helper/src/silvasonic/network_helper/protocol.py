@@ -163,7 +163,7 @@ def _parse_envelope_header(line: bytes) -> tuple[uuid.UUID | None, dict[str, Any
             parse_constant=_reject_json_constant,
             parse_int=_parse_json_int,
         )
-    except ValueError, UnicodeDecodeError:
+    except ValueError, UnicodeDecodeError, RecursionError:
         return None, None
     if not isinstance(decoded, dict):
         return None, None

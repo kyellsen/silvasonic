@@ -471,6 +471,17 @@ class NetworkHelperService:
         )
         return trial
 
+    async def _maybe_cleanup_orphan_after_rollback(self, trial: network.WifiTrial) -> None:
+        """Clean up an unused replacement profile if NM confirms no Wi-Fi checkpoint remains."""
+        if trial.replaces_network_id is None:
+            return
+        try:
+            checkpoints = await self.backend.list_active_checkpoints()
+        except Exception:
+            return
+        if not checkpoints:
+            await self._cleanup_orphan_replacement(trial)
+
     async def _monitor_trial(self, *, trial: network.WifiTrial, checkpoint_id: str) -> None:
         try:
             result = await self.backend.wait_for_wifi_activation(
@@ -479,9 +490,12 @@ class NetworkHelperService:
             )
             if result.connected:
                 finished = await self._commit_trial(trial, checkpoints=(checkpoint_id,))
+                if finished.outcome == "rolled_back":
+                    await self._maybe_cleanup_orphan_after_rollback(trial)
             else:
                 with contextlib.suppress(Exception):
                     await self.backend.rollback_checkpoint(checkpoint_id)
+                await self._maybe_cleanup_orphan_after_rollback(trial)
                 finished = trial.model_copy(
                     update={
                         "outcome": "rolled_back",
@@ -495,6 +509,7 @@ class NetworkHelperService:
             log.warning("network_helper.trial_monitor_failed", error=type(exc).__name__)
             with contextlib.suppress(Exception):
                 await self.backend.rollback_checkpoint(checkpoint_id)
+            await self._maybe_cleanup_orphan_after_rollback(trial)
             finished = trial.model_copy(
                 update={
                     "outcome": "rolled_back",
