@@ -661,6 +661,177 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn sigterm_between_bind_and_serve_triggers_clean_shutdown_and_unlinks_socket() {
+        use crate::backend::{
+            BoxFuture, DomainError, NetworkManagerBackend, RadioState, TrialResult,
+        };
+        use crate::secret::WifiPassword;
+        use crate::types::{KnownWifiNetwork, VisibleWifiNetwork, WifiRadio};
+
+        struct DummyBackend;
+        impl NetworkManagerBackend for DummyBackend {
+            fn get_radio_state(&self) -> BoxFuture<'_, Result<RadioState, DomainError>> {
+                Box::pin(async {
+                    Ok(RadioState {
+                        uplink: None,
+                        wifi: WifiRadio {
+                            enabled: true,
+                            country: None,
+                            access_point_open: false,
+                            link: None,
+                        },
+                        ethernet_up: false,
+                        wifi_connected_or_connecting: false,
+                    })
+                })
+            }
+            fn set_wifi_enabled(&self, _e: bool) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_wifi_country(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn scan_wifi(&self) -> BoxFuture<'_, Result<Vec<VisibleWifiNetwork>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn list_wifi_profiles(
+                &self,
+            ) -> BoxFuture<'_, Result<Vec<KnownWifiNetwork>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_wifi_profile(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::not_found()) })
+            }
+            fn add_wifi_profile(
+                &self,
+                _s: String,
+                _p: Option<WifiPassword>,
+                _h: bool,
+                _pr: i32,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn clone_wifi_profile(
+                &self,
+                _s: String,
+                _p: Option<WifiPassword>,
+                _h: Option<bool>,
+                _pr: Option<i32>,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn update_wifi_profile(
+                &self,
+                _id: String,
+                _up: bool,
+                _p: Option<WifiPassword>,
+                _h: Option<bool>,
+                _pr: Option<i32>,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn remove_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn create_wifi_checkpoint(
+                &self,
+                _t: u32,
+                _d: bool,
+            ) -> BoxFuture<'_, Result<String, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn destroy_checkpoint(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn rollback_checkpoint(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_active_checkpoints(&self) -> BoxFuture<'_, Result<Vec<String>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn is_wifi_profile_connected(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<bool, DomainError>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn is_wifi_profile_active_or_activating(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<bool, DomainError>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn active_wifi_profile(&self) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn last_used_wifi_profile(
+                &self,
+                _exclude: String,
+            ) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn activate_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn wait_for_wifi_activation(
+                &self,
+                _id: String,
+                _t: f64,
+            ) -> BoxFuture<'_, Result<TrialResult, DomainError>> {
+                Box::pin(async {
+                    Ok(TrialResult {
+                        connected: false,
+                        reason: Some("timeout"),
+                    })
+                })
+            }
+        }
+
+        // Keep the test runner alive if the server under test did not install SIGTERM yet.
+        let _runner_guard =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("runner sigterm guard");
+
+        let dir = TempDir::new().expect("tempdir");
+        let sock_path = dir.path().join("helper.sock");
+        let service = NetworkHelperService::new(Arc::new(DummyBackend), None, 5);
+        let policy = Arc::new(PeerPolicy {
+            allowed_uids: None,
+            allowed_gids: None,
+        });
+
+        let listener = bind_and_start_server(&sock_path, 0o770, None, &service)
+            .await
+            .expect("bind_and_start_server");
+        assert!(sock_path.exists());
+
+        // Deliver SIGTERM right after bind, BEFORE serve_until_signal starts.
+        let kill_status = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("send SIGTERM");
+        assert!(kill_status.success());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let res = timeout(
+            Duration::from_millis(400),
+            serve_until_signal(listener, sock_path.clone(), policy, service),
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "SIGTERM delivered between bind and serve_until_signal must trigger clean shutdown (L4)"
+        );
+        assert!(
+            !sock_path.exists(),
+            "socket must be unlinked on clean shutdown"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn panicking_connection_task_releases_write_lock_and_next_request_succeeds() {
         use crate::backend::{
             BoxFuture, DomainError, NetworkManagerBackend, RadioState, TrialResult,
