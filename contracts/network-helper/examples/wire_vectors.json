@@ -908,6 +908,77 @@
       }
     },
     {
+      "name": "op_scan_classifies_security_and_band",
+      "rule": "ops.scan_normalization",
+      "given": {
+        "access_points": [
+          {
+            "ssid": "wpa3-only",
+            "strength": 90,
+            "frequency": 5955,
+            "security": "personal_sae"
+          },
+          {
+            "ssid": "campus",
+            "strength": 80,
+            "frequency": 5900,
+            "security": "enterprise"
+          },
+          {
+            "ssid": "old-wep",
+            "strength": 70,
+            "frequency": 2500,
+            "security": "wep"
+          },
+          {
+            "ssid": "cafe",
+            "strength": 60,
+            "frequency": 2400,
+            "security": "open"
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8b\",\"op\":\"scan\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8b",
+        "ok": true
+      },
+      "result_equals": {
+        "items": [
+          {
+            "ssid": "wpa3-only",
+            "signal_percent": 90,
+            "band": "6ghz",
+            "security": "personal",
+            "known": false
+          },
+          {
+            "ssid": "campus",
+            "signal_percent": 80,
+            "band": "5ghz",
+            "security": "enterprise",
+            "known": false
+          },
+          {
+            "ssid": "old-wep",
+            "signal_percent": 70,
+            "band": "2.4ghz",
+            "security": "other",
+            "known": false
+          },
+          {
+            "ssid": "cafe",
+            "signal_percent": 60,
+            "band": "2.4ghz",
+            "security": "open",
+            "known": false
+          }
+        ]
+      }
+    },
+    {
       "name": "op_list_networks_success",
       "rule": "ops.list_networks",
       "given": {
@@ -2236,6 +2307,34 @@
       "request_text": "{\"v\":2,\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e87\",\"op\":\"status\",\"args\":{}}\n",
       "expect": "response",
       "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_lone_surrogate_in_value_rejected",
+      "rule": "framing.strict_json",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e88\",\"op\":\"add_network\",\"args\":{\"ssid\":\"\\ud800\"}}\n",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_lone_surrogate_in_key_rejected",
+      "rule": "framing.strict_json",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e89\",\"op\":\"status\",\"args\":{},\"\\udfff\":1}\n",
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "framing_surrogate_pair_is_one_character",
+      "rule": "framing.strict_json",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8a\",\"op\":\"add_network\",\"args\":{\"ssid\":\"\\ud83d\\udce1\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e8a",
+        "ok": true
+      },
+      "result_fields": {
+        "ssid": "📡"
+      }
     }
   ],
   "operator_cases": [

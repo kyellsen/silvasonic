@@ -44,6 +44,7 @@ from ._nm_standin import (
     NM_802_11_AP_FLAGS_PRIVACY,
     NM_802_11_AP_SEC_KEY_MGMT_802_1X,
     NM_802_11_AP_SEC_KEY_MGMT_PSK,
+    NM_802_11_AP_SEC_KEY_MGMT_SAE,
     NM_ACTIVE_CONN_IFACE,
     NM_BUS_NAME,
     NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS,
@@ -443,7 +444,10 @@ def _apply_given_state(
         sec = ap.get("security", "open")
         flags = 0 if sec == "open" else NM_802_11_AP_FLAGS_PRIVACY
         wpa_flags = NM_802_11_AP_SEC_KEY_MGMT_PSK if sec == "personal" else 0
-        rsn_flags = NM_802_11_AP_SEC_KEY_MGMT_802_1X if sec == "enterprise" else 0
+        rsn_flags = {
+            "enterprise": NM_802_11_AP_SEC_KEY_MGMT_802_1X,
+            "personal_sae": NM_802_11_AP_SEC_KEY_MGMT_SAE,
+        }.get(sec, 0)
         ssid_bytes = (
             bytes.fromhex(str(ap["ssid_hex"]))
             if "ssid_hex" in ap
@@ -2882,6 +2886,36 @@ class TestOperationsAndSafetyThroughProcess:
             assert len(errs) == 1, f"Expected 1 trial_running refusal, got c1={c1}, c2={c2}"
             assert oks[0]["result"]["outcome"] == "running"
             assert errs[0]["error"]["code"] == "trial_running"
+            assert len(standin.state.checkpoints_created) == 1
+
+            await _poll_trial_finished(helper)
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_password_change_and_connect_at_once_start_one_trial(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """The write lock covers a password change on the active profile, not only ``connect``."""
+        work_dir, daemon, standin = nm_env
+        active = standin.seed_wifi_profile(ssid="net-a", password="example-password", active=True)
+        other = standin.seed_wifi_profile(ssid="net-b", password="example-password")
+        standin.state.activate_call_delay_s = 0.2
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.1)
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            answers = await asyncio.gather(
+                helper.call_op(
+                    "update_network", {"network_id": active, "password": "changed-password"}
+                ),
+                helper.call_op("connect", {"network_id": other}),
+            )
+            refused = [resp for resp in answers if not resp["ok"]]
+            assert len(refused) == 1, f"Expected one trial and one refusal, got {answers}"
+            assert refused[0]["error"]["code"] == "trial_running"
             assert len(standin.state.checkpoints_created) == 1
 
             await _poll_trial_finished(helper)

@@ -2215,6 +2215,40 @@ class TestNetworkHelperContract:
             )
             network.NetworkHelperContract.model_validate(envelope)
 
+    def test_page_describes_every_recovery_scenario(self) -> None:
+        """A scenario name in the case file says nothing without its row on the page."""
+        vectors = json.loads(
+            (ROOT / "contracts/network-helper/examples/wire_vectors.json").read_text("utf-8")
+        )
+        used = {
+            case["recovery_scenario"]
+            for case in vectors["operator_cases"]
+            if "recovery_scenario" in case
+        }
+        page = (ROOT / "docs/arch/contracts/network_helper.md").read_text("utf-8")
+        section = page.partition("#### Recovery scenarios")[2].partition("\n### ")[0]
+        rows = [
+            [cell.strip() for cell in line.strip("|").split("|")]
+            for line in section.splitlines()
+            if line.startswith("| `")
+        ]
+        assert {row[0].strip("`") for row in rows} == used
+        assert all(len(row) == 4 and all(row) for row in rows)
+        assert len({tuple(row[1:]) for row in rows}) == len(rows), "two scenarios read the same"
+
+    def test_every_test_named_on_the_page_exists(self) -> None:
+        """The page points at a test where no case holds a rule; that test has to be there."""
+        page = (ROOT / "docs/arch/contracts/network_helper.md").read_text("utf-8")
+        named = set(re.findall(r"`(?:[\w./]+::)*(test_\w+)`", page))
+        assert named
+        defined = {
+            name
+            for root in ("services/network-helper/tests", "services/api/tests", "tests/unit")
+            for path in (ROOT / root).rglob("test_*.py")
+            for name in re.findall(r"def (test_\w+)\(", path.read_text("utf-8"))
+        }
+        assert named - defined == set()
+
     def test_wire_vectors_cover_helper_operator_and_client_rules(self) -> None:
         vectors = _load_json(CONTRACTS_DIR / "network-helper" / "examples" / "wire_vectors.json")
         assert vectors["protocol_version"] == 1
