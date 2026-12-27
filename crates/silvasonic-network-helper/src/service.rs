@@ -488,6 +488,12 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
     /// was edited since then ("The connection was modified since activation"), NetworkManager
     /// refuses its own rollback activation and does not retry.
     async fn return_to(&self, network_id: &str, any_network: bool) {
+        enum ReturnStep {
+            Done,
+            GiveUp,
+            Continue,
+        }
+
         let limit = RETURN_LIMIT_S.min(f64::from(self.trial_timeout_s));
         let deadline = Instant::now() + Duration::from_secs_f64(limit.max(0.05));
         let mut attempts: u32 = 0;
@@ -497,7 +503,7 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
             let step = timeout(left, async {
                 let active = self.backend.active_wifi_profile().await?;
                 if active.as_deref() == Some(network_id) || (any_network && active.is_some()) {
-                    return Ok::<bool, DomainError>(true);
+                    return Ok::<ReturnStep, DomainError>(ReturnStep::Done);
                 }
                 if !self
                     .backend
@@ -505,7 +511,7 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
                     .await?
                 {
                     if attempts == RETURN_ATTEMPTS {
-                        return Ok(false);
+                        return Ok(ReturnStep::GiveUp);
                     }
                     attempts += 1;
                     logging::warning(
@@ -519,25 +525,14 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
                         .activate_wifi_profile(network_id.to_string())
                         .await?;
                 }
-                Ok(false)
+                Ok(ReturnStep::Continue)
             })
             .await;
 
             match step {
-                Ok(Ok(true)) => return,
-                Ok(Ok(false)) => {
-                    if attempts == RETURN_ATTEMPTS {
-                        // Checked active and not activating on the final iteration -> stop trying.
-                        let still_trying = self
-                            .backend
-                            .is_wifi_profile_active_or_activating(network_id.to_string())
-                            .await
-                            .unwrap_or(false);
-                        if !still_trying {
-                            break;
-                        }
-                    }
-                }
+                Ok(Ok(ReturnStep::Done)) => return,
+                Ok(Ok(ReturnStep::GiveUp)) => break,
+                Ok(Ok(ReturnStep::Continue)) => {}
                 Ok(Err(err)) if err.is_nm_unavailable() || err.is_not_found() => break,
                 Ok(Err(err)) => {
                     logging::warning(
