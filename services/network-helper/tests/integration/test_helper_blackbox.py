@@ -2705,6 +2705,198 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             assert (await helper.stop()).returncode == 0
 
+    async def test_trial_with_ethernet_up_requires_wifi_gateway(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """With Ethernet carrying the default route, a Wi-Fi trial needs a Wi-Fi gateway."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = True
+        with_gw_id = standin.seed_wifi_profile(ssid="eth-up-with-gw", password="example-password")
+        no_gw_id = standin.seed_wifi_profile(ssid="eth-up-no-gw", password="example-password")
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"},
+        )
+        await helper.start()
+        try:
+            # Wi-Fi has IPv4 + gateway while Ethernet is default -> must succeed
+            standin.state.next_activation = ActivationPlan(
+                succeed=True,
+                delay_s=0.05,
+                ipv4_address="192.0.2.55",
+                has_default_route=True,
+                gateway="192.0.2.1",
+            )
+            conn1 = await helper.call_op("connect", {"network_id": with_gw_id})
+            assert conn1["ok"] is True
+            final1 = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert final1["outcome"] == "connected"
+            assert final1["reason"] is None
+
+            # Wi-Fi has IPv4 but no gateway while Ethernet is default -> must roll back
+            standin.state.next_activation = ActivationPlan(
+                succeed=True,
+                delay_s=0.05,
+                ipv4_address="192.0.2.56",
+                has_default_route=False,
+                gateway="",
+            )
+            conn2 = await helper.call_op("connect", {"network_id": no_gw_id})
+            assert conn2["ok"] is True
+            final2 = await _poll_trial_finished(helper, timeout_s=10.0)
+            assert final2["outcome"] == "rolled_back"
+            assert final2["reason"] == "timeout"
+        finally:
+            assert (await helper.stop()).returncode == 0
+
+    async def test_trial_succeeds_when_active_connection_is_default_without_gateway(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """An active connection marked Default=true counts as routed even without a gateway."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        target_id = standin.seed_wifi_profile(ssid="default-no-gw", password="example-password")
+        standin.state.next_activation = ActivationPlan(
+            succeed=True,
+            delay_s=0.05,
+            ipv4_address="192.0.2.55",
+            has_default_route=True,
+            gateway="",
+        )
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+        )
+        await helper.start()
+        try:
+            conn = await helper.call_op("connect", {"network_id": target_id})
+            assert conn["ok"] is True
+            final = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert final["outcome"] == "connected"
+            assert final["reason"] is None
+        finally:
+            assert (await helper.stop()).returncode == 0
+
+    async def test_recovery_without_default_route_waits_and_rolls_back(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """After restart, activated Wi-Fi with IPv4 but no default route must not commit."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        old_id = standin.seed_wifi_profile(
+            ssid="stable-net", password="stable-password-1", active=True
+        )
+        target_id = standin.seed_wifi_profile(
+            ssid="no-route-candidate", password="candidate-password-1"
+        )
+        standin.state.next_activation = ActivationPlan(hang=True)
+
+        helper1 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"},
+        )
+        await helper1.start()
+        started = await helper1.call_op("connect", {"network_id": target_id})
+        assert started["ok"] is True
+        assert (await helper1.stop(sig=signal.SIGKILL)).returncode == -signal.SIGKILL
+
+        # Candidate finishes activation with IPv4, but has no default route and no gateway.
+        standin.complete_activation(
+            target_id,
+            ipv4_address="192.0.2.55",
+            has_default_route=False,
+            gateway="",
+        )
+
+        helper2 = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            state_dir=helper1.state_dir,
+            state_path=helper1.state_path,
+            socket_path=helper1.socket_path,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"},
+        )
+        await helper2.start()
+        try:
+            await asyncio.sleep(0.6)
+            st = await helper2.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["last_trial"]["outcome"] == "running"
+            assert len(standin.state.checkpoints) == 1
+            assert standin.state.checkpoints_destroyed == []
+
+            blocked = await helper2.call_op("add_network", {"ssid": "must-stay-locked"})
+            assert blocked["ok"] is False
+            assert blocked["error"]["code"] == "trial_running"
+
+            standin.trigger_checkpoint_rollback()
+            final = await _poll_trial_finished(helper2, timeout_s=10.0)
+            assert final["outcome"] == "rolled_back"
+            assert final["reason"] == "timeout"
+            assert standin.state.active_wifi_uuid == old_id
+        finally:
+            assert (await helper2.stop()).returncode == 0
+
+    async def test_normal_trial_retries_transient_gateway_and_default_read_errors(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """An unreadable Gateway or Default property is retried rather than treated as missing."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = True
+        net_gw = standin.seed_wifi_profile(ssid="retry-gateway", password="example-password")
+        net_def = standin.seed_wifi_profile(ssid="retry-default", password="example-password")
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+        )
+        await helper.start()
+        try:
+            # 1. Ethernet up -> Wi-Fi is not Default; Gateway read fails once then succeeds.
+            standin.state.next_activation = ActivationPlan(
+                succeed=True, delay_s=0.05, ipv4_address="192.0.2.55", gateway="192.0.2.1"
+            )
+            standin.fail_next_property_read(
+                NM_IP4_CONFIG_IFACE,
+                "Gateway",
+                error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+            )
+            c1 = await helper.call_op("connect", {"network_id": net_gw})
+            assert c1["ok"] is True
+            f1 = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert f1["outcome"] == "connected"
+            assert f1["reason"] is None
+            assert not standin.state.fail_next_property_reads.get((NM_IP4_CONFIG_IFACE, "Gateway"))
+
+            # 2. Ethernet down -> Default read fails once then succeeds.
+            standin.state.ethernet_up = False
+            standin.state.next_activation = ActivationPlan(
+                succeed=True, delay_s=0.05, ipv4_address="192.0.2.56", gateway=""
+            )
+            standin.fail_next_property_read(
+                NM_ACTIVE_CONN_IFACE,
+                "Default",
+                error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+            )
+            c2 = await helper.call_op("connect", {"network_id": net_def})
+            assert c2["ok"] is True
+            f2 = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert f2["outcome"] == "connected"
+            assert f2["reason"] is None
+            assert not standin.state.fail_next_property_reads.get((NM_ACTIVE_CONN_IFACE, "Default"))
+        finally:
+            assert (await helper.stop()).returncode == 0
+
     async def test_kill_during_activate_connection_preserves_trial_lock_on_restart(
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],

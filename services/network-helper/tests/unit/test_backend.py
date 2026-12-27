@@ -116,3 +116,60 @@ class TestTrialStateStoreAndStartupRecovery:
         assert service.last_trial.reason is None
         assert backend.connected_checks >= 2
         assert backend.removed_ids == ["old-id"]
+
+    async def test_in_memory_trial_and_recovery_require_default_route_or_gateway(
+        self, tmp_path: Path
+    ) -> None:
+        """InMemoryNetworkManagerBackend enforces the same default-route rule as D-Bus."""
+        from ipaddress import IPv4Address
+
+        # 1. No Ethernet, no default route, no gateway -> connect rolls back with timeout
+        backend = InMemoryNetworkManagerBackend(
+            ethernet_up=False,
+            wifi_has_default_route=False,
+            wifi_gateway=None,
+        )
+        pid = backend.seed_wifi_profile(ssid="no-route-net")
+        service = NetworkHelperService(backend, state_path=tmp_path / "t1.json")
+        await service.connect(network.ConnectArgs(network_id=pid))
+        await service.wait_for_trial_completion()
+        assert service.last_trial is not None
+        assert service.last_trial.outcome == "rolled_back"
+        assert service.last_trial.reason == "timeout"
+
+        # 2. Ethernet up, Wi-Fi has gateway -> connect succeeds
+        backend_eth_gw = InMemoryNetworkManagerBackend(
+            ethernet_up=True,
+            wifi_has_default_route=False,
+            wifi_gateway=IPv4Address("192.0.2.1"),
+        )
+        pid2 = backend_eth_gw.seed_wifi_profile(ssid="eth-up-gw-net")
+        service2 = NetworkHelperService(backend_eth_gw, state_path=tmp_path / "t2.json")
+        await service2.connect(network.ConnectArgs(network_id=pid2))
+        await service2.wait_for_trial_completion()
+        assert service2.last_trial is not None
+        assert service2.last_trial.outcome == "connected"
+        assert await backend_eth_gw.is_wifi_profile_connected(pid2) is True
+
+        # 3. Ethernet up, Wi-Fi has no gateway -> connect rolls back
+        backend_eth_no_gw = InMemoryNetworkManagerBackend(
+            ethernet_up=True,
+            wifi_has_default_route=False,
+            wifi_gateway=None,
+        )
+        pid3 = backend_eth_no_gw.seed_wifi_profile(ssid="eth-up-no-gw-net")
+        service3 = NetworkHelperService(backend_eth_no_gw, state_path=tmp_path / "t3.json")
+        await service3.connect(network.ConnectArgs(network_id=pid3))
+        await service3.wait_for_trial_completion()
+        assert service3.last_trial is not None
+        assert service3.last_trial.outcome == "rolled_back"
+        assert service3.last_trial.reason == "timeout"
+
+        # 4. No Ethernet, active connection is default without gateway -> connected
+        backend_def = InMemoryNetworkManagerBackend(
+            ethernet_up=False,
+            wifi_has_default_route=True,
+            wifi_gateway=None,
+        )
+        pid4 = backend_def.seed_wifi_profile(ssid="default-no-gw-net", active=True)
+        assert await backend_def.is_wifi_profile_connected(pid4) is True

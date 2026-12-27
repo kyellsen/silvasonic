@@ -242,6 +242,8 @@ class CheckpointRecord:
     previous_active_wifi_uuid: str | None
     previous_wifi_state: int
     existing_profile_uuids: frozenset[str]
+    previous_wifi_has_default_route: bool = True
+    previous_wifi_gateway: str | None = None
     timer_task: asyncio.Task[None] | None = None
 
 
@@ -255,6 +257,7 @@ class ActivationPlan:
     hang: bool = False  # stays in PREPARE so checkpoint timeout triggers rollback
     ipv4_address: str = "192.0.2.55"
     has_default_route: bool = True
+    gateway: str | None = None
 
 
 @dataclass
@@ -275,7 +278,7 @@ class StandinState:
     wifi_state_reason: tuple[int, int] = (NM_DEVICE_STATE_DISCONNECTED, 0)
     wifi_ipv4: str | None = None
     wifi_has_default_route: bool = True
-    wifi_gateway: str = "192.0.2.1"
+    wifi_gateway: str | None = None
     wifi_bitrate_kbps: int = 433_000
     wifi_active_ap: str = "/"
 
@@ -525,12 +528,16 @@ class NetworkManagerStandin:
         profile_uuid: str,
         *,
         ipv4_address: str = "192.0.2.55",
+        has_default_route: bool = True,
+        gateway: str | None = None,
     ) -> None:
         """Complete a hanging Wi-Fi activation immediately (deterministic)."""
         old_state = self.state.wifi_state
         self.state.active_wifi_uuid = profile_uuid
         self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
         self.state.wifi_ipv4 = ipv4_address or None
+        self.state.wifi_has_default_route = has_default_route
+        self.state.wifi_gateway = gateway
         self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
         self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
         if self._wifi_dev_iface is not None:
@@ -906,6 +913,8 @@ class NetworkManagerStandin:
                     previous_active_wifi_uuid=st.active_wifi_uuid,
                     previous_wifi_state=st.wifi_state,
                     existing_profile_uuids=frozenset(p.uuid for p in st.profiles.values()),
+                    previous_wifi_has_default_route=st.wifi_has_default_route,
+                    previous_wifi_gateway=st.wifi_gateway,
                 )
                 st.checkpoints[cp_path] = rec
                 standin._export_checkpoint(rec)
@@ -1194,6 +1203,8 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="Default", sig="b", access=prop_access.READ)
             def default(self) -> Any:
+                if self._kind == "wifi":
+                    standin._maybe_fail_property(NM_ACTIVE_CONN_IFACE, "Default")
                 if self._kind == "eth":
                     return st.ethernet_up
                 if self._kind == "ap":
@@ -1272,7 +1283,12 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="Gateway", sig="s", access=prop_access.READ)
             def gateway(self) -> Any:
-                return st.ethernet_gateway if self._kind == "eth" else st.wifi_gateway
+                if self._kind == "eth":
+                    return st.ethernet_gateway
+                standin._maybe_fail_property(NM_IP4_CONFIG_IFACE, "Gateway")
+                if st.wifi_gateway is not None:
+                    return st.wifi_gateway
+                return "192.0.2.1" if st.wifi_has_default_route else ""
 
         self._nm_iface = NMRootIface()
         self._settings_iface = NMSettingsIface()
@@ -1429,6 +1445,7 @@ class NetworkManagerStandin:
             self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
             self.state.wifi_ipv4 = plan.ipv4_address or None
             self.state.wifi_has_default_route = plan.has_default_route
+            self.state.wifi_gateway = plan.gateway
             self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
             if self._wifi_dev_iface is not None:
@@ -1477,6 +1494,8 @@ class NetworkManagerStandin:
             )
             st.wifi_state = rec.previous_wifi_state
             st.wifi_state_reason = (rec.previous_wifi_state, 0)
+            st.wifi_has_default_route = rec.previous_wifi_has_default_route
+            st.wifi_gateway = rec.previous_wifi_gateway
             if st.active_wifi_uuid is not None and st.wifi_ipv4 is None:
                 st.wifi_ipv4 = "192.0.2.55"
             elif st.active_wifi_uuid is None:
