@@ -4015,3 +4015,27 @@ class TestOperationsAndSafetyThroughProcess:
             and e.get("error")
         ]
         assert matched, f"Expected network_helper.unexpected_error JSON line, got: {entries!r}"
+
+    async def test_scan_preserves_discovery_order_for_equal_signal_strength(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """L2: equal-strength APs stay in GetAllAccessPoints discovery order across scans."""
+        work_dir, daemon, standin = nm_env
+        expected = [f"equal-ap-{i:02d}" for i in range(1, 9)]
+        for ssid in expected:
+            standin.seed_access_point(ssid=ssid.encode("utf-8"), strength=70)
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            for _ in range(3):
+                reply = await helper.call_op("scan")
+                assert reply["ok"] is True
+                got = [item["ssid"] for item in reply["result"]["items"]]
+                assert got == expected, (
+                    f"Equal-strength scan order drifted: {got!r} != {expected!r}"
+                )
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
