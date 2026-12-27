@@ -8,11 +8,6 @@
 >
 > *   **Untested against a live NetworkManager:** The D-Bus backend is verified end-to-end through the process boundary against a NetworkManager 1.52 D-Bus stand-in on a private `dbus-daemon` with real D-Bus `Variant` marshalling (`services/network-helper/tests/integration/test_helper_blackbox.py`), but has not yet run against a live NetworkManager daemon (a test case in a virtual machine follows).
 > *   **Stage 2 native unit cut-over pending:** `DEFAULT_SOCKET` in `packages/core`, the shipped unit, and `compose.yml` (`silvasonic-api` mount and env) all use `/run/silvasonic-network-helper/network-helper.sock`; moving the unit to `Type=notify` and using the dedicated `silvasonic-net` group land in Stage 2.
-> *   **Deviations from [ADR-0048](../../docs/adr/0048-network-setup-wifi.md), to be fixed before the helper is enabled on a station:**
->     *   A trial counts as `connected` with an address alone; §2.4 also asks for a default route. The black-box test for it is marked as expected to fail.
->     *   A password change on the active profile rebuilds it from defaults and loses every setting but SSID, `priority` and `hidden`, for example a fixed address. The replacement is to copy the old settings and change only the UUID and the security section.
->     *   Removing the active Wi-Fi profile without `confirm` is refused only while it carries the default route; without Ethernet it is to be refused whenever Wi-Fi is connected.
->     *   `metered` and `connected_at` in `status` are constants (§2.7).
 
 **TO-BE:** For Stage 2 native supervision ([ADR-0042 §2.10](../../docs/adr/0042-native-units-rust-first.md)), `silvasonic-network-helper.service` moves to `Type=notify` (`User=root`, no `RuntimeDirectory=`) allowing `SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic`. Note on socket path: ADR-0042 §2.4/§2.10 originally placed the helper subdirectory inside `/run/silvasonic/network-helper`, whereas the shipped `tmpfiles.d` entry and unit use the separate top-level root-owned directory `/run/silvasonic-network-helper` (**AS-IS** `0750 root:<station-group>`, **TO-BE** `0750 root:silvasonic-net`; socket `/run/silvasonic-network-helper/network-helper.sock`, `0660`) so station-owned `/run/silvasonic` keeps one owner and the station user cannot rename the helper's parent directory (ADR-0042 text update pending). From v0.13.0 it gains the recovery setup access point (ADR-0048 §2.5), keeping the same Unix socket interface.
 
@@ -35,7 +30,7 @@
 
 | Operation        | Purpose                                                                          |
 | ---------------- | -------------------------------------------------------------------------------- |
-| `status`         | Read current uplink, Wi-Fi radio state, Wi-Fi link, and last trial outcome       |
+| `status`         | Read current uplink (with `Device.Metered` for `metered`; `connected_at` stays `null` because NetworkManager does not offer the time a connection began), Wi-Fi radio state, Wi-Fi link, and last trial outcome |
 | `update_wifi`    | Toggle Wi-Fi radio (`enabled`) or set regulatory `country` (`confirm` guard)     |
 | `scan`           | Trigger and read visible Wi-Fi networks (hidden SSIDs omitted)                   |
 | `list_networks`  | List known Wi-Fi client profiles ordered by priority descending                  |
@@ -47,8 +42,8 @@
 ### Safety Guarantees (ADR-0048 §2.1–2.4)
 
 *   **Wi-Fi client profiles only:** Refuses (`not_found`) any operation targeting Ethernet, VPN, bridge, or setup AP (`mode=ap`) profiles.
-*   **Last-uplink protection:** Refuses (`last_uplink`) switching Wi-Fi off or removing the active Wi-Fi profile when no Ethernet uplink is active, unless `confirm=true` is explicitly provided.
-*   **Checkpoint trials:** `connect` and password updates on an active Wi-Fi profile run under a NetworkManager checkpoint scoped to the Wi-Fi device with a 90 s rollback timeout and `DELETE_NEW_CONNECTIONS`. Active profiles are never edited in place when changing passwords; the old profile is deleted only after the trial succeeds.
+*   **Last-uplink protection:** Refuses (`last_uplink`) switching Wi-Fi off or removing the active or activating Wi-Fi profile whenever Wi-Fi is connected or being connected (also while Wi-Fi has no default route) and no Ethernet link is active, unless `confirm=true` is explicitly provided.
+*   **Checkpoint trials:** `connect` and password updates on an active Wi-Fi profile run under a NetworkManager checkpoint scoped to the Wi-Fi device with a 90 s rollback timeout and `DELETE_NEW_CONNECTIONS`, succeeding only once activated with an IPv4 address and a default route (`ActiveConnection.Default` or non-zero `IP4Config.Gateway`, so trials also succeed with Ethernet plugged in). Active profiles are never edited in place when changing passwords; the replacement copies all other stored settings of the old profile (stripping NetworkManager-managed metadata and `802-1x`), and the old profile is deleted only after the trial succeeds.
 *   **Persistent trial state:** The last trial outcome (`WifiTrial`, containing no secrets) is persisted atomically to disk so `status` survives both connection switches and helper restarts.
 *   **Zero password leakage:** Passwords are held in `pydantic.SecretStr`, never logged, never returned (`has_password: true`), never written to disk by Silvasonic, and never passed to subprocess command lines.
 
