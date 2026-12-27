@@ -348,6 +348,20 @@ export function viewQueryState(
 }
 
 /**
+ * The rows last loaded for this view, whatever state filter they answered. The
+ * filter controls are built from them, so that they do not disappear under the
+ * user while the answer to another state filter is on its way.
+ */
+export function heldItemsOf(
+  queryState: QueryState<StationListSnapshot>,
+  view: StationLifecycleView,
+): FleetStation[] {
+  return queryState.kind === "ok" && queryState.data.view === view
+    ? queryState.data.page.items
+    : [];
+}
+
+/**
  * Decides which empty state the field view should display when zero field
  * stations are shown: `"none_reported"` only when the fleet holds no stations
  * in any other lifecycle either, and `"none_in_field"` whenever bench,

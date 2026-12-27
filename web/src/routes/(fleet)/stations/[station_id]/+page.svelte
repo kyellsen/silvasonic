@@ -211,9 +211,12 @@ async function handleDelivered(updated: FleetSchemas["FleetStation"]): Promise<v
 }
 
 async function handleRetired(updated: FleetSchemas["FleetStation"]): Promise<void> {
+  // The name just typed to confirm: a retired bench station is headed by its
+  // reported name again, which may be the default of many devices.
+  const confirmedName = currentNames?.primary ?? stationNamesOf(updated).primary;
   stationQuery.abort();
   stationQuery.patch(() => updated);
-  retiredNotice = stationNamesOf(updated).primary;
+  retiredNotice = confirmedName;
   deliveredNotice = null;
   loadTokens(updated.id, "load");
   await tick();

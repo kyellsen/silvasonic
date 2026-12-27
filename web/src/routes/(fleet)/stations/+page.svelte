@@ -42,6 +42,7 @@ import {
   byPreparedAge,
   fetchStationPages,
   fieldEmptyKind,
+  heldItemsOf,
   isFieldLifecycle,
   type LifecycleCounts,
   microphoneNameIn,
@@ -273,14 +274,15 @@ function setGroupFilter(value: string): void {
   navigateWith(withGroupFilter(page.url.searchParams, next));
 }
 
+function inView(station: FleetSchemas["FleetStation"]): boolean {
+  return lifecycleView === "reporting"
+    ? isFieldLifecycle(station.lifecycle)
+    : station.lifecycle === lifecycleView;
+}
+
 let activeState = $derived(viewQueryState(stations.state, lifecycleView, stateFilter));
 let rawItems = $derived(activeState.kind === "ok" ? activeState.data.items : []);
-let viewItems = $derived.by(() => {
-  if (lifecycleView === "reporting") {
-    return rawItems.filter((station) => isFieldLifecycle(station.lifecycle));
-  }
-  return rawItems.filter((station) => station.lifecycle === lifecycleView);
-});
+let viewItems = $derived(rawItems.filter(inView));
 let filteredItems = $derived(filterByGroup(viewItems, groupFilter));
 let sortedItems = $derived.by(() => {
   if (lifecycleView === "prepared") return filteredItems.toSorted(byPreparedAge);
@@ -291,10 +293,15 @@ let sortedItems = $derived.by(() => {
 });
 
 let allKnown = $derived(directory.all(rawItems));
+// The controls outlive a read: removing a select while it has the focus would
+// throw a keyboard user back to the top of the page.
 let showStateFilter = $derived(
-  lifecycleView === "reporting" && (stateFilter !== "all" || viewItems.length > 0),
+  lifecycleView === "reporting" &&
+    (stateFilter !== "all" || activeState.kind !== "ok" || viewItems.length > 0),
 );
-let groupOptions = $derived(groupOptionsOf(viewItems, groupFilter));
+let groupOptions = $derived(
+  groupOptionsOf(heldItemsOf(stations.state, lifecycleView).filter(inView), groupFilter),
+);
 
 function countFor(option: StationLifecycleView): number | null {
   if (option === "prepared") return counts.prepared;
