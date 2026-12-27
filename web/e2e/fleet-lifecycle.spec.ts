@@ -715,6 +715,51 @@ test("M1: alert drops the 'not sent out' note after a delivered station starts r
   await expect(alertRow).toContainText("Moor 01 Feld");
 });
 
+test("M2: empty field view does not say 'No station has reported yet' when bench or retired stations exist", async ({
+  page,
+}) => {
+  await mountFleet(page, {
+    stations: [benchReported],
+    alerts: [],
+  });
+  await page.goto("/stations");
+  await expect(page.getByTestId("fleet-lifecycle-count-prepared")).toHaveText("1");
+  await expect(page.getByText("No station in the field")).toBeVisible();
+  await expect(page.getByText("No station has reported yet")).toHaveCount(0);
+
+  // Entirely retired fleet also shows "No station in the field".
+  await page.unrouteAll();
+  await mountFleet(page, {
+    stations: [retiredStation],
+    alerts: [],
+  });
+  await page.reload();
+  await expect(page.getByText("No station in the field")).toBeVisible();
+  await expect(page.getByText("No station has reported yet")).toHaveCount(0);
+});
+
+test("L3: page-cap notice still appears when 20 loaded pages contain zero matching field stations", async ({
+  page,
+}) => {
+  const retiredPages = Array.from({ length: 21 }, (_, idx) => ({
+    ...retiredStation,
+    id: `01a24799-0000-7000-8000-${String(idx + 1).padStart(12, "0")}`,
+    name: `Retired ${idx + 1}`,
+  }));
+  const { stationRequests } = await mountFleet(page, {
+    stations: retiredPages,
+    alerts: [],
+    pageSize: 1,
+  });
+
+  await page.goto("/stations");
+  await expect(page.getByTestId("fleet-station")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-stations-cut")).toBeVisible();
+  await expect(page.getByTestId("fleet-stations-cut")).toContainText("20");
+  const fieldPages = stationRequests.filter((url) => !url.searchParams.has("lifecycle"));
+  expect(fieldPages).toHaveLength(20);
+});
+
 test.describe("German and 320 px phone layout", () => {
   test.use({ locale: "de-DE" });
 

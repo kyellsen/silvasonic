@@ -13,6 +13,7 @@ import {
   droppedReportsCount,
   droppedReportsTone,
   fetchStationPages,
+  fieldEmptyKind,
   formatClockSummary,
   formatSlotSummary,
   isFieldLifecycle,
@@ -21,6 +22,7 @@ import {
   softwareVersionOf,
   stateTone,
   stationNamesOf,
+  stationsCutText,
   zoneOf,
 } from "./stations.ts";
 
@@ -447,5 +449,25 @@ describe("the Console's stations", () => {
       ),
     ).toBeNull();
     expect(countSingleLifecycle({ kind: "unreachable" }, "delivered")).toBeNull();
+  });
+
+  it("distinguishes an empty fleet from an empty field view when stations exist in other lifecycles (M2)", () => {
+    const bench = station("Heide 01", "ok", {}, { id: "b1", lifecycle: "prepared" });
+    const retired = station("Wald Alt", "ok", {}, { id: "r1", lifecycle: "retired" });
+
+    expect(fieldEmptyKind([], { prepared: 0, delivered: 0 })).toBe("none_reported");
+    expect(fieldEmptyKind([], { prepared: null, delivered: null })).toBe("none_reported");
+    expect(fieldEmptyKind([bench], { prepared: 1, delivered: 0 })).toBe("none_in_field");
+    expect(fieldEmptyKind([], { prepared: 1, delivered: 0 })).toBe("none_in_field");
+    expect(fieldEmptyKind([], { prepared: 0, delivered: 2 })).toBe("none_in_field");
+    expect(fieldEmptyKind([retired], { prepared: 0, delivered: 0 })).toBe("none_in_field");
+  });
+
+  it("formats the station page-cap notice both when cards are shown and when zero loaded stations match (L3)", () => {
+    expect(stationsCutText(2, 2, "en")).toBe("The server has more stations than the 2 shown here.");
+    const emptyCut = stationsCutText(0, 2000, "en");
+    expect(emptyCut).toContain("2,000");
+    expect(emptyCut).toContain("more stations");
+    expect(emptyCut).not.toContain("0 shown");
   });
 });
