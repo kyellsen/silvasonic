@@ -155,7 +155,8 @@ class _Station:
 
     def prepare(self, tmp_path: Path) -> None:
         """Put the air, the program under test and its unit into the guest and start it."""
-        self.sh(f"install -d -m 0755 {_GUEST_DIR}")
+        # A file system of its own: nothing may be executed from /run itself.
+        self.sh(f"install -d {_GUEST_DIR} && mount -t tmpfs -o mode=0755 tmpfs {_GUEST_DIR}")
         self.sh(f"cat > {_GUEST_DIR}/client.py", input_text=_CLIENT)
         self.sh(f"cat > {_GUEST_DIR}/air.sh", input_text=_AIR)
         self.sh(f"sh {_GUEST_DIR}/air.sh", input_text=_air_table())
@@ -183,7 +184,10 @@ class _Station:
             f"cat > /run/systemd/system/{_UNIT}.d/90-vm.conf", input_text="\n".join(dropin) + "\n"
         )
         self.sh("touch /etc/silvasonic/network-helper.enabled; systemctl daemon-reload")
-        self.sh(f"systemctl start {_UNIT}")
+        self.sh(
+            f"systemctl start {_UNIT} || {{ journalctl -b -u {_UNIT} --no-pager >&2; "
+            f"findmnt -no OPTIONS /run >&2; exit 1; }}"
+        )
 
     def call(self, op: str, /, **args: Any) -> dict[str, Any]:
         """Send one request as the station user and return the whole answer."""
