@@ -17,7 +17,10 @@ fn version_flag_prints_release_id_without_reading_env_socket_or_bus() {
             .env("SILVASONIC_DEVELOPMENT_MODE", "false")
             .env("SILVASONIC_NETWORK_HELPER_SOCKET", &missing_dir_socket)
             .env("SILVASONIC_NETWORK_HELPER_SOCKET_MODE", "not-an-octal-mode")
-            .env("SILVASONIC_NETWORK_HELPER_SOCKET_GROUP", "nonexistent_group_xyz")
+            .env(
+                "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP",
+                "nonexistent_group_xyz",
+            )
             .env(
                 "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS",
                 "nonexistent_user_xyz",
@@ -48,7 +51,10 @@ fn version_flag_prints_release_id_without_reading_env_socket_or_bus() {
             .filter(|val| !val.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| format!("{}-dev", env!("CARGO_PKG_VERSION")));
-        assert_eq!(stdout, format!("silvasonic-network-helper {expected_version}\n"));
+        assert_eq!(
+            stdout,
+            format!("silvasonic-network-helper {expected_version}\n")
+        );
         assert!(!socket_path.exists());
         assert!(!state_path.exists());
         assert!(!missing_dir_socket.exists());

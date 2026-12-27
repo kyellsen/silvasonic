@@ -28,8 +28,18 @@ use silvasonic_network_helper::logging;
 use silvasonic_network_helper::server::{bind_and_start_server, serve_until_signal, PeerPolicy};
 use silvasonic_network_helper::service::NetworkHelperService;
 use silvasonic_network_helper::state::FileCountryStore;
+use silvasonic_network_helper::version::format_version_line;
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os();
+    let _program = args.next();
+    if let Some(first) = args.next() {
+        if (first == "--version" || first == "-V") && args.next().is_none() {
+            println!("{}", format_version_line());
+            return ExitCode::SUCCESS;
+        }
+    }
+
     logging::init(logging::development_mode_from_env());
 
     // Route any unexpected panic to structured JSON on stdout (no raw text or secrets on stderr).
