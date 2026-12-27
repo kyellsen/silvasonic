@@ -1069,3 +1069,88 @@ test.describe("German and 320 px phone layout", () => {
     }
   });
 });
+
+test("the filters stay in the page and keep keyboard focus while another state loads", async ({
+  page,
+}) => {
+  const grouped = [
+    { ...healthy, group: "moor" },
+    { ...silent, group: "heide" },
+  ];
+  await playBack(page, { ...fleet, "/alerts": { items: [], next_cursor: null } });
+  let release: (() => void) | null = null;
+  let hold = false;
+  await page.route(
+    (url) => url.pathname === "/api/v1/stations",
+    async (route) => {
+      const url = new URL(route.request().url());
+      const states = listParam(url, "state");
+      const items =
+        listParam(url, "lifecycle").length > 0
+          ? []
+          : grouped.filter((item) => states.length === 0 || states.includes(item.state));
+      if (hold && listParam(url, "lifecycle").length === 0) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items, next_cursor: null }),
+      });
+    },
+  );
+  const state = page.getByTestId("filter-station-state");
+  const group = page.getByTestId("filter-station-group");
+
+  // All states -> out of contact: both filters stay while the answer is on its way.
+  await page.goto("/stations");
+  await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+  await expect(group).toBeVisible();
+  await state.focus();
+  hold = true;
+  await state.selectOption("silent");
+  await expect.poll(() => release !== null).toBe(true);
+  await expect(page.getByTestId("fleet-station")).toHaveCount(0);
+  await expect(group).toBeVisible();
+  await expect(state).toBeFocused();
+  hold = false;
+  (release as (() => void) | null)?.();
+  release = null;
+  await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+  await expect(state).toBeFocused();
+
+  // Back to all states: the select is neither removed nor replaced.
+  hold = true;
+  await state.selectOption("all");
+  await expect.poll(() => release !== null).toBe(true);
+  await expect(page.getByTestId("fleet-station")).toHaveCount(0);
+  await expect(state).toBeFocused();
+  hold = false;
+  (release as (() => void) | null)?.();
+  await expect(page.getByTestId("fleet-station")).toHaveCount(2);
+  await expect(state).toBeFocused();
+});
+
+test("retiring a bench station confirms the name that was typed", async ({ page }) => {
+  await mountFleet(page, { stations: [benchReported] });
+  await page.route(
+    (url) => url.pathname === `/api/v1/stations/${benchReported.id}`,
+    async (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ...benchReported, lifecycle: "retired" }),
+      });
+    },
+  );
+  await page.goto(`/stations/${benchReported.id}`);
+  await page.getByTestId("fleet-retire-open").click();
+  await page.getByTestId("fleet-retire-confirm-input").fill(benchReported.registered_name);
+  await page.getByTestId("fleet-retire-confirm").click();
+  await expect(page.getByTestId("fleet-retired-notice")).toContainText(
+    benchReported.registered_name,
+  );
+});

@@ -19,6 +19,7 @@ import {
   formatBenchFacts,
   formatClockSummary,
   formatSlotSummary,
+  heldItemsOf,
   isBenchIdle,
   isFieldLifecycle,
   isHistoricalDetail,
@@ -555,6 +556,18 @@ describe("the Console's stations", () => {
     expect(viewQueryState({ kind: "unreachable" }, "reporting", "all")).toEqual({
       kind: "unreachable",
     });
+  });
+
+  it("keeps the last rows of the same view for the filters while a state filter loads", () => {
+    const quiet = station("Teich", "silent");
+    const held: QueryState<StationListSnapshot> = {
+      kind: "ok",
+      data: { view: "reporting", state: "silent", page: { items: [quiet], next_cursor: null } },
+    };
+    expect(heldItemsOf(held, "reporting")).toEqual([quiet]);
+    // Rows of another lifecycle view never feed this view's filters.
+    expect(heldItemsOf(held, "prepared")).toEqual([]);
+    expect(heldItemsOf({ kind: "loading" }, "reporting")).toEqual([]);
   });
 
   it("clears old counts to null when a read times out or fails, and ignores superseded runs (L1-r2)", () => {
