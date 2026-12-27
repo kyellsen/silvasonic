@@ -262,13 +262,25 @@ where
     })
 }
 
+/// Bound Unix socket paired with `SIGTERM`/`SIGINT` receivers installed BEFORE bind.
+pub struct BoundServer {
+    listener: UnixListener,
+    sigterm: Option<tokio::signal::unix::Signal>,
+    sigint: Option<tokio::signal::unix::Signal>,
+}
+
 /// Bind and configure the Unix listener under a scoped `umask`, applying `lchown` before returning.
 pub async fn bind_and_start_server<B: NetworkManagerBackend + 'static>(
     socket_path: &Path,
     socket_mode: u32,
     socket_group: Option<&str>,
     service: &Arc<NetworkHelperService<B>>,
-) -> Result<UnixListener, SocketSetupError> {
+) -> Result<BoundServer, SocketSetupError> {
+    // Install SIGTERM/SIGINT handlers BEFORE binding the socket so a signal arriving right
+    // after bind triggers clean shutdown and unlinks the socket instead of default termination.
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+
     validate_socket_parent(socket_path)?;
 
     let gid = match socket_group {
@@ -319,7 +331,11 @@ pub async fn bind_and_start_server<B: NetworkManagerBackend + 'static>(
         ],
     );
 
-    Ok(listener)
+    Ok(BoundServer {
+        listener,
+        sigterm,
+        sigint,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -483,14 +499,16 @@ async fn handle_connection<B: NetworkManagerBackend + 'static>(
 
 /// Run the accept loop until `SIGTERM` or `SIGINT`, sending `READY=1` and `STOPPING=1`.
 pub async fn serve_until_signal<B: NetworkManagerBackend + 'static>(
-    listener: UnixListener,
+    bound: BoundServer,
     socket_path: PathBuf,
     peer_policy: Arc<PeerPolicy>,
     service: Arc<NetworkHelperService<B>>,
 ) {
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    let BoundServer {
+        listener,
+        mut sigterm,
+        mut sigint,
+    } = bound;
 
     if !sd_notify::ready() && sd_notify::is_notify_socket_configured() {
         logging::warning("network_helper.sd_notify_ready_failed", &[]);
