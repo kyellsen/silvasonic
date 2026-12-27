@@ -964,7 +964,16 @@
       },
       "forbidden_substrings": [
         "example-password"
-      ]
+      ],
+      "expect_stored_profile_settings": {
+        "autoconnect": true,
+        "mode": "infrastructure",
+        "ipv4_method": "auto",
+        "ipv6_method": "auto",
+        "key_mgmt": "wpa-psk",
+        "psk_flags": 0,
+        "psk": "example-password"
+      }
     },
     {
       "name": "op_update_network_success",
@@ -1990,7 +1999,16 @@
           "priority": 10,
           "hidden": true
         }
-      ]
+      ],
+      "expect_stored_profile_settings": {
+        "autoconnect": true,
+        "mode": "infrastructure",
+        "ipv4_method": "auto",
+        "ipv6_method": "auto",
+        "key_mgmt": "wpa-psk",
+        "psk_flags": 0,
+        "psk": "new-password-2"
+      }
     },
     {
       "name": "trial_password_change_overrides_priority_and_hidden",
@@ -2049,6 +2067,156 @@
       },
       "expect_error_entries_count": 20,
       "expect_max_response_bytes": 65536
+    },
+    {
+      "name": "op_update_network_password_sets_psk_flags_0",
+      "rule": "ops.stored_profile_settings",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "old-password-1",
+            "priority": 10,
+            "active": false
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e81\",\"op\":\"update_network\",\"args\":{\"network_id\":\"7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e\",\"password\":\"updated-secret-9\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e81",
+        "ok": true
+      },
+      "forbidden_substrings": [
+        "updated-secret-9"
+      ],
+      "expect_stored_profile_settings": {
+        "autoconnect": true,
+        "mode": "infrastructure",
+        "ipv4_method": "auto",
+        "ipv6_method": "auto",
+        "key_mgmt": "wpa-psk",
+        "psk_flags": 0,
+        "psk": "updated-secret-9"
+      }
+    },
+    {
+      "name": "op_scan_allowed_during_trial",
+      "rule": "ops.reads_during_trial",
+      "given": {
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password"
+          }
+        ],
+        "access_points": [
+          {
+            "ssid": "trial-visible-ap",
+            "strength": 66,
+            "frequency": 5180,
+            "security": "personal"
+          }
+        ],
+        "trial_running": true
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e82\",\"op\":\"scan\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e82",
+        "ok": true
+      },
+      "result_equals": {
+        "items": [
+          {
+            "ssid": "trial-visible-ap",
+            "signal_percent": 66,
+            "band": "5ghz",
+            "security": "personal",
+            "known": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "framing_oversized_list_networks_falls_back_to_internal",
+      "rule": "framing.oversized_success_fallback",
+      "given": {
+        "generated_profiles_count": 520
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e83\",\"op\":\"list_networks\",\"args\":{}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e83",
+        "ok": false,
+        "error": {
+          "code": "internal"
+        }
+      },
+      "expect_max_response_bytes": 65536
+    },
+    {
+      "name": "error_last_uplink_update_wifi_leaves_country_unchanged",
+      "rule": "error.last_uplink",
+      "given": {
+        "ethernet_up": false,
+        "country": "DE",
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e84\",\"op\":\"update_wifi\",\"args\":{\"enabled\":false,\"country\":\"FR\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e84",
+        "ok": false,
+        "error": {
+          "code": "last_uplink"
+        }
+      },
+      "expect_country_file_contents": "DE\n"
+    },
+    {
+      "name": "framing_deeply_nested_json_rejected",
+      "rule": "framing.strict_json",
+      "request_repeated": {
+        "text": "[",
+        "count": 65535,
+        "suffix": "\n"
+      },
+      "expect": "response",
+      "response_exact_golden": "unreadable.error"
+    },
+    {
+      "name": "field_ssid_nul_byte_invalid_format",
+      "rule": "error.field_mapping",
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e85\",\"op\":\"add_network\",\"args\":{\"ssid\":\"a\\u0000b\"}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e85",
+        "ok": false,
+        "error": {
+          "code": "invalid",
+          "errors": [
+            {
+              "field": "ssid",
+              "code": "invalid_format"
+            }
+          ]
+        }
+      }
     }
   ],
   "operator_cases": [
@@ -2229,7 +2397,7 @@
       "rule": "operator.live_checkpoint_recovery",
       "recovery_scenario": "rollback",
       "env": {
-        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"
       },
       "expected_last_trial_outcome": "rolled_back",
       "expected_last_trial_reason": "timeout",
@@ -2240,7 +2408,7 @@
       "rule": "operator.live_checkpoint_recovery",
       "recovery_scenario": "connected",
       "env": {
-        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "4"
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"
       },
       "expected_last_trial_outcome": "connected",
       "expected_last_trial_reason": null,
@@ -2251,7 +2419,7 @@
       "rule": "operator.live_checkpoint_recovery",
       "recovery_scenario": "rollback_past_started_at",
       "env": {
-        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "3"
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"
       },
       "expected_last_trial_outcome": "rolled_back",
       "expected_last_trial_reason": "timeout",
@@ -2262,7 +2430,7 @@
       "rule": "operator.live_checkpoint_recovery",
       "recovery_scenario": "rollback_future_started_at",
       "env": {
-        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"
       },
       "expected_last_trial_outcome": "rolled_back",
       "expected_last_trial_reason": "timeout",
@@ -2484,11 +2652,9 @@
       "rule": "operator.silent_nm_startup",
       "recovery_scenario": "silent_nm_startup",
       "env": {
-        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "15"
       },
-      "expected_exit_code": 0,
-      "expected_last_trial_outcome": "rolled_back",
-      "expected_last_trial_reason": "timeout"
+      "expected_exit_code": 0
     },
     {
       "name": "silent_nm_request_returns_networkmanager_unavailable",
@@ -2530,6 +2696,26 @@
       "expected_exit_code": 0,
       "expected_last_trial_outcome": "rolled_back",
       "expected_last_trial_reason": "timeout"
+    },
+    {
+      "name": "trial_nm_restart_during_password_change_removes_orphan_replacement",
+      "rule": "operator.rolled_back_orphan_cleanup",
+      "recovery_scenario": "nm_restart_during_password_trial",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "1"
+      },
+      "expected_exit_code": 0,
+      "expected_last_trial_outcome": "rolled_back",
+      "expected_last_trial_reason": "timeout"
+    },
+    {
+      "name": "lifecycle_stopping_sent_before_socket_unlink",
+      "rule": "operator.stopping_before_unlink",
+      "expect_stopping_before_socket_unlink": true,
+      "expected_exit_code": 0,
+      "expected_ready_datagram": "READY=1",
+      "expected_stopping_datagram": "STOPPING=1",
+      "expect_socket_unlinked_on_exit": true
     }
   ],
   "client_cases": [

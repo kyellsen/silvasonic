@@ -500,6 +500,65 @@ class NetworkManagerStandin:
         assert self._bus is not None
         self._bus.add_message_handler(lambda _msg: True)
 
+    def trigger_checkpoint_rollback(self, cp_path: str | None = None) -> None:
+        """Fire checkpoint rollback immediately (deterministic alternative to wall-clock timers)."""
+        targets = [cp_path] if cp_path is not None else list(self.state.checkpoints.keys())
+        assert targets, "No active checkpoint to roll back"
+        for path in targets:
+            rec = self.state.checkpoints.pop(path, None)
+            if rec is None:
+                continue
+            if rec.timer_task is not None and not rec.timer_task.done():
+                rec.timer_task.cancel()
+            self._unexport_checkpoint(path)
+            self._apply_rollback(rec, auto=True)
+
+    def complete_activation(
+        self,
+        profile_uuid: str,
+        *,
+        ipv4_address: str = "192.0.2.55",
+    ) -> None:
+        """Complete a hanging Wi-Fi activation immediately (deterministic)."""
+        old_state = self.state.wifi_state
+        self.state.active_wifi_uuid = profile_uuid
+        self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+        self.state.wifi_ipv4 = ipv4_address or None
+        self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
+        self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
+        if self._wifi_dev_iface is not None:
+            self._wifi_dev_iface.state_changed(NM_DEVICE_STATE_ACTIVATED, old_state, 0)
+
+    def simulate_nm_restart_losing_checkpoints(
+        self,
+        *,
+        reconnect_uuid: str | None = None,
+        ipv4_address: str = "192.0.2.55",
+    ) -> None:
+        """Simulate NetworkManager restarting: in-memory checkpoints vanish, profiles stay."""
+        for cp_path, rec in list(self.state.checkpoints.items()):
+            if rec.timer_task is not None and not rec.timer_task.done():
+                rec.timer_task.cancel()
+            self._unexport_checkpoint(cp_path)
+        self.state.checkpoints.clear()
+        old_state = self.state.wifi_state
+        if reconnect_uuid is not None:
+            self.state.active_wifi_uuid = reconnect_uuid
+            self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+            self.state.wifi_ipv4 = ipv4_address
+            self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
+            self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
+            if self._wifi_dev_iface is not None:
+                self._wifi_dev_iface.state_changed(NM_DEVICE_STATE_ACTIVATED, old_state, 0)
+        else:
+            self.state.active_wifi_uuid = None
+            self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_UNKNOWN
+            self.state.wifi_ipv4 = None
+            self.state.wifi_state = NM_DEVICE_STATE_DISCONNECTED
+            self.state.wifi_state_reason = (NM_DEVICE_STATE_DISCONNECTED, 0)
+            if self._wifi_dev_iface is not None:
+                self._wifi_dev_iface.state_changed(NM_DEVICE_STATE_DISCONNECTED, old_state, 0)
+
     def seed_wifi_checkpoint(
         self,
         *,

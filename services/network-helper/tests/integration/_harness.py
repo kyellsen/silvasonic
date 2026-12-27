@@ -144,6 +144,10 @@ def build_case_request_bytes(case: dict[str, Any]) -> bytes:
         for idx in range(int(spec["count"])):
             payload[f"k{idx}"] = 1
         return json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
+    if "request_repeated" in case:
+        spec = case["request_repeated"]
+        text = str(spec["text"]) * int(spec["count"]) + str(spec.get("suffix", ""))
+        return text.encode("utf-8")
     raise AssertionError(f"Case {case['name']!r} has no request bytes specification")
 
 
@@ -280,6 +284,49 @@ class HelperProcess:
             self._proc.kill()
         self._proc.wait(timeout=5.0)
         return self._close_logs_and_read()
+
+    async def stop_observing_stopping_before_unlink(
+        self,
+        *,
+        sig: signal.Signals = signal.SIGTERM,
+        timeout_s: float = 10.0,
+    ) -> tuple[HelperResult, bool]:
+        """Send ``sig``, observe ``STOPPING=1``, and report if the socket still existed then."""
+        assert self._proc is not None
+        nsock = self._notify_sock
+        assert nsock is not None
+        loop = asyncio.get_running_loop()
+
+        async def _watch() -> bool:
+            while True:
+                msg = await asyncio.wait_for(
+                    loop.sock_recv(nsock, 1024),
+                    timeout=timeout_s,
+                )
+                self.datagrams.append(msg)
+                if msg == b"STOPPING=1":
+                    return self.socket_path.exists()
+
+        # Wait a tick so the watcher is armed before sending the signal
+        watcher = asyncio.create_task(_watch())
+        await asyncio.sleep(0)
+        if self._proc.poll() is None:
+            self._proc.send_signal(sig)
+        socket_existed_on_stopping = await watcher
+        rc = await asyncio.to_thread(self._proc.wait, timeout_s)
+        stdout, stderr = self._close_logs_and_read()
+        self._drain_notify()
+        self.cleanup_notify()
+        self._proc = None
+        return (
+            HelperResult(
+                returncode=rc,
+                stdout=stdout,
+                stderr=stderr,
+                datagrams=list(self.datagrams),
+            ),
+            socket_existed_on_stopping,
+        )
 
     async def stop(self, *, sig: signal.Signals = signal.SIGTERM) -> HelperResult:
         """Send ``sig`` to the helper, wait for exit, and return captured output."""

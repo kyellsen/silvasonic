@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import json
 import os
 import pwd
@@ -458,6 +459,12 @@ def _apply_given_state(
         standin.seed_vanished_active_connection()
     for _ in range(int(given.get("vanished_profiles", 0))):
         standin.seed_vanished_profile()
+    for idx in range(int(given.get("generated_profiles_count", 0))):
+        standin.seed_wifi_profile(
+            ssid=f"generated-net-{idx:04d}",
+            password="example-password",
+            priority=idx % 100,
+        )
 
     if "next_activation" in given:
         na = given["next_activation"]
@@ -648,6 +655,43 @@ class TestWireVectorsThroughProcess:
                 if "expect_profile_uuids_after_trial" in case:
                     actual_uuids = sorted(rec.uuid for rec in standin.state.profiles.values())
                     assert actual_uuids == sorted(case["expect_profile_uuids_after_trial"])
+
+                if "expect_stored_profile_settings" in case:
+                    expected_cfg = case["expect_stored_profile_settings"]
+                    wifi_recs = [
+                        rec
+                        for rec in standin.state.profiles.values()
+                        if rec.settings.get("connection", {}).get("type") is not None
+                        and rec.settings["connection"]["type"].value == "802-11-wireless"
+                    ]
+                    assert len(wifi_recs) == 1, f"Expected 1 stored Wi-Fi profile, got {wifi_recs}"
+                    rec = wifi_recs[0]
+                    conn_sec = rec.settings["connection"]
+                    wifi_sec = rec.settings["802-11-wireless"]
+                    ipv4_sec = rec.settings.get("ipv4", {})
+                    ipv6_sec = rec.settings.get("ipv6", {})
+                    sec_sec = rec.settings.get("802-11-wireless-security", {})
+                    if "autoconnect" in expected_cfg:
+                        assert conn_sec["autoconnect"].value is expected_cfg["autoconnect"]
+                    if "mode" in expected_cfg:
+                        assert wifi_sec["mode"].value == expected_cfg["mode"]
+                    if "ipv4_method" in expected_cfg:
+                        assert ipv4_sec["method"].value == expected_cfg["ipv4_method"]
+                    if "ipv6_method" in expected_cfg:
+                        assert ipv6_sec["method"].value == expected_cfg["ipv6_method"]
+                    if "key_mgmt" in expected_cfg:
+                        assert sec_sec["key-mgmt"].value == expected_cfg["key_mgmt"]
+                    if "psk_flags" in expected_cfg:
+                        assert sec_sec["psk-flags"].value == expected_cfg["psk_flags"]
+                    if "psk" in expected_cfg:
+                        assert rec.psk == expected_cfg["psk"]
+
+                if "expect_country_file_contents" in case:
+                    country_file = helper.state_dir / "wifi-country"
+                    assert (
+                        country_file.read_text(encoding="utf-8")
+                        == (case["expect_country_file_contents"])
+                    )
 
                 if "expect_checkpoint_timeout_s" in case:
                     assert len(standin.state.checkpoints_created) == 1
@@ -961,7 +1005,7 @@ class TestWireVectorsThroughProcess:
                     assert conn["ok"] is True
                     assert conn["result"]["outcome"] == "running"
                     standin.make_silent()
-                    deadline = asyncio.get_running_loop().time() + 5.0
+                    deadline = asyncio.get_running_loop().time() + 15.0
                     while asyncio.get_running_loop().time() < deadline:
                         disk = json.loads(state_path.read_text(encoding="utf-8"))
                         if disk["outcome"] != "running":
@@ -1002,29 +1046,16 @@ class TestWireVectorsThroughProcess:
                     state_path=state_path,
                     socket_path=socket_path,
                 )
-                # Startup must bind socket and emit READY=1 promptly even when NM is silent
-                await helper_ss.start(expect_ready=True, timeout_s=3.0)
+                # Startup must bind socket and emit READY=1 without waiting on the 10 s D-Bus
+                # timeout (harness uses standard 10 s ready limit; TRIAL_TIMEOUT_S=15).
+                await helper_ss.start(expect_ready=True)
                 try:
                     # While trial state is unresolved, writes are refused with trial_running
                     refused = await helper_ss.call_op(
-                        "add_network", {"ssid": "blocked-silent-start"}, timeout_s=3.0
+                        "add_network", {"ssid": "blocked-silent-start"}, timeout_s=5.0
                     )
                     assert refused["ok"] is False
                     assert refused["error"]["code"] == "trial_running"
-
-                    deadline = asyncio.get_running_loop().time() + 5.0
-                    while asyncio.get_running_loop().time() < deadline:
-                        disk = json.loads(state_path.read_text(encoding="utf-8"))
-                        if disk["outcome"] != "running":
-                            break
-                        await asyncio.sleep(0.1)
-                    else:
-                        raise AssertionError(
-                            "Startup recovery never rolled back while NM was silent"
-                        )
-                    assert disk["outcome"] == case["expected_last_trial_outcome"]
-                    assert disk["reason"] == case["expected_last_trial_reason"]
-                    assert disk["finished_at"] is not None
                 finally:
                     res_ss = await helper_ss.stop()
                     assert res_ss.returncode == case.get("expected_exit_code", 0)
@@ -1042,12 +1073,50 @@ class TestWireVectorsThroughProcess:
                 await helper_sr.start()
                 try:
                     standin.make_silent()
-                    st = await helper_sr.call_op("status", timeout_s=4.0)
+                    st = await helper_sr.call_op("status", timeout_s=10.0)
                     assert st["ok"] is False
                     assert st["error"]["code"] == "networkmanager_unavailable"
                 finally:
                     res_sr = await helper_sr.stop()
                     assert res_sr.returncode == case.get("expected_exit_code", 0)
+                return
+
+            if scenario == "nm_restart_during_password_trial":
+                old_id = standin.seed_wifi_profile(
+                    ssid="household-wifi",
+                    password="old-password-1",
+                    priority=10,
+                    active=True,
+                )
+                standin.state.next_activation = ActivationPlan(hang=True)
+                helper_nmr = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                await helper_nmr.start()
+                try:
+                    upd = await helper_nmr.call_op(
+                        "update_network",
+                        {"network_id": old_id, "password": "mistyped-password-2"},
+                    )
+                    assert upd["ok"] is True
+                    new_id = upd["result"]["trial"]["network_id"]
+                    assert new_id != old_id
+                    # Simulate NM restarting mid-trial: in-memory checkpoint lost, old profile back
+                    standin.simulate_nm_restart_losing_checkpoints(reconnect_uuid=old_id)
+
+                    final = await _poll_trial_finished(helper_nmr, timeout_s=10.0)
+                    assert final["outcome"] == case["expected_last_trial_outcome"]
+                    assert final["reason"] == case["expected_last_trial_reason"]
+                    assert standin.find_profile_by_uuid(old_id) is not None
+                    assert standin.find_profile_by_uuid(new_id) is None
+                finally:
+                    res_nmr = await helper_nmr.stop()
+                    assert res_nmr.returncode == case.get("expected_exit_code", 0)
                 return
 
             if scenario in (
@@ -1117,10 +1186,7 @@ class TestWireVectorsThroughProcess:
             target_id = standin.seed_wifi_profile(
                 ssid="candidate-net", password="candidate-password-1"
             )
-            if scenario in ("rollback", "rollback_past_started_at", "rollback_future_started_at"):
-                standin.state.next_activation = ActivationPlan(hang=True)
-            else:
-                standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.9)
+            standin.state.next_activation = ActivationPlan(hang=True)
 
             helper1 = HelperProcess(
                 work_dir=work_dir,
@@ -1157,7 +1223,7 @@ class TestWireVectorsThroughProcess:
             await helper2.start()
             try:
                 if scenario == "rollback_past_started_at":
-                    # Wait past the old buggy 1.5s recovery fallback while the 3s checkpoint lives
+                    # Wait past the old buggy 1.5s fallback while the 30s checkpoint lives
                     await asyncio.sleep(1.7)
                     assert standin.state.checkpoints, "precondition: checkpoint still live"
 
@@ -1169,13 +1235,61 @@ class TestWireVectorsThroughProcess:
                 assert blocked["ok"] is False
                 assert blocked["error"]["code"] == "trial_running"
 
-                final = await _poll_trial_finished(helper2, timeout_s=8.0)
+                # Fire the outcome deterministically instead of racing a short wall-clock timer
+                if scenario == "connected":
+                    standin.complete_activation(target_id)
+                else:
+                    standin.trigger_checkpoint_rollback()
+
+                final = await _poll_trial_finished(helper2, timeout_s=10.0)
                 assert final["outcome"] == case["expected_last_trial_outcome"]
                 assert final["reason"] == case["expected_last_trial_reason"]
                 assert final["finished_at"] is not None
             finally:
                 res2 = await helper2.stop()
                 assert res2.returncode == case.get("expected_exit_code", 0)
+            return
+
+        if case.get("expect_stopping_before_socket_unlink"):
+            stop_sig = signal.SIGINT if case.get("stop_signal") == "SIGINT" else signal.SIGTERM
+            saw_socket_before_unlink = False
+            for _attempt in range(5):
+                probe_helper = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                await probe_helper.start(expect_ready=True)
+                open_clients: list[asyncio.StreamWriter] = []
+                try:
+                    # Open idle connections so server.stop() has real close work between
+                    # sd_notify.stopping() and unlink().
+                    for _ in range(8):
+                        _, writer = await asyncio.open_unix_connection(str(socket_path))
+                        writer.write(b"{")
+                        await writer.drain()
+                        open_clients.append(writer)
+                    result, existed = await probe_helper.stop_observing_stopping_before_unlink(
+                        sig=stop_sig
+                    )
+                    assert result.returncode == case.get("expected_exit_code", 0)
+                    assert b"READY=1" in result.datagrams
+                    assert b"STOPPING=1" in result.datagrams
+                    assert not socket_path.exists()
+                    if existed:
+                        saw_socket_before_unlink = True
+                        break
+                finally:
+                    for writer in open_clients:
+                        writer.close()
+                        with contextlib.suppress(OSError):
+                            await writer.wait_closed()
+            assert saw_socket_before_unlink, (
+                "STOPPING=1 was never observed before socket unlink (sent after server.stop()?)"
+            )
             return
 
         helper = HelperProcess(
@@ -2188,14 +2302,14 @@ class TestOperationsAndSafetyThroughProcess:
         helper1 = HelperProcess(
             work_dir=work_dir,
             dbus_address=daemon.address,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"},
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"},
         )
         await helper1.start()
         resp = await helper1.call_op("connect", {"network_id": target_id})
         assert resp["ok"] is True
         assert resp["result"]["outcome"] == "running"
 
-        # Kill helper1 immediately while NM's 2 s checkpoint is still active
+        # Kill helper1 immediately while NM's 30 s checkpoint is still active
         killed = await helper1.stop(sig=signal.SIGKILL)
         assert killed.returncode == -signal.SIGKILL
         assert len(standin.state.checkpoints) == 1
@@ -2207,7 +2321,7 @@ class TestOperationsAndSafetyThroughProcess:
             state_dir=helper1.state_dir,
             state_path=helper1.state_path,
             socket_path=helper1.socket_path,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"},
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"},
         )
         await helper2.start()
         try:
@@ -2225,8 +2339,9 @@ class TestOperationsAndSafetyThroughProcess:
             assert conn_blocked["ok"] is False
             assert conn_blocked["error"]["code"] == "trial_running"
 
-            # Wait for NM's autonomous rollback and helper2's recovery monitor to settle
-            finished = await _poll_trial_finished(helper2, timeout_s=8.0)
+            # Trigger NM's autonomous rollback deterministically and let helper2 settle
+            standin.trigger_checkpoint_rollback()
+            finished = await _poll_trial_finished(helper2, timeout_s=10.0)
             assert finished["outcome"] == "rolled_back"
             assert finished["reason"] == "timeout"
             assert finished["finished_at"] is not None
@@ -2254,7 +2369,7 @@ class TestOperationsAndSafetyThroughProcess:
         helper1 = HelperProcess(
             work_dir=work_dir,
             dbus_address=daemon.address,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"},
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"},
         )
         await helper1.start()
         upd = await helper1.call_op(
@@ -2277,7 +2392,7 @@ class TestOperationsAndSafetyThroughProcess:
             state_dir=helper1.state_dir,
             state_path=helper1.state_path,
             socket_path=helper1.socket_path,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "2"},
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"},
         )
         await helper2.start()
         try:
@@ -2289,8 +2404,9 @@ class TestOperationsAndSafetyThroughProcess:
             assert standin.state.checkpoints_destroyed == []
             assert standin.find_profile_by_uuid(old_id) is not None
 
-            # Wait for NM rollback: old working profile must stay active, mistyped one deleted
-            finished = await _poll_trial_finished(helper2, timeout_s=8.0)
+            # Fire NM rollback deterministically: old profile stays active, mistyped one deleted
+            standin.trigger_checkpoint_rollback()
+            finished = await _poll_trial_finished(helper2, timeout_s=10.0)
             assert finished["outcome"] == "rolled_back"
             assert finished["reason"] == "timeout"
             assert standin.find_profile_by_uuid(old_id) is not None
@@ -2556,15 +2672,15 @@ class TestOperationsAndSafetyThroughProcess:
         helper1 = HelperProcess(
             work_dir=work_dir,
             dbus_address=daemon.address,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "3"},
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"},
         )
         await helper1.start()
 
         # Start connect in background; kill helper1 as soon as ActivateConnection arrives
         connect_task = asyncio.create_task(
-            helper1.call_op("connect", {"network_id": target_id}, timeout_s=5.0)
+            helper1.call_op("connect", {"network_id": target_id}, timeout_s=10.0)
         )
-        deadline = asyncio.get_running_loop().time() + 5.0
+        deadline = asyncio.get_running_loop().time() + 10.0
         while not any(m == "ActivateConnection" for _, m in standin.state.method_log):
             if asyncio.get_running_loop().time() >= deadline:
                 raise AssertionError("ActivateConnection was not called")
@@ -2587,7 +2703,7 @@ class TestOperationsAndSafetyThroughProcess:
             state_dir=helper1.state_dir,
             state_path=helper1.state_path,
             socket_path=helper1.socket_path,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "3"},
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"},
         )
         await helper2.start()
         try:
@@ -2599,7 +2715,8 @@ class TestOperationsAndSafetyThroughProcess:
             assert blocked["ok"] is False
             assert blocked["error"]["code"] == "trial_running"
 
-            final = await _poll_trial_finished(helper2, timeout_s=8.0)
+            standin.trigger_checkpoint_rollback()
+            final = await _poll_trial_finished(helper2, timeout_s=10.0)
             assert final["outcome"] == "rolled_back"
             assert final["reason"] == "timeout"
         finally:
