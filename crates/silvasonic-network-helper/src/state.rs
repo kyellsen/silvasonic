@@ -244,10 +244,22 @@ mod tests {
         fs::write(&path, r#"{"network_id":"abc"}"#).expect("write incomplete");
         assert_eq!(store.load(), None);
 
-        // Valid JSON with extra unknown fields -> tolerated on load
+        // Valid JSON missing required finished_at key -> treated as damaged (schema requires it)
         fs::write(
             &path,
-            r#"{"network_id":"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2","ssid":"net-a","outcome":"connected","started_at":"2025-12-06T09:15:00Z","future_field":"ignored"}"#,
+            r#"{"network_id":"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2","ssid":"net-a","outcome":"connected","started_at":"2025-12-06T09:15:00Z"}"#,
+        )
+        .expect("write missing finished_at");
+        assert_eq!(
+            store.load(),
+            None,
+            "last_trial.json omitting required finished_at must return None (L3)"
+        );
+
+        // Valid JSON with required finished_at: null and extra unknown field -> tolerated on load
+        fs::write(
+            &path,
+            r#"{"network_id":"2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2","ssid":"net-a","outcome":"connected","started_at":"2025-12-06T09:15:00Z","finished_at":null,"future_field":"ignored"}"#,
         )
         .expect("write with extra field");
         let loaded = store.load().expect("should tolerate unknown field");
