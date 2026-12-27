@@ -14,9 +14,11 @@ import asyncio
 import json
 import os
 import pwd
+import re
 import shutil
 import signal
 import stat
+import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator
@@ -254,6 +256,41 @@ class TestBlackboxBoundary:
             require_rust_network_helper_binary(repo_root=tmp_path)
         assert HELPER_BIN_ENV in str(exc_info_2.value)
         assert str(non_exec) in str(exc_info_2.value)
+
+    def test_rust_binary_version_flag_prints_release_id_without_env_or_bus(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """R1: --version prints 'silvasonic-network-helper <release id>' and exits 0 cleanly."""
+        rust_bin = require_rust_network_helper_binary()
+        socket_path = tmp_path / "missing-parent" / "network-helper.sock"
+        state_path = tmp_path / "last_trial.json"
+        poisoned_env = {
+            "SILVASONIC_DEVELOPMENT_MODE": "false",
+            "SILVASONIC_NETWORK_HELPER_SOCKET": str(socket_path),
+            "SILVASONIC_NETWORK_HELPER_SOCKET_MODE": "not-octal",
+            "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP": "no_such_group_xyz",
+            "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS": "no_such_user_xyz",
+            "SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS": "bogus",
+            "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "0",
+            "SILVASONIC_NETWORK_HELPER_STATE_PATH": str(state_path),
+            "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/nonexistent/dbus/bus",
+            "NOTIFY_SOCKET": "/nonexistent/systemd/notify",
+        }
+        proc = subprocess.run(
+            [str(rust_bin), "--version"],
+            env=poisoned_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        assert proc.stderr == "", f"unexpected stderr: {proc.stderr!r}"
+        assert re.fullmatch(r"silvasonic-network-helper \S+\n", proc.stdout), (
+            f"unexpected --version output: {proc.stdout!r}"
+        )
+        assert not socket_path.exists()
+        assert not state_path.exists()
 
 
 # --- R5: Private bus isolation, strict NM 1.52 signatures, missing dbus-daemon ---
