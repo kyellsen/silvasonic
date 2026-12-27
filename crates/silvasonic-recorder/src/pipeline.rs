@@ -6574,6 +6574,144 @@ mod clock_rate_tests {
         }
     }
 
+    struct XrunSim {
+        /// `ppm` of every `clock.rate_estimated` line, in order.
+        rate_logs: Vec<f64>,
+        /// Per segment: |stated − true start| in ms and |estimated − true rate| in ppm.
+        errors: Vec<(f64, f64)>,
+    }
+
+    /// 10 s segments of a constant-rate microphone that loses 0.5 s before every segment
+    /// `is_xrun` names; ordinary 0..45 ms delivery at those segments.
+    fn simulate_with_xruns(
+        ppm: f64,
+        segments: u64,
+        seed: u64,
+        is_xrun: impl Fn(u64) -> bool,
+    ) -> XrunSim {
+        const LOST_S: f64 = 0.5;
+        let rate_hz = 384_000u32;
+        let seg_frames = u64::from(rate_hz) * 10;
+        let real_rate = f64::from(rate_hz) * (1.0 + ppm * 1e-6);
+        let mono_origin_us: i128 = 800_000_000_000;
+        let wall_origin_us: i128 = 1_798_131_000_000_000;
+        let mut reg =
+            SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:2,0", rate_hz);
+        let mut rng = Xorshift64::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x4001);
+        let mut true_elapsed_s = 0.0f64;
+        let mut errors = Vec::with_capacity(segments as usize);
+        let ((), logs) = logging::capture_thread_logs(|| {
+            for k in 0..segments {
+                let gap = is_xrun(k);
+                let jitter_s = if gap {
+                    true_elapsed_s += LOST_S;
+                    0.045 * rng.unit_f64()
+                } else {
+                    delivery_jitter_s(&mut rng)
+                };
+                let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                let (s, us, _, _) = reg.resolve_with_clocks(
+                    k,
+                    10,
+                    ws,
+                    wus,
+                    Some(mono_origin_us + obs_us),
+                    0.0,
+                    true,
+                    gap,
+                    if gap { LOST_S } else { 0.0 },
+                );
+                reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                let true_us = wall_origin_us + (true_elapsed_s * 1e6).round() as i128;
+                errors.push((
+                    (parts_to_us(s, us) - true_us).abs() as f64 / 1_000.0,
+                    (reg.estimated_ppm() - ppm).abs(),
+                ));
+                true_elapsed_s += seg_frames as f64 / real_rate;
+            }
+        });
+        XrunSim {
+            rate_logs: logs
+                .iter()
+                .filter(|e| e["event"] == "clock.rate_estimated")
+                .map(|e| e["ppm"].as_f64().unwrap())
+                .collect(),
+            errors,
+        }
+    }
+
+    #[test]
+    fn f1_r4_xrun_before_the_rate_settled_still_logs_one_settled_rate() {
+        // Review 4 Finding 1: one xrun at minute 1..29 of a run, before the estimator has
+        // settled, must neither falsify the first clock.rate_estimated line nor cause a second.
+        for &xrun_at in &[6u64, 30, 60, 90, 120, 150] {
+            for &ppm in &[178.0_f64, -500.0] {
+                for seed in 1..=100u64 {
+                    let sim = simulate_with_xruns(ppm, 1_080, seed, |k| k == xrun_at);
+                    assert_eq!(
+                        sim.rate_logs.len(),
+                        1,
+                        "xrun at {xrun_at}, ppm={ppm}, seed={seed}: {:?}",
+                        sim.rate_logs
+                    );
+                    assert!(
+                        (sim.rate_logs[0] - ppm).abs() < 10.0,
+                        "xrun at {xrun_at}, ppm={ppm}, seed={seed}: logged {} ppm",
+                        sim.rate_logs[0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f1_r4_rough_start_recovers_within_10m_of_the_last_xrun() {
+        // Review 4 Finding 1: xruns throughout the first 20 or 60 minutes. From 10 minutes
+        // after the last one every start is within 50 ms, and an hour later the rate is right.
+        for &(every, storm_segments) in &[(4u64, 60u64), (9, 120), (20, 360)] {
+            for &ppm in &[178.0_f64, -500.0] {
+                for seed in 1..=60u64 {
+                    let sim = simulate_with_xruns(ppm, storm_segments + 720, seed, |k| {
+                        k > 0 && k < storm_segments && k % every == 0
+                    });
+                    let recovered = storm_segments as usize + 60;
+                    let worst_ms = sim.errors[recovered..]
+                        .iter()
+                        .fold(0.0_f64, |worst, e| worst.max(e.0));
+                    assert!(
+                        worst_ms <= 50.0,
+                        "xrun every {every}, ppm={ppm}, seed={seed}: start {worst_ms} ms off"
+                    );
+                    let worst_ppm = sim.errors[storm_segments as usize + 360..]
+                        .iter()
+                        .fold(0.0_f64, |worst, e| worst.max(e.1));
+                    assert!(
+                        worst_ppm <= 10.0,
+                        "xrun every {every}, ppm={ppm}, seed={seed}: rate {worst_ppm} ppm off"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f1_r4_xrun_after_the_rate_settled_keeps_the_learned_rate() {
+        // The other half of the rule: once settled, an xrun does not start the learning over.
+        for &ppm in &[178.0_f64, -500.0] {
+            for seed in 1..=100u64 {
+                let sim = simulate_with_xruns(ppm, 1_800, seed, |k| k >= 1_440 && k % 9 == 0);
+                let worst_ppm = sim.errors[1_440..]
+                    .iter()
+                    .fold(0.0_f64, |worst, e| worst.max(e.1));
+                assert!(
+                    worst_ppm <= 12.0,
+                    "ppm={ppm}, seed={seed}: rate {worst_ppm} ppm off after a settled xrun"
+                );
+            }
+        }
+    }
+
     #[test]
     fn f3_r3_late_segment_zero_up_to_half_second_converges_within_10m_at_500ppm() {
         // Review 3 Finding 3: segment 0 observed up to 0.50 s late at ±500 ppm must still
