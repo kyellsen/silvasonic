@@ -4558,3 +4558,88 @@ class TestPv8LifecycleFindings:
             expected_cmd=None,
             expected_deliver_status="delivered",
         )
+
+    def test_r6_l6_retire_404_with_ledger_token_warns_to_check_server_address_and_still_allows(
+        self, tmp_path: Path
+    ) -> None:
+        """R6 (L6): retire 404 with minted token warns in prompt & result; without token stays."""
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 9, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, wrong_tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with wrong_tc:
+            batch = _write_batch_toml(
+                tmp_path / "r6.toml",
+                station_names=("Minted Gone", "Pending Offline"),
+            )
+            sid_minted = ledger.generate_uuid7()
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_minted,
+                name="Minted Gone",
+                host="silvasonic-minted-gone",
+                timestamp=_iso(t0),
+                token_id=ledger.generate_uuid7(),
+                token_prefix="sft_MINT",
+                token_status="minted",
+            )
+            sid_pending = ledger.generate_uuid7()
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_pending,
+                name="Pending Offline",
+                host="silvasonic-pending-offline",
+                timestamp=_iso(t0),
+                token_status="pending",
+            )
+            lp = ledger.ledger_path_for_batch(batch)
+            tr = _asgi_transport(wrong_tc)
+
+            # 1. Ledger records a minted token, server answers 404 -> prompt and result warn
+            #    about the ledger token and checking the server address, while still allowing it.
+            minted_prompts: list[str] = []
+            minted_msgs: list[str] = []
+            res_minted = lifecycle.retire_station(
+                batch,
+                station_name="Minted Gone",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda p: (minted_prompts.append(p), "Minted Gone")[1],
+                progress_fn=minted_msgs.append,
+                now=clock.now,
+            )
+            assert res_minted.server_existed is False
+            assert res_minted.ledger_appended is True
+            assert [ev.event for ev in ledger.read_ledger(lp) if ev.name == "Minted Gone"][
+                -1
+            ] == "retired"
+
+            prompt_low = minted_prompts[0].lower()
+            result_low = lifecycle.format_retire_result(res_minted).lower()
+            for label, text in (("prompt", prompt_low), ("result", result_low)):
+                assert "ledger" in text and "token" in text, f"{label}: {text}"
+                assert "address" in text and "check" in text, f"{label}: {text}"
+            assert "nothing was at the server" not in result_low, result_low
+
+            # 2. Ledger has NO token, server answers 404 -> existing text stays unchanged.
+            pending_prompts: list[str] = []
+            pending_msgs: list[str] = []
+            res_pending = lifecycle.retire_station(
+                batch,
+                station_name="Pending Offline",
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda p: (pending_prompts.append(p), "Pending Offline")[1],
+                progress_fn=pending_msgs.append,
+                now=clock.now,
+            )
+            assert res_pending.server_existed is False
+            assert res_pending.ledger_appended is True
+            p_prompt_low = pending_prompts[0].lower()
+            p_result_low = lifecycle.format_retire_result(res_pending).lower()
+            assert "check the fleet administration server address" not in p_prompt_low
+            assert "nothing was at the server" in p_result_low, p_result_low
+            assert "check the fleet administration server address" not in p_result_low
