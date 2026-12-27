@@ -1502,3 +1502,61 @@ class TestPv8EnrolExceptionRevocationR4:
             assert len(live) == 1, f"token should stay valid after sentinel for {exc_kind}: {live}"
         finally:
             disk_path.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize("failure_kind", ["oserror", "keyboard_interrupt"])
+    def test_r4_m1_enrol_revokes_minted_token_when_failure_happens_between_staging_and_runner(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        failure_kind: str,
+    ) -> None:
+        """M1 (R4): failure in save_enrol_plan (after staging, before child) revokes token once."""
+        from _provision import writer
+
+        _b, _c, batch, _s, disk_path, d, w = _write_offline_medium(
+            tmp_path,
+            station_names=(f"Enrol Plan {failure_kind}",),
+            station_name=f"Enrol Plan {failure_kind}",
+        )
+        real_tr = _asgi_transport(real_fleet_client)
+        deletes: list[str] = []
+
+        def _spy_tr(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if m == "DELETE":
+                deletes.append(u)
+            return real_tr(m, u, h, b, t)
+
+        def _fail_save(*_a: Any, **_k: Any) -> None:
+            if failure_kind == "oserror":
+                raise OSError(28, "No space left on device")
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(writer, "save_enrol_plan", _fail_save)
+        expected_exc: type[BaseException] = (
+            OSError if failure_kind == "oserror" else writer.PreWriteInterruptError
+        )
+        try:
+            with pytest.raises(expected_exc):
+                writer.enrol_station(
+                    batch,
+                    station_name=f"Enrol Plan {failure_kind}",
+                    device=disk_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_spy_tr,
+                    facts_reader=lambda: [d],
+                    confirm_fn=lambda _p: "y",
+                    enrol_child_runner=None,
+                    _allow_sparse_file_for_tests=True,
+                )
+            live = [
+                t
+                for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                if t["station_id"] == w.station_id
+            ]
+            assert live == [], f"token stayed live after {failure_kind} in save_enrol_plan: {live}"
+            assert len(deletes) == 1, f"expected single DELETE revocation, got {deletes}"
+        finally:
+            disk_path.unlink(missing_ok=True)
