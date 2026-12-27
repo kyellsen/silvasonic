@@ -29,10 +29,38 @@ use silvasonic_network_helper::server::{bind_and_start_server, serve_until_signa
 use silvasonic_network_helper::service::NetworkHelperService;
 use silvasonic_network_helper::state::FileCountryStore;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     logging::init(logging::development_mode_from_env());
 
+    // Route any unexpected panic to structured JSON on stdout (no raw text or secrets on stderr).
+    std::panic::set_hook(Box::new(|_info| {
+        logging::error(
+            "network_helper.unexpected_error",
+            &[("error", json!("Panic"))],
+        );
+    }));
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            logging::error(
+                "network_helper.startup_failed",
+                &[
+                    ("error", json!("RuntimeInitError")),
+                    ("detail", json!(err.to_string())),
+                ],
+            );
+            return ExitCode::from(1);
+        }
+    };
+
+    runtime.block_on(run())
+}
+
+async fn run() -> ExitCode {
     let cfg = match HelperConfig::from_process_env() {
         Ok(c) => c,
         Err(ConfigError::UnknownAllowedUser { username }) => {

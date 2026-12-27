@@ -28,6 +28,7 @@ use crate::backend::{
     NM_CHECKPOINT_CREATE_FLAG_DELETE_NEW_CONNECTIONS, NM_CHECKPOINT_CREATE_FLAG_NONE,
     NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_FAILED, NM_DEVICE_TYPE_WIFI,
 };
+use crate::logging;
 use crate::secret::WifiPassword;
 use crate::state::FileCountryStore;
 use crate::types::{KnownWifiNetwork, NetworkUplink, VisibleWifiNetwork, WifiLink, WifiRadio};
@@ -1375,21 +1376,22 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                     let budget = deadline
                         .saturating_duration_since(Instant::now())
                         .max(Duration::from_millis(50));
-                    if let Ok(Ok(found)) = timeout(budget, self.find_wifi_device()).await {
-                        match found {
-                            None => {
-                                break TrialResult {
-                                    connected: false,
-                                    reason: Some("not_in_reach"),
-                                };
+                    match timeout(budget, self.find_wifi_device()).await {
+                        Ok(Ok(None)) => {
+                            break TrialResult {
+                                connected: false,
+                                reason: Some("not_in_reach"),
+                            };
+                        }
+                        Ok(Ok(Some(dev))) => {
+                            let has_watcher = self.state_watcher.lock().await.is_some();
+                            if !has_watcher {
+                                self.attach_state_listener(&dev).await;
                             }
-                            Some(dev) => {
-                                let has_watcher = self.state_watcher.lock().await.is_some();
-                                if !has_watcher {
-                                    self.attach_state_listener(&dev).await;
-                                }
-                                wifi_dev = Some(dev);
-                            }
+                            wifi_dev = Some(dev);
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            logging::debug("network_helper.trial_poll_device_lookup_failed", &[]);
                         }
                     }
                 }
@@ -1434,8 +1436,12 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                         Ok(None)
                     })
                     .await;
-                    if let Ok(Ok(Some(done))) = poll_res {
-                        break done;
+                    match poll_res {
+                        Ok(Ok(Some(done))) => break done,
+                        Ok(Ok(None)) => {}
+                        Ok(Err(_)) | Err(_) => {
+                            logging::debug("network_helper.trial_poll_read_failed", &[]);
+                        }
                     }
                 }
 

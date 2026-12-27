@@ -661,10 +661,22 @@ pub async fn handle_raw_request<B: NetworkManagerBackend + 'static>(
             },
             Some(op_name),
         ),
-        Err(err) => (
-            error_response(Some(req_id), err.code, &err.detail, err.errors),
-            Some(op_name),
-        ),
+        Err(err) => {
+            if err.code == "internal" {
+                logging::error(
+                    "network_helper.unexpected_error",
+                    &[
+                        ("op", json!(op_name)),
+                        ("request_id", json!(req_id)),
+                        ("error", json!(err.detail)),
+                    ],
+                );
+            }
+            (
+                error_response(Some(req_id), err.code, &err.detail, err.errors),
+                Some(op_name),
+            )
+        }
     }
 }
 
