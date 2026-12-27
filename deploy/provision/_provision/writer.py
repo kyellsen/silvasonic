@@ -2258,27 +2258,22 @@ def enrol_station(
                 child_started = True
                 try:
                     enrol_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
-                except (
-                    FileNotFoundError,
-                    PermissionError,
-                    ValueError,
-                    SecretLeakError,
-                ) as start_exc:
-                    if enrol_child_runner is not None and not sentinel_path.exists():
-                        _revoke_minted_enrol_token_or_record()
-                        raise disks.DiskRefusalError(
-                            disks.RULE_PRE_WRITE,
-                            "failed to start privileged enrol child before modifying medium: "
-                            f"{start_exc}",
-                        ) from start_exc
-                    raise
-                except BaseException:
-                    # R10: if fleet.env was NOT started on the medium yet, revoke the newly
-                    # minted token so no orphan remains; if fleet.env WAS started alongside
-                    # the verified fleet-token, keep the token valid so medium never holds
-                    # fleet.env with a revoked token.
+                except BaseException as exc:
+                    # R10 & R4: if fleet.env was NOT started on the medium yet, revoke the newly
+                    # minted token on EVERY exception so no orphan remains; if fleet.env WAS
+                    # started alongside the verified fleet-token, keep the token valid so the
+                    # medium never holds fleet.env with a revoked token.
                     if not sentinel_path.exists():
                         _revoke_minted_enrol_token_or_record()
+                        if enrol_child_runner is not None and isinstance(
+                            exc,
+                            (FileNotFoundError, PermissionError, ValueError, SecretLeakError),
+                        ):
+                            raise disks.DiskRefusalError(
+                                disks.RULE_PRE_WRITE,
+                                "failed to start privileged enrol child before modifying medium: "
+                                f"{exc}",
+                            ) from exc
                     raise
         except BaseException:
             # Staging failed before entering the child -> revoke minted token (R10).
