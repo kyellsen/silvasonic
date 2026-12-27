@@ -32,6 +32,7 @@ from silvasonic.network_helper.dbus_backend import (
     classify_ap_security,
     decode_ssid,
     frequency_to_band,
+    is_device_metered,
     is_valid_ipv4_gateway,
     is_wifi_client_profile,
     map_failure_reason,
@@ -96,6 +97,15 @@ class TestPureHelpers:
         assert is_valid_ipv4_gateway("0.0.0.0") is False
         assert is_valid_ipv4_gateway("not-an-ip") is False
         assert is_valid_ipv4_gateway(None) is False
+
+    def test_is_device_metered(self) -> None:
+        assert is_device_metered(0) is False
+        assert is_device_metered(1) is True
+        assert is_device_metered(2) is False
+        assert is_device_metered(3) is True
+        assert is_device_metered(4) is False
+        assert is_device_metered(True) is False
+        assert is_device_metered("1") is False
 
     def test_wifi_client_profile_filtering(self) -> None:
         assert is_wifi_client_profile(

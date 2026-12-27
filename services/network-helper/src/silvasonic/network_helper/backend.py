@@ -11,7 +11,7 @@ import asyncio
 import copy
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from ipaddress import IPv4Address
 from typing import Any, Literal, Protocol
 
@@ -275,9 +275,7 @@ class InMemoryNetworkManagerBackend:
     access_point_open: bool = False
     ethernet_up: bool = False
     ethernet_ipv4: IPv4Address = field(default_factory=lambda: IPv4Address("192.0.2.40"))
-    ethernet_connected_at: datetime | None = field(
-        default_factory=lambda: datetime(2026, 12, 6, 7, 30, tzinfo=UTC)
-    )
+    ethernet_connected_at: datetime | None = None
     ethernet_metered: bool = False
 
     active_wifi_id: str | None = None
@@ -337,7 +335,7 @@ class InMemoryNetworkManagerBackend:
         if active:
             self.active_wifi_id = pid
             self.wifi_activating = False
-            self.wifi_connected_at = datetime(2026, 12, 6, 8, 0, tzinfo=UTC)
+            self.wifi_connected_at = None
         elif activating:
             self.active_wifi_id = pid
             self.wifi_activating = True
@@ -657,5 +655,5 @@ class InMemoryNetworkManagerBackend:
             profile.last_used = self._usage_seq
             self.active_wifi_id = network_id
             self.wifi_activating = False
-            self.wifi_connected_at = datetime.now(UTC)
+            self.wifi_connected_at = None
         return outcome

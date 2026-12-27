@@ -240,6 +240,15 @@ def is_valid_ipv4_gateway(raw: object) -> bool:
     return not addr.is_unspecified
 
 
+def is_device_metered(value: object) -> bool:
+    """Return True iff NetworkManager's ``Device.Metered`` is YES (1) or GUESS_YES (3)."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value in (NM_METERED_YES, NM_METERED_GUESS_YES)
+    )
+
+
 def normalize_country(raw: str | None) -> str | None:
     """Normalize an OS regulatory country code; ``"00"`` or blank becomes ``None``."""
     if raw is None:
@@ -823,10 +832,9 @@ class DBusNetworkManagerBackend:
                 is_default = bool(props.get("Default", False))
                 conn_uuid = str(props.get("Uuid", ""))
                 ip4_path = str(props.get("Ip4Config", "/"))
+                device_paths = list(props.get("Devices", []))
                 ipv4 = await self._read_ipv4(ip4_path)
-                ssid, signal_pct, band, bitrate = await self._read_wifi_link_metrics(
-                    list(props.get("Devices", []))
-                )
+                ssid, signal_pct, band, bitrate = await self._read_wifi_link_metrics(device_paths)
                 wifi_link = network.WifiLink(
                     network_id=conn_uuid,
                     ssid=ssid or str(props.get("Id", "")),
@@ -836,11 +844,12 @@ class DBusNetworkManagerBackend:
                     link_rate_bits_per_s=bitrate,
                 )
                 if is_default:
+                    metered = await self._read_devices_metered(device_paths)
                     uplink = network.NetworkUplink(
                         type="wifi",
                         connected_at=None,
                         ipv4_address=ipv4,
-                        metered=False,
+                        metered=metered,
                     )
             elif (
                 conn_type == "802-3-ethernet" and conn_state == NM_ACTIVE_CONNECTION_STATE_ACTIVATED
@@ -850,11 +859,12 @@ class DBusNetworkManagerBackend:
                 if is_default:
                     ip4_path = str(props.get("Ip4Config", "/"))
                     ipv4 = await self._read_ipv4(ip4_path)
+                    metered = await self._read_devices_metered(list(props.get("Devices", [])))
                     uplink = network.NetworkUplink(
                         type="ethernet",
                         connected_at=None,
                         ipv4_address=ipv4,
-                        metered=False,
+                        metered=metered,
                     )
 
         radio = network.WifiRadio(
@@ -892,6 +902,21 @@ class DBusNetworkManagerBackend:
     async def _read_ipv4(self, ip4_path: str) -> IPv4Address | None:
         addr, _ = await self._read_ipv4_and_gateway(ip4_path)
         return addr
+
+    async def _read_devices_metered(self, device_paths: Sequence[str]) -> bool:
+        """Return True iff any device in ``device_paths`` reports metered yes/guess-yes."""
+        for dev_path in device_paths:
+            try:
+                metered = await self._dbus.get_property(
+                    NM_BUS_NAME, dev_path, NM_DEVICE_IFACE, "Metered"
+                )
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue
+                raise
+            if is_device_metered(metered):
+                return True
+        return False
 
     async def _read_connection_mode(self, conn_path: str) -> str:
         if not conn_path or conn_path == "/":
