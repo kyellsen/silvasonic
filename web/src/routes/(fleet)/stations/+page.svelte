@@ -107,26 +107,49 @@ function fetchPages(
 
 async function fetchSupplementaryCounts(
   view: StationLifecycleView,
+  filter: StationStateFilter,
   run: number,
   signal: AbortSignal,
 ): Promise<void> {
+  const needsDirectoryEnsure = view !== "reporting" || filter !== "all";
   if (view === "prepared") {
     const result = await fetchPages({ lifecycle: ["delivered"] }, signal);
     if (signal.aborted || run !== countsRun) return;
-    if (result.kind === "ok") directory.record(result.data.items, false);
+    if (result.kind === "ok") {
+      const left = directory.recordLifecycles(
+        ["delivered"],
+        result.data.items,
+        result.data.next_cursor === null,
+      );
+      if (left && needsDirectoryEnsure) void directory.ensure((s) => fetchPages({}, s));
+    }
     counts = { ...counts, delivered: countSingleLifecycle(result, "delivered") };
     return;
   }
   if (view === "delivered") {
     const result = await fetchPages({ lifecycle: ["prepared"] }, signal);
     if (signal.aborted || run !== countsRun) return;
-    if (result.kind === "ok") directory.record(result.data.items, false);
+    if (result.kind === "ok") {
+      const left = directory.recordLifecycles(
+        ["prepared"],
+        result.data.items,
+        result.data.next_cursor === null,
+      );
+      if (left && needsDirectoryEnsure) void directory.ensure((s) => fetchPages({}, s));
+    }
     counts = { ...counts, prepared: countSingleLifecycle(result, "prepared") };
     return;
   }
   const result = await fetchPages({ lifecycle: ["prepared", "delivered"] }, signal);
   if (signal.aborted || run !== countsRun) return;
-  if (result.kind === "ok") directory.record(result.data.items, false);
+  if (result.kind === "ok") {
+    const left = directory.recordLifecycles(
+      ["prepared", "delivered"],
+      result.data.items,
+      result.data.next_cursor === null,
+    );
+    if (left && needsDirectoryEnsure) void directory.ensure((s) => fetchPages({}, s));
+  }
   counts = countLifecycles(result);
 }
 
@@ -145,7 +168,16 @@ function fetchStations(
     const result = await fetchPages({ state, lifecycle }, signal);
     if (!signal.aborted) {
       if (result.kind === "ok") {
-        directory.record(result.data.items, view === "reporting" && filter === "all");
+        if (view === "prepared" || view === "delivered") {
+          const left = directory.recordLifecycles(
+            [view],
+            result.data.items,
+            result.data.next_cursor === null,
+          );
+          if (left) void directory.ensure((s) => fetchPages({}, s));
+        } else {
+          directory.record(result.data.items, view === "reporting" && filter === "all");
+        }
       }
       if (view === "prepared") {
         counts = { ...counts, prepared: countSingleLifecycle(result, "prepared") };
@@ -162,7 +194,7 @@ function fetchStations(
   const controller = new AbortController();
   countsController = controller;
   const timeout = setTimeout(() => controller.abort(), REFRESH_MS);
-  void fetchSupplementaryCounts(view, run, controller.signal).finally(() => {
+  void fetchSupplementaryCounts(view, filter, run, controller.signal).finally(() => {
     clearTimeout(timeout);
     if (countsController === controller) countsController = null;
   });

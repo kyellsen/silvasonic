@@ -34,6 +34,43 @@ export class StationDirectory {
   }
 
   /**
+   * Stores stations from a lifecycle-scoped read (`prepared`, `delivered`, or
+   * both). When `complete` is true (`next_cursor === null`), any cached station
+   * previously known to be in one of `lifecycles` that is no longer returned
+   * has its stale lifecycle cleared immediately (so alerts never stay falsely
+   * marked "not sent out") and marks the directory stale so `ensure` re-reads
+   * its current row. Returns true when any cached station left `lifecycles`.
+   */
+  recordLifecycles(
+    lifecycles: readonly FleetSchemas["StationLifecycle"][],
+    items: readonly FleetStation[],
+    complete: boolean,
+  ): boolean {
+    const scope = new Set<string>(lifecycles);
+    const presentIds = new Set<string>();
+    const next: Record<string, FleetStation> = { ...this.known };
+    for (const item of items) {
+      next[item.id] = item;
+      if (item.lifecycle && scope.has(item.lifecycle)) {
+        presentIds.add(item.id);
+      }
+    }
+    let left = false;
+    if (complete) {
+      for (const [id, existing] of Object.entries(next)) {
+        if (existing.lifecycle && scope.has(existing.lifecycle) && !presentIds.has(id)) {
+          const { lifecycle: _stale, ...rest } = existing;
+          next[id] = rest;
+          left = true;
+        }
+      }
+      if (left) this.#loaded = false;
+    }
+    this.known = next;
+    return left;
+  }
+
+  /**
    * Fetches the unfiltered station list once when the page opened already
    * narrowed. No-op once loaded or while a fetch is already in flight.
    */
