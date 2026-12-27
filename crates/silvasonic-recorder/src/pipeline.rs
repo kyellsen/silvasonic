@@ -43,24 +43,43 @@ const REANCHOR_DRIFT_THRESHOLD_S: i64 = 2;
 /// Maximum fractional microphone rate offset the estimator will trust (±1,000 ppm, D6).
 const MAX_RATE_OFFSET: f64 = 1_000e-6;
 
-/// Positive delivery-jitter threshold (s) above which an arrival is treated as a
-/// late-delivery outlier (e.g., scheduling stall or full ALSA buffer) and ignored
-/// by the loop (D4: delivery can only be late, never early).
-const OUTLIER_POS_S: f64 = 0.100;
+/// Base positive delivery-jitter threshold (s) above which an isolated arrival is treated
+/// as a late-delivery outlier (D4: delivery can only be late, never early); scaled with
+/// `dt_nom` so longer segments (30 s .. 300 s) do not confuse real crystal drift with outliers.
+const OUTLIER_POS_BASE_S: f64 = 0.090;
+
+/// Consecutive segments above the positive outlier gate required to treat a residual as a
+/// persistent monotonic clock shift (e.g. an NTP slew) rather than an isolated delivery spike.
+const POS_OUTLIER_PERSIST_COUNT: u32 = 3;
+
+/// Phase pull-in hysteresis thresholds (s) and per-10s phase pull-in ceiling (s):
+/// when a phase re-anchor (segment 0 or post-XRUN) arrives late, or after a persistent
+/// monotonic clock slew, phase pulls in at a bounded rate while `rate_offset` stays frozen.
+const PHASE_PULL_ENTER_NEG_BASE_S: f64 = 0.055;
+const PHASE_PULL_EXIT_S: f64 = 0.002;
+const PHASE_PULL_STEP_PER_10S: f64 = 0.012;
+const PHASE_ONLY_SETTLE_STEADY: u8 = 8;
+const PHASE_ONLY_SETTLE_STARTUP: u8 = 3;
+const PHASE_ONLY_SETTLE_ALPHA: f64 = 0.25;
+
+/// Minimum backward shift in `wall - mono` (µs) treated as a genuine backward wall-clock
+/// step (at/above the 1 ms `now_wall_and_monotonic_us` bracket tolerance) rather than
+/// microsecond clock-read jitter.
+const BACKWARD_WALL_STEP_THRESHOLD_US: i128 = 1_000;
 
 /// Second-order loop natural time constant during initial lock (s) and steady state (s).
-/// Starts at `TAU_INIT_S` (100 s) so ±500 ppm locks cleanly within 10 minutes with peak
-/// transient phase lag ~18 ms (R1), then widens smoothly to `TAU_STEADY_S` (900 s) so
-/// steady-state rate noise stays <1 ppm (no spurious >20 ppm re-logs in R11) while
-/// tracking ±15 ppm/day wander with <1 ms lag.
+/// Starts at `TAU_INIT_S` (100 s, floored at `2.2 * dt_nom` for discrete stability) so ±500 ppm
+/// locks cleanly within 10 minutes on 10 s segments (R1), then widens smoothly to
+/// `TAU_STEADY_S` (900 s, floored at `3.5 * dt_nom`) so steady-state rate noise stays small
+/// (no spurious >20 ppm re-logs in R11) while tracking ±15 ppm/day wander with low lag.
 const TAU_INIT_S: f64 = 100.0;
 const TAU_STEADY_S: f64 = 900.0;
 const TAU_HOLD_S: f64 = 300.0;
 const TAU_RAMP_S: f64 = 1_500.0;
 const LOOP_DAMPING: f64 = 0.85;
 
-/// Innovation clamp and per-segment phase-correction ceiling keeping paper seams
-/// within ±20 ms (R2) while allowing fast lock within 10 minutes (R1).
+/// Innovation clamp and per-10s phase-correction ceiling keeping 10 s paper seams
+/// within ±20 ms (R2) and scaling cleanly for longer segments.
 const INNOVATION_CLAMP_STARTUP_S: f64 = 0.045;
 const INNOVATION_CLAMP_STEADY_S: f64 = 0.030;
 const MAX_PHASE_STEP_STARTUP_S: f64 = 0.010;
@@ -88,6 +107,13 @@ struct ClockRateEstimator {
     rate_offset: f64,
     clean_elapsed_s: f64,
     clean_updates: u64,
+    consecutive_pos_outliers: u32,
+    /// Non-zero while pulling phase back into lock (`+1` pulling up, `-1` pulling down);
+    /// freezes `rate_offset` until `err` crosses zero into the normal jitter band.
+    phase_pull_dir: i8,
+    /// Remaining phase-only settle segments after a pull-in finishes so `est_mono_s`
+    /// centres on the delivery-jitter mean before `rate_offset` updates resume.
+    phase_only_remaining: u8,
 }
 
 impl ClockRateEstimator {
@@ -99,6 +125,9 @@ impl ClockRateEstimator {
             rate_offset: 0.0,
             clean_elapsed_s: 0.0,
             clean_updates: 0,
+            consecutive_pos_outliers: 0,
+            phase_pull_dir: 0,
+            phase_only_remaining: 0,
         }
     }
 
@@ -106,6 +135,9 @@ impl ClockRateEstimator {
         self.initialized = true;
         self.mono_origin_us = mono_origin_us;
         self.est_mono_s = 0.0;
+        self.consecutive_pos_outliers = 0;
+        self.phase_pull_dir = 0;
+        self.phase_only_remaining = 0;
     }
 
     fn rate_offset(&self) -> f64 {
@@ -158,45 +190,139 @@ impl ClockRateEstimator {
             self.est_mono_s = pred;
             return;
         }
-        // D4: delivery can only be late, never early. Large positive residuals are late
-        // delivery outliers (up to a full ALSA buffer) and must not pull phase or rate.
-        if err > OUTLIER_POS_S {
+
+        let settled = self.is_settled();
+        let pos_outlier_s = if settled {
+            (OUTLIER_POS_BASE_S + dt_nom * 100e-6).min(0.200)
+        } else {
+            (OUTLIER_POS_BASE_S + dt_nom * MAX_RATE_OFFSET).min(0.400)
+        };
+        let neg_pull_enter_s = if settled {
+            (PHASE_PULL_ENTER_NEG_BASE_S + dt_nom * 50e-6).min(0.150)
+        } else {
+            (PHASE_PULL_ENTER_NEG_BASE_S + dt_nom * MAX_RATE_OFFSET).min(0.360)
+        };
+        let rate_saturated_pos = self.rate_offset() >= MAX_RATE_OFFSET - 1e-6;
+        let rate_saturated_neg = self.rate_offset() <= -MAX_RATE_OFFSET + 1e-6;
+
+        // D4: delivery can only be late, never early. Ignore isolated positive spikes
+        // (1..2 consecutive segments); if a positive residual persists for 3+ consecutive
+        // segments (e.g. a monotonic NTP slew) and rate is not saturated at -1,000 ppm,
+        // enter phase-only pull-in without poisoning `rate_offset`.
+        if self.phase_pull_dir == 0 {
+            if err > pos_outlier_s {
+                if rate_saturated_neg {
+                    self.est_mono_s = pred;
+                    return;
+                }
+                self.consecutive_pos_outliers = self.consecutive_pos_outliers.saturating_add(1);
+                if self.consecutive_pos_outliers < POS_OUTLIER_PERSIST_COUNT {
+                    self.est_mono_s = pred;
+                    return;
+                }
+                self.phase_pull_dir = 1;
+            } else {
+                self.consecutive_pos_outliers = 0;
+                if err < -neg_pull_enter_s && !rate_saturated_pos {
+                    // Strongly negative innovation (e.g. segment 0 or post-XRUN anchor was
+                    // observed late, or negative monotonic slew): pull phase back in without
+                    // poisoning `rate_offset`.
+                    self.phase_pull_dir = -1;
+                }
+            }
+        } else if self.phase_pull_dir < 0 && err > pos_outlier_s {
+            // While pulling down from a late anchor, still ignore isolated positive delivery spikes.
             self.est_mono_s = pred;
             return;
         }
 
-        let progress = ((self.clean_elapsed_s - TAU_HOLD_S) / TAU_RAMP_S).clamp(0.0, 1.0);
-        let tau = TAU_INIT_S + progress * (TAU_STEADY_S - TAU_INIT_S);
+        let dt_scale = (dt_nom / 10.0).max(1.0);
+        let pull_step = (PHASE_PULL_STEP_PER_10S * dt_scale).min(0.45 * dt_nom);
+        if self.phase_pull_dir != 0 {
+            let crossed =
+                (self.phase_pull_dir > 0 && err <= 0.0) || (self.phase_pull_dir < 0 && err >= 0.0);
+            if crossed {
+                self.phase_pull_dir = 0;
+                self.consecutive_pos_outliers = 0;
+                self.phase_only_remaining = if settled {
+                    PHASE_ONLY_SETTLE_STEADY
+                } else {
+                    PHASE_ONLY_SETTLE_STARTUP
+                };
+            } else {
+                // Glide smoothly at full pull_step while far away and 0.5 * err near
+                // the jitter band so exit lands near the mean rather than an extreme edge.
+                let step = if err.abs() > pull_step {
+                    err.clamp(-pull_step, pull_step)
+                } else {
+                    0.5 * err
+                };
+                let next_mono = pred + step;
+                self.est_mono_s = if next_mono.is_finite() {
+                    next_mono
+                } else {
+                    pred
+                };
+                let rem_err = cap_mono_rel_s - self.est_mono_s;
+                if rem_err.abs() <= PHASE_PULL_EXIT_S {
+                    self.phase_pull_dir = 0;
+                    self.consecutive_pos_outliers = 0;
+                    self.phase_only_remaining = if settled {
+                        PHASE_ONLY_SETTLE_STEADY
+                    } else {
+                        PHASE_ONLY_SETTLE_STARTUP
+                    };
+                }
+                return;
+            }
+        }
+
+        if self.phase_only_remaining > 0 {
+            self.phase_only_remaining -= 1;
+            let step = (PHASE_ONLY_SETTLE_ALPHA * err).clamp(-pull_step, pull_step);
+            let next_mono = pred + step;
+            self.est_mono_s = if next_mono.is_finite() {
+                next_mono
+            } else {
+                pred
+            };
+            return;
+        }
+
+        let tau_hold = TAU_HOLD_S.max(8.0 * dt_nom);
+        let tau_ramp = TAU_RAMP_S.max(20.0 * dt_nom);
+        let progress = ((self.clean_elapsed_s - tau_hold) / tau_ramp).clamp(0.0, 1.0);
+        let tau_init = (2.2 * dt_nom).max(TAU_INIT_S);
+        let tau_steady = (3.5 * dt_nom).max(TAU_STEADY_S);
+        let tau = tau_init + progress * (tau_steady - tau_init);
         let omega = 1.0 / tau;
-        let wd = (omega * dt_nom).clamp(0.0, 0.5);
-        let alpha = (2.0 * LOOP_DAMPING * wd).clamp(0.0, 0.6);
-        let e_clamp = INNOVATION_CLAMP_STARTUP_S
-            + progress * (INNOVATION_CLAMP_STEADY_S - INNOVATION_CLAMP_STARTUP_S);
-        let max_phase_step = (MAX_PHASE_STEP_STARTUP_S
+        let wd = (omega * dt_nom).clamp(0.0, 0.48);
+        let alpha = (2.0 * LOOP_DAMPING * wd).clamp(0.0, 0.85);
+        let e_clamp_init = (INNOVATION_CLAMP_STARTUP_S + dt_nom * 500e-6).min(0.250);
+        let e_clamp_steady = (INNOVATION_CLAMP_STEADY_S + dt_nom * 100e-6).min(0.100);
+        let e_clamp = e_clamp_init + progress * (e_clamp_steady - e_clamp_init);
+        let max_phase_step = ((MAX_PHASE_STEP_STARTUP_S
             + progress * (MAX_PHASE_STEP_STEADY_S - MAX_PHASE_STEP_STARTUP_S))
+            * dt_scale)
             .min(0.45 * dt_nom);
 
         let e_phase = err.clamp(-e_clamp, e_clamp);
         let delta_t = (alpha * e_phase).clamp(-max_phase_step, max_phase_step);
         let next_mono = pred + delta_t;
-        if next_mono.is_finite() {
-            self.est_mono_s = next_mono;
+        self.est_mono_s = if next_mono.is_finite() {
+            next_mono
         } else {
-            self.est_mono_s = pred;
-        }
+            pred
+        };
 
-        // If segment 0 itself arrived late, the first few segments see a large negative
-        // phase residual; pull phase down without poisoning the rate estimate.
-        if err >= -OUTLIER_POS_S || self.clean_updates >= 5 {
-            let e_rate = err.clamp(-e_clamp, e_clamp);
-            let delta_r = -(omega * omega * dt_nom.min(60.0)) * e_rate;
-            let next_r = self.rate_offset() + delta_r;
-            self.rate_offset = if next_r.is_finite() {
-                next_r.clamp(-MAX_RATE_OFFSET, MAX_RATE_OFFSET)
-            } else {
-                0.0
-            };
-        }
+        let e_rate = err.clamp(-e_clamp, e_clamp);
+        let delta_r = -(omega * wd) * e_rate;
+        let next_r = self.rate_offset() + delta_r;
+        self.rate_offset = if next_r.is_finite() {
+            next_r.clamp(-MAX_RATE_OFFSET, MAX_RATE_OFFSET)
+        } else {
+            0.0
+        };
 
         self.clean_elapsed_s = (self.clean_elapsed_s + dt_nom).min(1e12);
         self.clean_updates = self.clean_updates.saturating_add(1);
@@ -211,6 +337,13 @@ impl ClockRateEstimator {
             prev + 1e-6
         } else {
             cap_mono_rel_s
+        };
+        self.consecutive_pos_outliers = 0;
+        self.phase_pull_dir = 0;
+        self.phase_only_remaining = if self.is_settled() {
+            PHASE_ONLY_SETTLE_STEADY
+        } else {
+            0
         };
     }
 
@@ -555,7 +688,8 @@ impl SegmentMetaRegistry {
 
         let prev_offset_us = self.tracked_offset_us;
         let offset_step_us = obs_offset_us.saturating_sub(prev_offset_us);
-        let wall_stepped_backward = has_separate_mono && offset_step_us < 0;
+        let wall_stepped_backward =
+            has_separate_mono && offset_step_us <= -BACKWARD_WALL_STEP_THRESHOLD_US;
 
         let cap_mono_rel_s =
             (cap_mono_us.saturating_sub(self.estimator.mono_origin_us)) as f64 / 1_000_000.0;
@@ -5392,6 +5526,12 @@ mod clock_rate_tests {
                 assert!(
                     err_ms <= 50.0,
                     "R5 ppm={ppm}: post-XRUN seg {k} error {err_ms:.2} ms > 50 ms"
+                );
+                assert!(
+                    (reg.estimated_ppm() - ppm_before).abs() < 5.0,
+                    "R5 ppm={ppm}: post-XRUN seg {k} rate drifted by {:.2} ppm ({ppm_before:.2} -> {:.2})",
+                    (reg.estimated_ppm() - ppm_before).abs(),
+                    reg.estimated_ppm()
                 );
                 true_elapsed_s += seg_frames as f64 / real_rate;
             }
