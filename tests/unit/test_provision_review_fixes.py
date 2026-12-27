@@ -1385,3 +1385,120 @@ class TestPv8Unreadable201R5:
         finally:
             disk_r1.unlink(missing_ok=True)
             disk_r2.unlink(missing_ok=True)
+
+
+class TestPv8EnrolExceptionRevocationR4:
+    """R4 (L4): enrol revokes minted token on all four exception types from the real runner."""
+
+    @pytest.mark.parametrize(
+        "exc_kind",
+        ["ValueError", "FileNotFoundError", "PermissionError", "SecretLeakError"],
+    )
+    def test_r4_l4_real_runner_four_exception_types_revoke_minted_token_and_reraise(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        exc_kind: str,
+    ) -> None:
+        """R4 (L4): valerr + FileNotFoundError/PermissionError/SecretLeakError revoke & reraise."""
+        from _provision import writer
+        from _provision.secrets import SecretLeakError
+
+        exc_map: dict[str, type[Exception]] = {
+            "ValueError": ValueError,
+            "FileNotFoundError": FileNotFoundError,
+            "PermissionError": PermissionError,
+            "SecretLeakError": SecretLeakError,
+        }
+        exc_cls = exc_map[exc_kind]
+
+        _b, _c, batch, _s, disk_path, d, w = _write_offline_medium(
+            tmp_path,
+            station_names=(f"Enrol {exc_kind}",),
+            station_name=f"Enrol {exc_kind}",
+        )
+
+        def _boom(*_a: Any, **_k: Any) -> Any:
+            raise exc_cls("late")
+
+        monkeypatch.setattr(writer, "run_sudo_enrol_child", _boom)
+        try:
+            with pytest.raises(exc_cls, match="late"):
+                writer.enrol_station(
+                    batch,
+                    station_name=f"Enrol {exc_kind}",
+                    device=disk_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_asgi_transport(real_fleet_client),
+                    facts_reader=lambda: [d],
+                    confirm_fn=lambda _p: "y",
+                    enrol_child_runner=None,
+                    _allow_sparse_file_for_tests=True,
+                )
+            live = [
+                t
+                for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                if t["station_id"] == w.station_id
+            ]
+            assert live == [], f"token stayed live after {exc_kind}: {live}"
+        finally:
+            disk_path.unlink(missing_ok=True)
+
+    @pytest.mark.parametrize(
+        "exc_kind",
+        ["ValueError", "FileNotFoundError", "PermissionError", "SecretLeakError"],
+    )
+    def test_r4_l4_real_runner_exception_after_sentinel_keeps_minted_token_and_reraise(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        exc_kind: str,
+    ) -> None:
+        """R4 (L4): once sentinel exists (cannot tell if written), token stays valid on reraise."""
+        from _provision import writer, writer_child
+        from _provision.secrets import SecretLeakError
+
+        exc_map: dict[str, type[Exception]] = {
+            "ValueError": ValueError,
+            "FileNotFoundError": FileNotFoundError,
+            "PermissionError": PermissionError,
+            "SecretLeakError": SecretLeakError,
+        }
+        exc_cls = exc_map[exc_kind]
+
+        _b, _c, batch, _s, disk_path, d, w = _write_offline_medium(
+            tmp_path,
+            station_names=(f"Sentinel {exc_kind}",),
+            station_name=f"Sentinel {exc_kind}",
+        )
+
+        def _boom_after_sentinel(plan_path: Path, **_k: Any) -> Any:
+            (plan_path.parent / writer_child.ENROL_FLEET_ENV_SENTINEL_NAME).write_text(
+                "1", encoding="ascii"
+            )
+            raise exc_cls("after-sentinel")
+
+        monkeypatch.setattr(writer, "run_sudo_enrol_child", _boom_after_sentinel)
+        try:
+            with pytest.raises(exc_cls, match="after-sentinel"):
+                writer.enrol_station(
+                    batch,
+                    station_name=f"Sentinel {exc_kind}",
+                    device=disk_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_asgi_transport(real_fleet_client),
+                    facts_reader=lambda: [d],
+                    confirm_fn=lambda _p: "y",
+                    enrol_child_runner=None,
+                    _allow_sparse_file_for_tests=True,
+                )
+            live = [
+                t
+                for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                if t["station_id"] == w.station_id
+            ]
+            assert len(live) == 1, f"token should stay valid after sentinel for {exc_kind}: {live}"
+        finally:
+            disk_path.unlink(missing_ok=True)
