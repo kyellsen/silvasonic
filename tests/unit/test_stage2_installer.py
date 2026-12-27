@@ -1938,7 +1938,7 @@ class TestStage2InstallHostFilesDropinsAndBoundary:
     def test_nhc3_accepts_older_stage2_bundle_without_network_helper_binary(
         self, tmp_path: Path
     ) -> None:
-        """R4: older Stage 2 bundle whose unit starts Python verifies and installs without binary."""
+        """R4: older Stage 2 bundle whose unit starts Python installs without the Rust binary."""
         root, _ = _setup_station_root(tmp_path)
         bin_dir, _log_file, _ = _install_fake_tools(tmp_path, root=root)
         _init_station_env(bin_dir, root)
