@@ -166,8 +166,8 @@ jobs:
       # main_protection ruleset requires both jobs before a PR can merge.
       # Locally the variable is unset and `just ci` runs the web gate itself.
       SILVASONIC_WEB_GATE: skip
-      # Turn missing native Caddy, web/build, Recorder, or BSG-BAT weights into
-      # hard failures rather than silent skips in native smoke and E2E tiers.
+      # Turn missing native Caddy, web/build, Recorder, network-helper, or BSG-BAT
+      # weights into hard failures rather than silent skips in integration, smoke, and E2E tiers.
       SILVASONIC_REQUIRE_NATIVE_TOOLS: "1"
       TIERS_BASE: ${{ needs.plan.outputs.tiers_base }}
 
@@ -218,12 +218,12 @@ jobs:
       - name: Install native audio libraries and Rust toolchain
         if: needs.plan.outputs.need_recorder == 'true'
         run: |
-          # Native audio headers and flac CLI (Build Recorder and system/smoke tests;
-          # matches the rust job's package list).
+          # Native audio headers and flac CLI (Build Network Helper, Build Recorder,
+          # and integration/system/smoke tests; matches the rust job's package list).
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             build-essential libasound2-dev libflac-dev libsoxr-dev flac pkg-config
-          # Rust toolchain for Build Recorder (same setup as the rust job)
+          # Rust toolchain for Build Network Helper and Build Recorder (same setup as the rust job)
           if ! command -v cargo >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --profile minimal
@@ -432,6 +432,9 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --workspace --locked
+
+      - name: Build native binaries
+        run: cargo build --bin silvasonic-recorder --bin silvasonic-network-helper --locked
 
   release:
     name: Native release (${{ matrix.arch }})

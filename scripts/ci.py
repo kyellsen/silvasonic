@@ -1,7 +1,7 @@
 """Full CI pipeline.
 
 Lock → Audit → Containerfile → Lint → Tiers → Release → Type → Rust Static → Web → Unit → Rust Tests
-→ Int → Clear → Build Images → Build Recorder → System → Smoke → E2E.
+→ Build Network Helper → Int → Clear → Build Images → Build Recorder → System → Smoke → E2E.
 
 Dep Audit runs pip-audit to check for known vulnerabilities in dependencies.
 
@@ -53,7 +53,12 @@ from common import Colors, configure_podman_env, configure_test_tmpdir, ensure_i
 from compose import RUNTIME_VAR
 from memory_cap import run_capped
 from pipeline import StageNote, StageReturn
-from rust_gate import build_recorder_binary, check_rust_static, run_rust_tests
+from rust_gate import (
+    build_network_helper_binary,
+    build_recorder_binary,
+    check_rust_static,
+    run_rust_tests,
+)
 from test import (
     cmd_e2e,
     cmd_integration,
@@ -555,6 +560,7 @@ def main(argv: list[str] | None = None) -> None:
         ("Web Gate", _stage_web_gate),
         ("Unit Tests", _stage_unit_tests),
         ("Rust Tests", run_rust_tests),
+        ("Build Network Helper", build_network_helper_binary),
         ("Integration Tests", _stage_integration_tests),
         ("Clear", _stage_clear),
         ("Build Images", build_stage),

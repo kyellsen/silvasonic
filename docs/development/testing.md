@@ -352,6 +352,7 @@ The `just ci` command runs these stages in order:
 | Web Gate            | Yes      | `pnpm run gate` in `web/` (Station app)          |
 | Unit Tests          | Yes      | `@pytest.mark.unit` (parallel)                   |
 | Rust Tests          | Yes      | `cargo test --workspace`                         |
+| Build Network Helper | Yes     | `cargo build` native `silvasonic-network-helper` |
 | Integration Tests   | Yes      | `@pytest.mark.integration` (testcontainers)      |
 | Clear               | Always   | Clean workspace                                  |
 | Build Images        | Always   | `just build`                                     |
@@ -488,6 +489,7 @@ strictly the template's binding vocabulary (`push`, `paths.<tier>`, and
 the Python, YAML, workflow, and Containerfile static stages of `check --full`
 always run (while `Rust Static` follows the `rust` tier), every omitted tier
 stage prints one line (`skipped (no changed path needs it)`),
+`Build Network Helper` runs only when `integration` is selected,
 `Build Images` runs only when a selected stage needs images (`images`, `system`,
 or `smoke` — building only `fleet` when `system` and `images` are not selected),
 and `Build Recorder` runs only when `system` or `smoke` is

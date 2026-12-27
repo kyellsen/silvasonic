@@ -151,9 +151,22 @@ step "unit suite" unit.txt "${heavy[@]}" env \
   -rfEs -p no:cacheprovider --basetemp="$scratch/pytest"
 grep -E '^(FAILED|ERROR) ' "$out/unit.txt" | cut -c1-240 | head -n 20
 
-integration_trigger='^(packages|services|central)/.*\.py$|(^|/)tests/integration/|^(packages|services|central)/.*/migrations/|^migrations/|^(packages|services|central|tests)/(.*/)?fixtures/|^fixtures/'
+cargo_environment() {
+  [ -d "$PWD/.tmp/cargo-home" ] && export CARGO_HOME=$PWD/.tmp/cargo-home
+  if command -v brew > /dev/null; then
+    PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export PKG_CONFIG_PATH
+  fi
+}
+
+integration_trigger='^(packages|services|central)/.*\.py$|(^|/)tests/integration/|^(packages|services|central)/.*/migrations/|^migrations/|^(packages|services|central|tests)/(.*/)?fixtures/|^fixtures/|^crates/silvasonic-network-helper/'
 if touched "$integration_trigger"; then
   if [ -S "$socket" ]; then
+    if [ -f Cargo.toml ] && command -v cargo > /dev/null 2>&1; then
+      cargo_environment
+      step "build network-helper" build_network_helper.txt "${heavy[@]}" \
+        cargo build --bin silvasonic-network-helper --offline --locked
+    fi
     integration_args_raw=$(tier_args cmd_integration) || {
       echo "gate: failed to read cmd_integration from scripts/test.py" >&2
       exit 2
@@ -171,14 +184,6 @@ if touched "$integration_trigger"; then
     echo "gate: integration suite: skipped, no Podman socket at $socket"
   fi
 fi
-
-cargo_environment() {
-  [ -d "$PWD/.tmp/cargo-home" ] && export CARGO_HOME=$PWD/.tmp/cargo-home
-  if command -v brew > /dev/null; then
-    PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    export PKG_CONFIG_PATH
-  fi
-}
 
 if [ -f Cargo.toml ] && touched '^(crates/|Cargo\.(toml|lock)$)'; then
   cargo_environment

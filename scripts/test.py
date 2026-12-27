@@ -43,7 +43,13 @@ from common import (
     print_success,
 )
 from memory_cap import end_process_group, memory_max, run_capped
-from rust_gate import run_rust_tests
+from rust_gate import (
+    build_network_helper_binary,
+    run_rust_tests,
+)
+from rust_gate import (
+    find_tool as find_rust_tool,
+)
 
 # ── Project root = parent of scripts/ ─────────────────────────────────────────
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -541,8 +547,32 @@ def run_unit(*, cov: bool = False) -> int:
     return _pytest("Unit", cmd_unit(cov=cov))
 
 
+def build_network_helper_for_tests() -> int:
+    """Build ``silvasonic-network-helper`` before integration runs when cargo is available.
+
+    Fails if ``SILVASONIC_REQUIRE_NATIVE_TOOLS=1`` or ``CI=true`` and cargo is
+    absent, or if the build itself fails. Without cargo on a local machine,
+    returns 0 so the integration suite's Rust parameter skips with a clear hint.
+    """
+    ci_required = (
+        os.environ.get("SILVASONIC_REQUIRE_NATIVE_TOOLS", "").strip().lower()
+        in ("1", "true", "yes")
+        or os.environ.get("CI", "").strip().lower() == "true"
+    )
+    if find_rust_tool("cargo") is None and not ci_required:
+        return 0
+    try:
+        build_network_helper_binary()
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 1
+    return 0
+
+
 def run_integration(*, cov: bool = False) -> int:
-    """Run integration tests. Returns exit code."""
+    """Build native network-helper (when cargo is available) and run integration tests."""
+    build_rc = build_network_helper_for_tests()
+    if build_rc != 0:
+        return build_rc
     return _pytest("Integration", cmd_integration(cov=cov))
 
 
@@ -920,6 +950,9 @@ def run_test(*, cov: bool = False) -> int:
 
     raw_base = os.environ.get(tiers.TIERS_BASE_VAR, "").strip()
     if not raw_base:
+        build_rc = build_network_helper_for_tests()
+        if build_rc != 0:
+            return build_rc
         py_code = _pytest("Test", cmd_test(cov=cov))
         rust_code = run_rust()
         return py_code if py_code != 0 else rust_code
@@ -937,6 +970,10 @@ def run_test(*, cov: bool = False) -> int:
     need_rust = selection.all_selected or "rust" in selection.tiers
 
     exit_code = 0
+    if need_int:
+        build_rc = build_network_helper_for_tests()
+        if build_rc != 0:
+            return build_rc
     if need_unit and need_int:
         exit_code = _pytest("Test", cmd_test(cov=cov))
     else:
@@ -964,6 +1001,9 @@ def run_test(*, cov: bool = False) -> int:
 
 def run_all(*, cov: bool = False) -> int:
     """Run all non-HW tests (unit+int+system+smoke+e2e+Rust)."""
+    build_rc = build_network_helper_for_tests()
+    if build_rc != 0:
+        return build_rc
     py_code = run_cov_all() if cov else _pytest("All", cmd_all())
     rust_code = run_rust()
     return py_code if py_code != 0 else rust_code
@@ -971,6 +1011,9 @@ def run_all(*, cov: bool = False) -> int:
 
 def run_cov_all() -> int:
     """Run combined coverage tests. Returns exit code."""
+    build_rc = build_network_helper_for_tests()
+    if build_rc != 0:
+        return build_rc
     return _pytest("Cov-All", cmd_cov_all())
 
 

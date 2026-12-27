@@ -1,9 +1,10 @@
-"""Container-free integration tests for native network-helper daemon (ADR-0042, S9-3).
+"""Container-free integration tests for native network-helper daemon (ADR-0042, ADR-0059).
 
-Boots ``python -m silvasonic.network_helper`` as a real subprocess with
-``SILVASONIC_DEVELOPMENT_MODE=false``, ``SILVASONIC_NETWORK_HELPER_ALLOWED_USERS``,
-a nested socket directory emulating ``/run/silvasonic/network-helper/network-helper.sock``,
-and a real ``AF_UNIX`` ``NOTIFY_SOCKET``.
+Boots the selected helper implementation (Python or Rust via ``helper_cmd``) as a
+real subprocess with ``SILVASONIC_DEVELOPMENT_MODE=false``,
+``SILVASONIC_NETWORK_HELPER_ALLOWED_USERS``, a nested socket directory emulating
+``/run/silvasonic/network-helper/network-helper.sock``, and a real ``AF_UNIX``
+``NOTIFY_SOCKET``.
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ import signal
 import socket
 import stat
 import subprocess
-import sys
 import tempfile
 import uuid
 from collections.abc import Iterator
@@ -78,7 +78,7 @@ class TestNativeNetworkHelperSubprocess:
     """Real subprocess checks for ALLOWED_USERS, sd_notify, nested 0660 socket, and JSON logs."""
 
     def test_native_daemon_notifies_ready_serves_allowed_user_emits_json_and_stops(
-        self, short_tmp_dir: Path, tmp_path: Path
+        self, helper_cmd: list[str], short_tmp_dir: Path, tmp_path: Path
     ) -> None:
         current_user = pwd.getpwuid(os.getuid()).pw_name
         nested_dir = short_tmp_dir / "silvasonic" / "network-helper"
@@ -101,7 +101,7 @@ class TestNativeNetworkHelperSubprocess:
                 }
             )
             proc = subprocess.Popen(
-                [sys.executable, "-m", "silvasonic.network_helper"],
+                helper_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -156,7 +156,7 @@ class TestNativeNetworkHelperSubprocess:
                     proc.wait(timeout=5.0)
 
     def test_unknown_allowed_user_exits_nonzero_with_json_error_and_never_binds_socket(
-        self, short_tmp_dir: Path, tmp_path: Path
+        self, helper_cmd: list[str], short_tmp_dir: Path, tmp_path: Path
     ) -> None:
         nested_dir = short_tmp_dir / "silvasonic" / "network-helper"
         nested_dir.mkdir(parents=True)
@@ -177,7 +177,7 @@ class TestNativeNetworkHelperSubprocess:
                 }
             )
             result = subprocess.run(
-                [sys.executable, "-m", "silvasonic.network_helper"],
+                helper_cmd,
                 capture_output=True,
                 text=True,
                 env=env,
@@ -210,7 +210,7 @@ class TestNativeNetworkHelperSubprocess:
 
     @pytest.mark.skipif(os.getuid() == 0, reason="requires non-root caller to differ from root")
     def test_allowed_users_root_rejects_non_root_peer_differing_from_default_self_uid(
-        self, short_tmp_dir: Path, tmp_path: Path
+        self, helper_cmd: list[str], short_tmp_dir: Path, tmp_path: Path
     ) -> None:
         """L5: ALLOWED_USERS=root resolves uid 0 and rejects a non-root caller via SO_PEERCRED."""
         nested_dir = short_tmp_dir / "silvasonic" / "network-helper"
@@ -233,7 +233,7 @@ class TestNativeNetworkHelperSubprocess:
                 }
             )
             proc = subprocess.Popen(
-                [sys.executable, "-m", "silvasonic.network_helper"],
+                helper_cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

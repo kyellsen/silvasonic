@@ -39,6 +39,7 @@ from ._harness import (
     load_wire_vectors,
     make_short_clone_dir,
     remove_tree,
+    require_rust_network_helper_binary,
 )
 from ._nm_standin import (
     NM_802_11_AP_FLAGS_PRIVACY,
@@ -192,6 +193,36 @@ class TestBlackboxBoundary:
             result = await helper.stop()
             assert result.returncode == 0
 
+    def test_missing_rust_binary_skips_locally_and_fails_in_ci(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.delenv(HELPER_BIN_ENV, raising=False)
+        monkeypatch.delenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", raising=False)
+        monkeypatch.delenv("SILVASONIC_BUILT_SERVICES", raising=False)
+        monkeypatch.delenv("CI", raising=False)
+        monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+        with pytest.raises(
+            pytest.skip.Exception, match=r"cargo build -p silvasonic-network-helper"
+        ):
+            require_rust_network_helper_binary(repo_root=tmp_path)
+
+        for env_key, env_val in (
+            ("SILVASONIC_REQUIRE_NATIVE_TOOLS", "1"),
+            ("SILVASONIC_BUILT_SERVICES", "api"),
+            ("CI", "true"),
+        ):
+            monkeypatch.delenv("SILVASONIC_REQUIRE_NATIVE_TOOLS", raising=False)
+            monkeypatch.delenv("SILVASONIC_BUILT_SERVICES", raising=False)
+            monkeypatch.delenv("CI", raising=False)
+            monkeypatch.setenv(env_key, env_val)
+            with pytest.raises(
+                pytest.fail.Exception, match=r"cargo build -p silvasonic-network-helper"
+            ):
+                require_rust_network_helper_binary(repo_root=tmp_path)
+
 
 # --- R5: Private bus isolation, strict NM 1.52 signatures, missing dbus-daemon ---
 
@@ -200,6 +231,7 @@ class TestBlackboxBoundary:
 class TestPrivateBusAndStandin:
     """Proves private bus isolation, strict NM 1.52 type checks, and skip/CI-fail rules."""
 
+    @pytest.mark.usefixtures("helper_cmd")
     async def test_never_reaches_host_system_bus(
         self,
         private_bus: tuple[Path, PrivateDBusDaemon],
@@ -577,6 +609,7 @@ class TestWireVectorsThroughProcess:
             "internal",
         }
 
+    @pytest.mark.usefixtures("helper_cmd")
     @pytest.mark.parametrize("case", _HELPER_CASES, ids=lambda c: c["name"])
     async def test_helper_wire_case(
         self,
@@ -796,6 +829,7 @@ class TestWireVectorsThroughProcess:
                 assert forbidden not in result.stdout
                 assert forbidden not in result.stderr
 
+    @pytest.mark.usefixtures("helper_cmd")
     @pytest.mark.parametrize("case", _OPERATOR_CASES, ids=lambda c: c["name"])
     async def test_operator_case(
         self,
@@ -1637,6 +1671,7 @@ def _send_golden_bytes(payload: dict[str, Any]) -> bytes:
 
 
 @pytest.mark.integration
+@pytest.mark.usefixtures("helper_cmd")
 class TestGoldenAnswersThroughProcess:
     """Holds the live helper binary to every golden response & error file (exact key sets)."""
 
@@ -1949,6 +1984,7 @@ class TestGoldenAnswersThroughProcess:
 
 
 @pytest.mark.integration
+@pytest.mark.usefixtures("helper_cmd")
 class TestOperationsAndSafetyThroughProcess:
     """Full end-to-end behavioural coverage through the external helper process and D-Bus."""
 

@@ -455,6 +455,9 @@ def stage_required(stage_name: str, selected: frozenset[str], *, all_selected: b
     if stage_name in ("Clear", "Build Images"):
         return needs_images(selected)
 
+    if stage_name == "Build Network Helper":
+        return "integration" in selected
+
     if stage_name == "Build Recorder":
         return needs_recorder(selected)
 
