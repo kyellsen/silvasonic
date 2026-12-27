@@ -6414,4 +6414,189 @@ mod clock_rate_tests {
             "F5 microsecond offset jitter (-3 us) must not allow start to go backwards ({start0} -> {start1})"
         );
     }
+
+    #[test]
+    fn f2_r3_rate_estimated_first_log_is_settled_across_seeds_and_long_segments() {
+        // Review 3 Finding 2: on a constant-rate device, the first clock.rate_estimated log
+        // must already be settled (< 10 ppm error) and must not emit spurious extra logs
+        // across many seeds or on 300 s segments.
+        for &(ppm, seeds) in &[(178.0_f64, 50u64), (500.0, 20), (-500.0, 20)] {
+            let rate_hz = 384_000u32;
+            let seg_frames = u64::from(rate_hz) * 10;
+            let real_rate = f64::from(rate_hz) * (1.0 + ppm * 1e-6);
+            let mono_origin_us: i128 = 800_000_000_000;
+            let wall_origin_us: i128 = 1_798_131_000_000_000;
+            for seed in 0..seeds {
+                let mut reg = SegmentMetaRegistry::new_deferred(false)
+                    .with_device_and_rate("hw:2,0", rate_hz);
+                let mut rng = Xorshift64::new(0x3002_0000_0001 ^ (seed << 16) ^ ppm.to_bits());
+                let mut true_elapsed_s = 0.0f64;
+                let ((), logs) = logging::capture_thread_logs(|| {
+                    for k in 0..2_160u64 {
+                        let jitter_s = delivery_jitter_s(&mut rng);
+                        let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                        let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                        reg.resolve_with_clocks(
+                            k,
+                            10,
+                            ws,
+                            wus,
+                            Some(mono_origin_us + obs_us),
+                            0.0,
+                            true,
+                            false,
+                            0.0,
+                        );
+                        reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                        true_elapsed_s += seg_frames as f64 / real_rate;
+                    }
+                });
+                let rate_logs: Vec<f64> = logs
+                    .iter()
+                    .filter(|e| e["event"] == "clock.rate_estimated")
+                    .map(|e| e["ppm"].as_f64().unwrap())
+                    .collect();
+                assert_eq!(
+                    rate_logs.len(),
+                    1,
+                    "F2-R3 ppm={ppm} seed={seed}: expected exactly 1 log in 6 h, got {rate_logs:?}"
+                );
+                assert!(
+                    (rate_logs[0] - ppm).abs() < 10.0,
+                    "F2-R3 ppm={ppm} seed={seed}: first logged ppm {} is >= 10 ppm from true {ppm}",
+                    rate_logs[0]
+                );
+            }
+        }
+
+        // 300 s segments over 2 full days at constant +178 ppm: must emit exactly 1 settled log.
+        let rate_hz = 48_000u32;
+        let seg_dur_s = 300u32;
+        let seg_frames = u64::from(rate_hz) * u64::from(seg_dur_s);
+        let real_rate = f64::from(rate_hz) * (1.0 + 178e-6);
+        let mono_origin_us: i128 = 800_000_000_000;
+        let wall_origin_us: i128 = 1_798_131_000_000_000;
+        for seed in 0..10u64 {
+            let mut reg =
+                SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:2,0", rate_hz);
+            let mut rng = Xorshift64::new(0x3002_0300_0001 ^ seed);
+            let mut true_elapsed_s = 0.0f64;
+            let ((), logs) = logging::capture_thread_logs(|| {
+                for k in 0..576u64 {
+                    let jitter_s = delivery_jitter_s(&mut rng);
+                    let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                    let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                    reg.resolve_with_clocks(
+                        k,
+                        seg_dur_s,
+                        ws,
+                        wus,
+                        Some(mono_origin_us + obs_us),
+                        0.0,
+                        true,
+                        false,
+                        0.0,
+                    );
+                    reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                    true_elapsed_s += seg_frames as f64 / real_rate;
+                }
+            });
+            let rate_logs: Vec<f64> = logs
+                .iter()
+                .filter(|e| e["event"] == "clock.rate_estimated")
+                .map(|e| e["ppm"].as_f64().unwrap())
+                .collect();
+            assert_eq!(
+                rate_logs.len(),
+                1,
+                "F2-R3 seg=300s seed={seed}: expected exactly 1 log in 2 days, got {rate_logs:?}"
+            );
+            assert!(
+                (rate_logs[0] - 178.0).abs() < 10.0,
+                "F2-R3 seg=300s seed={seed}: first logged ppm {} is >= 10 ppm from 178",
+                rate_logs[0]
+            );
+        }
+    }
+
+    #[test]
+    fn f3_r3_late_segment_zero_up_to_half_second_converges_within_10m_at_500ppm() {
+        // Review 3 Finding 3: segment 0 observed up to 0.50 s late at ±500 ppm must still
+        // converge within 50 ms by 10 minutes with seams <= 20 ms and zero wall_drift.
+        for &ppm in &[500.0_f64, -500.0] {
+            for &seg0_late_s in &[0.30_f64, 0.40, 0.475, 0.50] {
+                let rate_hz = 384_000u32;
+                let seg_frames = u64::from(rate_hz) * 10;
+                let real_rate = f64::from(rate_hz) * (1.0 + ppm * 1e-6);
+                let mono_origin_us: i128 = 100_000_000_000;
+                let wall_origin_us: i128 = 1_798_131_000_000_000;
+                let mut reg = SegmentMetaRegistry::new_deferred(false)
+                    .with_device_and_rate("hw:1,0", rate_hz);
+                let mut rng = Xorshift64::new(0x3003_0000_0001 ^ ppm.to_bits());
+                let mut true_elapsed_s = 0.0f64;
+                let mut prev_start_us: Option<i128> = None;
+                let mut max_after_10m_ms = 0.0f64;
+                let mut max_seam_ms = 0.0f64;
+
+                let ((), logs) = logging::capture_thread_logs(|| {
+                    for k in 0..2_160u64 {
+                        let jitter_s = if k == 0 {
+                            seg0_late_s
+                        } else {
+                            0.025 * rng.unit_f64()
+                        };
+                        let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+                        let (ws, wus) = us_to_parts(wall_origin_us + obs_us);
+                        let (s, us, _, _) = reg.resolve_with_clocks(
+                            k,
+                            10,
+                            ws,
+                            wus,
+                            Some(mono_origin_us + obs_us),
+                            0.0,
+                            true,
+                            false,
+                            0.0,
+                        );
+                        reg.record_closed_frames(k, seg_frames, rate_hz, true);
+                        let stated_us = parts_to_us(s, us);
+                        let true_us = wall_origin_us + (true_elapsed_s * 1e6).round() as i128;
+                        if true_elapsed_s >= 600.0 {
+                            let err_ms = (stated_us - true_us).abs() as f64 / 1_000.0;
+                            max_after_10m_ms = max_after_10m_ms.max(err_ms);
+                        }
+                        if let Some(prev) = prev_start_us {
+                            assert!(stated_us > prev);
+                            let seam_ms = ((prev + 10_000_000) - stated_us).abs() as f64 / 1_000.0;
+                            max_seam_ms = max_seam_ms.max(seam_ms);
+                        }
+                        prev_start_us = Some(stated_us);
+                        true_elapsed_s += seg_frames as f64 / real_rate;
+                    }
+                });
+
+                let wall_drifts = logs
+                    .iter()
+                    .filter(|e| e["event"] == "clock.reanchored" && e["reason"] == "wall_drift")
+                    .count();
+                assert_eq!(
+                    wall_drifts, 0,
+                    "F3-R3 ppm={ppm} seg0_late={seg0_late_s}s triggered {wall_drifts} wall_drift"
+                );
+                assert!(
+                    max_after_10m_ms <= 50.0,
+                    "F3-R3 ppm={ppm} seg0_late={seg0_late_s}s max error after 10 min was {max_after_10m_ms:.2} ms > 50 ms"
+                );
+                assert!(
+                    max_seam_ms <= 20.0,
+                    "F3-R3 ppm={ppm} seg0_late={seg0_late_s}s max seam was {max_seam_ms:.2} ms > 20 ms"
+                );
+                assert!(
+                    (reg.estimated_ppm() - ppm).abs() < 15.0,
+                    "F3-R3 ppm={ppm} seg0_late={seg0_late_s}s estimated {:.2} ppm",
+                    reg.estimated_ppm()
+                );
+            }
+        }
+    }
 }
