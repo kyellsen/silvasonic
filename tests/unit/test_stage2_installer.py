@@ -302,6 +302,12 @@ def _build_stage2_tarball(
                 entries[rel] = (src.read_bytes(), False)
 
     if stage == 2:
+        entries["bin/silvasonic-network-helper"] = (
+            _make_fake_network_helper_bytes(
+                release_id if reported_version is None else reported_version,
+            ),
+            True,
+        )
         # Real Stage 2 units, Caddyfile, caddy drop-in, and journald drop-in.
         for src in sorted((_NATIVE_DIR / "stage2" / "systemd").iterdir()):
             if src.is_file():

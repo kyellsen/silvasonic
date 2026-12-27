@@ -1825,6 +1825,7 @@ class TestSystemdAnalyzeVerify:
         for exe_rel in (
             "opt/silvasonic/current/venv/bin/python",
             "opt/silvasonic/current/bin/silvasonic-recorder",
+            "opt/silvasonic/current/bin/silvasonic-network-helper",
             "usr/bin/systemctl",
         ):
             exe = root / exe_rel
