@@ -627,7 +627,17 @@ def _decide_station_actions(
         )
 
     if server_queried:
-        if summary.has_delivered_event and lifecycle == "prepared":
+        unseen_since_write = not _is_seen_since_written(
+            written_at=summary.written_at, last_seen_at=last_seen_at
+        )
+        # Only a station that `deliver` accepts is sent there; any other one gets the action
+        # that has to come first.
+        if (
+            summary.has_delivered_event
+            and lifecycle == "prepared"
+            and not unseen_since_write
+            and recording is True
+        ):
             actions.append(
                 _StationAction(
                     kind="ledger_delivered_server_prepared",
@@ -651,12 +661,17 @@ def _decide_station_actions(
                     reason="not registered on the fleet server",
                 )
             )
-        elif summary.token_status == "none" and last_seen_at is None:
+        elif summary.token_status == "none" and unseen_since_write:
+            seen_note = (
+                "never seen on the fleet server"
+                if last_seen_at is None
+                else "not seen since it was replaced"
+            )
             actions.append(
                 _StationAction(
                     kind="no_token_unseen",
                     command="enrol",
-                    reason="written without a fleet token and never seen on the fleet server",
+                    reason=f"written without a fleet token and {seen_note}",
                     prefix="set fleet_url and run",
                     alt_command="status",
                     alt_prefix="or re-check with",
@@ -665,9 +680,6 @@ def _decide_station_actions(
 
         # Unseen / bootloader diagnostic (only when server was queried, R2 & R3).
         written_dt = parse_utc_timestamp(summary.written_at)
-        unseen_since_write = not _is_seen_since_written(
-            written_at=summary.written_at, last_seen_at=last_seen_at
-        )
         if summary.token_status == "on_medium" and server_doc is not None and unseen_since_write:
             replaced_unseen = last_seen_at is not None
             if written_dt is not None and (now_dt - written_dt) > UNSEEN_BOOTLOADER_THRESHOLD:
@@ -1314,9 +1326,6 @@ def _classify_station_for_deliver(
     if blocking_actions:
         return "stay", blocking_actions[0].format_for_deliver(), server_lifecycle
 
-    if server_doc is None:
-        return "stay", "not registered on the fleet server", None
-
     if server_lifecycle in {"delivered", "reporting"}:
         if summary.has_delivered_event:
             return "already", f"already {server_lifecycle}", server_lifecycle
@@ -1334,18 +1343,8 @@ def _classify_station_for_deliver(
                 "replacement medium not seen since replaced (--unseen override)",
                 server_lifecycle,
             )
-        unseen_action = actions_by_kind.get("unseen_bootloader") or actions_by_kind.get(
-            "unseen_fresh"
-        )
-        if unseen_action is not None:
-            return "stay", unseen_action.format_for_deliver(), server_lifecycle
-        if last_report_at is None:
-            return "stay", "never seen by the fleet server", server_lifecycle
-        return (
-            "stay",
-            "replacement medium never seen by the fleet server since replaced",
-            server_lifecycle,
-        )
+        unseen_action = actions_by_kind.get("unseen_bootloader") or actions_by_kind["unseen_fresh"]
+        return "stay", unseen_action.format_for_deliver(), server_lifecycle
 
     if recording is not True:
         unseen_note = (
@@ -1354,18 +1353,8 @@ def _classify_station_for_deliver(
             if single_station_mode and unseen
             else ""
         )
-        not_rec_action = actions_by_kind.get("not_recording")
-        if not_rec_action is not None:
-            return "stay", f"{not_rec_action.format_for_deliver()}{unseen_note}", server_lifecycle
-        count_note = (
-            f" ({rec_count}/{exp_count})" if rec_count is not None and exp_count is not None else ""
-        )
-        return (
-            "stay",
-            f"did not record in its last report{count_note}{unseen_note}: "
-            "attach the microphone and wait for the next report",
-            server_lifecycle,
-        )
+        not_rec_action = actions_by_kind["not_recording"]
+        return "stay", f"{not_rec_action.format_for_deliver()}{unseen_note}", server_lifecycle
 
     return "deliver", None, server_lifecycle
 

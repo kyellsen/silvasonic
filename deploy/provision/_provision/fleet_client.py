@@ -583,7 +583,7 @@ class FleetAdminClient:
 
         try:
             doc = json.loads(resp_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise FleetUnavailableError(
                 "fleet server returned unreadable body for minted token (HTTP 201)",
                 reason_kind="unreadable_response",
@@ -604,7 +604,11 @@ class FleetAdminClient:
         raw_prefix = doc.get("token_prefix")
         raw_station = doc.get("station_id")
         if raw_station is not None and raw_station != station_id:
-            raise FleetError("fleet server returned mismatched station_id for bound station token")
+            # A token was minted, for whichever station: a lost answer, not a refusal.
+            raise FleetUnavailableError(
+                "fleet server returned mismatched station_id for bound station token",
+                reason_kind="unreadable_response",
+            )
         if (
             not isinstance(raw_id, str)
             or not isinstance(raw_prefix, str)
