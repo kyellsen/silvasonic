@@ -366,7 +366,7 @@ export const benchUnreported = {
 } satisfies FleetSchemas["FleetStation"];
 
 const benchReportedId = "01a24780-1000-7000-8000-000000000002";
-const benchReportedAt = before(30 * 60);
+const benchReportedAt = before(2 * 60);
 const benchMicId = "01a24781-1000-7000-8000-000000000002";
 
 /**
@@ -510,6 +510,41 @@ export const retiredStation = {
       timezone: "Europe/Berlin",
     },
   },
+} satisfies FleetSchemas["FleetStation"];
+
+/** A bench station switched off for three weeks: server keeps `state: "ok"` (L4). */
+const benchSwitchedOffId = "01a24780-1000-7000-8000-000000000006";
+const benchSwitchedOffAt = before(21 * 24 * 3600);
+export const benchSwitchedOff = {
+  ...benchReported,
+  id: benchSwitchedOffId,
+  name: "Heide Alt",
+  registered_name: "Heide Alt",
+  state: "ok",
+  first_report_at: before(22 * 24 * 3600),
+  last_report_at: benchSwitchedOffAt,
+  prepared_at: before(22 * 24 * 3600),
+  report: {
+    ...benchReported.report,
+    id: "01a24782-1000-7000-8000-000000000006",
+    sent_at: benchSwitchedOffAt,
+    station: {
+      ...benchReported.report.station,
+      id: benchSwitchedOffId,
+      name: "Heide Alt",
+    },
+    status: status(1, 1, benchSwitchedOffAt, { critical_count: 0, warning_count: 0 }),
+  },
+} satisfies FleetSchemas["FleetStation"];
+
+/** A station retired before it ever sent a report (L2). */
+export const retiredUnreported = {
+  ...benchUnreported,
+  id: "01a24780-1000-7000-8000-000000000007",
+  name: "Heide Nie",
+  registered_name: "Heide Nie",
+  lifecycle: "retired",
+  group: "heide",
 } satisfies FleetSchemas["FleetStation"];
 
 /** Active `station.duplicate` alert reporting two board serials under one station identity. */

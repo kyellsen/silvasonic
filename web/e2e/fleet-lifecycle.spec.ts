@@ -16,6 +16,7 @@ import { onPhone, playBack, type Schemas } from "./api.ts";
 import {
   benchReported,
   benchStallAlert,
+  benchSwitchedOff,
   benchTroubled,
   benchUnreported,
   degraded,
@@ -25,6 +26,7 @@ import {
   healthy,
   healthyToken,
   retiredStation,
+  retiredUnreported,
   silent,
   silentAlert,
 } from "./fleet.ts";
@@ -383,11 +385,13 @@ test("delivering shows pre-click warnings, handles the five-minute refusal, and 
     "Switch the station off and wait five minutes",
   );
 
-  // Second click succeeds, updates state to On the way, and links back to the bench list.
+  // Second click succeeds, updates state to On the way, scrolls the notice into view, and links back to the bench list.
   await deliverBtn.click();
   await expect(page.getByTestId("fleet-detail-lifecycle")).toHaveText("On the way");
   await expect(page.getByTestId("fleet-deliver-panel")).toHaveCount(0);
   await expect(page.getByTestId("fleet-delivered-notice")).toContainText("Heide 03");
+  await expect(page.getByTestId("fleet-delivered-notice")).toBeInViewport();
+  await expect(page.getByTestId("fleet-back-to-bench")).toBeInViewport();
   await expect(page.getByTestId("fleet-back-to-bench")).toHaveAttribute(
     "href",
     "/stations?lifecycle=prepared",
@@ -472,6 +476,7 @@ test("retiring requires typing the exact name, explains what stops, revokes toke
 
   expect(patchRequests).toEqual([{ lifecycle: "retired" }]);
   await expect(page.getByTestId("fleet-retired-notice")).toBeVisible();
+  await expect(page.getByTestId("fleet-retired-notice")).toBeInViewport();
   await expect(page.getByTestId("fleet-detail-lifecycle")).toHaveText("Retired");
   await expect(page.getByTestId("fleet-station-detail")).toHaveAttribute("data-state", "retired");
   await expect(page.getByTestId("fleet-retire-panel")).toHaveCount(0);
@@ -758,6 +763,119 @@ test("L3: page-cap notice still appears when 20 loaded pages contain zero matchi
   await expect(page.getByTestId("fleet-stations-cut")).toContainText("20");
   const fieldPages = stationRequests.filter((url) => !url.searchParams.has("lifecycle"));
   expect(fieldPages).toHaveLength(20);
+});
+
+test("L2: a station retired before its first report is not told to wait for a report", async ({
+  page,
+}) => {
+  const { timelineRequests } = await mountFleet(page, {
+    stations: [retiredUnreported],
+    alerts: [],
+    tokens: [],
+  });
+
+  await page.goto(`/stations/${retiredUnreported.id}`);
+  await expect(page.getByTestId("fleet-detail-lifecycle")).toHaveText("Retired");
+  const unreported = page.getByTestId("fleet-detail-unreported");
+  await expect(unreported).toContainText("retired before it ever reported");
+  await expect(unreported).not.toContainText("once the first report arrives");
+  await expect(page.getByTestId("fleet-detail-microphones")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-detail-storage")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-detail-timeline")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-token-create")).toHaveCount(0);
+  expect(timelineRequests).toEqual([]);
+});
+
+test("L4: a bench device switched off for weeks shows last reported with a hollow dot, never green or red", async ({
+  page,
+}) => {
+  await mountFleet(page, {
+    stations: [benchSwitchedOff, benchReported],
+    alerts: [],
+  });
+
+  await page.goto("/stations?lifecycle=prepared");
+  const cards = page.getByTestId("fleet-station");
+  await expect(cards).toHaveCount(2);
+
+  // Switched-off bench station (server sends state: "ok" with 21-day-old last_report_at) is quiet, not green or red.
+  const switchedOffCard = cards.nth(0);
+  await expect(switchedOffCard.getByRole("heading")).toHaveText("Heide Alt");
+  await expect(switchedOffCard).toContainText("Last reported: In order");
+  await expect(switchedOffCard.locator('[data-tone="unknown"]')).toHaveCount(1);
+  await expect(switchedOffCard.locator('[data-tone="success"]')).toHaveCount(0);
+  await expect(switchedOffCard.locator('[data-tone="danger"]')).toHaveCount(0);
+
+  // Actively reporting bench station (2 min ago) shows live green dot.
+  const activeCard = cards.nth(1);
+  await expect(activeCard.getByRole("heading")).toHaveText("Heide 02");
+  await expect(activeCard.locator('[data-tone="success"]')).toHaveCount(1);
+
+  // Detail page for switched-off bench device also marks microphones as last reported with hollow dot.
+  await switchedOffCard.getByRole("link", { name: "Heide Alt" }).click();
+  await expect(page.getByTestId("fleet-station-detail")).toBeVisible();
+  await expect(page.getByTestId("fleet-detail-microphones")).toContainText(
+    "Last reported: Recording",
+  );
+  await expect(page.getByTestId("fleet-detail-microphones").locator('[data-tone="success"]')).toHaveCount(
+    0,
+  );
+});
+
+test("R11: retiring shows localized refusal wording for 403 writes_disabled and 409 without server detail", async ({
+  page,
+}) => {
+  const refusals = [
+    {
+      status: 403,
+      code: "writes_disabled",
+      title: "Forbidden",
+      detail: "Server is read-only right now.",
+      expected: "The fleet server does not accept changes right now.",
+    },
+    {
+      status: 409,
+      code: "station_retired",
+      title: "Conflict",
+      detail: "Station already retired on backend.",
+      expected: "This station is already retired and cannot change its lifecycle.",
+    },
+  ];
+  let idx = 0;
+
+  await mountFleet(page, { stations: [healthy], alerts: [] });
+  await page.route(
+    (url) => url.pathname === `/api/v1/stations/${healthy.id}`,
+    async (route) => {
+      if (route.request().method() === "PATCH") {
+        const refusal = refusals[idx++];
+        await route.fulfill({
+          status: refusal?.status ?? 500,
+          contentType: "application/problem+json",
+          body: JSON.stringify({
+            type: `https://docs.silvasonic.de/api/problems#${refusal?.code ?? "internal_error"}`,
+            title: refusal?.title ?? "Error",
+            status: refusal?.status ?? 500,
+            code: refusal?.code ?? "internal_error",
+            detail: refusal?.detail,
+          }),
+        });
+        return;
+      }
+      await route.fallback();
+    },
+  );
+
+  await page.goto(`/stations/${healthy.id}`);
+  for (const refusal of refusals) {
+    await page.getByTestId("fleet-retire-open").click();
+    const dialog = page.getByTestId("fleet-retire-dialog");
+    await dialog.getByTestId("fleet-retire-confirm-input").fill(healthy.name);
+    await dialog.getByTestId("fleet-retire-confirm").click();
+    const error = page.getByTestId("fleet-retire-error");
+    await expect(error).toHaveText(refusal.expected);
+    await expect(error).not.toContainText(refusal.detail);
+  }
 });
 
 test.describe("German and 320 px phone layout", () => {

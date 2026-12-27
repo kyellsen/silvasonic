@@ -4,11 +4,13 @@ import type { FleetSchemas } from "#lib/api/fleet.ts";
 import type { Problem } from "#lib/api/problem.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
+  canCreateStationToken,
   canDeliverStation,
   canRetireStation,
   deliveryWarnings,
   deliveryWarningText,
   lifecycleActionError,
+  unreportedDetailNotice,
   updateFleetStationLifecycle,
 } from "./lifecycle.ts";
 
@@ -178,6 +180,60 @@ describe("deliveryWarnings", () => {
     ]);
     expect(deliveryWarningText(warnings[0] as never)).toContain("1 of 2");
     expect(deliveryWarningText(warnings[1] as never)).toContain("2");
+  });
+
+  it("warns when a bench report carries neither status.recording nor microphones (L6)", () => {
+    const base = makeStation();
+    if (!base.report) throw new Error("expected report");
+    const unknownMics = makeStation({
+      report: {
+        ...base.report,
+        status: null,
+        microphones: null,
+      },
+    });
+    const warnings = deliveryWarnings(unknownMics);
+    expect(warnings).toEqual([{ kind: "microphones_unknown" }]);
+    const first = warnings[0];
+    if (!first) throw new Error("expected warning");
+    expect(deliveryWarningText(first).toLowerCase()).toContain("microphones");
+  });
+});
+
+describe("unreportedDetailNotice (L2/R8) and canCreateStationToken (R12)", () => {
+  it("never tells a retired unreported station to wait for a first report", () => {
+    const retiredUnreported = makeStation({
+      lifecycle: "retired",
+      state: "pending",
+      first_report_at: null,
+      last_report_at: null,
+      report: null,
+    });
+    const preparedUnreported = makeStation({
+      lifecycle: "prepared",
+      state: "pending",
+      first_report_at: null,
+      last_report_at: null,
+      report: null,
+    });
+
+    const retiredText = unreportedDetailNotice(retiredUnreported);
+    expect(retiredText).toBeTruthy();
+    expect(retiredText?.toLowerCase()).toContain("retired");
+    expect(retiredText?.toLowerCase()).not.toContain("once the first report arrives");
+
+    const preparedText = unreportedDetailNotice(preparedUnreported);
+    expect(preparedText).toContain("once the first report arrives");
+
+    expect(unreportedDetailNotice(makeStation())).toBeNull();
+  });
+
+  it("forbids creating tokens for retired stations only", () => {
+    expect(canCreateStationToken({ lifecycle: "retired" })).toBe(false);
+    expect(canCreateStationToken({ lifecycle: "prepared" })).toBe(true);
+    expect(canCreateStationToken({ lifecycle: "delivered" })).toBe(true);
+    expect(canCreateStationToken({ lifecycle: "reporting" })).toBe(true);
+    expect(canCreateStationToken({ lifecycle: undefined })).toBe(true);
   });
 });
 
