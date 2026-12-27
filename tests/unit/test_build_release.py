@@ -448,6 +448,69 @@ Version needs section '.gnu.version_r' contains 3 entries:
         assert errors, f"expected ABI error when {missing_soname} is absent"
         assert any(missing_soname in err for err in errors), errors
 
+    def test_network_helper_abi_check_allows_libc_gcc_loader_and_rejects_audio_libs(self) -> None:
+        """R3: helper ABI list allows only libc family, libgcc_s, and dynamic loader."""
+        assert build_release.DEBIAN13_REQUIRED_NEEDED == frozenset(
+            {"libasound.so.2", "libFLAC.so.14", "libsoxr.so.0", "libc.so.6"}
+        )
+        assert build_release.DEBIAN13_NETWORK_HELPER_REQUIRED_NEEDED == frozenset({"libc.so.6"})
+        assert build_release.DEBIAN13_NETWORK_HELPER_ALLOWED_NEEDED == frozenset(
+            {
+                "libc.so.6",
+                "libm.so.6",
+                "libdl.so.2",
+                "libpthread.so.0",
+                "librt.so.1",
+                "libgcc_s.so.1",
+                "ld-linux-aarch64.so.1",
+                "ld-linux-x86-64.so.2",
+            }
+        )
+
+        readelf_d_ok = "\n".join(
+            [
+                " 0x0000000000000001 (NEEDED) Shared library: [libgcc_s.so.1]",
+                " 0x0000000000000001 (NEEDED) Shared library: [libm.so.6]",
+                " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]",
+                " 0x0000000000000001 (NEEDED) Shared library: [ld-linux-aarch64.so.1]",
+            ]
+        )
+        readelf_v_ok = "\n".join(
+            [
+                "  0x0010:   Name: GLIBC_2.41  Flags: none  Version: 3",
+                "  0x0020:   Name: GCC_4.2.0  Flags: none  Version: 7",
+            ]
+        )
+        ldd_ok = "\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff80c00000)\n"
+        assert (
+            build_release.check_network_helper_debian13_abi_outputs(
+                readelf_d_ok, readelf_v_ok, ldd_ok
+            )
+            == []
+        )
+
+        # Any audio library in the network helper must be refused.
+        for audio_lib in ("libasound.so.2", "libFLAC.so.14", "libsoxr.so.0"):
+            bad_d = f"{readelf_d_ok}\n 0x0000000000000001 (NEEDED) Shared library: [{audio_lib}]\n"
+            errs = build_release.check_network_helper_debian13_abi_outputs(
+                bad_d, readelf_v_ok, ldd_ok
+            )
+            assert any(audio_lib in e for e in errs), f"{audio_lib} was not rejected: {errs}"
+
+        # Newer GLIBC, missing libc, PRIVATE symbol, or unresolved ldd entry must be refused.
+        errs_glibc = build_release.check_network_helper_debian13_abi_outputs(
+            readelf_d_ok,
+            "  0x0010:   Name: GLIBC_2.42  Flags: none  Version: 2\n",
+            ldd_ok,
+        )
+        assert any("GLIBC_2.42" in e for e in errs_glibc), errs_glibc
+        errs_missing_libc = build_release.check_network_helper_debian13_abi_outputs("", "", "")
+        assert any("libc.so.6" in e for e in errs_missing_libc), errs_missing_libc
+        errs_ldd = build_release.check_network_helper_debian13_abi_outputs(
+            readelf_d_ok, readelf_v_ok, "\tlibgcc_s.so.1 => not found\n"
+        )
+        assert any("not found" in e for e in errs_ldd), errs_ldd
+
     def test_main_outermost_json_error_boundary_and_help_exit_codes(
         self,
         tmp_path: Path,

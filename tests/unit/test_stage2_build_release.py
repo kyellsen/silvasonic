@@ -1537,3 +1537,163 @@ class TestStage2CliAndFallbacks:
         assert mem_unit_rel in build_release.REQUIRED_STAGE2_FILES
         assert "deploy/native/ram_dropin.py" not in build_release.REQUIRED_STAGE2_FILES
         assert build_release.classify_artifact_kind(mem_unit_rel, stage=2) == "systemd_unit"
+
+    def test_nhc3_stage2_builds_packs_and_checks_network_helper_in_one_cargo_call(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """R2 & R3: Stage 2 builds both binaries in one cargo call, packs 0755, and ABI-checks."""
+        assert "bin/silvasonic-network-helper" in build_release.REQUIRED_STAGE2_FILES
+        assert "bin/silvasonic-network-helper" not in build_release.REQUIRED_NATIVE_FILES
+
+        fx = _make_stage2_fixture(tmp_path)
+        helper_bin = tmp_path / "silvasonic-network-helper"
+        helper_bin.write_bytes(b"\x7fELFfake-network-helper-binary")
+        helper_bin.chmod(0o755)
+
+        # Stage 1 rejects --network-helper-binary.
+        code_s1 = build_release.main(
+            [
+                "--stage",
+                "1",
+                "--repo-root",
+                str(fx["repo"]),
+                "--arch",
+                "arm64",
+                "--commit",
+                _COMMIT,
+                "--binary",
+                str(fx["binary"]),
+                "--network-helper-binary",
+                str(helper_bin),
+                "--output-dir",
+                str(tmp_path / "out-s1"),
+            ]
+        )
+        err_s1 = json.loads(capsys.readouterr().out)
+        assert code_s1 == 1
+        assert "--network-helper-binary" in err_s1["error"]
+
+        # Stage 2 with only --binary or only --network-helper-binary must fail and say so.
+        for label, extra_args in (
+            ("only_recorder", ["--binary", str(fx["binary"])]),
+            ("only_helper", ["--network-helper-binary", str(helper_bin)]),
+        ):
+            code_one = build_release.main(
+                [
+                    "--stage",
+                    "2",
+                    "--repo-root",
+                    str(fx["repo"]),
+                    "--arch",
+                    "arm64",
+                    "--commit",
+                    _COMMIT,
+                    *extra_args,
+                    "--python-dir",
+                    str(fx["python_dir"]),
+                    "--venv-dir",
+                    str(fx["venv_dir"]),
+                    "--web-dir",
+                    str(fx["web_dir"]),
+                    "--output-dir",
+                    str(tmp_path / f"out-{label}"),
+                ]
+            )
+            err_one = json.loads(capsys.readouterr().out)
+            assert code_one == 1, f"{label}: {err_one}"
+            assert "--binary" in err_one["error"] and "--network-helper-binary" in err_one["error"]
+
+        # Stage 2 without pre-built binaries compiles both in ONE cargo invocation and ABI-checks
+        # both binaries with their respective checks.
+        cargo_calls: list[tuple[list[str], dict[str, str]]] = []
+        target_dir = tmp_path / "cargo-target"
+
+        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if cmd and cmd[0] == "cargo":
+                cargo_calls.append((list(cmd), dict(kwargs.get("env") or {})))
+                rel_dir = target_dir / "release"
+                rel_dir.mkdir(parents=True, exist_ok=True)
+                (rel_dir / "silvasonic-recorder").write_bytes(fx["binary"].read_bytes())
+                (rel_dir / "silvasonic-network-helper").write_bytes(helper_bin.read_bytes())
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            raise AssertionError(f"unexpected subprocess.run: {cmd!r}")
+
+        abi_checked: list[tuple[str, Path, str | None]] = []
+
+        def _fake_verify_recorder(binary_path: Path, *, expected_arch: str | None = None) -> None:
+            abi_checked.append(("recorder", binary_path, expected_arch))
+
+        def _fake_verify_helper(binary_path: Path, *, expected_arch: str | None = None) -> None:
+            abi_checked.append(("network-helper", binary_path, expected_arch))
+
+        real_verify_tb = build_release.verify_tarball_bytecode
+
+        def _verify_with_fixture_mods(tarball_path: Path, **kwargs: Any) -> dict[str, Any]:
+            return real_verify_tb(
+                tarball_path,
+                repo_root=kwargs["repo_root"],
+                required_modules=("synth_station", "synth_station.core", "synth_stdlib_mod"),
+                python_executable=Path(sys.executable),
+            )
+
+        host_arch = build_release._default_arch()
+        monkeypatch.setattr(build_release.subprocess, "run", _fake_run)
+        monkeypatch.setattr(build_release, "verify_debian13_abi", _fake_verify_recorder)
+        monkeypatch.setattr(
+            build_release, "verify_network_helper_debian13_abi", _fake_verify_helper
+        )
+        monkeypatch.setattr(build_release, "verify_tarball_bytecode", _verify_with_fixture_mods)
+
+        out_dir = tmp_path / "out-stage2-cargo"
+        code_ok = build_release.main(
+            [
+                "--stage",
+                "2",
+                "--repo-root",
+                str(fx["repo"]),
+                "--arch",
+                host_arch,
+                "--commit",
+                _COMMIT,
+                "--python-dir",
+                str(fx["python_dir"]),
+                "--venv-dir",
+                str(fx["venv_dir"]),
+                "--web-dir",
+                str(fx["web_dir"]),
+                "--target-dir",
+                str(target_dir),
+                "--built-at",
+                _BUILT_AT,
+                "--verify-debian13-abi",
+                "--output-dir",
+                str(out_dir),
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert code_ok == 0, payload
+        assert len(cargo_calls) == 1, f"expected one cargo call, got {cargo_calls}"
+        cmd, env = cargo_calls[0]
+        assert cmd[:4] == ["cargo", "build", "--release", "--locked"]
+        pkg_args = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "-p" and i + 1 < len(cmd)]
+        assert pkg_args == ["silvasonic-recorder", "silvasonic-network-helper"]
+        assert env["SILVASONIC_RELEASE_VERSION"] == f"0.13.0+{_COMMIT[:8]}"
+        assert abi_checked == [
+            ("recorder", target_dir / "release" / "silvasonic-recorder", host_arch),
+            ("network-helper", target_dir / "release" / "silvasonic-network-helper", host_arch),
+        ]
+
+        raw_tar = _decompress_tar_zst(Path(payload["tarball_path"]))
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
+            member = tf.getmember("bin/silvasonic-network-helper")
+            assert member.isfile()
+            assert member.mode == 0o755
+            mf_fh = tf.extractfile("manifest.json")
+            assert mf_fh is not None
+            manifest = json.loads(mf_fh.read().decode("utf-8"))
+        by_path = {a["path"]: a for a in manifest["artifacts"]}
+        assert by_path["bin/silvasonic-network-helper"]["kind"] == "binary"
+        assert by_path["bin/silvasonic-network-helper"]["executable"] is True
