@@ -568,6 +568,16 @@ class NetworkManagerStandin:
             self._unexport_checkpoint(path)
             self._apply_rollback(rec, auto=True)
 
+    def emit_wifi_state_changed(
+        self,
+        new_state: int,
+        old_state: int,
+        reason: int = 0,
+    ) -> None:
+        """Emit a ``Device.StateChanged`` signal on the Wi-Fi device."""
+        assert self._wifi_dev_iface is not None
+        self._wifi_dev_iface.state_changed(new_state, old_state, reason)
+
     def complete_activation(
         self,
         profile_uuid: str,

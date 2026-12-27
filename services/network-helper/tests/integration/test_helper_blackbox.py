@@ -51,6 +51,7 @@ from ._nm_standin import (
     NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS,
     NM_CHECKPOINT_IFACE,
     NM_DEVICE_IFACE,
+    NM_DEVICE_STATE_ACTIVATED,
     NM_DEVICE_STATE_REASON_DHCP_ERROR,
     NM_DEVICE_STATE_REASON_DHCP_FAILED,
     NM_DEVICE_STATE_REASON_DHCP_START_FAILED,
@@ -3460,7 +3461,22 @@ class TestOperationsAndSafetyThroughProcess:
             assert (final["outcome"], final["reason"]) == ("rolled_back", "wrong_password")
             # The outcome is reported once the station is back, not before.
             st = await helper.call_op("status")
+            assert st["ok"] is True
             assert st["result"]["wifi"]["link"]["network_id"] == old_id
+
+            # H1: emit far more than zbus's 64-message signal queue after way-back activation
+            # and verify the helper remains responsive on subsequent requests.
+            for _ in range(200):
+                standin.emit_wifi_state_changed(
+                    NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_ACTIVATED, 0
+                )
+            await asyncio.sleep(0.05)
+            for _ in range(3):
+                st_after = await helper.call_op("status", timeout_s=15.0)
+                assert st_after["ok"] is True, (
+                    f"Helper went deaf after 200 post-way-back StateChanged signals: {st_after!r}"
+                )
+                assert st_after["result"]["wifi"]["link"]["network_id"] == old_id
         finally:
             assert (await helper.stop()).returncode == 0
 
@@ -4036,6 +4052,66 @@ class TestOperationsAndSafetyThroughProcess:
                 assert got == expected, (
                     f"Equal-strength scan order drifted: {got!r} != {expected!r}"
                 )
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+    async def test_restart_recovery_does_not_hang_after_many_wifi_signals(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """H1: startup return_after_restart must not leave an unpolled StateChanged stream."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        old_id = standin.seed_wifi_profile(
+            ssid="stable-restart-net",
+            password="stable-password-1",
+            active=False,
+        )
+        new_id = standin.seed_wifi_profile(
+            ssid="candidate-restart-net",
+            password="candidate-password-1",
+            active=False,
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        helper.state_dir.mkdir(parents=True, exist_ok=True)
+        helper.state_path.write_text(
+            json.dumps(
+                {
+                    "network_id": new_id,
+                    "ssid": "candidate-restart-net",
+                    "outcome": "running",
+                    "reason": None,
+                    "started_at": "2026-12-27T08:00:00Z",
+                    "finished_at": None,
+                    "replaces_network_id": old_id,
+                }
+            ),
+            encoding="utf-8",
+        )
+        standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+
+        await helper.start()
+        try:
+            final = await _poll_trial_finished(helper, timeout_s=15.0)
+            assert final["outcome"] == "rolled_back"
+            st = await helper.call_op("status", timeout_s=15.0)
+            assert st["ok"] is True
+            assert st["result"]["wifi"]["link"]["network_id"] == old_id
+
+            for _ in range(200):
+                standin.emit_wifi_state_changed(
+                    NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_ACTIVATED, 0
+                )
+            await asyncio.sleep(0.05)
+            for _ in range(3):
+                st_after = await helper.call_op("status", timeout_s=15.0)
+                assert st_after["ok"] is True, (
+                    "Helper went deaf after 200 post-restart-recovery StateChanged signals: "
+                    f"{st_after!r}"
+                )
+                assert st_after["result"]["wifi"]["link"]["network_id"] == old_id
         finally:
             result = await helper.stop()
             assert result.returncode == 0
