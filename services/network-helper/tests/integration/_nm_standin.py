@@ -66,6 +66,12 @@ NM_DEVICE_STATE_REASON_SSID_NOT_FOUND: Final = 53
 
 NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS: Final = 0x02
 
+NM_METERED_UNKNOWN: Final = 0
+NM_METERED_YES: Final = 1
+NM_METERED_NO: Final = 2
+NM_METERED_GUESS_YES: Final = 3
+NM_METERED_GUESS_NO: Final = 4
+
 NM_802_11_AP_FLAGS_PRIVACY: Final = 0x01
 NM_802_11_AP_SEC_KEY_MGMT_PSK: Final = 0x100
 NM_802_11_AP_SEC_KEY_MGMT_802_1X: Final = 0x200
@@ -277,11 +283,12 @@ class StandinState:
     """Mutable state of the NetworkManager 1.52 stand-in, inspectable by tests."""
 
     wireless_enabled: bool = True
-    metered: int = 2  # NM_METERED_NO
+    metered: int = NM_METERED_NO
     has_wifi_device: bool = True
     ethernet_up: bool = False
     ethernet_ipv4: str = "192.0.2.40"
     ethernet_gateway: str = "192.0.2.1"
+    ethernet_metered: int = NM_METERED_NO
 
     active_wifi_uuid: str | None = None
     active_wifi_state: int = NM_ACTIVE_CONNECTION_STATE_UNKNOWN
@@ -291,6 +298,7 @@ class StandinState:
     wifi_ipv4: str | None = None
     wifi_has_default_route: bool = True
     wifi_gateway: str | None = None
+    wifi_metered: int = NM_METERED_NO
     wifi_bitrate_kbps: int = 433_000
     wifi_active_ap: str = "/"
 
@@ -1120,7 +1128,7 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="Metered", sig="u", access=prop_access.READ)
             def metered(self) -> Any:
-                return 2
+                return st.ethernet_metered
 
             @_dbus_signal(
                 dbus_service,
@@ -1158,7 +1166,7 @@ class NetworkManagerStandin:
 
             @_dbus_prop(dbus_service, name="Metered", sig="u", access=prop_access.READ)
             def metered(self) -> Any:
-                return 2
+                return st.wifi_metered
 
             @_dbus_signal(
                 dbus_service,

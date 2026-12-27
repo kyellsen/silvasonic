@@ -255,3 +255,24 @@ class TestTrialStateStoreAndStartupRecovery:
         backend2.seed_wifi_profile(ssid="activating-inmem-2", activating=True)
         radio = await service2.update_wifi(network.UpdateWifiArgs(enabled=False, confirm=True))
         assert radio.enabled is False
+
+    async def test_in_memory_metered_and_null_connected_at(self) -> None:
+        """InMemoryNetworkManagerBackend reports metered and keeps connected_at null by default."""
+        backend = InMemoryNetworkManagerBackend(ethernet_up=True, ethernet_metered=True)
+        pid = backend.seed_wifi_profile(ssid="metered-inmem", active=True)
+        st_eth = await backend.get_radio_state()
+        assert st_eth.uplink is not None
+        assert st_eth.uplink.type == "ethernet"
+        assert st_eth.uplink.metered is True
+        assert st_eth.uplink.connected_at is None
+        assert st_eth.wifi.link is not None
+        assert st_eth.wifi.link.network_id == pid
+        assert st_eth.wifi.link.connected_at is None
+
+        backend.ethernet_up = False
+        backend.wifi_metered = True
+        st_wifi = await backend.get_radio_state()
+        assert st_wifi.uplink is not None
+        assert st_wifi.uplink.type == "wifi"
+        assert st_wifi.uplink.metered is True
+        assert st_wifi.uplink.connected_at is None

@@ -58,6 +58,11 @@ from ._nm_standin import (
     NM_DEVICE_STATE_REASON_SSID_NOT_FOUND,
     NM_DEVICE_STATE_REASON_SUPPLICANT_DISCONNECT,
     NM_IP4_CONFIG_IFACE,
+    NM_METERED_GUESS_NO,
+    NM_METERED_GUESS_YES,
+    NM_METERED_NO,
+    NM_METERED_UNKNOWN,
+    NM_METERED_YES,
     NM_SETTINGS_IFACE,
     NM_SETTINGS_PATH,
     ActivationPlan,
@@ -2934,6 +2939,53 @@ class TestOperationsAndSafetyThroughProcess:
             )
             assert off_act_confirm["ok"] is True
             assert off_act_confirm["result"]["enabled"] is False
+        finally:
+            assert (await helper.stop()).returncode == 0
+
+    async def test_status_reads_device_metered_for_ethernet_and_wifi_and_keeps_connected_at_null(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """R4: uplink.metered tracks Device.Metered (yes/guess-yes); connected_at stays null."""
+        work_dir, daemon, standin = nm_env
+        standin.seed_wifi_profile(
+            ssid="metered-wifi", password="example-password", active=True, ipv4="192.0.2.55"
+        )
+        # Keep root NetworkManager.Metered=NO so tests prove Device.Metered is read.
+        standin.state.metered = NM_METERED_NO
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            cases = [
+                (NM_METERED_UNKNOWN, False),
+                (NM_METERED_YES, True),
+                (NM_METERED_NO, False),
+                (NM_METERED_GUESS_YES, True),
+                (NM_METERED_GUESS_NO, False),
+            ]
+            # 1. Ethernet uplink
+            standin.state.ethernet_up = True
+            for nm_val, expected in cases:
+                standin.state.ethernet_metered = nm_val
+                st = await helper.call_op("status")
+                assert st["ok"] is True
+                uplink = st["result"]["uplink"]
+                assert uplink["type"] == "ethernet"
+                assert uplink["metered"] is expected
+                assert uplink["connected_at"] is None
+
+            # 2. Wi-Fi uplink
+            standin.state.ethernet_up = False
+            for nm_val, expected in cases:
+                standin.state.wifi_metered = nm_val
+                st = await helper.call_op("status")
+                assert st["ok"] is True
+                uplink = st["result"]["uplink"]
+                assert uplink["type"] == "wifi"
+                assert uplink["metered"] is expected
+                assert uplink["connected_at"] is None
+                assert st["result"]["wifi"]["link"]["connected_at"] is None
         finally:
             assert (await helper.stop()).returncode == 0
 
