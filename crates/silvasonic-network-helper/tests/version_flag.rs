@@ -60,3 +60,39 @@ fn version_flag_prints_release_id_without_reading_env_socket_or_bus() {
         assert!(!missing_dir_socket.exists());
     }
 }
+
+/// `--version` prints what `build.rs` hands to the compiler, so the build script itself is
+/// compiled and run here with a release id, without one, and with an empty one.
+#[test]
+fn build_script_hands_the_release_id_to_the_compiler() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = work.path().join("build-script");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let built = Command::new(rustc)
+        .args(["--edition", "2021", "-o"])
+        .arg(&script)
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/build.rs"))
+        .env("CARGO_PKG_VERSION", "1.2.3")
+        .status()
+        .expect("run rustc");
+    assert!(built.success(), "build.rs does not compile: {built:?}");
+
+    for (release_id, expected) in [
+        (Some("0.9.6+1a2b3c4d"), "0.9.6+1a2b3c4d"),
+        (Some(" "), "1.2.3-dev"),
+        (None, "1.2.3-dev"),
+    ] {
+        let mut run = Command::new(&script);
+        run.env_remove("SILVASONIC_RELEASE_VERSION");
+        if let Some(id) = release_id {
+            run.env("SILVASONIC_RELEASE_VERSION", id);
+        }
+        let out = run.output().expect("run the build script");
+        let stdout = String::from_utf8(out.stdout).expect("utf-8 stdout");
+        let handed_over = format!("cargo:rustc-env=SILVASONIC_EFFECTIVE_VERSION={expected}");
+        assert!(
+            stdout.lines().any(|line| line == handed_over),
+            "{release_id:?}: {stdout}"
+        );
+    }
+}

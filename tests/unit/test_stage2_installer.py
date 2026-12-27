@@ -9639,6 +9639,58 @@ class TestS218R2TornReleaseRepair:
         assert out_conf["ok"] is False
         assert "different manifest" in out_conf["error"]
 
+    @pytest.mark.parametrize("wrong", ["recorder", "network_helper"])
+    def test_repair_refuses_a_program_with_another_release_id_before_the_exchange(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        wrong: str,
+    ) -> None:
+        """A torn release is not exchanged for a tree whose program reports another id."""
+        inst = _load_module(f"silvasonic_install_repair_id_{wrong}", _INSTALL_SCRIPT)
+        root, _ = _setup_station_root(tmp_path)
+        bin_dir, _, _ = _install_fake_tools(tmp_path, root=root)
+        _init_station_env(bin_dir, root)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+        good, rel = _build_stage2_tarball(
+            tmp_path / "good", version="0.13.0", commit="d" * 40, stage=2
+        )
+        other = "0.99.9+deadbeef"
+        name, content = {
+            "recorder": ("bin/silvasonic-recorder", _make_fake_recorder_bytes(other)),
+            "network_helper": (
+                "bin/silvasonic-network-helper",
+                _make_fake_network_helper_bytes(other),
+            ),
+        }[wrong]
+        bad, bad_rel = _build_stage2_tarball(
+            tmp_path / "bad",
+            version="0.13.0",
+            commit="d" * 40,
+            stage=2,
+            extra_files={name: (content, True)},
+        )
+        assert bad_rel == rel
+        assert inst.main(["--root", str(root), "install", "--skip-models", str(good)]) == 0
+        capsys.readouterr()
+
+        release_dir = root / "opt" / "silvasonic" / "releases" / rel
+        # A torn manifest: with a readable one the other bundle is refused for that alone.
+        (release_dir / "manifest.json").write_bytes(b"{truncated")
+        before = _tree_digest(release_dir)
+
+        def _no_exchange(stage_dir: Path, final_dir: Path) -> None:
+            raise AssertionError(f"exchanged {final_dir} for an unchecked tree")
+
+        monkeypatch.setattr(inst, "_atomic_exchange_dirs", _no_exchange)
+        code = inst.main(["--root", str(root), "install", "--skip-models", str(bad)])
+        out = json.loads(capsys.readouterr().out)
+        assert code == 4, out
+        assert name in out["error"], out
+        assert _tree_digest(release_dir) == before
+
 
 @pytest.mark.unit
 class TestS218R3RecorderRecordingRollbackTrigger:

@@ -12,6 +12,7 @@ Stage 1 (default, ``--stage 1``) contains:
 
 Stage 2 (``--stage 2``) adds the full station stack (ADR-0042 §2.8, B-8, E-2):
 
+* ``bin/silvasonic-network-helper`` (the native network helper)
 * ``python/`` and ``venv/`` (including pre-compiled PEP 552 ``__pycache__/*.pyc``)
 * ``web/`` (static SvelteKit SPA from ``web/build``)
 * ``share/openapi.yaml`` and ``share/config/{defaults.yml,profiles/*.yml}``
