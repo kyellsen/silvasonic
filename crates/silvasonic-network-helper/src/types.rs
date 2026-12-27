@@ -106,7 +106,7 @@ pub struct WifiTrial {
     pub reason: Option<String>,
     #[serde(with = "rfc3339_utc")]
     pub started_at: OffsetDateTime,
-    #[serde(default, with = "rfc3339_utc_opt")]
+    #[serde(with = "rfc3339_utc_opt")]
     pub finished_at: Option<OffsetDateTime>,
 }
 
