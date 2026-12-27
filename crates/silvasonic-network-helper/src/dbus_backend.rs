@@ -286,7 +286,9 @@ impl DBusNetworkManagerBackend {
                 .await
             {
                 Ok(val) => {
-                    if owned_u32(&val) == Some(NM_DEVICE_TYPE_WIFI) {
+                    let dev_type =
+                        owned_u32(&val).ok_or_else(|| invalid_dbus_prop("DeviceType"))?;
+                    if dev_type == NM_DEVICE_TYPE_WIFI {
                         return Ok(Some(path_str.to_string()));
                     }
                 }
@@ -386,21 +388,15 @@ impl DBusNetworkManagerBackend {
                 Err(BusCallError::Vanished) => continue,
                 Err(err) => return Err(err.into()),
             };
-            if props.get("Type").and_then(owned_str) != Some("802-11-wireless") {
+            if prop_opt_str(&props, "Type")? != Some("802-11-wireless") {
                 continue;
             }
-            let state = props
-                .get("State")
-                .and_then(owned_u32)
-                .unwrap_or(NM_ACTIVE_CONNECTION_STATE_ACTIVATED);
+            let state =
+                prop_opt_u32(&props, "State")?.unwrap_or(NM_ACTIVE_CONNECTION_STATE_ACTIVATED);
             if state != NM_ACTIVE_CONNECTION_STATE_ACTIVATED {
                 continue;
             }
-            let Some(conn_uuid) = props
-                .get("Uuid")
-                .and_then(owned_str)
-                .filter(|s| !s.is_empty())
-            else {
+            let Some(conn_uuid) = prop_opt_str(&props, "Uuid")?.filter(|s| !s.is_empty()) else {
                 continue;
             };
             if let Some(wanted) = network_id {
@@ -408,11 +404,9 @@ impl DBusNetworkManagerBackend {
                     continue;
                 }
             }
-            let is_default = props.get("Default").and_then(owned_bool).unwrap_or(false);
-            let ip4_path = props
-                .get("Ip4Config")
-                .and_then(owned_object_path_str)
-                .unwrap_or_else(|| "/".to_string());
+            let is_default = prop_opt_bool(&props, "Default")?.unwrap_or(false);
+            let ip4_path =
+                prop_opt_object_path(&props, "Ip4Config")?.unwrap_or_else(|| "/".to_string());
             return Ok(Some((conn_uuid.to_string(), is_default, ip4_path)));
         }
         Ok(None)
@@ -450,10 +444,7 @@ impl DBusNetworkManagerBackend {
                 }
             }
         }
-        let has_gateway = props
-            .get("Gateway")
-            .and_then(owned_str)
-            .is_some_and(is_valid_ipv4_gateway);
+        let has_gateway = prop_opt_str(&props, "Gateway")?.is_some_and(is_valid_ipv4_gateway);
         Ok((addr, has_gateway))
     }
 
@@ -464,7 +455,8 @@ impl DBusNetworkManagerBackend {
                 .await
             {
                 Ok(val) => {
-                    if owned_u32(&val).is_some_and(is_device_metered) {
+                    let metered = owned_u32(&val).ok_or_else(|| invalid_dbus_prop("Metered"))?;
+                    if is_device_metered(metered) {
                         return Ok(true);
                     }
                 }
@@ -511,13 +503,9 @@ impl DBusNetworkManagerBackend {
                 Err(BusCallError::Vanished) => continue,
                 Err(err) => return Err(err.into()),
             };
-            let bitrate_bps = props
-                .get("Bitrate")
-                .and_then(owned_u32)
-                .map(|kbps| u64::from(kbps).saturating_mul(1000));
-            let ap_path = props
-                .get("ActiveAccessPoint")
-                .and_then(owned_object_path_str)
+            let bitrate_bps =
+                prop_opt_u32(&props, "Bitrate")?.map(|kbps| u64::from(kbps).saturating_mul(1000));
+            let ap_path = prop_opt_object_path(&props, "ActiveAccessPoint")?
                 .unwrap_or_else(|| "/".to_string());
             if !ap_path.is_empty() && ap_path != "/" {
                 let ap_props = match self.get_all_properties_raw(&ap_path, NM_AP_IFACE).await {
@@ -527,19 +515,12 @@ impl DBusNetworkManagerBackend {
                     }
                     Err(err) => return Err(err.into()),
                 };
-                let ssid = ap_props
-                    .get("Ssid")
-                    .and_then(owned_bytes)
+                let ssid = prop_opt_bytes(&ap_props, "Ssid")?
                     .map(|b| decode_ssid(&b))
                     .unwrap_or_default();
-                let signal_pct = ap_props
-                    .get("Strength")
-                    .and_then(owned_u8)
-                    .map(|s| s.min(100));
-                let band = ap_props
-                    .get("Frequency")
-                    .and_then(owned_u32)
-                    .map(|f| frequency_to_band(f).to_string());
+                let signal_pct = prop_opt_u8(&ap_props, "Strength")?.map(|s| s.min(100));
+                let band =
+                    prop_opt_u32(&ap_props, "Frequency")?.map(|f| frequency_to_band(f).to_string());
                 return Ok((ssid, signal_pct, band, bitrate_bps));
             }
             return Ok((String::new(), None, None, bitrate_bps));
@@ -552,7 +533,7 @@ impl DBusNetworkManagerBackend {
         network_id: &str,
         dev_props: &HashMap<String, OwnedValue>,
     ) -> Result<bool, DomainError> {
-        if dev_props.get("State").and_then(owned_u32) != Some(NM_DEVICE_STATE_ACTIVATED) {
+        if prop_opt_u32(dev_props, "State")? != Some(NM_DEVICE_STATE_ACTIVATED) {
             return Ok(false);
         }
         let Some((_uuid, is_default, active_ip4_path)) =
@@ -560,10 +541,8 @@ impl DBusNetworkManagerBackend {
         else {
             return Ok(false);
         };
-        let dev_ip4 = dev_props
-            .get("Ip4Config")
-            .and_then(owned_object_path_str)
-            .unwrap_or_else(|| "/".to_string());
+        let dev_ip4 =
+            prop_opt_object_path(dev_props, "Ip4Config")?.unwrap_or_else(|| "/".to_string());
         let ip4_path = if !dev_ip4.is_empty() && dev_ip4 != "/" {
             dev_ip4
         } else {
@@ -664,6 +643,73 @@ fn owned_object_path_str(val: &OwnedValue) -> Option<String> {
         .map(|p| p.to_string())
 }
 
+fn invalid_dbus_prop(key: &str) -> DomainError {
+    DomainError::internal(format!("Invalid D-Bus property type for {key}"))
+}
+
+fn prop_opt_u32(
+    props: &HashMap<String, OwnedValue>,
+    key: &str,
+) -> Result<Option<u32>, DomainError> {
+    match props.get(key) {
+        None => Ok(None),
+        Some(v) => owned_u32(v).map(Some).ok_or_else(|| invalid_dbus_prop(key)),
+    }
+}
+
+fn prop_opt_u8(props: &HashMap<String, OwnedValue>, key: &str) -> Result<Option<u8>, DomainError> {
+    match props.get(key) {
+        None => Ok(None),
+        Some(v) => owned_u8(v).map(Some).ok_or_else(|| invalid_dbus_prop(key)),
+    }
+}
+
+fn prop_opt_bool(
+    props: &HashMap<String, OwnedValue>,
+    key: &str,
+) -> Result<Option<bool>, DomainError> {
+    match props.get(key) {
+        None => Ok(None),
+        Some(v) => owned_bool(v)
+            .map(Some)
+            .ok_or_else(|| invalid_dbus_prop(key)),
+    }
+}
+
+fn prop_opt_str<'a>(
+    props: &'a HashMap<String, OwnedValue>,
+    key: &str,
+) -> Result<Option<&'a str>, DomainError> {
+    match props.get(key) {
+        None => Ok(None),
+        Some(v) => owned_str(v).map(Some).ok_or_else(|| invalid_dbus_prop(key)),
+    }
+}
+
+fn prop_opt_bytes(
+    props: &HashMap<String, OwnedValue>,
+    key: &str,
+) -> Result<Option<Vec<u8>>, DomainError> {
+    match props.get(key) {
+        None => Ok(None),
+        Some(v) => owned_bytes(v)
+            .map(Some)
+            .ok_or_else(|| invalid_dbus_prop(key)),
+    }
+}
+
+fn prop_opt_object_path(
+    props: &HashMap<String, OwnedValue>,
+    key: &str,
+) -> Result<Option<String>, DomainError> {
+    match props.get(key) {
+        None => Ok(None),
+        Some(v) => owned_object_path_str(v)
+            .map(Some)
+            .ok_or_else(|| invalid_dbus_prop(key)),
+    }
+}
+
 fn extract_object_paths(val: &OwnedValue) -> Result<Vec<String>, DomainError> {
     let cloned = val
         .try_clone()
@@ -711,15 +757,10 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                 .await
                 .map_err(|_| DomainError::nm_unavailable())?;
 
-            let wifi_enabled = nm_props
-                .get("WirelessEnabled")
-                .and_then(owned_bool)
-                .unwrap_or(false);
+            let wifi_enabled = prop_opt_bool(&nm_props, "WirelessEnabled")?.unwrap_or(false);
             let country = self.country_store.get_country();
             let active_paths = match nm_props.get("ActiveConnections") {
-                Some(val) => {
-                    extract_object_paths(val).map_err(|_| DomainError::nm_unavailable())?
-                }
+                Some(val) => extract_object_paths(val)?,
                 None => Vec::new(),
             };
 
@@ -738,11 +779,9 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                     Err(BusCallError::Vanished) => continue,
                     Err(err) => return Err(err.into()),
                 };
-                let conn_state = props
-                    .get("State")
-                    .and_then(owned_u32)
-                    .unwrap_or(NM_ACTIVE_CONNECTION_STATE_ACTIVATED);
-                let conn_type = props.get("Type").and_then(owned_str).unwrap_or("");
+                let conn_state =
+                    prop_opt_u32(&props, "State")?.unwrap_or(NM_ACTIVE_CONNECTION_STATE_ACTIVATED);
+                let conn_type = prop_opt_str(&props, "Type")?.unwrap_or("");
 
                 if conn_type == "802-11-wireless"
                     && matches!(
@@ -751,9 +790,7 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                             | NM_ACTIVE_CONNECTION_STATE_ACTIVATED
                     )
                 {
-                    let conn_path = props
-                        .get("Connection")
-                        .and_then(owned_object_path_str)
+                    let conn_path = prop_opt_object_path(&props, "Connection")?
                         .unwrap_or_else(|| "/".to_string());
                     let mode = self.read_connection_mode(&conn_path).await?;
                     if mode == "ap" {
@@ -766,20 +803,10 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                     if conn_state != NM_ACTIVE_CONNECTION_STATE_ACTIVATED {
                         continue;
                     }
-                    let is_default = props.get("Default").and_then(owned_bool).unwrap_or(false);
-                    let conn_uuid = props
-                        .get("Uuid")
-                        .and_then(owned_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let conn_id = props
-                        .get("Id")
-                        .and_then(owned_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let ip4_path = props
-                        .get("Ip4Config")
-                        .and_then(owned_object_path_str)
+                    let is_default = prop_opt_bool(&props, "Default")?.unwrap_or(false);
+                    let conn_uuid = prop_opt_str(&props, "Uuid")?.unwrap_or("").to_string();
+                    let conn_id = prop_opt_str(&props, "Id")?.unwrap_or("").to_string();
+                    let ip4_path = prop_opt_object_path(&props, "Ip4Config")?
                         .unwrap_or_else(|| "/".to_string());
                     let device_paths = match props.get("Devices") {
                         Some(v) => extract_object_paths(v)?,
@@ -809,11 +836,9 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                     && conn_state == NM_ACTIVE_CONNECTION_STATE_ACTIVATED
                 {
                     ethernet_up = true;
-                    let is_default = props.get("Default").and_then(owned_bool).unwrap_or(false);
+                    let is_default = prop_opt_bool(&props, "Default")?.unwrap_or(false);
                     if is_default {
-                        let ip4_path = props
-                            .get("Ip4Config")
-                            .and_then(owned_object_path_str)
+                        let ip4_path = prop_opt_object_path(&props, "Ip4Config")?
                             .unwrap_or_else(|| "/".to_string());
                         let device_paths = match props.get("Devices") {
                             Some(v) => extract_object_paths(v)?,
@@ -915,26 +940,17 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                     Err(BusCallError::Vanished) => continue,
                     Err(err) => return Err(err.into()),
                 };
-                let ssid = ap_props
-                    .get("Ssid")
-                    .and_then(owned_bytes)
+                let ssid = prop_opt_bytes(&ap_props, "Ssid")?
                     .map(|b| decode_ssid(&b))
                     .unwrap_or_default();
                 if ssid.is_empty() {
                     continue;
                 }
-                let strength = ap_props
-                    .get("Strength")
-                    .and_then(owned_u8)
-                    .unwrap_or(0)
-                    .min(100);
-                let freq = ap_props
-                    .get("Frequency")
-                    .and_then(owned_u32)
-                    .unwrap_or(2412);
-                let flags = ap_props.get("Flags").and_then(owned_u32).unwrap_or(0);
-                let wpa_flags = ap_props.get("WpaFlags").and_then(owned_u32).unwrap_or(0);
-                let rsn_flags = ap_props.get("RsnFlags").and_then(owned_u32).unwrap_or(0);
+                let strength = prop_opt_u8(&ap_props, "Strength")?.unwrap_or(0).min(100);
+                let freq = prop_opt_u32(&ap_props, "Frequency")?.unwrap_or(2412);
+                let flags = prop_opt_u32(&ap_props, "Flags")?.unwrap_or(0);
+                let wpa_flags = prop_opt_u32(&ap_props, "WpaFlags")?.unwrap_or(0);
+                let rsn_flags = prop_opt_u32(&ap_props, "RsnFlags")?.unwrap_or(0);
                 let known = known_ssids.contains(&ssid);
                 let candidate = VisibleWifiNetwork {
                     ssid: ssid.clone(),
@@ -1244,17 +1260,17 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                     Err(BusCallError::Vanished) => continue,
                     Err(err) => return Err(err.into()),
                 };
-                if props.get("Type").and_then(owned_str) != Some("802-11-wireless") {
+                if prop_opt_str(&props, "Type")? != Some("802-11-wireless") {
                     continue;
                 }
-                let state = props.get("State").and_then(owned_u32).unwrap_or(0);
+                let state = prop_opt_u32(&props, "State")?.unwrap_or(0);
                 if !matches!(
                     state,
                     NM_ACTIVE_CONNECTION_STATE_ACTIVATING | NM_ACTIVE_CONNECTION_STATE_ACTIVATED
                 ) {
                     continue;
                 }
-                if props.get("Uuid").and_then(owned_str) == Some(network_id.as_str()) {
+                if prop_opt_str(&props, "Uuid")? == Some(network_id.as_str()) {
                     return Ok(true);
                 }
             }
@@ -1391,7 +1407,7 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                             .get_all_properties_raw(dev, NM_DEVICE_IFACE)
                             .await
                             .map_err(DomainError::from)?;
-                        let state = props.get("State").and_then(owned_u32).unwrap_or(0);
+                        let state = prop_opt_u32(&props, "State")?.unwrap_or(0);
                         if state == NM_DEVICE_STATE_ACTIVATED
                             && self.check_wifi_connected(&network_id, &props).await?
                         {
