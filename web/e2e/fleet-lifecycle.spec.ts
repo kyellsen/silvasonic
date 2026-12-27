@@ -643,6 +643,78 @@ test("deliver and retire controls respect admin access (writes_enabled and roles
   await expect(page.getByTestId("fleet-retire-panel")).toHaveCount(0);
 });
 
+test("M1: alert drops the 'not sent out' note after a delivered station starts reporting in the field", async ({
+  page,
+}) => {
+  let currentStations: FleetSchemas["FleetStation"][] = [deliveredStation];
+  let currentAlerts: FleetSchemas["FleetAlert"][] = [];
+
+  await playBack(page, {
+    ...fleet,
+    "/alerts": { items: [], next_cursor: null },
+  });
+  await page.route(
+    (url) => url.pathname === "/api/v1/stations",
+    async (route) => {
+      const url = new URL(route.request().url());
+      const lifecycles = listParam(url, "lifecycle");
+      const states = listParam(url, "state");
+      const items = currentStations.filter((station) => {
+        const matchesLifecycle =
+          lifecycles.length === 0
+            ? station.first_report_at !== null
+            : lifecycles.includes(station.lifecycle ?? "reporting");
+        const matchesState = states.length === 0 || states.includes(station.state);
+        return matchesLifecycle && matchesState;
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items, next_cursor: null }),
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname === "/api/v1/alerts",
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ items: currentAlerts, next_cursor: null }),
+      });
+    },
+  );
+
+  await page.goto("/stations?lifecycle=delivered");
+  await expect(page.getByTestId("fleet-station")).toHaveCount(1);
+  await expect(page.getByTestId("fleet-lifecycle-count-delivered")).toHaveText("1");
+
+  // Station arrives in the field, transitions to `reporting`, and raises a critical alert.
+  currentStations = [
+    {
+      ...deliveredStation,
+      name: "Moor 01 Feld",
+      lifecycle: "reporting",
+      state: "error",
+      alerts: { critical_count: 1, warning_count: 0 },
+    },
+  ];
+  currentAlerts = [
+    {
+      ...benchStallAlert,
+      id: "01a24783-9999-7000-8000-000000000001",
+      station_id: deliveredStation.id,
+    },
+  ];
+
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.getByTestId("fleet-lifecycle-count-delivered")).toHaveText("0");
+  const alertRow = page.getByTestId("fleet-alert").first();
+  await expect(alertRow).toBeVisible();
+  await expect(alertRow.getByTestId("fleet-alert-not-sent")).toHaveCount(0);
+  await expect(alertRow).toContainText("Moor 01 Feld");
+});
+
 test.describe("German and 320 px phone layout", () => {
   test.use({ locale: "de-DE" });
 
