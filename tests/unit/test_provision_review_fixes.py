@@ -1193,3 +1193,195 @@ class TestReview3FindingsL4AndL7:
             assert events[0].token_id in live_ids
         finally:
             disk_path.unlink(missing_ok=True)
+
+
+class TestPv8Unreadable201R5:
+    """R5 (L5): a 201 with an unreadable body counts as a lost answer in enrol, write, replace."""
+
+    def test_r5_l5_html_201_on_token_request_is_lost_answer_in_enrol_write_replace(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+    ) -> None:
+        """R5 (L5): transport mints token and answers 201 HTML -> lost-answer path everywhere."""
+        from _provision import fleet_client, ledger, writer
+
+        real_tr = _asgi_transport(real_fleet_client)
+
+        # 1a. enrol (cleanup succeeds): lists once, revokes stray token, zero live tokens left.
+        methods: list[tuple[str, str]] = []
+
+        def _html_201_after_mint(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            methods.append((m, u.split("/api/v1", 1)[-1]))
+            r = real_tr(m, u, h, b, t)
+            if m == "POST" and u.endswith("/station-tokens"):
+                return 201, {"Content-Type": "text/html"}, b"<html>ok</html>"
+            return r
+
+        sub_e = tmp_path / "enrol_html201"
+        sub_e.mkdir()
+        _be, _ce, batch_e, _se, disk_e_path, d_e, w_e = _write_offline_medium(
+            sub_e,
+            station_names=("Enrol Html201",),
+            station_name="Enrol Html201",
+        )
+        try:
+            with pytest.raises(fleet_client.FleetUnavailableError):
+                writer.enrol_station(
+                    batch_e,
+                    station_name="Enrol Html201",
+                    device=disk_e_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_html_201_after_mint,
+                    facts_reader=lambda: [d_e],
+                    confirm_fn=lambda _p: "y",
+                    enrol_child_runner=_enrol_child_for(d_e),
+                    _allow_sparse_file_for_tests=True,
+                )
+            enrol_tokens = [
+                t
+                for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                if t["station_id"] == w_e.station_id
+            ]
+            assert enrol_tokens == [], f"stray token survived 201 HTML: {enrol_tokens}"
+            post_idx = next(i for i, (m, _) in enumerate(methods) if m == "POST")
+            assert [m for m, _ in methods[post_idx + 1 :]] == ["GET", "DELETE"], methods[post_idx:]
+        finally:
+            disk_e_path.unlink(missing_ok=True)
+
+        # 1b. enrol (cleanup fails after 201 HTML): says and records token_may_exist_on_server.
+        post_seen = {"done": False}
+
+        def _html_201_then_down(
+            m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if post_seen["done"]:
+                raise fleet_client.FleetUnavailableError("server down after 201 HTML")
+            r = real_tr(m, u, h, b, t)
+            if m == "POST" and u.endswith("/station-tokens"):
+                post_seen["done"] = True
+                return 201, {"Content-Type": "text/html"}, b"<html>ok</html>"
+            return r
+
+        sub_ef = tmp_path / "enrol_html201_fail"
+        sub_ef.mkdir()
+        _bef, _cef, batch_ef, _sef, disk_ef_path, d_ef, w_ef = _write_offline_medium(
+            sub_ef,
+            station_names=("Enrol Html201 Fail",),
+            station_name="Enrol Html201 Fail",
+        )
+        enrol_fail_msgs: list[str] = []
+        try:
+            with pytest.raises(fleet_client.FleetUnavailableError):
+                writer.enrol_station(
+                    batch_ef,
+                    station_name="Enrol Html201 Fail",
+                    device=disk_ef_path,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_html_201_then_down,
+                    facts_reader=lambda: [d_ef],
+                    confirm_fn=lambda _p: "y",
+                    enrol_child_runner=_enrol_child_for(d_ef),
+                    progress_fn=enrol_fail_msgs.append,
+                    _allow_sparse_file_for_tests=True,
+                )
+            ef_tokens = [
+                t
+                for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                if t["station_id"] == w_ef.station_id
+            ]
+            assert len(ef_tokens) == 1
+            last_ef = ledger.read_ledger(ledger.ledger_path_for_batch(batch_ef))[-1]
+            assert last_ef.token_status == "pending"
+            assert last_ef.token_may_exist_on_server is True
+            assert last_ef.token_pending_reason == "token_request_no_answer"
+            said_ef = "\n".join(enrol_fail_msgs).lower()
+            assert "may exist" in said_ef and "token: pending" in said_ef, said_ef
+        finally:
+            disk_ef_path.unlink(missing_ok=True)
+
+        # 2. write: PUT succeeds, POST gets 201 HTML -> finishes pending with may_exist=True.
+        sub_w = tmp_path / "write_html201"
+        sub_w.mkdir()
+        built_w, cache_w, batch_w, sec_w = _setup_batch_and_cache(
+            sub_w, station_names=("Write Html201",)
+        )
+        disk_w_path = _make_sparse_disk(sub_w / "w.raw")
+        d_w = _disk_info_for_sparse(disk_w_path, serial="W-HTML201")
+        w_msgs: list[str] = []
+        try:
+            res_w = writer.write_station(
+                batch_w,
+                station_name="Write Html201",
+                device=disk_w_path,
+                cache_dir=cache_w,
+                keyring_path=built_w.keyring_path,
+                secret_command=str(sec_w),
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_html_201_after_mint,
+                facts_reader=lambda: [d_w],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_w),
+                progress_fn=w_msgs.append,
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_w.token_status == "pending"
+            assert res_w.token_may_exist_on_server is True
+            w_events = ledger.read_ledger(ledger.ledger_path_for_batch(batch_w))
+            assert w_events[-1].token_may_exist_on_server is True
+            assert any("may exist" in m.lower() for m in w_msgs), w_msgs
+        finally:
+            disk_w_path.unlink(missing_ok=True)
+
+        # 3. replace: PUT succeeds, POST gets 201 HTML -> finishes pending with may_exist=True.
+        sub_r = tmp_path / "replace_html201"
+        sub_r.mkdir()
+        built_r, cache_r, batch_r, sec_r = _setup_batch_and_cache(
+            sub_r, station_names=("Replace Html201",)
+        )
+        disk_r1 = _make_sparse_disk(sub_r / "r1.raw")
+        d_r1 = _disk_info_for_sparse(disk_r1, serial="R1-HTML201")
+        disk_r2 = _make_sparse_disk(sub_r / "r2.raw")
+        d_r2 = _disk_info_for_sparse(disk_r2, serial="R2-HTML201")
+        r_msgs: list[str] = []
+        try:
+            w_orig = writer.write_station(
+                batch_r,
+                station_name="Replace Html201",
+                device=disk_r1,
+                cache_dir=cache_r,
+                keyring_path=built_r.keyring_path,
+                secret_command=str(sec_r),
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=real_tr,
+                facts_reader=lambda: [d_r1],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_r1),
+                _allow_sparse_file_for_tests=True,
+            )
+            assert w_orig.token_status == "minted"
+            res_r = writer.replace_station(
+                batch_r,
+                station_name="Replace Html201",
+                device=disk_r2,
+                cache_dir=cache_r,
+                keyring_path=built_r.keyring_path,
+                secret_command=str(sec_r),
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_html_201_after_mint,
+                facts_reader=lambda: [d_r2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_r2),
+                progress_fn=r_msgs.append,
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_r.token_status == "pending"
+            assert res_r.token_may_exist_on_server is True
+            r_events = ledger.read_ledger(ledger.ledger_path_for_batch(batch_r))
+            assert r_events[-1].token_may_exist_on_server is True
+            assert any("may exist" in m.lower() for m in r_msgs), r_msgs
+        finally:
+            disk_r1.unlink(missing_ok=True)
+            disk_r2.unlink(missing_ok=True)
