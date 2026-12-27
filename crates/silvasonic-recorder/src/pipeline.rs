@@ -97,7 +97,7 @@ const RATE_LOG_HYSTERESIS_PPM: f64 = 20.0;
 /// Why a second-order loop (D2): a first-order filter retains a permanent steady-state
 /// phase lag under any constant crystal frequency offset, whereas a Type II (second-order)
 /// loop drives steady-state phase error to zero for constant drift up to ±1,000 ppm and
-/// tracks slow daily temperature wander (±15 ppm/day) with sub-millisecond lag using O(1)
+/// tracks slow daily temperature wander (±15 ppm/day) with low lag using O(1)
 /// allocation-free `f64` arithmetic independent of nominal sample rate.
 #[derive(Debug, Clone)]
 struct ClockRateEstimator {
