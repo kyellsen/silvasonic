@@ -213,6 +213,56 @@ pub fn validate_socket_parent(socket_path: &Path) -> Result<(), SocketSetupError
     Ok(())
 }
 
+fn bind_chown_listen<F>(
+    socket_path: &Path,
+    socket_mode: u32,
+    gid: Option<u32>,
+    chown_fn: F,
+) -> Result<UnixListener, SocketSetupError>
+where
+    F: FnOnce(&Path, u32) -> std::io::Result<()>,
+{
+    let desired_mask = Mode::from_bits_truncate(0o777 & !(socket_mode & 0o777));
+    let old_mask = umask(desired_mask);
+    let bind_res = StdUnixListener::bind(socket_path);
+    umask(old_mask);
+
+    let std_listener = bind_res.map_err(|e| {
+        SocketSetupError::new(format!(
+            "Failed to bind Unix socket {}: {e}",
+            socket_path.display()
+        ))
+    })?;
+
+    if let Some(target_gid) = gid {
+        if let Err(err) = chown_fn(socket_path, target_gid) {
+            drop(std_listener);
+            let _ = fs::remove_file(socket_path);
+            return Err(SocketSetupError::new(format!(
+                "Failed to set group on socket {}: {err}",
+                socket_path.display()
+            )));
+        }
+    }
+
+    if let Err(err) = std_listener.set_nonblocking(true) {
+        drop(std_listener);
+        let _ = fs::remove_file(socket_path);
+        return Err(SocketSetupError::new(format!(
+            "Failed to configure nonblocking socket {}: {err}",
+            socket_path.display()
+        )));
+    }
+
+    UnixListener::from_std(std_listener).map_err(|e| {
+        let _ = fs::remove_file(socket_path);
+        SocketSetupError::new(format!(
+            "Failed to register Unix socket {}: {e}",
+            socket_path.display()
+        ))
+    })
+}
+
 /// Bind and configure the Unix listener under a scoped `umask`, applying `lchown` before returning.
 pub async fn bind_and_start_server<B: NetworkManagerBackend + 'static>(
     socket_path: &Path,
@@ -258,44 +308,8 @@ pub async fn bind_and_start_server<B: NetworkManagerBackend + 'static>(
     // write lock is active before any client can connect.
     service.reconcile_startup_trial().await;
 
-    let desired_mask = Mode::from_bits_truncate(0o777 & !(socket_mode & 0o777));
-    let old_mask = umask(desired_mask);
-    let bind_res = StdUnixListener::bind(socket_path);
-    umask(old_mask);
-
-    let std_listener = bind_res.map_err(|e| {
-        SocketSetupError::new(format!(
-            "Failed to bind Unix socket {}: {e}",
-            socket_path.display()
-        ))
-    })?;
-
-    if let Some(target_gid) = gid {
-        if let Err(err) = lchown(socket_path, None, Some(target_gid)) {
-            drop(std_listener);
-            let _ = fs::remove_file(socket_path);
-            return Err(SocketSetupError::new(format!(
-                "Failed to set group on socket {}: {err}",
-                socket_path.display()
-            )));
-        }
-    }
-
-    if let Err(err) = std_listener.set_nonblocking(true) {
-        drop(std_listener);
-        let _ = fs::remove_file(socket_path);
-        return Err(SocketSetupError::new(format!(
-            "Failed to configure nonblocking socket {}: {err}",
-            socket_path.display()
-        )));
-    }
-
-    let listener = UnixListener::from_std(std_listener).map_err(|e| {
-        let _ = fs::remove_file(socket_path);
-        SocketSetupError::new(format!(
-            "Failed to register Unix socket {}: {e}",
-            socket_path.display()
-        ))
+    let listener = bind_chown_listen(socket_path, socket_mode, gid, |path, target_gid| {
+        lchown(path, None, Some(target_gid))
     })?;
 
     logging::info(
@@ -616,6 +630,33 @@ mod tests {
 
         let overlong = dir.path().join(format!("{}.sock", "s".repeat(120)));
         assert!(validate_socket_parent(&overlong).is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn socket_is_bound_but_not_listening_when_lchown_runs() {
+        let dir = TempDir::new().expect("tempdir");
+        let sock_path = dir.path().join("helper.sock");
+        let mut connect_err_during_chown: Option<std::io::ErrorKind> = None;
+
+        let listener = bind_chown_listen(&sock_path, 0o660, Some(0), |path, _gid| {
+            assert!(path.exists(), "socket path must already be bound");
+            let mode = fs::metadata(path).expect("meta").mode() & 0o777;
+            assert_eq!(mode, 0o660);
+            connect_err_during_chown = std::os::unix::net::UnixStream::connect(path)
+                .err()
+                .map(|e| e.kind());
+            Ok(())
+        })
+        .expect("bind_chown_listen");
+
+        assert_eq!(
+            connect_err_during_chown,
+            Some(std::io::ErrorKind::ConnectionRefused),
+            "socket must NOT be listening yet when lchown runs (M4)"
+        );
+        // After bind_chown_listen returns, connect() succeeds because listen() has been called.
+        assert!(std::os::unix::net::UnixStream::connect(&sock_path).is_ok());
+        drop(listener);
     }
 
     #[tokio::test(flavor = "current_thread")]
