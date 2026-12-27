@@ -94,7 +94,7 @@ NM_1_52_SETTING_SIGNATURES: Final[dict[tuple[str, str], str]] = {
     ("802-11-wireless", "hidden"): "b",
     ("802-11-wireless", "seen-bssids"): "as",
     ("802-11-wireless", "powersave"): "u",
-    ("802-11-wireless", "cloned-mac-address"): "s",
+    ("802-11-wireless", "assigned-mac-address"): "s",
     ("802-11-wireless-security", "key-mgmt"): "s",
     ("802-11-wireless-security", "psk"): "s",
     ("802-11-wireless-security", "psk-flags"): "u",

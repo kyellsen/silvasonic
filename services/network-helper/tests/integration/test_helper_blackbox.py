@@ -2319,7 +2319,7 @@ class TestOperationsAndSafetyThroughProcess:
                 "802-11-wireless": {
                     "seen-bssids": variant("as", ["02:00:00:00:00:01"]),
                     "powersave": variant("u", 2),
-                    "cloned-mac-address": variant("s", "preserve"),
+                    "assigned-mac-address": variant("s", "preserve"),
                 },
                 "802-1x": {
                     "eap": variant("as", ["peap"]),
@@ -2394,7 +2394,9 @@ class TestOperationsAndSafetyThroughProcess:
             assert rec.settings["connection"]["metered"] == variant("i", 1)
             assert rec.settings["802-11-wireless"]["hidden"] == variant("b", True)
             assert rec.settings["802-11-wireless"]["powersave"] == variant("u", 2)
-            assert rec.settings["802-11-wireless"]["cloned-mac-address"] == variant("s", "preserve")
+            assert rec.settings["802-11-wireless"]["assigned-mac-address"] == variant(
+                "s", "preserve"
+            )
             assert rec.settings["ipv4"]["method"] == variant("s", "manual")
             assert rec.settings["ipv4"]["address-data"].signature == "aa{sv}"
             assert rec.settings["ipv4"]["address-data"].value == [
