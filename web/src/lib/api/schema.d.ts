@@ -1402,9 +1402,10 @@ export interface paths {
         head?: never;
         /**
          * Switch the Wi-Fi radio on or off, or set the Wi-Fi country
-         * @description Switching the radio off while it carries the station's only uplink (no Ethernet link
-         *     is up) would cut the station off: refused with `409 last_uplink` unless `confirm=true`
-         *     is passed. The station never changes the country by itself. While the station accepts
+         * @description Switching the radio off while no Ethernet link is up and Wi-Fi is connected, or still
+         *     connecting, would cut the station off: refused with `409 last_uplink` unless
+         *     `confirm=true` is passed. That holds without a way to the internet too, where `uplink`
+         *     is `null`. The station never changes the country by itself. While the station accepts
          *     no changes (`Info.writes_enabled: false`) this answers `403 writes_disabled`.
          */
         patch: operations["updateWifi"];
@@ -1480,8 +1481,9 @@ export interface paths {
         post?: never;
         /**
          * Forget a known network and its password
-         * @description Removing the network that carries the station's only uplink would cut the station off:
-         *     refused with `409 last_uplink` unless `confirm=true` is passed.
+         * @description Removing the network Wi-Fi is connected or connecting to, while no Ethernet link is up,
+         *     would cut the station off: refused with `409 last_uplink` unless `confirm=true` is
+         *     passed.
          */
         delete: operations["deleteKnownWifiNetwork"];
         options?: never;
