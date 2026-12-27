@@ -817,9 +817,9 @@ test("L4: a bench device switched off for weeks shows last reported with a hollo
   await expect(page.getByTestId("fleet-detail-microphones")).toContainText(
     "Last reported: Recording",
   );
-  await expect(page.getByTestId("fleet-detail-microphones").locator('[data-tone="success"]')).toHaveCount(
-    0,
-  );
+  await expect(
+    page.getByTestId("fleet-detail-microphones").locator('[data-tone="success"]'),
+  ).toHaveCount(0);
 });
 
 test("R11: retiring shows localized refusal wording for 403 writes_disabled and 409 without server detail", async ({

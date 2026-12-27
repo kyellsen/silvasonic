@@ -296,23 +296,43 @@ describe("the Console's stations", () => {
 
   it("never gives a bench station the alarm colour for silence and marks switched-off bench devices idle (L4)", () => {
     const now = new Date("2026-12-05T18:50:00Z");
-    const activeBench = station("A", "ok", {}, {
-      lifecycle: "prepared",
-      last_report_at: "2026-12-05T18:48:00Z",
-    });
-    const switchedOffBench = station("B", "ok", {}, {
-      lifecycle: "prepared",
-      last_report_at: "2026-11-14T18:50:00Z",
-    });
-    const unreportedBench = station("C", "pending", {}, {
-      lifecycle: "prepared",
-      last_report_at: null,
-      report: null,
-    });
-    const fieldOld = station("D", "silent", {}, {
-      lifecycle: "reporting",
-      last_report_at: "2026-11-14T18:50:00Z",
-    });
+    const activeBench = station(
+      "A",
+      "ok",
+      {},
+      {
+        lifecycle: "prepared",
+        last_report_at: "2026-12-05T18:48:00Z",
+      },
+    );
+    const switchedOffBench = station(
+      "B",
+      "ok",
+      {},
+      {
+        lifecycle: "prepared",
+        last_report_at: "2026-11-14T18:50:00Z",
+      },
+    );
+    const unreportedBench = station(
+      "C",
+      "pending",
+      {},
+      {
+        lifecycle: "prepared",
+        last_report_at: null,
+        report: null,
+      },
+    );
+    const fieldOld = station(
+      "D",
+      "silent",
+      {},
+      {
+        lifecycle: "reporting",
+        last_report_at: "2026-11-14T18:50:00Z",
+      },
+    );
 
     expect(BENCH_IDLE_MS).toBe(15 * 60 * 1000);
     expect(isBenchIdle(activeBench, now)).toBe(false);

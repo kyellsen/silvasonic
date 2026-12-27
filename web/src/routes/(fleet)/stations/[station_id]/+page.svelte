@@ -4,7 +4,7 @@
 // detections when a report exists (omitted without empty panels before the
 // first report), paginated alert history with bench-unsent notes, station
 // tokens (locked on retired stations), and admin deliver/retire/remove actions.
-import { untrack } from "svelte";
+import { tick, untrack } from "svelte";
 import { call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
 import { Query, type QueryState } from "#lib/api/query.svelte.ts";
@@ -24,7 +24,12 @@ import DeliverStationPanel from "#lib/fleet/DeliverStationPanel.svelte";
 import FleetAlertsPanel from "#lib/fleet/FleetAlertsPanel.svelte";
 import { groupOf } from "#lib/fleet/filters.ts";
 import { consoleHead } from "#lib/fleet/head.svelte.ts";
-import { canDeliverStation, canRetireStation } from "#lib/fleet/lifecycle.ts";
+import {
+  canCreateStationToken,
+  canDeliverStation,
+  canRetireStation,
+  unreportedDetailNotice,
+} from "#lib/fleet/lifecycle.ts";
 import RemoveStationPanel from "#lib/fleet/RemoveStationPanel.svelte";
 import { canRemoveStation } from "#lib/fleet/remove.ts";
 import {
@@ -34,6 +39,7 @@ import {
   droppedReportsTone,
   formatClockSummary,
   formatSlotSummary,
+  isBenchIdle,
   microphoneNameIn,
   softwareVersionOf,
   stateTone,
@@ -84,6 +90,8 @@ let now = $state(new Date());
 let stationNotFound = $state(false);
 let deliveredNotice = $state<string | null>(null);
 let retiredNotice = $state<string | null>(null);
+let deliveredBanner = $state<HTMLElement | null>(null);
+let retiredBanner = $state<HTMLElement | null>(null);
 const words = fleetWords();
 
 function loadTokens(id: string, how: "refresh" | "load" = "refresh"): void {
@@ -191,17 +199,25 @@ $effect(() => {
   };
 });
 
-function handleDelivered(updated: FleetSchemas["FleetStation"]): void {
+async function handleDelivered(updated: FleetSchemas["FleetStation"]): Promise<void> {
+  stationQuery.abort();
   stationQuery.patch(() => updated);
   deliveredNotice = stationNamesOf(updated).primary;
   retiredNotice = null;
+  await tick();
+  window.scrollTo({ top: 0, behavior: "instant" });
+  deliveredBanner?.focus({ preventScroll: true });
 }
 
-function handleRetired(updated: FleetSchemas["FleetStation"]): void {
+async function handleRetired(updated: FleetSchemas["FleetStation"]): Promise<void> {
+  stationQuery.abort();
   stationQuery.patch(() => updated);
   retiredNotice = stationNamesOf(updated).primary;
   deliveredNotice = null;
   loadTokens(updated.id, "load");
+  await tick();
+  window.scrollTo({ top: 0, behavior: "instant" });
+  retiredBanner?.focus({ preventScroll: true });
 }
 
 function timelineOption(
@@ -266,10 +282,12 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
       {@const report = station.report}
       {@const lifecycle = station.lifecycle}
       {@const isBench = lifecycle === "prepared"}
+      {@const benchIdle = isBenchIdle(station, now)}
       {@const isDelivered = lifecycle === "delivered"}
       {@const isRetired = lifecycle === "retired"}
       {@const silent = !isBench && !isDelivered && !isRetired && station.state === "silent"}
       {@const past = stale !== null}
+      {@const unreportedNotice = unreportedDetailNotice(station)}
       {@const names = stationNamesOf(station)}
       {@const group = groupOf(station)}
       {@const knownStationZone = zoneOf(station)}
@@ -294,7 +312,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
         : isDelivered
           ? ("unknown" as const)
           : isBench
-            ? benchStateTone(station.state, past)
+            ? benchStateTone(station.state, past, benchIdle)
             : past
               ? ("unknown" as const)
               : stateTone(station.state)}
@@ -315,7 +333,9 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
       >
         {#if deliveredNotice}
           <div
-            class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3.5 py-2.5 text-sm text-foreground"
+            bind:this={deliveredBanner}
+            tabindex="-1"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3.5 py-2.5 text-sm text-foreground focus-visible:outline-(length:--arbo-focus-width) focus-visible:outline-ring"
             role="status"
             data-testid="fleet-delivered-notice"
           >
@@ -332,7 +352,9 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
 
         {#if retiredNotice}
           <p
-            class="rounded-lg bg-muted px-3.5 py-2.5 text-sm text-foreground"
+            bind:this={retiredBanner}
+            tabindex="-1"
+            class="rounded-lg bg-muted px-3.5 py-2.5 text-sm text-foreground focus-visible:outline-(length:--arbo-focus-width) focus-visible:outline-ring"
             role="status"
             data-testid="fleet-retired-notice"
           >
@@ -382,7 +404,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
               {:else}
                 {isBench && station.state === "silent"
                   ? stationLifecycleLabel("prepared")
-                  : reportedLabel(stationStateLabel(station.state), past)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}:
+                  : reportedLabel(stationStateLabel(station.state), past || benchIdle)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}:
                   {formatRelative(new Date(station.last_report_at), now, i18n.locale)}{/if}
               {/if}
             </p>
@@ -438,9 +460,9 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
         <div class="grid gap-4 {report !== null ? 'lg:grid-cols-2' : ''}">
           <Panel title={m.fleet_station_status_title()} follows={report !== null ? "now" : undefined}>
             <div data-testid="fleet-detail-status">
-              {#if report === null}
+              {#if unreportedNotice}
                 <p class="mb-3 text-sm text-muted-foreground" data-testid="fleet-detail-unreported">
-                  {m.fc_detail_not_reported_text()}
+                  {unreportedNotice}
                 </p>
               {/if}
               <Facts
@@ -576,7 +598,12 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                       {@const activity = microphone.recording}
                       <li class="flex flex-wrap items-center gap-2 py-2.5">
                         <StateDot
-                          tone={isRetired || isDelivered || silent || past || activity.state === "unknown"
+                          tone={isRetired ||
+                          isDelivered ||
+                          benchIdle ||
+                          silent ||
+                          past ||
+                          activity.state === "unknown"
                             ? "unknown"
                             : recordingTone(activity)}
                         />
@@ -589,7 +616,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                         <span class="shrink-0 text-muted-foreground">
                           {reportedLabel(
                             recordingStateLabel(activity.state),
-                            isRetired || isDelivered || silent || past,
+                            isRetired || isDelivered || benchIdle || silent || past,
                           )}{#if activity.last_segment_at}{" · "}{formatRelative(
                               new Date(activity.last_segment_at),
                               now,
@@ -695,7 +722,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           stationName={names.primary}
           tokens={tokensQuery.state}
           {now}
-          retired={isRetired}
+          retired={!canCreateStationToken(station)}
           onchange={() => loadTokens(station.id, "load")}
         />
 

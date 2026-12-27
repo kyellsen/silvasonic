@@ -20,6 +20,13 @@ export const STATION_PAGE_LIMIT = 100;
 /** Upper bound of pages followed per round so a runaway server never causes a request storm. */
 export const MAX_STATION_PAGES = 20;
 
+/**
+ * Duration (15 min, matching ADR-0047 §2.6 silence) after which a `prepared`
+ * bench station's last report counts as historical (switched off on the bench)
+ * rather than live.
+ */
+export const BENCH_IDLE_MS = 15 * 60 * 1000;
+
 const KNOWN_LIFECYCLES = new Set<string>(["prepared", "delivered", "reporting", "retired"]);
 
 /**
@@ -111,11 +118,26 @@ export function stateTone(state: string): Tone | "unknown" {
 }
 
 /**
- * State dot tone for a `prepared` bench station: never shows the alarm colour
- * for silence (a switched-off bench device is normal).
+ * Whether a `prepared` bench station has been quiet longer than `BENCH_IDLE_MS`
+ * (switched off on the bench: normal, shown as last reported rather than live).
  */
-export function benchStateTone(state: string, past = false): Tone | "unknown" {
-  if (past || state === "silent" || state === "pending") return "unknown";
+export function isBenchIdle(
+  station: Pick<FleetStation, "lifecycle" | "last_report_at">,
+  now: Date,
+): boolean {
+  if (station.lifecycle !== "prepared" || !station.last_report_at) return false;
+  const lastMs = Date.parse(station.last_report_at);
+  if (Number.isNaN(lastMs)) return false;
+  return now.getTime() - lastMs >= BENCH_IDLE_MS;
+}
+
+/**
+ * State dot tone for a `prepared` bench station: never shows the alarm colour
+ * for silence, and uses a hollow dot once the bench device is switched off
+ * (`idle = true`) so weeks-old reports never read as live green.
+ */
+export function benchStateTone(state: string, past = false, idle = false): Tone | "unknown" {
+  if (past || idle || state === "silent" || state === "pending") return "unknown";
   return stateTone(state);
 }
 

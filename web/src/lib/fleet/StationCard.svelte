@@ -30,6 +30,7 @@ import {
   detectionsToday,
   formatClockSummary,
   formatSlotSummary,
+  isBenchIdle,
   isUnknownLifecycle,
   softwareVersionOf,
   stateTone,
@@ -50,6 +51,7 @@ let {
 
 let lifecycle = $derived(station.lifecycle);
 let isBench = $derived(lifecycle === "prepared");
+let benchIdle = $derived(isBenchIdle(station, now));
 let isDelivered = $derived(lifecycle === "delivered");
 let isRetired = $derived(lifecycle === "retired");
 let unknownLifecycle = $derived(isUnknownLifecycle(lifecycle));
@@ -78,7 +80,7 @@ let stateId = $derived(`station-state-${station.id}`);
 let dotTone = $derived.by(() => {
   if (isRetired) return "neutral" as const;
   if (isDelivered) return "unknown" as const;
-  if (isBench) return benchStateTone(station.state, past);
+  if (isBench) return benchStateTone(station.state, past, benchIdle);
   return past ? ("unknown" as const) : stateTone(station.state);
 });
 
@@ -149,7 +151,7 @@ function silentSince(since: string): string {
           {:else}
             {station.state === "silent"
               ? stationLifecycleLabel("prepared")
-              : reportedLabel(stationStateLabel(station.state), past)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}: {formatRelative(
+              : reportedLabel(stationStateLabel(station.state), past || benchIdle)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}: {formatRelative(
                 new Date(station.last_report_at),
                 now,
                 i18n.locale,

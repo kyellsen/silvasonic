@@ -13,6 +13,7 @@ export type LifecycleTarget = FleetSchemas["StationLifecycleUpdate"]["lifecycle"
 export type DeliveryWarning =
   | { kind: "never_reported" }
   | { kind: "microphones_not_recording"; recording: number; expected: number }
+  | { kind: "microphones_unknown" }
   | { kind: "open_critical_alert"; count: number };
 
 /** Whether the current viewer may mark a `prepared` station as delivered. */
@@ -64,6 +65,8 @@ export function deliveryWarnings(station: FleetStation): DeliveryWarning[] {
           expected: expected.length,
         });
       }
+    } else {
+      warnings.push({ kind: "microphones_unknown" });
     }
   }
   if (station.alerts.critical_count > 0) {
@@ -82,11 +85,32 @@ export function deliveryWarningText(warning: DeliveryWarning): string {
         recording: warning.recording,
         expected: warning.expected,
       });
+    case "microphones_unknown":
+      return m.fc_deliver_warn_microphones_unknown();
     case "open_critical_alert":
       return warning.count === 1
         ? m.fc_deliver_warn_critical_alerts_one()
         : m.fc_deliver_warn_critical_alerts({ count: warning.count });
   }
+}
+
+/**
+ * Notice shown on `/stations/<id>` while `station.report` is null, distinguishing
+ * a retired station (whose reports are refused for good) from one waiting for its
+ * first report. Returns null once a report exists.
+ */
+export function unreportedDetailNotice(
+  station: Pick<FleetStation, "lifecycle" | "report">,
+): string | null {
+  if (station.report !== null) return null;
+  return station.lifecycle === "retired"
+    ? m.fc_detail_retired_unreported_text()
+    : m.fc_detail_not_reported_text();
+}
+
+/** Whether a station may receive new station tokens in the Console (`retired` is forbidden). */
+export function canCreateStationToken(station: Pick<FleetStation, "lifecycle">): boolean {
+  return station.lifecycle !== "retired";
 }
 
 /**
