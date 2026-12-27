@@ -502,6 +502,11 @@ jobs:
                 --target-dir /tmp/cargo-target \
                 --output-dir /work/.tmp/releases \
                 --verify-debian13-abi
+              RELEASE_ID=$(python3 -c "import sys; from pathlib import Path; sys.path.insert(0, \"scripts\"); import build_release; print(f\"{build_release.read_workspace_version(Path(\".\"))}+{sys.argv[1][:8]}\")" "$COMMIT_SHA")
+              SILVASONIC_RELEASE_VERSION="$RELEASE_ID" \
+                cargo build --release --locked -p silvasonic-network-helper --target-dir /tmp/cargo-target
+              test "$(/tmp/cargo-target/release/silvasonic-network-helper --version)" = "silvasonic-network-helper ${RELEASE_ID}"
+              python3 -c "import sys; from pathlib import Path; sys.path.insert(0, \"scripts\"); import build_release; build_release.verify_network_helper_debian13_abi(Path(\"/tmp/cargo-target/release/silvasonic-network-helper\"), expected_arch=sys.argv[1])" "$TARGET_ARCH"
             '
 
       - name: Upload release tarball
