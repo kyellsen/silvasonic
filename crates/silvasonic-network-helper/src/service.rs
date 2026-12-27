@@ -1,0 +1,902 @@
+//! Core domain logic and ADR-0048 §2.1–§2.4 safety orchestration.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use time::OffsetDateTime;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+use crate::backend::{DomainError, NetworkManagerBackend};
+use crate::logging;
+use crate::state::TrialStateStore;
+use crate::types::{
+    AddNetworkArgs, ConnectArgs, KnownWifiNetwork, NetworkList, NetworkStatus, NetworkUpdated,
+    PasswordUpdate, RemoveNetworkArgs, ScanResult, UpdateNetworkArgs, UpdateWifiArgs, WifiRadio,
+    WifiTrial,
+};
+
+const RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const RETURN_LIMIT_S: f64 = 30.0;
+const RETURN_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const RETURN_ATTEMPTS: u32 = 3;
+
+/// Panic guard for background trial watchers: if a watcher unwinds due to a panic
+/// (NOT normal shutdown abort), marks the trial rolled back so writes are never wedged.
+struct TrialRunningGuard {
+    last_trial: Arc<StdMutex<Option<WifiTrial>>>,
+    state_store: TrialStateStore,
+    trial: WifiTrial,
+    completed: bool,
+}
+
+impl Drop for TrialRunningGuard {
+    fn drop(&mut self) {
+        if !self.completed && std::thread::panicking() {
+            let mut finished = self.trial.clone();
+            finished.outcome = "rolled_back".to_string();
+            finished.reason = Some("timeout".to_string());
+            finished.finished_at = Some(OffsetDateTime::now_utc());
+            self.state_store.save(&finished);
+            let mut guard = self.last_trial.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(finished);
+        }
+    }
+}
+
+/// Implements all eight network helper operations and ADR-0048 safety rules.
+pub struct NetworkHelperService<B: NetworkManagerBackend + 'static> {
+    backend: Arc<B>,
+    trial_timeout_s: u32,
+    state_store: TrialStateStore,
+    last_trial: Arc<StdMutex<Option<WifiTrial>>>,
+    trial_task: Mutex<Option<JoinHandle<()>>>,
+    write_lock: Mutex<()>,
+}
+
+impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
+    pub fn new(backend: Arc<B>, state_path: Option<PathBuf>, trial_timeout_s: u32) -> Arc<Self> {
+        let state_store = TrialStateStore::new(state_path);
+        let loaded = state_store.load();
+        Arc::new(Self {
+            backend,
+            trial_timeout_s,
+            state_store,
+            last_trial: Arc::new(StdMutex::new(loaded)),
+            trial_task: Mutex::new(None),
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn last_trial(&self) -> Option<WifiTrial> {
+        self.last_trial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_last_trial(&self, value: Option<WifiTrial>) {
+        let mut guard = self.last_trial.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = value;
+    }
+
+    fn is_trial_running(&self) -> bool {
+        self.last_trial()
+            .is_some_and(|trial| trial.outcome == "running")
+    }
+
+    fn require_no_trial_running(&self) -> Result<(), DomainError> {
+        if self.is_trial_running() {
+            return Err(DomainError::trial_running());
+        }
+        Ok(())
+    }
+
+    /// Schedule background reconciliation for a persisted `running` trial.
+    ///
+    /// Order safety: called BEFORE binding/listening on the Unix socket so any write arriving
+    /// immediately after `READY=1` sees `last_trial.outcome == "running"` and is refused with
+    /// `trial_running`; otherwise a client could add a profile while a live NetworkManager
+    /// checkpoint still exists (and `DELETE_NEW_CONNECTIONS` rollback would wipe it) or collide
+    /// with the active checkpoint. Startup itself never waits on NetworkManager.
+    pub async fn reconcile_startup_trial(self: &Arc<Self>) {
+        let Some(trial) = self.last_trial() else {
+            return;
+        };
+        if trial.outcome != "running" {
+            return;
+        }
+        let service = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            service.monitor_recovered_trial(trial).await;
+        });
+        let mut task_guard = self.trial_task.lock().await;
+        *task_guard = Some(handle);
+    }
+
+    /// Cancel any active background trial monitor cleanly during daemon shutdown.
+    pub async fn shutdown(&self) {
+        let handle = self.trial_task.lock().await.take();
+        if let Some(h) = handle {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+
+    // --- Operations ----------------------------------------------------------
+
+    pub async fn status(&self) -> Result<NetworkStatus, DomainError> {
+        let state = self.backend.get_radio_state().await?;
+        Ok(NetworkStatus {
+            uplink: state.uplink,
+            wifi: state.wifi,
+            last_trial: self.last_trial(),
+        })
+    }
+
+    pub async fn update_wifi(&self, args: UpdateWifiArgs) -> Result<WifiRadio, DomainError> {
+        let _write_guard = self.write_lock.lock().await;
+        self.require_no_trial_running()?;
+        if args.enabled == Some(false) && !args.confirm {
+            let state = self.backend.get_radio_state().await?;
+            if state.wifi_connected_or_connecting && !state.ethernet_up {
+                return Err(DomainError::last_uplink());
+            }
+        }
+        if let Some(country) = args.country {
+            self.backend.set_wifi_country(country).await?;
+        }
+        if let Some(enabled) = args.enabled {
+            self.backend.set_wifi_enabled(enabled).await?;
+        }
+        Ok(self.backend.get_radio_state().await?.wifi)
+    }
+
+    pub async fn scan(&self) -> Result<ScanResult, DomainError> {
+        let items = self.backend.scan_wifi().await?;
+        Ok(ScanResult { items })
+    }
+
+    pub async fn list_networks(&self) -> Result<NetworkList, DomainError> {
+        let items = self.backend.list_wifi_profiles().await?;
+        Ok(NetworkList { items })
+    }
+
+    pub async fn add_network(&self, args: AddNetworkArgs) -> Result<KnownWifiNetwork, DomainError> {
+        let _write_guard = self.write_lock.lock().await;
+        self.require_no_trial_running()?;
+        self.backend
+            .add_wifi_profile(args.ssid, args.password, args.hidden, args.priority)
+            .await
+    }
+
+    pub async fn update_network(
+        self: &Arc<Self>,
+        args: UpdateNetworkArgs,
+    ) -> Result<NetworkUpdated, DomainError> {
+        let _write_guard = self.write_lock.lock().await;
+        self.require_no_trial_running()?;
+        let existing = self
+            .backend
+            .get_wifi_profile(args.network_id.clone())
+            .await?;
+
+        let (update_password, new_password) = match args.password {
+            PasswordUpdate::Unchanged => (false, None),
+            PasswordUpdate::Set(pw) => (true, pw),
+        };
+
+        if update_password && existing.active {
+            // Order safety: create the Wi-Fi checkpoint BEFORE adding the replacement profile;
+            // otherwise NetworkManager's DELETE_NEW_CONNECTIONS snapshot would already include
+            // the untested replacement and would not delete it on rollback, or an AddConnection
+            // failure would leave the station without a rollback boundary.
+            let checkpoint_id = self
+                .backend
+                .create_wifi_checkpoint(self.trial_timeout_s, true)
+                .await?;
+            let replacement = match self
+                .backend
+                .clone_wifi_profile(
+                    existing.id.clone(),
+                    new_password,
+                    args.hidden,
+                    args.priority,
+                )
+                .await
+            {
+                Ok(prof) => prof,
+                Err(err) => {
+                    let _ = self.backend.rollback_checkpoint(checkpoint_id).await;
+                    return Err(err);
+                }
+            };
+            let trial = self
+                .start_trial(
+                    replacement.id,
+                    replacement.ssid,
+                    Some(existing.id),
+                    checkpoint_id,
+                )
+                .await?;
+            return Ok(NetworkUpdated::Trial(trial));
+        }
+
+        let updated = self
+            .backend
+            .update_wifi_profile(
+                args.network_id,
+                update_password,
+                new_password,
+                args.hidden,
+                args.priority,
+            )
+            .await?;
+        Ok(NetworkUpdated::Network(updated))
+    }
+
+    pub async fn remove_network(&self, args: RemoveNetworkArgs) -> Result<(), DomainError> {
+        let _write_guard = self.write_lock.lock().await;
+        self.require_no_trial_running()?;
+        let existing = self
+            .backend
+            .get_wifi_profile(args.network_id.clone())
+            .await?;
+        if !args.confirm {
+            let in_use = existing.active
+                || self
+                    .backend
+                    .is_wifi_profile_active_or_activating(args.network_id.clone())
+                    .await?;
+            if in_use {
+                let state = self.backend.get_radio_state().await?;
+                if !state.ethernet_up {
+                    return Err(DomainError::last_uplink());
+                }
+            }
+        }
+        self.backend.remove_wifi_profile(args.network_id).await
+    }
+
+    pub async fn connect(self: &Arc<Self>, args: ConnectArgs) -> Result<WifiTrial, DomainError> {
+        let _write_guard = self.write_lock.lock().await;
+        self.require_no_trial_running()?;
+        let target = self.backend.get_wifi_profile(args.network_id).await?;
+        // Order safety: create the Wi-Fi checkpoint BEFORE activating the candidate profile;
+        // otherwise a failed activation or helper crash leaves NetworkManager with no checkpoint
+        // to roll back to, cutting the station off.
+        let checkpoint_id = self
+            .backend
+            .create_wifi_checkpoint(self.trial_timeout_s, true)
+            .await?;
+        self.start_trial(target.id, target.ssid, None, checkpoint_id)
+            .await
+    }
+
+    // --- Checkpoint trial orchestration --------------------------------------
+
+    async fn start_trial(
+        self: &Arc<Self>,
+        network_id: String,
+        ssid: String,
+        replaces_network_id: Option<String>,
+        checkpoint_id: String,
+    ) -> Result<WifiTrial, DomainError> {
+        let prev_trial = self.last_trial();
+        let trial = WifiTrial {
+            network_id: network_id.clone(),
+            replaces_network_id,
+            ssid,
+            outcome: "running".to_string(),
+            reason: None,
+            started_at: OffsetDateTime::now_utc(),
+            finished_at: None,
+        };
+        // Order safety: persist last_trial.json (outcome="running") BEFORE calling
+        // ActivateConnection; if the helper is SIGKILLed while ActivateConnection is in flight,
+        // the restarted helper must already know a trial and checkpoint are live so it holds the
+        // write lock until NetworkManager resolves the checkpoint.
+        self.set_last_trial(Some(trial.clone()));
+        self.state_store.save(&trial);
+
+        let previous = match self.backend.active_wifi_profile().await {
+            Ok(prev) => prev,
+            Err(err) => {
+                let _ = self.backend.rollback_checkpoint(checkpoint_id).await;
+                self.restore_previous_trial(prev_trial);
+                return Err(err);
+            }
+        };
+
+        if let Err(err) = self.backend.activate_wifi_profile(network_id).await {
+            let _ = self.backend.rollback_checkpoint(checkpoint_id).await;
+            if let Some(prev_id) = previous {
+                self.return_to(&prev_id, false).await;
+            }
+            self.restore_previous_trial(prev_trial);
+            return Err(err);
+        }
+
+        let service = Arc::clone(self);
+        let trial_for_task = trial.clone();
+        let handle = tokio::spawn(async move {
+            service
+                .monitor_trial(trial_for_task, checkpoint_id, previous)
+                .await;
+        });
+        let mut task_guard = self.trial_task.lock().await;
+        *task_guard = Some(handle);
+        Ok(trial)
+    }
+
+    fn restore_previous_trial(&self, prev_trial: Option<WifiTrial>) {
+        self.set_last_trial(prev_trial.clone());
+        match prev_trial {
+            Some(prev) => self.state_store.save(&prev),
+            None => self.state_store.clear(),
+        }
+    }
+
+    /// Commit active checkpoints, persist the `connected` outcome to disk, and ONLY THEN delete
+    /// the replaced profile.
+    ///
+    /// Order safety:
+    /// 1. Destroying the checkpoint first ensures NetworkManager has accepted the new state; if
+    ///    `CheckpointDestroy` fails (checkpoint already rolled back), deleting the old profile
+    ///    would destroy the station's only working profile.
+    /// 2. Persisting `connected` to `last_trial.json` before deleting the old profile ensures
+    ///    the outcome is already on disk before the old profile disappears.
+    async fn commit_trial(&self, trial: &WifiTrial, checkpoints: &[String]) -> (WifiTrial, bool) {
+        for cp_id in checkpoints {
+            if let Err(err) = self.backend.destroy_checkpoint(cp_id.clone()).await {
+                logging::warning(
+                    "network_helper.checkpoint_commit_failed",
+                    &[("error", json!(err.code))],
+                );
+                let mut rolled = trial.clone();
+                rolled.outcome = "rolled_back".to_string();
+                rolled.reason = Some("timeout".to_string());
+                rolled.finished_at = Some(OffsetDateTime::now_utc());
+                return (rolled, false);
+            }
+        }
+
+        let mut finished = trial.clone();
+        finished.outcome = "connected".to_string();
+        finished.reason = None;
+        finished.finished_at = Some(OffsetDateTime::now_utc());
+
+        self.state_store.save(&finished);
+
+        if let Some(old_id) = &trial.replaces_network_id {
+            let _ = self.backend.remove_wifi_profile(old_id.clone()).await;
+        }
+        (finished, true)
+    }
+
+    async fn cleanup_orphan_replacement(&self, trial: &WifiTrial) {
+        let Some(old_id) = trial.replaces_network_id.as_deref() else {
+            return;
+        };
+        if old_id == trial.network_id {
+            return;
+        }
+        if self
+            .backend
+            .get_wifi_profile(old_id.to_string())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let Ok(in_use) = self
+            .backend
+            .is_wifi_profile_active_or_activating(trial.network_id.clone())
+            .await
+        else {
+            return;
+        };
+        if in_use {
+            return;
+        }
+        let _ = self
+            .backend
+            .remove_wifi_profile(trial.network_id.clone())
+            .await;
+    }
+
+    async fn maybe_cleanup_orphan_after_rollback(&self, trial: &WifiTrial) {
+        if trial.replaces_network_id.is_none() {
+            return;
+        }
+        let Ok(checkpoints) = self.backend.list_active_checkpoints().await else {
+            return;
+        };
+        if checkpoints.is_empty() {
+            self.cleanup_orphan_replacement(trial).await;
+        }
+    }
+
+    /// Ensure a rollback ends with the station back on `network_id` (bounded by time and attempts).
+    ///
+    /// NetworkManager restores the connection settings from activation time; if the stored profile
+    /// was edited since then ("The connection was modified since activation"), NetworkManager
+    /// refuses its own rollback activation and does not retry.
+    async fn return_to(&self, network_id: &str, any_network: bool) {
+        let limit = RETURN_LIMIT_S.min(f64::from(self.trial_timeout_s));
+        let deadline = Instant::now() + Duration::from_secs_f64(limit.max(0.05));
+        let mut attempts: u32 = 0;
+
+        while Instant::now() < deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let step = timeout(left, async {
+                let active = self.backend.active_wifi_profile().await?;
+                if active.as_deref() == Some(network_id) || (any_network && active.is_some()) {
+                    return Ok::<bool, DomainError>(true);
+                }
+                if !self
+                    .backend
+                    .is_wifi_profile_active_or_activating(network_id.to_string())
+                    .await?
+                {
+                    if attempts == RETURN_ATTEMPTS {
+                        return Ok(false);
+                    }
+                    attempts += 1;
+                    logging::warning(
+                        "network_helper.return_to_previous",
+                        &[
+                            ("network_id", json!(network_id)),
+                            ("attempt", json!(attempts)),
+                        ],
+                    );
+                    self.backend
+                        .activate_wifi_profile(network_id.to_string())
+                        .await?;
+                }
+                Ok(false)
+            })
+            .await;
+
+            match step {
+                Ok(Ok(true)) => return,
+                Ok(Ok(false)) => {
+                    if attempts == RETURN_ATTEMPTS {
+                        // Checked active and not activating on the final iteration -> stop trying.
+                        let still_trying = self
+                            .backend
+                            .is_wifi_profile_active_or_activating(network_id.to_string())
+                            .await
+                            .unwrap_or(false);
+                        if !still_trying {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(err)) if err.is_nm_unavailable() || err.is_not_found() => break,
+                Ok(Err(err)) => {
+                    logging::warning(
+                        "network_helper.return_retried",
+                        &[("error", json!(err.code))],
+                    );
+                }
+                Err(_) => {
+                    logging::warning(
+                        "network_helper.return_retried",
+                        &[("error", json!("TimeoutError"))],
+                    );
+                }
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            tokio::time::sleep(RETURN_POLL_INTERVAL.min(remaining)).await;
+        }
+
+        logging::warning(
+            "network_helper.return_failed",
+            &[("network_id", json!(network_id))],
+        );
+    }
+
+    async fn return_after_restart(&self, trial: &WifiTrial) {
+        let radio = match self.backend.get_radio_state().await {
+            Ok(r) => r,
+            Err(err) => {
+                logging::warning(
+                    "network_helper.return_skipped",
+                    &[("error", json!(err.code))],
+                );
+                return;
+            }
+        };
+        let previous = match &trial.replaces_network_id {
+            Some(old_id) => Some(old_id.clone()),
+            None => match self
+                .backend
+                .last_used_wifi_profile(trial.network_id.clone())
+                .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    logging::warning(
+                        "network_helper.return_skipped",
+                        &[("error", json!(err.code))],
+                    );
+                    return;
+                }
+            },
+        };
+        if radio.wifi.enabled {
+            if let Some(prev_id) = previous {
+                self.return_to(&prev_id, true).await;
+            }
+        }
+    }
+
+    async fn monitor_trial(
+        &self,
+        trial: WifiTrial,
+        checkpoint_id: String,
+        previous: Option<String>,
+    ) {
+        let mut panic_guard = TrialRunningGuard {
+            last_trial: Arc::clone(&self.last_trial),
+            state_store: self.state_store.clone(),
+            trial: trial.clone(),
+            completed: false,
+        };
+
+        let (finished, already_saved) = match self
+            .backend
+            .wait_for_wifi_activation(trial.network_id.clone(), f64::from(self.trial_timeout_s))
+            .await
+        {
+            Ok(result) if result.connected => {
+                let (done, committed) = self.commit_trial(&trial, &[checkpoint_id]).await;
+                if !committed {
+                    self.maybe_cleanup_orphan_after_rollback(&trial).await;
+                }
+                (done, committed)
+            }
+            Ok(result) => {
+                let _ = self.backend.rollback_checkpoint(checkpoint_id).await;
+                self.maybe_cleanup_orphan_after_rollback(&trial).await;
+                let mut rolled = trial.clone();
+                rolled.outcome = "rolled_back".to_string();
+                rolled.reason = Some(result.reason.unwrap_or("timeout").to_string());
+                rolled.finished_at = Some(OffsetDateTime::now_utc());
+                (rolled, false)
+            }
+            Err(err) => {
+                logging::warning(
+                    "network_helper.trial_monitor_failed",
+                    &[("error", json!(err.code))],
+                );
+                let _ = self.backend.rollback_checkpoint(checkpoint_id).await;
+                self.maybe_cleanup_orphan_after_rollback(&trial).await;
+                let mut rolled = trial.clone();
+                rolled.outcome = "rolled_back".to_string();
+                rolled.reason = Some("timeout".to_string());
+                rolled.finished_at = Some(OffsetDateTime::now_utc());
+                (rolled, false)
+            }
+        };
+
+        // Order safety: run the way back to the previous network BEFORE publishing `rolled_back`
+        // to memory/disk; until then writes stay refused with `trial_running` so no concurrent
+        // operation can interfere while NetworkManager reconnects the previous profile.
+        if finished.outcome == "rolled_back" {
+            if let Some(prev_id) = previous.as_deref() {
+                self.return_to(prev_id, false).await;
+            }
+        }
+
+        if !already_saved {
+            self.state_store.save(&finished);
+        }
+        self.set_last_trial(Some(finished.clone()));
+        panic_guard.completed = true;
+        logging::info(
+            "network_helper.trial_finished",
+            &[
+                ("network_id", json!(finished.network_id)),
+                ("outcome", json!(finished.outcome)),
+                ("reason", json!(finished.reason)),
+            ],
+        );
+    }
+
+    async fn finish_recovered_trial(
+        &self,
+        trial: &WifiTrial,
+        connected: bool,
+        active_checkpoints: &[String],
+    ) {
+        let (finished, already_saved) = if connected {
+            let (done, committed) = self.commit_trial(trial, active_checkpoints).await;
+            if !committed && active_checkpoints.is_empty() {
+                self.cleanup_orphan_replacement(trial).await;
+                self.return_after_restart(trial).await;
+            }
+            (done, committed)
+        } else {
+            if active_checkpoints.is_empty() {
+                self.cleanup_orphan_replacement(trial).await;
+                // Order safety: bring back the previous network BEFORE reporting `rolled_back`.
+                self.return_after_restart(trial).await;
+            }
+            let mut rolled = trial.clone();
+            rolled.outcome = "rolled_back".to_string();
+            rolled.reason = Some("timeout".to_string());
+            rolled.finished_at = Some(OffsetDateTime::now_utc());
+            (rolled, false)
+        };
+
+        if !already_saved {
+            self.state_store.save(&finished);
+        }
+        self.set_last_trial(Some(finished.clone()));
+        logging::info(
+            "network_helper.trial_finished",
+            &[
+                ("network_id", json!(finished.network_id)),
+                ("outcome", json!(finished.outcome)),
+                ("reason", json!(finished.reason)),
+            ],
+        );
+    }
+
+    fn mark_trial_rolled_back(&self, trial: &WifiTrial) {
+        let mut finished = trial.clone();
+        finished.outcome = "rolled_back".to_string();
+        finished.reason = Some("timeout".to_string());
+        finished.finished_at = Some(OffsetDateTime::now_utc());
+        self.state_store.save(&finished);
+        self.set_last_trial(Some(finished.clone()));
+        logging::info(
+            "network_helper.trial_finished",
+            &[
+                ("network_id", json!(finished.network_id)),
+                ("outcome", json!(finished.outcome)),
+                ("reason", json!(finished.reason)),
+            ],
+        );
+    }
+
+    async fn monitor_recovered_trial(&self, trial: WifiTrial) {
+        let mut panic_guard = TrialRunningGuard {
+            last_trial: Arc::clone(&self.last_trial),
+            state_store: self.state_store.clone(),
+            trial: trial.clone(),
+            completed: false,
+        };
+
+        let timeout_dur = Duration::from_secs(u64::from(self.trial_timeout_s));
+        let mut unreachable_since: Option<Instant> = None;
+
+        loop {
+            let call_started = Instant::now();
+            let call_budget = match unreachable_since {
+                Some(since) => timeout_dur
+                    .saturating_sub(call_started.saturating_duration_since(since))
+                    .max(Duration::from_millis(50)),
+                None => timeout_dur,
+            };
+
+            let probe = timeout(call_budget, async {
+                let checkpoints = self.backend.list_active_checkpoints().await?;
+                let connected = self
+                    .backend
+                    .is_wifi_profile_connected(trial.network_id.clone())
+                    .await?;
+                Ok::<(Vec<String>, bool), DomainError>((checkpoints, connected))
+            })
+            .await;
+
+            match probe {
+                Ok(Ok((checkpoints, connected))) => {
+                    unreachable_since = None;
+                    if checkpoints.is_empty() || connected {
+                        self.finish_recovered_trial(&trial, connected, &checkpoints)
+                            .await;
+                        panic_guard.completed = true;
+                        return;
+                    }
+                }
+                _ => {
+                    let since = *unreachable_since.get_or_insert(call_started);
+                    if Instant::now().saturating_duration_since(since) >= timeout_dur {
+                        self.mark_trial_rolled_back(&trial);
+                        panic_guard.completed = true;
+                        return;
+                    }
+                }
+            }
+
+            tokio::time::sleep(RECOVERY_POLL_INTERVAL).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{BoxFuture, RadioState, TrialResult};
+    use crate::secret::WifiPassword;
+    use crate::types::{VisibleWifiNetwork, WifiRadio};
+
+    struct PanickingWaitBackend;
+
+    impl NetworkManagerBackend for PanickingWaitBackend {
+        fn get_radio_state(&self) -> BoxFuture<'_, Result<RadioState, DomainError>> {
+            Box::pin(async {
+                Ok(RadioState {
+                    uplink: None,
+                    wifi: WifiRadio {
+                        enabled: true,
+                        country: None,
+                        access_point_open: false,
+                        link: None,
+                    },
+                    ethernet_up: false,
+                    wifi_connected_or_connecting: false,
+                })
+            })
+        }
+        fn set_wifi_enabled(&self, _enabled: bool) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_wifi_country(&self, _country: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn scan_wifi(&self) -> BoxFuture<'_, Result<Vec<VisibleWifiNetwork>, DomainError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_wifi_profiles(&self) -> BoxFuture<'_, Result<Vec<KnownWifiNetwork>, DomainError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn get_wifi_profile(
+            &self,
+            network_id: String,
+        ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+            Box::pin(async move {
+                Ok(KnownWifiNetwork {
+                    id: network_id,
+                    ssid: "panic-net".to_string(),
+                    hidden: false,
+                    priority: 0,
+                    has_password: false,
+                    active: false,
+                })
+            })
+        }
+        fn add_wifi_profile(
+            &self,
+            ssid: String,
+            password: Option<WifiPassword>,
+            hidden: bool,
+            priority: i32,
+        ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+            Box::pin(async move {
+                Ok(KnownWifiNetwork {
+                    id: "added-1".to_string(),
+                    ssid,
+                    hidden,
+                    priority,
+                    has_password: password.is_some(),
+                    active: false,
+                })
+            })
+        }
+        fn clone_wifi_profile(
+            &self,
+            _src: String,
+            _pw: Option<WifiPassword>,
+            _h: Option<bool>,
+            _p: Option<i32>,
+        ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+            Box::pin(async { Err(DomainError::not_found()) })
+        }
+        fn update_wifi_profile(
+            &self,
+            _id: String,
+            _upw: bool,
+            _pw: Option<WifiPassword>,
+            _h: Option<bool>,
+            _p: Option<i32>,
+        ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+            Box::pin(async { Err(DomainError::not_found()) })
+        }
+        fn remove_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn create_wifi_checkpoint(
+            &self,
+            _timeout: u32,
+            _del: bool,
+        ) -> BoxFuture<'_, Result<String, DomainError>> {
+            Box::pin(async { Ok("/cp/1".to_string()) })
+        }
+        fn destroy_checkpoint(&self, _cp: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn rollback_checkpoint(&self, _cp: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_active_checkpoints(&self) -> BoxFuture<'_, Result<Vec<String>, DomainError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn is_wifi_profile_connected(
+            &self,
+            _id: String,
+        ) -> BoxFuture<'_, Result<bool, DomainError>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn is_wifi_profile_active_or_activating(
+            &self,
+            _id: String,
+        ) -> BoxFuture<'_, Result<bool, DomainError>> {
+            Box::pin(async { Ok(false) })
+        }
+        fn active_wifi_profile(&self) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn last_used_wifi_profile(
+            &self,
+            _exclude: String,
+        ) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn activate_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn wait_for_wifi_activation(
+            &self,
+            _id: String,
+            _timeout_s: f64,
+        ) -> BoxFuture<'_, Result<TrialResult, DomainError>> {
+            Box::pin(async {
+                panic!("simulated watcher panic");
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn trial_watcher_panic_releases_trial_lock_for_future_writes() {
+        let svc = NetworkHelperService::new(Arc::new(PanickingWaitBackend), None, 5);
+        let started = svc
+            .connect(ConnectArgs {
+                network_id: "net-1".to_string(),
+            })
+            .await
+            .expect("start trial");
+        assert_eq!(started.outcome, "running");
+
+        // Wait for the spawned watcher task to unwind.
+        let handle = svc.trial_task.lock().await.take().expect("task handle");
+        let join = handle.await;
+        assert!(join.is_err(), "watcher should have panicked");
+
+        let final_trial = svc.last_trial().expect("trial record");
+        assert_eq!(final_trial.outcome, "rolled_back");
+        assert_eq!(final_trial.reason.as_deref(), Some("timeout"));
+
+        // Writes are no longer wedged in trial_running.
+        let added = svc
+            .add_network(AddNetworkArgs {
+                ssid: "after-panic".to_string(),
+                password: None,
+                hidden: false,
+                priority: 0,
+            })
+            .await
+            .expect("write after watcher panic");
+        assert_eq!(added.ssid, "after-panic");
+    }
+}
