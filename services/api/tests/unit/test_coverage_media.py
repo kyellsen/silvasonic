@@ -163,6 +163,7 @@ class TestGapsAndSpreading:
         try:
             async with AsyncSession(engine, expire_on_commit=False) as session:
                 session.add(mic)
+                await session.flush()
                 session.add_all(recordings)
                 await session.commit()
 
