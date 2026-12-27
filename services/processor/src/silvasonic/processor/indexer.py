@@ -146,9 +146,11 @@ _MAX_RUN_REANCHORS = 256
 _OVERLAP_LOOKBACK_US = 3600 * 1_000_000
 # Tolerance when checking corrected seq < at_sequence against the same run's
 # synced suffix (sequence >= at_sequence): rate-tracked segment starts follow
-# the microphone's true rate while duration stays nominal (frames / sample_rate),
-# so a fast microphone's nominal end may overlap the next start by up to 20 ms.
+# the microphone's true rate (up to ±1,000 ppm) while duration stays nominal
+# (frames / sample_rate), plus bounded phase pull-in (<= 1 ms/s): up to 2 ms
+# per second of segment duration, floored at 20 ms (matching R2 for 10 s).
 _SAME_RUN_BOUNDARY_TOLERANCE_US = 20_000
+_SAME_RUN_BOUNDARY_TOLERANCE_PPM = 2_000
 
 
 @dataclass(slots=True)
@@ -2038,11 +2040,13 @@ async def _apply_clock_reanchors(
         conflict_run_id: str | None = None
         has_overlap = False
         for _cand_id, _orig_dt, _corr_dt, cand_start, cand_end in proposed:
+            same_run_tol_us = max(
+                _SAME_RUN_BOUNDARY_TOLERANCE_US,
+                round((cand_end - cand_start) * _SAME_RUN_BOUNDARY_TOLERANCE_PPM / 1_000_000),
+            )
             for other_run_id, other_start, other_end in other_rows:
                 overlap_us = min(cand_end, int(other_end)) - max(cand_start, int(other_start))
-                threshold_us = (
-                    _SAME_RUN_BOUNDARY_TOLERANCE_US if other_run_id == reanchor.run_id else 0
-                )
+                threshold_us = same_run_tol_us if other_run_id == reanchor.run_id else 0
                 if overlap_us > threshold_us:
                     has_overlap = True
                     conflict_run_id = other_run_id
