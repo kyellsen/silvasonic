@@ -204,6 +204,30 @@ export function countSingleLifecycle(
 }
 
 /**
+ * Decides which empty state the field view should display when zero field
+ * stations are shown: `"none_reported"` only when the fleet holds no stations
+ * in any other lifecycle either, and `"none_in_field"` whenever bench,
+ * delivered, or retired stations exist.
+ */
+export function fieldEmptyKind(
+  rawItems: readonly FleetStation[],
+  counts: LifecycleCounts,
+): "none_reported" | "none_in_field" {
+  if (rawItems.length > 0 || (counts.prepared ?? 0) > 0 || (counts.delivered ?? 0) > 0) {
+    return "none_in_field";
+  }
+  return "none_reported";
+}
+
+/** Localized page-cap notice when `next_cursor` remained non-null after `MAX_STATION_PAGES`. */
+export function stationsCutText(shownCount: number, loadedCount: number, locale: string): string {
+  if (shownCount > 0) {
+    return m.fleet_stations_cut({ count: formatNumber(shownCount, locale) });
+  }
+  return m.fc_stations_cut_none({ loaded: formatNumber(loadedCount, locale) });
+}
+
+/**
  * The zone a station's times are told in, in the server's order: the zone of
  * its detection timeline, then the station's own, each only if the browser
  * knows it. Null when neither is known: the card then tells UTC and says so.

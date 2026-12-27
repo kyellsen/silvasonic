@@ -43,10 +43,12 @@ import {
   countLifecycles,
   countSingleLifecycle,
   fetchStationPages,
+  fieldEmptyKind,
   isFieldLifecycle,
   type LifecycleCounts,
   microphoneNameIn,
   STATION_PAGE_LIMIT,
+  stationsCutText,
 } from "#lib/fleet/stations.ts";
 import { fleetWords } from "#lib/fleet/words.ts";
 import { formatNumber } from "#lib/format/number.ts";
@@ -310,10 +312,15 @@ let emptyCopy = $derived.by(() => {
         text: m.fc_stations_none_retired_text(),
       };
     default:
-      return {
-        title: m.fleet_stations_none_title(),
-        text: m.fleet_stations_none_text(),
-      };
+      return fieldEmptyKind(rawItems, counts) === "none_in_field"
+        ? {
+            title: m.fc_stations_none_field_title(),
+            text: m.fc_stations_none_field_text(),
+          }
+        : {
+            title: m.fleet_stations_none_title(),
+            text: m.fleet_stations_none_text(),
+          };
   }
 });
 </script>
@@ -455,11 +462,11 @@ let emptyCopy = $derived.by(() => {
             <li><StationCard {station} {now} past={stale !== null} /></li>
           {/each}
         </ul>
-        {#if stationPage.next_cursor !== null}
-          <p class="text-sm text-muted-foreground" data-testid="fleet-stations-cut">
-            {m.fleet_stations_cut({ count: formatNumber(sortedItems.length, i18n.locale) })}
-          </p>
-        {/if}
+      {/if}
+      {#if stationPage.next_cursor !== null}
+        <p class="mt-3 text-sm text-muted-foreground" data-testid="fleet-stations-cut">
+          {stationsCutText(sortedItems.length, stationPage.items.length, i18n.locale)}
+        </p>
       {/if}
     {/snippet}
   </QueryView>
