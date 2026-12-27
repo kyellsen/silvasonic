@@ -133,6 +133,17 @@ def build_case_request_bytes(case: dict[str, Any]) -> bytes:
         pad_len = total - len(compact) - 1
         assert pad_len >= 0
         return compact + (b" " * pad_len) + b"\n"
+    if "request_many_unknown_fields" in case:
+        spec = case["request_many_unknown_fields"]
+        payload: dict[str, Any] = {
+            "v": 1,
+            "id": spec["id"],
+            "op": spec["op"],
+            "args": {},
+        }
+        for idx in range(int(spec["count"])):
+            payload[f"k{idx}"] = 1
+        return json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
     raise AssertionError(f"Case {case['name']!r} has no request bytes specification")
 
 

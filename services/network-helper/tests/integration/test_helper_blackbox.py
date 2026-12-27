@@ -321,6 +321,75 @@ class TestPrivateBusAndStandin:
         with pytest.raises(pytest.fail.Exception):
             load_dbus_fast()
 
+    def test_missing_supplementary_group_skips_locally_and_fails_in_ci(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(os, "getgroups", lambda: [os.getgid()])
+
+        monkeypatch.delenv("CI", raising=False)
+        with pytest.raises(pytest.skip.Exception):
+            _pick_non_primary_supplementary_gid(tmp_path)
+
+        monkeypatch.setenv("CI", "true")
+        with pytest.raises(pytest.fail.Exception):
+            _pick_non_primary_supplementary_gid(tmp_path)
+
+
+def _pick_non_primary_supplementary_gid(work_dir: Path) -> int:
+    """Return a supplementary GID != primary GID that this process can ``chgrp`` to.
+
+    Skips locally when no usable supplementary group exists (for example inside
+    a single-GID user namespace where extra groups map to overflowgid 65534);
+    fails unconditionally in CI (``CI=true``) just like ``require_dbus_daemon``.
+    """
+    primary = os.getgid()
+    probe = work_dir / ".gid-probe"
+    probe.write_text("", encoding="utf-8")
+    try:
+        for gid in dict.fromkeys(os.getgroups()):
+            if gid == primary:
+                continue
+            try:
+                os.chown(probe, -1, gid, follow_symlinks=False)
+                if os.lstat(probe).st_gid == gid:
+                    return gid
+            except OSError:
+                continue
+    finally:
+        probe.unlink(missing_ok=True)
+    if is_ci():
+        pytest.fail(
+            f"No usable non-primary supplementary group in CI (gid={primary}, "
+            f"groups={os.getgroups()})"
+        )
+    pytest.skip(
+        f"No usable non-primary supplementary group available (gid={primary}, "
+        f"groups={os.getgroups()})"
+    )
+
+
+def _snapshot_standin_profiles(
+    standin: NetworkManagerStandin,
+) -> set[tuple[str, str, int, bool, str | None]]:
+    """Snapshot stored Wi-Fi/non-Wi-Fi profiles for mutation-freedom assertions."""
+    snap: set[tuple[str, str, int, bool, str | None]] = set()
+    for rec in standin.state.profiles.values():
+        conn = rec.settings.get("connection", {})
+        wireless = rec.settings.get("802-11-wireless", {})
+        prio_var = conn.get("autoconnect-priority")
+        hidden_var = wireless.get("hidden")
+        id_var = conn.get("id")
+        snap.add(
+            (
+                rec.uuid,
+                str(id_var.value) if id_var is not None else "",
+                int(prio_var.value) if prio_var is not None else 0,
+                bool(hidden_var.value) if hidden_var is not None else False,
+                rec.psk,
+            )
+        )
+    return snap
+
 
 def _apply_given_state(
     standin: NetworkManagerStandin,
@@ -334,6 +403,10 @@ def _apply_given_state(
         standin.state.wireless_enabled = bool(given["wireless_enabled"])
     if "fail_scan" in given:
         standin.state.fail_scan = bool(given["fail_scan"])
+    if "fail_add_connection" in given:
+        standin.state.fail_add_connection = bool(given["fail_add_connection"])
+    if "fail_activate_call" in given:
+        standin.state.fail_activate_call = bool(given["fail_activate_call"])
     if "country" in given and given["country"] is not None:
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "wifi-country").write_text(f"{given['country']}\n", encoding="utf-8")
@@ -393,6 +466,7 @@ def _apply_given_state(
             delay_s=float(na.get("delay_s", 0.05)),
             fail_reason=int(na.get("fail_reason", NM_DEVICE_STATE_REASON_NO_SECRETS)),
             hang=bool(na.get("hang", False)),
+            ipv4_address=str(na.get("ipv4_address", "192.0.2.55")),
         )
 
 
@@ -475,6 +549,13 @@ class TestWireVectorsThroughProcess:
                 assert started["ok"] is True
                 assert started["result"]["outcome"] == "running"
 
+            before_profiles = (
+                _snapshot_standin_profiles(standin)
+                if case.get("expect_profiles_unchanged")
+                else None
+            )
+            before_wireless_enabled = standin.state.wireless_enabled
+
             raw_request = build_case_request_bytes(case)
             if case.get("request_mode") == "half_line_timeout":
                 raw_reply = await helper.send_without_eof(raw_request, timeout_s=15.0)
@@ -486,6 +567,11 @@ class TestWireVectorsThroughProcess:
             else:
                 assert raw_reply.endswith(b"\n"), f"Missing trailing LF: {raw_reply!r}"
                 assert raw_reply.count(b"\n") == 1, f"Expected single JSON line: {raw_reply!r}"
+                if "expect_max_response_bytes" in case:
+                    assert len(raw_reply) <= int(case["expect_max_response_bytes"]), (
+                        f"Response size {len(raw_reply)} exceeds "
+                        f"{case['expect_max_response_bytes']}"
+                    )
                 reply = json.loads(raw_reply.decode("utf-8"))
 
                 if "response_exact_golden" in case:
@@ -500,6 +586,18 @@ class TestWireVectorsThroughProcess:
                         assert reply["error"]["code"] == shape["error"]["code"]
                         if "errors" in shape["error"]:
                             assert reply["error"].get("errors") == shape["error"]["errors"]
+
+                if "expect_error_entries_count" in case:
+                    errs = reply["error"].get("errors")
+                    assert isinstance(errs, list)
+                    assert len(errs) == int(case["expect_error_entries_count"]), (
+                        f"Expected {case['expect_error_entries_count']} error entries, "
+                        f"got {len(errs)}"
+                    )
+
+                if before_profiles is not None:
+                    assert _snapshot_standin_profiles(standin) == before_profiles
+                    assert standin.state.wireless_enabled == before_wireless_enabled
 
                 if "result_equals" in case:
                     assert reply["result"] == case["result_equals"]
@@ -517,12 +615,39 @@ class TestWireVectorsThroughProcess:
                     assert listed["ok"] is True
                     assert listed["result"]["items"] == []
 
+                if case.get("expect_checkpoint_rolled_back"):
+                    assert standin.state.checkpoints == {}
+                    assert len(standin.state.checkpoints_rolled_back) == 1
+
+                if case.get("expect_followup_write_ok"):
+                    standin.state.fail_add_connection = False
+                    standin.state.fail_activate_call = False
+                    followup = await helper.call_op("add_network", {"ssid": "followup-write"})
+                    assert followup["ok"] is True
+
                 if "expect_trial_final" in case:
                     final = await _poll_trial_finished(helper, timeout_s=8.0)
                     expected_final = case["expect_trial_final"]
                     assert final["outcome"] == expected_final["outcome"]
                     assert final["reason"] == expected_final["reason"]
                     assert final["finished_at"] is not None
+
+                if "expect_profiles_after_trial" in case:
+                    listed = await helper.call_op("list_networks")
+                    assert listed["ok"] is True
+                    actual = [
+                        {
+                            "ssid": item["ssid"],
+                            "priority": item["priority"],
+                            "hidden": item["hidden"],
+                        }
+                        for item in listed["result"]["items"]
+                    ]
+                    assert actual == case["expect_profiles_after_trial"]
+
+                if "expect_profile_uuids_after_trial" in case:
+                    actual_uuids = sorted(rec.uuid for rec in standin.state.profiles.values())
+                    assert actual_uuids == sorted(case["expect_profile_uuids_after_trial"])
 
                 if "expect_checkpoint_timeout_s" in case:
                     assert len(standin.state.checkpoints_created) == 1
@@ -545,8 +670,10 @@ class TestWireVectorsThroughProcess:
     ) -> None:
         work_dir, daemon, standin = nm_env
         extra_env = dict(case.get("env", {}))
-        if case.get("use_current_gid_as_socket_group"):
-            extra_env["SILVASONIC_NETWORK_HELPER_SOCKET_GROUP"] = str(os.getgid())
+        non_primary_gid: int | None = None
+        if case.get("use_non_primary_gid_as_socket_group"):
+            non_primary_gid = _pick_non_primary_supplementary_gid(work_dir)
+            extra_env["SILVASONIC_NETWORK_HELPER_SOCKET_GROUP"] = str(non_primary_gid)
 
         socket_path = work_dir / "helper.sock"
         if case.get("overlong_socket_path"):
@@ -738,6 +865,247 @@ class TestWireVectorsThroughProcess:
                     assert res_tr.returncode == case.get("expected_exit_code", 0)
                 return
 
+            if scenario in (
+                "activate_failure_rollback_and_restore",
+                "activate_failure_clears_absent_trial",
+            ):
+                old_id = standin.seed_wifi_profile(
+                    ssid="household-wifi",
+                    password="old-password-1",
+                    priority=10,
+                    hidden=True,
+                    active=(scenario == "activate_failure_rollback_and_restore"),
+                )
+                state_dir.mkdir(parents=True, exist_ok=True)
+                if scenario == "activate_failure_rollback_and_restore":
+                    prev_trial = {
+                        "network_id": old_id,
+                        "replaces_network_id": None,
+                        "ssid": "household-wifi",
+                        "outcome": "connected",
+                        "reason": None,
+                        "started_at": "2026-12-06T10:15:00Z",
+                        "finished_at": "2026-12-06T10:15:09Z",
+                    }
+                    state_path.write_text(json.dumps(prev_trial), encoding="utf-8")
+
+                helper_af = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                await helper_af.start()
+                try:
+                    standin.state.fail_activate_call = True
+                    if scenario == "activate_failure_rollback_and_restore":
+                        resp = await helper_af.call_op(
+                            "update_network",
+                            {"network_id": old_id, "password": "new-password-2"},
+                        )
+                    else:
+                        resp = await helper_af.call_op("connect", {"network_id": old_id})
+                    assert resp["ok"] is False
+                    assert resp["error"]["code"] == "internal"
+                    assert standin.state.checkpoints == {}
+                    assert len(standin.state.checkpoints_rolled_back) == 1
+                    assert [p.uuid for p in standin.state.profiles.values()] == [old_id]
+
+                    st_after = await helper_af.call_op("status")
+                    assert st_after["ok"] is True
+                    if scenario == "activate_failure_rollback_and_restore":
+                        assert st_after["result"]["last_trial"]["outcome"] == "connected"
+                        assert (
+                            st_after["result"]["last_trial"]["finished_at"]
+                            == "2026-12-06T10:15:09Z"
+                        )
+                        disk = json.loads(state_path.read_text(encoding="utf-8"))
+                        assert disk["outcome"] == "connected"
+                        assert disk["finished_at"] == "2026-12-06T10:15:09Z"
+                    else:
+                        assert st_after["result"]["last_trial"] is None
+                        assert not state_path.exists()
+
+                    # Helper must not stay wedged in trial_running
+                    standin.state.fail_activate_call = False
+                    followup = await helper_af.call_op("add_network", {"ssid": "after-act-fail"})
+                    assert followup["ok"] is True
+                finally:
+                    res_af = await helper_af.stop()
+                    assert res_af.returncode == case.get("expected_exit_code", 0)
+                return
+
+            if scenario == "silent_nm_running_trial":
+                pid = standin.seed_wifi_profile(ssid="silent-trial", password="example-password")
+                standin.state.next_activation = ActivationPlan(hang=True)
+                helper_snm = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                await helper_snm.start()
+                try:
+                    conn = await helper_snm.call_op("connect", {"network_id": pid})
+                    assert conn["ok"] is True
+                    assert conn["result"]["outcome"] == "running"
+                    standin.make_silent()
+                    deadline = asyncio.get_running_loop().time() + 5.0
+                    while asyncio.get_running_loop().time() < deadline:
+                        disk = json.loads(state_path.read_text(encoding="utf-8"))
+                        if disk["outcome"] != "running":
+                            break
+                        await asyncio.sleep(0.1)
+                    else:
+                        raise AssertionError("Running trial never rolled back while NM was silent")
+                    assert disk["outcome"] == case["expected_last_trial_outcome"]
+                    assert disk["reason"] == case["expected_last_trial_reason"]
+                    assert disk["finished_at"] is not None
+                finally:
+                    res_snm = await helper_snm.stop()
+                    assert res_snm.returncode == case.get("expected_exit_code", 0)
+                return
+
+            if scenario == "silent_nm_startup":
+                standin.make_silent()
+                state_dir.mkdir(parents=True, exist_ok=True)
+                state_path.write_text(
+                    json.dumps(
+                        {
+                            "network_id": "2e4f6a8b-0c1d-4e3f-a5b6-c7d8e9f0a1b2",
+                            "replaces_network_id": None,
+                            "ssid": "silent-start-net",
+                            "outcome": "running",
+                            "reason": None,
+                            "started_at": datetime.now(UTC).isoformat(),
+                            "finished_at": None,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                helper_ss = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                # Startup must bind socket and emit READY=1 promptly even when NM is silent
+                await helper_ss.start(expect_ready=True, timeout_s=3.0)
+                try:
+                    # While trial state is unresolved, writes are refused with trial_running
+                    refused = await helper_ss.call_op(
+                        "add_network", {"ssid": "blocked-silent-start"}, timeout_s=3.0
+                    )
+                    assert refused["ok"] is False
+                    assert refused["error"]["code"] == "trial_running"
+
+                    deadline = asyncio.get_running_loop().time() + 5.0
+                    while asyncio.get_running_loop().time() < deadline:
+                        disk = json.loads(state_path.read_text(encoding="utf-8"))
+                        if disk["outcome"] != "running":
+                            break
+                        await asyncio.sleep(0.1)
+                    else:
+                        raise AssertionError(
+                            "Startup recovery never rolled back while NM was silent"
+                        )
+                    assert disk["outcome"] == case["expected_last_trial_outcome"]
+                    assert disk["reason"] == case["expected_last_trial_reason"]
+                    assert disk["finished_at"] is not None
+                finally:
+                    res_ss = await helper_ss.stop()
+                    assert res_ss.returncode == case.get("expected_exit_code", 0)
+                return
+
+            if scenario == "silent_nm_request":
+                helper_sr = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                await helper_sr.start()
+                try:
+                    standin.make_silent()
+                    st = await helper_sr.call_op("status", timeout_s=4.0)
+                    assert st["ok"] is False
+                    assert st["error"]["code"] == "networkmanager_unavailable"
+                finally:
+                    res_sr = await helper_sr.stop()
+                    assert res_sr.returncode == case.get("expected_exit_code", 0)
+                return
+
+            if scenario in (
+                "reboot_orphan_removed",
+                "reboot_orphan_kept_old_gone",
+                "reboot_orphan_kept_active",
+                "reboot_orphan_kept_activating",
+            ):
+                old_id = "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e"
+                if scenario != "reboot_orphan_kept_old_gone":
+                    standin.seed_wifi_profile(
+                        profile_uuid=old_id,
+                        ssid="household-wifi",
+                        password="old-password-1",
+                        active=False,
+                    )
+                new_id = standin.seed_wifi_profile(
+                    ssid="household-wifi",
+                    password="typo-password-2",
+                    active=(scenario == "reboot_orphan_kept_active"),
+                    activating=(scenario == "reboot_orphan_kept_activating"),
+                    ipv4=None,
+                )
+                state_dir.mkdir(parents=True, exist_ok=True)
+                state_path.write_text(
+                    json.dumps(
+                        {
+                            "network_id": new_id,
+                            "replaces_network_id": old_id,
+                            "ssid": "household-wifi",
+                            "outcome": "running",
+                            "reason": None,
+                            "started_at": datetime.now(UTC).isoformat(),
+                            "finished_at": None,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                helper_rb = HelperProcess(
+                    work_dir=work_dir,
+                    dbus_address=daemon.address,
+                    extra_env=extra_env,
+                    state_dir=state_dir,
+                    state_path=state_path,
+                    socket_path=socket_path,
+                )
+                await helper_rb.start()
+                try:
+                    final = await _poll_trial_finished(helper_rb, timeout_s=6.0)
+                    assert final["outcome"] == case["expected_last_trial_outcome"]
+                    assert final["reason"] == case["expected_last_trial_reason"]
+                    if scenario == "reboot_orphan_removed":
+                        assert standin.find_profile_by_uuid(old_id) is not None
+                        assert standin.find_profile_by_uuid(new_id) is None
+                    elif scenario == "reboot_orphan_kept_old_gone":
+                        assert standin.find_profile_by_uuid(old_id) is None
+                        assert standin.find_profile_by_uuid(new_id) is not None
+                    else:
+                        assert standin.find_profile_by_uuid(old_id) is not None
+                        assert standin.find_profile_by_uuid(new_id) is not None
+                finally:
+                    res_rb = await helper_rb.stop()
+                    assert res_rb.returncode == case.get("expected_exit_code", 0)
+                return
+
             standin.seed_wifi_profile(ssid="stable-net", password="stable-password-1", active=True)
             target_id = standin.seed_wifi_profile(
                 ssid="candidate-net", password="candidate-password-1"
@@ -907,8 +1275,10 @@ class TestWireVectorsThroughProcess:
                 if "expected_socket_mode_octal" in case:
                     mode = stat.S_IMODE(os.stat(helper.socket_path).st_mode)
                     assert mode == int(case["expected_socket_mode_octal"], 8)
-                if case.get("expect_socket_gid_matches_current"):
-                    assert os.lstat(helper.socket_path).st_gid == os.getgid()
+                if case.get("expect_socket_gid_matches_non_primary"):
+                    assert non_primary_gid is not None
+                    assert non_primary_gid != os.getgid()
+                    assert os.lstat(helper.socket_path).st_gid == non_primary_gid
                 if "custom_state_path_name" in case:
                     pid = standin.seed_wifi_profile(ssid="custom-state-net")
                     standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
@@ -940,9 +1310,12 @@ class TestWireVectorsThroughProcess:
                     and not readonly_state
                     and not precreate_dir_state
                 ):
-                    status = await helper.call_op("status")
-                    assert status["ok"] is True
-                    trial = status["result"]["last_trial"]
+                    if case["expected_last_trial_outcome"] != "running":
+                        trial = await _poll_trial_finished(helper, timeout_s=6.0)
+                    else:
+                        status = await helper.call_op("status")
+                        assert status["ok"] is True
+                        trial = status["result"]["last_trial"]
                     assert trial is not None
                     assert trial["outcome"] == case["expected_last_trial_outcome"]
                     assert trial["reason"] == case["expected_last_trial_reason"]
@@ -2075,9 +2448,8 @@ class TestOperationsAndSafetyThroughProcess:
         )
         await helper.start()
         try:
-            st = await helper.call_op("status")
-            assert st["ok"] is True
-            assert st["result"]["last_trial"]["outcome"] == "connected"
+            final = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert final["outcome"] == "connected"
             assert standin.find_profile_by_uuid(old_id) is None
             assert standin.find_profile_by_uuid(new_id) is not None
         finally:
@@ -2128,9 +2500,8 @@ class TestOperationsAndSafetyThroughProcess:
         )
         await helper2.start()
         try:
-            st = await helper2.call_op("status")
-            assert st["ok"] is True
-            assert st["result"]["last_trial"]["outcome"] == "connected"
+            final2 = await _poll_trial_finished(helper2, timeout_s=6.0)
+            assert final2["outcome"] == "connected"
             assert standin.find_profile_by_uuid(old_id) is None
         finally:
             assert (await helper2.stop()).returncode == 0

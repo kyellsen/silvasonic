@@ -285,6 +285,8 @@ class StandinState:
 
     # Test controls & audit log
     fail_scan: bool = False
+    fail_add_connection: bool = False
+    fail_activate_call: bool = False
     fail_next_checkpoint_destroy_with_rollback: bool = False
     fail_next_property_reads: dict[tuple[str, str], list[str | None]] = field(default_factory=dict)
     activate_call_delay_s: float = 0.0
@@ -440,7 +442,8 @@ class NetworkManagerStandin:
         priority: int = 0,
         timestamp: int = 0,
         active: bool = False,
-        ipv4: str = "192.0.2.55",
+        activating: bool = False,
+        ipv4: str | None = "192.0.2.55",
         extra_settings: dict[str, dict[str, Any]] | None = None,
     ) -> str:
         """Seed a Wi-Fi client profile with exact NM 1.52 Variant types."""
@@ -480,10 +483,22 @@ class NetworkManagerStandin:
             self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
             self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
-            self.state.wifi_ipv4 = ipv4
+            self.state.wifi_ipv4 = ipv4 if ipv4 else None
+        elif activating:
+            self.state.wireless_enabled = True
+            self.state.active_wifi_uuid = pid
+            self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATING
+            self.state.wifi_state = NM_DEVICE_STATE_PREPARE
+            self.state.wifi_state_reason = (NM_DEVICE_STATE_PREPARE, 0)
+            self.state.wifi_ipv4 = None
         if self._bus is not None:
             self._export_connection(rec)
         return pid
+
+    def make_silent(self) -> None:
+        """Keep owning ``org.freedesktop.NetworkManager`` while dropping every D-Bus reply."""
+        assert self._bus is not None
+        self._bus.add_message_handler(lambda _msg: True)
 
     def seed_wifi_checkpoint(
         self,
@@ -904,6 +919,11 @@ class NetworkManagerStandin:
                 st.method_log.append((NM_OBJECT_PATH, "ActivateConnection"))
                 if st.activate_call_delay_s > 0:
                     await asyncio.sleep(st.activate_call_delay_s)
+                if st.fail_activate_call:
+                    raise dbus_errors.DBusError(
+                        "org.freedesktop.NetworkManager.UnknownConnection",
+                        f"Injected ActivateConnection failure for {connection}",
+                    )
                 rec = st.profiles.get(str(connection))
                 if rec is None:
                     raise dbus_errors.DBusError(
@@ -952,6 +972,11 @@ class NetworkManagerStandin:
             )
             def add_connection(self, connection: Any) -> Any:
                 st.method_log.append((NM_SETTINGS_PATH, "AddConnection"))
+                if st.fail_add_connection:
+                    raise dbus_errors.DBusError(
+                        "org.freedesktop.NetworkManager.Settings.Failed",
+                        "Injected AddConnection failure",
+                    )
                 prof_uuid, public_settings, psk = _validate_nm_settings(connection, dbus_errors)
                 path = f"/org/freedesktop/NetworkManager/Settings/{st.next_id()}"
                 rec = ProfileRecord(path=path, uuid=prof_uuid, settings=public_settings, psk=psk)
@@ -1332,7 +1357,7 @@ class NetworkManagerStandin:
         if plan.succeed:
             self.state.active_wifi_uuid = profile_uuid
             self.state.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_ACTIVATED
-            self.state.wifi_ipv4 = plan.ipv4_address
+            self.state.wifi_ipv4 = plan.ipv4_address or None
             self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
             if self._wifi_dev_iface is not None:
