@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::{lchown, FileTypeExt, MetadataExt};
-use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +12,7 @@ use nix::sys::stat::{umask, Mode};
 use nix::unistd::Uid;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixSocket, UnixStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -222,21 +221,30 @@ fn bind_chown_listen<F>(
 where
     F: FnOnce(&Path, u32) -> std::io::Result<()>,
 {
+    let socket = UnixSocket::new_stream().map_err(|e| {
+        SocketSetupError::new(format!(
+            "Failed to create Unix socket {}: {e}",
+            socket_path.display()
+        ))
+    })?;
+
     let desired_mask = Mode::from_bits_truncate(0o777 & !(socket_mode & 0o777));
     let old_mask = umask(desired_mask);
-    let bind_res = StdUnixListener::bind(socket_path);
+    let bind_res = socket.bind(socket_path);
     umask(old_mask);
 
-    let std_listener = bind_res.map_err(|e| {
+    bind_res.map_err(|e| {
         SocketSetupError::new(format!(
             "Failed to bind Unix socket {}: {e}",
             socket_path.display()
         ))
     })?;
 
+    // Order safety (§8): apply lchown AFTER bind() and BEFORE listen() so no peer can
+    // connect while the socket still carries the wrong group.
     if let Some(target_gid) = gid {
         if let Err(err) = chown_fn(socket_path, target_gid) {
-            drop(std_listener);
+            drop(socket);
             let _ = fs::remove_file(socket_path);
             return Err(SocketSetupError::new(format!(
                 "Failed to set group on socket {}: {err}",
@@ -245,19 +253,10 @@ where
         }
     }
 
-    if let Err(err) = std_listener.set_nonblocking(true) {
-        drop(std_listener);
-        let _ = fs::remove_file(socket_path);
-        return Err(SocketSetupError::new(format!(
-            "Failed to configure nonblocking socket {}: {err}",
-            socket_path.display()
-        )));
-    }
-
-    UnixListener::from_std(std_listener).map_err(|e| {
+    socket.listen(128).map_err(|e| {
         let _ = fs::remove_file(socket_path);
         SocketSetupError::new(format!(
-            "Failed to register Unix socket {}: {e}",
+            "Failed to listen on Unix socket {}: {e}",
             socket_path.display()
         ))
     })
@@ -638,10 +637,12 @@ mod tests {
         let sock_path = dir.path().join("helper.sock");
         let mut connect_err_during_chown: Option<std::io::ErrorKind> = None;
 
-        let listener = bind_chown_listen(&sock_path, 0o660, Some(0), |path, _gid| {
+        // Use mode 0o770 here so the process-wide umask (0o007) does not strip owner +x
+        // from TempDir::new() running concurrently on sibling `cargo test` threads.
+        let listener = bind_chown_listen(&sock_path, 0o770, Some(0), |path, _gid| {
             assert!(path.exists(), "socket path must already be bound");
             let mode = fs::metadata(path).expect("meta").mode() & 0o777;
-            assert_eq!(mode, 0o660);
+            assert_eq!(mode, 0o770);
             connect_err_during_chown = std::os::unix::net::UnixStream::connect(path)
                 .err()
                 .map(|e| e.kind());
