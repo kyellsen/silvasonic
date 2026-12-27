@@ -39,8 +39,24 @@ if [ ! -x "$venv/python" ] || [ ! -x "$venv/pytest" ]; then
   exit 2
 fi
 if command -v uv > /dev/null 2>&1; then
-  if ! (cd "$project" && uv sync --check --offline --frozen --all-packages --all-extras) > /dev/null 2>&1; then
-    echo "gate: virtualenv at $project/.venv is out of step with $project/uv.lock; run 'uv sync --frozen --all-packages --all-extras' in $project"
+  uv_out=""
+  uv_rc=0
+  uv_out=$(cd "$project" && uv sync --check --offline --frozen --all-packages --all-extras 2>&1) || uv_rc=$?
+  if [ "$uv_rc" -ne 0 ]; then
+    if [ "$uv_rc" -eq 1 ] && printf '%s\n' "$uv_out" | grep -qiE 'outdated|out of sync|would (install|uninstall|upgrade|downgrade|create|reinstall)'; then
+      echo "gate: virtualenv at $project/.venv is out of step with $project/uv.lock; run 'uv sync --frozen --all-packages --all-extras' in $project"
+    else
+      uv_last=$(
+        printf '%s\n' "$uv_out" | awk '
+          NF {
+            if (/^[[:space:]]+/) { line = line " " $0 }
+            else { line = $0 }
+          }
+          END { print line }
+        ' | tr -s '[:space:]' ' '
+      )
+      echo "gate: uv sync --check failed in $project (exit $uv_rc): ${uv_last:-no output}"
+    fi
     exit 2
   fi
 else
