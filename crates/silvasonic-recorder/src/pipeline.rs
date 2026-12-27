@@ -58,6 +58,11 @@ const POS_OUTLIER_PERSIST_COUNT: u32 = 3;
 const PHASE_PULL_ENTER_NEG_BASE_S: f64 = 0.055;
 const PHASE_PULL_EXIT_S: f64 = 0.002;
 const PHASE_PULL_STEP_PER_10S: f64 = 0.012;
+/// Total per-10s paper-seam budget (s) available during phase pull-in (keeping seams
+/// within R2's 20 ms limit even while a rate offset is active, while letting a late
+/// segment-0 anchor up to 0.5 s recover within 10 minutes even at ±500 ppm).
+const PHASE_PULL_SEAM_BUDGET_PER_10S: f64 = 0.018;
+const PHASE_PULL_STEP_MIN_PER_10S: f64 = 0.008;
 const PHASE_ONLY_SETTLE_STEADY: u8 = 8;
 const PHASE_ONLY_SETTLE_STARTUP: u8 = 3;
 const PHASE_ONLY_SETTLE_ALPHA: f64 = 0.25;
@@ -70,8 +75,9 @@ const BACKWARD_WALL_STEP_THRESHOLD_US: i128 = 1_000;
 /// Second-order loop natural time constant during initial lock (s) and steady state (s).
 /// Starts at `TAU_INIT_S` (100 s, floored at `2.2 * dt_nom` for discrete stability) so ±500 ppm
 /// locks cleanly within 10 minutes on 10 s segments (R1), then widens smoothly to
-/// `TAU_STEADY_S` (900 s, floored at `3.5 * dt_nom`) so steady-state rate noise stays small
-/// (no spurious >20 ppm re-logs in R11) while tracking ±15 ppm/day wander with low lag.
+/// `TAU_STEADY_S` (900 s, floored at `6.0 * dt_nom`) so steady-state rate noise stays small
+/// across both 10 s and 300 s segments (no spurious >20 ppm re-logs in R11) while tracking
+/// ±15 ppm/day wander with low lag.
 const TAU_INIT_S: f64 = 100.0;
 const TAU_STEADY_S: f64 = 900.0;
 const TAU_HOLD_S: f64 = 300.0;
@@ -85,9 +91,11 @@ const INNOVATION_CLAMP_STEADY_S: f64 = 0.030;
 const MAX_PHASE_STEP_STARTUP_S: f64 = 0.010;
 const MAX_PHASE_STEP_STEADY_S: f64 = 0.004;
 
-/// Settling & hysteresis thresholds for `clock.rate_estimated` logging (R11).
+/// Lock & settling thresholds for outlier gates and `clock.rate_estimated` logging (R11).
 const SETTLE_ELAPSED_S: f64 = 900.0;
 const SETTLE_MIN_UPDATES: u64 = 10;
+const RATE_STABLE_BAND_PPM: f64 = 2.5;
+const RATE_STABLE_MIN_UPDATES: u32 = 10;
 const RATE_LOG_HYSTERESIS_PPM: f64 = 20.0;
 
 /// Second-order delay-locked loop (PI filter on phase and fractional sample-rate offset)
@@ -114,6 +122,11 @@ struct ClockRateEstimator {
     /// Remaining phase-only settle segments after a pull-in finishes so `est_mono_s`
     /// centres on the delivery-jitter mean before `rate_offset` updates resume.
     phase_only_remaining: u8,
+    /// Moving average of `rate_ppm` and consecutive quiet steady-state updates so the
+    /// first `clock.rate_estimated` log waits until the estimate has genuinely settled.
+    rate_stable_ema_ppm: f64,
+    rate_stable_ema_init: bool,
+    rate_stable_updates: u32,
 }
 
 impl ClockRateEstimator {
@@ -128,6 +141,9 @@ impl ClockRateEstimator {
             consecutive_pos_outliers: 0,
             phase_pull_dir: 0,
             phase_only_remaining: 0,
+            rate_stable_ema_ppm: 0.0,
+            rate_stable_ema_init: false,
+            rate_stable_updates: 0,
         }
     }
 
@@ -138,6 +154,9 @@ impl ClockRateEstimator {
         self.consecutive_pos_outliers = 0;
         self.phase_pull_dir = 0;
         self.phase_only_remaining = 0;
+        self.rate_stable_ema_ppm = 0.0;
+        self.rate_stable_ema_init = false;
+        self.rate_stable_updates = 0;
     }
 
     fn rate_offset(&self) -> f64 {
@@ -237,7 +256,17 @@ impl ClockRateEstimator {
         }
 
         let dt_scale = (dt_nom / 10.0).max(1.0);
-        let pull_step = (PHASE_PULL_STEP_PER_10S * dt_scale).min(0.45 * dt_nom);
+        let rate_seam = dt_nom * self.rate_offset() / (1.0 + self.rate_offset());
+        let seam_budget = PHASE_PULL_SEAM_BUDGET_PER_10S * dt_scale;
+        let min_pull = PHASE_PULL_STEP_MIN_PER_10S * dt_scale;
+        let pull_step = if self.phase_pull_dir < 0 {
+            (seam_budget - rate_seam.max(0.0)).max(min_pull)
+        } else if self.phase_pull_dir > 0 {
+            (seam_budget - (-rate_seam).max(0.0)).max(min_pull)
+        } else {
+            PHASE_PULL_STEP_PER_10S * dt_scale
+        }
+        .min(0.45 * dt_nom);
         if self.phase_pull_dir != 0 {
             let crossed =
                 (self.phase_pull_dir > 0 && err <= 0.0) || (self.phase_pull_dir < 0 && err >= 0.0);
@@ -293,7 +322,7 @@ impl ClockRateEstimator {
         let tau_ramp = TAU_RAMP_S.max(20.0 * dt_nom);
         let progress = ((self.clean_elapsed_s - tau_hold) / tau_ramp).clamp(0.0, 1.0);
         let tau_init = (2.2 * dt_nom).max(TAU_INIT_S);
-        let tau_steady = (3.5 * dt_nom).max(TAU_STEADY_S);
+        let tau_steady = (6.0 * dt_nom).max(TAU_STEADY_S);
         let tau = tau_init + progress * (tau_steady - tau_init);
         let omega = 1.0 / tau;
         let wd = (omega * dt_nom).clamp(0.0, 0.48);
@@ -326,6 +355,28 @@ impl ClockRateEstimator {
 
         self.clean_elapsed_s = (self.clean_elapsed_s + dt_nom).min(1e12);
         self.clean_updates = self.clean_updates.saturating_add(1);
+
+        // Track steady-state rate stability once the startup ramp has finished so
+        // `clock.rate_estimated` waits for a genuinely settled estimate (R11).
+        let ppm_now = self.rate_ppm();
+        if progress >= 1.0 {
+            if !self.rate_stable_ema_init {
+                self.rate_stable_ema_ppm = ppm_now;
+                self.rate_stable_ema_init = true;
+                self.rate_stable_updates = 1;
+            } else {
+                if (ppm_now - self.rate_stable_ema_ppm).abs() <= RATE_STABLE_BAND_PPM {
+                    self.rate_stable_updates = self.rate_stable_updates.saturating_add(1);
+                } else {
+                    self.rate_stable_updates = 0;
+                }
+                self.rate_stable_ema_ppm += 0.1 * (ppm_now - self.rate_stable_ema_ppm);
+            }
+        } else {
+            self.rate_stable_ema_ppm = ppm_now;
+            self.rate_stable_ema_init = false;
+            self.rate_stable_updates = 0;
+        }
     }
 
     fn reanchor_phase(&mut self, cap_mono_rel_s: f64, keep_monotonic: bool) {
@@ -349,6 +400,10 @@ impl ClockRateEstimator {
 
     fn is_settled(&self) -> bool {
         self.clean_elapsed_s >= SETTLE_ELAPSED_S && self.clean_updates >= SETTLE_MIN_UPDATES
+    }
+
+    fn is_rate_settled(&self) -> bool {
+        self.is_settled() && self.rate_stable_updates >= RATE_STABLE_MIN_UPDATES
     }
 }
 
@@ -548,7 +603,7 @@ impl SegmentMetaRegistry {
     }
 
     fn maybe_log_rate_estimated(&mut self) {
-        if self.fast_mock || !self.estimator.is_settled() {
+        if self.fast_mock || !self.estimator.is_rate_settled() {
             return;
         }
         let ppm = self.estimator.rate_ppm();
