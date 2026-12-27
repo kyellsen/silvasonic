@@ -3972,3 +3972,46 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             result = await helper.stop()
             assert result.returncode == 0
+
+    async def test_limits_exceeded_on_status_emits_unexpected_error_json_log(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """M6: unexpected D-Bus errors during a request emit network_helper.unexpected_error."""
+        work_dir, daemon, standin = nm_env
+        standin.seed_wifi_profile(
+            ssid="example-limits",
+            password="secret-password-1",
+            active=True,
+            ipv4="192.0.2.30",
+        )
+        standin.fail_next_property_read(
+            NM_ACTIVE_CONN_IFACE,
+            "Type",
+            error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        req_id = str(uuid.uuid4())
+        try:
+            st = await helper.call_op("status", req_id=req_id)
+            assert st["ok"] is False
+            assert st["error"]["code"] == "internal"
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+        entries = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        matched = [
+            e
+            for e in entries
+            if e.get("service") == "network-helper"
+            and e.get("level") == "error"
+            and e.get("event") == "network_helper.unexpected_error"
+            and e.get("op") == "status"
+            and e.get("request_id") == req_id
+            and isinstance(e.get("error"), str)
+            and e.get("error")
+        ]
+        assert matched, f"Expected network_helper.unexpected_error JSON line, got: {entries!r}"
