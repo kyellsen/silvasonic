@@ -1128,7 +1128,13 @@ def _classify_station_for_deliver(
     last_report_at = last_report_raw if isinstance(last_report_raw, str) else None
     if not _is_seen_since_written(written_at=summary.written_at, last_seen_at=last_report_at):
         if single_station_mode and unseen:
-            return "deliver", "never seen (--unseen override)", server_lifecycle
+            if last_report_at is None:
+                return "deliver", "never seen (--unseen override)", server_lifecycle
+            return (
+                "deliver",
+                "replacement medium not seen since replaced (--unseen override)",
+                server_lifecycle,
+            )
         if last_report_at is None:
             return "stay", "never seen by the fleet server", server_lifecycle
         return (
@@ -1159,6 +1165,20 @@ def _classify_station_for_deliver(
     return "deliver", None, server_lifecycle
 
 
+def _format_unseen_warning(station_name: str, *, replaced_medium: bool) -> str:
+    """Single-source-of-truth warning for ``deliver --unseen`` (R2)."""
+    if replaced_medium:
+        return (
+            f"Warning: replacement medium for {station_name!r} has not been seen by the "
+            "fleet server since it was replaced; its first alarm comes only after its "
+            "first report from the field."
+        )
+    return (
+        f"Warning: {station_name!r} has never been seen by the fleet server; "
+        "its first alarm comes only after its first report from the field."
+    )
+
+
 def _build_deliver_confirmation_prompt(
     *,
     batch_id: str,
@@ -1166,7 +1186,7 @@ def _build_deliver_confirmation_prompt(
     to_heal: Sequence[tuple[batch.StationSpec, _LedgerStationSummary, str | None]],
     already: Sequence[tuple[batch.StationSpec, str | None]],
     staying: Sequence[tuple[batch.StationSpec, str]],
-    unseen_override_name: str | None,
+    unseen_override: tuple[str, bool] | None,
 ) -> str:
     lines: list[str] = [f"Delivery plan for batch {batch_id}:"]
     if to_deliver:
@@ -1187,12 +1207,10 @@ def _build_deliver_confirmation_prompt(
         lines.append("  Staying behind:")
         for st, reason in staying:
             lines.append(f"    - {st.name}: {reason}")
-    if unseen_override_name is not None:
+    if unseen_override is not None:
+        unseen_name, replaced_medium = unseen_override
         lines.append("")
-        lines.append(
-            f"Warning: {unseen_override_name!r} has never been seen by the fleet server; "
-            "its first alarm comes only after its first report from the field."
-        )
+        lines.append(_format_unseen_warning(unseen_name, replaced_medium=replaced_medium))
     lines.append("")
     lines.append("Proceed? [y/N]: ")
     return "\n".join(lines)
@@ -1275,7 +1293,7 @@ def deliver_batch(
     in_progress_names: list[str] = []
     summaries_by_name: dict[str, _LedgerStationSummary] = {}
     lifecycles_by_name: dict[str, str | None] = {}
-    unseen_override_name: str | None = None
+    unseen_override: tuple[str, bool] | None = None
 
     for st in selected:
         summary = _summarize_ledger_station(
@@ -1320,7 +1338,7 @@ def deliver_batch(
                 and unseen
                 and not _is_seen_since_written(written_at=summary.written_at, last_seen_at=last_rep)
             ):
-                unseen_override_name = st.name
+                unseen_override = (st.name, last_rep is not None)
             to_deliver.append((st, summary, reason))
         elif kind == "heal":
             to_heal.append((st, summary, reason))
@@ -1364,7 +1382,7 @@ def deliver_batch(
                 tuple[batch.StationSpec, _LedgerStationSummary, str | None]
             ] = []
             verified_to_heal: list[tuple[batch.StationSpec, _LedgerStationSummary, str | None]] = []
-            unseen_override_name = None
+            unseen_override = None
 
             for st in selected:
                 if st.name not in claimed_set:
@@ -1409,7 +1427,7 @@ def deliver_batch(
                             written_at=fresh_summary.written_at, last_seen_at=last_rep
                         )
                     ):
-                        unseen_override_name = st.name
+                        unseen_override = (st.name, last_rep is not None)
                     verified_to_deliver.append((st, fresh_summary, reason))
                 elif kind == "heal":
                     verified_to_heal.append((st, fresh_summary, reason))
@@ -1442,18 +1460,13 @@ def deliver_batch(
             )
 
         if to_deliver or to_heal:
-            if unseen_override_name is not None:
-                emit(
-                    f"Warning: {unseen_override_name!r} has never been seen by the fleet server; "
-                    "its first alarm comes only after its first report from the field."
-                )
             prompt = _build_deliver_confirmation_prompt(
                 batch_id=spec.batch_id,
                 to_deliver=to_deliver,
                 to_heal=to_heal,
                 already=already,
                 staying=staying,
-                unseen_override_name=unseen_override_name,
+                unseen_override=unseen_override,
             )
             answer = ask(prompt).strip().lower()
             if answer not in {"y", "yes"}:

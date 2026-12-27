@@ -583,6 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Allow delivering a named station (--station required) that has never reported "
+            "or whose replacement medium has not been seen "
             "(first alarm arms only after its first field report)."
         ),
     )
