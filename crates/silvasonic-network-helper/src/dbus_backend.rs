@@ -130,9 +130,27 @@ impl DBusNetworkManagerBackend {
     }
 
     async fn connection(&self) -> Result<Connection, BusCallError> {
+        let mut was_closed = false;
+        {
+            let mut guard = self.conn_slot.lock().await;
+            if let Some(managed) = guard.as_ref() {
+                if !managed.conn.is_closed() {
+                    return Ok(managed.conn.clone());
+                }
+                *guard = None;
+                was_closed = true;
+            }
+        }
+        if was_closed {
+            self.clear_state_listener().await;
+        }
+
         let mut guard = self.conn_slot.lock().await;
         if let Some(managed) = guard.as_ref() {
-            return Ok(managed.conn.clone());
+            if !managed.conn.is_closed() {
+                return Ok(managed.conn.clone());
+            }
+            *guard = None;
         }
         let builder = zbus::connection::Builder::system()
             .map_err(|_| BusCallError::Unavailable)?
