@@ -21,7 +21,11 @@ from typing import Any, Final
 
 import structlog
 from silvasonic.core.schemas import network
-from silvasonic.network_helper.protocol import handle_raw_request, unreadable_response
+from silvasonic.network_helper.protocol import (
+    encode_bounded_response,
+    handle_raw_request,
+    unreadable_response,
+)
 from silvasonic.network_helper.service import NetworkHelperService
 
 log = structlog.get_logger()
@@ -297,7 +301,7 @@ class UnixSocketServer:
                 return
 
             response, op = await handle_raw_request(line, self.service)
-            encoded = network.encode_response(response)
+            encoded = encode_bounded_response(response)
             writer.write(encoded)
             await writer.drain()
             log.info(

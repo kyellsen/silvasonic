@@ -55,6 +55,7 @@ NM_IP4_CONFIG_IFACE: Final = "org.freedesktop.NetworkManager.IP4Config"
 NM_DEVICE_TYPE_ETHERNET: Final = 1
 NM_DEVICE_TYPE_WIFI: Final = 2
 
+NM_ACTIVE_CONNECTION_STATE_ACTIVATING: Final = 1
 NM_ACTIVE_CONNECTION_STATE_ACTIVATED: Final = 2
 
 NM_DEVICE_STATE_ACTIVATED: Final = 100
@@ -82,6 +83,8 @@ NM_802_11_AP_SEC_KEY_MGMT_SAE: Final = 0x400
 
 _COUNTRY_RE: Final = re.compile(r"^[A-Z]{2}$")
 _POLL_INTERVAL_S: Final = 0.5
+#: Maximum time to wait for any single NetworkManager D-Bus call (seconds).
+DEFAULT_DBUS_CALL_TIMEOUT_S: Final[float] = 10.0
 
 #: Exact NetworkManager 1.52 D-Bus Variant signatures for profile settings.
 _NM_SETTING_SIGNATURES: Final[dict[tuple[str, str], str]] = {
@@ -420,9 +423,10 @@ class SystemDBusClient:
     :class:`NetworkManagerUnavailableError` cleanly.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, call_timeout_s: float = DEFAULT_DBUS_CALL_TIMEOUT_S) -> None:
         """Initialize a lazily connected system bus client."""
         self._bus: Any | None = None
+        self._call_timeout_s = call_timeout_s
 
     async def _connect(self) -> Any:
         if self._bus is not None and getattr(self._bus, "connected", True):
@@ -431,7 +435,8 @@ class SystemDBusClient:
         try:
             aio = importlib.import_module("dbus_fast.aio")
             constants = importlib.import_module("dbus_fast.constants")
-            self._bus = await aio.MessageBus(bus_type=constants.BusType.SYSTEM).connect()
+            async with asyncio.timeout(self._call_timeout_s):
+                self._bus = await aio.MessageBus(bus_type=constants.BusType.SYSTEM).connect()
             return self._bus
         except Exception as exc:
             raise NetworkManagerUnavailableError(
@@ -442,13 +447,17 @@ class SystemDBusClient:
         if self._bus is not None and not getattr(self._bus, "connected", True):
             self._bus = None
         err_type = getattr(exc, "type", None)
-        if isinstance(exc, (EOFError, OSError)) or err_type in _UNAVAILABLE_DBUS_ERRORS:
+        if (
+            isinstance(exc, (EOFError, OSError, TimeoutError))
+            or err_type in _UNAVAILABLE_DBUS_ERRORS
+        ):
             raise NetworkManagerUnavailableError() from exc
 
     async def _interface(self, bus_name: str, object_path: str, interface: str) -> Any:
         bus = await self._connect()
         try:
-            introspection = await bus.introspect(bus_name, object_path)
+            async with asyncio.timeout(self._call_timeout_s):
+                introspection = await bus.introspect(bus_name, object_path)
             proxy = bus.get_proxy_object(bus_name, object_path, introspection)
             return proxy.get_interface(interface)
         except Exception as exc:
@@ -480,7 +489,8 @@ class SystemDBusClient:
         fn_name = _dbus_to_snake(method)
         fn = getattr(iface, f"call_{fn_name}")
         try:
-            return await fn(*call_args)
+            async with asyncio.timeout(self._call_timeout_s):
+                return await fn(*call_args)
         except Exception as exc:
             self._handle_bus_error(exc)
             raise
@@ -496,7 +506,8 @@ class SystemDBusClient:
         iface = await self._interface(bus_name, object_path, interface)
         getter = getattr(iface, f"get_{_dbus_to_snake(prop)}")
         try:
-            return unwrap_dbus_value(await getter())
+            async with asyncio.timeout(self._call_timeout_s):
+                return unwrap_dbus_value(await getter())
         except Exception as exc:
             self._handle_bus_error(exc)
             raise
@@ -513,7 +524,8 @@ class SystemDBusClient:
         iface = await self._interface(bus_name, object_path, interface)
         setter = getattr(iface, f"set_{_dbus_to_snake(prop)}")
         try:
-            await setter(value)
+            async with asyncio.timeout(self._call_timeout_s):
+                await setter(value)
         except Exception as exc:
             self._handle_bus_error(exc)
             raise
@@ -529,7 +541,8 @@ class SystemDBusClient:
             bus_name, object_path, "org.freedesktop.DBus.Properties"
         )
         try:
-            raw: dict[str, Any] = await props_iface.call_get_all(interface)
+            async with asyncio.timeout(self._call_timeout_s):
+                raw: dict[str, Any] = await props_iface.call_get_all(interface)
         except Exception as exc:
             self._handle_bus_error(exc)
             raise
@@ -578,9 +591,13 @@ class DBusNetworkManagerBackend:
         self,
         dbus: AsyncDBusClient | None = None,
         country_store: CountryStore | None = None,
+        *,
+        call_timeout_s: float = DEFAULT_DBUS_CALL_TIMEOUT_S,
     ) -> None:
         """Create a D-Bus NetworkManager backend."""
-        self._dbus: AsyncDBusClient = dbus if dbus is not None else SystemDBusClient()
+        self._dbus: AsyncDBusClient = (
+            dbus if dbus is not None else SystemDBusClient(call_timeout_s=call_timeout_s)
+        )
         self._country_store: CountryStore = (
             country_store if country_store is not None else FileCountryStore()
         )
@@ -1141,6 +1158,32 @@ class DBusNetworkManagerBackend:
         ip4_path = str(props.get("Ip4Config", "/"))
         return await self._read_ipv4(ip4_path) is not None
 
+    async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is currently activating (1) or activated (2)."""
+        active_paths: list[str] = await self._dbus.get_property(
+            NM_BUS_NAME, NM_OBJECT_PATH, NM_IFACE, "ActiveConnections"
+        )
+        for active_path in active_paths:
+            try:
+                props = await self._dbus.get_all_properties(
+                    NM_BUS_NAME, active_path, NM_ACTIVE_CONN_IFACE
+                )
+            except Exception as exc:
+                if _is_vanished_object_error(exc):
+                    continue
+                raise
+            if props.get("Type") != "802-11-wireless":
+                continue
+            state = int(props.get("State", 0))
+            if state not in (
+                NM_ACTIVE_CONNECTION_STATE_ACTIVATING,
+                NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+            ):
+                continue
+            if props.get("Uuid") == network_id:
+                return True
+        return False
+
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Activate a Wi-Fi client profile on the Wi-Fi device.
 
@@ -1205,7 +1248,8 @@ class DBusNetworkManagerBackend:
 
                 if wifi_dev is None:
                     try:
-                        wifi_dev = await self._find_wifi_device()
+                        async with asyncio.timeout(max(0.05, deadline - time.monotonic())):
+                            wifi_dev = await self._find_wifi_device()
                     except Exception:
                         log.debug("network_helper.trial_poll_device_lookup_failed", exc_info=True)
                     else:
@@ -1216,24 +1260,25 @@ class DBusNetworkManagerBackend:
 
                 if wifi_dev is not None:
                     try:
-                        props = await self._dbus.get_all_properties(
-                            NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE
-                        )
-                        state = int(props.get("State", 0))
-                        if state == NM_DEVICE_STATE_ACTIVATED:
-                            active_uuid = await self._active_wifi_uuid()
-                            ip4_path = str(props.get("Ip4Config", "/"))
-                            ipv4 = await self._read_ipv4(ip4_path)
-                            if active_uuid == network_id and ipv4 is not None:
-                                return TrialResult(connected=True, reason=None)
-                        if state == NM_DEVICE_STATE_FAILED:
-                            state_reason = props.get("StateReason", (state, 0))
-                            reason_code = (
-                                int(state_reason[1])
-                                if isinstance(state_reason, Sequence) and len(state_reason) >= 2
-                                else 0
+                        async with asyncio.timeout(max(0.05, deadline - time.monotonic())):
+                            props = await self._dbus.get_all_properties(
+                                NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE
                             )
-                            return self._trial_failure_from_reason(reason_code)
+                            state = int(props.get("State", 0))
+                            if state == NM_DEVICE_STATE_ACTIVATED:
+                                active_uuid = await self._active_wifi_uuid()
+                                ip4_path = str(props.get("Ip4Config", "/"))
+                                ipv4 = await self._read_ipv4(ip4_path)
+                                if active_uuid == network_id and ipv4 is not None:
+                                    return TrialResult(connected=True, reason=None)
+                            if state == NM_DEVICE_STATE_FAILED:
+                                state_reason = props.get("StateReason", (state, 0))
+                                reason_code = (
+                                    int(state_reason[1])
+                                    if isinstance(state_reason, Sequence) and len(state_reason) >= 2
+                                    else 0
+                                )
+                                return self._trial_failure_from_reason(reason_code)
                     except Exception:
                         log.debug("network_helper.trial_poll_read_failed", exc_info=True)
 

@@ -113,40 +113,16 @@ class NetworkHelperService:
         self._write_lock = asyncio.Lock()
 
     async def reconcile_startup_trial(self) -> None:
-        """Reconcile a persisted ``running`` trial against NetworkManager on startup.
+        """Schedule background reconciliation for a persisted ``running`` trial.
 
-        - While NetworkManager lists an active Wi-Fi checkpoint, keep
-          ``outcome == "running"`` and refuse writes regardless of wall-clock
-          ``started_at``, monitoring in the background until commit or rollback.
-        - If NetworkManager reports no active Wi-Fi checkpoints, resolve
-          immediately (removing any replaced profile if already connected, else
-          recording ``rolled_back / timeout``).
-        - If NetworkManager does not answer, keep ``outcome == "running"`` and
-          apply ``trial_timeout_s`` on a monotonic clock until NM answers or
-          the monotonic timeout elapses.
+        Never blocks startup (socket bind and ``READY=1`` proceed even if
+        NetworkManager is absent or silent).  Until reconciliation resolves the
+        trial, ``self._last_trial.outcome`` remains ``"running"`` so writes
+        answer ``trial_running``.
         """
         trial = self._last_trial
         if trial is None or trial.outcome != "running":
             return
-
-        checkpoints: list[str] | None
-        try:
-            checkpoints = await self.backend.list_active_checkpoints()
-        except Exception:
-            checkpoints = None
-
-        if checkpoints is not None and not checkpoints:
-            try:
-                connected = await self.backend.is_wifi_profile_connected(trial.network_id)
-            except Exception:
-                connected = None
-            if connected is not None:
-                await self._finish_recovered_trial(
-                    trial,
-                    connected=connected,
-                    active_checkpoints=(),
-                )
-                return
 
         self._trial_task = asyncio.create_task(
             self._monitor_recovered_trial(trial=trial),
@@ -205,6 +181,30 @@ class NetworkHelperService:
             }
         )
 
+    async def _cleanup_orphan_replacement(self, trial: network.WifiTrial) -> None:
+        """Remove an untested replacement profile after a rolled-back trial with no checkpoint.
+
+        Removes ``trial.network_id`` ONLY when ``trial.replaces_network_id``
+        still exists and ``trial.network_id`` is neither active nor being
+        activated.  In every other case (or on any read uncertainty) deletes
+        nothing.
+        """
+        old_id = trial.replaces_network_id
+        if old_id is None or old_id == trial.network_id:
+            return
+        try:
+            await self.backend.get_wifi_profile(old_id)
+        except Exception:
+            return
+        try:
+            in_use = await self.backend.is_wifi_profile_active_or_activating(trial.network_id)
+        except Exception:
+            return
+        if in_use:
+            return
+        with contextlib.suppress(Exception):
+            await self.backend.remove_wifi_profile(trial.network_id)
+
     async def _finish_recovered_trial(
         self,
         trial: network.WifiTrial,
@@ -215,6 +215,8 @@ class NetworkHelperService:
         if connected:
             finished = await self._commit_trial(trial, checkpoints=active_checkpoints)
         else:
+            if not active_checkpoints:
+                await self._cleanup_orphan_replacement(trial)
             finished = trial.model_copy(
                 update={
                     "outcome": "rolled_back",
@@ -239,40 +241,38 @@ class NetworkHelperService:
         unreachable_since: float | None = None
         try:
             while True:
-                checkpoints: list[str] | None
+                call_started = time.monotonic()
+                if unreachable_since is not None:
+                    call_budget = max(
+                        0.05,
+                        float(self.trial_timeout_s) - (call_started - unreachable_since),
+                    )
+                else:
+                    call_budget = float(self.trial_timeout_s)
+
+                checkpoints: list[str] | None = None
+                connected: bool | None = None
                 try:
-                    checkpoints = await self.backend.list_active_checkpoints()
+                    async with asyncio.timeout(call_budget):
+                        checkpoints = await self.backend.list_active_checkpoints()
+                        connected = await self.backend.is_wifi_profile_connected(trial.network_id)
                 except Exception:
                     checkpoints = None
+                    connected = None
 
-                if checkpoints is not None:
-                    connected: bool | None
-                    try:
-                        connected = await self.backend.is_wifi_profile_connected(trial.network_id)
-                    except Exception:
-                        connected = None
-
-                    if connected is None:
-                        now_mono = time.monotonic()
-                        if unreachable_since is None:
-                            unreachable_since = now_mono
-                        if now_mono - unreachable_since >= float(self.trial_timeout_s):
-                            self._mark_trial_rolled_back(trial)
-                            return
-                    else:
-                        unreachable_since = None
-                        if not checkpoints or connected:
-                            await self._finish_recovered_trial(
-                                trial,
-                                connected=connected,
-                                active_checkpoints=checkpoints,
-                            )
-                            return
+                if checkpoints is not None and connected is not None:
+                    unreachable_since = None
+                    if not checkpoints or connected:
+                        await self._finish_recovered_trial(
+                            trial,
+                            connected=connected,
+                            active_checkpoints=checkpoints,
+                        )
+                        return
                 else:
-                    now_mono = time.monotonic()
                     if unreachable_since is None:
-                        unreachable_since = now_mono
-                    if now_mono - unreachable_since >= float(self.trial_timeout_s):
+                        unreachable_since = call_started
+                    if time.monotonic() - unreachable_since >= float(self.trial_timeout_s):
                         self._mark_trial_rolled_back(trial)
                         return
 

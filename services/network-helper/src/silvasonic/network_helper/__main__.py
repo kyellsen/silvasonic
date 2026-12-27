@@ -19,7 +19,10 @@ from silvasonic.core.logging import configure_logging
 from silvasonic.core.paths import network_helper_dir
 from silvasonic.core.schemas import network
 from silvasonic.network_helper.backend import DEFAULT_TRIAL_TIMEOUT_S, NetworkManagerBackend
-from silvasonic.network_helper.dbus_backend import DBusNetworkManagerBackend
+from silvasonic.network_helper.dbus_backend import (
+    DEFAULT_DBUS_CALL_TIMEOUT_S,
+    DBusNetworkManagerBackend,
+)
 from silvasonic.network_helper.server import (
     PeerPolicy,
     SocketSetupError,
@@ -187,7 +190,11 @@ async def run_daemon(
         raise
 
     nm_backend: NetworkManagerBackend = (
-        backend if backend is not None else DBusNetworkManagerBackend()
+        backend
+        if backend is not None
+        else DBusNetworkManagerBackend(
+            call_timeout_s=min(DEFAULT_DBUS_CALL_TIMEOUT_S, float(cfg.trial_timeout_s))
+        )
     )
     service = NetworkHelperService(
         nm_backend,

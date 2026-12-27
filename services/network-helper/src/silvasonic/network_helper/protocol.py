@@ -24,6 +24,8 @@ from silvasonic.network_helper.service import NetworkHelperService
 log = structlog.get_logger()
 
 _OPERATIONS: Final[frozenset[str]] = frozenset(get_args(network.Operation))
+#: Maximum number of per-field validation errors returned in ``error.errors``.
+MAX_FIELD_ERRORS: Final[int] = 20
 _UUID_RE: Final = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
@@ -82,6 +84,8 @@ def _field_errors_from_validation(error: ValidationError) -> list[network.Helper
     """Convert Pydantic validation errors into ``{field, code}`` pairs without values."""
     fields: list[network.HelperFieldError] = []
     for problem in error.errors():
+        if len(fields) >= MAX_FIELD_ERRORS:
+            break
         loc = [str(part) for part in problem.get("loc", ())]
         if "args" in loc[:-1]:
             field_name = loc[loc.index("args") + 1]
@@ -92,6 +96,38 @@ def _field_errors_from_validation(error: ValidationError) -> list[network.Helper
         code = _PYDANTIC_CODE_MAP.get(str(problem.get("type", "")), "invalid")
         fields.append(network.HelperFieldError(field=field_name, code=code))
     return fields
+
+
+def encode_bounded_response(response: network.HelperResponse) -> bytes:
+    """Encode ``response`` ensuring the serialized frame never exceeds ``MAX_MESSAGE_BYTES``."""
+    encoded = network.encode_response(response)
+    if len(encoded) <= network.MAX_MESSAGE_BYTES:
+        return encoded
+    if not response.ok and response.error is not None and response.error.errors:
+        trimmed = network.HelperResponse(
+            v=response.v,
+            id=response.id,
+            ok=False,
+            error=network.HelperError(
+                code=response.error.code,
+                detail=response.error.detail,
+                errors=None,
+            ),
+        )
+        encoded = network.encode_response(trimmed)
+        if len(encoded) <= network.MAX_MESSAGE_BYTES:
+            return encoded
+    log.warning(
+        "network_helper.response_too_large",
+        request_id=str(response.id) if response.id is not None else None,
+        size_bytes=len(encoded),
+    )
+    fallback = _error_response(
+        response.id,
+        code="internal",
+        detail="The response exceeded the maximum message size",
+    )
+    return network.encode_response(fallback)
 
 
 _MAX_EXACT_INT_DIGITS: Final = 18

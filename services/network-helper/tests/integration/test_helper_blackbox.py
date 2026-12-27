@@ -834,6 +834,13 @@ class TestWireVectorsThroughProcess:
                 )
                 await helper_tr.start()
                 try:
+                    # Wait until the background startup recovery consumes the injected
+                    # one-shot D-Bus fault before polling status from the client side.
+                    fault_deadline = asyncio.get_running_loop().time() + 4.0
+                    while any(standin.state.fail_next_property_reads.values()):
+                        if asyncio.get_running_loop().time() >= fault_deadline:
+                            raise AssertionError("Recovery never triggered injected property fault")
+                        await asyncio.sleep(0.02)
                     final = await _poll_trial_finished(helper_tr, timeout_s=6.0)
                     assert final["outcome"] == case["expected_last_trial_outcome"]
                     assert final["reason"] == case["expected_last_trial_reason"]
@@ -1664,6 +1671,7 @@ class TestGoldenAnswersThroughProcess:
         helper2 = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
         await helper2.start()
         try:
+            await _poll_trial_finished(helper2, timeout_s=6.0)
             rm_req = _send_golden_bytes(load_golden("remove_network.request"))
             assert json.loads((await helper2.send_raw(rm_req)).decode("utf-8")) == load_golden(
                 "remove_network.response"
@@ -2155,11 +2163,10 @@ class TestOperationsAndSafetyThroughProcess:
         )
         await helper2.start()
         try:
-            st = await helper2.call_op("status")
-            assert st["ok"] is True
-            assert st["result"]["last_trial"]["outcome"] == "rolled_back"
-            assert st["result"]["last_trial"]["reason"] == "timeout"
-            assert st["result"]["last_trial"]["finished_at"] is not None
+            trial = await _poll_trial_finished(helper2, timeout_s=6.0)
+            assert trial["outcome"] == "rolled_back"
+            assert trial["reason"] == "timeout"
+            assert trial["finished_at"] is not None
 
             # Not stuck in trial_running: writes work immediately
             added = await helper2.call_op("add_network", {"ssid": "after-crash-net"})
@@ -2326,10 +2333,9 @@ class TestOperationsAndSafetyThroughProcess:
         )
         await helper.start()
         try:
-            # No Wi-Fi checkpoint exists -> resolved immediately as connected
-            st = await helper.call_op("status")
-            assert st["ok"] is True
-            assert st["result"]["last_trial"]["outcome"] == "connected"
+            # No Wi-Fi checkpoint exists -> resolved promptly as connected
+            trial = await _poll_trial_finished(helper, timeout_s=6.0)
+            assert trial["outcome"] == "connected"
             # Foreign Ethernet checkpoint MUST remain intact
             assert foreign_cp in standin.state.checkpoints
             assert foreign_cp not in standin.state.checkpoints_destroyed

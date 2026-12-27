@@ -182,6 +182,10 @@ class NetworkManagerBackend(Protocol):
         """Return True iff ``network_id`` is fully activated on Wi-Fi with an IPv4 address."""
         ...
 
+    async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is currently activating or activated on Wi-Fi."""
+        ...
+
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Activate a Wi-Fi client profile on the Wi-Fi device."""
         ...
@@ -535,6 +539,11 @@ class InMemoryNetworkManagerBackend:
             and self.active_wifi_id == network_id
             and self.wifi_connected_at is not None
         )
+
+    async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is activating or activated on Wi-Fi."""
+        self._require_available()
+        return self.wifi_enabled and self.active_wifi_id == network_id
 
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Begin activating ``network_id``."""

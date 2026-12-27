@@ -46,6 +46,7 @@ class TestTrialStateStoreAndStartupRecovery:
             clock=lambda: now,
         )
         await service.reconcile_startup_trial()
+        await service.wait_for_trial_completion()
         assert service.last_trial is not None
         assert service.last_trial.outcome == "rolled_back"
         assert service.last_trial.reason == "timeout"
