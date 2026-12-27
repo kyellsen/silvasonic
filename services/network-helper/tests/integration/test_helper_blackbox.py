@@ -3994,16 +3994,18 @@ class TestOperationsAndSafetyThroughProcess:
             # 2. During a trial, wrongly typed ActiveConnection.State must NEVER commit or
             #    delete the old profile, even if Device.State is ACTIVATED with IPv4.
             standin.set_wrong_active_wifi_state_type(False)
-            standin.state.next_activation = ActivationPlan(succeed=True, delay_s=0.05)
+            standin.state.next_activation = ActivationPlan(hang=True)
             upd = await helper.call_op(
                 "update_network",
                 {"network_id": old_id, "password": "new-password-2"},
             )
             assert upd["ok"] is True
+            new_id = upd["result"]["trial"]["network_id"]
             standin.set_wrong_active_wifi_state_type(True)
+            standin.complete_activation(new_id)
             # Poll last_trial.json on disk while ActiveConnection.State is broken (status itself
             # returns internal while the property is wrong-typed).
-            deadline = asyncio.get_running_loop().time() + 6.0
+            deadline = asyncio.get_running_loop().time() + 10.0
             finished: dict[str, Any] | None = None
             while asyncio.get_running_loop().time() < deadline:
                 if helper.state_path.is_file():

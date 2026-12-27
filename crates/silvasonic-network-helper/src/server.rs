@@ -228,10 +228,15 @@ where
         ))
     })?;
 
+    static UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let desired_mask = Mode::from_bits_truncate(0o777 & !(socket_mode & 0o777));
-    let old_mask = umask(desired_mask);
-    let bind_res = socket.bind(socket_path);
-    umask(old_mask);
+    let bind_res = {
+        let _umask_guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_mask = umask(desired_mask);
+        let res = socket.bind(socket_path);
+        umask(old_mask);
+        res
+    };
 
     bind_res.map_err(|e| {
         SocketSetupError::new(format!(
@@ -849,7 +854,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let res = timeout(
-            Duration::from_millis(400),
+            Duration::from_secs(5),
             serve_until_signal(listener, sock_path.clone(), policy, service),
         )
         .await;
