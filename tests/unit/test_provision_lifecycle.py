@@ -4197,6 +4197,7 @@ class TestPv8LifecycleFindings:
             expected_cmds: tuple[str, ...] | None = None,
             expected_deliver_status: str,
             status_only_diagnostic: bool = False,
+            expected_deliver_exit: int | None = None,
         ) -> None:
             case_dir = tmp_path / case_id
             case_dir.mkdir()
@@ -4288,6 +4289,9 @@ class TestPv8LifecycleFindings:
             assert outcome.status == expected_deliver_status, (
                 f"{case_id}: deliver={outcome}, status_action={st_row.action!r}"
             )
+
+            if expected_deliver_exit is not None:
+                assert deliv.exit_code == expected_deliver_exit, f"{case_id}: {deliv}"
 
             status_cmds = tuple(cmd_re.findall(st_row.action or ""))
             deliver_cmds = tuple(cmd_re.findall(outcome.reason or ""))
@@ -4484,6 +4488,7 @@ class TestPv8LifecycleFindings:
             server={"lc": "retired", "last_report_at": ts_seen},
             expected_cmd="retire",
             expected_deliver_status="stayed_behind",
+            expected_deliver_exit=3,
         )
         _case(
             "ledger_retired_server_prepared",
@@ -4500,6 +4505,7 @@ class TestPv8LifecycleFindings:
             server={"lc": "prepared", "last_report_at": ts_seen},
             expected_cmd="retire",
             expected_deliver_status="stayed_behind",
+            expected_deliver_exit=3,
         )
         _case(
             "both_retired",
@@ -4515,6 +4521,118 @@ class TestPv8LifecycleFindings:
             ],
             server={"lc": "retired", "last_report_at": ts_seen},
             expected_cmd=None,
+            expected_deliver_status="stayed_behind",
+            expected_deliver_exit=0,
+        )
+        # The server fell back to prepared (restored backup) and the station cannot go yet:
+        # both commands name what has to happen first, never a `deliver` that would refuse.
+        _case(
+            "delivered_rolled_back_not_recording",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "delivered",
+                    "timestamp": ts_rep,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen, "rec": (0, 1)},
+            expected_cmd="status",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "delivered_rolled_back_unseen",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "delivered",
+                    "timestamp": ts_rep,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+            ],
+            server={"lc": "prepared", "last_report_at": None},
+            expected_cmds=("status", "replace"),
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "delivered_rolled_back_replaced_unseen",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "delivered",
+                    "timestamp": ts_seen,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "replaced",
+                    "timestamp": ts_rep,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmds=("status", "replace"),
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "delivered_rolled_back_no_token_unseen",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_status": None,
+                },
+                {
+                    "event": "delivered",
+                    "timestamp": ts_rep,
+                    "token_status": None,
+                },
+            ],
+            server={"lc": "prepared", "last_report_at": None},
+            expected_cmds=("enrol", "status"),
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "no_token_replaced_unseen",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_status": None,
+                },
+                {
+                    "event": "replaced",
+                    "timestamp": ts_rep,
+                    "token_status": None,
+                },
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmds=("enrol", "status"),
             expected_deliver_status="stayed_behind",
         )
         _case(

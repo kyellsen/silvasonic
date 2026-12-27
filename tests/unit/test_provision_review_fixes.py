@@ -1395,6 +1395,14 @@ class TestPv8Unreadable201R5:
                 "invalid_uuid",
                 b'{"id":"not-a-uuid","token_prefix":"sft_ABCD","station_id":"REPLACE_SID","token":"sft_0123456789abcdef"}',
             ),
+            (
+                "other_station",
+                b'{"id":"0190d3c0-0000-7000-8000-000000000001","token_prefix":"sft_ABCD",'
+                b'"station_id":"0190d3c0-0000-7000-8000-000000000002",'
+                b'"token":"sft_0123456789abcdef"}',
+            ),
+            ("huge_number", b'{"id":' + b"9" * 5000 + b"}"),
+            ("deep_nesting", b"[" * 200_000),
         ],
     )
     def test_r5_l2_json_object_without_valid_token_is_lost_answer_in_enrol_write_replace(
