@@ -2212,6 +2212,7 @@ def enrol_station(
 
         # 6. Stage credentials in 0700 RAM dir and run privileged root child (R8, R10).
         sentinel_path: Path | None = None
+        token_revoked = False
         try:
             with staging.stage_fleet_credentials(
                 fleet_url=spec.fleet_url,
@@ -2265,6 +2266,7 @@ def enrol_station(
                     # medium never holds fleet.env with a revoked token.
                     if not sentinel_path.exists():
                         _revoke_minted_enrol_token_or_record()
+                        token_revoked = True
                         if enrol_child_runner is not None and isinstance(
                             exc,
                             (FileNotFoundError, PermissionError, ValueError, SecretLeakError),
@@ -2276,8 +2278,8 @@ def enrol_station(
                             ) from exc
                     raise
         except BaseException:
-            # Staging failed before entering the child -> revoke minted token (R10).
-            if sentinel_path is None:
+            # Staging or plan creation failed before the child started -> revoke once (R10, R4 M1).
+            if not token_revoked and not child_started:
                 _revoke_minted_enrol_token_or_record()
             raise
 
