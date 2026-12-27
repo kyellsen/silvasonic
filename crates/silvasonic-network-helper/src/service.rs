@@ -1198,4 +1198,185 @@ mod tests {
             "return_to must wait the poll interval after the 3rd attempt and observe old-net active (L1)"
         );
     }
+
+    #[tokio::test]
+    async fn commit_trial_persists_connected_before_removing_old_profile() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tempfile::TempDir;
+
+        struct CommitOrderBackend {
+            state_path: PathBuf,
+            checkpoint_destroyed: Arc<AtomicBool>,
+            disk_state_at_remove: Arc<StdMutex<Option<WifiTrial>>>,
+            checkpoint_destroyed_at_remove: Arc<AtomicBool>,
+            removed_ids: Arc<StdMutex<Vec<String>>>,
+        }
+
+        impl NetworkManagerBackend for CommitOrderBackend {
+            fn get_radio_state(&self) -> BoxFuture<'_, Result<RadioState, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn set_wifi_enabled(&self, _e: bool) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_wifi_country(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn scan_wifi(&self) -> BoxFuture<'_, Result<Vec<VisibleWifiNetwork>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn list_wifi_profiles(
+                &self,
+            ) -> BoxFuture<'_, Result<Vec<KnownWifiNetwork>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_wifi_profile(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::not_found()) })
+            }
+            fn add_wifi_profile(
+                &self,
+                _s: String,
+                _p: Option<WifiPassword>,
+                _h: bool,
+                _pr: i32,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn clone_wifi_profile(
+                &self,
+                _s: String,
+                _p: Option<WifiPassword>,
+                _h: Option<bool>,
+                _pr: Option<i32>,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn update_wifi_profile(
+                &self,
+                _id: String,
+                _u: bool,
+                _p: Option<WifiPassword>,
+                _h: Option<bool>,
+                _pr: Option<i32>,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn remove_wifi_profile(&self, id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                let on_disk = TrialStateStore::new(Some(self.state_path.clone())).load();
+                *self.disk_state_at_remove.lock().expect("lock") = on_disk;
+                self.checkpoint_destroyed_at_remove.store(
+                    self.checkpoint_destroyed.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+                self.removed_ids.lock().expect("lock").push(id);
+                Box::pin(async { Ok(()) })
+            }
+            fn create_wifi_checkpoint(
+                &self,
+                _t: u32,
+                _d: bool,
+            ) -> BoxFuture<'_, Result<String, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn destroy_checkpoint(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                self.checkpoint_destroyed.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn rollback_checkpoint(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_active_checkpoints(&self) -> BoxFuture<'_, Result<Vec<String>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn is_wifi_profile_connected(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<bool, DomainError>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn is_wifi_profile_active_or_activating(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<bool, DomainError>> {
+                Box::pin(async { Ok(true) })
+            }
+            fn active_wifi_profile(&self) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
+                Box::pin(async { Ok(Some("new-net".to_string())) })
+            }
+            fn last_used_wifi_profile(
+                &self,
+                _exclude: String,
+            ) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn activate_wifi_profile(
+                &self,
+                _id: String,
+                _watch_state: bool,
+            ) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn wait_for_wifi_activation(
+                &self,
+                _id: String,
+                _t: f64,
+            ) -> BoxFuture<'_, Result<TrialResult, DomainError>> {
+                Box::pin(async {
+                    Ok(TrialResult {
+                        connected: true,
+                        reason: None,
+                    })
+                })
+            }
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let state_path = dir.path().join("last_trial.json");
+        let trial = WifiTrial {
+            network_id: "new-net".to_string(),
+            ssid: "replacement-ssid".to_string(),
+            outcome: "running".to_string(),
+            reason: None,
+            started_at: OffsetDateTime::now_utc(),
+            finished_at: None,
+            replaces_network_id: Some("old-net".to_string()),
+        };
+        TrialStateStore::new(Some(state_path.clone())).save(&trial);
+
+        let checkpoint_destroyed = Arc::new(AtomicBool::new(false));
+        let disk_state_at_remove = Arc::new(StdMutex::new(None));
+        let checkpoint_destroyed_at_remove = Arc::new(AtomicBool::new(false));
+        let removed_ids = Arc::new(StdMutex::new(Vec::new()));
+        let backend = Arc::new(CommitOrderBackend {
+            state_path: state_path.clone(),
+            checkpoint_destroyed: Arc::clone(&checkpoint_destroyed),
+            disk_state_at_remove: Arc::clone(&disk_state_at_remove),
+            checkpoint_destroyed_at_remove: Arc::clone(&checkpoint_destroyed_at_remove),
+            removed_ids: Arc::clone(&removed_ids),
+        });
+
+        let svc = NetworkHelperService::new(backend, Some(state_path), 5);
+        let (finished, committed) = svc.commit_trial(&trial, &["/cp/1".to_string()]).await;
+        assert!(committed);
+        assert_eq!(finished.outcome, "connected");
+        assert!(finished.finished_at.is_some());
+        assert_eq!(*removed_ids.lock().expect("lock"), vec!["old-net"]);
+        assert!(
+            checkpoint_destroyed_at_remove.load(Ordering::SeqCst),
+            "checkpoint must be destroyed before removing the old profile"
+        );
+        let seen_on_disk = disk_state_at_remove
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("last_trial.json must exist on disk when remove_wifi_profile runs");
+        assert_eq!(
+            seen_on_disk.outcome, "connected",
+            "connected outcome must be persisted on disk BEFORE removing the old profile"
+        );
+        assert!(seen_on_disk.finished_at.is_some());
+    }
 }
