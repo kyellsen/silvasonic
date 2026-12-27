@@ -49,6 +49,9 @@ from tests.unit._station_playbook import (
 )
 
 _UNIT_PATH = _REPO_ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
+_STAGE2_UNIT_PATH = (
+    _REPO_ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic-network-helper.service"
+)
 _TMPFILES_PATH = _REPO_ROOT / "deploy" / "native" / "tmpfiles" / "silvasonic.conf"
 _INSTALLER_PATH = _REPO_ROOT / "deploy" / "native" / "install.py"
 _COMPOSE_PATH = _REPO_ROOT / "compose.yml"
@@ -466,6 +469,29 @@ class TestNetworkHelperSystemdUnit:
         assert unit["Service"]["User"] == ["root"]
         assert any("silvasonic.network_helper" in cmd for cmd in unit["Service"]["ExecStart"])
         assert unit["Install"]["WantedBy"] == ["multi-user.target"]
+
+    def test_stage2_unit_runs_rust_binary_with_tight_memory_limits_and_no_python_env(
+        self,
+    ) -> None:
+        """D1/D3/D5/R5/R8: Stage 2 unit runs the Rust binary with 24M/32M limits, opt-in."""
+        unit = _parse_systemd_unit(_STAGE2_UNIT_PATH)
+        service = unit["Service"]
+        env = _unit_env(unit)
+
+        assert service["ExecStart"] == ["/opt/silvasonic/current/bin/silvasonic-network-helper"]
+        assert service["MemoryHigh"] == ["24M"]
+        assert service["MemoryMax"] == ["32M"]
+        assert service["CPUWeight"] == ["20"]
+        assert service["CPUQuota"] == ["25%"]
+        assert service["IOWeight"] == ["50"]
+        assert int(service["OOMScoreAdjust"][-1]) == 900
+        assert int(service["Nice"][-1]) == 10
+        assert not [k for k in env if k.startswith("PYTHON")], (
+            f"Stage 2 Rust unit must not set PYTHON* variables: {sorted(env)}"
+        )
+        assert unit["Unit"].get("ConditionPathExists") == ["/etc/silvasonic/network-helper.enabled"]
+        assert not unit.get("Install")
+        assert env["SILVASONIC_NETWORK_HELPER_SOCKET"] == str(network.DEFAULT_SOCKET)
 
 
 @pytest.mark.unit

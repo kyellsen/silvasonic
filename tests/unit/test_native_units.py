@@ -113,9 +113,12 @@ _STAGE2_PYTHON_SERVICES: frozenset[str] = frozenset(
         "silvasonic-birdnet.service",
         "silvasonic-bats.service",
         "silvasonic-fleet-agent.service",
-        "silvasonic-network-helper.service",
     }
 )
+
+_STAGE2_USER_AND_PATH_SERVICES: frozenset[str] = _STAGE2_PYTHON_SERVICES | {
+    "silvasonic-network-helper.service",
+}
 
 _SERVICE_CONTEXT_UNITS: frozenset[str] = frozenset(
     {
@@ -222,7 +225,7 @@ _NON_ROOT_BASELINE_HARDENING: dict[str, str] = {
 }
 
 _FOUR_GB_BUDGET_CAP_MIB = 2560
-_EXPECTED_FOUR_GB_SUM_MIB = 2560
+_EXPECTED_FOUR_GB_SUM_MIB = 2464
 _RECORDERS_ON_DEFAULT_STATION = 2
 
 
@@ -1167,9 +1170,12 @@ class TestStage2UnitSetAndDirectives:
         }
         assert native_env.get("SILVASONIC_NETWORK_HELPER_SOCKET") == str(network.DEFAULT_SOCKET)
         assert native_env.get("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS") == "silvasonic"
-        assert service["ExecStart"] == [
-            "/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper"
-        ]
+        assert native_env.get("SILVASONIC_DEVELOPMENT_MODE") == "false"
+        assert "-/opt/silvasonic/current/release.env" in service.get("EnvironmentFile", [])
+        assert not [k for k in native_env if k.startswith("PYTHON")], (
+            f"Stage 2 Rust network-helper unit must drop PYTHON* vars: {sorted(native_env)}"
+        )
+        assert service["ExecStart"] == ["/opt/silvasonic/current/bin/silvasonic-network-helper"]
 
         # Addendum #2: Stage 2 unit and Stage 1 prototype unit must agree so they cannot drift.
         parity_keys = (
@@ -1184,6 +1190,39 @@ class TestStage2UnitSetAndDirectives:
                 f"Stage 2 network-helper drifted from prototype unit on {key}: "
                 f"native={native_env.get(key)!r} vs prototype={proto_env.get(key)!r}"
             )
+
+    def test_no_stage2_unit_starts_network_helper_through_python(self) -> None:
+        """R8 gate: fail if any Stage 2 unit starts silvasonic.network_helper through Python."""
+
+        def _assert_no_python_network_helper(unit_texts: Mapping[str, str]) -> None:
+            for name, text in sorted(unit_texts.items()):
+                parsed = _parse_unit_text(text)
+                for key, vals in parsed["Service"].items():
+                    if not key.startswith("Exec"):
+                        continue
+                    for cmd in vals:
+                        if "silvasonic.network_helper" in cmd:
+                            raise AssertionError(
+                                f"{name} {key}= must not start silvasonic.network_helper "
+                                f"through Python: {cmd!r}"
+                            )
+
+        shipped = {
+            p.name: p.read_text(encoding="utf-8")
+            for p in sorted(_STAGE2_SYSTEMD_DIR.glob("*.service"))
+        }
+        assert "silvasonic-network-helper.service" in shipped
+        _assert_no_python_network_helper(shipped)
+
+        # Seeded fault check: substituting Python ExecStart in any Stage 2 unit must fail the gate.
+        for bad_exec in (
+            "/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper",
+            "/usr/bin/python3 -m silvasonic.network_helper",
+        ):
+            mutated = dict(shipped)
+            mutated["silvasonic-network-helper.service"] = f"[Service]\nExecStart={bad_exec}\n"
+            with pytest.raises(AssertionError, match=r"silvasonic\.network_helper"):
+                _assert_no_python_network_helper(mutated)
 
     def test_load_credential_strict_isolation(self) -> None:
         """E-4: encryption-key on controller & processor only; fleet-token on fleet-agent only."""
@@ -1480,7 +1519,7 @@ class TestStationUserRenderingViaInstaller:
         owner, desired = self._render_stage2_via_installer("units")
 
         unchanged: list[str] = []
-        for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
+        for unit_name in sorted(_STAGE2_USER_AND_PATH_SERVICES):
             host_rel = f"etc/systemd/system/{unit_name}"
             assert host_rel in desired
             rendered_text = desired[host_rel].decode("utf-8")
@@ -1690,7 +1729,7 @@ class TestNativeMemoryBudgetAndQos:
             "processor": 288,
             "api": 256,
             "fleet-agent": 128,
-            "network-helper": 128,
+            "network-helper": 32,
             "2x-recorder": 512,
             "birdnet": 512,
             "bats": 512,
@@ -1717,7 +1756,7 @@ class TestNativeMemoryBudgetAndQos:
             "silvasonic-birdnet.service": (448, 512, "50", "100%", "50", 500, 10),
             "silvasonic-bats.service": (448, 512, "50", "100%", "50", 500, 10),
             "silvasonic-fleet-agent.service": (96, 128, "20", "10%", "50", 300, 10),
-            "silvasonic-network-helper.service": (96, 128, "20", "25%", "50", 900, 10),
+            "silvasonic-network-helper.service": (24, 32, "20", "25%", "50", 900, 10),
             "silvasonic-recorder@.service": (192, 256, "1000", None, "1000", -999, -10),
         }
         for label, (high, max_, cpu_w, cpu_q, io_w, oom, nice) in expected_limits.items():
@@ -2211,7 +2250,7 @@ class TestTmpfilesJournaldAndReadWritePathsParity:
 
     def test_stage2_units_var_lib_read_write_paths_match_adr_0042_table(self) -> None:
         adr_rw = _adr_0042_var_lib_rw_paths()
-        for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
+        for unit_name in sorted(_STAGE2_USER_AND_PATH_SERVICES):
             unit = _parse_unit(_STAGE2_SYSTEMD_DIR / unit_name)
             unit_var_lib = {
                 token.lstrip("-")
