@@ -3917,3 +3917,124 @@ class TestReview3FindingsL1ToL6:
                 after.stations[0].action
             )
             assert after.exit_code == lifecycle.EXIT_OK
+
+
+class TestPv8LifecycleFindings:
+    """Red-first tests for pv8 R2 (L2), R3 (L3), and R6 (L6)."""
+
+    def test_r2_l2_unseen_replaced_medium_names_replacement_once_and_guide_matches(
+        self, tmp_path: Path
+    ) -> None:
+        """R2 (L2): --unseen distinguishes replacement medium vs never-reported, warns once."""
+        from _provision import ledger, lifecycle
+
+        t0 = dt.datetime(2027, 9, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+        _app, tc = _make_fleet_app_and_client(tmp_path, clock=clock)
+        with tc:
+            batch = _write_batch_toml(
+                tmp_path / "r2.toml",
+                station_names=("Replaced One", "Never Reported"),
+            )
+            sid_rep = ledger.generate_uuid7()
+            tid_rep, pref_rep, sec_rep = _register_and_mint(tc, sid_rep, name="Replaced One")
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_rep,
+                name="Replaced One",
+                host="silvasonic-replaced-one",
+                timestamp=_iso(t0),
+                token_id=tid_rep,
+                token_prefix=pref_rep,
+                token_status="minted",
+            )
+            clock.advance(minutes=2)
+            assert (
+                _submit_report(
+                    tc,
+                    sec_rep,
+                    _make_report(sid_rep, station_name="Replaced One", sent_at=clock.now),
+                )
+                == 204
+            )
+            clock.advance(minutes=8)
+            _append_ledger_event(
+                batch,
+                event="replaced",
+                station_id=sid_rep,
+                name="Replaced One",
+                host="silvasonic-replaced-one",
+                timestamp=_iso(clock.now),
+                token_id=tid_rep,
+                token_prefix=pref_rep,
+                token_status="minted",
+            )
+
+            sid_never = ledger.generate_uuid7()
+            tid_never, pref_never, _sec_never = _register_and_mint(
+                tc, sid_never, name="Never Reported"
+            )
+            _append_ledger_event(
+                batch,
+                event="written",
+                station_id=sid_never,
+                name="Never Reported",
+                host="silvasonic-never-reported",
+                timestamp=_iso(clock.now),
+                token_id=tid_never,
+                token_prefix=pref_never,
+                token_status="minted",
+            )
+            clock.advance(minutes=11)
+            tr = _asgi_transport(tc)
+
+            # 1. Replaced medium that had reported before: says replacement medium, not never been
+            #    seen, and prints the warning exactly once.
+            rep_prompts: list[str] = []
+            rep_msgs: list[str] = []
+            res_rep = lifecycle.deliver_batch(
+                batch,
+                station_name="Replaced One",
+                unseen=True,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda p: (rep_prompts.append(p), "y")[1],
+                progress_fn=rep_msgs.append,
+                now=clock.now,
+            )
+            assert res_rep.exit_code == lifecycle.EXIT_OK
+            rep_text = "\n".join([*rep_prompts, *rep_msgs]).lower()
+            assert "replacement medium" in rep_text, rep_text
+            assert "never been seen" not in rep_text, rep_text
+            assert rep_text.count("warning:") == 1, rep_text
+            assert rep_text.count("first alarm") == 1, rep_text
+
+            # 2. Never-reported station: says "never been seen", not "replacement medium", once.
+            never_prompts: list[str] = []
+            never_msgs: list[str] = []
+            res_never = lifecycle.deliver_batch(
+                batch,
+                station_name="Never Reported",
+                unseen=True,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda p: (never_prompts.append(p), "y")[1],
+                progress_fn=never_msgs.append,
+                now=clock.now,
+            )
+            assert res_never.exit_code == lifecycle.EXIT_OK
+            never_text = "\n".join([*never_prompts, *never_msgs]).lower()
+            assert "never been seen" in never_text, never_text
+            assert "replacement medium" not in never_text, never_text
+            assert never_text.count("warning:") == 1, never_text
+            assert never_text.count("first alarm") == 1, never_text
+
+        # 3. Provisioning guide's sentence on --unseen matches (covers replacement medium too).
+        guide = (REPO_ROOT / "docs" / "deployment" / "provisioning.md").read_text(encoding="utf-8")
+        unseen_lines = [line for line in guide.splitlines() if "`--unseen`" in line]
+        assert unseen_lines, "provisioning.md must document --unseen"
+        eligibility = next((line for line in unseen_lines if "applies only" in line.lower()), "")
+        assert eligibility, unseen_lines
+        assert "replacement medium" in eligibility.lower(), eligibility
+        assert "never reported" in eligibility.lower(), eligibility
