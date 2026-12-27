@@ -3,10 +3,12 @@
 // tones, paged reads, lifecycle counts, time zones, and summary formatting.
 import type { ApiResult } from "#lib/api/client.ts";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
+import type { QueryState } from "#lib/api/query.svelte.ts";
 import { formatNumber } from "#lib/format/number.ts";
 import { knownZone } from "#lib/format/time.ts";
 import type { Tone } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
+import type { StationLifecycleView, StationStateFilter } from "./filters.ts";
 
 type FleetStation = FleetSchemas["FleetStation"];
 type FleetStationPage = FleetSchemas["FleetStationPage"];
@@ -223,6 +225,54 @@ export function countSingleLifecycle(
     if (station.lifecycle === target) count += 1;
   }
   return count;
+}
+
+export type LifecycleCountScope = "both" | "prepared" | "delivered";
+
+/**
+ * Updates lifecycle counts from one completed or timed-out read. Ignored when
+ * `superseded` (a newer view or unmount cancelled the read); otherwise a
+ * failure, timeout (`unreachable`), or truncation clears the affected count(s)
+ * to null so an unreadable count never keeps an old number or shows 0.
+ */
+export function nextLifecycleCounts(
+  current: LifecycleCounts,
+  scope: LifecycleCountScope,
+  result: ApiResult<FleetStationPage>,
+  superseded: boolean,
+): LifecycleCounts {
+  if (superseded) return current;
+  if (scope === "both") return countLifecycles(result);
+  if (scope === "prepared") {
+    return { ...current, prepared: countSingleLifecycle(result, "prepared") };
+  }
+  return { ...current, delivered: countSingleLifecycle(result, "delivered") };
+}
+
+export interface StationListSnapshot {
+  view: StationLifecycleView;
+  state: StationStateFilter;
+  page: FleetStationPage;
+}
+
+/**
+ * Projects `Query<StationListSnapshot>` onto the currently active `(view, state)`.
+ * While `Query.load` still holds an `ok` answer from another view or state
+ * filter, returns `{ kind: "loading" }` instead of filtering stale rows into a
+ * false empty state.
+ */
+export function viewQueryState(
+  queryState: QueryState<StationListSnapshot>,
+  view: StationLifecycleView,
+  state: StationStateFilter,
+): QueryState<FleetStationPage> {
+  if (queryState.kind !== "ok") return queryState;
+  if (queryState.data.view !== view || queryState.data.state !== state) {
+    return { kind: "loading" };
+  }
+  return queryState.stale
+    ? { kind: "ok", data: queryState.data.page, stale: queryState.stale }
+    : { kind: "ok", data: queryState.data.page };
 }
 
 /**

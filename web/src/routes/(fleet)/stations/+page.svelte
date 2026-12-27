@@ -8,7 +8,7 @@
 // read follows `next_cursor` up to `MAX_STATION_PAGES`, refreshed at most once
 // per 30 s and view.
 import { onMount, untrack } from "svelte";
-import { call } from "#lib/api/client.ts";
+import { type ApiResult, call } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
 import { Query } from "#lib/api/query.svelte.ts";
 import EmptyState from "#lib/components/EmptyState.svelte";
@@ -40,15 +40,16 @@ import {
   byConcern,
   byDisplayName,
   byPreparedAge,
-  countLifecycles,
-  countSingleLifecycle,
   fetchStationPages,
   fieldEmptyKind,
   isFieldLifecycle,
   type LifecycleCounts,
   microphoneNameIn,
+  nextLifecycleCounts,
   STATION_PAGE_LIMIT,
+  type StationListSnapshot,
   stationsCutText,
+  viewQueryState,
 } from "#lib/fleet/stations.ts";
 import { fleetWords } from "#lib/fleet/words.ts";
 import { formatNumber } from "#lib/format/number.ts";
@@ -59,13 +60,14 @@ import { REFRESH_MS } from "#lib/shell/station.svelte.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
 
-const stations = new Query<FleetSchemas["FleetStationPage"]>({ within: REFRESH_MS });
+const stations = new Query<StationListSnapshot>({ within: REFRESH_MS });
 const directory = new StationDirectory();
 let now = $state(new Date());
 let removedStation = $state<string | null>(null);
 let counts = $state<LifecycleCounts>({ prepared: null, delivered: null });
 let countsController: AbortController | null = null;
 let countsRun = 0;
+let stationsRun = 0;
 
 const words = fleetWords();
 
@@ -116,8 +118,8 @@ async function fetchSupplementaryCounts(
   const needsDirectoryEnsure = view !== "reporting" || filter !== "all";
   if (view === "prepared") {
     const result = await fetchPages({ lifecycle: ["delivered"] }, signal);
-    if (signal.aborted || run !== countsRun) return;
-    if (result.kind === "ok") {
+    const superseded = run !== countsRun;
+    if (!superseded && result.kind === "ok") {
       const left = directory.recordLifecycles(
         ["delivered"],
         result.data.items,
@@ -125,13 +127,13 @@ async function fetchSupplementaryCounts(
       );
       if (left && needsDirectoryEnsure) void directory.ensure((s) => fetchPages({}, s));
     }
-    counts = { ...counts, delivered: countSingleLifecycle(result, "delivered") };
+    counts = nextLifecycleCounts(counts, "delivered", result, superseded);
     return;
   }
   if (view === "delivered") {
     const result = await fetchPages({ lifecycle: ["prepared"] }, signal);
-    if (signal.aborted || run !== countsRun) return;
-    if (result.kind === "ok") {
+    const superseded = run !== countsRun;
+    if (!superseded && result.kind === "ok") {
       const left = directory.recordLifecycles(
         ["prepared"],
         result.data.items,
@@ -139,12 +141,12 @@ async function fetchSupplementaryCounts(
       );
       if (left && needsDirectoryEnsure) void directory.ensure((s) => fetchPages({}, s));
     }
-    counts = { ...counts, prepared: countSingleLifecycle(result, "prepared") };
+    counts = nextLifecycleCounts(counts, "prepared", result, superseded);
     return;
   }
   const result = await fetchPages({ lifecycle: ["prepared", "delivered"] }, signal);
-  if (signal.aborted || run !== countsRun) return;
-  if (result.kind === "ok") {
+  const superseded = run !== countsRun;
+  if (!superseded && result.kind === "ok") {
     const left = directory.recordLifecycles(
       ["prepared", "delivered"],
       result.data.items,
@@ -152,45 +154,15 @@ async function fetchSupplementaryCounts(
     );
     if (left && needsDirectoryEnsure) void directory.ensure((s) => fetchPages({}, s));
   }
-  counts = countLifecycles(result);
+  counts = nextLifecycleCounts(counts, "both", result, superseded);
 }
 
-function fetchStations(
+function startSupplementaryCounts(
   view: StationLifecycleView,
   filter: StationStateFilter,
   how: "load" | "refresh",
 ): void {
-  if (how === "refresh" && stations.pending) return;
-  now = new Date();
-  const state = view === "reporting" ? stationStateParam(filter) : undefined;
-  const lifecycle =
-    view === "reporting" ? undefined : ([view] as FleetSchemas["StationLifecycle"][]);
-
-  const request = async (signal: AbortSignal) => {
-    const result = await fetchPages({ state, lifecycle }, signal);
-    if (!signal.aborted) {
-      if (result.kind === "ok") {
-        if (view === "prepared" || view === "delivered") {
-          const left = directory.recordLifecycles(
-            [view],
-            result.data.items,
-            result.data.next_cursor === null,
-          );
-          if (left) void directory.ensure((s) => fetchPages({}, s));
-        } else {
-          directory.record(result.data.items, view === "reporting" && filter === "all");
-        }
-      }
-      if (view === "prepared") {
-        counts = { ...counts, prepared: countSingleLifecycle(result, "prepared") };
-      } else if (view === "delivered") {
-        counts = { ...counts, delivered: countSingleLifecycle(result, "delivered") };
-      }
-    }
-    return result;
-  };
-  void (how === "load" ? stations.load(request) : stations.refresh(request));
-
+  if (how === "refresh" && countsController !== null) return;
   abortCounts();
   const run = countsRun;
   const controller = new AbortController();
@@ -200,6 +172,51 @@ function fetchStations(
     clearTimeout(timeout);
     if (countsController === controller) countsController = null;
   });
+}
+
+function fetchStations(
+  view: StationLifecycleView,
+  filter: StationStateFilter,
+  how: "load" | "refresh",
+): void {
+  now = new Date();
+  const state = view === "reporting" ? stationStateParam(filter) : undefined;
+  const lifecycle =
+    view === "reporting" ? undefined : ([view] as FleetSchemas["StationLifecycle"][]);
+
+  if (how === "load" || !stations.pending) {
+    const myStationsRun = ++stationsRun;
+    const request = async (signal: AbortSignal): Promise<ApiResult<StationListSnapshot>> => {
+      const result = await fetchPages({ state, lifecycle }, signal);
+      const superseded = myStationsRun !== stationsRun;
+      if (!superseded) {
+        if (result.kind === "ok") {
+          if (view === "prepared" || view === "delivered") {
+            const left = directory.recordLifecycles(
+              [view],
+              result.data.items,
+              result.data.next_cursor === null,
+            );
+            if (left) void directory.ensure((s) => fetchPages({}, s));
+          } else {
+            directory.record(result.data.items, view === "reporting" && filter === "all");
+          }
+        }
+        if (view === "prepared" || view === "delivered") {
+          counts = nextLifecycleCounts(counts, view, result, false);
+        }
+      }
+      if (result.kind !== "ok") return result;
+      return {
+        kind: "ok",
+        data: { view, state: filter, page: result.data },
+        response: result.response,
+      };
+    };
+    void (how === "load" ? stations.load(request) : stations.refresh(request));
+  }
+
+  startSupplementaryCounts(view, filter, how);
 
   if (view !== "reporting" || filter !== "all") {
     void directory.ensure((signal) => fetchPages({}, signal));
@@ -209,6 +226,7 @@ function fetchStations(
 onMount(() => {
   removedStation = consumeRemovedStation();
   return () => {
+    stationsRun += 1;
     abortCounts();
     directory.abort();
   };
@@ -227,6 +245,7 @@ $effect(() => {
   return () => {
     clearInterval(timer);
     document.removeEventListener("visibilitychange", reread);
+    stationsRun += 1;
     stations.abort();
     abortCounts();
   };
@@ -254,7 +273,8 @@ function setGroupFilter(value: string): void {
   navigateWith(withGroupFilter(page.url.searchParams, next));
 }
 
-let rawItems = $derived(stations.data?.items ?? []);
+let activeState = $derived(viewQueryState(stations.state, lifecycleView, stateFilter));
+let rawItems = $derived(activeState.kind === "ok" ? activeState.data.items : []);
 let viewItems = $derived.by(() => {
   if (lifecycleView === "reporting") {
     return rawItems.filter((station) => isFieldLifecycle(station.lifecycle));
@@ -414,7 +434,7 @@ let emptyCopy = $derived.by(() => {
     {/if}
   </div>
 
-  <QueryView state={stations.state} lines={4} {...words}>
+  <QueryView state={activeState} lines={4} {...words}>
     {#snippet children(stationPage, stale)}
       {#if sortedItems.length === 0}
         {#if groupFilter !== null}
