@@ -2845,6 +2845,98 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             assert (await helper2.stop()).returncode == 0
 
+    async def test_last_uplink_guards_wifi_without_default_route_and_while_activating(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """R3: disabling Wi-Fi and removing its profile need confirm while Wi-Fi is up/joining."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        standin.state.wifi_has_default_route = False
+        pid1 = standin.seed_wifi_profile(
+            ssid="no-route-active", password="example-password", active=True
+        )
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            # 1. Connected without default route, Ethernet down -> both refused without confirm
+            st = await helper.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["uplink"] is None
+            assert st["result"]["wifi"]["link"]["network_id"] == pid1
+
+            off_refused = await helper.call_op("update_wifi", {"enabled": False, "confirm": False})
+            assert off_refused["ok"] is False
+            assert off_refused["error"]["code"] == "last_uplink"
+            assert standin.state.wireless_enabled is True
+
+            rm_refused = await helper.call_op(
+                "remove_network", {"network_id": pid1, "confirm": False}
+            )
+            assert rm_refused["ok"] is False
+            assert rm_refused["error"]["code"] == "last_uplink"
+            assert standin.find_profile_by_uuid(pid1) is not None
+
+            # With Ethernet up, switching off goes through without confirm
+            standin.state.ethernet_up = True
+            off_eth = await helper.call_op("update_wifi", {"enabled": False, "confirm": False})
+            assert off_eth["ok"] is True
+            assert off_eth["result"]["enabled"] is False
+
+            # With confirm=true and Ethernet down, removing goes through
+            standin.state.ethernet_up = False
+            standin.complete_activation(pid1, has_default_route=False, gateway="")
+            standin.state.wireless_enabled = True
+            rm_confirmed = await helper.call_op(
+                "remove_network", {"network_id": pid1, "confirm": True}
+            )
+            assert rm_confirmed["ok"] is True
+            assert standin.find_profile_by_uuid(pid1) is None
+
+            # 2. Being connected (ACTIVATING, State=1), Ethernet down -> both refused
+            pid2 = standin.seed_wifi_profile(
+                ssid="activating-net-1", password="example-password", activating=True
+            )
+            off_act = await helper.call_op("update_wifi", {"enabled": False, "confirm": False})
+            assert off_act["ok"] is False
+            assert off_act["error"]["code"] == "last_uplink"
+            assert standin.state.wireless_enabled is True
+
+            rm_act = await helper.call_op("remove_network", {"network_id": pid2, "confirm": False})
+            assert rm_act["ok"] is False
+            assert rm_act["error"]["code"] == "last_uplink"
+            assert standin.find_profile_by_uuid(pid2) is not None
+
+            # With Ethernet up, removing activating profile goes through without confirm
+            standin.state.ethernet_up = True
+            rm_act_eth = await helper.call_op(
+                "remove_network", {"network_id": pid2, "confirm": False}
+            )
+            assert rm_act_eth["ok"] is True
+            assert standin.find_profile_by_uuid(pid2) is None
+
+            # With confirm=true and Ethernet down, both go through while activating
+            standin.state.ethernet_up = False
+            pid3 = standin.seed_wifi_profile(
+                ssid="activating-net-2", password="example-password", activating=True
+            )
+            rm_act_confirm = await helper.call_op(
+                "remove_network", {"network_id": pid3, "confirm": True}
+            )
+            assert rm_act_confirm["ok"] is True
+
+            standin.seed_wifi_profile(
+                ssid="activating-net-3", password="example-password", activating=True
+            )
+            off_act_confirm = await helper.call_op(
+                "update_wifi", {"enabled": False, "confirm": True}
+            )
+            assert off_act_confirm["ok"] is True
+            assert off_act_confirm["result"]["enabled"] is False
+        finally:
+            assert (await helper.stop()).returncode == 0
+
     async def test_normal_trial_retries_transient_device_type_error(
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],

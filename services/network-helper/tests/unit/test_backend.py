@@ -216,3 +216,42 @@ class TestTrialStateStoreAndStartupRecovery:
         assert "802-1x" not in cloned.extra_settings
         assert cloned.extra_settings["ipv4"] == {"method": "manual", "gateway": "192.0.2.1"}
         assert cloned.extra_settings["user"] == {"data": {"note": "keep-me"}}
+
+    async def test_in_memory_last_uplink_without_default_route_and_while_activating(
+        self, tmp_path: Path
+    ) -> None:
+        """InMemoryNetworkManagerBackend enforces R3 without default route and while activating."""
+        from silvasonic.network_helper.backend import LastUplinkError
+
+        # 1. Connected without default route, Ethernet down
+        backend = InMemoryNetworkManagerBackend(
+            ethernet_up=False,
+            wifi_has_default_route=False,
+            wifi_gateway=None,
+        )
+        pid = backend.seed_wifi_profile(ssid="no-route-inmem", active=True)
+        service = NetworkHelperService(backend, state_path=tmp_path / "r3a.json")
+        with pytest.raises(LastUplinkError):
+            await service.update_wifi(network.UpdateWifiArgs(enabled=False, confirm=False))
+        with pytest.raises(LastUplinkError):
+            await service.remove_network(network.RemoveNetworkArgs(network_id=pid, confirm=False))
+
+        # 2. Activating (being connected), Ethernet down
+        backend2 = InMemoryNetworkManagerBackend(ethernet_up=False)
+        pid2 = backend2.seed_wifi_profile(ssid="activating-inmem", activating=True)
+        service2 = NetworkHelperService(backend2, state_path=tmp_path / "r3b.json")
+        with pytest.raises(LastUplinkError):
+            await service2.update_wifi(network.UpdateWifiArgs(enabled=False, confirm=False))
+        with pytest.raises(LastUplinkError):
+            await service2.remove_network(network.RemoveNetworkArgs(network_id=pid2, confirm=False))
+
+        # With Ethernet up, both go through without confirm
+        backend2.ethernet_up = True
+        await service2.remove_network(network.RemoveNetworkArgs(network_id=pid2, confirm=False))
+        assert pid2 not in backend2.profiles
+
+        # With confirm=True, switching off while activating goes through without Ethernet
+        backend2.ethernet_up = False
+        backend2.seed_wifi_profile(ssid="activating-inmem-2", activating=True)
+        radio = await service2.update_wifi(network.UpdateWifiArgs(enabled=False, confirm=True))
+        assert radio.enabled is False
