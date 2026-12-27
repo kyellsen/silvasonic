@@ -4029,8 +4029,39 @@ class TestOperationsAndSafetyThroughProcess:
             and e.get("request_id") == req_id
             and isinstance(e.get("error"), str)
             and e.get("error")
+            and " " not in e.get("error", "")
         ]
         assert matched, f"Expected network_helper.unexpected_error JSON line, got: {entries!r}"
+
+    async def test_expected_backend_internal_error_does_not_emit_unexpected_error_log(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """L1: expected BackendInternalError (e.g. refused scan) must not log unexpected_error."""
+        work_dir, daemon, standin = nm_env
+        standin.state.fail_scan = True
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            reply = await helper.call_op("scan")
+            assert reply["ok"] is False
+            assert reply["error"]["code"] == "internal"
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
+        entries = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        unexpected = [e for e in entries if e.get("event") == "network_helper.unexpected_error"]
+        assert not unexpected, (
+            f"Expected no network_helper.unexpected_error for refused scan, got: {unexpected!r}"
+        )
+        assert any(
+            e.get("event") == "network_helper.request"
+            and e.get("op") == "scan"
+            and e.get("outcome") == "internal"
+            for e in entries
+        ), f"Expected network_helper.request outcome=internal log, got: {entries!r}"
 
     async def test_scan_preserves_discovery_order_for_equal_signal_strength(
         self,
