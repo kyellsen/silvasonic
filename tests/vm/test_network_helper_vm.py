@@ -9,8 +9,16 @@ with a DHCP server:
 - ``vm-alpha`` and ``vm-beta`` (WPA2 Personal) hand out an address and a router;
 - ``vm-no-router`` hands out an address only.
 
-``SILVASONIC_NETWORK_HELPER_BIN`` names another program to judge, as in the black-box suite
-(``services/network-helper/tests/integration/test_helper_blackbox.py``).
+``SILVASONIC_NETWORK_HELPER_BIN`` selects which program the guest unit runs:
+
+- unset (default): the image's shipped Rust binary
+  (``/opt/silvasonic/current/bin/silvasonic-network-helper``);
+- ``python``: the checkout's Python helper (``services/network-helper/src`` over the image venv,
+  with Python's ``MemoryHigh=96M`` / ``MemoryMax=128M`` limits, for D2 comparison);
+- ``<path>``: another compiled executable copied into the guest.
+
+After starting the unit, :meth:`_Station.prepare` checks ``/proc/<MainPID>/exe`` so a run never
+silently judges a different program than requested.
 
 Requires KVM and prepared slot rehearsal images (``just build-vm-slots``).
 """
@@ -24,6 +32,7 @@ import tarfile
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -133,14 +142,68 @@ def _air_table() -> str:
     return "".join(" ".join(row) + "\n" for row in rows)
 
 
+_IMAGE_RUST_BIN = "/opt/silvasonic/current/bin/silvasonic-network-helper"
+_IMAGE_VENV_PYTHON = "/opt/silvasonic/current/venv/bin/python"
+
+
 def _helper_sources() -> bytes:
-    """Pack the helper and the schemas of this checkout: the image carries those of its build."""
+    """Pack checkout Python helper and core schemas for ``SILVASONIC_NETWORK_HELPER_BIN=python``."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for src in ("services/network-helper/src", "packages/core/src"):
             for path in sorted((_REPO_ROOT / src).rglob("*.py")):
                 tar.add(path, arcname=str(path.relative_to(_REPO_ROOT / src)))
     return buf.getvalue()
+
+
+@dataclass(frozen=True)
+class _HelperPlan:
+    """Drop-in and executable expectation for one VM helper run."""
+
+    mode: str
+    dropin_lines: tuple[str, ...]
+    expected_exe_path: str
+    copy_python_sources: bool = False
+    binary_path: Path | None = None
+
+
+def _plan_helper_run(selection: str | None) -> _HelperPlan:
+    """Resolve ``SILVASONIC_NETWORK_HELPER_BIN`` into its guest drop-in and expected exe."""
+    dropin = [
+        "[Service]",
+        f"Environment=SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S={_TRIAL_TIMEOUT_S}",
+    ]
+    cleaned = (selection or "").strip()
+    if not cleaned:
+        return _HelperPlan(
+            mode="image_rust",
+            dropin_lines=tuple(dropin),
+            expected_exe_path=_IMAGE_RUST_BIN,
+        )
+    if cleaned == "python":
+        dropin += [
+            "Environment=PYTHONUNBUFFERED=1",
+            "Environment=PYTHONDONTWRITEBYTECODE=1",
+            f"Environment=PYTHONPATH={_GUEST_DIR}/src",
+            "MemoryHigh=96M",
+            "MemoryMax=128M",
+            "ExecStart=",
+            f"ExecStart={_IMAGE_VENV_PYTHON} -m silvasonic.network_helper",
+        ]
+        return _HelperPlan(
+            mode="checkout_python",
+            dropin_lines=tuple(dropin),
+            expected_exe_path=_IMAGE_VENV_PYTHON,
+            copy_python_sources=True,
+        )
+    guest_bin = f"{_GUEST_DIR}/helper"
+    dropin += ["ExecStart=", f"ExecStart={guest_bin}"]
+    return _HelperPlan(
+        mode="custom_binary",
+        dropin_lines=tuple(dropin),
+        expected_exe_path=guest_bin,
+        binary_path=Path(cleaned),
+    )
 
 
 class _Station:
@@ -161,15 +224,11 @@ class _Station:
         self.sh(f"cat > {_GUEST_DIR}/air.sh", input_text=_AIR)
         self.sh(f"sh {_GUEST_DIR}/air.sh", input_text=_air_table())
 
-        dropin = [
-            "[Service]",
-            f"Environment=SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S={_TRIAL_TIMEOUT_S}",
-        ]
-        if binary := os.environ.get("SILVASONIC_NETWORK_HELPER_BIN"):
-            self.vm.vm.copy_in(Path(binary), f"{_GUEST_DIR}/helper")
+        plan = _plan_helper_run(os.environ.get("SILVASONIC_NETWORK_HELPER_BIN"))
+        if plan.binary_path is not None:
+            self.vm.vm.copy_in(plan.binary_path, f"{_GUEST_DIR}/helper")
             self.sh(f"chmod 0755 {_GUEST_DIR}/helper")
-            dropin += ["ExecStart=", f"ExecStart={_GUEST_DIR}/helper"]
-        else:
+        if plan.copy_python_sources:
             archive = tmp_path / "helper-src.tar.gz"
             archive.write_bytes(_helper_sources())
             self.vm.vm.copy_in(archive, f"{_GUEST_DIR}/src.tar.gz")
@@ -177,16 +236,26 @@ class _Station:
                 f"install -d {_GUEST_DIR}/src && tar -xzf {_GUEST_DIR}/src.tar.gz "
                 f"-C {_GUEST_DIR}/src"
             )
-            dropin.append(f"Environment=PYTHONPATH={_GUEST_DIR}/src")
         self.sh(f"install -d /run/systemd/system/{_UNIT}.d")
         self.sh(f"cat > /run/systemd/system/{_UNIT}", input_text=_UNIT_FILE.read_text("utf-8"))
         self.sh(
-            f"cat > /run/systemd/system/{_UNIT}.d/90-vm.conf", input_text="\n".join(dropin) + "\n"
+            f"cat > /run/systemd/system/{_UNIT}.d/90-vm.conf",
+            input_text="\n".join(plan.dropin_lines) + "\n",
         )
         self.sh("touch /etc/silvasonic/network-helper.enabled; systemctl daemon-reload")
         self.sh(
             f"systemctl start {_UNIT} || {{ journalctl -b -u {_UNIT} --no-pager >&2; "
             f"findmnt -no OPTIONS /run >&2; exit 1; }}"
+        )
+        main_pid = self.sh(f"systemctl show -p MainPID --value {_UNIT}").strip()
+        assert main_pid.isdigit() and int(main_pid) > 0, (
+            f"{_UNIT} reported invalid MainPID {main_pid!r}"
+        )
+        actual_exe = self.sh(f"readlink -f /proc/{main_pid}/exe").strip()
+        expected_exe = self.sh(f"readlink -f {plan.expected_exe_path}").strip()
+        assert actual_exe == expected_exe, (
+            f"{_UNIT} (PID {main_pid}) runs {actual_exe!r}, expected {plan.mode} "
+            f"executable {expected_exe!r}"
         )
 
     def call(self, op: str, /, **args: Any) -> dict[str, Any]:
