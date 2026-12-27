@@ -1767,6 +1767,14 @@ def format_deliver_result(result: BatchDeliverResult) -> str:
     return "\n".join(lines)
 
 
+#: Warning shown when ``retire`` gets HTTP 404 while the ledger records a minted token (R6).
+_RETIRE_404_WITH_LEDGER_TOKEN_WARNING: str = (
+    "Warning: the ledger records a minted token for this station, but this server does not "
+    "know it (HTTP 404). Check the fleet administration server address "
+    "(SILVASONIC_FLEET_ADMIN_URL / --fleet-admin-url) if this is not expected."
+)
+
+
 @dataclass(frozen=True)
 class RetireStationResult:
     """Result of ``provision.py retire <batch> --station <name>`` (R10-R13)."""
@@ -1783,6 +1791,7 @@ class RetireStationResult:
     previous_lifecycle: str | None
     last_seen_at: str | None
     server_queried: bool = True
+    ledger_recorded_token: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to stable JSON keys with UTC RFC 3339 timestamps."""
@@ -1800,6 +1809,7 @@ class RetireStationResult:
             "already_retired": self.already_retired,
             "previous_lifecycle": self.previous_lifecycle,
             "last_seen_at": self.last_seen_at,
+            "ledger_recorded_token": self.ledger_recorded_token,
         }
 
 
@@ -1809,23 +1819,26 @@ def _build_retire_confirmation_prompt(
     station_id: str,
     lifecycle_label: str,
     last_seen_label: str,
+    warning: str | None = None,
 ) -> str:
-    return "\n".join(
-        [
-            "Retire station (FINAL — cannot be undone):",
-            f"  Name:       {name}",
-            f"  Identifier: {station_id}",
-            f"  Lifecycle:  {lifecycle_label}",
-            f"  Last seen:  {last_seen_label}",
-            "",
-            "This revokes all fleet tokens for the station permanently.",
-            "What retire does NOT do:",
-            "  - The medium keeps its Wi-Fi key and recordings (wipe or destroy it separately).",
-            "  - The station name stays taken until the station is deleted at the server.",
-            "",
-            f"Type the station name '{name}' to retire it: ",
-        ]
-    )
+    lines = [
+        "Retire station (FINAL — cannot be undone):",
+        f"  Name:       {name}",
+        f"  Identifier: {station_id}",
+        f"  Lifecycle:  {lifecycle_label}",
+        f"  Last seen:  {last_seen_label}",
+        "",
+        "This revokes all fleet tokens for the station permanently.",
+        "What retire does NOT do:",
+        "  - The medium keeps its Wi-Fi key and recordings (wipe or destroy it separately).",
+        "  - The station name stays taken until the station is deleted at the server.",
+    ]
+    if warning is not None:
+        lines.append("")
+        lines.append(warning)
+    lines.append("")
+    lines.append(f"Type the station name '{name}' to retire it: ")
+    return "\n".join(lines)
 
 
 def retire_station(
@@ -1870,12 +1883,13 @@ def retire_station(
     )
     retired_recorded = False
     try:
-        # L5: refuse retiring ledger-only when the ledger records a minted or possible server token.
-        if resolved_admin_url is None and (
+        ledger_has_token = bool(
             reservation.prior_token_ids
             or reservation.last_token_status == "minted"
             or reservation.prior_token_may_exist_on_server
-        ):
+        )
+        # L5: refuse retiring ledger-only when the ledger records a minted or possible server token.
+        if resolved_admin_url is None and ledger_has_token:
             raise fleet_client.FleetError(
                 "fleet administration listener URL is required for retire because the ledger "
                 "records a fleet token for this station "
@@ -1930,6 +1944,7 @@ def retire_station(
                 previous_lifecycle=server_lifecycle,
                 last_seen_at=last_seen_at,
                 server_queried=server_queried,
+                ledger_recorded_token=ledger_has_token,
             )
 
         if not server_queried:
@@ -1947,6 +1962,11 @@ def retire_station(
             station_id=reservation.station_id,
             lifecycle_label=lifecycle_label,
             last_seen_label=last_seen_label,
+            warning=(
+                _RETIRE_404_WITH_LEDGER_TOKEN_WARNING
+                if server_queried and not server_existed and ledger_has_token
+                else None
+            ),
         )
         answer = ask(prompt).rstrip("\r\n")
         if answer != reservation.name:
@@ -1996,10 +2016,13 @@ def retire_station(
                 f"{reservation.name!r} ({reservation.station_id}); recorded in ledger only."
             )
         elif not server_existed:
-            emit(
-                f"Notice: station {reservation.name!r} ({reservation.station_id}) was not "
-                "registered on the fleet server; nothing changed at the server."
-            )
+            if ledger_has_token:
+                emit(_RETIRE_404_WITH_LEDGER_TOKEN_WARNING)
+            else:
+                emit(
+                    f"Notice: station {reservation.name!r} ({reservation.station_id}) was not "
+                    "registered on the fleet server; nothing changed at the server."
+                )
         return RetireStationResult(
             batch_id=spec.batch_id,
             station_id=reservation.station_id,
@@ -2013,6 +2036,7 @@ def retire_station(
             previous_lifecycle=server_lifecycle,
             last_seen_at=last_seen_at,
             server_queried=server_queried,
+            ledger_recorded_token=ledger_has_token,
         )
     finally:
         if not retired_recorded:
@@ -2036,6 +2060,12 @@ def format_retire_result(result: RetireStationResult) -> str:
             f"Retired: {result.name} ({result.station_id}) — recorded in ledger only "
             "(no fleet server configured; server was not asked)."
         )
+    elif result.ledger_recorded_token:
+        lines.append(
+            f"Retired: {result.name} ({result.station_id}) — recorded in ledger "
+            "(station was not found on this fleet server)."
+        )
+        lines.append(_RETIRE_404_WITH_LEDGER_TOKEN_WARNING)
     else:
         lines.append(
             f"Retired: {result.name} ({result.station_id}) — recorded in ledger "
