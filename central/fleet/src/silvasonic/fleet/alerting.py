@@ -169,7 +169,7 @@ def verdict_of(
     *,
     rule: SilenceRule,
     stalled_after: timedelta,
-    now: datetime | None = None,
+    now: datetime,
 ) -> Verdict:
     """What is wrong with one station now.
 
@@ -192,12 +192,11 @@ def verdict_of(
             params = {"last_report_at": timestamp(station.last_report_at)}
             conditions.append(Condition(AlertCode.STATION_SILENT, None, params))
 
-    judge_now = now if now is not None else rule.cutoff
     if (
         station.duplicate_seen_at is not None
         and station.board_serial is not None
         and station.previous_board_serial is not None
-        and judge_now - station.duplicate_seen_at < DUPLICATE_FLIP_WINDOW
+        and now - station.duplicate_seen_at < DUPLICATE_FLIP_WINDOW
     ):
         conditions.append(
             Condition(
