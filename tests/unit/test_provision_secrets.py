@@ -675,3 +675,252 @@ gateway_login = "bench-gw"
             assert forbidden not in combined, f"control char {forbidden!r} leaked into output"
         assert "[31m" not in combined, "ANSI CSI parameters leaked"
         assert "]0;pwn" not in combined, "ANSI OSC payload leaked"
+
+    def test_r1_l1_provision_main_strips_bad_status_line_escape_sequences_for_all_commands(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """R1 (L1): transport raising BadStatusLine with escapes never reaches terminal raw."""
+        import http.client
+        from typing import Any
+
+        import provision as prov_cli
+        from _provision import disks, fleet_client, ledger, lifecycle, writer, writer_child
+
+        batch_file, sid, gpt_guid = _setup_r1_batch_and_ledger(tmp_path)
+        _patch_enrol_disk_for_cli(monkeypatch, tmp_path, sid=sid, gpt_guid=gpt_guid)
+
+        dirty_line = "\x1b[2J\x1b]0;pwn\x07 hello"
+
+        def _bad_status_transport(*_a: Any, **_kw: Any) -> Any:
+            raise http.client.BadStatusLine(dirty_line)
+
+        monkeypatch.setattr(fleet_client, "_stdlib_http_transport", _bad_status_transport)
+
+        _assert_r1_cli_commands_clean(
+            prov_cli=prov_cli,
+            lifecycle=lifecycle,
+            batch_file=batch_file,
+            capsys=capsys,
+            url="http://127.0.0.1:19999",
+        )
+        del disks, ledger, writer, writer_child
+
+    def test_r1_l1_stdlib_http_transport_with_fake_connection_strips_escape_sequences(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """R1 (L1): real _stdlib_http_transport with fake connection cleans control characters."""
+        import http.client
+        import ssl
+        from typing import Any
+
+        import provision as prov_cli
+        from _provision import fleet_client, lifecycle
+
+        batch_file, sid, gpt_guid = _setup_r1_batch_and_ledger(tmp_path)
+        _patch_enrol_disk_for_cli(monkeypatch, tmp_path, sid=sid, gpt_guid=gpt_guid)
+
+        dirty_line = "\x1b[2J\x1b]0;pwn\x07 hello"
+
+        class _FakeBadStatusConn:
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                pass
+
+            def request(self, *_a: Any, **_kw: Any) -> None:
+                pass
+
+            def getresponse(self) -> Any:
+                raise http.client.BadStatusLine(dirty_line)
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(http.client, "HTTPConnection", _FakeBadStatusConn)
+
+        with pytest.raises(fleet_client.FleetUnavailableError) as exc_info:
+            fleet_client._stdlib_http_transport(
+                "GET", "http://127.0.0.1:19999/api/v1/stations", {}, None, 5.0
+            )
+        msg = str(exc_info.value)
+        assert "\x1b" not in msg and "\x07" not in msg
+        assert "[2J" not in msg and "]0;pwn" not in msg
+        assert "hello" in msg
+
+        _assert_r1_cli_commands_clean(
+            prov_cli=prov_cli,
+            lifecycle=lifecycle,
+            batch_file=batch_file,
+            capsys=capsys,
+            url="http://127.0.0.1:19999",
+        )
+
+        # TLS errors carrying peer control characters are also sanitized where created.
+        for exc_obj, expected_kind in (
+            (ssl.SSLCertVerificationError("\x1b[31mcert\x07 bad"), "certificate_refused"),
+            (ssl.SSLError("\x1b]0;tls\x07 handshake"), "tls_error"),
+        ):
+
+            class _FakeTlsConn:
+                _err: BaseException = exc_obj
+
+                def __init__(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def request(self, *_a: Any, **_kw: Any) -> None:
+                    raise self._err
+
+                def close(self) -> None:
+                    pass
+
+            monkeypatch.setattr(http.client, "HTTPSConnection", _FakeTlsConn)
+            with pytest.raises(fleet_client.FleetUnavailableError) as tls_exc:
+                fleet_client._stdlib_http_transport(
+                    "GET", "https://fleet-admin.example.invalid/api/v1/stations", {}, None, 5.0
+                )
+            assert tls_exc.value.reason_kind == expected_kind
+            tls_msg = str(tls_exc.value)
+            assert "\x1b" not in tls_msg and "\x07" not in tls_msg
+            assert "[31m" not in tls_msg and "]0;tls" not in tls_msg
+
+
+def _setup_r1_batch_and_ledger(tmp_path: Path) -> tuple[Path, str, str]:
+    from _provision import ledger
+
+    bundle_file = tmp_path / "dummy.slot.tar"
+    bundle_file.write_bytes(b"placeholder")
+    batch_file = tmp_path / "r1.toml"
+    batch_file.write_text(
+        '[batch]\nid = "r1-ctrl"\nbundle = "dummy.slot.tar"\n'
+        'fleet_url = "https://fleet.example.invalid"\n\n'
+        '[defaults]\ngateway_login = "bench-gw"\n\n'
+        '[[stations]]\nname = "Station A"\n',
+        encoding="utf-8",
+    )
+    lp = ledger.ledger_path_for_batch(batch_file)
+    sid = ledger.generate_uuid7()
+    gpt_guid = ledger.generate_uuid7()
+    ledger.append_event(
+        lp,
+        ledger.LedgerEvent(
+            event="written",
+            batch_id="r1-ctrl",
+            station_id=sid,
+            name="Station A",
+            host="silvasonic-station-a",
+            bundle_release="0.14.0",
+            bundle_sha256="a" * 64,
+            medium=ledger.MediumRecord(
+                model="TestCard",
+                size_bytes=64 * 1024**3,
+                serial="CARD-R1",
+                gpt_guid=gpt_guid,
+            ),
+            token_status="pending",
+            timestamp="2027-05-01T09:50:00Z",
+        ),
+    )
+    return batch_file, sid, gpt_guid
+
+
+def _patch_enrol_disk_for_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    sid: str,
+    gpt_guid: str,
+) -> None:
+    import builtins
+    from typing import Any
+
+    from _provision import disks, writer, writer_child
+
+    fake_dev = tmp_path / "r1_disk.img"
+    fake_dev.write_bytes(b"\x00" * 512)
+    st = fake_dev.stat()
+    disk = disks.DiskInfo(
+        name="sdb",
+        path=str(fake_dev),
+        real_path=str(fake_dev.resolve()),
+        size_bytes=64 * 1024**3,
+        tran="usb",
+        removable=True,
+        disk_type="disk",
+        model="TestCard",
+        serial="CARD-R1",
+        logical_sector_size=512,
+        st_rdev=st.st_rdev,
+        st_ino=st.st_ino,
+    )
+    probe = disks.ExistingStationProbe(
+        has_six_labels=True,
+        station_id=sid,
+        has_recordings=False,
+        has_fleet_env=False,
+        has_fleet_token=False,
+        has_update_state=True,
+        has_credentials_dir=True,
+        data_needs_recovery=False,
+        data_fs_state="clean",
+        data_silvasonic_gid=999,
+        gpt_guid=gpt_guid,
+    )
+    inspection = writer_child.DiskInspection(
+        disk=disk,
+        all_disks=(disk,),
+        station_probe=probe,
+        contents_summary="Silvasonic medium",
+    )
+
+    def _fake_inspect(**_kw: Any) -> writer_child.DiskInspection:
+        return inspection
+
+    monkeypatch.setattr(writer, "_discover_and_inspect_target_disk", _fake_inspect)
+    monkeypatch.setattr(disks, "validate_target_disk", lambda *_a, **_kw: None)
+    monkeypatch.setattr(builtins, "input", lambda _p="": "y")
+
+
+def _assert_r1_cli_commands_clean(
+    *,
+    prov_cli: object,
+    lifecycle: object,
+    batch_file: Path,
+    capsys: pytest.CaptureFixture[str],
+    url: str,
+) -> None:
+    from typing import Any, cast
+
+    cli: Any = cast(Any, prov_cli)
+    lc: Any = cast(Any, lifecycle)
+    cases: tuple[tuple[str, list[str], int], ...] = (
+        (
+            "status",
+            ["status", str(batch_file), "--fleet-admin-url", url],
+            lc.EXIT_SERVER_UNAVAILABLE,
+        ),
+        ("deliver", ["deliver", str(batch_file), "--fleet-admin-url", url], lc.EXIT_ERROR),
+        (
+            "retire",
+            ["retire", str(batch_file), "--station", "Station A", "--fleet-admin-url", url],
+            lc.EXIT_ERROR,
+        ),
+        (
+            "enrol",
+            ["enrol", str(batch_file), "--station", "Station A", "--fleet-admin-url", url],
+            lc.EXIT_ERROR,
+        ),
+    )
+    for label, argv, expected_rc in cases:
+        rc = cli.main(argv)
+        captured = capsys.readouterr()
+        combined = captured.out + captured.err
+        assert rc == expected_rc, f"{label}: rc={rc}, output={combined!r}"
+        assert "\x1b" not in combined, f"{label}: ESC leaked: {combined!r}"
+        assert "\x07" not in combined, f"{label}: BEL leaked: {combined!r}"
+        assert "[2J" not in combined, f"{label}: CSI leaked: {combined!r}"
+        assert "]0;pwn" not in combined, f"{label}: OSC leaked: {combined!r}"
+        assert "hello" in combined, f"{label}: transport error missing expected text: {combined!r}"
