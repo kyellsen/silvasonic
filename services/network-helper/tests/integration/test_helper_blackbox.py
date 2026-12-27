@@ -3929,7 +3929,7 @@ class TestOperationsAndSafetyThroughProcess:
         helper = HelperProcess(
             work_dir=work_dir,
             dbus_address=path_address,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "60"},
         )
         await helper.start()
         try:

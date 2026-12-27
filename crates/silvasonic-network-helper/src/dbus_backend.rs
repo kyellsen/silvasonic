@@ -28,7 +28,6 @@ use crate::backend::{
     NM_CHECKPOINT_CREATE_FLAG_DELETE_NEW_CONNECTIONS, NM_CHECKPOINT_CREATE_FLAG_NONE,
     NM_DEVICE_STATE_ACTIVATED, NM_DEVICE_STATE_FAILED, NM_DEVICE_TYPE_WIFI,
 };
-use crate::logging;
 use crate::secret::WifiPassword;
 use crate::state::FileCountryStore;
 use crate::types::{KnownWifiNetwork, NetworkUplink, VisibleWifiNetwork, WifiLink, WifiRadio};
@@ -1437,9 +1436,8 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                             }
                             wifi_dev = Some(dev);
                         }
-                        Ok(Err(_)) | Err(_) => {
-                            logging::debug("network_helper.trial_poll_device_lookup_failed", &[]);
-                        }
+                        // Not logged: it is asked again at the next look, until the trial's limit.
+                        Ok(Err(_)) | Err(_) => {}
                     }
                 }
 
@@ -1486,9 +1484,8 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                     match poll_res {
                         Ok(Ok(Some(done))) => break done,
                         Ok(Ok(None)) => {}
-                        Ok(Err(_)) | Err(_) => {
-                            logging::debug("network_helper.trial_poll_read_failed", &[]);
-                        }
+                        // Unreadable is not failed: asked again at the next look.
+                        Ok(Err(_)) | Err(_) => {}
                     }
                 }
 

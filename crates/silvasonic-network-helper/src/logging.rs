@@ -16,16 +16,11 @@ use time::{OffsetDateTime, UtcOffset};
 const SERVICE_NAME: &str = "network-helper";
 
 static DEV_MODE: AtomicBool = AtomicBool::new(true);
-static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 static STDOUT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Configure console (`development_mode = true`) vs JSON (`false`) logging.
 pub fn init(development_mode: bool) {
     DEV_MODE.store(development_mode, Ordering::Relaxed);
-    let debug = std::env::var_os("SILVASONIC_LOG_LEVEL")
-        .and_then(|v| v.into_string().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("debug"));
-    DEBUG_ENABLED.store(debug, Ordering::Relaxed);
 }
 
 /// Read `SILVASONIC_DEVELOPMENT_MODE` following the contract default (`true` when unset).
@@ -108,12 +103,6 @@ pub fn log_event(level: &str, event: &str, fields: &[(&str, Value)]) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{line}");
     let _ = out.flush();
-}
-
-pub fn debug(event: &str, fields: &[(&str, Value)]) {
-    if DEBUG_ENABLED.load(Ordering::Relaxed) {
-        log_event("debug", event, fields);
-    }
 }
 
 pub fn info(event: &str, fields: &[(&str, Value)]) {
