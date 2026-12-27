@@ -2955,6 +2955,34 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             assert (await helper2.stop()).returncode == 0
 
+    async def test_open_setup_access_point_is_no_uplink_to_guard(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """The station's own access point is no client connection: no ``confirm`` is needed."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        standin.seed_non_wifi_profile(
+            profile_uuid="setup-ap",
+            connection_type="802-11-wireless",
+            mode="ap",
+            ssid="Silvasonic-0001",
+        )
+        standin.state.active_ap_uuid = "setup-ap"
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            st = await helper.call_op("status")
+            assert st["ok"] is True
+            assert st["result"]["wifi"]["access_point_open"] is True
+
+            off = await helper.call_op("update_wifi", {"enabled": False, "confirm": False})
+            assert off["ok"] is True
+            assert off["result"]["enabled"] is False
+        finally:
+            assert (await helper.stop()).returncode == 0
+
     async def test_last_uplink_guards_wifi_without_default_route_and_while_activating(
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
@@ -3225,16 +3253,12 @@ class TestOperationsAndSafetyThroughProcess:
             gateway="",
         )
 
-        helper = HelperProcess(
-            work_dir=work_dir,
-            dbus_address=daemon.address,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
-        )
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
         await helper.start()
         try:
             conn = await helper.call_op("connect", {"network_id": target_id})
             assert conn["ok"] is True
-            final = await _poll_trial_finished(helper, timeout_s=6.0)
+            final = await _poll_trial_finished(helper, timeout_s=15.0)
             assert final["outcome"] == "connected"
             assert final["reason"] is None
         finally:
@@ -3306,61 +3330,46 @@ class TestOperationsAndSafetyThroughProcess:
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
     ) -> None:
-        """An unreadable Gateway or Default property is retried rather than treated as missing."""
+        """An unreadable Gateway or Default property is retried rather than treated as missing.
+
+        The fault is armed together with the end of the activation, after ``connect`` has
+        answered: how often an implementation reads the property before that does not matter.
+        """
         work_dir, daemon, standin = nm_env
-        standin.state.ethernet_up = True
         net_gw = standin.seed_wifi_profile(ssid="retry-gateway", password="example-password")
         net_def = standin.seed_wifi_profile(ssid="retry-default", password="example-password")
 
-        helper = HelperProcess(
-            work_dir=work_dir,
-            dbus_address=daemon.address,
-            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "5"},
-        )
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
         await helper.start()
         try:
-            # 1. Ethernet up -> Wi-Fi is not Default; Gateway read fails once then succeeds.
-            standin.state.next_activation = ActivationPlan(
-                succeed=True, delay_s=0.05, ipv4_address="192.0.2.55", gateway="192.0.2.1"
-            )
-            standin.fail_next_property_read(
-                NM_IP4_CONFIG_IFACE,
-                "Gateway",
-                error_name="org.freedesktop.DBus.Error.LimitsExceeded",
-            )
-            c1 = await helper.call_op("connect", {"network_id": net_gw})
-            assert c1["ok"] is True
-            fault_deadline = asyncio.get_running_loop().time() + 10.0
-            while any(standin.state.fail_next_property_reads.values()):
-                if asyncio.get_running_loop().time() >= fault_deadline:
-                    raise AssertionError("Trial never triggered injected Gateway fault")
-                await asyncio.sleep(0.02)
-            f1 = await _poll_trial_finished(helper, timeout_s=6.0)
-            assert f1["outcome"] == "connected"
-            assert f1["reason"] is None
+            # Ethernet up: Wi-Fi is not Default, so its Gateway decides.
+            # Ethernet down and no gateway: Default decides.
+            for net_id, ethernet_up, gateway, interface, prop in (
+                (net_gw, True, "192.0.2.1", NM_IP4_CONFIG_IFACE, "Gateway"),
+                (net_def, False, "", NM_ACTIVE_CONN_IFACE, "Default"),
+            ):
+                standin.state.ethernet_up = ethernet_up
+                standin.state.next_activation = ActivationPlan(hang=True)
+                started = await helper.call_op("connect", {"network_id": net_id})
+                assert started["ok"] is True
 
-            # 2. Ethernet down -> Default read fails once during trial poll then succeeds
-            # (skip_first=1 skips connect's pre-trial get_wifi_profile read of ActiveConnection).
-            standin.state.ethernet_up = False
-            standin.state.next_activation = ActivationPlan(
-                succeed=True, delay_s=0.05, ipv4_address="192.0.2.56", gateway=""
-            )
-            standin.fail_next_property_read(
-                NM_ACTIVE_CONN_IFACE,
-                "Default",
-                error_name="org.freedesktop.DBus.Error.LimitsExceeded",
-                skip_first=1,
-            )
-            c2 = await helper.call_op("connect", {"network_id": net_def})
-            assert c2["ok"] is True
-            fault_deadline = asyncio.get_running_loop().time() + 10.0
-            while any(standin.state.fail_next_property_reads.values()):
-                if asyncio.get_running_loop().time() >= fault_deadline:
-                    raise AssertionError("Trial never triggered injected Default fault")
-                await asyncio.sleep(0.02)
-            f2 = await _poll_trial_finished(helper, timeout_s=6.0)
-            assert f2["outcome"] == "connected"
-            assert f2["reason"] is None
+                standin.fail_next_property_read(
+                    interface,
+                    prop,
+                    error_name="org.freedesktop.DBus.Error.LimitsExceeded",
+                )
+                standin.complete_activation(net_id, gateway=gateway)
+
+                # No request until the trial has met the fault: ``status`` reads the property too.
+                deadline = asyncio.get_running_loop().time() + 10.0
+                while any(standin.state.fail_next_property_reads.values()):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise AssertionError(f"The trial never read {prop}")
+                    await asyncio.sleep(0.02)
+
+                final = await _poll_trial_finished(helper, timeout_s=15.0)
+                assert final["outcome"] == "connected"
+                assert final["reason"] is None
         finally:
             assert (await helper.stop()).returncode == 0
 

@@ -2974,6 +2974,31 @@
       "result_equals": {}
     },
     {
+      "name": "op_ethernet_up_allows_update_wifi_off_without_confirm",
+      "rule": "ops.confirm_last_uplink",
+      "given": {
+        "ethernet_up": true,
+        "profiles": [
+          {
+            "uuid": "7d3c9a0e-5b1f-4c2a-9e8d-1f2a3b4c5d6e",
+            "ssid": "example-network",
+            "password": "example-password",
+            "active": true
+          }
+        ]
+      },
+      "request_text": "{\"v\":1,\"id\":\"0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9f\",\"op\":\"update_wifi\",\"args\":{\"enabled\":false,\"confirm\":false}}\n",
+      "expect": "response",
+      "response_shape": {
+        "v": 1,
+        "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e9f",
+        "ok": true
+      },
+      "result_fields": {
+        "enabled": false
+      }
+    },
+    {
       "name": "op_status_ethernet_metered_yes",
       "rule": "ops.status_metered",
       "given": {

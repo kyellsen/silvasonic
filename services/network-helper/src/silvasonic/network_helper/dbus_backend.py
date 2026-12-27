@@ -1399,7 +1399,7 @@ class DBusNetworkManagerBackend:
         *,
         timeout_s: float,
     ) -> TrialResult:
-        """Watch ``StateChanged`` signals and poll until activated with IPv4 or failed."""
+        """Watch ``StateChanged`` and poll until activated with IPv4 and a route, or failed."""
         wifi_dev: str | None = None
         deadline = time.monotonic() + timeout_s
         try:
