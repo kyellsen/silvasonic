@@ -60,8 +60,8 @@ def python_helper_command() -> list[str]:
 def find_rust_network_helper_binary(repo_root: Path | None = None) -> Path | None:
     """Locate the native Rust ``silvasonic-network-helper`` binary.
 
-    Search order matches ``find_recorder_binary``:
-    1. ``SILVASONIC_NETWORK_HELPER_BIN`` when it points to an executable file.
+    Search order:
+    1. ``SILVASONIC_NETWORK_HELPER_BIN`` when set (never falls through if invalid).
     2. ``<repo_root>/target/debug/silvasonic-network-helper``.
     3. ``<repo_root>/target/release/silvasonic-network-helper``.
     4. ``silvasonic-network-helper`` on ``PATH``.
@@ -71,6 +71,7 @@ def find_rust_network_helper_binary(repo_root: Path | None = None) -> Path | Non
         candidate = Path(override)
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
+        return None
     root = REPO_ROOT if repo_root is None else repo_root
     for rel in (
         "target/debug/silvasonic-network-helper",
@@ -95,6 +96,12 @@ def is_native_helper_required() -> bool:
 
 def require_rust_network_helper_binary(repo_root: Path | None = None) -> Path:
     """Return the Rust ``silvasonic-network-helper`` binary, skipping locally or failing in CI."""
+    override = os.environ.get(HELPER_BIN_ENV, "").strip()
+    if override:
+        candidate = Path(override)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+        pytest.fail(f"{HELPER_BIN_ENV} points to a missing or non-executable file: {override}")
     binary = find_rust_network_helper_binary(repo_root=repo_root)
     if binary is None:
         message = (
