@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from silvasonic.core.schemas.alerts import AlertCode
@@ -71,14 +71,25 @@ def _verdict(
 ) -> Verdict:
     """The verdict ``age`` after the report arrived."""
     arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+    now = arrived + age
     station = _station(document, last_report_at=arrived)
-    since = arrived - timedelta(days=1) if listened else arrived + age
-    rule = SilenceRule.at(arrived + age, listening_since=since, silent_after=PERIOD)
-    return verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD)
+    since = arrived - timedelta(days=1) if listened else now
+    rule = SilenceRule.at(now, listening_since=since, silent_after=PERIOD)
+    return verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD, now=now)
 
 
 @pytest.mark.unit
 class TestVerdict:
+    def test_verdict_of_requires_now_argument(self, example: dict[str, Any]) -> None:
+        """R7: omitting ``now`` raises TypeError instead of falling back to ``rule.cutoff``."""
+        arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+        station = _station(example, last_report_at=arrived)
+        rule = SilenceRule.at(
+            arrived, listening_since=arrived - timedelta(days=1), silent_after=PERIOD
+        )
+        with pytest.raises(TypeError):
+            cast(Any, verdict_of)(station, read_report(station), rule=rule, stalled_after=PERIOD)
+
     def test_the_verdict_is_the_same_without_a_stored_report(self, example: dict[str, Any]) -> None:
         arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
         station = _station(None, last_report_at=None, lifecycle="prepared")
