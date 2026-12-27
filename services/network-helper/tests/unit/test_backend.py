@@ -174,6 +174,46 @@ class TestTrialStateStoreAndStartupRecovery:
         pid4 = backend_def.seed_wifi_profile(ssid="default-no-gw-net", active=True)
         assert await backend_def.is_wifi_profile_connected(pid4) is True
 
+        # 5. Recovery check (is_wifi_profile_connected): active profile without route is False,
+        # both with Ethernet down and with Ethernet up (no Wi-Fi gateway).
+        backend_noroute = InMemoryNetworkManagerBackend(
+            ethernet_up=False,
+            wifi_has_default_route=False,
+            wifi_gateway=None,
+        )
+        old_id = backend_noroute.seed_wifi_profile(ssid="stable-net", active=False)
+        pid5 = backend_noroute.seed_wifi_profile(ssid="active-no-route", active=True)
+        assert await backend_noroute.is_wifi_profile_connected(pid5) is False
+
+        backend_noroute.ethernet_up = True
+        assert await backend_noroute.is_wifi_profile_connected(pid5) is False
+        # Even with wifi_has_default_route=True, Ethernet is default so Wi-Fi needs a gateway.
+        backend_noroute.wifi_has_default_route = True
+        assert await backend_noroute.is_wifi_profile_connected(pid5) is False
+
+        # Full startup recovery with active routeless replacement does not commit or delete old.
+        backend_noroute.ethernet_up = False
+        backend_noroute.wifi_has_default_route = False
+        state_path = tmp_path / "t5_recovery.json"
+        TrialStateStore(state_path).save(
+            network.WifiTrial(
+                network_id=pid5,
+                replaces_network_id=old_id,
+                ssid="active-no-route",
+                outcome="running",
+                reason=None,
+                started_at=datetime(2026, 12, 6, 10, 0, tzinfo=UTC),
+                finished_at=None,
+            )
+        )
+        service5 = NetworkHelperService(backend_noroute, state_path=state_path)
+        await service5.reconcile_startup_trial()
+        await service5.wait_for_trial_completion()
+        assert service5.last_trial is not None
+        assert service5.last_trial.outcome == "rolled_back"
+        assert service5.last_trial.reason == "timeout"
+        assert old_id in backend_noroute.profiles
+
     async def test_in_memory_active_password_change_copies_settings_and_drops_nm_metadata(
         self, tmp_path: Path
     ) -> None:
