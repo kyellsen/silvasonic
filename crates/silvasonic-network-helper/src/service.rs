@@ -731,7 +731,19 @@ mod tests {
     use crate::secret::WifiPassword;
     use crate::types::{VisibleWifiNetwork, WifiRadio};
 
-    struct PanickingWaitBackend;
+    struct PanickingWaitBackend {
+        panic_on_activate: bool,
+        rolled_back: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl PanickingWaitBackend {
+        fn new(panic_on_activate: bool) -> Self {
+            Self {
+                panic_on_activate,
+                rolled_back: Arc::new(StdMutex::new(Vec::new())),
+            }
+        }
+    }
 
     impl NetworkManagerBackend for PanickingWaitBackend {
         fn get_radio_state(&self) -> BoxFuture<'_, Result<RadioState, DomainError>> {
@@ -826,8 +838,12 @@ mod tests {
         fn destroy_checkpoint(&self, _cp: String) -> BoxFuture<'_, Result<(), DomainError>> {
             Box::pin(async { Ok(()) })
         }
-        fn rollback_checkpoint(&self, _cp: String) -> BoxFuture<'_, Result<(), DomainError>> {
-            Box::pin(async { Ok(()) })
+        fn rollback_checkpoint(&self, cp: String) -> BoxFuture<'_, Result<(), DomainError>> {
+            let log = Arc::clone(&self.rolled_back);
+            Box::pin(async move {
+                log.lock().expect("lock").push(cp);
+                Ok(())
+            })
         }
         fn list_active_checkpoints(&self) -> BoxFuture<'_, Result<Vec<String>, DomainError>> {
             Box::pin(async { Ok(Vec::new()) })
@@ -854,7 +870,13 @@ mod tests {
             Box::pin(async { Ok(None) })
         }
         fn activate_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
-            Box::pin(async { Ok(()) })
+            let should_panic = self.panic_on_activate;
+            Box::pin(async move {
+                if should_panic {
+                    panic!("simulated panic during activate_wifi_profile");
+                }
+                Ok(())
+            })
         }
         fn wait_for_wifi_activation(
             &self,
@@ -869,7 +891,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn trial_watcher_panic_releases_trial_lock_for_future_writes() {
-        let svc = NetworkHelperService::new(Arc::new(PanickingWaitBackend), None, 5);
+        let backend = Arc::new(PanickingWaitBackend::new(false));
+        let rolled_back = Arc::clone(&backend.rolled_back);
+        let svc = NetworkHelperService::new(backend, None, 5);
         let started = svc
             .connect(ConnectArgs {
                 network_id: "net-1".to_string(),
@@ -883,9 +907,22 @@ mod tests {
         let join = handle.await;
         assert!(join.is_err(), "watcher should have panicked");
 
+        // Wait briefly for any spawned panic-recovery rollback task to complete.
+        for _ in 0..50 {
+            if svc.last_trial().is_some_and(|t| t.outcome == "rolled_back") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
         let final_trial = svc.last_trial().expect("trial record");
         assert_eq!(final_trial.outcome, "rolled_back");
         assert_eq!(final_trial.reason.as_deref(), Some("timeout"));
+        assert_eq!(
+            *rolled_back.lock().expect("lock"),
+            vec!["/cp/1".to_string()],
+            "panicked watcher must roll back its live checkpoint before opening writes (L6)"
+        );
 
         // Writes are no longer wedged in trial_running.
         let added = svc
@@ -898,5 +935,54 @@ mod tests {
             .await
             .expect("write after watcher panic");
         assert_eq!(added.ssid, "after-panic");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn panic_during_start_trial_activate_releases_lock_and_rolls_back_checkpoint() {
+        let backend = Arc::new(PanickingWaitBackend::new(true));
+        let rolled_back = Arc::clone(&backend.rolled_back);
+        let svc = NetworkHelperService::new(backend, None, 5);
+
+        let svc_for_conn = Arc::clone(&svc);
+        let conn_task = tokio::spawn(async move {
+            let _ = svc_for_conn
+                .connect(ConnectArgs {
+                    network_id: "net-1".to_string(),
+                })
+                .await;
+        });
+        assert!(
+            conn_task.await.is_err(),
+            "connect task should have panicked"
+        );
+
+        for _ in 0..50 {
+            if svc.last_trial().is_none_or(|t| t.outcome != "running") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let final_trial = svc.last_trial().expect("trial record");
+        assert_eq!(
+            final_trial.outcome, "rolled_back",
+            "panic during start_trial must not leave outcome=running (M2)"
+        );
+        assert_eq!(
+            *rolled_back.lock().expect("lock"),
+            vec!["/cp/1".to_string()],
+            "panic during start_trial must roll back its checkpoint (L6)"
+        );
+
+        let added = svc
+            .add_network(AddNetworkArgs {
+                ssid: "after-start-panic".to_string(),
+                password: None,
+                hidden: false,
+                priority: 0,
+            })
+            .await
+            .expect("write after start_trial panic must not fail with trial_running (M2)");
+        assert_eq!(added.ssid, "after-start-panic");
     }
 }
