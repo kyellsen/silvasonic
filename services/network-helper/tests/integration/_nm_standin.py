@@ -246,6 +246,8 @@ class ProfileRecord:
     uuid: str
     settings: dict[str, dict[str, Any]]  # Variant values, NEVER contains psk
     psk: str | None = None
+    #: ``Update`` was called since the last activation: a rollback cannot bring it back.
+    modified_since_activation: bool = False
 
 
 @dataclass
@@ -1041,6 +1043,7 @@ class NetworkManagerStandin:
                     )
                 st.wireless_enabled = True
                 old_state = st.wifi_state
+                rec.modified_since_activation = False
                 # Real NetworkManager 1.52 lists the activating connection immediately
                 # in ActiveConnections with State=1 (ACTIVATING) and no IPv4 yet.
                 st.active_wifi_uuid = rec.uuid
@@ -1373,6 +1376,7 @@ class NetworkManagerStandin:
                     rec.psk = None
                 elif new_psk is not None:
                     rec.psk = new_psk
+                rec.modified_since_activation = True
                 self.updated()
 
             @_dbus_method(dbus_service, name="Delete", annotations={})
@@ -1522,8 +1526,12 @@ class NetworkManagerStandin:
 
     def _apply_rollback(self, rec: CheckpointRecord, *, auto: bool) -> dict[str, int]:
         st = self.state
+        previous = next(
+            (p for p in st.profiles.values() if p.uuid == rec.previous_active_wifi_uuid), None
+        )
         if self.WIFI_DEV_PATH in rec.devices:
             st.wireless_enabled = rec.previous_wifi_enabled
+            switched = st.active_wifi_uuid != rec.previous_active_wifi_uuid
             st.active_wifi_uuid = rec.previous_active_wifi_uuid
             st.active_wifi_state = (
                 NM_ACTIVE_CONNECTION_STATE_ACTIVATED
@@ -1538,6 +1546,15 @@ class NetworkManagerStandin:
                 st.wifi_ipv4 = "192.0.2.55"
             elif st.active_wifi_uuid is None:
                 st.wifi_ipv4 = None
+            if switched and previous is not None and previous.modified_since_activation:
+                # Real NetworkManager 1.52 restores what was active with the settings of that
+                # activation, finds the stored profile changed ("The connection was modified
+                # since activation"), fails with no-secrets and does not try again by itself.
+                st.active_wifi_uuid = None
+                st.active_wifi_state = NM_ACTIVE_CONNECTION_STATE_UNKNOWN
+                st.wifi_ipv4 = None
+                st.wifi_state = NM_DEVICE_STATE_DISCONNECTED
+                st.wifi_state_reason = (NM_DEVICE_STATE_DISCONNECTED, NM_DEVICE_STATE_REASON_NONE)
         if rec.flags & NM_CHECKPOINT_FLAG_DELETE_NEW_CONNECTIONS:
             for prof in list(st.profiles.values()):
                 if prof.uuid not in rec.existing_profile_uuids:

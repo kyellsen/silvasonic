@@ -1336,10 +1336,19 @@ class TestWireVectorsThroughProcess:
                     assert res_rb.returncode == case.get("expected_exit_code", 0)
                 return
 
-            standin.seed_wifi_profile(ssid="stable-net", password="stable-password-1", active=True)
+            stable_id = standin.seed_wifi_profile(
+                ssid="stable-net",
+                password="stable-password-1",
+                active=True,
+                timestamp=1_700_000_000,
+            )
             target_id = standin.seed_wifi_profile(
                 ssid="candidate-net", password="candidate-password-1"
             )
+            if scenario == "rollback_edited_active":
+                standin.seed_wifi_profile(
+                    ssid="older-net", password="older-password-1", timestamp=1_600_000_000
+                )
             standin.state.next_activation = ActivationPlan(hang=True)
 
             helper1 = HelperProcess(
@@ -1351,9 +1360,15 @@ class TestWireVectorsThroughProcess:
                 socket_path=socket_path,
             )
             await helper1.start()
+            if scenario == "rollback_edited_active":
+                edited = await helper1.call_op(
+                    "update_network", {"network_id": stable_id, "priority": 7}
+                )
+                assert edited["ok"] is True
             started = await helper1.call_op("connect", {"network_id": target_id})
             assert started["ok"] is True
             assert started["result"]["outcome"] == "running"
+            standin.state.next_activation = ActivationPlan()
             killed = await helper1.stop(sig=signal.SIGKILL)
             assert killed.returncode == -signal.SIGKILL
 
@@ -1408,6 +1423,8 @@ class TestWireVectorsThroughProcess:
                 assert final["outcome"] == case["expected_last_trial_outcome"]
                 assert final["reason"] == case["expected_last_trial_reason"]
                 assert final["finished_at"] is not None
+                if scenario != "connected":
+                    assert standin.state.active_wifi_uuid == stable_id
             finally:
                 res2 = await helper2.stop()
                 assert res2.returncode == case.get("expected_exit_code", 0)
@@ -3370,6 +3387,74 @@ class TestOperationsAndSafetyThroughProcess:
                 final = await _poll_trial_finished(helper, timeout_s=15.0)
                 assert final["outcome"] == "connected"
                 assert final["reason"] is None
+        finally:
+            assert (await helper.stop()).returncode == 0
+
+    @pytest.mark.parametrize(
+        "edit", [{"priority": 7}, {"hidden": True}], ids=["priority", "hidden"]
+    )
+    async def test_failed_trial_returns_to_a_network_edited_while_in_use(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+        edit: dict[str, Any],
+    ) -> None:
+        """NetworkManager does not bring back a profile edited since its activation."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        old_id = standin.seed_wifi_profile(
+            ssid="stable-net", password="stable-password-1", active=True
+        )
+        target_id = standin.seed_wifi_profile(ssid="other-net", password="other-password-1")
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            edited = await helper.call_op("update_network", {"network_id": old_id, **edit})
+            assert edited["ok"] is True
+            standin.state.next_activation = ActivationPlan(
+                succeed=False, delay_s=0.2, fail_reason=NM_DEVICE_STATE_REASON_NO_SECRETS
+            )
+            started = await helper.call_op("connect", {"network_id": target_id})
+            assert started["ok"] is True
+            standin.state.next_activation = ActivationPlan()
+
+            final = await _poll_trial_finished(helper, timeout_s=15.0)
+            assert (final["outcome"], final["reason"]) == ("rolled_back", "wrong_password")
+            # The outcome is reported once the station is back, not before.
+            st = await helper.call_op("status")
+            assert st["result"]["wifi"]["link"]["network_id"] == old_id
+        finally:
+            assert (await helper.stop()).returncode == 0
+
+    async def test_failed_trial_ends_when_the_old_network_is_gone(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """The way back is tried a few times, then the trial ends and writes go through."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        old_id = standin.seed_wifi_profile(
+            ssid="stable-net", password="stable-password-1", active=True
+        )
+        target_id = standin.seed_wifi_profile(ssid="other-net", password="other-password-1")
+
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        try:
+            edited = await helper.call_op("update_network", {"network_id": old_id, "priority": 7})
+            assert edited["ok"] is True
+            standin.state.next_activation = ActivationPlan(
+                succeed=False, delay_s=0.05, fail_reason=NM_DEVICE_STATE_REASON_SSID_NOT_FOUND
+            )
+            started = await helper.call_op("connect", {"network_id": target_id})
+            assert started["ok"] is True
+
+            final = await _poll_trial_finished(helper, timeout_s=30.0)
+            assert (final["outcome"], final["reason"]) == ("rolled_back", "not_in_reach")
+            calls = [m for _, m in standin.state.method_log if m == "ActivateConnection"]
+            assert 2 <= len(calls) <= 4  # the trial, then one to three ways back
+            written = await helper.call_op("add_network", {"ssid": "next-net"})
+            assert written["ok"] is True
         finally:
             assert (await helper.stop()).returncode == 0
 

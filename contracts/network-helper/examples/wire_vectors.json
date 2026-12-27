@@ -3673,6 +3673,17 @@
       "expected_last_trial_reason": "timeout"
     },
     {
+      "name": "restart_recovery_returns_to_a_network_edited_while_in_use",
+      "rule": "trial.returns_to_previous",
+      "recovery_scenario": "rollback_edited_active",
+      "env": {
+        "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "30"
+      },
+      "expected_exit_code": 0,
+      "expected_last_trial_outcome": "rolled_back",
+      "expected_last_trial_reason": "timeout"
+    },
+    {
       "name": "restart_recovery_transient_gateway_error_commits_connected",
       "rule": "operator.live_checkpoint_recovery",
       "recovery_scenario": "transient_gateway_error",
