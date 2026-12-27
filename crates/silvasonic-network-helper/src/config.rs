@@ -46,10 +46,31 @@ pub struct HelperConfig {
     pub trial_timeout_s: u32,
 }
 
+const NAMED_ENV_VARS: &[&str] = &[
+    "SILVASONIC_NETWORK_HELPER_SOCKET",
+    "SILVASONIC_NETWORK_HELPER_SOCKET_MODE",
+    "SILVASONIC_NETWORK_HELPER_SOCKET_GROUP",
+    "SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS",
+    "SILVASONIC_NETWORK_HELPER_ALLOWED_USERS",
+    "SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS",
+    "SILVASONIC_NETWORK_HELPER_STATE_DIR",
+    "SILVASONIC_DATA_ROOT",
+    "SILVASONIC_NETWORK_HELPER_STATE_PATH",
+    "SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S",
+];
+
 impl HelperConfig {
-    /// Load configuration from the current process environment.
+    /// Load configuration from the current process environment without reading unrelated variables.
     pub fn from_process_env() -> Result<Self, ConfigError> {
-        let map: HashMap<String, String> = env::vars().collect();
+        let mut map: HashMap<String, String> = HashMap::with_capacity(NAMED_ENV_VARS.len());
+        for &name in NAMED_ENV_VARS {
+            if let Some(raw) = env::var_os(name) {
+                let text = raw.into_string().map_err(|_| ConfigError::InvalidConfig {
+                    detail: format!("Non-UTF-8 value in {name}"),
+                })?;
+                map.insert(name.to_string(), text);
+            }
+        }
         Self::from_map(&map, resolve_user_uid)
     }
 
