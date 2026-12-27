@@ -4112,14 +4112,18 @@ class TestPv8LifecycleFindings:
             lc: str,
             last_report_at: str | None = None,
             rec: tuple[int, int] | None = (1, 1),
+            slot_accepted: bool = True,
+            silent: bool = False,
         ) -> dict[str, Any]:
+            state = "silent" if silent else ("ok" if last_report_at else "pending")
             doc: dict[str, Any] = {
                 "id": sid,
                 "name": name,
-                "state": "ok" if last_report_at else "pending",
+                "state": state,
                 "lifecycle": lc,
                 "first_report_at": last_report_at,
                 "last_report_at": last_report_at,
+                "silent_since": last_report_at if silent else None,
                 "report": None,
             }
             if last_report_at is not None:
@@ -4131,7 +4135,7 @@ class TestPv8LifecycleFindings:
                         "name": name,
                         "software": {
                             "version": "0.14.0",
-                            "slot": {"booted": "b", "accepted": True},
+                            "slot": {"booted": "b", "accepted": slot_accepted},
                         },
                     },
                     "status": {
@@ -4145,6 +4149,7 @@ class TestPv8LifecycleFindings:
 
         def _fake_transport(
             docs_by_id: dict[str, dict[str, Any]],
+            alerts: list[dict[str, Any]] | None = None,
         ) -> Callable[
             [str, str, Mapping[str, str], bytes | None, float], tuple[int, Mapping[str, str], bytes]
         ]:
@@ -4164,7 +4169,11 @@ class TestPv8LifecycleFindings:
                         ).encode(),
                     )
                 if method == "GET" and "/alerts?" in url:
-                    return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode()
+                    return (
+                        200,
+                        {},
+                        json.dumps({"items": alerts or [], "next_cursor": None}).encode(),
+                    )
                 if method == "PATCH" and "/stations/" in url:
                     sid = url.rsplit("/stations/", 1)[1]
                     if sid in docs_by_id:
@@ -4183,8 +4192,11 @@ class TestPv8LifecycleFindings:
             events: Sequence[dict[str, Any]],
             server: dict[str, Any] | None,
             live_claim: bool = False,
-            expected_cmd: str | None,
+            duplicate_alert: bool = False,
+            expected_cmd: str | None = None,
+            expected_cmds: tuple[str, ...] | None = None,
             expected_deliver_status: str,
+            status_only_diagnostic: bool = False,
         ) -> None:
             case_dir = tmp_path / case_id
             case_dir.mkdir()
@@ -4219,6 +4231,20 @@ class TestPv8LifecycleFindings:
             docs: dict[str, dict[str, Any]] = {}
             if server is not None:
                 docs[sid] = _server_doc(sid, st_name, **server)
+            alerts: list[dict[str, Any]] = []
+            if duplicate_alert:
+                alerts.append(
+                    {
+                        "id": ledger.generate_uuid7(),
+                        "station_id": sid,
+                        "code": "station.duplicate",
+                        "state": "active",
+                        "params": {
+                            "board_serial": "SER-B",
+                            "previous_board_serial": "SER-A",
+                        },
+                    }
+                )
 
             # For live_claim cases, add a second healthy station so multi-station deliver does
             # not raise LedgerError for "every station claimed".
@@ -4245,7 +4271,7 @@ class TestPv8LifecycleFindings:
                     last_report_at=_iso(t0 - dt.timedelta(minutes=20)),
                 )
 
-            tr = _fake_transport(docs)
+            tr = _fake_transport(docs, alerts=alerts)
             st_report = lifecycle.inspect_batch_status(
                 batch, fleet_admin_url=ADMIN_URL, fleet_transport=tr, now=clock.now
             )
@@ -4263,30 +4289,37 @@ class TestPv8LifecycleFindings:
                 f"{case_id}: deliver={outcome}, status_action={st_row.action!r}"
             )
 
-            status_cmds = cmd_re.findall(st_row.action or "")
-            deliver_cmds = cmd_re.findall(outcome.reason or "")
+            status_cmds = tuple(cmd_re.findall(st_row.action or ""))
+            deliver_cmds = tuple(cmd_re.findall(outcome.reason or ""))
+            want_cmds = (
+                expected_cmds
+                if expected_cmds is not None
+                else (() if expected_cmd is None else (expected_cmd,))
+            )
 
-            if expected_cmd is None:
+            if not want_cmds:
                 assert not status_cmds, f"{case_id}: unexpected status cmd {status_cmds}"
                 assert not deliver_cmds, f"{case_id}: unexpected deliver cmd {deliver_cmds}"
+            elif status_only_diagnostic:
+                # Diagnostics that status reports without blocking deliver (slot_unaccepted,
+                # duplicate_alert, silent reporting station) still come from the shared helper.
+                assert status_cmds == want_cmds, (
+                    f"{case_id}: status={st_row.action!r}, expected {want_cmds!r}"
+                )
+                assert not deliver_cmds, f"{case_id}: unexpected deliver cmd {deliver_cmds}"
             elif expected_deliver_status in {"delivered", "healed_ledger"}:
-                assert expected_cmd == "deliver"
-                assert status_cmds and status_cmds[0] == "deliver", (
-                    f"{case_id}: status={st_row.action!r}"
+                assert want_cmds == ("deliver",)
+                assert status_cmds == ("deliver",), f"{case_id}: status={st_row.action!r}"
+            else:
+                assert status_cmds == want_cmds, (
+                    f"{case_id}: status={st_row.action!r}, expected {want_cmds!r}"
                 )
-            elif expected_cmd in {"write", "enrol", "replace", "retire", "status"}:
-                assert status_cmds and status_cmds[0] == expected_cmd, (
-                    f"{case_id}: status={st_row.action!r}, expected {expected_cmd!r}"
+                assert deliver_cmds == want_cmds, (
+                    f"{case_id}: deliver={outcome.reason!r} vs status={st_row.action!r}"
                 )
-                if outcome.status == "stayed_behind" and not (
-                    expected_cmd == "status" and not live_claim
-                ):
-                    assert deliver_cmds and deliver_cmds[0] == expected_cmd, (
-                        f"{case_id}: deliver={outcome.reason!r} vs status={st_row.action!r}"
-                    )
-                    assert deliver_cmds[0] == status_cmds[0], (
-                        f"{case_id}: mismatch deliver={deliver_cmds} vs status={status_cmds}"
-                    )
+                assert deliver_cmds == status_cmds, (
+                    f"{case_id}: mismatch deliver={deliver_cmds} vs status={status_cmds}"
+                )
 
         ts_old = _iso(t0 - dt.timedelta(hours=5))
         ts_seen = _iso(t0 - dt.timedelta(hours=4))
@@ -4427,14 +4460,14 @@ class TestPv8LifecycleFindings:
             "no_token_missing_server",
             events=[{"event": "written", "timestamp": ts_old, "token_status": None}],
             server=None,
-            expected_cmd="enrol",
+            expected_cmds=("enrol", "status"),
             expected_deliver_status="stayed_behind",
         )
         _case(
             "no_token_prepared_unseen",
             events=[{"event": "written", "timestamp": ts_old, "token_status": None}],
             server={"lc": "prepared", "last_report_at": None},
-            expected_cmd="enrol",
+            expected_cmds=("enrol", "status"),
             expected_deliver_status="stayed_behind",
         )
         _case(
@@ -4555,11 +4588,48 @@ class TestPv8LifecycleFindings:
                 }
             ],
             server={"lc": "prepared", "last_report_at": None},
-            expected_cmd="status",
+            expected_cmds=("status",),
             expected_deliver_status="stayed_behind",
         )
         _case(
-            "unseen_replaced",
+            "unseen_over_10m",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={"lc": "prepared", "last_report_at": None},
+            expected_cmds=("status", "replace"),
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "unseen_replaced_fresh",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "replaced",
+                    "timestamp": ts_recent,
+                    "token_id": tid_b,
+                    "token_prefix": "sft_BBBB",
+                    "token_status": "minted",
+                },
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmds=("status",),
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "unseen_replaced_over_10m",
             events=[
                 {
                     "event": "written",
@@ -4577,7 +4647,7 @@ class TestPv8LifecycleFindings:
                 },
             ],
             server={"lc": "prepared", "last_report_at": ts_seen},
-            expected_cmd="status",
+            expected_cmds=("status", "replace"),
             expected_deliver_status="stayed_behind",
         )
         _case(
@@ -4592,8 +4662,69 @@ class TestPv8LifecycleFindings:
                 }
             ],
             server={"lc": "prepared", "last_report_at": ts_seen, "rec": (0, 1)},
-            expected_cmd="status",
+            expected_cmds=("status",),
             expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "slot_unaccepted",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={
+                "lc": "prepared",
+                "last_report_at": ts_seen,
+                "rec": (1, 1),
+                "slot_accepted": False,
+            },
+            expected_cmds=("replace",),
+            expected_deliver_status="delivered",
+            status_only_diagnostic=True,
+        )
+        _case(
+            "duplicate_alert_open",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen, "rec": (1, 1)},
+            duplicate_alert=True,
+            expected_cmds=("replace",),
+            expected_deliver_status="delivered",
+            status_only_diagnostic=True,
+        )
+        _case(
+            "silent_reporting",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "delivered",
+                    "timestamp": ts_rep,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+            ],
+            server={"lc": "reporting", "last_report_at": ts_seen, "silent": True},
+            expected_cmds=("status",),
+            expected_deliver_status="already_delivered",
+            status_only_diagnostic=True,
         )
         _case(
             "ready_to_deliver",
