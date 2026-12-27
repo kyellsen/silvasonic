@@ -338,11 +338,21 @@ pub async fn bind_and_start_server<B: NetworkManagerBackend + 'static>(
     })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum FrameRead {
     Line(Vec<u8>),
     TooLarge,
     ClosedOrTimeout,
+}
+
+impl fmt::Debug for FrameRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Line(_) => f.write_str("Line(***)"),
+            Self::TooLarge => f.write_str("TooLarge"),
+            Self::ClosedOrTimeout => f.write_str("ClosedOrTimeout"),
+        }
+    }
 }
 
 async fn read_request_frame(stream: &mut UnixStream, read_timeout: Duration) -> FrameRead {

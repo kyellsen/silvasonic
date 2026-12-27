@@ -13,6 +13,7 @@
 //! - Rejects trailing non-whitespace bytes after the root JSON value.
 
 use std::collections::HashSet;
+use std::fmt;
 
 const MAX_DEPTH: usize = 64;
 
@@ -25,7 +26,10 @@ pub enum JsonInt {
 }
 
 /// Strictly parsed RFC 8259 JSON value preserving object key insertion order.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// `Debug` redacts string contents (and their lengths) so raw passwords cannot leak if a
+/// parsed request tree is ever formatted.
+#[derive(Clone, PartialEq)]
 pub enum JsonValue {
     Null,
     Bool(bool),
@@ -34,6 +38,26 @@ pub enum JsonValue {
     String(String),
     Array(Vec<JsonValue>),
     Object(Vec<(String, JsonValue)>),
+}
+
+impl fmt::Debug for JsonValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("Null"),
+            Self::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Self::Int(i) => f.debug_tuple("Int").field(i).finish(),
+            Self::Float => f.write_str("Float"),
+            Self::String(_) => f.write_str("String(***)"),
+            Self::Array(items) => f.debug_tuple("Array").field(items).finish(),
+            Self::Object(entries) => {
+                let mut map = f.debug_map();
+                for (k, v) in entries {
+                    map.entry(k, v);
+                }
+                map.finish()
+            }
+        }
+    }
 }
 
 /// Non-leaking parse error category (never embeds input text or secrets).
