@@ -1386,6 +1386,156 @@ class TestPv8Unreadable201R5:
             disk_r1.unlink(missing_ok=True)
             disk_r2.unlink(missing_ok=True)
 
+    @pytest.mark.parametrize(
+        ("label", "payload"),
+        [
+            ("empty_object", b"{}"),
+            ("status_ok_object", b'{"status":"ok"}'),
+            (
+                "invalid_uuid",
+                b'{"id":"not-a-uuid","token_prefix":"sft_ABCD","station_id":"REPLACE_SID","token":"sft_0123456789abcdef"}',
+            ),
+        ],
+    )
+    def test_r5_l2_json_object_without_valid_token_is_lost_answer_in_enrol_write_replace(
+        self,
+        tmp_path: Path,
+        real_fleet_client: TestClient,
+        label: str,
+        payload: bytes,
+    ) -> None:
+        """L2 (R5): 201 JSON object lacking a valid token triggers lost-answer path everywhere."""
+        from _provision import fleet_client, ledger, writer
+
+        real_tr = _asgi_transport(real_fleet_client)
+
+        def _make_tr(
+            sid_for_payload: str | None = None,
+        ) -> Any:
+            def _tr(
+                m: str, u: str, h: Mapping[str, str], b: bytes | None, t: float
+            ) -> tuple[int, Mapping[str, str], bytes]:
+                r = real_tr(m, u, h, b, t)
+                if m == "POST" and u.endswith("/station-tokens"):
+                    raw = payload
+                    if sid_for_payload is not None and b"REPLACE_SID" in raw:
+                        raw = raw.replace(b"REPLACE_SID", sid_for_payload.encode("ascii"))
+                    elif b"REPLACE_SID" in raw and b is not None:
+                        req_sid = json.loads(b.decode("utf-8"))["station_id"]
+                        raw = raw.replace(b"REPLACE_SID", req_sid.encode("ascii"))
+                    return 201, {"Content-Type": "application/json"}, raw
+                return r
+
+            return _tr
+
+        # 1. enrol: lists once and revokes stray token -> zero live tokens remain.
+        sub_e = tmp_path / f"enrol_{label}"
+        sub_e.mkdir()
+        _be, _ce, batch_e, _se, disk_e, d_e, w_e = _write_offline_medium(
+            sub_e,
+            station_names=(f"Enrol {label}",),
+            station_name=f"Enrol {label}",
+        )
+        try:
+            with pytest.raises(fleet_client.FleetUnavailableError):
+                writer.enrol_station(
+                    batch_e,
+                    station_name=f"Enrol {label}",
+                    device=disk_e,
+                    fleet_admin_url=ADMIN_URL,
+                    fleet_transport=_make_tr(w_e.station_id),
+                    facts_reader=lambda: [d_e],
+                    confirm_fn=lambda _p: "y",
+                    enrol_child_runner=_enrol_child_for(d_e),
+                    _allow_sparse_file_for_tests=True,
+                )
+            enrol_tokens = [
+                t
+                for t in real_fleet_client.get("/api/v1/station-tokens").json()["items"]
+                if t["station_id"] == w_e.station_id
+            ]
+            assert enrol_tokens == [], f"stray token survived {label}: {enrol_tokens}"
+        finally:
+            disk_e.unlink(missing_ok=True)
+
+        # 2. write: finishes pending with token_may_exist_on_server=True.
+        sub_w = tmp_path / f"write_{label}"
+        sub_w.mkdir()
+        built_w, cache_w, batch_w, sec_w = _setup_batch_and_cache(
+            sub_w, station_names=(f"Write {label}",)
+        )
+        disk_w = _make_sparse_disk(sub_w / "w.raw")
+        d_w = _disk_info_for_sparse(disk_w, serial=f"W-{label}")
+        try:
+            res_w = writer.write_station(
+                batch_w,
+                station_name=f"Write {label}",
+                device=disk_w,
+                cache_dir=cache_w,
+                keyring_path=built_w.keyring_path,
+                secret_command=str(sec_w),
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_make_tr(),
+                facts_reader=lambda: [d_w],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_w),
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_w.token_status == "pending"
+            assert res_w.token_may_exist_on_server is True
+            w_events = ledger.read_ledger(ledger.ledger_path_for_batch(batch_w))
+            assert w_events[-1].token_may_exist_on_server is True
+        finally:
+            disk_w.unlink(missing_ok=True)
+
+        # 3. replace: finishes pending with token_may_exist_on_server=True.
+        sub_r = tmp_path / f"replace_{label}"
+        sub_r.mkdir()
+        built_r, cache_r, batch_r, sec_r = _setup_batch_and_cache(
+            sub_r, station_names=(f"Replace {label}",)
+        )
+        disk_r1 = _make_sparse_disk(sub_r / "r1.raw")
+        d_r1 = _disk_info_for_sparse(disk_r1, serial=f"R1-{label}")
+        disk_r2 = _make_sparse_disk(sub_r / "r2.raw")
+        d_r2 = _disk_info_for_sparse(disk_r2, serial=f"R2-{label}")
+        try:
+            w_orig = writer.write_station(
+                batch_r,
+                station_name=f"Replace {label}",
+                device=disk_r1,
+                cache_dir=cache_r,
+                keyring_path=built_r.keyring_path,
+                secret_command=str(sec_r),
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=real_tr,
+                facts_reader=lambda: [d_r1],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_r1),
+                _allow_sparse_file_for_tests=True,
+            )
+            assert w_orig.token_status == "minted"
+            res_r = writer.replace_station(
+                batch_r,
+                station_name=f"Replace {label}",
+                device=disk_r2,
+                cache_dir=cache_r,
+                keyring_path=built_r.keyring_path,
+                secret_command=str(sec_r),
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=_make_tr(w_orig.station_id),
+                facts_reader=lambda: [d_r2],
+                confirm_fn=lambda _p: "y",
+                child_runner=_write_child_for(d_r2),
+                _allow_sparse_file_for_tests=True,
+            )
+            assert res_r.token_status == "pending"
+            assert res_r.token_may_exist_on_server is True
+            r_events = ledger.read_ledger(ledger.ledger_path_for_batch(batch_r))
+            assert r_events[-1].token_may_exist_on_server is True
+        finally:
+            disk_r1.unlink(missing_ok=True)
+            disk_r2.unlink(missing_ok=True)
+
 
 class TestPv8EnrolExceptionRevocationR4:
     """R4 (L4): enrol revokes minted token on all four exception types from the real runner."""
