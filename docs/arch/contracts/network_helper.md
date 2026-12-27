@@ -25,7 +25,7 @@ This contract defines the complete process boundary — wire schema, framing, ch
 *   **Second line on the same connection:** Ignored. The helper reads exactly one line, writes one response line, and closes the connection; any second line written on the same socket is never parsed or executed. [rule: `framing.one_request_per_connection`]
 *   **Half line (EOF before `\n`):** The helper closes the connection with **no response** (0 bytes). [rule: `framing.half_line`]
 *   **Empty or whitespace-only line (`\n`, `"   \n"`):** Fails JSON decoding; the helper answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes. [rule: `framing.empty_line`]
-*   **Strict UTF-8 & RFC 8259 JSON:** The line must be valid UTF-8 without a byte order mark (UTF-8 BOM `0xEF 0xBB 0xBF`, UTF-16BE/LE, and invalid UTF-8 bytes are all rejected) and must conform to standard RFC 8259 JSON (non-standard tokens `NaN`, `Infinity`, and `-Infinity`, duplicate JSON object keys such as `{"v":2,"v":1,...}`, and excessively nested inputs that exceed parser recursion limits are rejected). Any failure answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes without logging a traceback. [rule: `framing.non_utf8`, `framing.strict_json`]
+*   **Strict UTF-8 & RFC 8259 JSON:** The line must be valid UTF-8 without a byte order mark (UTF-8 BOM `0xEF 0xBB 0xBF`, UTF-16BE/LE, and invalid UTF-8 bytes are all rejected) and must conform to standard RFC 8259 JSON (non-standard tokens `NaN`, `Infinity`, and `-Infinity`, duplicate JSON object keys such as `{"v":2,"v":1,...}`, escaped lone surrogates such as `"\ud800"` in any key or value, and excessively nested inputs that exceed parser recursion limits are rejected). Any failure answers with `unreadable.error` (`id: null`, `code: "invalid"`) and closes without logging a traceback. [rule: `framing.non_utf8`, `framing.strict_json`]
 *   **Compact response encoding:** Responses are serialized as single-line UTF-8 JSON with `separators=(",", ":")` and trailing `\n`. Null optional envelope keys (`result` on error, `error` on success, `detail`/`errors` when null inside `error`) are omitted, whereas `"id": null` is always kept on `unreadable.error`. [rule: `framing.empty_line`, `ops.remove_network`]
 
 ## 3. Order of Checks (AS-IS)
@@ -86,7 +86,8 @@ The Station API client maps `network_id` and `confirm` to bare parameter names a
 *   **Null vs absent arguments:** Only `password` (in `add_network` and `update_network`) accepts `null` (open network); in `update_network`, absent `password` preserves the stored password while `"password": null` removes Wi-Fi security; optional arguments left unset are omitted rather than sent as `null`; on `status`, `scan`, and `list_networks`, omitting `"args"` is accepted as `{}`. [rule: `strict.null_guard`, `strict.password_null_vs_absent`, `strict.omit_args_on_reads`]
 *   **Domain value rules:** `ssid` is 1..32 UTF-8 bytes on input without NUL (`U+0000`, which D-Bus strings forbid; rejected with `invalid_format`; non-UTF-8 bytes from NetworkManager decode with U+FFFD replacement and empty SSIDs are omitted from `scan`); `password` is 8..63 printable ASCII (`0x20`–`0x7E`) or 64 hex digits; `country` is `^[A-Z]{2}$` (unset or `"00"` reports `null`); `priority` is `[-999, 999]` and `list_networks` orders by `(priority desc, timestamp desc)` while reporting a still-`ACTIVATING` (`ActiveConnection.State == 1`) profile as `active: false`; `scan` deduplicates by SSID keeping strongest signal and sorts by `signal_percent desc`; read operations (`status`, `list_networks`, `scan`) skip NetworkManager profiles, active connections, and access points that vanish between listing and property read rather than failing with `internal`. [rule: `error.field_mapping`, `ops.scan_normalization`, `ops.list_ordering`, `ops.activating_not_active`, `operator.wifi_country`]
 *   **Stored NetworkManager profile settings:** Every newly created Wi-Fi client profile (`add_network` and replacement profiles created during active-profile password changes) is stored with `connection.autoconnect = true`, `802-11-wireless.mode = "infrastructure"`, `ipv4.method = "auto"`, and `ipv6.method = "auto"`. Whenever a password is stored — on `add_network`, on an inactive profile `update_network`, or on an active-profile password-change replacement — `802-11-wireless-security` sets `key-mgmt = "wpa-psk"` and `psk-flags = 0` (system-owned secret). [rule: `ops.stored_profile_settings`]
-*   **Password change on active profile preserves untouched fields:** When `update_network` changes `password` on the currently active Wi-Fi profile and creates a replacement profile for a checkpoint-guarded trial, the replacement keeps the existing profile's `priority` and `hidden` values unless the request explicitly sets them (changing `priority` or `hidden` without `password` updates the profile in place). [rule: `trial.password_change_preserves_fields`]
+*   **Access points in `scan`:** `security` is `"enterprise"` when the WPA or RSN flags name 802.1X, else `"personal"` when they name PSK or SAE, else `"other"` when the access point sets the privacy flag (WEP) or any other WPA/RSN flag, else `"open"`. `band` is `"2.4ghz"` from 2400 to 2500 MHz, `"5ghz"` from 4900 to 5900 MHz and `"6ghz"` from 5925 to 7125 MHz; a frequency outside these ranges counts as `"5ghz"` above 2500 MHz and as `"2.4ghz"` below. [rule: `ops.scan_normalization`]
+*   **Password change on the active profile keeps `priority` and `hidden`, and nothing else:** When `update_network` changes `password` on the currently active Wi-Fi profile and creates a replacement profile for a checkpoint-guarded trial, the replacement keeps the existing profile's `priority` and `hidden` values unless the request explicitly sets them (changing `priority` or `hidden` without `password` updates the profile in place). Every other setting of the old profile is lost with it, a fixed IPv4 address and a bound interface included; a profile made by the installer or `nmcli` can carry those. That is the behaviour today, not the aim; see "Current limitations" in the [helper's README](https://github.com/kyellsen/silvasonic/blob/main/services/network-helper/README.md). [rule: `trial.password_change_preserves_fields`]
 
 ## 6. Time Limits & Trial Outcomes (AS-IS)
 
@@ -131,7 +132,7 @@ A Wi-Fi password exists in plain text **only** in the single request line on the
 | `NOTIFY_SOCKET` | Unset | systemd `sd_notify` datagram socket path (no-op when unset/blank) | `operator.readiness_and_mode`, `operator.signals` |
 | `DBUS_SYSTEM_BUS_ADDRESS` | System bus default | Standard D-Bus address read by the system D-Bus client (used by tests for private bus isolation) | `error.networkmanager_unavailable` |
 
-*   **Readiness signal (`sd_notify`) & signals:** Emits `READY=1` to `NOTIFY_SOCKET` strictly **after** socket bind, `lchown`, and `listen()` succeed, without blocking startup on NetworkManager (even if NetworkManager is absent or silent). Emits `STOPPING=1` on `SIGTERM` or `SIGINT` strictly **before** closing and unlinking the socket, then exits `0` (`wire_vectors.json` checks `STOPPING=1` delivery and socket unlinking; strict syscall ordering between `STOPPING=1` and `close()`/`unlink()` cannot be observed race-free from outside the process and is held by the in-process unit test `test_sd_notify_ready_after_bind_and_stopping_before_unlink` instead). [rule: `operator.readiness_and_mode`, `operator.signals`, `operator.silent_nm_startup`]
+*   **Readiness signal (`sd_notify`) & signals:** Emits `READY=1` to `NOTIFY_SOCKET` strictly **after** socket bind, `lchown`, and `listen()` succeed, without blocking startup on NetworkManager (even if NetworkManager is absent or silent). Emits `STOPPING=1` on `SIGTERM` or `SIGINT` strictly **before** closing and unlinking the socket, then exits `0` (`wire_vectors.json` checks `STOPPING=1` delivery and socket unlinking; strict syscall ordering between `STOPPING=1` and `close()`/`unlink()` cannot be observed race-free from outside the process and is held by the in-process unit test `test_ready_sent_strictly_after_socket_accepts_and_stopping_before_unlink` instead). [rule: `operator.readiness_and_mode`, `operator.signals`, `operator.silent_nm_startup`]
 *   **Configuration & startup exit codes:** Exit `0` on clean `SIGTERM`/`SIGINT` shutdown; **every** startup failure (non-ASCII-octal/out-of-range `SOCKET_MODE`, non-ASCII-decimal/out-of-range `ALLOWED_UIDS`/`ALLOWED_GIDS`, non-ASCII-decimal or out-of-range `TRIAL_TIMEOUT_S`, unknown `ALLOWED_USERS`, unknown/invalid `SOCKET_GROUP`, hardened parent failure, non-socket/overlong socket path, any bind `OSError`, or any unexpected startup error) emits **one** structured JSON error log event (`network_helper.invalid_config`, `network_helper.unknown_allowed_user`, `network_helper.socket_setup_failed`, or `network_helper.startup_failed`), leaves stderr empty (no traceback), and exits `1` without binding the socket or sending `READY=1`. [rule: `operator.exit_codes`, `operator.invalid_config`, `operator.socket_hardening`]
 
 ## 10. On-Disk State Files (AS-IS)
@@ -166,7 +167,7 @@ Every normative rule bullet in §2–§10 and every normative table row in §4, 
 | `framing.empty_line` | §2 Empty / whitespace-only lines |
 | `framing.half_line` | §2 Half-line EOF without `\n` |
 | `framing.non_utf8` | §2 Strict UTF-8 (invalid bytes, UTF-8 BOM, UTF-16BE) |
-| `framing.strict_json` | §2 Strict RFC 8259 JSON (no `NaN`/`Infinity`) |
+| `framing.strict_json` | §2 Strict RFC 8259 JSON (no `NaN`/`Infinity`, duplicate keys or lone surrogates) |
 | `framing.one_request_per_connection` | §2 Second line on same socket ignored |
 | `framing.size_limit` | §2 Exact 64 KiB boundary (`65536` ok, `65537` rejected) |
 | `framing.max_response_and_errors_limit` | §2 / §4.2 Validation `error.errors` capped at `20` entries and helper responses never exceed `65536` bytes |
@@ -234,7 +235,7 @@ Every normative rule bullet in §2–§10 and every normative table row in §4, 
 
 ## 13. Case File Vocabulary (`wire_vectors.json`)
 
-Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json) is defined below so any language's test runner (Python or Rust) can execute the file without reading Python source code.
+Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json) is defined below so a case can be read without reading Python. The runner is one: `services/network-helper/tests/integration/test_helper_blackbox.py` starts the program named in `SILVASONIC_NETWORK_HELPER_BIN`, whatever its language, and is what decides whether an implementation keeps this contract. No implementation writes a second runner for `helper_cases` and `operator_cases`; a case that names a `recovery_scenario` has its steps and checks in that runner, described in §13.4.
 
 ### 13.1 Top-Level Keys
 
@@ -316,7 +317,7 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `given.access_points[].ssid_hex` | Raw hex-encoded SSID bytes (overrides `ssid`, used for hidden `""` or invalid UTF-8) |
 | `given.access_points[].strength` | Signal percentage (`0`–`100`) |
 | `given.access_points[].frequency` | Channel frequency in MHz (default `5180`) |
-| `given.access_points[].security` | `"open"`, `"personal"`, or `"enterprise"` |
+| `given.access_points[].security` | `"open"` (no flag), `"personal"` (privacy, WPA with PSK), `"personal_sae"` (privacy, RSN with SAE only), `"enterprise"` (privacy, RSN with 802.1X), or `"wep"` (privacy flag alone) |
 | `given.vanished_access_points` | Integer count of access point paths listed by `GetAllAccessPoints` whose D-Bus objects are already unexported |
 | `given.vanished_active_connections` | Integer count of active connection paths listed by `ActiveConnections` whose D-Bus objects are already unexported |
 | `given.vanished_profiles` | Integer count of settings profile paths listed by `ListConnections` whose D-Bus objects are already unexported |
@@ -346,7 +347,7 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `operator_cases.precreate_dir_at_country_path` | Create a directory at `wifi-country` so temp-file write succeeds but atomic rename fails with `OSError` |
 | `operator_cases.expect_country_update_error` | Expected wire `error.code` (e.g. `"internal"`) when `update_wifi(country)` fails |
 | `operator_cases.expect_no_temp_files_in_state_dir` | Assert no leftover temporary file remains in `state_dir` after a failed write/rename |
-| `operator_cases.recovery_scenario` | Crash/recovery/timeout scenario: `"rollback"`, `"rollback_past_started_at"`, `"rollback_future_started_at"`, `"nm_absent_timeout"`, `"transient_device_type_error"`, `"transient_checkpoint_devices_error"`, `"transient_active_conn_error"`, `"transient_ip4_error"`, `"activate_failure_rollback_and_restore"`, `"activate_failure_clears_absent_trial"`, `"silent_nm_running_trial"`, `"silent_nm_startup"`, `"silent_nm_startup_timeout"`, `"silent_nm_request"`, `"nm_restart_during_password_trial"`, `"reboot_orphan_removed"`, `"reboot_orphan_kept_old_gone"`, `"reboot_orphan_kept_active"`, `"reboot_orphan_kept_activating"`, or `"connected"` |
+| `operator_cases.recovery_scenario` | Name of a crash, recovery or time-limit scenario of the table "Recovery scenarios" below |
 | `operator_cases.seed_last_trial` | JSON object written to `last_trial.json` before start |
 | `operator_cases.seed_corrupt_last_trial` | Raw corrupt UTF-8 text written to `last_trial.json` before start |
 | `operator_cases.seed_last_trial_hex` | Raw hex-encoded bytes written to `last_trial.json` before start (for non-UTF-8 tests) |
@@ -375,6 +376,33 @@ Every key used in [`wire_vectors.json`](https://github.com/kyellsen/silvasonic/b
 | `operator_cases.expect_json_error_event` | Expected `event` name of a `level: "error"` JSON log line on stdout |
 | `operator_cases.expect_json_log_event` | Expected `event` name of a JSON log line on stdout |
 | `operator_cases.expect_stderr_empty` | When `true`, assert helper wrote 0 bytes to stderr (no traceback) |
+
+#### Recovery scenarios
+
+"Trial file" is `last_trial.json`, "old" and "new" are the profiles a password change replaces and creates, "locked" means that a write is refused with `trial_running`. Every scenario ends with a clean stop and the outcome of the case file.
+
+| Scenario | Before | Steps | Must hold afterwards |
+| --- | --- | --- | --- |
+| `connected` | One active profile, one candidate whose activation hangs | `connect` to the candidate, `SIGKILL`, start again, then the activation completes | Locked and `running` until then; the checkpoint is committed |
+| `rollback` | As `connected` | As `connected`, but NetworkManager rolls the checkpoint back | Locked and `running` until then |
+| `rollback_past_started_at` | As `connected` | As `rollback`, with `started_at` three hours in the past before the second start | The old time does not end the trial while the checkpoint lives; locked until the rollback |
+| `rollback_future_started_at` | As `connected` | As `rollback`, with `started_at` three hours in the future | The future time changes nothing; locked until the rollback |
+| `nm_absent_timeout` | NetworkManager is not on the bus; the trial file says `running` since three hours | Start, wait for the time limit, NetworkManager comes up | Locked until the limit, counted from the start of the helper; `finished_at` is set |
+| `transient_device_type_error` | Old and new profile, new one active, live checkpoint, trial file `running`; the first read of `Device.DeviceType` fails | Start | The read is repeated; the checkpoint is committed before old is deleted; new stays |
+| `transient_checkpoint_devices_error` | The same; the first read of `Checkpoint.Devices` fails | Start | The read is repeated; the checkpoint is committed before old is deleted; new stays |
+| `transient_active_conn_error` | The same without a checkpoint; the first read of `Connection.Active.Type` fails | Start | Old is deleted, new stays |
+| `transient_ip4_error` | The same without a checkpoint; the first read of `IP4Config.AddressData` fails | Start | Old is deleted, new stays; an unreadable address is not a missing one |
+| `activate_failure_rollback_and_restore` | One active profile, trial file `connected` from an earlier trial; `ActivateConnection` fails | `update_network` with a new password | Answer `internal`; checkpoint rolled back; only the old profile exists; the earlier trial stands again in answer and file; the next write succeeds |
+| `activate_failure_clears_absent_trial` | One inactive profile, no trial file; `ActivateConnection` fails | `connect` | Answer `internal`; checkpoint rolled back; `last_trial` is `null` and no file exists; the next write succeeds |
+| `silent_nm_running_trial` | One profile whose activation hangs | `connect`, then NetworkManager stops answering | The trial ends at its limit; `finished_at` is set |
+| `silent_nm_startup` | NetworkManager answers nothing; trial file `running` | Start with a long limit | Socket and `READY=1` do not wait for NetworkManager; locked |
+| `silent_nm_startup_timeout` | As `silent_nm_startup` | Start with a short limit | The trial ends at the limit though nothing answers; `finished_at` is set |
+| `silent_nm_request` | No trial | Start, NetworkManager stops answering, `status` | Answer `networkmanager_unavailable` |
+| `nm_restart_during_password_trial` | One active profile | `update_network` with a new password whose activation hangs; NetworkManager restarts, loses the checkpoint and reconnects old | Old stays, new is deleted |
+| `reboot_orphan_removed` | Old and new exist, neither active, no checkpoint, trial file `running` | Start | New is deleted, old stays |
+| `reboot_orphan_kept_old_gone` | Only new exists, not active | Start | New stays: it is the only one left |
+| `reboot_orphan_kept_active` | Old and new exist, new is active without an address | Start | Both stay: a profile in use is never deleted |
+| `reboot_orphan_kept_activating` | Old and new exist, new is activating | Start | Both stay |
 
 ### 13.5 `client_cases` Keys
 

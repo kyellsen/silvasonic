@@ -174,6 +174,8 @@ def _parse_envelope_header(line: bytes) -> tuple[uuid.UUID | None, dict[str, Any
             parse_int=_parse_json_int,
             object_pairs_hook=_reject_duplicate_keys,
         )
+        # An escaped lone surrogate is no character: encoding it again fails (ValueError).
+        json.dumps(decoded, ensure_ascii=False).encode("utf-8")
     except ValueError, UnicodeDecodeError, RecursionError:
         return None, None
     if not isinstance(decoded, dict):
