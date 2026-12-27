@@ -793,6 +793,7 @@ class DBusNetworkManagerBackend:
         wifi_link: network.WifiLink | None = None
         ethernet_up = False
         access_point_open = False
+        wifi_connected_or_connecting = False
 
         for active_path in active_paths:
             try:
@@ -804,29 +805,25 @@ class DBusNetworkManagerBackend:
                     continue  # Active connection vanished while reading status
                 raise
             conn_state = int(props.get("State", NM_ACTIVE_CONNECTION_STATE_ACTIVATED))
-            if conn_state != NM_ACTIVE_CONNECTION_STATE_ACTIVATED:
-                continue
             conn_type = str(props.get("Type", ""))
-            is_default = bool(props.get("Default", False))
-            conn_uuid = str(props.get("Uuid", ""))
-            ip4_path = str(props.get("Ip4Config", "/"))
-            ipv4 = await self._read_ipv4(ip4_path)
 
-            if conn_type == "802-3-ethernet":
-                ethernet_up = True
-                if is_default:
-                    uplink = network.NetworkUplink(
-                        type="ethernet",
-                        connected_at=None,
-                        ipv4_address=ipv4,
-                        metered=False,
-                    )
-            elif conn_type == "802-11-wireless":
+            if conn_type == "802-11-wireless" and conn_state in (
+                NM_ACTIVE_CONNECTION_STATE_ACTIVATING,
+                NM_ACTIVE_CONNECTION_STATE_ACTIVATED,
+            ):
                 conn_path = str(props.get("Connection", "/"))
                 mode = await self._read_connection_mode(conn_path)
                 if mode == "ap":
-                    access_point_open = True
+                    if conn_state == NM_ACTIVE_CONNECTION_STATE_ACTIVATED:
+                        access_point_open = True
                     continue
+                wifi_connected_or_connecting = True
+                if conn_state != NM_ACTIVE_CONNECTION_STATE_ACTIVATED:
+                    continue
+                is_default = bool(props.get("Default", False))
+                conn_uuid = str(props.get("Uuid", ""))
+                ip4_path = str(props.get("Ip4Config", "/"))
+                ipv4 = await self._read_ipv4(ip4_path)
                 ssid, signal_pct, band, bitrate = await self._read_wifi_link_metrics(
                     list(props.get("Devices", []))
                 )
@@ -845,6 +842,20 @@ class DBusNetworkManagerBackend:
                         ipv4_address=ipv4,
                         metered=False,
                     )
+            elif (
+                conn_type == "802-3-ethernet" and conn_state == NM_ACTIVE_CONNECTION_STATE_ACTIVATED
+            ):
+                ethernet_up = True
+                is_default = bool(props.get("Default", False))
+                if is_default:
+                    ip4_path = str(props.get("Ip4Config", "/"))
+                    ipv4 = await self._read_ipv4(ip4_path)
+                    uplink = network.NetworkUplink(
+                        type="ethernet",
+                        connected_at=None,
+                        ipv4_address=ipv4,
+                        metered=False,
+                    )
 
         radio = network.WifiRadio(
             enabled=wifi_enabled,
@@ -852,7 +863,12 @@ class DBusNetworkManagerBackend:
             access_point_open=access_point_open,
             link=wifi_link if wifi_enabled else None,
         )
-        return RadioState(uplink=uplink, wifi=radio, ethernet_up=ethernet_up)
+        return RadioState(
+            uplink=uplink,
+            wifi=radio,
+            ethernet_up=ethernet_up,
+            wifi_connected_or_connecting=wifi_enabled and wifi_connected_or_connecting,
+        )
 
     async def _read_ipv4_and_gateway(self, ip4_path: str) -> tuple[IPv4Address | None, bool]:
         if not ip4_path or ip4_path == "/":

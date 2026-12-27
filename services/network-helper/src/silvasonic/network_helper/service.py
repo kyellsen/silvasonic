@@ -321,11 +321,7 @@ class NetworkHelperService:
             self._require_no_trial_running()
             if args.enabled is False and not args.confirm:
                 state = await self.backend.get_radio_state()
-                if (
-                    state.uplink is not None
-                    and state.uplink.type == "wifi"
-                    and not state.ethernet_up
-                ):
+                if state.wifi_connected_or_connecting and not state.ethernet_up:
                     raise LastUplinkError()
             if "country" in args.model_fields_set and args.country is not None:
                 await self.backend.set_wifi_country(args.country)
@@ -404,14 +400,14 @@ class NetworkHelperService:
         async with self._write_lock:
             self._require_no_trial_running()
             existing = await self.backend.get_wifi_profile(args.network_id)
-            if existing.active and not args.confirm:
-                state = await self.backend.get_radio_state()
-                if (
-                    state.uplink is not None
-                    and state.uplink.type == "wifi"
-                    and not state.ethernet_up
-                ):
-                    raise LastUplinkError()
+            if not args.confirm:
+                in_use = existing.active or (
+                    await self.backend.is_wifi_profile_active_or_activating(args.network_id)
+                )
+                if in_use:
+                    state = await self.backend.get_radio_state()
+                    if not state.ethernet_up:
+                        raise LastUplinkError()
             await self.backend.remove_wifi_profile(args.network_id)
             return network.Removed()
 
