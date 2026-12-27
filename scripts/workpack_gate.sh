@@ -38,6 +38,14 @@ if [ ! -x "$venv/python" ] || [ ! -x "$venv/pytest" ]; then
   echo "gate: no virtualenv at $project/.venv; run 'just setup' in the project"
   exit 2
 fi
+if command -v uv > /dev/null 2>&1; then
+  if ! (cd "$project" && uv sync --check --offline --frozen --all-packages --all-extras) > /dev/null 2>&1; then
+    echo "gate: virtualenv at $project/.venv is out of step with $project/uv.lock; run 'uv sync --frozen --all-packages --all-extras' in $project"
+    exit 2
+  fi
+else
+  echo "gate: uv not on PATH; skipping virtualenv check against $project/uv.lock"
+fi
 base=$(git merge-base HEAD "${WORKPACK_GATE_BASE:-origin/main}") || exit 2
 mapfile -t changed_all < <(git diff --name-only "$base" HEAD)
 mapfile -t changed < <(git diff --name-only --diff-filter=ACMR "$base" HEAD)

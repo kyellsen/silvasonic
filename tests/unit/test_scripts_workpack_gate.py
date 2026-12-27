@@ -830,6 +830,14 @@ class TestR9VenvSyncCheck:
         harness = _build_harness(tmp_path)
         harness.commit({"docs/index.md": "# Docs updated\n"})
         origin_before = sorted(p.relative_to(harness.origin) for p in harness.origin.rglob("*"))
+        git_status_before = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=harness.origin,
+            env=_clean_git_env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
 
         result, calls, _socket = harness.run_gate(
             with_socket=False,
@@ -854,7 +862,7 @@ class TestR9VenvSyncCheck:
         # Nothing in the project checkout was modified.
         origin_after = sorted(p.relative_to(harness.origin) for p in harness.origin.rglob("*"))
         assert origin_after == origin_before
-        git_status = subprocess.run(
+        git_status_after = subprocess.run(
             ["git", "status", "--porcelain"],
             cwd=harness.origin,
             env=_clean_git_env(),
@@ -862,7 +870,7 @@ class TestR9VenvSyncCheck:
             text=True,
             check=True,
         ).stdout
-        assert git_status == "", git_status
+        assert git_status_after == git_status_before, git_status_after
 
     def test_in_step_venv_checks_project_checkout_first_and_proceeds_to_green(
         self, tmp_path: Path
