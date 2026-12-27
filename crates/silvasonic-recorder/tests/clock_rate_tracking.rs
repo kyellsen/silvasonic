@@ -1,9 +1,11 @@
 //! End-to-end pipeline tests for microphone clock rate tracking (clk1: R4, R5, R7).
 
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use serde_json::{json, Value};
 use silvasonic_recorder::capture::InjectedXrun;
 use silvasonic_recorder::config::{OutputFormat, RecorderConfig, SampleFormat};
 use silvasonic_recorder::contracts::{
@@ -13,7 +15,9 @@ use silvasonic_recorder::contracts::{
 use silvasonic_recorder::durable::init_workspace;
 use silvasonic_recorder::ffi_flac::parse_flac_header;
 use silvasonic_recorder::journal::list_journal_files;
-use silvasonic_recorder::pipeline::{run_pipeline_once_with_dual_clock, DualClockFn};
+use silvasonic_recorder::pipeline::{
+    run_pipeline_once_with_dual_clock, DualClockFn, SegmentMetaRegistry,
+};
 use silvasonic_recorder::stats::RecordingStats;
 use silvasonic_recorder::status::StatusTracker;
 use silvasonic_recorder::verify::verify_paths;
@@ -276,4 +280,90 @@ fn r7_pipeline_raw_and_processed_have_identical_started_at() {
             "R7: raw and processed FLAC tags must carry identical SILVASONIC_STARTED_AT"
         );
     }
+}
+
+fn generate_r10_run_offsets_us(ppm: f64, wall_origin_us: i128) -> Vec<i64> {
+    let rate_hz = 384_000u32;
+    let seg_dur_s = 10u32;
+    let seg_frames = u64::from(rate_hz) * u64::from(seg_dur_s);
+    let real_rate = f64::from(rate_hz) * (1.0 + ppm * 1e-6);
+    let mono_origin_us: i128 = 500_000_000_000;
+    let mut reg = SegmentMetaRegistry::new_deferred(false).with_device_and_rate("hw:1,0", rate_hz);
+    let mut rng_state: u64 = 0xC1C1_0010_0000_0001 ^ ppm.to_bits();
+    let mut next_unit = || -> f64 {
+        let mut x = rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        rng_state = x;
+        ((x >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let mut true_elapsed_s = 0.0_f64;
+    let mut offsets_us = Vec::with_capacity(2_160);
+    for k in 0..2_160u64 {
+        let u = next_unit();
+        let jitter_s = if u < 0.002 {
+            0.150 + 0.350 * next_unit()
+        } else {
+            0.025 * next_unit()
+        };
+        let obs_us = ((true_elapsed_s + jitter_s) * 1e6).round() as i128;
+        let wall_us = wall_origin_us + obs_us;
+        let ws = wall_us.div_euclid(1_000_000) as i64;
+        let wus = wall_us.rem_euclid(1_000_000) as u32;
+        let (s, us, _, _) = reg.resolve_with_clocks(
+            k,
+            seg_dur_s,
+            ws,
+            wus,
+            Some(mono_origin_us + obs_us),
+            0.0,
+            true,
+            false,
+            0.0,
+        );
+        reg.record_closed_frames(k, seg_frames, rate_hz, true);
+        let stated_us = i128::from(s) * 1_000_000 + i128::from(us);
+        offsets_us.push((stated_us - wall_origin_us) as i64);
+        true_elapsed_s += seg_frames as f64 / real_rate;
+    }
+    assert_eq!(
+        reg.wall_drift_reanchor_count(),
+        0,
+        "R10 fixture run at {ppm} ppm must have zero wall_drift re-anchors"
+    );
+    offsets_us
+}
+
+#[test]
+fn r10_shared_starts_fixture_matches_recorder_output() {
+    let wall_origin_us: i128 = 1_794_204_000_000_000; // 2026-11-09T06:00:00Z
+    let expected = json!({
+        "sample_rate_hz": 384_000,
+        "segment_duration_s": 10,
+        "segments": 2_160,
+        "wall_origin_us": wall_origin_us as i64,
+        "runs": {
+            "178": generate_r10_run_offsets_us(178.0, wall_origin_us),
+            "-178": generate_r10_run_offsets_us(-178.0, wall_origin_us),
+        },
+    });
+    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/clk1_r10_starts_178ppm.json");
+    if std::env::var_os("SILVASONIC_UPDATE_R10_FIXTURE").is_some() {
+        let mut content = serde_json::to_string(&expected).unwrap();
+        content.push('\n');
+        fs::write(&fixture_path, content).unwrap();
+    }
+    let raw = fs::read_to_string(&fixture_path).unwrap_or_else(|e| {
+        panic!(
+            "R10 shared fixture missing at {}: {e}",
+            fixture_path.display()
+        )
+    });
+    let actual: Value = serde_json::from_str(&raw).expect("valid R10 fixture JSON");
+    assert_eq!(
+        actual, expected,
+        "tests/fixtures/clk1_r10_starts_178ppm.json is stale vs SegmentMetaRegistry output"
+    );
 }

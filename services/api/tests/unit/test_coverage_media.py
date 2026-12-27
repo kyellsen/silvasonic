@@ -1,5 +1,6 @@
 """Unit tests: coverage arithmetic (buckets, gaps, spreading) and serving files."""
 
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -113,24 +114,33 @@ class TestGapsAndSpreading:
         assert len(starts) == 25
         assert len(bucket_starts(utc(2026, 1, 1), utc(2026, 1, 2), "hour", zone, limit=24)) == 24
 
-    @pytest.mark.parametrize("ppm", [178.0, -178.0])
+    @pytest.mark.parametrize("ppm_key", ["178", "-178"])
     async def test_rate_tracked_178_ppm_runs_have_no_false_gaps(
-        self, tmp_path: Path, ppm: float
+        self, tmp_path: Path, ppm_key: str
     ) -> None:
-        """R10: 6 h of rate-tracked ±178 ppm segments form one island with zero gaps."""
+        """R10: 6 h of real Recorder ±178 ppm starts form one island with zero gaps."""
         assert coverage.GAP_TOLERANCE.total_seconds() == 2.0
-        db_path = tmp_path / f"coverage_{int(ppm)}.db"
+        fixture_path = (
+            Path(__file__).resolve().parents[4]
+            / "tests"
+            / "fixtures"
+            / "clk1_r10_starts_178ppm.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        offsets_us: list[int] = fixture["runs"][ppm_key]
+        assert len(offsets_us) == 2_160
+
+        db_path = tmp_path / f"coverage_{ppm_key}.db"
         conn = sqlite3.connect(db_path, isolation_level=None)
         migrate(conn)
         conn.close()
 
-        t0 = utc(2026, 11, 9, 6)
-        step_s = 10.0 / (1.0 + ppm * 1e-6)
+        t0 = datetime.fromtimestamp(fixture["wall_origin_us"] / 1_000_000, tz=UTC)
         mic = Microphone(
             id=uuid7(),
-            hardware_id=f"hw-clk1-{int(ppm)}",
+            hardware_id=f"hw-clk1-{ppm_key}",
             name="Rate-Tracked Mic",
-            serial_number=f"SN-CLK1-{int(ppm)}",
+            serial_number=f"SN-CLK1-{ppm_key}",
             model="UltraMic 384K EVO",
             connection_state="connected",
             enrollment_state="enrolled",
@@ -146,7 +156,7 @@ class TestGapsAndSpreading:
                 microphone_id=mic.id,
                 run_id=run_id,
                 sequence=k,
-                started_at=t0 + timedelta(seconds=k * step_s),
+                started_at=t0 + timedelta(microseconds=offset_us),
                 duration_s=10.0,
                 sample_rate_hz=384_000,
                 channels=1,
@@ -156,7 +166,7 @@ class TestGapsAndSpreading:
                 time_quality="synced",
                 analysis_state={},
             )
-            for k in range(2_160)
+            for k, offset_us in enumerate(offsets_us)
         ]
 
         engine = create_station_engine(db_path)

@@ -2,6 +2,7 @@
 
 import asyncio
 import itertools
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -96,17 +97,23 @@ class TestIsContiguous:
         """Only a segment starting where the previous one ended counts."""
         assert is_contiguous(T0, 10.0, start) is expected
 
-    @pytest.mark.parametrize("ppm", [178.0, -178.0])
-    def test_rate_tracked_run_stays_contiguous_at_178_ppm(self, ppm: float) -> None:
-        """R10: Every pair of a rate-tracked ±178 ppm run stays contiguous; tolerance unchanged."""
+    @pytest.mark.parametrize("ppm_key", ["178", "-178"])
+    def test_rate_tracked_run_stays_contiguous_at_178_ppm(self, ppm_key: str) -> None:
+        """R10: Real Recorder ±178 ppm starts stay contiguous; tolerance unchanged."""
         assert CONTIGUITY_TOLERANCE_S == 1.0
-        # 6 hours (2,160 x 10 s segments, spanning past the old 3 h 7 min 2 s re-anchor step):
-        # each start advances by the microphone's true duration 10 / (1 + ppm * 1e-6) with
-        # bounded small filter corrections (within ±5 ms).
-        step_s = 10.0 / (1.0 + ppm * 1e-6)
-        starts = [
-            T0 + timedelta(seconds=k * step_s + 0.004 * ((k % 5) - 2) / 2.0) for k in range(2_160)
-        ]
+        # Real 6-hour (2,160 x 10 s) starts produced by the Rust Recorder's SegmentMetaRegistry
+        # (verified bit-for-bit by r10_shared_starts_fixture_matches_recorder_output).
+        fixture_path = (
+            Path(__file__).resolve().parents[4]
+            / "tests"
+            / "fixtures"
+            / "clk1_r10_starts_178ppm.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        offsets_us: list[int] = fixture["runs"][ppm_key]
+        assert len(offsets_us) == 2_160
+        origin = datetime.fromtimestamp(fixture["wall_origin_us"] / 1_000_000, tz=UTC)
+        starts = [origin + timedelta(microseconds=offset_us) for offset_us in offsets_us]
         for prev_start, next_start in itertools.pairwise(starts):
             assert is_contiguous(prev_start, 10.0, next_start) is True
         # Contrast: an old 2.0 s re-anchor step still breaks the 1.0 s contiguity window.
