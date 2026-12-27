@@ -1807,6 +1807,98 @@ class TestNativeMemoryBudgetAndQos:
         assert helper == 900
         assert recorder < min(infra.values()) < min(workers.values()) < helper
 
+    def test_unit_memory_tables_in_readme_and_adr_0042_match_unit_files(self) -> None:
+        """Review 1 M2/L2: unit MemoryHigh/MemoryMax tables and 4 GB sum match unit files."""
+        unit_limits: dict[str, tuple[int, int]] = {}
+        unit_paths = (
+            *_STAGE2_SYSTEMD_DIR.glob("*.service"),
+            _SYSTEMD_DIR / "silvasonic-recorder@.service",
+            _CADDY_DROPIN,
+        )
+        for path in unit_paths:
+            service = _parse_unit(path)["Service"]
+            key = "caddy.service" if path == _CADDY_DROPIN else path.name
+            unit_limits[key] = (
+                _mib(service["MemoryHigh"][-1]),
+                _mib(service["MemoryMax"][-1]),
+            )
+
+        # 1. deploy/native/README.md Stage 2 File Inventory table + 4 GB budget line.
+        native_readme = (_NATIVE_DIR / "README.md").read_text(encoding="utf-8")
+        readme_checked: set[str] = set()
+        for line in native_readme.splitlines():
+            if not line.startswith("|"):
+                continue
+            cols = [c.strip() for c in line.strip("|").split("|")]
+            if len(cols) < 2:
+                continue
+            first = cols[0].strip("`")
+            if first == "stage2/caddy/caddy.service.d/silvasonic.conf":
+                unit_key = "caddy.service"
+            elif first.startswith("stage2/systemd/") and first.endswith(".service"):
+                unit_key = Path(first).name
+            else:
+                continue
+            if unit_key == "silvasonic-memory-class.service":
+                continue
+            match = re.search(r"`(\d+)M/(\d+)M`", cols[1])
+            assert match is not None, f"deploy/native/README.md row for {unit_key} lacks NNM/NNM"
+            found = (int(match.group(1)), int(match.group(2)))
+            assert found == unit_limits[unit_key], (
+                f"deploy/native/README.md row for {unit_key} has {found}, "
+                f"unit file has {unit_limits[unit_key]}"
+            )
+            readme_checked.add(unit_key)
+        assert "silvasonic-network-helper.service" in readme_checked
+        assert "caddy.service" in readme_checked
+
+        budget_match = re.search(
+            r"4 GB Pi 5 budget[^\n]*?`(\d+)\s*/\s*(\d+)\s*MiB`",
+            native_readme,
+        )
+        assert budget_match is not None, "deploy/native/README.md missing 4 GB Pi 5 budget sum"
+        assert int(budget_match.group(1)) == _EXPECTED_FOUR_GB_SUM_MIB
+        assert int(budget_match.group(2)) == _FOUR_GB_BUDGET_CAP_MIB
+
+        # 2. ADR-0042 §2.10 Unit Layout Table + steady-state sum line.
+        adr_text = _ADR_0042.read_text(encoding="utf-8")
+        section_start = adr_text.index("### 2.10 Unit Layout Table")
+        section_end = adr_text.index("### 2.11 ", section_start)
+        section = adr_text[section_start:section_end]
+        adr_checked: set[str] = set()
+        for line in section.splitlines():
+            if not line.startswith("|"):
+                continue
+            cols = [c.strip() for c in line.strip("|").split("|")]
+            if len(cols) < 6:
+                continue
+            unit_match = re.search(r"`([^`]+)`", cols[0])
+            if unit_match is None:
+                continue
+            raw_unit = unit_match.group(1)
+            if raw_unit == "silvasonic-recorder@<instance-id>.service":
+                unit_key = "silvasonic-recorder@.service"
+            elif raw_unit in unit_limits:
+                unit_key = raw_unit
+            else:
+                continue
+            lim_match = re.search(r"`(\d+)M`\s*/\s*`(\d+)M`", cols[5])
+            assert lim_match is not None, f"ADR-0042 §2.10 row for {unit_key} lacks `NNM` / `NNM`"
+            found = (int(lim_match.group(1)), int(lim_match.group(2)))
+            assert found == unit_limits[unit_key], (
+                f"ADR-0042 §2.10 row for {unit_key} has {found}, "
+                f"unit file has {unit_limits[unit_key]}"
+            )
+            adr_checked.add(unit_key)
+        assert adr_checked == set(unit_limits), (
+            f"ADR-0042 §2.10 table mismatch: missing {set(unit_limits) - adr_checked}"
+        )
+
+        sum_match = re.search(r"=\s*(\d+)\s*MiB\s*≤\s*(\d+)\s*MiB", section)
+        assert sum_match is not None, "ADR-0042 §2.10 missing 4 GB steady-state sum"
+        assert int(sum_match.group(1)) == _EXPECTED_FOUR_GB_SUM_MIB
+        assert int(sum_match.group(2)) == _FOUR_GB_BUDGET_CAP_MIB
+
 
 @pytest.mark.unit
 class TestSystemdAnalyzeVerify:
