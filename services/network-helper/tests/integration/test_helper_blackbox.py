@@ -1343,7 +1343,9 @@ class TestWireVectorsThroughProcess:
                 timestamp=1_700_000_000,
             )
             target_id = standin.seed_wifi_profile(
-                ssid="candidate-net", password="candidate-password-1"
+                ssid="candidate-net",
+                password="candidate-password-1",
+                timestamp=1_750_000_000 if scenario == "rollback_edited_active" else 0,
             )
             if scenario == "rollback_edited_active":
                 standin.seed_wifi_profile(

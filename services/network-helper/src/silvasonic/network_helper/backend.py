@@ -199,6 +199,14 @@ class NetworkManagerBackend(Protocol):
         """Return True iff ``network_id`` is currently activating or activated on Wi-Fi."""
         ...
 
+    async def active_wifi_profile(self) -> str | None:
+        """Return the id of the Wi-Fi client profile that is activated, if any."""
+        ...
+
+    async def last_used_wifi_profile(self, *, exclude: str) -> str | None:
+        """Return the id of the Wi-Fi client profile connected last, other than ``exclude``."""
+        ...
+
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Activate a Wi-Fi client profile on the Wi-Fi device."""
         ...
@@ -629,6 +637,21 @@ class InMemoryNetworkManagerBackend:
         """Return True iff ``network_id`` is activating or activated on Wi-Fi."""
         self._require_available()
         return self.wifi_enabled and self.active_wifi_id == network_id
+
+    async def active_wifi_profile(self) -> str | None:
+        """Return the activated Wi-Fi client profile, if any."""
+        self._require_available()
+        return self.active_wifi_id if self.wifi_enabled and not self.wifi_activating else None
+
+    async def last_used_wifi_profile(self, *, exclude: str) -> str | None:
+        """Return the Wi-Fi client profile connected last, other than ``exclude``."""
+        self._require_available()
+        used = [
+            p
+            for p in self.profiles.values()
+            if p.is_wifi_client and p.last_used and p.id != exclude
+        ]
+        return max(used, key=lambda p: p.last_used).id if used else None
 
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Begin activating ``network_id``."""

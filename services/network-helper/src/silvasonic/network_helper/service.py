@@ -29,6 +29,8 @@ from silvasonic.network_helper.backend import (
     DEFAULT_TRIAL_TIMEOUT_S,
     LastUplinkError,
     NetworkManagerBackend,
+    NetworkManagerUnavailableError,
+    ProfileNotFoundError,
     TrialRunningError,
 )
 
@@ -88,6 +90,11 @@ class TrialStateStore:
 
 
 _RECOVERY_POLL_INTERVAL_S = 0.2
+
+#: The way back after a rollback: at most this long, looked at this often, tried this often.
+_RETURN_LIMIT_S = 30.0
+_RETURN_POLL_INTERVAL_S = 0.5
+_RETURN_ATTEMPTS = 3
 
 
 class NetworkHelperService:
@@ -205,6 +212,57 @@ class NetworkHelperService:
         with contextlib.suppress(Exception):
             await self.backend.remove_wifi_profile(trial.network_id)
 
+    async def _return_to(self, network_id: str, *, any_network: bool = False) -> None:
+        """See to it that a rollback ends in ``network_id``, and end it at a limit.
+
+        NetworkManager restores what was active with the settings of that activation.  If the
+        stored profile was changed since then (its priority, or by ``nmcli``), it refuses its own
+        restored connection ("The connection was modified since activation") and does not try
+        again: a station with one known network would stay offline.  With ``any_network``
+        another connected Wi-Fi network ends the way back too.
+        """
+        deadline = time.monotonic() + min(_RETURN_LIMIT_S, float(self.trial_timeout_s))
+        attempts = 0
+        while (left := deadline - time.monotonic()) > 0:
+            try:
+                async with asyncio.timeout(left):
+                    active = await self.backend.active_wifi_profile()
+                    if active == network_id or (any_network and active is not None):
+                        return
+                    if not await self.backend.is_wifi_profile_active_or_activating(network_id):
+                        if attempts == _RETURN_ATTEMPTS:
+                            break
+                        attempts += 1
+                        log.warning(
+                            "network_helper.return_to_previous",
+                            network_id=network_id,
+                            attempt=attempts,
+                        )
+                        await self.backend.activate_wifi_profile(network_id)
+            except NetworkManagerUnavailableError, ProfileNotFoundError:
+                break  # nobody to ask, or nothing to go back to
+            except Exception as exc:
+                log.warning("network_helper.return_retried", error=type(exc).__name__)
+            await asyncio.sleep(_RETURN_POLL_INTERVAL_S)
+        log.warning("network_helper.return_failed", network_id=network_id)
+
+    async def _return_after_restart(self, trial: network.WifiTrial) -> None:
+        """Go back after a trial whose rollback this process did not see begin.
+
+        What was active before the trial is not in the state file.  It is the profile the trial
+        was to replace, or else the one connected last; NetworkManager may have chosen another.
+        """
+        try:
+            radio = await self.backend.get_radio_state()
+            previous = trial.replaces_network_id or await self.backend.last_used_wifi_profile(
+                exclude=trial.network_id
+            )
+        except Exception as exc:
+            log.warning("network_helper.return_skipped", error=type(exc).__name__)
+            return
+        if radio.wifi.enabled and previous is not None:
+            await self._return_to(previous, any_network=True)
+
     async def _finish_recovered_trial(
         self,
         trial: network.WifiTrial,
@@ -217,6 +275,7 @@ class NetworkHelperService:
         else:
             if not active_checkpoints:
                 await self._cleanup_orphan_replacement(trial)
+                await self._return_after_restart(trial)
             finished = trial.model_copy(
                 update={
                     "outcome": "rolled_back",
@@ -449,11 +508,15 @@ class NetworkHelperService:
         )
         self._last_trial = trial
         self._state_store.save(trial)
+        previous: str | None = None
         try:
+            previous = await self.backend.active_wifi_profile()
             await self.backend.activate_wifi_profile(network_id)
         except Exception:
             with contextlib.suppress(Exception):
                 await self.backend.rollback_checkpoint(checkpoint_id)
+            if previous is not None:
+                await self._return_to(previous)
             self._last_trial = prev_trial
             if prev_trial is not None:
                 self._state_store.save(prev_trial)
@@ -462,7 +525,7 @@ class NetworkHelperService:
             raise
 
         self._trial_task = asyncio.create_task(
-            self._monitor_trial(trial=trial, checkpoint_id=checkpoint_id),
+            self._monitor_trial(trial=trial, checkpoint_id=checkpoint_id, previous=previous),
             name=f"wifi-trial-{network_id}",
         )
         return trial
@@ -478,7 +541,9 @@ class NetworkHelperService:
         if not checkpoints:
             await self._cleanup_orphan_replacement(trial)
 
-    async def _monitor_trial(self, *, trial: network.WifiTrial, checkpoint_id: str) -> None:
+    async def _monitor_trial(
+        self, *, trial: network.WifiTrial, checkpoint_id: str, previous: str | None
+    ) -> None:
         try:
             result = await self.backend.wait_for_wifi_activation(
                 trial.network_id,
@@ -513,6 +578,10 @@ class NetworkHelperService:
                     "finished_at": self._clock(),
                 }
             )
+
+        # Before the outcome is reported: until then no other write can come between.
+        if finished.outcome == "rolled_back" and previous is not None:
+            await self._return_to(previous)
 
         self._last_trial = finished
         self._state_store.save(finished)

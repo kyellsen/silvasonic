@@ -1028,8 +1028,8 @@ class DBusNetworkManagerBackend:
                 best_by_ssid[ssid] = candidate
         return sorted(best_by_ssid.values(), key=lambda item: item.signal_percent, reverse=True)
 
-    async def list_wifi_profiles(self) -> list[network.KnownWifiNetwork]:
-        """List all Wi-Fi client profiles ordered by priority desc, then timestamp desc."""
+    async def _wifi_client_settings(self) -> list[dict[str, dict[str, Any]]]:
+        """Read the stored settings of every Wi-Fi client profile."""
         try:
             paths: list[str] = await self._dbus.call_method(
                 NM_BUS_NAME, NM_SETTINGS_PATH, NM_SETTINGS_IFACE, "ListConnections"
@@ -1039,8 +1039,7 @@ class DBusNetworkManagerBackend:
         except Exception as exc:
             raise NetworkManagerUnavailableError() from exc
 
-        active_uuid = await self._active_wifi_uuid()
-        rows: list[tuple[int, int, network.KnownWifiNetwork]] = []
+        found: list[dict[str, dict[str, Any]]] = []
         for path in paths:
             try:
                 settings: dict[str, dict[str, Any]] = await self._dbus.call_method(
@@ -1050,8 +1049,29 @@ class DBusNetworkManagerBackend:
                 if _is_vanished_object_error(exc):
                     continue  # Profile vanished between ListConnections and GetSettings
                 raise
-            if not is_wifi_client_profile(settings):
-                continue
+            if is_wifi_client_profile(settings):
+                found.append(settings)
+        return found
+
+    async def active_wifi_profile(self) -> str | None:
+        """Return the UUID of the activated Wi-Fi client profile, if any."""
+        return await self._active_wifi_uuid()
+
+    async def last_used_wifi_profile(self, *, exclude: str) -> str | None:
+        """Return the Wi-Fi client profile connected last, by NetworkManager's timestamp."""
+        last: tuple[int, str] | None = None
+        for settings in await self._wifi_client_settings():
+            conn = unwrap_dbus_value(settings["connection"])
+            row = (int(conn.get("timestamp", 0)), str(conn.get("uuid", "")))
+            if row[0] > 0 and row[1] != exclude and (last is None or row > last):
+                last = row
+        return last[1] if last is not None else None
+
+    async def list_wifi_profiles(self) -> list[network.KnownWifiNetwork]:
+        """List all Wi-Fi client profiles ordered by priority desc, then timestamp desc."""
+        active_uuid = await self._active_wifi_uuid()
+        rows: list[tuple[int, int, network.KnownWifiNetwork]] = []
+        for settings in await self._wifi_client_settings():
             conn = unwrap_dbus_value(settings["connection"])
             wireless = unwrap_dbus_value(settings["802-11-wireless"])
             pid = str(conn.get("uuid", ""))
