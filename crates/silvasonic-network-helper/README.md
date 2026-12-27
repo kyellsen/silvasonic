@@ -56,7 +56,7 @@ When no built binary is found, the `[rust]` parameter skips locally (naming `car
 
 ## Reference Station Resource Footprint (AS-IS / TO-BE)
 
-Measured on the reference station on 2026-12-27 with release `0.9.6`, idle, average of three fresh runs:
+Measured on the reference station on 2026-12-27 with release `0.9.6`, idle, three fresh runs:
 
 | Implementation | Status | Pss | VmRSS | Startup CPU time | Time to socket ready |
 | --- | --- | --- | --- | --- | --- |
