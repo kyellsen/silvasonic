@@ -4038,3 +4038,523 @@ class TestPv8LifecycleFindings:
         assert eligibility, unseen_lines
         assert "replacement medium" in eligibility.lower(), eligibility
         assert "never reported" in eligibility.lower(), eligibility
+
+    def test_r3_l3_deliver_and_status_name_same_next_command_for_every_state(
+        self, tmp_path: Path
+    ) -> None:
+        """R3 (L3): status and deliver share one command decision for every ledger/server state."""
+        import os
+        import re
+        from collections.abc import Callable, Sequence
+
+        from _provision import ledger, lifecycle
+
+        cmd_re = re.compile(r"provision\.py (write|enrol|replace|deliver|retire|status)\b")
+        t0 = dt.datetime(2027, 9, 1, 10, 0, 0, tzinfo=dt.UTC)
+        clock = _FakeClock(t0)
+
+        def _server_doc(
+            sid: str,
+            name: str,
+            *,
+            lc: str,
+            last_report_at: str | None = None,
+            rec: tuple[int, int] | None = (1, 1),
+        ) -> dict[str, Any]:
+            doc: dict[str, Any] = {
+                "id": sid,
+                "name": name,
+                "state": "ok" if last_report_at else "pending",
+                "lifecycle": lc,
+                "first_report_at": last_report_at,
+                "last_report_at": last_report_at,
+                "report": None,
+            }
+            if last_report_at is not None:
+                rec_count, exp_count = rec if rec is not None else (1, 1)
+                doc["report"] = {
+                    "sent_at": last_report_at,
+                    "station": {
+                        "id": sid,
+                        "name": name,
+                        "software": {
+                            "version": "0.14.0",
+                            "slot": {"booted": "b", "accepted": True},
+                        },
+                    },
+                    "status": {
+                        "recording": {
+                            "recording_count": rec_count,
+                            "expected_count": exp_count,
+                        }
+                    },
+                }
+            return doc
+
+        def _fake_transport(
+            docs_by_id: dict[str, dict[str, Any]],
+        ) -> Callable[
+            [str, str, Mapping[str, str], bytes | None, float], tuple[int, Mapping[str, str], bytes]
+        ]:
+            def _tr(
+                method: str,
+                url: str,
+                _headers: Mapping[str, str],
+                body: bytes | None,
+                _timeout: float,
+            ) -> tuple[int, Mapping[str, str], bytes]:
+                if method == "GET" and "/stations?" in url:
+                    return (
+                        200,
+                        {},
+                        json.dumps(
+                            {"items": list(docs_by_id.values()), "next_cursor": None}
+                        ).encode(),
+                    )
+                if method == "GET" and "/alerts?" in url:
+                    return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode()
+                if method == "PATCH" and "/stations/" in url:
+                    sid = url.rsplit("/stations/", 1)[1]
+                    if sid in docs_by_id:
+                        req = json.loads((body or b"{}").decode())
+                        updated = {**docs_by_id[sid], "lifecycle": req["lifecycle"]}
+                        docs_by_id[sid] = updated
+                        return 200, {}, json.dumps(updated).encode()
+                    return 404, {}, b'{"detail":"not found"}'
+                return 404, {}, b'{"detail":"not found"}'
+
+            return _tr
+
+        def _case(
+            case_id: str,
+            *,
+            events: Sequence[dict[str, Any]],
+            server: dict[str, Any] | None,
+            live_claim: bool = False,
+            expected_cmd: str | None,
+            expected_deliver_status: str,
+        ) -> None:
+            case_dir = tmp_path / case_id
+            case_dir.mkdir()
+            st_name = f"St {case_id}"
+            host = f"silvasonic-st-{case_id.replace('_', '-')}"
+            batch = _write_batch_toml(case_dir / "batch.toml", station_names=(st_name,))
+            sid = ledger.generate_uuid7()
+            for ev in events:
+                _append_ledger_event(
+                    batch,
+                    station_id=sid,
+                    name=st_name,
+                    host=host,
+                    **ev,
+                )
+            lp = ledger.ledger_path_for_batch(batch)
+            if live_claim:
+                # Claim held by a distinct live PID (parent PID) so deliver sees it as foreign.
+                claims_path = ledger._claims_path_for_ledger(lp)
+                claims_path.write_text(
+                    json.dumps(
+                        {
+                            st_name: {
+                                "pid": os.getppid(),
+                                "station_id": sid,
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            docs: dict[str, dict[str, Any]] = {}
+            if server is not None:
+                docs[sid] = _server_doc(sid, st_name, **server)
+
+            # For live_claim cases, add a second healthy station so multi-station deliver does
+            # not raise LedgerError for "every station claimed".
+            if live_claim:
+                batch = _write_batch_toml(
+                    case_dir / "batch.toml", station_names=(st_name, "Other Ready")
+                )
+                other_sid = ledger.generate_uuid7()
+                _append_ledger_event(
+                    batch,
+                    event="written",
+                    station_id=other_sid,
+                    name="Other Ready",
+                    host="silvasonic-other-ready",
+                    timestamp=_iso(t0 - dt.timedelta(hours=1)),
+                    token_id=ledger.generate_uuid7(),
+                    token_prefix="sft_OTHR",
+                    token_status="minted",
+                )
+                docs[other_sid] = _server_doc(
+                    other_sid,
+                    "Other Ready",
+                    lc="delivered",
+                    last_report_at=_iso(t0 - dt.timedelta(minutes=20)),
+                )
+
+            tr = _fake_transport(docs)
+            st_report = lifecycle.inspect_batch_status(
+                batch, fleet_admin_url=ADMIN_URL, fleet_transport=tr, now=clock.now
+            )
+            st_row = next(r for r in st_report.stations if r.name == st_name)
+
+            deliv = lifecycle.deliver_batch(
+                batch,
+                fleet_admin_url=ADMIN_URL,
+                fleet_transport=tr,
+                confirm_fn=lambda _p: "y",
+                now=clock.now,
+            )
+            outcome = next(o for o in deliv.outcomes if o.name == st_name)
+            assert outcome.status == expected_deliver_status, (
+                f"{case_id}: deliver={outcome}, status_action={st_row.action!r}"
+            )
+
+            status_cmds = cmd_re.findall(st_row.action or "")
+            deliver_cmds = cmd_re.findall(outcome.reason or "")
+
+            if expected_cmd is None:
+                assert not status_cmds, f"{case_id}: unexpected status cmd {status_cmds}"
+                assert not deliver_cmds, f"{case_id}: unexpected deliver cmd {deliver_cmds}"
+            elif expected_deliver_status in {"delivered", "healed_ledger"}:
+                assert expected_cmd == "deliver"
+                assert status_cmds and status_cmds[0] == "deliver", (
+                    f"{case_id}: status={st_row.action!r}"
+                )
+            elif expected_cmd in {"write", "enrol", "replace", "retire", "status"}:
+                assert status_cmds and status_cmds[0] == expected_cmd, (
+                    f"{case_id}: status={st_row.action!r}, expected {expected_cmd!r}"
+                )
+                if outcome.status == "stayed_behind" and not (
+                    expected_cmd == "status" and not live_claim
+                ):
+                    assert deliver_cmds and deliver_cmds[0] == expected_cmd, (
+                        f"{case_id}: deliver={outcome.reason!r} vs status={st_row.action!r}"
+                    )
+                    assert deliver_cmds[0] == status_cmds[0], (
+                        f"{case_id}: mismatch deliver={deliver_cmds} vs status={status_cmds}"
+                    )
+
+        ts_old = _iso(t0 - dt.timedelta(hours=5))
+        ts_seen = _iso(t0 - dt.timedelta(hours=4))
+        ts_recent = _iso(t0 - dt.timedelta(minutes=5))
+        ts_rep = _iso(t0 - dt.timedelta(hours=1))
+        tid_a = ledger.generate_uuid7()
+        tid_b = ledger.generate_uuid7()
+
+        # Every ledger x server state worded by either status or deliver:
+        _case(
+            "not_written",
+            events=[],
+            server=None,
+            expected_cmd="write",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "in_progress_unwritten",
+            events=[],
+            server=None,
+            live_claim=True,
+            expected_cmd="status",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "in_progress_written",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            live_claim=True,
+            expected_cmd="status",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "started_no_server",
+            events=[{"event": "started", "timestamp": ts_old}],
+            server=None,
+            expected_cmd="write",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "started_prepared_unseen",
+            events=[{"event": "started", "timestamp": ts_old}],
+            server={"lc": "prepared", "last_report_at": None},
+            expected_cmd="write",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "started_prepared_seen",
+            events=[{"event": "started", "timestamp": ts_old}],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmd="replace",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "started_delivered",
+            events=[{"event": "started", "timestamp": ts_old}],
+            server={"lc": "delivered", "last_report_at": ts_seen},
+            expected_cmd="replace",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "started_reporting",
+            events=[{"event": "started", "timestamp": ts_old}],
+            server={"lc": "reporting", "last_report_at": ts_seen},
+            expected_cmd="replace",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "started_server_retired",
+            events=[{"event": "started", "timestamp": ts_old}],
+            server={"lc": "retired", "last_report_at": ts_seen},
+            expected_cmd="retire",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "unfinished_replace",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {"event": "started", "timestamp": ts_rep},
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmd="replace",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "token_pending",
+            events=[{"event": "written", "timestamp": ts_old, "token_status": "pending"}],
+            server={"lc": "prepared", "last_report_at": None},
+            expected_cmd="enrol",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "open_revocation",
+            events=[
+                {
+                    "event": "replaced",
+                    "timestamp": ts_old,
+                    "token_id": tid_b,
+                    "token_prefix": "sft_BBBB",
+                    "token_status": "minted",
+                    "unrevoked_token_ids": (tid_a,),
+                }
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmd="enrol",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "on_medium_missing_server",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server=None,
+            expected_cmd="replace",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "no_token_missing_server",
+            events=[{"event": "written", "timestamp": ts_old, "token_status": None}],
+            server=None,
+            expected_cmd="enrol",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "no_token_prepared_unseen",
+            events=[{"event": "written", "timestamp": ts_old, "token_status": None}],
+            server={"lc": "prepared", "last_report_at": None},
+            expected_cmd="enrol",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "written_server_retired",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={"lc": "retired", "last_report_at": ts_seen},
+            expected_cmd="retire",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "ledger_retired_server_prepared",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {"event": "retired", "timestamp": ts_rep},
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmd="retire",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "both_retired",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {"event": "retired", "timestamp": ts_rep},
+            ],
+            server={"lc": "retired", "last_report_at": ts_seen},
+            expected_cmd=None,
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "ledger_delivered_server_prepared",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "delivered",
+                    "timestamp": ts_rep,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmd="deliver",
+            expected_deliver_status="delivered",
+        )
+        _case(
+            "written_server_delivered_heal",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={"lc": "delivered", "last_report_at": ts_seen},
+            expected_cmd="deliver",
+            expected_deliver_status="healed_ledger",
+        )
+        _case(
+            "both_delivered",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "delivered",
+                    "timestamp": ts_rep,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+            ],
+            server={"lc": "delivered", "last_report_at": ts_seen},
+            expected_cmd=None,
+            expected_deliver_status="already_delivered",
+        )
+        _case(
+            "unseen_fresh",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_recent,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={"lc": "prepared", "last_report_at": None},
+            expected_cmd="status",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "unseen_replaced",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                },
+                {
+                    "event": "replaced",
+                    "timestamp": ts_rep,
+                    "token_id": tid_b,
+                    "token_prefix": "sft_BBBB",
+                    "token_status": "minted",
+                },
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen},
+            expected_cmd="status",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "seen_not_recording",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen, "rec": (0, 1)},
+            expected_cmd="status",
+            expected_deliver_status="stayed_behind",
+        )
+        _case(
+            "ready_to_deliver",
+            events=[
+                {
+                    "event": "written",
+                    "timestamp": ts_old,
+                    "token_id": tid_a,
+                    "token_prefix": "sft_AAAA",
+                    "token_status": "minted",
+                }
+            ],
+            server={"lc": "prepared", "last_report_at": ts_seen, "rec": (1, 1)},
+            expected_cmd=None,
+            expected_deliver_status="delivered",
+        )
