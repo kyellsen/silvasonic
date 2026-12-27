@@ -112,6 +112,7 @@ def _make_synthetic_stage2_bundle(
     commit: str = "1111111122222222333333334444444455555555",
     min_schema_version: int = 7,
     include_release_id_in_binary: bool = True,
+    include_release_id_in_helper_binary: bool = True,
     operator_scripts: tuple[str, ...] = ("install.py", "migrate_station.py", "recorder_check.py"),
 ) -> Path:
     """Create a minimal but structurally valid Stage 2 .tar.zst bundle for unit tests."""
@@ -121,9 +122,15 @@ def _make_synthetic_stage2_bundle(
         if include_release_id_in_binary
         else b"\x7fELF\x02\x01\x01\x00NO_VERSION_HERE\x00"
     )
+    helper_payload = (
+        f"\x7fELF\x02\x01\x01\x00FAKE_HELPER_PREFIX_{release_id}_SUFFIX\x00".encode()
+        if include_release_id_in_helper_binary
+        else b"\x7fELF\x02\x01\x01\x00NO_HELPER_VERSION_HERE\x00"
+    )
     site_mig_prefix = "venv/lib/python3.14/site-packages/silvasonic/core/database/migrations"
     files: dict[str, tuple[bytes, bool, str]] = {
         "bin/silvasonic-recorder": (binary_payload, True, "binary"),
+        "bin/silvasonic-network-helper": (helper_payload, True, "binary"),
         "release.env": (f"SILVASONIC_RELEASE_VERSION={release_id}\n".encode(), False, "config"),
         "python/bin/python3.14": (b"#!/bin/sh\nexit 0\n", True, "python_env"),
         "venv/bin/python": (b"#!/bin/sh\nexit 0\n", True, "python_env"),
@@ -888,6 +895,8 @@ class TestBundleRepacking:
         )
         assert b"0.9.5+aaaaaaaa" in members["bin/silvasonic-recorder"]
         assert b"0.9.5+11111111" not in members["bin/silvasonic-recorder"]
+        assert b"0.9.5+aaaaaaaa" in members["bin/silvasonic-network-helper"]
+        assert b"0.9.5+11111111" not in members["bin/silvasonic-network-helper"]
 
         # Every manifest artifact hash and size matches the actual tar member bytes.
         by_path = {a["path"]: a for a in manifest["artifacts"]}
@@ -903,16 +912,27 @@ class TestBundleRepacking:
         with pytest.raises(BoxError, match="silvasonic-recorder"):
             repack_bundle(src, tmp_path / "out", new_commit="b" * 40)
 
+    def test_repack_bundle_refuses_network_helper_binary_without_embedded_release_id(
+        self, tmp_path: Path
+    ) -> None:
+        """R7: retagging refuses bin/silvasonic-network-helper without an embedded release id."""
+        src = _make_synthetic_stage2_bundle(
+            tmp_path / "src", include_release_id_in_helper_binary=False
+        )
+        with pytest.raises(BoxError, match="silvasonic-network-helper"):
+            repack_bundle(src, tmp_path / "out", new_commit="b" * 40)
+
     def test_retag_refuses_a_release_id_compiled_into_instructions(self) -> None:
         """A compiler may load a short string as two overlapping 8-byte constants."""
         data = b"rodata 0.9.5+11111111 text \x48\xb90.9.5+11\x48\xb811111111"
-        with pytest.raises(BoxError, match="compiled into"):
-            _retag_member_bytes(
-                "bin/silvasonic-recorder",
-                data,
-                old_release_id="0.9.5+11111111",
-                new_release_id="0.9.5+aaaaaaaa",
-            )
+        for binary_member in ("bin/silvasonic-recorder", "bin/silvasonic-network-helper"):
+            with pytest.raises(BoxError, match="compiled into"):
+                _retag_member_bytes(
+                    binary_member,
+                    data,
+                    old_release_id="0.9.5+11111111",
+                    new_release_id="0.9.5+aaaaaaaa",
+                )
 
     def test_standin_models_cache_and_repack(self, tmp_path: Path) -> None:
         src = _make_synthetic_stage2_bundle(tmp_path / "src")
