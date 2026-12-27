@@ -24,16 +24,16 @@ const RETURN_LIMIT_S: f64 = 30.0;
 const RETURN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RETURN_ATTEMPTS: u32 = 3;
 
-/// Panic guard for background trial watchers: if a watcher unwinds due to a panic
-/// (NOT normal shutdown abort), marks the trial rolled back so writes are never wedged.
-struct TrialRunningGuard {
+/// Last-resort guard inside the panic-recovery task: ensures a double-panic cannot
+/// leave `last_trial` stuck in `running`.
+struct ForceReleaseGuard {
     last_trial: Arc<StdMutex<Option<WifiTrial>>>,
     state_store: TrialStateStore,
     trial: WifiTrial,
     completed: bool,
 }
 
-impl Drop for TrialRunningGuard {
+impl Drop for ForceReleaseGuard {
     fn drop(&mut self) {
         if !self.completed && std::thread::panicking() {
             let mut finished = self.trial.clone();
@@ -43,6 +43,55 @@ impl Drop for TrialRunningGuard {
             self.state_store.save(&finished);
             let mut guard = self.last_trial.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(finished);
+        }
+    }
+}
+
+/// Panic guard for trial startup and background watchers: if a connection task or watcher
+/// unwinds due to a panic (NOT normal shutdown abort), spawns asynchronous checkpoint rollback
+/// and cleanup before opening writes, falling back to immediate release if no runtime exists.
+struct TrialRunningGuard<B: NetworkManagerBackend + 'static> {
+    service: Arc<NetworkHelperService<B>>,
+    trial: WifiTrial,
+    checkpoint_id: Option<String>,
+    previous: Option<String>,
+    completed: bool,
+}
+
+impl<B: NetworkManagerBackend + 'static> Drop for TrialRunningGuard<B> {
+    fn drop(&mut self) {
+        if self.completed || !std::thread::panicking() {
+            return;
+        }
+        let service = Arc::clone(&self.service);
+        let trial = self.trial.clone();
+        let checkpoint_id = self.checkpoint_id.take();
+        let previous = self.previous.take();
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut fallback = ForceReleaseGuard {
+                    last_trial: Arc::clone(&service.last_trial),
+                    state_store: service.state_store.clone(),
+                    trial: trial.clone(),
+                    completed: false,
+                };
+                if let Some(cp_id) = checkpoint_id {
+                    let _ = service.backend.rollback_checkpoint(cp_id).await;
+                } else if let Ok(cps) = service.backend.list_active_checkpoints().await {
+                    for cp_id in cps {
+                        let _ = service.backend.rollback_checkpoint(cp_id).await;
+                    }
+                }
+                service.maybe_cleanup_orphan_after_rollback(&trial).await;
+                if let Some(prev_id) = previous.as_deref() {
+                    service.return_to(prev_id, false).await;
+                }
+                service.mark_trial_rolled_back(&trial);
+                fallback.completed = true;
+            });
+        } else {
+            service.mark_trial_rolled_back(&trial);
         }
     }
 }
@@ -295,6 +344,16 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
             started_at: OffsetDateTime::now_utc(),
             finished_at: None,
         };
+        // Arm the panic guard BEFORE setting `running` so any panic between persisting the
+        // trial state and spawning `monitor_trial` rolls back the checkpoint and releases writes.
+        let mut panic_guard = TrialRunningGuard {
+            service: Arc::clone(self),
+            trial: trial.clone(),
+            checkpoint_id: Some(checkpoint_id.clone()),
+            previous: None,
+            completed: false,
+        };
+
         // Order safety: persist last_trial.json (outcome="running") BEFORE calling
         // ActivateConnection; if the helper is SIGKILLed while ActivateConnection is in flight,
         // the restarted helper must already know a trial and checkpoint are live so it holds the
@@ -307,9 +366,11 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
             Err(err) => {
                 let _ = self.backend.rollback_checkpoint(checkpoint_id).await;
                 self.restore_previous_trial(prev_trial);
+                panic_guard.completed = true;
                 return Err(err);
             }
         };
+        panic_guard.previous = previous.clone();
 
         if let Err(err) = self.backend.activate_wifi_profile(network_id).await {
             let _ = self.backend.rollback_checkpoint(checkpoint_id).await;
@@ -317,6 +378,7 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
                 self.return_to(&prev_id, false).await;
             }
             self.restore_previous_trial(prev_trial);
+            panic_guard.completed = true;
             return Err(err);
         }
 
@@ -324,7 +386,7 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
         let trial_for_task = trial.clone();
         let handle = tokio::spawn(async move {
             service
-                .monitor_trial(trial_for_task, checkpoint_id, previous)
+                .monitor_trial(trial_for_task, checkpoint_id, previous, panic_guard)
                 .await;
         });
         let mut task_guard = self.trial_task.lock().await;
@@ -544,14 +606,8 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
         trial: WifiTrial,
         checkpoint_id: String,
         previous: Option<String>,
+        mut panic_guard: TrialRunningGuard<B>,
     ) {
-        let mut panic_guard = TrialRunningGuard {
-            last_trial: Arc::clone(&self.last_trial),
-            state_store: self.state_store.clone(),
-            trial: trial.clone(),
-            completed: false,
-        };
-
         let (finished, already_saved) = match self
             .backend
             .wait_for_wifi_activation(trial.network_id.clone(), f64::from(self.trial_timeout_s))
@@ -669,11 +725,12 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
         );
     }
 
-    async fn monitor_recovered_trial(&self, trial: WifiTrial) {
+    async fn monitor_recovered_trial(self: &Arc<Self>, trial: WifiTrial) {
         let mut panic_guard = TrialRunningGuard {
-            last_trial: Arc::clone(&self.last_trial),
-            state_store: self.state_store.clone(),
+            service: Arc::clone(self),
             trial: trial.clone(),
+            checkpoint_id: None,
+            previous: trial.replaces_network_id.clone(),
             completed: false,
         };
 
