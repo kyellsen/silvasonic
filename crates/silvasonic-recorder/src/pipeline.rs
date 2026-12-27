@@ -127,6 +127,9 @@ struct ClockRateEstimator {
     rate_stable_ema_ppm: f64,
     rate_stable_ema_init: bool,
     rate_stable_updates: u32,
+    /// Set once the estimate has settled in this run and never cleared: from then on an
+    /// xrun or gap leaves the learned rate and the loop's slow gain alone.
+    rate_settled_once: bool,
 }
 
 impl ClockRateEstimator {
@@ -144,6 +147,7 @@ impl ClockRateEstimator {
             rate_stable_ema_ppm: 0.0,
             rate_stable_ema_init: false,
             rate_stable_updates: 0,
+            rate_settled_once: false,
         }
     }
 
@@ -372,6 +376,7 @@ impl ClockRateEstimator {
                 }
                 self.rate_stable_ema_ppm += 0.1 * (ppm_now - self.rate_stable_ema_ppm);
             }
+            self.rate_settled_once |= self.is_rate_settled();
         } else {
             self.rate_stable_ema_ppm = ppm_now;
             self.rate_stable_ema_init = false;
@@ -391,11 +396,15 @@ impl ClockRateEstimator {
         };
         self.consecutive_pos_outliers = 0;
         self.phase_pull_dir = 0;
-        self.phase_only_remaining = if self.is_settled() {
-            PHASE_ONLY_SETTLE_STEADY
-        } else {
-            0
-        };
+        // The new phase rests on one observation from anywhere in the delivery band. Centre it
+        // before `rate_offset` learns again, or its error is read as a rate.
+        self.phase_only_remaining = PHASE_ONLY_SETTLE_STEADY;
+        if !self.rate_settled_once {
+            // The gain falls with the elapsed time. A rate that has not settled yet keeps its
+            // value but starts that schedule over, or the slow gain holds its error for hours.
+            self.clean_elapsed_s = 0.0;
+            self.clean_updates = 0;
+        }
     }
 
     fn is_settled(&self) -> bool {
@@ -770,7 +779,8 @@ impl SegmentMetaRegistry {
                 self.estimator.advance_nominal(dt_nom);
             }
         } else if gap_reanchor {
-            // D5: after an xrun or audio gap, restart phase from clock and keep rate.
+            // D5: after an xrun or audio gap, restart phase from the clock and keep the rate
+            // (one that has not settled yet goes on learning from where it is).
             self.estimator
                 .reanchor_phase(cap_mono_rel_s, !wall_stepped_backward);
         } else if ntp_just_synced && !has_separate_mono {
