@@ -27,6 +27,7 @@ from silvasonic.network_helper.dbus_backend import (
     NM_DEVICE_STATE_REASON_NO_SECRETS,
     FileCountryStore,
     SystemDBusClient,
+    build_replacement_wifi_profile_settings,
     build_wifi_profile_settings,
     classify_ap_security,
     decode_ssid,
@@ -145,6 +146,74 @@ class TestPureHelpers:
         )
         assert "802-11-wireless-security" not in open_net
         assert profile_has_password(open_net) is False
+
+    def test_build_replacement_wifi_profile_settings_preserves_variants_and_strips_metadata(
+        self,
+    ) -> None:
+        source = {
+            "connection": {
+                "id": _FakeVariant("s", "forest-net"),
+                "uuid": _FakeVariant("s", "old-uuid"),
+                "type": _FakeVariant("s", "802-11-wireless"),
+                "autoconnect": _FakeVariant("b", False),
+                "autoconnect-priority": _FakeVariant("i", 10),
+                "timestamp": _FakeVariant("t", 1_700_000_000),
+                "interface-name": _FakeVariant("s", "wlan0"),
+                "permissions": _FakeVariant("as", ["user:operator:"]),
+            },
+            "802-11-wireless": {
+                "ssid": _FakeVariant("ay", b"forest-net"),
+                "mode": _FakeVariant("s", "infrastructure"),
+                "hidden": _FakeVariant("b", True),
+                "seen-bssids": _FakeVariant("as", ["02:00:00:00:00:01"]),
+            },
+            "802-1x": {
+                "eap": _FakeVariant("as", ["peap"]),
+                "identity": _FakeVariant("s", "station-user"),
+            },
+            "ipv4": {
+                "method": _FakeVariant("s", "manual"),
+                "gateway": _FakeVariant("s", "192.0.2.1"),
+                "dns": _FakeVariant("au", [0x350200C0]),
+            },
+            "user": {"data": _FakeVariant("a{ss}", {"k": "v"})},
+        }
+        replaced = build_replacement_wifi_profile_settings(
+            source,
+            profile_uuid="new-uuid",
+            password=SecretStr("new-secret-123"),
+            hidden=None,
+            priority=None,
+        )
+        marshalled = marshal_nm_settings(replaced, _FakeVariant)
+        assert marshalled["connection"]["uuid"] == _FakeVariant("s", "new-uuid")
+        assert "timestamp" not in marshalled["connection"]
+        assert "seen-bssids" not in marshalled["802-11-wireless"]
+        assert "802-1x" not in marshalled
+        assert marshalled["connection"]["autoconnect"] == _FakeVariant("b", False)
+        assert marshalled["connection"]["interface-name"] == _FakeVariant("s", "wlan0")
+        assert marshalled["ipv4"]["dns"] == _FakeVariant("au", [0x350200C0])
+        assert marshalled["user"]["data"] == _FakeVariant("a{ss}", {"k": "v"})
+        assert marshalled["802-11-wireless-security"] == {
+            "key-mgmt": _FakeVariant("s", "wpa-psk"),
+            "psk": _FakeVariant("s", "new-secret-123"),
+            "psk-flags": _FakeVariant("u", 0),
+        }
+        # Source dict must not be mutated
+        assert "timestamp" in source["connection"]
+        assert "802-1x" in source
+
+        opened = build_replacement_wifi_profile_settings(
+            source,
+            profile_uuid="open-uuid",
+            password=None,
+            hidden=False,
+            priority=5,
+        )
+        assert "802-11-wireless-security" not in opened
+        assert "802-1x" not in opened
+        assert opened["connection"]["autoconnect-priority"] == 5
+        assert opened["802-11-wireless"]["hidden"] is False
 
     def test_unwrap_dbus_value_unwraps_nested_variants(self) -> None:
         nested = _FakeVariant(

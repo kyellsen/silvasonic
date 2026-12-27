@@ -8,11 +8,12 @@ and are never logged or returned.
 from __future__ import annotations
 
 import asyncio
+import copy
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from ipaddress import IPv4Address
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import SecretStr
 from silvasonic.core.schemas import network
@@ -141,6 +142,17 @@ class NetworkManagerBackend(Protocol):
         """Store a new Wi-Fi client profile without activating it."""
         ...
 
+    async def clone_wifi_profile(
+        self,
+        source_network_id: str,
+        *,
+        password: SecretStr | None,
+        hidden: bool | None,
+        priority: int | None,
+    ) -> network.KnownWifiNetwork:
+        """Create a replacement Wi-Fi profile copied from ``source_network_id``."""
+        ...
+
     async def update_wifi_profile(
         self,
         network_id: str,
@@ -214,6 +226,8 @@ class _StoredProfile:
     password: SecretStr | None = None
     hidden: bool = False
     priority: int = 0
+    autoconnect: bool = True
+    extra_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_used: int = 0
 
     @property
@@ -297,6 +311,8 @@ class InMemoryNetworkManagerBackend:
         password: str | None = None,
         hidden: bool = False,
         priority: int = 0,
+        autoconnect: bool = True,
+        extra_settings: dict[str, dict[str, Any]] | None = None,
         active: bool = False,
     ) -> str:
         """Seed a Wi-Fi client profile directly (test helper)."""
@@ -310,6 +326,8 @@ class InMemoryNetworkManagerBackend:
             password=SecretStr(password) if password is not None else None,
             hidden=hidden,
             priority=priority,
+            autoconnect=autoconnect,
+            extra_settings=copy.deepcopy(extra_settings) if extra_settings else {},
             last_used=self._usage_seq,
         )
         if active:
@@ -448,6 +466,38 @@ class InMemoryNetworkManagerBackend:
             password=password,
             hidden=hidden,
             priority=priority,
+            last_used=self._usage_seq,
+        )
+        self.profiles[pid] = profile
+        return profile.to_known(active=False)
+
+    async def clone_wifi_profile(
+        self,
+        source_network_id: str,
+        *,
+        password: SecretStr | None,
+        hidden: bool | None,
+        priority: int | None,
+    ) -> network.KnownWifiNetwork:
+        """Copy an existing Wi-Fi client profile with a new UUID and updated security."""
+        self._require_available()
+        source = self._require_wifi_client(source_network_id)
+        pid = str(uuid.uuid4())
+        self._usage_seq += 1
+        copied_extra = copy.deepcopy(source.extra_settings)
+        copied_extra.get("connection", {}).pop("timestamp", None)
+        copied_extra.get("802-11-wireless", {}).pop("seen-bssids", None)
+        copied_extra.pop("802-1x", None)
+        profile = _StoredProfile(
+            id=pid,
+            connection_type=source.connection_type,
+            mode=source.mode,
+            ssid=source.ssid,
+            password=password,
+            hidden=hidden if hidden is not None else source.hidden,
+            priority=priority if priority is not None else source.priority,
+            autoconnect=source.autoconnect,
+            extra_settings=copied_extra,
             last_used=self._usage_seq,
         )
         self.profiles[pid] = profile

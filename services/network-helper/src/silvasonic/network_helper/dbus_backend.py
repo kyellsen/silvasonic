@@ -314,6 +314,47 @@ def build_wifi_profile_settings(
     return settings
 
 
+def build_replacement_wifi_profile_settings(
+    source_settings: Mapping[str, Mapping[str, Any]],
+    *,
+    profile_uuid: str,
+    password: SecretStr | None,
+    hidden: bool | None,
+    priority: int | None,
+) -> dict[str, dict[str, Any]]:
+    """Build replacement settings copied from ``source_settings`` for a password-change trial.
+
+    Preserves every stored setting (and untouched D-Bus ``Variant`` types), assigns
+    a new UUID, replaces or removes ``802-11-wireless-security``, applies explicit
+    ``priority``/``hidden`` overrides, and removes NetworkManager-managed metadata
+    (``connection.timestamp``, ``802-11-wireless.seen-bssids``) and ``802-1x``.
+    """
+    copied: dict[str, dict[str, Any]] = {
+        section: dict(values) for section, values in source_settings.items()
+    }
+    conn = copied.setdefault("connection", {})
+    conn["uuid"] = profile_uuid
+    conn.pop("timestamp", None)
+    if priority is not None:
+        conn["autoconnect-priority"] = priority
+
+    wireless = copied.setdefault("802-11-wireless", {})
+    wireless.pop("seen-bssids", None)
+    if hidden is not None:
+        wireless["hidden"] = hidden
+
+    copied.pop("802-1x", None)
+    if password is None:
+        copied.pop("802-11-wireless-security", None)
+    else:
+        copied["802-11-wireless-security"] = {
+            "key-mgmt": "wpa-psk",
+            "psk": password.get_secret_value(),
+            "psk-flags": 0,
+        }
+    return copied
+
+
 def map_failure_reason(nm_reason: int) -> str:
     """Map a NetworkManager device state reason code to a ``WifiTrial.reason`` value."""
     if nm_reason in (
@@ -1032,6 +1073,47 @@ class DBusNetworkManagerBackend:
             ssid=ssid,
             hidden=hidden,
             priority=priority,
+            has_password=password is not None,
+            active=False,
+        )
+
+    async def clone_wifi_profile(
+        self,
+        source_network_id: str,
+        *,
+        password: SecretStr | None,
+        hidden: bool | None,
+        priority: int | None,
+    ) -> network.KnownWifiNetwork:
+        """Create a replacement Wi-Fi profile copied from ``source_network_id``."""
+        _, source_settings = await self._find_connection_path(source_network_id)
+        profile_uuid = str(uuid.uuid4())
+        replacement_settings = build_replacement_wifi_profile_settings(
+            source_settings,
+            profile_uuid=profile_uuid,
+            password=password,
+            hidden=hidden,
+            priority=priority,
+        )
+        try:
+            await self._dbus.call_method(
+                NM_BUS_NAME,
+                NM_SETTINGS_PATH,
+                NM_SETTINGS_IFACE,
+                "AddConnection",
+                replacement_settings,
+            )
+        except NetworkManagerUnavailableError:
+            raise
+        except Exception as exc:
+            raise BackendInternalError("Could not store Wi-Fi profile") from exc
+        conn = unwrap_dbus_value(replacement_settings["connection"])
+        wireless = unwrap_dbus_value(replacement_settings["802-11-wireless"])
+        return network.KnownWifiNetwork(
+            id=profile_uuid,
+            ssid=decode_ssid(wireless.get("ssid", b"")),
+            hidden=bool(wireless.get("hidden", False)),
+            priority=max(-999, min(999, int(conn.get("autoconnect-priority", 0)))),
             has_password=password is not None,
             active=False,
         )

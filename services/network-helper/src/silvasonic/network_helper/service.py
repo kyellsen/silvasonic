@@ -372,11 +372,11 @@ class NetworkHelperService:
                     delete_new_connections=True,
                 )
                 try:
-                    replacement = await self.backend.add_wifi_profile(
-                        ssid=existing.ssid,
+                    replacement = await self.backend.clone_wifi_profile(
+                        existing.id,
                         password=args.password,
-                        hidden=args.hidden if args.hidden is not None else existing.hidden,
-                        priority=args.priority if args.priority is not None else existing.priority,
+                        hidden=args.hidden,
+                        priority=args.priority,
                     )
                 except Exception:
                     with contextlib.suppress(Exception):
