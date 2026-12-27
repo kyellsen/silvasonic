@@ -1864,12 +1864,17 @@ def format_deliver_result(result: BatchDeliverResult) -> str:
     return "\n".join(lines)
 
 
-#: Warning shown when ``retire`` gets HTTP 404 while the ledger records a minted token (R6).
-_RETIRE_404_WITH_LEDGER_TOKEN_WARNING: str = (
-    "Warning: the ledger records a minted token for this station, but this server does not "
-    "know it (HTTP 404). Check the fleet administration server address "
-    "(SILVASONIC_FLEET_ADMIN_URL / --fleet-admin-url) if this is not expected."
-)
+def _format_retire_404_token_warning(state: Literal["minted", "may_exist"]) -> str:
+    """Single-source-of-truth warning for ``retire`` 404 when ledger knows a token (R6, L4)."""
+    if state == "may_exist":
+        subject = "the ledger records that a token may exist on the server for this station"
+    else:
+        subject = "the ledger records a minted token for this station"
+    return (
+        f"Warning: {subject}, but this server does not know it (HTTP 404). "
+        "Check the fleet administration server address "
+        "(SILVASONIC_FLEET_ADMIN_URL / --fleet-admin-url) if this is not expected."
+    )
 
 
 @dataclass(frozen=True)
@@ -1889,6 +1894,7 @@ class RetireStationResult:
     last_seen_at: str | None
     server_queried: bool = True
     ledger_recorded_token: bool = False
+    ledger_token_state: Literal["minted", "may_exist"] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to stable JSON keys with UTC RFC 3339 timestamps."""
@@ -1907,6 +1913,7 @@ class RetireStationResult:
             "previous_lifecycle": self.previous_lifecycle,
             "last_seen_at": self.last_seen_at,
             "ledger_recorded_token": self.ledger_recorded_token,
+            "ledger_token_state": self.ledger_token_state,
         }
 
 
@@ -1980,11 +1987,14 @@ def retire_station(
     )
     retired_recorded = False
     try:
-        ledger_has_token = bool(
-            reservation.prior_token_ids
-            or reservation.last_token_status == "minted"
-            or reservation.prior_token_may_exist_on_server
-        )
+        ledger_token_state: Literal["minted", "may_exist"] | None
+        if reservation.prior_token_ids or reservation.last_token_status == "minted":
+            ledger_token_state = "minted"
+        elif reservation.prior_token_may_exist_on_server:
+            ledger_token_state = "may_exist"
+        else:
+            ledger_token_state = None
+        ledger_has_token = ledger_token_state is not None
         # L5: refuse retiring ledger-only when the ledger records a minted or possible server token.
         if resolved_admin_url is None and ledger_has_token:
             raise fleet_client.FleetError(
@@ -2042,6 +2052,7 @@ def retire_station(
                 last_seen_at=last_seen_at,
                 server_queried=server_queried,
                 ledger_recorded_token=ledger_has_token,
+                ledger_token_state=ledger_token_state,
             )
 
         if not server_queried:
@@ -2060,8 +2071,8 @@ def retire_station(
             lifecycle_label=lifecycle_label,
             last_seen_label=last_seen_label,
             warning=(
-                _RETIRE_404_WITH_LEDGER_TOKEN_WARNING
-                if server_queried and not server_existed and ledger_has_token
+                _format_retire_404_token_warning(ledger_token_state)
+                if server_queried and not server_existed and ledger_token_state is not None
                 else None
             ),
         )
@@ -2112,14 +2123,11 @@ def retire_station(
                 f"Notice: no fleet server configured (server was not asked) for station "
                 f"{reservation.name!r} ({reservation.station_id}); recorded in ledger only."
             )
-        elif not server_existed:
-            if ledger_has_token:
-                emit(_RETIRE_404_WITH_LEDGER_TOKEN_WARNING)
-            else:
-                emit(
-                    f"Notice: station {reservation.name!r} ({reservation.station_id}) was not "
-                    "registered on the fleet server; nothing changed at the server."
-                )
+        elif not server_existed and not ledger_has_token:
+            emit(
+                f"Notice: station {reservation.name!r} ({reservation.station_id}) was not "
+                "registered on the fleet server; nothing changed at the server."
+            )
         return RetireStationResult(
             batch_id=spec.batch_id,
             station_id=reservation.station_id,
@@ -2134,6 +2142,7 @@ def retire_station(
             last_seen_at=last_seen_at,
             server_queried=server_queried,
             ledger_recorded_token=ledger_has_token,
+            ledger_token_state=ledger_token_state,
         )
     finally:
         if not retired_recorded:
@@ -2157,12 +2166,12 @@ def format_retire_result(result: RetireStationResult) -> str:
             f"Retired: {result.name} ({result.station_id}) — recorded in ledger only "
             "(no fleet server configured; server was not asked)."
         )
-    elif result.ledger_recorded_token:
+    elif result.ledger_token_state is not None or result.ledger_recorded_token:
         lines.append(
             f"Retired: {result.name} ({result.station_id}) — recorded in ledger "
             "(station was not found on this fleet server)."
         )
-        lines.append(_RETIRE_404_WITH_LEDGER_TOKEN_WARNING)
+        lines.append(_format_retire_404_token_warning(result.ledger_token_state or "minted"))
     else:
         lines.append(
             f"Retired: {result.name} ({result.station_id}) — recorded in ledger "
