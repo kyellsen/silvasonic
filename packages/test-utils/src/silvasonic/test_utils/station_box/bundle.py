@@ -10,7 +10,8 @@ without running a second Cargo/venv/web build: because ``<version>+<sha8>``
 keeps the exact same byte length when replacing the 8-character commit prefix,
 repacking updates ``manifest.json``, ``release.env``, ``venv/pyvenv.cfg``,
 ``venv/bin/*`` script shebangs, and the contiguous embedded release string in
-``bin/silvasonic-recorder`` while recomputing every modified artifact's SHA-256
+``bin/silvasonic-recorder`` and ``bin/silvasonic-network-helper`` while
+recomputing every modified artifact's SHA-256
 and size. The same repacker builds the offline stand-in models bundle, the
 failing-service update bundle (R4c), and the additive schema-upgrade bundle
 (R4e/R4f).
@@ -452,6 +453,14 @@ def create_standin_models_cache(cache_dir: Path) -> tuple[list[dict[str, Any]], 
     return models, cache_dir
 
 
+_RETAGGED_BINARIES: frozenset[str] = frozenset(
+    {
+        "bin/silvasonic-recorder",
+        "bin/silvasonic-network-helper",
+    }
+)
+
+
 def _retag_member_bytes(
     name: str,
     data: bytes,
@@ -471,16 +480,14 @@ def _retag_member_bytes(
             f"{new_release_id!r} ({len(new_b)})"
         )
 
-    if name == "bin/silvasonic-recorder":
+    if name in _RETAGGED_BINARIES:
         if old_b not in data:
-            raise BoxError(
-                f"bin/silvasonic-recorder does not contain embedded release id {old_release_id!r}"
-            )
+            raise BoxError(f"{name} does not contain embedded release id {old_release_id!r}")
         retagged = data.replace(old_b, new_b)
         if old_b[-8:] in retagged:
             raise BoxError(
                 f"release id {old_release_id!r} is compiled into instructions of "
-                "bin/silvasonic-recorder: the retagged binary would report two releases"
+                f"{name}: the retagged binary would report two releases"
             )
         return retagged, True
 
@@ -580,7 +587,7 @@ def repack_bundle(
 
             # Track replacements for manifest updates and streaming output.
             replaced_payloads: dict[str, bytes] = {}
-            retag_candidates = {"bin/silvasonic-recorder", "release.env", "venv/pyvenv.cfg"}
+            retag_candidates = {*_RETAGGED_BINARIES, "release.env", "venv/pyvenv.cfg"}
 
             members_in = [
                 m
