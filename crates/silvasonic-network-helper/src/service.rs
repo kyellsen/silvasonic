@@ -1042,4 +1042,156 @@ mod tests {
             .expect("write after start_trial panic must not fail with trial_running (M2)");
         assert_eq!(added.ssid, "after-start-panic");
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn return_to_waits_after_third_attempt_before_giving_up() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct ThirdAttemptDelayedBackend {
+            activations: Arc<AtomicU32>,
+            third_at: Arc<StdMutex<Option<Instant>>>,
+            active_reads_after_third: Arc<AtomicU32>,
+        }
+
+        impl ThirdAttemptDelayedBackend {
+            fn is_now_active(&self) -> bool {
+                let guard = self.third_at.lock().expect("lock");
+                guard.is_some_and(|t| t.elapsed() >= Duration::from_millis(100))
+            }
+        }
+
+        impl NetworkManagerBackend for ThirdAttemptDelayedBackend {
+            fn get_radio_state(&self) -> BoxFuture<'_, Result<RadioState, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn set_wifi_enabled(&self, _e: bool) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_wifi_country(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn scan_wifi(&self) -> BoxFuture<'_, Result<Vec<VisibleWifiNetwork>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn list_wifi_profiles(
+                &self,
+            ) -> BoxFuture<'_, Result<Vec<KnownWifiNetwork>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn get_wifi_profile(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::not_found()) })
+            }
+            fn add_wifi_profile(
+                &self,
+                _s: String,
+                _p: Option<WifiPassword>,
+                _h: bool,
+                _pr: i32,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn clone_wifi_profile(
+                &self,
+                _s: String,
+                _p: Option<WifiPassword>,
+                _h: Option<bool>,
+                _pr: Option<i32>,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn update_wifi_profile(
+                &self,
+                _id: String,
+                _up: bool,
+                _p: Option<WifiPassword>,
+                _h: Option<bool>,
+                _pr: Option<i32>,
+            ) -> BoxFuture<'_, Result<KnownWifiNetwork, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn remove_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn create_wifi_checkpoint(
+                &self,
+                _t: u32,
+                _d: bool,
+            ) -> BoxFuture<'_, Result<String, DomainError>> {
+                Box::pin(async { Err(DomainError::internal("unused")) })
+            }
+            fn destroy_checkpoint(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn rollback_checkpoint(&self, _c: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_active_checkpoints(&self) -> BoxFuture<'_, Result<Vec<String>, DomainError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn is_wifi_profile_connected(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<bool, DomainError>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn is_wifi_profile_active_or_activating(
+                &self,
+                _id: String,
+            ) -> BoxFuture<'_, Result<bool, DomainError>> {
+                let active = self.is_now_active();
+                Box::pin(async move { Ok(active) })
+            }
+            fn active_wifi_profile(&self) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
+                if self.activations.load(Ordering::SeqCst) >= 3 {
+                    self.active_reads_after_third.fetch_add(1, Ordering::SeqCst);
+                }
+                let active = self.is_now_active();
+                Box::pin(async move { Ok(active.then(|| "old-net".to_string())) })
+            }
+            fn last_used_wifi_profile(
+                &self,
+                _exclude: String,
+            ) -> BoxFuture<'_, Result<Option<String>, DomainError>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn activate_wifi_profile(&self, _id: String) -> BoxFuture<'_, Result<(), DomainError>> {
+                let count = self.activations.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 3 {
+                    *self.third_at.lock().expect("lock") = Some(Instant::now());
+                }
+                Box::pin(async { Ok(()) })
+            }
+            fn wait_for_wifi_activation(
+                &self,
+                _id: String,
+                _t: f64,
+            ) -> BoxFuture<'_, Result<TrialResult, DomainError>> {
+                Box::pin(async {
+                    Ok(TrialResult {
+                        connected: false,
+                        reason: Some("timeout"),
+                    })
+                })
+            }
+        }
+
+        let activations = Arc::new(AtomicU32::new(0));
+        let active_reads_after_third = Arc::new(AtomicU32::new(0));
+        let backend = Arc::new(ThirdAttemptDelayedBackend {
+            activations: Arc::clone(&activations),
+            third_at: Arc::new(StdMutex::new(None)),
+            active_reads_after_third: Arc::clone(&active_reads_after_third),
+        });
+        let svc = NetworkHelperService::new(backend, None, 5);
+        svc.return_to("old-net", false).await;
+
+        assert_eq!(activations.load(Ordering::SeqCst), 3);
+        assert!(
+            active_reads_after_third.load(Ordering::SeqCst) >= 1,
+            "return_to must wait the poll interval after the 3rd attempt and observe old-net active (L1)"
+        );
+    }
 }
