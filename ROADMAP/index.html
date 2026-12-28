@@ -3949,6 +3949,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../development/milestones/milestone_0_9_7/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.7
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../development/milestones/milestone_0_10_0/" class="md-nav__link">
         
   
@@ -5034,7 +5062,7 @@
 
 <h1 id="silvasonic-roadmap">Silvasonic — Roadmap<a class="headerlink" href="#silvasonic-roadmap" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> v0.9.6 — Slot Groundwork ✅ · in progress: v0.10.0 — Station API</p>
+<p><strong>Status:</strong> v0.9.7 — Stations from Blank Media ✅ · in progress: v0.10.0 — Station API</p>
 </blockquote>
 <hr />
 <h2 id="milestone-roadmap">Milestone Roadmap<a class="headerlink" href="#milestone-roadmap" title="Permanent link">&para;</a></h2>
@@ -5145,6 +5173,11 @@
 <tr>
 <td><strong>v0.9.6</strong></td>
 <td>Slot Groundwork — what a station needs before it can run on A/B slots: migration journal and database recovery at boot, the installer's records outside <code>/opt</code>, the station's user, directories and mounts declared to systemd (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0056-station-state-layout-for-ab-updates.md">ADR-0056</a>); the slot image, the switcher and the conversion up to the partition table (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044 §5</a>), not yet run on a station; the container mode of the Controller and the database viewer removed, no schema change</td>
+<td>✅ Done</td>
+</tr>
+<tr>
+<td><strong>v0.9.7</strong></td>
+<td>Stations from Blank Media — a blank card or SSD written into a finished A/B station, registered, delivered and retired with one tool (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0057-provisioning-new-stations.md">ADR-0057</a>); the conversion of a running station to slots (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md">ADR-0044 §5</a>); central applications under <code>central/</code> (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md">ADR-0058</a>); the network helper in Rust (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0059-station-services-to-rust.md">ADR-0059</a>); start times that follow the microphone's real rate; fleet schema version 5, no change of the station's schema</td>
 <td>✅ Current</td>
 </tr>
 <tr>
@@ -5538,6 +5571,7 @@
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_4.md">Milestone v0.9.4</a></strong> — Native Recorder (interim release: Rust Recorder as a native unit, native release path, sign-in routes, app and Fleet Console follow-ups, environmental data model)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_5.md">Milestone v0.9.5</a></strong> — Clock Correction (patch release: start times before clock synchronisation, the fleet agent's detection days)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_6.md">Milestone v0.9.6</a></strong> — Slot Groundwork (what a station needs before A/B slots, container mode removed)</li>
+<li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_9_7.md">Milestone v0.9.7</a></strong> — Stations from Blank Media (writing, registering and delivering stations, exact start times)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_10_0.md">Milestone v0.10.0</a></strong> — Station API (contract, authentication, three extensible roles)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_0_11_0.md">Milestone v0.11.0</a></strong> — Web-Interface (Svelte single-page app)</li>
 <li><strong><a href="https://github.com/kyellsen/silvasonic/blob/main/docs/development/milestones/milestone_fleet_stage_1.md">Milestone Fleet Stage 1</a></strong> — Status reports, fleet server on a small VM (<code>fleet.silvasonic.de</code>), Console over tailnet (ADR-0047)</li>
