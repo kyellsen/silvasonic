@@ -5195,7 +5195,7 @@
 </blockquote>
 <hr />
 <h2 id="overview">Overview<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
-<p>v1.0.0 is the functional MVP: a station on the reference hardware (<a href="../../../adr/0049-reference-hardware-media-and-platforms/">ADR-0049</a>) that records, analyses birds and bats and shows its data without a cloud, runs unattended for months as native systemd units, is operated through its interface on site or optionally remotely through Tailscale, and updates itself safely via signed RAUC A/B images (<a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>). Every feature it needs lands in v0.9.0 to v0.15.0 (executed in the order v0.10/v0.11 → v0.13 → v0.14 → v0.12 → v0.15); this milestone adds no feature. It proves the station on real hardware and documents it.</p>
+<p>v1.0.0 is the functional MVP: a station on the reference hardware (<a href="../../../adr/0049-reference-hardware-media-and-platforms/">ADR-0049</a>) that records, analyses birds and bats and shows its data without a cloud, runs unattended for months as native systemd units, is operated through its interface on site or optionally remotely through Tailscale, and updates itself safely via signed RAUC A/B images (<a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>). Every feature it needs lands in v0.9.0 to v0.17.0; this milestone adds no feature. It proves the station on real hardware and documents it.</p>
 <h3 id="prerequisites-must-be-completed-first">Prerequisites (must be completed first)<a class="headerlink" href="#prerequisites-must-be-completed-first" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -5231,7 +5231,11 @@
 </tr>
 <tr>
 <td><strong>v0.15.0</strong></td>
-<td>Bats &amp; BirdNET+ V3.0 (permissive default models, ADR-0046)</td>
+<td>Bats; BirdNET+ V3.0 as the only bird model (ADR-0046 §6)</td>
+</tr>
+<tr>
+<td><strong>v0.16.0</strong></td>
+<td>Every group of animals and sounds BirdNET+ V3.0 recognises, in the backend and the interface; the rule for several models on one recording (Phases 1, 4 and 8; owner, 2026-12-28)</td>
 </tr>
 </tbody>
 </table>
@@ -5258,7 +5262,7 @@
 <li>[ ] Scan shipped images and packages for known vulnerabilities (Trivy or Grype) in CI</li>
 <li>[ ] Review the Recorder's device access (ADR-0007) against fewer rights; no change that risks recording. The Controller is no longer privileged after v0.13.0</li>
 <li>[x] Decide on the BirdNET model licence (CC BY-NC-SA 4.0) for stations that are sold: licence, alternative model, or user-installed model. Decided on 2026-12-02 in ADR-0046: BirdNET+ V3.0 (Apache-2.0) and BSG-BAT (CC BY 4.0) by default, non-commercial models only as an operator's download</li>
-<li>[ ] Silvasonic's own licence reconciled across <code>LICENCE</code>, <code>README.md</code> (currently cites Apache-2.0) and ADR-0046 (permissive by default) before shipping devices to external or commercial users. Check every incorporated component <code>LICENCE</code> lists: on 2026-12-02 no code from BirdNET-Pi was found in the repository, and BirdNET V2.4 leaves the default image once V3.0 is measured (v0.15.0)</li>
+<li>[ ] Silvasonic's own licence reconciled across <code>LICENCE</code>, <code>README.md</code> (currently cites Apache-2.0) and ADR-0046 (permissive by default) before shipping devices to external or commercial users. Check every incorporated component <code>LICENCE</code> lists: on 2026-12-02 no code from BirdNET-Pi was found in the repository, and BirdNET V2.4 leaves Silvasonic altogether (v0.15.0, ADR-0046 §6)</li>
 <li>[ ] Image licences of the species enrichment (Wikipedia, CC BY-SA): attribution shown wherever an image is shown</li>
 <li>[ ] Licences of the shipped binaries, FFmpeg builds included</li>
 </ul>
@@ -5301,7 +5305,7 @@
 <td>v1.2.0</td>
 </tr>
 <tr>
-<td>BatDetect inference</td>
+<td>Further special models beside BirdNET (ADR-0046 §6)</td>
 <td>v1.3.0</td>
 </tr>
 <tr>

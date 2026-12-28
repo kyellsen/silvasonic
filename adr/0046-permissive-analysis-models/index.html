@@ -3063,6 +3063,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#6-amendment-2026-12-28-v24-goes-several-models-may-read-one-recording" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Amendment 2026-12-28: V2.4 goes, several models may read one recording
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -4974,6 +4985,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#6-amendment-2026-12-28-v24-goes-several-models-may-read-one-recording" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Amendment 2026-12-28: V2.4 goes, several models may read one recording
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -4996,7 +5018,7 @@
 
 <h1 id="adr-0046-analysis-models-permissive-by-default-birdnet-v30-for-birds-and-bsg-bat-for-bats">ADR-0046: Analysis Models — Permissive by Default, BirdNET+ V3.0 for Birds and BSG-BAT for Bats<a class="headerlink" href="#adr-0046-analysis-models-permissive-by-default-birdnet-v30-for-birds-and-bsg-bat-for-bats" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-02 (accepted by Kyell on 2026-12-02) • <strong>Amends:</strong> <a href="../0027-birdnet-inference-engine/">ADR-0027</a> (model and library)</p>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-02 (accepted by Kyell on 2026-12-02; amended 2026-12-07 and 2026-12-28, §5 and §6) • <strong>Amends:</strong> <a href="../0027-birdnet-inference-engine/">ADR-0027</a> (model and library)</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>The station's only analysis model is BirdNET V2.4, run through LiteRT (<a href="../0027-birdnet-inference-engine/">ADR-0027</a>). Its licence, CC BY-NC-SA 4.0, is one reason Silvasonic itself is non-commercial (<code>LICENCE</code>), and milestone v1.0.0 carries the open question of how a sold station could ship a model at all. Bats were planned for v1.3.0, after the MVP, with BatDetect2 on PyTorch (<a href="../../services/batdetect/">BatDetect service spec</a>), whose licence is CC BY-NC 4.0.</p>
@@ -5121,6 +5143,18 @@
 <li>Species rows are matched by the scientific name's slug across models, so V2.4's rows gain V3.0's languages.  Where V3.0 names a species differently (Habicht, Dohle, Zaunkönig and four more of the species heard in Germany), the species gets a second row and its time series breaks at the change; a synonym table is a later decision.</li>
 </ul>
 <p><strong>Measured on x86_64, 2026-12-07</strong> (one process as the worker loads a model and its range model, 30 windows, one thread): peak 276 MiB for V2.4, 431 for BNL, 647 for 12K FP32 and 663 for 12K FP16, which ONNX Runtime widens to FP32 on the CPU and runs slower (about 95 against 82 ms a window).  On x86_64, FP16 saves no memory; the Pi measurement decides whether ARM's FP16 kernels change that.</p>
+<h2 id="6-amendment-2026-12-28-v24-goes-several-models-may-read-one-recording">6. Amendment 2026-12-28: V2.4 goes, several models may read one recording<a class="headerlink" href="#6-amendment-2026-12-28-v24-goes-several-models-may-read-one-recording" title="Permanent link">&para;</a></h2>
+<p>Kyell, 2026-12-28 (translated): BirdNET 2.4 goes out; where the full V3.0 is too large for the memory, a smaller version of it runs, and the code is tidied up with that; every group of animals and sounds V3.0 recognises is properly in place in the backend and the interface before v1.0.0; in future one file can be analysed by several models, for example by BirdNET 3.0 and beside it by a special model for one group such as bats or birds.</p>
+<p><strong>Why nothing speaks for V2.4 any more.</strong> On the one benchmark both have a figure for, V3.0 has twice V2.4's precision (§5). V2.4 knows 6,522 classes against 11,725 and is the only part of the release under a non-commercial licence. What it has over V3.0 is its size: 180 MiB at peak on the Pi against 479 MiB estimated for the smallest V3.0 build. The first station has run the full V3.0 beside its Recorder since 2026-12-17: in the 24 hours read on 2026-12-28 no recording waited for its analysis, the worker had not restarted, and its unit's memory had peaked at 1.075 GB, close to its limit of 1088 MiB.</p>
+<p><strong>Decision.</strong></p>
+<ul>
+<li><strong>V2.4 leaves Silvasonic</strong>, not only the default installation: its weights, label files, names, taxonomy table, notices, its place in the fallback chain and the <code>model</code> setting. It is no option an operator fetches either; this replaces §2's sentence on that.</li>
+<li><strong>The default is <code>auto</code>:</strong> the best V3.0 build the station's memory holds. The full 12K model comes first, BNL is the smallest. Where BNL does not fit or does not load, the worker holds and says so (<code>hold_unhealthy</code>); recording is not affected. The FP16 build stays only if the measurement on the Pi shows that it needs less memory than FP32, which it does not on x86_64.</li>
+<li><strong>A station that has <code>birdnet-2.4</code> stored</strong> gets <code>auto</code> by a migration. Detections made with V2.4 stay as they are, with their model on record.</li>
+<li><strong>Several models may analyse one recording.</strong> The base exists: each analyzer has its own state per recording (<a href="../0018-worker-pull-orchestration/">ADR-0018</a>) and every detection names its model (§2). A model's detections are never merged with another's or overwritten by them.</li>
+<li><strong>What is missing is the rule for one species heard by two models.</strong> Today the station's statistics add up the detections of two analyzers and refuse a time range that holds two models of one analyzer. V3.0 names some thirty species of bats, so the case arises as soon as the bat worker runs beside it. The rule is designed and built in <a href="../../development/milestones/milestone_0_16_0/">milestone v0.16.0</a> before v1.0.0; further special models follow after it.</li>
+</ul>
+<p><strong>Not measured:</strong> the smaller builds on the Pi. No precision is published for BNL (§5), so a station that falls back to it is expected to be worse than one with the full model, by an unknown amount.</p>
 
 
 

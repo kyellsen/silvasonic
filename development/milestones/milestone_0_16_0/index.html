@@ -4166,15 +4166,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#phase-4-birdnet-v30-as-the-default" class="md-nav__link">
+  <a href="#phase-4-birdnet-v30-as-the-only-bird-model" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Phase 4: BirdNET+ V3.0 as the Default
+        Phase 4: BirdNET+ V3.0 as the Only Bird Model
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Phase 4: BirdNET+ V3.0 as the Default">
+    <nav class="md-nav" aria-label="Phase 4: BirdNET+ V3.0 as the Only Bird Model">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -4263,6 +4263,34 @@
         
           <li class="md-nav__item">
   <a href="#tasks_6" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#phase-8-several-models-on-one-recording" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 8: Several Models on One Recording
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 8: Several Models on One Recording">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_7" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -5189,15 +5217,15 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#phase-4-birdnet-v30-as-the-default" class="md-nav__link">
+  <a href="#phase-4-birdnet-v30-as-the-only-bird-model" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Phase 4: BirdNET+ V3.0 as the Default
+        Phase 4: BirdNET+ V3.0 as the Only Bird Model
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Phase 4: BirdNET+ V3.0 as the Default">
+    <nav class="md-nav" aria-label="Phase 4: BirdNET+ V3.0 as the Only Bird Model">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -5301,6 +5329,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#phase-8-several-models-on-one-recording" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 8: Several Models on One Recording
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 8: Several Models on One Recording">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_7" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#open-kyell-decides" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5345,23 +5401,26 @@
 <h1 id="milestone-v0160-animal-groups-and-sound-classes">Milestone v0.16.0 — Animal Groups and Sound Classes<a class="headerlink" href="#milestone-v0160-animal-groups-and-sound-classes" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.16.0 — Every class a model reports is shown as what it is: an animal of its group, a sound that is no species, or a human voice</p>
-<p><strong>Status:</strong> 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Of Phase 1 the Station API's part is built, the interface's part is ordered. Where Phases 6 and 7 stand to v1.0.0 is open, see <a href="#open-kyell-decides">Open: Kyell decides</a>)</p>
+<p><strong>Status:</strong> 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is built except for the fleet's Console. Since 2026-12-28 Phases 1, 4 and 8 are a condition of v1.0.0 (owner). Where Phases 6 and 7 stand to v1.0.0 is open, see <a href="#open-kyell-decides">Open: Kyell decides</a>)</p>
 <p><strong>References:</strong> <a href="../../../adr/0045-rust-signal-kernels/">ADR-0045</a>, <a href="../../../adr/0046-permissive-analysis-models/">ADR-0046</a>, <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> (<em>Proposed</em>), <a href="../milestone_0_15_0/">Milestone v0.15.0</a>, <a href="../../research/prior_art_2026_11/">Prior-art survey</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <a href="../../../user_stories/dashboard/">Dashboard</a> (sound classes are kept apart from the species)</p>
 </blockquote>
 <hr />
 <h2 id="overview">Overview<a class="headerlink" href="#overview" title="Permanent link">&para;</a></h2>
-<p><strong>AS-IS (2026-12-10):</strong></p>
+<p><strong>AS-IS (2026-12-10; the points on the interface, V3.0 and several models on 2026-12-28):</strong></p>
 <ul>
 <li><strong>The data model and the Station API carry every group.</strong> A Species has one of eleven categories and is a species or a sound class (<code>silvasonic.core.schemas.species</code>); <code>category</code> filters detections, species and statistics.</li>
-<li><strong>The interface knows three groups:</strong> all, birds and bats. At "all" the list of detections holds sound classes and human voices between the animals, and every class that is neither bird nor bat gets the same sign.</li>
+<li><strong>The interface offers every group the station has heard,</strong> each with its own sign, and keeps sound classes and human voices apart from the animals (since v0.9.3). The fleet's Console does not show the groups.</li>
 <li><strong>BirdNET+ V3.0 reports more than birds:</strong> insects, amphibians and mammals, sound classes such as engines, sirens and gunshots, and human voices. A search on 2026-12-10 found a published accuracy for its birds only.</li>
 <li><strong>A second model hears insects above BirdNET's range.</strong> BirdNET hears up to 16 kHz. <a href="https://huggingface.co/HearTheSpecies/InsectNet">EuroInsectNet</a> covers 80 European grasshoppers, crickets and cicadas from audio at 96 kHz, so up to 48 kHz; its card reports a macro F1 of 0.67 on the authors' test set (read on 2026-12-10). Its licence is CC BY-NC-SA 4.0 and it comes as PyTorch weights only. Nothing of it has run here.</li>
-<li><strong>V3.0 is not the default model.</strong> Its measurement on the Raspberry Pi is a task of <a href="../milestone_0_15_0/">v0.15.0</a>.</li>
+<li><strong>What V3.0 can name</strong> (its 12K label list): 9,788 birds, 802 insects, 649 amphibians, 419 mammals (some thirty of them bats), 35 fish, 15 reptiles, one arachnid, and 16 sound classes. German names are missing for 667 of the insects and 403 of the amphibians.</li>
+<li><strong>V3.0 is not the default model yet,</strong> though the first station has run it since 2026-12-17. V2.4 is removed as a task of <a href="../milestone_0_15_0/">v0.15.0</a>.</li>
+<li><strong>V3.0's bats are filed as mammals:</strong> its label list knows only the class Mammalia, and nothing sets the order Chiroptera apart.</li>
+<li><strong>Two models on one recording are not thought through in the figures:</strong> the statistics add up two analyzers and refuse a time range with two models of one analyzer (<code>refuse_mixed_models</code> in <code>services/api/src/silvasonic/api/routes/stats.py</code>). A range that reaches back before the change from V2.4 to V3.0 is therefore refused.</li>
 <li><strong>No rule says what a station does with audio in which a person speaks.</strong></li>
 <li><strong>A recording does not say with which gain its samples were written,</strong> and a microphone has no calibration on record. A sound level computed later from the archive needs both.</li>
 </ul>
-<p><strong>TO-BE:</strong> the seven phases below. They depend on little of each other:</p>
+<p><strong>TO-BE:</strong> the eight phases below. They depend on little of each other:</p>
 <table>
 <thead>
 <tr>
@@ -5384,12 +5443,12 @@
 <tr>
 <td>3 Audio that holds speech</td>
 <td>a decision</td>
-<td>the design now; decided before V3.0 is the default on a station outdoors</td>
+<td>the design now; decided before a station runs outdoors for good</td>
 </tr>
 <tr>
-<td>4 V3.0 as the default</td>
-<td>v0.15.0's measurement on native units</td>
-<td>with v0.15.0</td>
+<td>4 V3.0 as the only bird model</td>
+<td>the removal of V2.4 (v0.15.0)</td>
+<td>next after v0.9.7</td>
 </tr>
 <tr>
 <td>5 Noise</td>
@@ -5406,6 +5465,11 @@
 <td>a yes to fetching the weights; for its validation, recordings of summer 2027</td>
 <td>the trial at the desk, at any time</td>
 </tr>
+<tr>
+<td>8 Several models on one recording</td>
+<td>a design, then nothing</td>
+<td>the design now; built before the bat worker is switched on beside V3.0</td>
+</tr>
 </tbody>
 </table>
 <hr />
@@ -5414,11 +5478,11 @@
 <h3 id="tasks">Tasks<a class="headerlink" href="#tasks" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[x] The Station API gives the figures of each species category in a time window (species and detections), and says whether an accuracy is published for that group (<code>GET /stats/categories</code>; the export of detections names category and validation in every row)</li>
-<li>[ ] Discover builds its group switch from those figures; a group the station has not heard is not offered</li>
-<li>[ ] Sound classes and human voices have a place of their own and never stand between the animals in a list, a count or an export</li>
-<li>[ ] A sign of its own for each group</li>
-<li>[ ] A class without a common name in the language of the interface shows its scientific name</li>
-<li>[ ] The figures of a group without a published accuracy carry the mark "unvalidated" wherever they are shown, the export included</li>
+<li>[x] Discover builds its group switch from those figures; a group the station has not heard is not offered (<code>3608371a</code>, <code>web/src/lib/discover/filters.test.ts</code>, <code>web/e2e/discover.spec.ts</code>)</li>
+<li>[x] Sound classes and human voices have a place of their own and never stand between the animals in a list, a count or an export (<code>filters.test.ts</code>, <code>export.test.ts</code>, <code>web/e2e/discover-tabs.spec.ts</code>)</li>
+<li>[x] A sign of its own for each group (<code>b7b4500c</code>, <code>web/src/lib/species/category-icon.ts</code>: a new category without a sign fails type-checking)</li>
+<li>[x] A class without a common name in the language of the interface shows its scientific name (<code>web/src/lib/species/name.test.ts</code>)</li>
+<li>[x] The figures of a group without a published accuracy carry the mark "unvalidated" in Discover, on the species page and in the statistics, and in every row of the export (<code>UnvalidatedNotice.svelte</code>, <code>services/api/src/silvasonic/api/export.py</code>)</li>
 <li>[ ] The fleet's Console shows the same groups</li>
 </ul>
 <hr />
@@ -5441,13 +5505,15 @@
 <li>[ ] Built as the ADR decides, with a test on recorded speech</li>
 </ul>
 <hr />
-<h2 id="phase-4-birdnet-v30-as-the-default">Phase 4: BirdNET+ V3.0 as the Default<a class="headerlink" href="#phase-4-birdnet-v30-as-the-default" title="Permanent link">&para;</a></h2>
-<p><strong>Goal:</strong> A station reports the groups of Phase 1 by itself.</p>
-<p>The measurement and the change of the default are tasks of <a href="../milestone_0_15_0/">v0.15.0</a> and are not repeated here.</p>
+<h2 id="phase-4-birdnet-v30-as-the-only-bird-model">Phase 4: BirdNET+ V3.0 as the Only Bird Model<a class="headerlink" href="#phase-4-birdnet-v30-as-the-only-bird-model" title="Permanent link">&para;</a></h2>
+<p><strong>Goal:</strong> Every class V3.0 can report arrives in the group it belongs to, in the backend and in the interface.</p>
+<p>The removal of V2.4 and the measurement of the builds are tasks of <a href="../milestone_0_15_0/">v0.15.0</a> and are not repeated here.</p>
 <h3 id="tasks_3">Tasks<a class="headerlink" href="#tasks_3" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[ ] On a station that runs V3.0, its animal groups, sound classes and human voices arrive in the places Phase 1 built</li>
-<li>[ ] A stored class's record type agrees with its category before V3.0 is the default: today V3.0 stores <em>Homo sapiens</em> as a species under the category <code>human</code>, and an animal of a taxon group without a category as a species under <code>other</code>, while both categories count as sound classes. Classes of <code>human</code> are stored as sound classes, and such an animal gets a category that counts as a species group</li>
+<li>[ ] A test walks through all classes of every V3.0 build a station may run: each has a category, a record type that agrees with it, a name to show and a place in the interface; a class or a taxon group a later build adds fails the test instead of ending up under <code>other</code></li>
+<li>[ ] Bats are bats: the species of the order Chiroptera get the category <code>bat</code>, from a list by order, not <code>mammal</code>; rows a station already has are corrected by a migration</li>
+<li>[ ] A stored class's record type agrees with its category: today V3.0 stores <em>Homo sapiens</em> as a species under the category <code>human</code>, and an animal of a taxon group without a category as a species under <code>other</code>, while both categories count as sound classes. Classes of <code>human</code> are stored as sound classes, and such an animal gets a category that counts as a species group</li>
 </ul>
 <hr />
 <h2 id="phase-5-noise">Phase 5: Noise<a class="headerlink" href="#phase-5-noise" title="Permanent link">&para;</a></h2>
@@ -5478,6 +5544,19 @@
 <li>[ ] A decision from the trial: a worker as the operator's option, or nothing</li>
 <li>[ ] If a worker: built on the pattern of the bat worker, its detections in the groups of Phase 1 and marked "unvalidated" until Phase 6 has checked them with recordings of summer 2027</li>
 </ul>
+<hr />
+<h2 id="phase-8-several-models-on-one-recording">Phase 8: Several Models on One Recording<a class="headerlink" href="#phase-8-several-models-on-one-recording" title="Permanent link">&para;</a></h2>
+<p><strong>Goal:</strong> One recording can be analysed by BirdNET and beside it by special models for single groups, and every figure still counts a call once.</p>
+<p>Decided on 2026-12-28 (<a href="../../../adr/0046-permissive-analysis-models/#6-amendment-2026-12-28-v24-goes-several-models-may-read-one-recording">ADR-0046 §6</a>). The base exists: a worker of its own per analyzer, a state per recording and analyzer, and the model on every detection.</p>
+<h3 id="tasks_7">Tasks<a class="headerlink" href="#tasks_7" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[ ] A design, as an amendment to ADR-0018 or ADR-0046: what counts when two models report the same species at the same time. Proposed: each species group has one leading analyzer on a station, the special model where one is switched on, otherwise BirdNET; lists and counts take the leading one, the other's detections stay stored, can be chosen, and show as agreement or contradiction</li>
+<li>[ ] The station's statistics follow that rule instead of adding two analyzers up, and a time range across a change of model is answered, with the change visible, instead of refused</li>
+<li>[ ] The details of a recording and of a detection name the models that analysed it, and what each found</li>
+<li>[ ] A new analyzer is an entry in one place (its unit and limits, its settings, its groups), not a change in the Controller, the API and the interface each</li>
+<li>[ ] What each further model costs beside a running Recorder is part of its admission (<a href="../../../adr/0020-resource-limits-qos/">ADR-0020</a>): a station with 4 GB takes only the models that fit</li>
+</ul>
+<p>Further special models, for example for birds, come after v1.0.0 (roadmap, v1.3.0).</p>
 <hr />
 <h2 id="open-kyell-decides">Open: Kyell decides<a class="headerlink" href="#open-kyell-decides" title="Permanent link">&para;</a></h2>
 <table>
