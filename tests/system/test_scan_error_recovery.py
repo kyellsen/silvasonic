@@ -255,7 +255,12 @@ class TestScanErrorRecovery:
         assert _events(logs).count("reconciler.device_scan_recovered") == 1
         assert cfg_path.read_text(encoding="utf-8") == cfg_before
         assert await _microphones(factory) == connected
-        assert scan_health() == {"healthy": True, "details": "ok", "required": False}
+        assert scan_health() == {
+            "healthy": True,
+            "details": "ok",
+            "required": False,
+            "state": "running",
+        }
         assert recorder.is_running
 
         # 4. Readable and empty: after grace period, microphone disconnected & config removed.
