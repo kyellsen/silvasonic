@@ -102,8 +102,12 @@ class TestContractBaselinesAndCompatibility:
         self,
     ) -> None:
         """Without the named v1.0.0->v1.1.0 exception list, typing health/meta is flagged (M2)."""
-        prev = _load_json(CONTRACTS_DIR / "service-status" / "schema.prev.json")
         curr = _load_json(CONTRACTS_DIR / "service-status" / "schema.json")
+        # Not schema.prev.json: a release refreshes it, and 1.0.0 is gone from there.
+        prev = copy.deepcopy(curr)
+        prev["x-contract-version"] = "1.0.0"
+        for untyped in ("health", "meta"):
+            prev["properties"][untyped] = {"additionalProperties": True, "type": "object"}
         raw_findings = contract_compat.check_contract_compat(prev, curr)
         locations = {f.location for f in raw_findings}
         assert "properties.health.properties.status" in locations
