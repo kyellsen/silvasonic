@@ -27,7 +27,7 @@
     }
   },
   "birdnet": {
-    "model": "birdnet-2.4",
+    "model": "auto",
     "min_confidence": 0.65,
     "clip_padding_s": 3.0,
     "overlap_s": 0.0,

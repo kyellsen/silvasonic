@@ -46,7 +46,7 @@ describe("settings fields", () => {
   it("words booleans, enum values, windows, lists and null", () => {
     expect(formatSetting("recording.auto_enrollment", true, "en")).toBe("Yes");
     expect(formatSetting("birdnet.processing_order", "newest_first", "en")).toBe("Newest first");
-    expect(formatSetting("birdnet.model", "birdnet-2.4", "en")).toBe("BirdNET 2.4");
+    expect(formatSetting("birdnet.model", "auto", "en")).toBe("Automatic");
     expect(formatSetting("birdnet.model", "birdnet-plus-3.0-10k-bnl", "en")).toBe(
       "BirdNET+ 3.0 Global 10K BNL",
     );
