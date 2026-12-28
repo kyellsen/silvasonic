@@ -352,6 +352,8 @@ def cmd_vm() -> list[str]:
         "--ignore=tests/vm/test_provision_write_vm.py",
         "--ignore=tests/vm/test_network_helper_vm.py",
         "--ignore=tests/vm/test_slot_rehearsal_faults.py",
+        # Needs a signed slot bundle and a half-converted disk nobody builds here.
+        "--ignore=tests/vm/test_convert_steps_6_to_11.py",
         "-m",
         "vm",
         "-p",

@@ -1,6 +1,6 @@
 # ADR-0046: Analysis Models — Permissive by Default, BirdNET+ V3.0 for Birds and BSG-BAT for Bats
 
-> **Status:** Accepted • **Date:** 2026-12-02 (accepted by Kyell on 2026-12-02) • **Amends:** [ADR-0027](0027-birdnet-inference-engine.md) (model and library)
+> **Status:** Accepted • **Date:** 2026-12-02 (accepted by Kyell on 2026-12-02; amended 2026-12-07 and 2026-12-28, §5 and §6) • **Amends:** [ADR-0027](0027-birdnet-inference-engine.md) (model and library)
 
 ## 1. Context & Problem
 
@@ -82,3 +82,19 @@ No figure is published for BNL or another pruned model.  The quality figure is t
 *   Species rows are matched by the scientific name's slug across models, so V2.4's rows gain V3.0's languages.  Where V3.0 names a species differently (Habicht, Dohle, Zaunkönig and four more of the species heard in Germany), the species gets a second row and its time series breaks at the change; a synonym table is a later decision.
 
 **Measured on x86_64, 2026-12-07** (one process as the worker loads a model and its range model, 30 windows, one thread): peak 276 MiB for V2.4, 431 for BNL, 647 for 12K FP32 and 663 for 12K FP16, which ONNX Runtime widens to FP32 on the CPU and runs slower (about 95 against 82 ms a window).  On x86_64, FP16 saves no memory; the Pi measurement decides whether ARM's FP16 kernels change that.
+
+## 6. Amendment 2026-12-28: V2.4 goes, several models may read one recording
+
+Kyell, 2026-12-28 (translated): BirdNET 2.4 goes out; where the full V3.0 is too large for the memory, a smaller version of it runs, and the code is tidied up with that; every group of animals and sounds V3.0 recognises is properly in place in the backend and the interface before v1.0.0; in future one file can be analysed by several models, for example by BirdNET 3.0 and beside it by a special model for one group such as bats or birds.
+
+**Why nothing speaks for V2.4 any more.** On the one benchmark both have a figure for, V3.0 has twice V2.4's precision (§5). V2.4 knows 6,522 classes against 11,725 and is the only part of the release under a non-commercial licence. What it has over V3.0 is its size: 180 MiB at peak on the Pi against 479 MiB estimated for the smallest V3.0 build. The first station has run the full V3.0 beside its Recorder since 2026-12-17: in the 24 hours read on 2026-12-28 no recording waited for its analysis, the worker had not restarted, and its unit's memory had peaked at 1.075 GB, close to its limit of 1088 MiB.
+
+**Decision.**
+
+*   **V2.4 leaves Silvasonic**, not only the default installation: its weights, label files, names, taxonomy table, notices, its place in the fallback chain and the `model` setting. It is no option an operator fetches either; this replaces §2's sentence on that.
+*   **The default is `auto`:** the best V3.0 build the station's memory holds. The full 12K model comes first, BNL is the smallest. Where BNL does not fit or does not load, the worker holds and says so (`hold_unhealthy`); recording is not affected. The FP16 build stays only if the measurement on the Pi shows that it needs less memory than FP32, which it does not on x86_64.
+*   **A station that has `birdnet-2.4` stored** gets `auto` by a migration. Detections made with V2.4 stay as they are, with their model on record.
+*   **Several models may analyse one recording.** The base exists: each analyzer has its own state per recording ([ADR-0018](0018-worker-pull-orchestration.md)) and every detection names its model (§2). A model's detections are never merged with another's or overwritten by them.
+*   **What is missing is the rule for one species heard by two models.** Today the station's statistics add up the detections of two analyzers and refuse a time range that holds two models of one analyzer. V3.0 names some thirty species of bats, so the case arises as soon as the bat worker runs beside it. The rule is designed and built in [milestone v0.16.0](../development/milestones/milestone_0_16_0.md) before v1.0.0; further special models follow after it.
+
+**Not measured:** the smaller builds on the Pi. No precision is published for BNL (§5), so a station that falls back to it is expected to be worse than one with the full model, by an unknown amount.

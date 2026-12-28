@@ -2,7 +2,7 @@
 
 > **Target:** v0.14.0 — A station is installed from one image and updates itself in place, with a way back
 >
-> **Status:** 🔨 In Progress — the first station's A/B slots before 2027-01-01 ([ADR-0044 §5](../../adr/0044-rollout-and-updates.md), proposed 2026-12-22; nothing built yet); the update server, the channels, the automatic mode and the update screens stay deferred until after the MVP
+> **Status:** 🔨 In Progress — the first station's A/B slots before 2027-01-01 ([ADR-0044 §5](../../adr/0044-rollout-and-updates.md), proposed 2026-12-22; reached on 2026-12-24, the first update through a slot bundle is v0.9.7); the update server, the channels, the automatic mode and the update screens stay deferred until after the MVP
 >
 > **References:** [ADR-0044](../../adr/0044-rollout-and-updates.md), [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md), [ADR-0037](../../adr/0037-sqlite-station-database.md), [ADR-0038](../../adr/0038-connection-classes-and-upload-path.md), [ADR-0039](../../adr/0039-schema-migrations.md), [ADR-0048](../../adr/0048-network-setup-wifi.md), [ADR-0049](../../adr/0049-reference-hardware-media-and-platforms.md), [Deployment](../../deployment/README.md), [Release Checklist](../release_checklist.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >

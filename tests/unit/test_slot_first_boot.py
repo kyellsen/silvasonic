@@ -1395,6 +1395,8 @@ class TestR4FailureAndUnconfirmedTrialRecovery:
 
         # Fix the fault -> activate() runs acceptance on slot A, arms slot B, trial completes!
         h.api_healthy = True
+        # A running Recorder keeps its status fresh; the test above may have taken seconds.
+        h.set_recorder("mic0", release=h.release, state="recording")
         act = sw.activate()
         assert act["target_slot"] == "b"
         assert h.boot_backend.tryboot_armed is True
