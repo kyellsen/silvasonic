@@ -194,7 +194,7 @@ class TestV24HistoricalReads:
         assert_conforms(contract, confidence)
         assert sum(b["detection_count"] for b in confidence.json()["items"]) == 2
 
-        # 4. Export (CSV and JSONL)
+        # 4. Export (CSV and NDJSON)
         csv_resp = await writable.get(
             "/api/v1/detections/export", params={**v24_range, "format": "csv"}
         )
@@ -203,13 +203,13 @@ class TestV24HistoricalReads:
         assert len(csv_rows) == 2
         assert {row["model_version"] for row in csv_rows} == {"2.4"}
 
-        jsonl_resp = await writable.get(
-            "/api/v1/detections/export", params={**v24_range, "format": "jsonl"}
+        ndjson_resp = await writable.get(
+            "/api/v1/detections/export", params={**v24_range, "format": "ndjson"}
         )
-        assert jsonl_resp.status_code == 200, jsonl_resp.text
-        jsonl_rows = [json.loads(line) for line in jsonl_resp.text.splitlines() if line.strip()]
-        assert len(jsonl_rows) == 2
-        assert {row["model_version"] for row in jsonl_rows} == {"2.4"}
+        assert ndjson_resp.status_code == 200, ndjson_resp.text
+        ndjson_rows = [json.loads(line) for line in ndjson_resp.text.splitlines() if line.strip()]
+        assert len(ndjson_rows) == 2
+        assert {row["model_version"] for row in ndjson_rows} == {"2.4"}
 
         # 5. Review on a historical V2.4 detection
         review = await writable.patch(

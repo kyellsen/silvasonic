@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from silvasonic.birdnet import service as birdnet_service
 from silvasonic.birdnet.service import BirdNETService
+from silvasonic.core.schemas.birdnet_models import BY_QUALITY
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 from structlog.testing import CapturingLogger
 
@@ -181,7 +182,7 @@ class TestStartWithoutSettings:
 
         await service.run()
 
-        reached_engine.assert_called_once()
+        assert [c.args[0].key for c in reached_engine.call_args_list] == [m.key for m in BY_QUALITY]
         assert service.birdnet_config == BirdnetSettings()
         assert service.station_config == StationSettings.model_validate(STATION)
         assert _events(logged, "birdnet.settings_unavailable") == [

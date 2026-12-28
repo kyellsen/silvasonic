@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 import soundfile as sf
+from silvasonic.birdnet.engine import OnnxEngine
 from silvasonic.birdnet.labels import read_label_table
 from silvasonic.birdnet.models import (
     BIRDNET_PLUS_V3_0_10K_BNL,
@@ -55,17 +56,26 @@ def service(tmp_path: Path) -> BirdNETService:
     return svc
 
 
-class RecordingEngine:
+class RecordingEngine(OnnxEngine):
     """An engine at a rate of its own that keeps every window it is given."""
 
-    def __init__(self, sample_rate_hz: int, n_classes: int = 1) -> None:
+    def __init__(
+        self,
+        sample_rate_hz: int,
+        n_classes: int = 1,
+        score_fn: Callable[[np.ndarray, float], np.ndarray] | None = None,
+    ) -> None:
         """Three seconds at ``sample_rate_hz``, scoring every class 0."""
-        self.sample_rate_hz = sample_rate_hz
-        self.window_samples = 3 * sample_rate_hz
+        session = MagicMock()
+        session.get_inputs.return_value = [SimpleNamespace(name="audio")]
+        super().__init__(session, sample_rate_hz, 3 * sample_rate_hz)
         self.windows: list[np.ndarray] = []
         self.n_classes = n_classes
+        self._score_fn = score_fn
 
     def scores(self, window: np.ndarray, sensitivity: float) -> np.ndarray:
+        if self._score_fn is not None:
+            return self._score_fn(window, sensitivity)
         self.windows.append(window.copy())
         return np.zeros(self.n_classes, dtype=np.float32)
 
@@ -111,8 +121,7 @@ class TestLivenessDuringAnalysis:
             live.append(service.health.is_live())
             return np.zeros(1, dtype=np.float32)
 
-        engine = RecordingEngine(INPUT_SR)
-        engine.scores = scores
+        engine = RecordingEngine(INPUT_SR, score_fn=scores)
         recording = MagicMock()
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
 
@@ -153,8 +162,7 @@ class TestLivenessDuringAnalysis:
             seen["status"] = service.health.get_status()
             raise RuntimeError("stands for an inference that never returns")
 
-        engine = RecordingEngine(INPUT_SR)
-        engine.scores = scores
+        engine = RecordingEngine(INPUT_SR, score_fn=scores)
         recording = MagicMock()
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
 
@@ -211,14 +219,14 @@ class TestResampledWindows:
         """A hit in the window at 6 s is stored from 6 to 9 s, whatever the model's rate."""
         path = tmp_path / "quiet.wav"
         sf.write(str(path), np.zeros(10 * INPUT_SR, dtype=np.float32), INPUT_SR)
-        engine = RecordingEngine(32_000)
         hit_at = {2}  # third window
+        seen: list[np.ndarray] = []
 
         def scores(window: np.ndarray, sensitivity: float) -> np.ndarray:
-            engine.windows.append(window)
-            return np.array([0.9 if len(engine.windows) - 1 in hit_at else 0.0])
+            seen.append(window)
+            return np.array([0.9 if len(seen) - 1 in hit_at else 0.0])
 
-        engine.scores = scores
+        engine = RecordingEngine(32_000, score_fn=scores)
         recording = MagicMock()
         recording.id = "rec"
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
@@ -605,8 +613,9 @@ class TestNonFiniteScores:
         """``NaN >= min_confidence`` is false: unchecked, it would read as no detection."""
         path = tmp_path / "quiet.wav"
         sf.write(str(path), np.zeros(4 * INPUT_SR, dtype=np.float32), INPUT_SR)
-        engine = RecordingEngine(INPUT_SR, n_classes=2)
-        engine.scores = lambda window, sensitivity: np.array([0.1, np.nan])
+        engine = RecordingEngine(
+            INPUT_SR, n_classes=2, score_fn=lambda window, sensitivity: np.array([0.1, np.nan])
+        )
         recording = MagicMock()
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
 

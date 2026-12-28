@@ -589,7 +589,7 @@ class TestStage2ReleasePackaging:
             }
             assert len(parsed.models) == result.model_count
             assert any(m.archive_url is not None for m in parsed.models)
-            assert any(m.archive_url is None and m.size_bytes is None for m in parsed.models)
+            assert all(m.size_bytes is not None for m in parsed.models)
             assert any(m.archive_url is None and m.size_bytes is not None for m in parsed.models)
 
             by_path = {a["path"]: a for a in manifest["artifacts"]}

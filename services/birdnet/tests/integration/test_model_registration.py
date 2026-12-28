@@ -34,12 +34,12 @@ class TestRegisterModels:
         }
         acoustic = models[BIRDNET_PLUS_V3_0_12K.acoustic.id]
         assert acoustic.analyzer == "birdnet"
-        assert acoustic.name == "BirdNET+"
-        assert acoustic.version == "3.0-12k"
+        assert acoustic.name == "BirdNET+ Global 12K"
+        assert acoustic.version == "3.0"
         assert acoustic.weights_sha256 == BIRDNET_PLUS_V3_0_12K.acoustic.weights.sha256
         assert acoustic.license == "Apache-2.0"
         assert acoustic.label_set == "birdnet-plus-3-0-global-12k"
-        assert [file["role"] for file in acoustic.files] == ["weights", "labels"]
+        assert [file["role"] for file in acoustic.files] == ["weights", "labels", "license"]
 
     async def test_restart_changes_nothing(self, station_db: Path) -> None:
         """Every start registers again; the rows of the first start stay as they are."""
