@@ -2,7 +2,7 @@
 
 **Autonomous Bioacoustic Recording Station for Raspberry Pi 5**
 
-> **Status:** v0.9.6 — Slot Groundwork ✅
+> **Status:** v0.9.7 — Stations from Blank Media ✅
 
 ---
 
