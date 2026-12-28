@@ -28,16 +28,10 @@ from silvasonic.core.schemas.analysis_models import (
 
 ANALYZER = "birdnet"
 
-#: How the list of classes is written: one ``<scientific>_<common>`` label
-#: per line, or a table with a taxon group and the names in many languages.
-LabelsFormat = Literal["lines", "csv"]
-
-Runtime = Literal["litert", "onnx"]
-
 #: How a class of the acoustic model finds its value in the range model's
-#: output: the same position (V2.4), the label table's ``geo_ix`` column
-#: (BNL), or the range model's own label table, matched by ``birdnet_id``.
-GeoIndex = Literal["same_order", "geo_ix", "birdnet_id"]
+#: output: the label table's ``geo_ix`` column (BNL), or the range model's own
+#: label table, matched by ``birdnet_id`` (12K).
+GeoIndex = Literal["geo_ix", "birdnet_id"]
 
 
 class ModelFileError(RuntimeError):
@@ -112,25 +106,17 @@ class PinnedModel:
 
 @dataclass(frozen=True)
 class BirdnetModel:
-    """An acoustic model, the range model that goes with it and how to run them."""
+    """A BirdNET+ V3.0 acoustic build, its range model, and how to run them on ONNX Runtime."""
 
     #: The value of the ``model`` setting that selects it.
     key: str
     acoustic: PinnedModel
     geo: PinnedModel
-    runtime: Runtime
-    labels_format: LabelsFormat
     geo_index: GeoIndex
-    #: Whether the model's output already holds probabilities; else logits.
-    sigmoid_in_graph: bool
     #: What the acoustic model takes: mono audio at this rate ...
     sample_rate_hz: int
     #: ... in windows of this length.
     window_s: float
-    #: The package resource that pins the label files with the common names
-    #: in other languages (``sha256sum`` format), where the label table has
-    #: English only (V2.4); ``None`` where the table holds them (V3.0).
-    common_name_pins: str | None = None
 
     @property
     def models(self) -> tuple[PinnedModel, PinnedModel]:
@@ -151,67 +137,6 @@ def verify_files(model: BirdnetModel, model_dir: Path) -> None:
                 seen.add(file.name)
                 file.verify(model_dir)
 
-
-# --- BirdNET V2.4 (CC BY-NC-SA 4.0) -----------------------------------------
-# The files as the wheel birdnetlib 0.18.1 on PyPI carries them.
-
-#: The commit of BirdNET-Analyzer (tag v2.4.0) whose label files give V2.4's
-#: common names in 37 languages, each line in the order of the model's
-#: output.  They come with the models, under the models' licence
-#: (CC BY-NC-SA 4.0); the Containerfile fetches them from this commit and
-#: checks them against ``v24_common_names.sha256``.
-V24_COMMON_NAMES_COMMIT = "63871af6de567e1f12b86d2b7dec9f2d31aad90f"
-V24_COMMON_NAMES_SOURCE = (
-    "https://github.com/birdnet-team/BirdNET-Analyzer/tree/"
-    f"{V24_COMMON_NAMES_COMMIT}/birdnet_analyzer/labels/V2.4"
-)
-
-_V24_LABELS = PinnedFile(
-    role="labels",
-    name="BirdNET_GLOBAL_6K_V2.4_Labels.txt",
-    sha256="b50b77b7c3dfe40cd637e8cccdca0173a0a4ddee8867b830ff3c1a566f477f16",
-    size_bytes=259_740,
-)
-
-BIRDNET_V2_4 = BirdnetModel(
-    key="birdnet-2.4",
-    acoustic=PinnedModel(
-        name="BirdNET",
-        version="2.4",
-        license="CC-BY-NC-SA-4.0",
-        label_set="birdnet-2-4",
-        source_url="https://github.com/birdnet-team/BirdNET-Analyzer",
-        weights=PinnedFile(
-            role="weights",
-            name="BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite",
-            sha256="55f3e4055b1a13bfa9a2452731d0d34f6a02d6b775a334362665892794165e4c",
-            size_bytes=51_726_412,
-        ),
-        labels=_V24_LABELS,
-    ),
-    # Its output has one value per class of the acoustic model, in the same order.
-    geo=PinnedModel(
-        name="BirdNET Meta Model",
-        version="2.4-2",
-        license="CC-BY-NC-SA-4.0",
-        label_set="birdnet-2-4",
-        source_url="https://github.com/birdnet-team/BirdNET-Analyzer",
-        weights=PinnedFile(
-            role="weights",
-            name="BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite",
-            sha256="1226f23fc20362617deb09178f366111b70cf085c2c82893f2814e5acedce6c2",
-            size_bytes=14_770_468,
-        ),
-        labels=_V24_LABELS,
-    ),
-    runtime="litert",
-    labels_format="lines",
-    geo_index="same_order",
-    sigmoid_in_graph=False,
-    sample_rate_hz=48_000,
-    window_s=3.0,
-    common_name_pins="v24_common_names.sha256",
-)
 
 # --- BirdNET+ V3.0 (Apache-2.0) ---------------------------------------------
 # The files of Zenodo record 24362980 (DOI 10.5281/zenodo.24362980, v3.0.1);
@@ -274,10 +199,7 @@ BIRDNET_PLUS_V3_0_12K = BirdnetModel(
         license_files=(_V3_LICENSE,),
     ),
     geo=_GEO_14K,
-    runtime="onnx",
-    labels_format="csv",
     geo_index="birdnet_id",
-    sigmoid_in_graph=True,
     sample_rate_hz=32_000,
     window_s=3.0,
 )
@@ -304,10 +226,7 @@ BIRDNET_PLUS_V3_0_12K_FP16 = BirdnetModel(
         license_files=(_V3_LICENSE,),
     ),
     geo=_GEO_14K,
-    runtime="onnx",
-    labels_format="csv",
     geo_index="birdnet_id",
-    sigmoid_in_graph=True,
     sample_rate_hz=32_000,
     window_s=3.0,
 )
@@ -354,10 +273,7 @@ BIRDNET_PLUS_V3_0_10K_BNL = BirdnetModel(
         labels=_BNL_LABELS,
         license_files=(_V3_LICENSE,),
     ),
-    runtime="onnx",
-    labels_format="csv",
     geo_index="geo_ix",
-    sigmoid_in_graph=True,
     sample_rate_hz=32_000,
     window_s=3.0,
 )
@@ -366,7 +282,6 @@ BIRDNET_PLUS_V3_0_10K_BNL = BirdnetModel(
 PINNED: dict[str, BirdnetModel] = {
     model.key: model
     for model in (
-        BIRDNET_V2_4,
         BIRDNET_PLUS_V3_0_12K,
         BIRDNET_PLUS_V3_0_12K_FP16,
         BIRDNET_PLUS_V3_0_10K_BNL,

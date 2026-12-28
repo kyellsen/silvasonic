@@ -4,12 +4,13 @@ import asyncio
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
-from silvasonic.birdnet.engine import LiteRtEngine
+from silvasonic.birdnet.engine import OnnxEngine
 from silvasonic.birdnet.service import (
     INPUT_SR,
     WINDOW_SAMPLES,
@@ -55,7 +56,8 @@ class TestUnsupportedSampleRate:
 
     async def test_off_rate_audio_raises(self, service: BirdNETService) -> None:
         """44.1 kHz audio raises before any inference runs."""
-        interpreter = MagicMock()
+        session = MagicMock()
+        session.get_inputs.return_value = [SimpleNamespace(name="audio")]
         recording = MagicMock()
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
 
@@ -73,13 +75,13 @@ class TestUnsupportedSampleRate:
             await service._process_recording(
                 recording,
                 Path("/tmp/cd_rate.wav"),
-                LiteRtEngine(interpreter, INPUT_SR, WINDOW_SAMPLES),
+                OnnxEngine(session, INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,
             )
 
-        interpreter.invoke.assert_not_called()
+        session.run.assert_not_called()
 
     async def test_run_marks_recording_skipped(self, service: BirdNETService) -> None:
         """The worker records why, so the recording is not picked up again."""
@@ -152,10 +154,9 @@ class TestNativeSampleRate:
         processed = tmp_path / "processed.wav"
         sf.write(str(processed), np.zeros(3 * 48_000, dtype=np.float32), 48_000)
 
-        interpreter = MagicMock()
-        interpreter.get_input_details.return_value = [{"index": 0}]
-        interpreter.get_output_details.return_value = [{"index": 0}]
-        interpreter.get_tensor.return_value = np.full((1, 1), -10.0, dtype=np.float32)
+        session = MagicMock()
+        session.get_inputs.return_value = [SimpleNamespace(name="audio")]
+        session.run.return_value = [np.array([[0.01]], dtype=np.float32)]
 
         recording = MagicMock()
         recording.sample_rate_hz = 384_000
@@ -168,14 +169,14 @@ class TestNativeSampleRate:
             detections = await service._process_recording(
                 recording,
                 processed,
-                LiteRtEngine(interpreter, INPUT_SR, WINDOW_SAMPLES),
+                OnnxEngine(session, INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,
             )
 
         assert detections == []
-        interpreter.invoke.assert_called()
+        session.run.assert_called()
 
     async def test_raw_only_file_off_48k_is_refused(
         self, service: BirdNETService, tmp_path: Path
@@ -186,7 +187,8 @@ class TestNativeSampleRate:
         raw = tmp_path / "raw.wav"
         sf.write(str(raw), np.zeros(3 * 96_000, dtype=np.float32), 96_000)
 
-        interpreter = MagicMock()
+        session = MagicMock()
+        session.get_inputs.return_value = [SimpleNamespace(name="audio")]
         recording = MagicMock()
         recording.sample_rate_hz = 48_000
         recording.started_at = datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC)
@@ -201,10 +203,10 @@ class TestNativeSampleRate:
             await service._process_recording(
                 recording,
                 raw,
-                LiteRtEngine(interpreter, INPUT_SR, WINDOW_SAMPLES),
+                OnnxEngine(session, INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,
             )
 
-        interpreter.invoke.assert_not_called()
+        session.run.assert_not_called()

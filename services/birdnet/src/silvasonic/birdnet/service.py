@@ -18,13 +18,13 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from pydantic import BaseModel
 from silvasonic.birdnet.birdnet_stats import BirdnetStats
-from silvasonic.birdnet.models import BIRDNET_V2_4, MODELS, BirdnetModel, verify_files
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K, MODELS, BirdnetModel, verify_files
 from silvasonic.birdnet.species import (
     ModelLabel,
     add_missing_common_names,
+    fallback_label,
     label_species_id,
     register_species,
-    v24_label,
 )
 from silvasonic.birdnet.wait import wait_or_shutdown
 from silvasonic.core.database.analysis_models import register_analysis_model
@@ -54,6 +54,7 @@ from silvasonic.core.schemas.birdnet_models import (
     AUTO,
     MIB,
     MODEL_VARIABLE,
+    SMALLEST,
     RunnableModelKey,
     best_fitting,
     fallback_chain,
@@ -81,13 +82,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
     import numpy as np
-    from silvasonic.birdnet.engine import AcousticEngine, RangeModel
+    from silvasonic.birdnet.engine import OnnxEngine, OnnxRangeModel
     from silvasonic.birdnet.labels import LabelTable
 
 log = structlog.get_logger()
 
 # Lazy ML/numeric/audio imports (ADR-0042 §2.5, Ruling E-1): while idle without
-# its activation marker, BirdNET keeps numpy, soundfile, soxr, litert, and onnx
+# its activation marker, BirdNET keeps numpy, soundfile, soxr, and onnxruntime
 # completely out of ``sys.modules``.  PEP 562 ``__getattr__`` preserves module
 # attribute patching in unit/integration tests.
 _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
@@ -362,9 +363,9 @@ def valid_settings[T: BaseModel](model: type[T], section: str, stored: Any, in_u
 class BirdNETService(SilvaService):
     """BirdNET singleton background worker.
 
-    Pulls unanalyzed audio segments from the database, runs the model the
-    ``model`` setting selects (LiteRT for V2.4, ONNX Runtime for V3.0), and
-    stores detections.
+    Pulls unanalyzed audio segments from the database, runs the BirdNET+ V3.0
+    build selected by the ``model`` setting on ONNX Runtime, and stores
+    detections.
     """
 
     service_name = "birdnet"
@@ -385,14 +386,14 @@ class BirdNETService(SilvaService):
         self.env_settings = env_settings
         self.birdnet_config: BirdnetSettings | None = None
         self.station_config: StationSettings | None = None
-        # The model whose files are pinned in ``silvasonic.birdnet.models``;
+        # The build whose files are pinned in ``silvasonic.birdnet.models``;
         # every detection names its row in ``analysis_models`` (ADR-0046).
         # The ``model`` setting replaces it when the worker loads one.
-        self.model = BIRDNET_V2_4
+        self.model = BIRDNET_PLUS_V3_0_12K
         self.model_id = self.model.acoustic.id
         self.geo_model_id = self.model.geo.id
         self.label_table: LabelTable | None = None
-        self.range_model: RangeModel | None = None
+        self.range_model: OnnxRangeModel | None = None
         # A ``model`` value that could not be loaded: not tried again until
         # the setting changes, since every try reads and hashes the files.
         self.failed_model: str | None = None
@@ -441,7 +442,7 @@ class BirdNETService(SilvaService):
         """The model to run: the Controller's choice, else the ``model`` setting."""
         if self.controller_model is not None:
             return self.controller_model
-        return self.birdnet_config.model if self.birdnet_config else self.model.key
+        return self.birdnet_config.model if self.birdnet_config else AUTO
 
     def get_extra_meta(self) -> dict[str, Any]:
         """Inject backlog and operational metrics into the heartbeat (Phase 5)."""
@@ -519,8 +520,8 @@ class BirdNETService(SilvaService):
                 loc_filter_active = False
             finally:
                 # Masks are cached per week: the range model is needed once a
-                # week of recordings, not between.  Kept, V2.4's would hold
-                # about 45 MB for good.
+                # week of recordings, not between.  Release it so it holds no
+                # resident memory between weeks.
                 self.range_model = None
 
         return allowed_mask, loc_filter_active
@@ -529,7 +530,7 @@ class BirdNETService(SilvaService):
         self,
         recording: Recording,
         audio_path: Path,
-        engine: AcousticEngine,
+        engine: OnnxEngine,
         labels: list[str],
         allowed_mask: np.ndarray,
         loc_filter_active: bool,
@@ -578,11 +579,8 @@ class BirdNETService(SilvaService):
         # The liveness watchdog is touched from this coroutine, on the event
         # loop, before each step handed to the executor, never from the
         # executor thread: a step that never returns must let it lapse, so
-        # that the Controller replaces the stuck worker
-        # (``silvasonic.controller.reconciler``).  One step stays far below
-        # the 60 s limit: a 3 s window of V2.4 takes about 0.2 s on one core
-        # of a Raspberry Pi 4 (third-party figures, research/prior_art_2026_11.md;
-        # Silvasonic's own measurement on the Pi 5 is milestone 0.9.0).
+        # that systemd replaces the stuck worker.  One inference step stays
+        # well below the 60 s watchdog interval.
         self.health.touch()
         audio, lead = await loop.run_in_executor(None, _load)
 
@@ -795,15 +793,15 @@ class BirdNETService(SilvaService):
 
         Runs at the start and after each change of model
         (``silvasonic.core.database.pull.release_exhausted``); entries from
-        before the model was recorded count as V2.4's.  Best effort: a
-        database that fails here leaves the entries for the next start or
-        change.
+        before the model was recorded never match a V3.0 build key and are
+        released too.  Best effort: a database that fails here leaves the
+        entries for the next start or change.
         """
         try:
             released = await release_exhausted(
                 ANALYZER_KEY,
                 self.model.key,
-                legacy_model=BIRDNET_V2_4.key,
+                legacy_model="",
                 each_chunk=self.health.touch,
             )
         except Exception as exc:
@@ -831,9 +829,9 @@ class BirdNETService(SilvaService):
     def _model_labels(self, labels: Iterable[str]) -> list[ModelLabel]:
         """Describe detected labels as classes of the model's label set."""
         known = self.label_table.by_name() if self.label_table is not None else {}
-        return [known.get(label) or v24_label(label) for label in sorted(set(labels))]
+        return [known.get(label) or fallback_label(label) for label in sorted(set(labels))]
 
-    async def _activate_model(self, key: str) -> tuple[AcousticEngine, list[str]]:
+    async def _activate_model(self, key: str) -> tuple[OnnxEngine, list[str]]:
         """Load the model the ``model`` setting names; the one in use until then stays.
 
         Only the pinned files are run, and only under a row that describes
@@ -852,7 +850,7 @@ class BirdNETService(SilvaService):
         threads = self.birdnet_config.thread_count
         model_dir = self._model_dir()
 
-        def _load() -> tuple[AcousticEngine, LabelTable]:
+        def _load() -> tuple[OnnxEngine, LabelTable]:
             with self._model_load_lock:
                 verify_files(model, model_dir)
                 table = _lazy("read_label_table")(model, model_dir)
@@ -876,8 +874,8 @@ class BirdNETService(SilvaService):
     async def _add_missing_common_names(self, model: BirdnetModel, table: LabelTable) -> None:
         """Give the species rows of the model's classes the languages they lack.
 
-        Matched by species, not by label set: a row V2.4 made gains V3.0's
-        languages (``species.add_missing_common_names``).
+        Matched by species, not by label set: historical rows from older label
+        sets gain V3.0's languages (``species.add_missing_common_names``).
 
         Once per load: a read without the write lock, then short write
         transactions for the rows that gain a name only.  A failure costs
@@ -931,22 +929,31 @@ class BirdNETService(SilvaService):
                 ):
                     raise _ShutdownRequestedError from exc
 
-    def _candidates(self, wanted: str) -> list[RunnableModelKey]:
-        """``wanted``'s chain without the models whose peak is above the worker's limit.
+    def _candidates(self, wanted: str) -> tuple[list[RunnableModelKey], str | None]:
+        """``wanted``'s chain without builds that exceed the worker's limit.
 
-        ``auto`` starts at the best model whose limit fits the worker's.
+        ``auto`` starts at the best V3.0 build whose limit fits ``memory.max``;
+        where even BNL does not fit, no candidate is returned and the second
+        element names both the memory the worker has and the memory it needs.
 
-        The Controller sets the limit with the model; a limit set by hand
-        (``SILVASONIC_BIRDNET_MEMORY_LIMIT``) may still be too small, and a
-        model above it would run into the OOM killer on its first long
-        recording.  Skipping the model asked for is an error, logged here.
+        A named build is checked against its peak; skipping it is logged as
+        ``birdnet.model_too_large``.
         """
         limit = memory_max_mib()
         if limit is None:
-            return list(fallback_chain(wanted))
-        # ``auto`` without the Controller: what the Controller would choose
-        # for this limit, its margin included.
-        chain = fallback_chain(best_fitting(limit) if wanted == AUTO else wanted)
+            return list(fallback_chain(wanted)), None
+        smallest = memory_of(SMALLEST)
+        if wanted == AUTO:
+            fitted = best_fitting(limit)
+            if fitted is None:
+                return (
+                    [],
+                    f"no BirdNET model fits in {limit} MiB (memory.max); "
+                    f"{smallest.key} needs {smallest.limit_mib} MiB",
+                )
+            chain = fallback_chain(fitted)
+        else:
+            chain = fallback_chain(wanted)
         fitting = [key for key in chain if memory_of(key).peak_mib <= limit]
         if runnable(wanted) and wanted not in fitting:
             log.error(
@@ -956,25 +963,32 @@ class BirdNETService(SilvaService):
                 memory_max_mib=limit,
                 running_on=fitting[0] if fitting else None,
             )
-        return fitting
+        if not fitting:
+            return (
+                [],
+                f"no model of {wanted!r} fits in {limit} MiB (memory.max); "
+                f"{smallest.key} needs {smallest.peak_mib} MiB",
+            )
+        return fitting, None
 
-    async def _activate_or_fall_back(self, key: str) -> tuple[AcousticEngine, list[str]]:
-        """Load ``key``, else the next smaller model of its chain, so the analysis never stands.
+    async def _activate_or_fall_back(self, key: str) -> tuple[OnnxEngine, list[str]]:
+        """Load ``key``, else the next smaller V3.0 build down to BNL.
 
-        The chain runs from ``key`` down to V2.4 (``fallback_chain``), past
-        every model whose peak is above the worker's limit.  A value the
-        settings accept can still fail to load: its files are not in the
-        image, or its row in ``analysis_models`` differs.  Ending the worker
-        would only make the Controller start it into the same failure.  A
-        fallback is logged once, as an error, with the first reason.
+        The chain runs from ``key`` down to BNL (``fallback_chain``), past
+        every build whose peak is above the worker's limit.  A build that fails
+        to load gives way to the next smaller one; where BNL does not fit or
+        does not load, raises :class:`NoModelLoadedError` so the worker holds
+        with :meth:`hold_unhealthy` and a reason naming the memory it has and
+        the memory it needs.
 
         Raises:
-            NoModelLoadedError: When no model of the chain fits or loads.
+            NoModelLoadedError: When no build of the chain fits or loads.
         """
         self.model_setting = key
         first_error: str | None = None
         error: str | None = None
-        for candidate in self._candidates(key):
+        candidates, unfit_reason = self._candidates(key)
+        for candidate in candidates:
             try:
                 loaded = await self._activate_model(candidate)
             except _ShutdownRequestedError:
@@ -996,7 +1010,7 @@ class BirdNETService(SilvaService):
             # half loaded must be gone before the next one loads.
             gc.collect()
         raise NoModelLoadedError(
-            error or f"no model of {key!r} fits in {memory_max_mib()} MiB (memory.max)"
+            error or unfit_reason or f"no model of {key!r} fits in {memory_max_mib()} MiB"
         )
 
     def _release_model(self) -> None:
@@ -1011,7 +1025,7 @@ class BirdNETService(SilvaService):
 
     async def _switch_model(
         self, wanted: str, previous: str
-    ) -> tuple[AcousticEngine, list[str]] | None:
+    ) -> tuple[OnnxEngine, list[str]] | None:
         """Load ``wanted`` after the model in use was released, else the next smaller one.
 
         A failed value is kept in ``failed_model`` until the setting changes;
@@ -1066,7 +1080,7 @@ class BirdNETService(SilvaService):
             self.birdnet_config = self.birdnet_config or BirdnetSettings()
             self.station_config = self.station_config or StationSettings()
 
-    async def _ready_model(self) -> tuple[AcousticEngine, list[str]] | None:
+    async def _ready_model(self) -> tuple[OnnxEngine, list[str]] | None:
         """Load the configured model chain or hold unhealthy until stopped."""
         self.health.update_status(
             HealthComponent.BIRDNET,
@@ -1085,7 +1099,7 @@ class BirdNETService(SilvaService):
 
     async def _ready_model_while_marked(
         self, marker: Path
-    ) -> tuple[tuple[AcousticEngine, list[str]] | None, bool]:
+    ) -> tuple[tuple[OnnxEngine, list[str]] | None, bool]:
         """Run ``_ready_model()`` while *marker* stays present (Ruling E-1).
 
         Races model loading/hold against :func:`wait_for_marker_removal` so
@@ -1132,7 +1146,7 @@ class BirdNETService(SilvaService):
 
     async def _poll_loop(
         self,
-        initial: list[tuple[AcousticEngine, list[str]]],
+        initial: list[tuple[OnnxEngine, list[str]]],
         *,
         marker: Path | None,
     ) -> bool:

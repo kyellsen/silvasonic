@@ -134,7 +134,7 @@ class TestBacklogMetrics:
         ):
             # Ensure the loop exits immediately and doesn't do processing
             assert svc.birdnet_config is not None
-            svc.birdnet_config.model = "birdnet-2.4"
+            svc.birdnet_config.model = "birdnet-plus-3.0-12k"
             svc.birdnet_config.processing_order = "oldest_first"
             svc.birdnet_config.thread_count = 1
             await svc.run()
@@ -227,7 +227,7 @@ class TestBacklogMetrics:
             patch.object(svc, "station_config"),
         ):
             assert svc.birdnet_config is not None
-            svc.birdnet_config.model = "birdnet-2.4"
+            svc.birdnet_config.model = "birdnet-plus-3.0-12k"
             svc.birdnet_config.processing_order = "oldest_first"
             svc.birdnet_config.thread_count = 1
             await svc.run()

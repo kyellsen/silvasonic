@@ -46,7 +46,6 @@ _FORBIDDEN_MODULES = (
     "soundfile",
     "soxr",
     "onnxruntime",
-    "ai_edge_litert",
     "torch",
 )
 #: Warm-cache idle RSS requirement (Ruling E-1): ~86 MiB measured when reading
@@ -519,6 +518,7 @@ class TestBirdNETMarkerLifecycle:
     ) -> None:
         """Removing marker while held on init failure returns BirdNET to healthy idle."""
         svc, marker_file = _make_marker_service(tmp_path, monkeypatch, marker_required=True)
+        svc.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         model_runtime.load_engine.side_effect = [RuntimeError("weights missing"), MagicMock()]
 
         with (
@@ -627,7 +627,6 @@ FORBIDDEN = (
     "soundfile",
     "soxr",
     "onnxruntime",
-    "ai_edge_litert",
     "torch",
     "httpx",
 )

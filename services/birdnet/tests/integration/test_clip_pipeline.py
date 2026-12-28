@@ -3,17 +3,18 @@
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 import sqlalchemy as sa
-from silvasonic.birdnet.engine import LiteRtEngine
+from silvasonic.birdnet.engine import OnnxEngine
 from silvasonic.birdnet.labels import LabelTable
-from silvasonic.birdnet.models import BIRDNET_V2_4
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K
 from silvasonic.birdnet.service import INPUT_SR, WINDOW_SAMPLES, BirdNETService
-from silvasonic.birdnet.species import v24_label
+from silvasonic.birdnet.species import fallback_label
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.analysis import AnalysisModel
 from silvasonic.core.database.models.detections import Detection
@@ -96,17 +97,10 @@ class TestClipPipeline:
 
         mock_loop.run_in_executor.side_effect = run_in_executor_mock
 
-        # Setup mocked interpreter bounds and return score
-        mock_interpreter = MagicMock()
-        mock_interpreter.get_input_details.return_value = [{"index": 0}]
-        mock_interpreter.get_output_details.return_value = [{"index": 0}]
-
-        def mock_infer() -> None:
-            res = np.full((1, 2), -10.0, dtype=np.float32)
-            res[0, 1] = 5.0  # Hit on Erithacus_rubecula
-            mock_interpreter.get_tensor.return_value = res
-
-        mock_interpreter.invoke.side_effect = mock_infer
+        # Setup mocked ONNX session returning a hit on Erithacus_rubecula
+        mock_session = MagicMock()
+        mock_session.get_inputs.return_value = [SimpleNamespace(name="audio")]
+        mock_session.run.return_value = [np.array([[0.01, 0.99]], dtype=np.float32)]
 
         real_claim = svc._claim_next_recording
 
@@ -119,7 +113,7 @@ class TestClipPipeline:
         with (
             patch(
                 "silvasonic.birdnet.service.load_engine",
-                return_value=LiteRtEngine(mock_interpreter, INPUT_SR, WINDOW_SAMPLES),
+                return_value=OnnxEngine(mock_session, INPUT_SR, WINDOW_SAMPLES),
             ),
             patch("silvasonic.birdnet.service.asyncio.get_running_loop", return_value=mock_loop),
             patch.object(svc, "_claim_next_recording", side_effect=claim_until_empty),
@@ -129,7 +123,7 @@ class TestClipPipeline:
             patch(
                 "silvasonic.birdnet.service.read_label_table",
                 return_value=LabelTable(
-                    labels=(v24_label("Dummy_label"), v24_label("Erithacus_rubecula")),
+                    labels=(fallback_label("Dummy_label"), fallback_label("Erithacus_rubecula")),
                     geo_index=np.arange(2),
                 ),
             ),
@@ -147,7 +141,7 @@ class TestClipPipeline:
             ) as mock_sf_write,
         ):
             assert svc.birdnet_config is not None
-            svc.birdnet_config.model = "birdnet-2.4"
+            svc.birdnet_config.model = "birdnet-plus-3.0-12k"
             assert svc.station_config is not None
             svc.birdnet_config.processing_order = "oldest_first"
             svc.birdnet_config.thread_count = 1
@@ -175,16 +169,16 @@ class TestClipPipeline:
         det = detections[0]
 
         # The detection names the model that made it, and the model has its row
-        assert det.model_id == BIRDNET_V2_4.acoustic.id
+        assert det.model_id == BIRDNET_PLUS_V3_0_12K.acoustic.id
         async with get_session() as session:
             model = await session.get(AnalysisModel, det.model_id)
-            geo_model = await session.get(AnalysisModel, BIRDNET_V2_4.geo.id)
+            geo_model = await session.get(AnalysisModel, BIRDNET_PLUS_V3_0_12K.geo.id)
         assert model is not None
-        assert model.weights_sha256 == BIRDNET_V2_4.acoustic.weights.sha256
-        assert model.license == "CC-BY-NC-SA-4.0"
+        assert model.weights_sha256 == BIRDNET_PLUS_V3_0_12K.acoustic.weights.sha256
+        assert model.license == "Apache-2.0"
         assert geo_model is not None
         assert species is not None
-        assert species.label_set == model.label_set == "birdnet-2-4"
+        assert species.label_set == model.label_set == BIRDNET_PLUS_V3_0_12K.acoustic.label_set
         # The location filter was off: no range model had a say
         assert det.details["geo_model_id"] is None
 

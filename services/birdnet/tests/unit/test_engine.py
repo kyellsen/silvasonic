@@ -1,19 +1,17 @@
-"""The runtimes behind a model: scores, sensitivity, resampling, range filter."""
+"""ONNX Runtime inference behind BirdNET+ V3.0: scores, sensitivity, resampling, range filter."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from silvasonic.birdnet import engine as engine_module
 from silvasonic.birdnet.engine import (
     RANGE_THRESHOLD,
-    LiteRtEngine,
-    LiteRtRangeModel,
     OnnxEngine,
     OnnxRangeModel,
     adjusted_sensitivity,
@@ -27,7 +25,7 @@ from silvasonic.birdnet.engine import (
 from silvasonic.birdnet.models import (
     BIRDNET_PLUS_V3_0_10K_BNL,
     BIRDNET_PLUS_V3_0_12K,
-    BIRDNET_V2_4,
+    BIRDNET_PLUS_V3_0_12K_FP16,
 )
 
 
@@ -48,18 +46,9 @@ class FakeSession:
         return [self.output]
 
 
-def _fake_interpreter(output: np.ndarray) -> MagicMock:
-    """A LiteRT interpreter whose only output tensor is ``output``."""
-    interpreter = MagicMock()
-    interpreter.get_input_details.return_value = [{"index": 3}]
-    interpreter.get_output_details.return_value = [{"index": 7}]
-    interpreter.get_tensor.return_value = output
-    return interpreter
-
-
 @pytest.mark.unit
 class TestSensitivity:
-    """BirdNET's sensitivity is a slope on the logit, the same for both versions."""
+    """BirdNET's sensitivity is a slope on the logit."""
 
     @pytest.mark.parametrize(
         ("sensitivity", "slope"),
@@ -84,8 +73,8 @@ class TestSensitivity:
         assert rescale_probabilities(probabilities, 1.0) is probabilities
 
     @pytest.mark.parametrize("sensitivity", [0.5, 0.8, 1.0, 1.3, 1.5])
-    def test_v30_scores_like_v24_at_every_sensitivity(self, sensitivity: float) -> None:
-        """Probabilities rescaled equal the sigmoid V2.4 applies to the same logits."""
+    def test_rescaling_probabilities_matches_logit_sigmoid(self, sensitivity: float) -> None:
+        """Probabilities rescaled equal the flat sigmoid applied to the same logits."""
         logits = np.linspace(-12, 12, 49)
         slope = adjusted_sensitivity(sensitivity)
         probabilities = 1.0 / (1.0 + np.exp(-logits))
@@ -103,12 +92,12 @@ class TestSensitivity:
 
 @pytest.mark.unit
 class TestResample:
-    """The worker hears 48 kHz and hands each model its own rate."""
+    """The worker hears 48 kHz and hands V3.0 audio at 32 kHz."""
 
     def test_same_rate_is_the_same_array(self) -> None:
-        """V2.4 runs at 48 kHz: nothing is computed, nothing copied."""
-        audio = np.zeros(48_000, dtype=np.float32)
-        assert resample(audio, 48_000, 48_000) is audio
+        """Matching rates compute and copy nothing."""
+        audio = np.zeros(32_000, dtype=np.float32)
+        assert resample(audio, 32_000, 32_000) is audio
 
     def test_48k_to_32k_keeps_duration_and_pitch(self) -> None:
         """One second stays one second, a 1 kHz tone stays at 1 kHz, as float32."""
@@ -123,22 +112,7 @@ class TestResample:
 
 @pytest.mark.unit
 class TestEngines:
-    """Each runtime gives a score from 0 to 1 per class."""
-
-    def test_litert_applies_the_sigmoid_to_logits(self) -> None:
-        """V2.4's output is logits; the window goes in as one batch of the window length."""
-        logits = np.array([[-2.0, 0.0, 3.0]], dtype=np.float32)
-        interpreter = _fake_interpreter(logits)
-        engine = LiteRtEngine(interpreter, 48_000, 144_000)
-        window = np.ones(144_000, dtype=np.float32)
-
-        scores = engine.scores(window, 1.25)
-
-        np.testing.assert_allclose(scores, flat_sigmoid(logits[0], 0.75))
-        index, batch = interpreter.set_tensor.call_args.args
-        assert index == 3
-        assert batch.shape == (1, 144_000)
-        interpreter.get_tensor.assert_called_once_with(7)
+    """ONNX Runtime engines give a score from 0 to 1 per class."""
 
     def test_onnx_takes_probabilities_as_they_are(self) -> None:
         """V3.0's sigmoid is in its graph: at sensitivity 1 the output is the score."""
@@ -154,7 +128,7 @@ class TestEngines:
         assert feed["audio"].dtype == np.float32
 
     def test_onnx_applies_the_sensitivity(self) -> None:
-        """Another sensitivity rescales the probabilities as V2.4 rescales its logits."""
+        """Another sensitivity rescales the probabilities via the logit slope."""
         session = FakeSession(np.array([[0.1, 0.8]], dtype=np.float32))
         engine = OnnxEngine(session, 32_000, 96_000)
         scores = engine.scores(np.zeros(96_000, dtype=np.float32), 0.5)
@@ -170,14 +144,6 @@ class TestEngines:
         (names, feed), *_ = session.runs
         assert names == ["probabilities"]
         np.testing.assert_allclose(feed["input"], [[53.5, 10.0, 21.0]])
-
-    def test_litert_range_model_takes_place_and_week(self) -> None:
-        """V2.4's meta model gets the same row."""
-        interpreter = _fake_interpreter(np.array([[0.2, 0.7]], dtype=np.float32))
-        probabilities = LiteRtRangeModel(interpreter).probabilities(53.5, 10.0, 21)
-        np.testing.assert_allclose(probabilities, [0.2, 0.7])
-        _, row = interpreter.set_tensor.call_args.args
-        np.testing.assert_allclose(row, [[53.5, 10.0, 21.0]])
 
 
 @pytest.mark.unit
@@ -197,55 +163,33 @@ class TestAllowedClasses:
 
 @pytest.mark.unit
 class TestLoading:
-    """Each model's files go to its own runtime, with its own window."""
+    """Every V3.0 build loads on ONNX Runtime with a 3 s 32 kHz window."""
 
     @pytest.mark.parametrize(
-        ("model", "engine_type", "window"),
-        [
-            (BIRDNET_V2_4, LiteRtEngine, 144_000),
-            (BIRDNET_PLUS_V3_0_12K, OnnxEngine, 96_000),
-            (BIRDNET_PLUS_V3_0_10K_BNL, OnnxEngine, 96_000),
-        ],
+        "model",
+        [BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_12K_FP16, BIRDNET_PLUS_V3_0_10K_BNL],
     )
-    def test_engine_by_runtime(
-        self, tmp_path: Path, model: Any, engine_type: type, window: int
-    ) -> None:
-        """V2.4 on LiteRT at 48 kHz, V3.0 on ONNX Runtime at 32 kHz, three seconds each."""
-        with (
-            patch.object(
-                engine_module, "_onnx_session", return_value=FakeSession(np.zeros(1))
-            ) as onnx,
-            patch.object(
-                engine_module, "_litert_interpreter", return_value=_fake_interpreter(np.zeros(1))
-            ) as litert,
-        ):
+    def test_engine_loads_on_onnx(self, tmp_path: Path, model: Any) -> None:
+        with patch.object(
+            engine_module, "_onnx_session", return_value=FakeSession(np.zeros(1))
+        ) as onnx:
             loaded = load_engine(model, tmp_path, 3)
 
-        assert isinstance(loaded, engine_type)
-        assert loaded.window_samples == window
-        assert loaded.sample_rate_hz == model.sample_rate_hz
-        opened = onnx if engine_type is OnnxEngine else litert
-        opened.assert_called_once_with(tmp_path / model.acoustic.weights.name, 3)
+        assert isinstance(loaded, OnnxEngine)
+        assert loaded.window_samples == 96_000
+        assert loaded.sample_rate_hz == 32_000
+        onnx.assert_called_once_with(tmp_path / model.acoustic.weights.name, 3)
 
     @pytest.mark.parametrize(
-        ("model", "range_type"),
-        [
-            (BIRDNET_V2_4, LiteRtRangeModel),
-            (BIRDNET_PLUS_V3_0_12K, OnnxRangeModel),
-        ],
+        "model",
+        [BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_10K_BNL],
     )
-    def test_range_model_on_one_thread(self, tmp_path: Path, model: Any, range_type: type) -> None:
+    def test_range_model_on_one_thread(self, tmp_path: Path, model: Any) -> None:
         """The range model runs once per week and place: one thread is enough."""
-        with (
-            patch.object(
-                engine_module, "_onnx_session", return_value=FakeSession(np.zeros(1))
-            ) as onnx,
-            patch.object(
-                engine_module, "_litert_interpreter", return_value=_fake_interpreter(np.zeros(1))
-            ) as litert,
-        ):
+        with patch.object(
+            engine_module, "_onnx_session", return_value=FakeSession(np.zeros(1))
+        ) as onnx:
             loaded = load_range_model(model, tmp_path)
 
-        assert isinstance(loaded, range_type)
-        opened = onnx if range_type is OnnxRangeModel else litert
-        opened.assert_called_once_with(tmp_path / model.geo.weights.name, 1)
+        assert isinstance(loaded, OnnxRangeModel)
+        onnx.assert_called_once_with(tmp_path / model.geo.weights.name, 1)

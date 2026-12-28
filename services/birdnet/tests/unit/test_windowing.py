@@ -3,12 +3,14 @@
 import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
-from silvasonic.birdnet.engine import LiteRtEngine
+from silvasonic.birdnet.engine import OnnxEngine
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K
 from silvasonic.birdnet.service import (
     INPUT_SR,
     WINDOW_SAMPLES,
@@ -103,20 +105,14 @@ class TestTailDetection:
         audio = np.zeros(10 * INPUT_SR, dtype=np.float32)
         audio[int(9.5 * INPUT_SR)] = 1.0  # the "call" sits in the final second
 
-        interpreter = MagicMock()
-        interpreter.get_input_details.return_value = [{"index": 0}]
-        interpreter.get_output_details.return_value = [{"index": 1}]
-        fed: dict[str, np.ndarray] = {}
+        session = MagicMock()
+        session.get_inputs.return_value = [SimpleNamespace(name="audio")]
 
-        def set_tensor(_idx: int, chunk: np.ndarray) -> None:
-            fed["chunk"] = chunk
+        def run(_outputs: list[str], feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            hit = feed["audio"].max() > 0
+            return [np.array([[0.99 if hit else 0.01]], dtype=np.float32)]
 
-        def get_tensor(_idx: int) -> np.ndarray:
-            hit = fed["chunk"].max() > 0
-            return np.array([[10.0 if hit else -10.0]], dtype=np.float32)
-
-        interpreter.set_tensor.side_effect = set_tensor
-        interpreter.get_tensor.side_effect = get_tensor
+        session.run.side_effect = run
 
         loop = MagicMock()
 
@@ -142,7 +138,7 @@ class TestTailDetection:
             detections = await service._process_recording(
                 recording,
                 Path("/tmp/fake.wav"),
-                LiteRtEngine(interpreter, INPUT_SR, WINDOW_SAMPLES),
+                OnnxEngine(session, INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 True,
@@ -156,8 +152,8 @@ class TestTailDetection:
         assert det.details["week"] == 23
         # Provenance: the model in its own column, the range model that
         # filtered by location in the details (ADR-0046)
-        assert det.model_id == "birdnet-2-4-55f3e405"
-        assert det.details["geo_model_id"] == "birdnet-meta-model-2-4-2-1226f23f"
+        assert det.model_id == BIRDNET_PLUS_V3_0_12K.acoustic.id
+        assert det.details["geo_model_id"] == BIRDNET_PLUS_V3_0_12K.geo.id
         assert "model_version" not in det.details
         assert det.analyzer == "birdnet"
         assert det.label == "Turdus merula_Eurasian Blackbird"

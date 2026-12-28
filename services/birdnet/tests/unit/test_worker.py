@@ -12,7 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from silvasonic.birdnet.models import ModelFileError
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, ModelFileError
 from silvasonic.birdnet.service import BirdNETService
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
 from silvasonic.core.database.pull import MAX_ATTEMPTS, ClaimLostError
@@ -70,9 +70,9 @@ class TestBirdNETServiceUnit:
         return would end the container, and the Controller would create it
         again within seconds.
         """
-        mock_service.birdnet_config = BirdnetSettings()
+        mock_service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         mock_service.station_config = MagicMock()
-        model_files.side_effect = ModelFileError("model.tflite has SHA-256 00, pinned is 55")
+        model_files.side_effect = ModelFileError("model.onnx has SHA-256 00, pinned is 55")
         stop_soon(mock_service)
 
         with patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim:
@@ -95,7 +95,7 @@ class TestBirdNETServiceUnit:
         stop_soon: Callable[[BirdNETService], None],
     ) -> None:
         """A database that describes the model differently gets no results from it."""
-        mock_service.birdnet_config = BirdnetSettings()
+        mock_service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         mock_service.station_config = MagicMock()
         model_registration.side_effect = AnalysisModelConflictError("different license")
         stop_soon(mock_service)
@@ -105,7 +105,7 @@ class TestBirdNETServiceUnit:
 
         assert mock_service._shutdown_event.is_set(), "run() returned before it was stopped"
 
-        model_registration.assert_awaited_once_with(mock_service.model)
+        model_registration.assert_awaited_once_with(BIRDNET_PLUS_V3_0_10K_BNL)
         claim.assert_not_awaited()
         assert mock_service.health._components["birdnet"]["healthy"] is False
 

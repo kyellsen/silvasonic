@@ -64,7 +64,6 @@ MODELS = (
     "birdnet-plus-3.0-12k",
     "birdnet-plus-3.0-12k-fp16",
     "birdnet-plus-3.0-10k-bnl",
-    "birdnet-2.4",
 )
 PROBE_MEMORY = "1536m"
 #: How often the probe's cgroup and the Recorder's segments are read.
@@ -332,16 +331,16 @@ def limit_for(private_peak_mib: float) -> int:
     return math.ceil(1.5 * private_peak_mib / 64) * 64
 
 
-def auto_choice(limits: Mapping[str, int], board_mib: int, *, bats: bool) -> str:
-    """What ``auto`` would choose with these limits: the best that fits, else V2.4."""
+def auto_choice(limits: Mapping[str, int], board_mib: int, *, bats: bool) -> str | None:
+    """What ``auto`` would choose with these limits: the best V3.0 build that fits, or ``None``."""
     budget = (
         board_mib - HOST_RESERVE_MIB - TIER1_LIMITS_MIB - RECORDERS * RECORDER_LIMIT_MIB
         - (BATS_LIMIT_MIB if bats else 0)
     )  # fmt: skip
-    for model in MODELS[:-1]:
+    for model in MODELS:
         if model in limits and limits[model] <= budget:
             return model
-    return MODELS[-1]
+    return None
 
 
 def species_at(detections: list[dict[str, Any]], threshold: float) -> Counter[str]:
@@ -402,27 +401,27 @@ def evaluate(out: Path, sample_size: int = 20) -> str:
     lines += ["", "## What `auto` would choose with these limits", ""]
     for board, mib in BOARDS.items():
         for bats in (False, True):
-            choice = auto_choice(limits, mib, bats=bats)
+            choice = auto_choice(limits, mib, bats=bats) or "none (hold)"
             lines.append(f"- {board}, bat worker {'on' if bats else 'off'}: {choice}")
     lines += ["", "## Species", ""]
     found = {
         m: {t: species_at(r["detections"], t) for t in (0.5, 0.25)} for m, r in results.items()
     }
     for threshold in (0.5, 0.25):
-        lines.append(f"At {threshold} or more (V3.0's scale is not V2.4's: compare the ranks too):")
+        lines.append(f"At {threshold} or more:")
         for model, by_t in found.items():
             top = ", ".join(f"{s} {n}" for s, n in by_t[threshold].most_common(10))
             lines.append(f"- {model}: {len(by_t[threshold])} species. Top: {top}")
         lines.append("")
-    if "birdnet-2.4" in found:
-        old = set(found["birdnet-2.4"][0.5])
+    if "birdnet-plus-3.0-12k" in found:
+        full = set(found["birdnet-plus-3.0-12k"][0.5])
         for model, by_t in found.items():
-            if model == "birdnet-2.4":
+            if model == "birdnet-plus-3.0-12k":
                 continue
-            new = set(by_t[0.5])
+            other = set(by_t[0.5])
             lines.append(
-                f"- {model} against V2.4 at 0.5: both {len(new & old)},"
-                f" only {model} {sorted(new - old)}, only V2.4 {sorted(old - new)}"
+                f"- {model} against 12K at 0.5: both {len(other & full)},"
+                f" only {model} {sorted(other - full)}, only 12K {sorted(full - other)}"
             )
     report = "\n".join(lines) + "\n"
     (out / "report.md").write_text(report, encoding="utf-8")

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import soundfile as sf
-from silvasonic.birdnet.engine import LiteRtEngine
+from silvasonic.birdnet.engine import OnnxEngine
 from silvasonic.birdnet.service import (
     CONTIGUITY_TOLERANCE_S,
     INPUT_SR,
@@ -60,23 +60,17 @@ def _inline_loop() -> MagicMock:
     return loop
 
 
-def _fake_interpreter() -> MagicMock:
-    """A model that scores a hit for every window holding non-silent audio."""
-    interpreter = MagicMock()
-    interpreter.get_input_details.return_value = [{"index": 0}]
-    interpreter.get_output_details.return_value = [{"index": 1}]
-    fed: dict[str, np.ndarray] = {}
+def _fake_session() -> MagicMock:
+    """An ONNX session stand-in that scores a hit for every non-silent window."""
+    session = MagicMock()
+    session.get_inputs.return_value = [SimpleNamespace(name="audio")]
 
-    def set_tensor(_idx: int, chunk: np.ndarray) -> None:
-        fed["chunk"] = chunk
+    def run(_outputs: list[str], feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+        hit = np.abs(feed["audio"]).max() > 0
+        return [np.array([[0.99 if hit else 0.01]], dtype=np.float32)]
 
-    def get_tensor(_idx: int) -> np.ndarray:
-        hit = np.abs(fed["chunk"]).max() > 0
-        return np.array([[10.0 if hit else -10.0]], dtype=np.float32)
-
-    interpreter.set_tensor.side_effect = set_tensor
-    interpreter.get_tensor.side_effect = get_tensor
-    return interpreter
+    session.run.side_effect = run
+    return session
 
 
 @pytest.mark.unit
@@ -184,7 +178,7 @@ class TestSeamWindow:
             detections = await service._process_recording(
                 recording,
                 current_path,
-                LiteRtEngine(_fake_interpreter(), INPUT_SR, WINDOW_SAMPLES),
+                OnnxEngine(_fake_session(), INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,
@@ -218,7 +212,7 @@ class TestSeamWindow:
             detections = await service._process_recording(
                 recording,
                 Path("/tmp/current.wav"),
-                LiteRtEngine(_fake_interpreter(), INPUT_SR, WINDOW_SAMPLES),
+                OnnxEngine(_fake_session(), INPUT_SR, WINDOW_SAMPLES),
                 ["Turdus merula_Eurasian Blackbird"],
                 np.array([True]),
                 False,

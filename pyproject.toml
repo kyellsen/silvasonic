@@ -177,11 +177,6 @@ include = ["central", "conftest.py", "deploy/layout", "deploy/provision", "deplo
 # a new service included.
 extra-paths = ["scripts", "deploy/layout", "deploy/provision", "deploy/slot/usr/local/libexec"]
 
-[tool.ty.analysis]
-# The BirdNET spikes (scripts/spikes/birdnet/) import birdnetlib, which the
-# workspace does not install.
-allowed-unresolved-imports = ["birdnetlib.**"]
-
 [tool.ty.rules]
 # Off in ty's defaults, on in mypy's strict mode: a name bound on some paths
 # only, and a generic without its type arguments (disallow_any_generics).

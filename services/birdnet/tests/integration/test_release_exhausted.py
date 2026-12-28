@@ -16,7 +16,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_V2_4
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_PLUS_V3_0_12K
 from silvasonic.birdnet.service import BirdNETService
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
@@ -29,7 +29,7 @@ from silvasonic.core.schemas.analysis import (
 )
 from sqlalchemy import Engine, event
 
-V24 = BIRDNET_V2_4.key
+M12K = BIRDNET_PLUS_V3_0_12K.key
 BNL = BIRDNET_PLUS_V3_0_10K_BNL.key
 START = datetime(2026, 6, 1, 4, 0, tzinfo=UTC)
 
@@ -88,18 +88,18 @@ class TestReleaseExhausted:
     async def test_releases_what_another_model_gave_up(self, station_db: Path) -> None:
         ids = await _recordings(
             [
-                {"birdnet": _given_up(V24)},  # another model: released
+                {"birdnet": _given_up(M12K)},  # another model: released
                 {"birdnet": _given_up(BNL)},  # the model in use: stays
-                {"birdnet": _given_up(None)},  # from before: counts as V2.4, released
+                {"birdnet": _given_up(None)},  # from before model tracking: released
                 {"birdnet": AnalysisState.failed().to_json()},  # another reason: stays
                 {"birdnet": AnalysisState.done(2).to_json()},
                 {"bats": _given_up("bsg-bat-r1")},  # another analyzer: stays
-                {"birdnet": _given_up(V24), "bats": AnalysisState.done(0).to_json()},
+                {"birdnet": _given_up(M12K), "bats": AnalysisState.done(0).to_json()},
             ]
         )
         before = await _states(ids)
 
-        released = await release_exhausted("birdnet", BNL, legacy_model=V24)
+        released = await release_exhausted("birdnet", BNL, legacy_model="")
 
         after = await _states(ids)
         assert released == 3
@@ -111,12 +111,12 @@ class TestReleaseExhausted:
     async def test_walks_the_table_in_steps(self, station_db: Path) -> None:
         """Seven recordings, three per step: every one is reached, a deleted one never."""
         ids = await _recordings(
-            [{"birdnet": _given_up(V24)} for _ in range(7)], deleted=frozenset({4})
+            [{"birdnet": _given_up(M12K)} for _ in range(7)], deleted=frozenset({4})
         )
         steps: list[None] = []
 
         released = await release_exhausted(
-            "birdnet", BNL, legacy_model=V24, chunk_rows=3, each_chunk=lambda: steps.append(None)
+            "birdnet", BNL, legacy_model="", chunk_rows=3, each_chunk=lambda: steps.append(None)
         )
 
         after = await _states(ids)
@@ -126,7 +126,7 @@ class TestReleaseExhausted:
 
     async def test_recordings_with_the_same_start_are_all_reached(self, station_db: Path) -> None:
         """Two microphones start a segment at the same second: a step never splits them."""
-        ids = await _recordings([{"birdnet": _given_up(V24)} for _ in range(4)])
+        ids = await _recordings([{"birdnet": _given_up(M12K)} for _ in range(4)])
         async with get_session() as session:
             for rid in ids:
                 row = await session.get(Recording, rid)
@@ -134,7 +134,7 @@ class TestReleaseExhausted:
                 row.started_at = START
             await session.commit()
 
-        released = await release_exhausted("birdnet", BNL, legacy_model=V24, chunk_rows=3)
+        released = await release_exhausted("birdnet", BNL, legacy_model="", chunk_rows=3)
 
         assert released == 4
 
@@ -162,7 +162,7 @@ class TestReleaseExhausted:
         writer.execute("BEGIN IMMEDIATE")
         try:
             released = await asyncio.wait_for(
-                release_exhausted("birdnet", BNL, legacy_model=V24, chunk_rows=2), timeout=3
+                release_exhausted("birdnet", BNL, legacy_model="", chunk_rows=2), timeout=3
             )
         finally:
             writer.execute("ROLLBACK")
@@ -179,7 +179,7 @@ class TestReleaseExhausted:
 
     async def test_an_entry_changed_since_the_read_stays(self, station_db: Path) -> None:
         """A worker claims a recording between the read and the write: the claim stays."""
-        claimed, given_up = await _recordings([{"birdnet": _given_up(V24)} for _ in range(2)])
+        claimed, given_up = await _recordings([{"birdnet": _given_up(M12K)} for _ in range(2)])
         claim = {"birdnet": {"state": "running", "claimed_at": START.isoformat(), "attempt": 1}}
         done: list[None] = []
 
@@ -199,7 +199,7 @@ class TestReleaseExhausted:
 
         event.listen(_engine(), "after_cursor_execute", claim_after_the_read)
         try:
-            released = await release_exhausted("birdnet", BNL, legacy_model=V24)
+            released = await release_exhausted("birdnet", BNL, legacy_model="")
         finally:
             event.remove(_engine(), "after_cursor_execute", claim_after_the_read)
 
@@ -235,9 +235,9 @@ class TestWorkerAcrossModelChanges:
         a, b = await _recordings([{}, {}])
         svc = self._service()
 
-        svc.model = BIRDNET_V2_4
+        svc.model = BIRDNET_PLUS_V3_0_12K
         await self._give_up(svc, a)
-        assert (await _states([a]))[0]["birdnet"]["model"] == V24
+        assert (await _states([a]))[0]["birdnet"]["model"] == M12K
 
         # A restart without a change releases nothing
         await svc._release_exhausted()
@@ -251,6 +251,6 @@ class TestWorkerAcrossModelChanges:
         assert (await _states([b]))[0]["birdnet"]["model"] == BNL
 
         # B -> A: what B gave up waits again
-        svc.model = BIRDNET_V2_4
+        svc.model = BIRDNET_PLUS_V3_0_12K
         await svc._release_exhausted()
         assert await _states([a, b]) == [{}, {}]

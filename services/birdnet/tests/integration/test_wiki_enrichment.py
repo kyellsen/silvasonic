@@ -19,7 +19,13 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from silvasonic.birdnet.species import ANALYZER, ensure_species, label_species_id, v24_label
+from silvasonic.birdnet.species import (
+    ANALYZER,
+    ModelLabel,
+    ensure_species,
+    label_species_id,
+    split_label,
+)
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.session import get_session
@@ -32,10 +38,23 @@ from silvasonic.core.enrichment.wiki_enricher import (
     enrich_if_needed,
     labels_to_enrich,
 )
+from silvasonic.core.schemas.species import SpeciesCategory
 from sqlalchemy import update
 
-BLACKBIRD = "Turdus merula_Eurasian Blackbird"
-LABEL_SET = "birdnet-2-4"
+BLACKBIRD = "Turdus merula_Common Blackbird"
+LABEL_SET = "birdnet-plus-3-0-global-12k"
+
+
+def _label(raw: str, category: SpeciesCategory = "bird") -> ModelLabel:
+    scientific, common = split_label(raw)
+    return ModelLabel(
+        label=raw,
+        scientific_name=scientific,
+        category=category,
+        common_names={"en": common} if common else {},
+    )
+
+
 IMAGE_URL = "https://upload.wikimedia.org/wikipedia/commons/a/a9/Blackbird.jpg"
 ATTRIBUTION = ImageAttribution(
     author="Andreas Trepte",
@@ -77,7 +96,7 @@ async def test_enrichment_is_stored_and_then_served_from_the_row(
     wiki_enricher._next_attempt.clear()
 
     async with get_session() as session:
-        await ensure_species(session, [v24_label(BLACKBIRD)], LABEL_SET)
+        await ensure_species(session, [_label(BLACKBIRD)], LABEL_SET)
         await session.commit()
 
     fetch = AsyncMock(side_effect=_fake_fetch)
@@ -110,7 +129,7 @@ async def test_enrichment_is_stored_and_then_served_from_the_row(
     assert row.image_license == "CC BY-SA 2.5"
     assert row.image_license_url == "https://creativecommons.org/licenses/by-sa/2.5"
     # What BirdNET registered is untouched
-    assert row.common_names == {"en": "Eurasian Blackbird"}
+    assert row.common_names == {"en": "Common Blackbird"}
     assert row.category == "bird"
 
 
@@ -126,7 +145,7 @@ async def test_another_spelling_of_the_species_finds_its_row(
     await check_database_connection()
     wiki_enricher._next_attempt.clear()
     async with get_session() as session:
-        await ensure_species(session, [v24_label(BLACKBIRD)], LABEL_SET)
+        await ensure_species(session, [_label(BLACKBIRD)], LABEL_SET)
         await session.commit()
 
     with (
@@ -141,7 +160,7 @@ async def test_another_spelling_of_the_species_finds_its_row(
         patch("silvasonic.core.enrichment.wiki_enricher._download_image", new=_fake_download),
         patch("silvasonic.core.enrichment.wiki_enricher.asyncio.sleep", new=AsyncMock()),
     ):
-        result = await _enrich("Turdus merula_Common Blackbird", tmp_path)
+        result = await _enrich("Turdus merula_Eurasian Blackbird", tmp_path)
 
     assert result.settled is True
     async with get_session() as session:
@@ -262,11 +281,12 @@ def _real_lookup(wikimedia: FakeWikimedia) -> Generator[None]:
         yield
 
 
-async def _register(*labels: str) -> None:
+async def _register(*labels: str | ModelLabel) -> None:
     await check_database_connection()
     wiki_enricher._next_attempt.clear()
+    model_labels = [_label(item) if isinstance(item, str) else item for item in labels]
     async with get_session() as session:
-        await ensure_species(session, [v24_label(label) for label in labels], LABEL_SET)
+        await ensure_species(session, model_labels, LABEL_SET)
         await session.commit()
 
 
@@ -379,7 +399,13 @@ async def test_offline_station_keeps_the_species_queued_and_the_row_untouched(
 async def test_seed_lists_species_lacking_description_or_picture(station_db: Path) -> None:
     """Sound classes and complete rows are left out; a missing picture alone is enough."""
     great_tit = "Parus major_Great Tit"
-    await _register(BLACKBIRD, ROBIN, great_tit, "Engine_Engine", "Human vocal_Human vocal")
+    await _register(
+        BLACKBIRD,
+        ROBIN,
+        great_tit,
+        _label("Engine_Engine", "environment"),
+        _label("Human vocal_Human vocal", "environment"),
+    )
     async with get_session() as session:
         await session.execute(
             update(Species)

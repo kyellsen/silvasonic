@@ -1,10 +1,9 @@
-"""The worker runs the Controller's model, inside its limit, and steps down a chain.
+"""The worker runs the configured V3.0 build inside its limit and steps down to BNL (R3, D4).
 
-The Controller chooses the model with the worker's memory limit and names it
-in ``SILVASONIC_BIRDNET_MODEL`` (ADR-0020, ADR-0046).  The worker checks the
-model's peak against its own ``memory.max`` once more; a model above it, or
-one that does not load, gives way to the next smaller one: 12K, 12K FP16,
-BNL, V2.4.  Where none fits or loads, the worker holds.
+The fallback chain runs 12K -> 12K FP16 -> BNL and stops at BNL.  Where BNL
+does not fit the cgroup ``memory.max`` or fails to load, the worker holds with
+``hold_unhealthy`` and a reason naming both the memory it has and the memory
+it needs.
 """
 
 from __future__ import annotations
@@ -19,8 +18,6 @@ import pytest
 from silvasonic.birdnet.models import (
     BIRDNET_PLUS_V3_0_10K_BNL,
     BIRDNET_PLUS_V3_0_12K,
-    BIRDNET_PLUS_V3_0_12K_FP16,
-    BIRDNET_V2_4,
     PINNED,
 )
 from silvasonic.birdnet.service import BirdNETService, memory_max_mib
@@ -29,6 +26,8 @@ from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 from structlog.testing import capture_logs
 
 TWELVE_K: RunnableModelKey = "birdnet-plus-3.0-12k"
+FP16: RunnableModelKey = "birdnet-plus-3.0-12k-fp16"
+BNL: RunnableModelKey = "birdnet-plus-3.0-10k-bnl"
 
 
 @pytest.fixture
@@ -94,7 +93,7 @@ class TestMemoryMax:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("model_registration")
 class TestTheControllersChoice:
-    """``SILVASONIC_BIRDNET_MODEL`` names the model; the setting no longer does."""
+    """``SILVASONIC_BIRDNET_MODEL`` names the build; invalid values fall back to the setting."""
 
     async def test_runs_the_model_the_controller_named(
         self, tmp_path: Path, model_runtime: SimpleNamespace, memory_max: Callable[[str], None]
@@ -119,14 +118,14 @@ class TestTheControllersChoice:
 
         (event,) = _events(logs, "birdnet.model_variable_invalid")
         assert event["log_level"] == "error"
-        assert _loaded(model_runtime) == [BIRDNET_V2_4.key]
+        assert _loaded(model_runtime) == [TWELVE_K]
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("model_registration")
 class TestTheChain:
-    """From the model asked for down to V2.4, one model at a time."""
+    """Table-driven worker chain from 12K down to BNL, holding when BNL does not fit or load."""
 
     async def test_each_failure_gives_way_to_the_next_smaller_model(
         self, tmp_path: Path, model_runtime: SimpleNamespace
@@ -142,22 +141,35 @@ class TestTheChain:
         with capture_logs() as logs:
             await service.run()
 
-        assert _loaded(model_runtime) == [
-            TWELVE_K,
-            BIRDNET_PLUS_V3_0_12K_FP16.key,
-            BIRDNET_PLUS_V3_0_10K_BNL.key,
-        ]
+        assert _loaded(model_runtime) == [TWELVE_K, FP16, BNL]
         assert service.model is BIRDNET_PLUS_V3_0_10K_BNL
         (fallback,) = _events(logs, "birdnet.model_fallback")
         assert fallback["log_level"] == "error"
         assert fallback["model"] == TWELVE_K
-        assert fallback["running_on"] == BIRDNET_PLUS_V3_0_10K_BNL.key
+        assert fallback["running_on"] == BNL
         assert fallback["error"] == "12K not in the image"
+
+    async def test_holds_when_bnl_itself_fails_to_load(
+        self,
+        tmp_path: Path,
+        model_runtime: SimpleNamespace,
+        stop_soon: Callable[[BirdNETService], None],
+    ) -> None:
+        model_runtime.load_engine.side_effect = RuntimeError("BNL weights unreadable")
+        service = _service(tmp_path, BNL)
+        stop_soon(service)
+
+        await service.run()
+
+        assert _loaded(model_runtime) == [BNL]
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert "BNL weights unreadable" in birdnet["details"]
 
     async def test_a_model_above_the_limit_is_not_loaded_at_all(
         self, tmp_path: Path, model_runtime: SimpleNamespace, memory_max: Callable[[str], None]
     ) -> None:
-        """A limit set by hand below the model's peak: no OOM kill, the next model that fits."""
+        """A limit set below 12K's peak skips to BNL without triggering OOM."""
         memory_max(str(640 * 1024 * 1024))
         service = _service(tmp_path, TWELVE_K)
         service._shutdown_event.set()
@@ -165,66 +177,66 @@ class TestTheChain:
         with capture_logs() as logs:
             await service.run()
 
-        assert _loaded(model_runtime) == [BIRDNET_PLUS_V3_0_10K_BNL.key]
+        assert _loaded(model_runtime) == [BNL]
         (event,) = _events(logs, "birdnet.model_too_large")
         assert event["log_level"] == "error"
         assert event["peak_mib"] == memory_of(TWELVE_K).peak_mib
         assert event["memory_max_mib"] == 640
-        assert event["running_on"] == BIRDNET_PLUS_V3_0_10K_BNL.key
+        assert event["running_on"] == BNL
         assert _events(logs, "birdnet.model_fallback") == [], "nothing failed to load"
 
-    async def test_where_no_model_fits_the_worker_holds(
+    @pytest.mark.parametrize(
+        ("setting", "limit_mib", "expected_model", "expected_needed_mib"),
+        [
+            # Fresh station default ("auto"):
+            ("auto", None, TWELVE_K, None),
+            ("auto", 1152, TWELVE_K, None),  # 8 GB Pi 5 native unit
+            ("auto", 1088, TWELVE_K, None),
+            ("auto", 800, BNL, None),
+            ("auto", 768, BNL, None),
+            # Too small for BNL's limit (768 MiB): stated hold
+            ("auto", 767, None, 768),
+            ("auto", 512, None, 768),  # 4 GB Pi 5 native unit default
+            ("auto", 400, None, 768),
+            # Explicit build name checked against peak_mib:
+            (TWELVE_K, 1088, TWELVE_K, None),
+            (TWELVE_K, 640, BNL, None),
+            (TWELVE_K, 400, None, 479),
+            (BNL, 512, BNL, None),
+            (BNL, 128, None, 479),
+        ],
+    )
+    async def test_chain_by_memory_limit(
         self,
         tmp_path: Path,
         model_runtime: SimpleNamespace,
         memory_max: Callable[[str], None],
         stop_soon: Callable[[BirdNETService], None],
-    ) -> None:
-        memory_max(str(128 * 1024 * 1024))
-        service = _service(tmp_path, TWELVE_K)
-        stop_soon(service)
-
-        await service.run()
-
-        assert _loaded(model_runtime) == []
-        birdnet = service.health.get_status()["components"]["birdnet"]
-        assert birdnet["healthy"] is False
-        assert "128 MiB" in birdnet["details"]
-
-
-@pytest.mark.unit
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("model_registration")
-class TestAutoWithoutTheController:
-    """A worker started by hand with ``auto``: the best model under its own limit."""
-
-    @pytest.mark.parametrize(
-        ("limit_mib", "model"),
-        [
-            (None, TWELVE_K),
-            (1088, TWELVE_K),
-            (800, BIRDNET_PLUS_V3_0_10K_BNL.key),
-            (700, BIRDNET_V2_4.key),
-            (400, BIRDNET_V2_4.key),
-        ],
-    )
-    async def test_best_under_the_limit(
-        self,
-        tmp_path: Path,
-        model_runtime: SimpleNamespace,
-        memory_max: Callable[[str], None],
+        setting: str,
         limit_mib: int | None,
-        model: str,
+        expected_model: RunnableModelKey | None,
+        expected_needed_mib: int | None,
     ) -> None:
         if limit_mib is not None:
             memory_max(str(limit_mib * 1024 * 1024))
         service = _service(tmp_path)
-        service.birdnet_config = BirdnetSettings(model="auto")
-        service._shutdown_event.set()
+        service.birdnet_config = BirdnetSettings(model=setting)  # ty: ignore[invalid-argument-type]
+        if expected_model is None:
+            stop_soon(service)
+        else:
+            service._shutdown_event.set()
 
         with capture_logs() as logs:
             await service.run()
 
-        assert _loaded(model_runtime) == [model]
-        assert service.model is PINNED[model]
-        assert _events(logs, "birdnet.model_too_large") == [], "auto names no model"
+        if expected_model is not None:
+            assert _loaded(model_runtime) == [expected_model]
+            assert service.model is PINNED[expected_model]
+            if setting == "auto":
+                assert _events(logs, "birdnet.model_too_large") == []
+        else:
+            assert _loaded(model_runtime) == []
+            birdnet = service.health.get_status()["components"]["birdnet"]
+            assert birdnet["healthy"] is False
+            assert f"{limit_mib} MiB" in birdnet["details"]
+            assert f"{expected_needed_mib} MiB" in birdnet["details"]

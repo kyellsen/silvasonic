@@ -1,11 +1,12 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from silvasonic.birdnet.engine import LiteRtEngine
+from silvasonic.birdnet.engine import OnnxEngine
 from silvasonic.birdnet.service import INPUT_SR, WINDOW_SAMPLES, BirdNETService
 
 
@@ -57,18 +58,10 @@ class TestClipExtraction:
         # Actually it's easier to assert that slice is properly requested
         # without running the full massive run_loop.
 
-        mock_interpreter = MagicMock()
-        mock_interpreter.get_input_details.return_value = [{"index": 0}]
-        mock_interpreter.get_output_details.return_value = [{"index": 0}]
-
-        # Simulate an immediate positive hit for the first 3s
-        def mock_infer() -> None:
-            # Return high score array so index 0 is > threshold
-            res = np.full((1, 2), -10.0, dtype=np.float32)
-            res[0, 0] = 5.0
-            mock_interpreter.get_tensor.return_value = res
-
-        mock_interpreter.invoke.side_effect = mock_infer
+        mock_session = MagicMock()
+        mock_session.get_inputs.return_value = [SimpleNamespace(name="audio")]
+        # Return high probability for index 0 (> threshold)
+        mock_session.run.return_value = [np.array([[0.99, 0.01]], dtype=np.float32)]
 
         # To speed up test, stop processing immediately after first window iteration
         service._shutdown_event = MagicMock()
@@ -96,7 +89,7 @@ class TestClipExtraction:
             detections = await service._process_recording(
                 recording,
                 Path("/tmp/fake.wav"),
-                LiteRtEngine(mock_interpreter, INPUT_SR, WINDOW_SAMPLES),
+                OnnxEngine(mock_session, INPUT_SR, WINDOW_SAMPLES),
                 labels,
                 allowed_mask,
                 loc_filter_active=False,
@@ -131,16 +124,9 @@ class TestClipExtraction:
 
         mock_loop.run_in_executor.side_effect = run_in_executor_mock
 
-        mock_interpreter = MagicMock()
-        mock_interpreter.get_input_details.return_value = [{"index": 0}]
-        mock_interpreter.get_output_details.return_value = [{"index": 0}]
-
-        def mock_infer() -> None:
-            res = np.full((1, 2), -10.0, dtype=np.float32)
-            res[0, 0] = 5.0
-            mock_interpreter.get_tensor.return_value = res
-
-        mock_interpreter.invoke.side_effect = mock_infer
+        mock_session = MagicMock()
+        mock_session.get_inputs.return_value = [SimpleNamespace(name="audio")]
+        mock_session.run.return_value = [np.array([[0.99, 0.01]], dtype=np.float32)]
         service._shutdown_event = MagicMock()
         service._shutdown_event.is_set.side_effect = [False, True]
 
@@ -161,7 +147,7 @@ class TestClipExtraction:
             detections = await service._process_recording(
                 recording,
                 Path("/tmp/fake.wav"),
-                LiteRtEngine(mock_interpreter, INPUT_SR, WINDOW_SAMPLES),
+                OnnxEngine(mock_session, INPUT_SR, WINDOW_SAMPLES),
                 labels,
                 allowed_mask,
                 loc_filter_active=False,
