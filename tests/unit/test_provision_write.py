@@ -4967,7 +4967,9 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         def _confirm(text: str) -> str:
             prompts.append(text)
             # Replace disk contents in place (same inode/device node/model/serial/size).
-            shutil.copyfile(p_b, p)
+            # `cp` skips the holes. shutil.copyfile writes all 64 GB on a file system without
+            # reflinks, such as ext4 on a CI runner.
+            subprocess.run(["cp", "--sparse=always", str(p_b), str(p)], check=True)
             swapped_fp["fp"] = _sparse_disk_fingerprint(p)
             return "READER-WIPE-1"
 
