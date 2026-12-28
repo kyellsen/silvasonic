@@ -2,7 +2,7 @@
 
 > **Target:** v0.16.0 — Every class a model reports is shown as what it is: an animal of its group, a sound that is no species, or a human voice
 >
-> **Status:** 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Of Phase 1 the Station API's part is built, the interface's part is ordered. Where Phases 6 and 7 stand to v1.0.0 is open, see [Open: Kyell decides](#open-kyell-decides))
+> **Status:** 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is built except for the fleet's Console. Since 2026-12-28 Phases 1, 4 and 8 are a condition of v1.0.0 (owner). Where Phases 6 and 7 stand to v1.0.0 is open, see [Open: Kyell decides](#open-kyell-decides))
 >
 > **References:** [ADR-0045](../../adr/0045-rust-signal-kernels.md), [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md) (*Proposed*), [Milestone v0.15.0](milestone_0_15_0.md), [Prior-art survey](../research/prior_art_2026_11.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -12,27 +12,31 @@
 
 ## Overview
 
-**AS-IS (2026-12-10):**
+**AS-IS (2026-12-10; the points on the interface, V3.0 and several models on 2026-12-28):**
 
 *   **The data model and the Station API carry every group.** A Species has one of eleven categories and is a species or a sound class (`silvasonic.core.schemas.species`); `category` filters detections, species and statistics.
-*   **The interface knows three groups:** all, birds and bats. At "all" the list of detections holds sound classes and human voices between the animals, and every class that is neither bird nor bat gets the same sign.
+*   **The interface offers every group the station has heard,** each with its own sign, and keeps sound classes and human voices apart from the animals (since v0.9.3). The fleet's Console does not show the groups.
 *   **BirdNET+ V3.0 reports more than birds:** insects, amphibians and mammals, sound classes such as engines, sirens and gunshots, and human voices. A search on 2026-12-10 found a published accuracy for its birds only.
 *   **A second model hears insects above BirdNET's range.** BirdNET hears up to 16 kHz. [EuroInsectNet](https://huggingface.co/HearTheSpecies/InsectNet) covers 80 European grasshoppers, crickets and cicadas from audio at 96 kHz, so up to 48 kHz; its card reports a macro F1 of 0.67 on the authors' test set (read on 2026-12-10). Its licence is CC BY-NC-SA 4.0 and it comes as PyTorch weights only. Nothing of it has run here.
-*   **V3.0 is not the default model.** Its measurement on the Raspberry Pi is a task of [v0.15.0](milestone_0_15_0.md).
+*   **What V3.0 can name** (its 12K label list): 9,788 birds, 802 insects, 649 amphibians, 419 mammals (some thirty of them bats), 35 fish, 15 reptiles, one arachnid, and 16 sound classes. German names are missing for 667 of the insects and 403 of the amphibians.
+*   **V3.0 is not the default model yet,** though the first station has run it since 2026-12-17. V2.4 is removed as a task of [v0.15.0](milestone_0_15_0.md).
+*   **V3.0's bats are filed as mammals:** its label list knows only the class Mammalia, and nothing sets the order Chiroptera apart.
+*   **Two models on one recording are not thought through in the figures:** the statistics add up two analyzers and refuse a time range with two models of one analyzer (`refuse_mixed_models` in `services/api/src/silvasonic/api/routes/stats.py`). A range that reaches back before the change from V2.4 to V3.0 is therefore refused.
 *   **No rule says what a station does with audio in which a person speaks.**
 *   **A recording does not say with which gain its samples were written,** and a microphone has no calibration on record. A sound level computed later from the archive needs both.
 
-**TO-BE:** the seven phases below. They depend on little of each other:
+**TO-BE:** the eight phases below. They depend on little of each other:
 
 | Phase | Needs | Can start |
 | --- | --- | --- |
 | 1 Groups in the interface | nothing | now |
 | 2 The capture facts a level needs | the Rust Recorder on `main` ([ADR-0051](../../adr/0051-rust-recorder-and-flac-first-storage.md)) | after the Recorder has merged; done before 2027-01-01 |
-| 3 Audio that holds speech | a decision | the design now; decided before V3.0 is the default on a station outdoors |
-| 4 V3.0 as the default | v0.15.0's measurement on native units | with v0.15.0 |
+| 3 Audio that holds speech | a decision | the design now; decided before a station runs outdoors for good |
+| 4 V3.0 as the only bird model | the removal of V2.4 (v0.15.0) | next after v0.9.7 |
 | 5 Noise | Phases 2 and 4, the environmental data model of ADR-0053 | in winter, after those |
 | 6 Validation of the groups | recordings from the field | late winter 2027 (amphibians), early summer 2027 (grasshoppers and crickets) |
 | 7 Insects above BirdNET's range | a yes to fetching the weights; for its validation, recordings of summer 2027 | the trial at the desk, at any time |
+| 8 Several models on one recording | a design, then nothing | the design now; built before the bat worker is switched on beside V3.0 |
 
 ---
 
@@ -43,11 +47,11 @@
 ### Tasks
 
 - [x] The Station API gives the figures of each species category in a time window (species and detections), and says whether an accuracy is published for that group (`GET /stats/categories`; the export of detections names category and validation in every row)
-- [ ] Discover builds its group switch from those figures; a group the station has not heard is not offered
-- [ ] Sound classes and human voices have a place of their own and never stand between the animals in a list, a count or an export
-- [ ] A sign of its own for each group
-- [ ] A class without a common name in the language of the interface shows its scientific name
-- [ ] The figures of a group without a published accuracy carry the mark "unvalidated" wherever they are shown, the export included
+- [x] Discover builds its group switch from those figures; a group the station has not heard is not offered (`3608371a`, `web/src/lib/discover/filters.test.ts`, `web/e2e/discover.spec.ts`)
+- [x] Sound classes and human voices have a place of their own and never stand between the animals in a list, a count or an export (`filters.test.ts`, `export.test.ts`, `web/e2e/discover-tabs.spec.ts`)
+- [x] A sign of its own for each group (`b7b4500c`, `web/src/lib/species/category-icon.ts`: a new category without a sign fails type-checking)
+- [x] A class without a common name in the language of the interface shows its scientific name (`web/src/lib/species/name.test.ts`)
+- [x] The figures of a group without a published accuracy carry the mark "unvalidated" in Discover, on the species page and in the statistics, and in every row of the export (`UnvalidatedNotice.svelte`, `services/api/src/silvasonic/api/export.py`)
 - [ ] The fleet's Console shows the same groups
 
 ---
@@ -78,16 +82,18 @@ Species and levels can be computed again from archived audio. An unknown referen
 
 ---
 
-## Phase 4: BirdNET+ V3.0 as the Default
+## Phase 4: BirdNET+ V3.0 as the Only Bird Model
 
-**Goal:** A station reports the groups of Phase 1 by itself.
+**Goal:** Every class V3.0 can report arrives in the group it belongs to, in the backend and in the interface.
 
-The measurement and the change of the default are tasks of [v0.15.0](milestone_0_15_0.md) and are not repeated here.
+The removal of V2.4 and the measurement of the builds are tasks of [v0.15.0](milestone_0_15_0.md) and are not repeated here.
 
 ### Tasks
 
 - [ ] On a station that runs V3.0, its animal groups, sound classes and human voices arrive in the places Phase 1 built
-- [ ] A stored class's record type agrees with its category before V3.0 is the default: today V3.0 stores *Homo sapiens* as a species under the category `human`, and an animal of a taxon group without a category as a species under `other`, while both categories count as sound classes. Classes of `human` are stored as sound classes, and such an animal gets a category that counts as a species group
+- [ ] A test walks through all classes of every V3.0 build a station may run: each has a category, a record type that agrees with it, a name to show and a place in the interface; a class or a taxon group a later build adds fails the test instead of ending up under `other`
+- [ ] Bats are bats: the species of the order Chiroptera get the category `bat`, from a list by order, not `mammal`; rows a station already has are corrected by a migration
+- [ ] A stored class's record type agrees with its category: today V3.0 stores *Homo sapiens* as a species under the category `human`, and an animal of a taxon group without a category as a species under `other`, while both categories count as sound classes. Classes of `human` are stored as sound classes, and such an animal gets a category that counts as a species group
 
 ---
 
@@ -127,6 +133,24 @@ EuroInsectNet is under CC BY-NC-SA 4.0. By [ADR-0046](../../adr/0046-permissive-
 - [ ] A trial at the desk: the weights converted to a runtime the station has, the 384 kHz stream brought to the model's 96 kHz, the cost on the Raspberry Pi 5 beside a running Recorder, and the result on recordings whose species are known
 - [ ] A decision from the trial: a worker as the operator's option, or nothing
 - [ ] If a worker: built on the pattern of the bat worker, its detections in the groups of Phase 1 and marked "unvalidated" until Phase 6 has checked them with recordings of summer 2027
+
+---
+
+## Phase 8: Several Models on One Recording
+
+**Goal:** One recording can be analysed by BirdNET and beside it by special models for single groups, and every figure still counts a call once.
+
+Decided on 2026-12-28 ([ADR-0046 §6](../../adr/0046-permissive-analysis-models.md#6-amendment-2026-12-28-v24-goes-several-models-may-read-one-recording)). The base exists: a worker of its own per analyzer, a state per recording and analyzer, and the model on every detection.
+
+### Tasks
+
+- [ ] A design, as an amendment to ADR-0018 or ADR-0046: what counts when two models report the same species at the same time. Proposed: each species group has one leading analyzer on a station, the special model where one is switched on, otherwise BirdNET; lists and counts take the leading one, the other's detections stay stored, can be chosen, and show as agreement or contradiction
+- [ ] The station's statistics follow that rule instead of adding two analyzers up, and a time range across a change of model is answered, with the change visible, instead of refused
+- [ ] The details of a recording and of a detection name the models that analysed it, and what each found
+- [ ] A new analyzer is an entry in one place (its unit and limits, its settings, its groups), not a change in the Controller, the API and the interface each
+- [ ] What each further model costs beside a running Recorder is part of its admission ([ADR-0020](../../adr/0020-resource-limits-qos.md)): a station with 4 GB takes only the models that fit
+
+Further special models, for example for birds, come after v1.0.0 (roadmap, v1.3.0).
 
 ---
 
