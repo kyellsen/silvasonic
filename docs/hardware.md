@@ -79,6 +79,8 @@ The load after the start lasted about 25 minutes and ended by itself while the C
 
 Limited to 2 GB of RAM (`mem=2G` on the kernel command line), the same stack ran for five minutes beside a process holding 240 MiB, the size third parties report for one checkpoint of the bat model: 720 MiB stayed available, 76 MiB went to compressed swap, the kernel killed nothing, and all 29 segments of each stream were written. A run of hours, the real bat model and BirdNET+ V3.0 are not measured.
 
+*(Note 2026-12-28, [ADR-0046 §6](adr/0046-permissive-analysis-models.md): BirdNET+ V3.0 is now the only bird model, with `auto` as default and BNL at 768 MiB as the smallest build; the 2026-12-05 figures above predate its removal of the earlier bird model.)*
+
 The device takes its installation over USB from a laptop's USB-C port with HAT, SSD and fan attached. One of two attempts stopped while the Pi loaded its boot files and went through after reconnecting.
 
 The bench runs on the USB-C supply or on PoE, never on both at once.
