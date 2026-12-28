@@ -77,7 +77,9 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
     refines ``auth_throttle`` scopes and repeats the non-Argon2id cleanup.
     0006 replaces the empty ``weather_observations`` table with the four
     ``environment_*`` tables (refusing to run when ``weather_observations``
-    holds a row).
+    holds a row).  0008 turns a stored ``birdnet.model`` of ``birdnet-2.4``
+    into ``auto`` and leaves every other value untouched (the fixtures hold
+    ``birdnet-plus-3.0-10k-bnl``, so it changes none of them).
     """
     if version < 2:
         for row in rows["settings"]:
@@ -187,6 +189,14 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
                 }
             )
         rows["recordings"] = migrated_recordings
+    if version < 8:
+        for row in rows["settings"]:
+            if row["section"] != "birdnet":
+                continue
+            value = json.loads(row["value"])
+            if isinstance(value, dict) and value.get("model") == "birdnet-2.4":
+                row["value"] = json.dumps({**value, "model": "auto"}, separators=(",", ":"))
+                row["revision"] += 1
     return rows
 
 
@@ -1026,3 +1036,163 @@ class TestUpgrade:
             connection.close()
 
         assert await problems_at_head(path, expected_at_head(before, 6)) == []
+
+    async def test_0008_migrates_birdnet_2_4_to_auto_and_preserves_other_fields(
+        self, tmp_path: Path
+    ) -> None:
+        """0008 moves a stored birdnet-2.4 to auto and keeps every other field byte for byte."""
+        path = tmp_path / "station_v7_v24.db"
+        build(path, 7)
+        assert schema_version(path) == 7
+
+        stored_before = {
+            "model": "birdnet-2.4",
+            "min_confidence": 0.42,
+            "clip_padding_s": 2.5,
+            "overlap_s": 0.75,
+            "sensitivity": 1.15,
+            "thread_count": 3,
+            "processing_order": "newest_first",
+            "extra_str": "keep -- exact",
+            "extra_nested": {"flag": True, "items": [1, 2.5, None]},
+        }
+        connection = connect(path)
+        try:
+            connection.execute(
+                "UPDATE settings SET value = ? WHERE section = 'birdnet'",
+                (json.dumps(stored_before),),
+            )
+            connection.commit()
+            raw_before, rev_before = connection.execute(
+                "SELECT value, revision FROM settings WHERE section = 'birdnet'"
+            ).fetchone()
+            other_sections_before = connection.execute(
+                "SELECT section, value, revision FROM settings "
+                "WHERE section != 'birdnet' ORDER BY section"
+            ).fetchall()
+        finally:
+            connection.close()
+
+        assert json.loads(raw_before)["model"] == "birdnet-2.4"
+
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (7, SCHEMA_VERSION)
+
+        connection = connect(path)
+        try:
+            raw_after, rev_after = connection.execute(
+                "SELECT value, revision FROM settings WHERE section = 'birdnet'"
+            ).fetchone()
+            other_sections_after = connection.execute(
+                "SELECT section, value, revision FROM settings "
+                "WHERE section != 'birdnet' ORDER BY section"
+            ).fetchall()
+        finally:
+            connection.close()
+
+        parsed_after = json.loads(raw_after)
+        assert parsed_after["model"] == "auto"
+        assert {k: v for k, v in parsed_after.items() if k != "model"} == {
+            k: v for k, v in stored_before.items() if k != "model"
+        }
+        assert rev_after == rev_before + 1
+        assert other_sections_after == other_sections_before
+
+        # Idempotent on a second migration run and on direct statement re-application.
+        second = step.run(path, lock_timeout_s=5)
+        assert (second.before, second.after, second.backup) == (
+            SCHEMA_VERSION,
+            SCHEMA_VERSION,
+            None,
+        )
+        migration_0008 = migrations()[7]
+        connection = connect(path)
+        try:
+            for statement in migration_0008.statements:
+                connection.execute(statement)
+            connection.commit()
+            raw_reapply, rev_reapply = connection.execute(
+                "SELECT value, revision FROM settings WHERE section = 'birdnet'"
+            ).fetchone()
+        finally:
+            connection.close()
+        assert raw_reapply == raw_after
+        assert rev_reapply == rev_after
+
+    @pytest.mark.parametrize(
+        "stored_model",
+        [
+            "auto",
+            "birdnet-plus-3.0-12k",
+            "birdnet-plus-3.0-12k-fp16",
+            "birdnet-plus-3.0-10k-bnl",
+        ],
+    )
+    async def test_0008_leaves_auto_and_v3_builds_untouched(
+        self, tmp_path: Path, stored_model: str
+    ) -> None:
+        """0008 leaves auto and every V3.0 build untouched, including revision and raw value."""
+        path = tmp_path / f"station_v7_{stored_model}.db"
+        build(path, 7)
+
+        connection = connect(path)
+        try:
+            raw_cur = connection.execute(
+                "SELECT value FROM settings WHERE section = 'birdnet'"
+            ).fetchone()[0]
+            payload = {**json.loads(raw_cur), "model": stored_model}
+            connection.execute(
+                "UPDATE settings SET value = ? WHERE section = 'birdnet'",
+                (json.dumps(payload),),
+            )
+            connection.commit()
+            before = table_rows(connection)
+            raw_before, rev_before = connection.execute(
+                "SELECT value, revision FROM settings WHERE section = 'birdnet'"
+            ).fetchone()
+        finally:
+            connection.close()
+
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (7, SCHEMA_VERSION)
+
+        connection = connect(path)
+        try:
+            raw_after, rev_after = connection.execute(
+                "SELECT value, revision FROM settings WHERE section = 'birdnet'"
+            ).fetchone()
+            assert raw_after == raw_before
+            assert rev_after == rev_before
+            assert table_rows(connection)["settings"] == before["settings"]
+        finally:
+            connection.close()
+
+        assert await problems_at_head(path, expected_at_head(before, 7)) == []
+
+    async def test_0008_succeeds_without_a_birdnet_settings_row(self, tmp_path: Path) -> None:
+        """0008 migrates a v7 database with no birdnet row without inserting one."""
+        path = tmp_path / "station_v7_no_birdnet.db"
+        build(path, 7)
+
+        connection = connect(path)
+        try:
+            connection.execute("DELETE FROM settings WHERE section = 'birdnet'")
+            connection.commit()
+            before = table_rows(connection)
+        finally:
+            connection.close()
+
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (7, SCHEMA_VERSION)
+
+        connection = connect(path)
+        try:
+            birdnet_rows = connection.execute(
+                "SELECT section, value FROM settings WHERE section = 'birdnet'"
+            ).fetchall()
+            assert birdnet_rows == []
+            assert table_rows(connection)["settings"] == before["settings"]
+        finally:
+            connection.close()
+
+        assert await problems_at_head(path, expected_at_head(before, 7)) == []
