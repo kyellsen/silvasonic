@@ -48,7 +48,13 @@ from silvasonic.core.paths import (
 )
 from silvasonic.core.resources import HostResourceCollector, ResourceCollector
 from silvasonic.core.runtime_status import RuntimeSettings, StatusFileWriter
-from silvasonic.core.schemas.status import HeartbeatPayload
+from silvasonic.core.schemas.status import (
+    ComponentHealthState,
+    HealthComponent,
+    HeartbeatPayload,
+    ServiceHealth,
+    ServiceMeta,
+)
 
 log = structlog.get_logger()
 
@@ -136,9 +142,9 @@ class NativeControllerService:
             service=self.service_name,
             instance_id="controller",
             timestamp=round(time.time(), 3),
-            health=self.health.get_status(),
-            activity="running",
-            meta=meta,
+            health=ServiceHealth.model_validate(self.health.get_status()),
+            activity=ComponentHealthState.RUNNING.value,
+            meta=ServiceMeta.model_validate(meta),
             interval_s=self._cfg.HEARTBEAT_INTERVAL_S,
             version=raw_version or None,
         )
@@ -173,7 +179,10 @@ class NativeControllerService:
         self._last_db_check_at = now
         is_connected = await check_database_connection()
         self.health.update_status(
-            "database", is_connected, "Connected" if is_connected else "Connection failed"
+            HealthComponent.DATABASE,
+            is_connected,
+            "Connected" if is_connected else "Connection failed",
+            state=ComponentHealthState.RUNNING if is_connected else ComponentHealthState.FAILED,
         )
         if self._db_was_connected is not None and is_connected != self._db_was_connected:
             if is_connected:
@@ -253,14 +262,18 @@ class NativeControllerService:
                 monitor=self.health,
             )
 
-        self.health.update_status("init", True, "starting up")
+        self.health.update_status(
+            HealthComponent.INIT, True, "starting up", state=ComponentHealthState.STARTING
+        )
         try:
             self._resource_collector = ResourceCollector(workspace_path=self._data_root)
         except Exception as exc:
             self._resource_collector = None
             log.warning("native_controller.resource_collector_init_failed", error=str(exc))
 
-        self.health.update_status("controller", True, "running")
+        self.health.update_status(
+            HealthComponent.CONTROLLER, True, state=ComponentHealthState.RUNNING
+        )
         self._stats = ControllerStats(
             startup_duration_s=self._cfg.CONTROLLER_LOG_STARTUP_S,
             summary_interval_s=self._cfg.CONTROLLER_LOG_SUMMARY_INTERVAL_S,
@@ -361,7 +374,12 @@ class NativeControllerService:
                 error=str(exc),
                 exc_info=True,
             )
-            self.health.update_status("service", False, f"crash: {exc!r}")
+            self.health.update_status(
+                HealthComponent.SERVICE,
+                False,
+                f"crash: {exc!r}",
+                state=ComponentHealthState.FAILED,
+            )
             self._write_status_file()
             raise
         finally:

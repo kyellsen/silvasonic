@@ -11,6 +11,7 @@ import pytest
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import SyncSettings
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 from silvasonic.processor.modules.path_builder import build_remote_path
 from silvasonic.processor.modules.rclone_client import RcloneResult
 from silvasonic.processor.modules.work_poller import PendingRecording
@@ -571,7 +572,11 @@ async def test_no_upload_without_a_station_id(worker: UploadWorker) -> None:
     assert batches == []
     health = cast("MagicMock", worker.health)
     health.update_status.assert_called_with(
-        "upload_worker", False, "error: no_station_id", required=False
+        HealthComponent.UPLOAD_WORKER,
+        False,
+        "error: no_station_id",
+        required=False,
+        state=ComponentHealthState.FAILED,
     )
     assert [e["event"] for e in logs if e["log_level"] == "warning"] == [
         "upload_worker.no_station_id"
@@ -642,7 +647,11 @@ async def test_module_switch_gates_uploads(
     if not enabled:
         health = cast("MagicMock", worker.health)
         health.update_status.assert_any_call(
-            "upload_worker", True, "state: disabled", required=False
+            HealthComponent.UPLOAD_WORKER,
+            True,
+            "state: disabled",
+            required=False,
+            state=ComponentHealthState.STOPPED,
         )
 
 
@@ -675,7 +684,11 @@ async def test_crash_health_status_omits_exception_text(worker: UploadWorker) ->
 
     health = cast("MagicMock", worker.health)
     health.update_status.assert_called_once_with(
-        "upload_worker", False, "crash: ValueError", required=False
+        HealthComponent.UPLOAD_WORKER,
+        False,
+        "crash: ValueError",
+        required=False,
+        state=ComponentHealthState.FAILED,
     )
     assert all(secret not in str(c) for c in health.update_status.call_args_list)
 
@@ -813,11 +826,14 @@ async def test_invalid_sync_settings_are_logged_without_their_values(
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("enabled", "details", "healthy"),
-    [(True, "error: config_invalid", False), (False, "state: disabled", True)],
+    ("enabled", "details", "healthy", "state"),
+    [
+        (True, "error: config_invalid", False, "failed"),
+        (False, "state: disabled", True, "stopped"),
+    ],
 )
 async def test_a_refused_sync_row_stops_the_upload_loudly(
-    tmp_path: Path, enabled: bool, details: str, healthy: bool
+    tmp_path: Path, enabled: bool, details: str, healthy: bool, state: str
 ) -> None:
     """A refused row uploads nothing and says so; the Processor itself stays healthy.
 
@@ -845,8 +861,76 @@ async def test_a_refused_sync_row_stops_the_upload_loudly(
         "healthy": healthy,
         "details": details,
         "required": False,
+        "state": state,
     }
     assert status["status"] == "ok"
+
+
+@pytest.mark.unit
+async def test_upload_worker_disabled_and_outside_window_match_v096_reader(
+    tmp_path: Path,
+) -> None:
+    """Rolling update (R2, L1): v0.9.6 API still classifies disabled and outside_window."""
+    from silvasonic.api.station_status import part_state
+
+    # Frozen v0.9.6 classification rules (before typed ComponentHealth.state existed).
+    def v096_part_state(entry: dict[str, Any]) -> str:
+        if not entry["healthy"]:
+            return "failed"
+        detail = str(entry.get("details", "")).strip().lower()
+        if detail in {"idle", "polling", "state: outside_window"}:
+            return "idle"
+        if detail == "state: disabled":
+            return "stopped"
+        return "running"
+
+    # Case 1: disabled
+    hm_disabled = HealthMonitor()
+    w_disabled = UploadWorker(
+        MagicMock(), hm_disabled, tmp_path / "recorder", temp_dir=tmp_path / "up1"
+    )
+    with (
+        patch("silvasonic.processor.upload_worker.load_encryption_key", return_value=b"k" * 32),
+        patch.object(w_disabled, "_fetch_config", new=AsyncMock(return_value=(None, None, False))),
+        patch.object(
+            w_disabled,
+            "_sleep",
+            new=AsyncMock(side_effect=lambda _s: w_disabled._shutdown_event.set()),
+        ),
+    ):
+        await w_disabled.run()
+
+    disabled_entry = hm_disabled.get_status()["components"]["upload_worker"]
+    assert part_state(disabled_entry) == "stopped"
+    assert v096_part_state(disabled_entry) == "stopped"
+
+    # Case 2: outside_window
+    hm_window = HealthMonitor()
+    w_window = UploadWorker(
+        MagicMock(), hm_window, tmp_path / "recorder", temp_dir=tmp_path / "up2"
+    )
+    settings = SyncSettings(
+        remote_type="s3",
+        poll_interval_s=1,
+    )
+    station = MagicMock()
+    with (
+        patch("silvasonic.processor.upload_worker.load_encryption_key", return_value=b"k" * 32),
+        patch("silvasonic.processor.upload_worker.within_window", return_value=False),
+        patch.object(
+            w_window, "_fetch_config", new=AsyncMock(return_value=(station, settings, True))
+        ),
+        patch.object(
+            w_window,
+            "_sleep",
+            new=AsyncMock(side_effect=lambda _s: w_window._shutdown_event.set()),
+        ),
+    ):
+        await w_window.run()
+
+    window_entry = hm_window.get_status()["components"]["upload_worker"]
+    assert part_state(window_entry) == "idle"
+    assert v096_part_state(window_entry) == "idle"
 
 
 @pytest.mark.unit

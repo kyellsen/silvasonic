@@ -49,6 +49,9 @@ from tests.unit._station_playbook import (
 )
 
 _UNIT_PATH = _REPO_ROOT / "deploy" / "network-helper" / "silvasonic-network-helper.service"
+_STAGE2_UNIT_PATH = (
+    _REPO_ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic-network-helper.service"
+)
 _TMPFILES_PATH = _REPO_ROOT / "deploy" / "native" / "tmpfiles" / "silvasonic.conf"
 _INSTALLER_PATH = _REPO_ROOT / "deploy" / "native" / "install.py"
 _COMPOSE_PATH = _REPO_ROOT / "compose.yml"
@@ -466,6 +469,29 @@ class TestNetworkHelperSystemdUnit:
         assert unit["Service"]["User"] == ["root"]
         assert any("silvasonic.network_helper" in cmd for cmd in unit["Service"]["ExecStart"])
         assert unit["Install"]["WantedBy"] == ["multi-user.target"]
+
+    def test_stage2_unit_runs_rust_binary_with_tight_memory_limits_and_no_python_env(
+        self,
+    ) -> None:
+        """D1/D3/D5/R5/R8: Stage 2 unit runs the Rust binary with 24M/32M limits, opt-in."""
+        unit = _parse_systemd_unit(_STAGE2_UNIT_PATH)
+        service = unit["Service"]
+        env = _unit_env(unit)
+
+        assert service["ExecStart"] == ["/opt/silvasonic/current/bin/silvasonic-network-helper"]
+        assert service["MemoryHigh"] == ["24M"]
+        assert service["MemoryMax"] == ["32M"]
+        assert service["CPUWeight"] == ["20"]
+        assert service["CPUQuota"] == ["25%"]
+        assert service["IOWeight"] == ["50"]
+        assert int(service["OOMScoreAdjust"][-1]) == 900
+        assert int(service["Nice"][-1]) == 10
+        assert not [k for k in env if k.startswith("PYTHON")], (
+            f"Stage 2 Rust unit must not set PYTHON* variables: {sorted(env)}"
+        )
+        assert unit["Unit"].get("ConditionPathExists") == ["/etc/silvasonic/network-helper.enabled"]
+        assert not unit.get("Install")
+        assert env["SILVASONIC_NETWORK_HELPER_SOCKET"] == str(network.DEFAULT_SOCKET)
 
 
 @pytest.mark.unit
@@ -895,3 +921,147 @@ class TestStationPlaybookNetworkHelper:
             "RuntimeDirectoryPreserve=yes"
             in ran_upgrade[up_preserve_idx].task["ansible.builtin.copy"]["content"]
         )
+
+
+def _load_network_helper_vm_module() -> Any:
+    path = _REPO_ROOT / "tests" / "vm" / "test_network_helper_vm.py"
+    spec = importlib.util.spec_from_file_location("_test_network_helper_vm_under_test", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class _FakeExecResult:
+    def __init__(self, stdout: str = "") -> None:
+        self.stdout = stdout
+
+
+class _FakeInnerVm:
+    def __init__(self) -> None:
+        self.copied: list[tuple[Path, str]] = []
+
+    def copy_in(self, src: Path, dst: str) -> None:
+        self.copied.append((Path(src), dst))
+
+
+class _FakeSlotRehearsalVm:
+    """Minimal guest double recording shell commands, drop-in content, and file copies."""
+
+    def __init__(self, *, running_exe: str, readlinks: Mapping[str, str]) -> None:
+        self.vm = _FakeInnerVm()
+        self.running_exe = running_exe
+        self.readlinks = dict(readlinks)
+        self.commands: list[str] = []
+        self.files: dict[str, str] = {}
+
+    def exec(
+        self,
+        cmd: list[str],
+        *,
+        check: bool = True,
+        input_text: str | None = None,
+    ) -> _FakeExecResult:
+        del check
+        script = cmd[2] if len(cmd) >= 3 and cmd[:2] == ["sh", "-c"] else " ".join(cmd)
+        self.commands.append(script)
+        if script.startswith("cat > ") and input_text is not None:
+            target = script.removeprefix("cat > ").strip()
+            self.files[target] = input_text
+            return _FakeExecResult("")
+        if "systemctl show" in script and "MainPID" in script:
+            return _FakeExecResult("4242\n")
+        if script.startswith("readlink -f "):
+            target = script.removeprefix("readlink -f ").strip()
+            if target == "/proc/4242/exe":
+                return _FakeExecResult(f"{self.running_exe}\n")
+            return _FakeExecResult(f"{self.readlinks.get(target, target)}\n")
+        return _FakeExecResult("")
+
+
+@pytest.mark.unit
+class TestNetworkHelperVmSelection:
+    """Review 1 M1: VM suite runs image Rust by default, explicit Python, or custom binary."""
+
+    _RUST_TARGET = "/opt/silvasonic/releases/0.9.6+11111111/bin/silvasonic-network-helper"
+    _PYTHON_TARGET = "/opt/silvasonic/releases/0.9.6+11111111/python/bin/python3.14"
+    _CUSTOM_TARGET = "/run/network-helper-vm/helper"
+    _READLINKS: tuple[tuple[str, str], ...] = (
+        ("/opt/silvasonic/current/bin/silvasonic-network-helper", _RUST_TARGET),
+        ("/opt/silvasonic/current/venv/bin/python", _PYTHON_TARGET),
+        ("/run/network-helper-vm/helper", _CUSTOM_TARGET),
+    )
+    _DROPIN_PATH = "/run/systemd/system/silvasonic-network-helper.service.d/90-vm.conf"
+
+    def test_vm_prepare_selects_image_rust_checkout_python_or_custom_binary_and_verifies_exe(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        vm_mod = _load_network_helper_vm_module()
+        readlinks = dict(self._READLINKS)
+
+        # 1. Default (unset): runs the image's shipped Rust binary, copies no Python sources.
+        monkeypatch.delenv("SILVASONIC_NETWORK_HELPER_BIN", raising=False)
+        fake_rust = _FakeSlotRehearsalVm(
+            running_exe=self._RUST_TARGET,
+            readlinks=readlinks,
+        )
+        rust_tmp = tmp_path / "rust"
+        rust_tmp.mkdir()
+        vm_mod._Station(fake_rust).prepare(rust_tmp)
+        assert fake_rust.vm.copied == []
+        rust_dropin = fake_rust.files[self._DROPIN_PATH]
+        assert "PYTHONPATH=" not in rust_dropin
+        assert "ExecStart=" not in rust_dropin
+        assert any("/proc/4242/exe" in cmd for cmd in fake_rust.commands)
+
+        # 2. Explicit Python choice: copies checkout sources, overrides ExecStart + memory limits.
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_BIN", "python")
+        fake_py = _FakeSlotRehearsalVm(
+            running_exe=self._PYTHON_TARGET,
+            readlinks=readlinks,
+        )
+        py_tmp = tmp_path / "python"
+        py_tmp.mkdir()
+        vm_mod._Station(fake_py).prepare(py_tmp)
+        assert [dst for _, dst in fake_py.vm.copied] == ["/run/network-helper-vm/src.tar.gz"]
+        py_dropin = fake_py.files[self._DROPIN_PATH]
+        assert "Environment=PYTHONPATH=/run/network-helper-vm/src" in py_dropin
+        assert "Environment=PYTHONUNBUFFERED=1" in py_dropin
+        assert "Environment=PYTHONDONTWRITEBYTECODE=1" in py_dropin
+        assert "MemoryHigh=96M" in py_dropin
+        assert "MemoryMax=128M" in py_dropin
+        assert (
+            "ExecStart=\nExecStart=/opt/silvasonic/current/venv/bin/python "
+            "-m silvasonic.network_helper" in py_dropin
+        )
+        assert any("/proc/4242/exe" in cmd for cmd in fake_py.commands)
+
+        # 3. Explicit binary path: copies binary, overrides ExecStart, copies no Python sources.
+        custom_bin = tmp_path / "custom-helper"
+        custom_bin.write_bytes(b"\x7fELF")
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_BIN", str(custom_bin))
+        fake_bin = _FakeSlotRehearsalVm(
+            running_exe=self._CUSTOM_TARGET,
+            readlinks=readlinks,
+        )
+        vm_mod._Station(fake_bin).prepare(tmp_path / "custom")
+        assert fake_bin.vm.copied == [(custom_bin, "/run/network-helper-vm/helper")]
+        bin_dropin = fake_bin.files[self._DROPIN_PATH]
+        assert "PYTHONPATH=" not in bin_dropin
+        assert "MemoryMax=128M" not in bin_dropin
+        assert "ExecStart=\nExecStart=/run/network-helper-vm/helper" in bin_dropin
+        assert any("/proc/4242/exe" in cmd for cmd in fake_bin.commands)
+
+        # 4. Seeded fault: guest runs the Rust binary when Python was selected -> fails loudly.
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_BIN", "python")
+        fake_wrong = _FakeSlotRehearsalVm(
+            running_exe=self._RUST_TARGET,
+            readlinks=readlinks,
+        )
+        wrong_tmp = tmp_path / "wrong"
+        wrong_tmp.mkdir()
+        with pytest.raises(AssertionError, match="silvasonic-network-helper"):
+            vm_mod._Station(fake_wrong).prepare(wrong_tmp)

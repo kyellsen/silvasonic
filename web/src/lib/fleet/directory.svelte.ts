@@ -5,7 +5,7 @@
 // or reloading a narrowed view triggers one unfiltered directory read in parallel.
 import type { ApiResult } from "#lib/api/client.ts";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
-import { zoneOf } from "./stations.ts";
+import { stationNamesOf, zoneOf } from "./stations.ts";
 
 type FleetStation = FleetSchemas["FleetStation"];
 type FleetStationPage = FleetSchemas["FleetStationPage"];
@@ -31,6 +31,43 @@ export class StationDirectory {
     for (const item of items) next[item.id] = item;
     this.known = next;
     if (complete) this.#loaded = true;
+  }
+
+  /**
+   * Stores stations from a lifecycle-scoped read (`prepared`, `delivered`, or
+   * both). When `complete` is true (`next_cursor === null`), any cached station
+   * previously known to be in one of `lifecycles` that is no longer returned
+   * has its stale lifecycle cleared immediately (so alerts never stay falsely
+   * marked "not sent out") and marks the directory stale so `ensure` re-reads
+   * its current row. Returns true when any cached station left `lifecycles`.
+   */
+  recordLifecycles(
+    lifecycles: readonly FleetSchemas["StationLifecycle"][],
+    items: readonly FleetStation[],
+    complete: boolean,
+  ): boolean {
+    const scope = new Set<string>(lifecycles);
+    const presentIds = new Set<string>();
+    const next: Record<string, FleetStation> = { ...this.known };
+    for (const item of items) {
+      next[item.id] = item;
+      if (item.lifecycle && scope.has(item.lifecycle)) {
+        presentIds.add(item.id);
+      }
+    }
+    let left = false;
+    if (complete) {
+      for (const [id, existing] of Object.entries(next)) {
+        if (existing.lifecycle && scope.has(existing.lifecycle) && !presentIds.has(id)) {
+          const { lifecycle: _stale, ...rest } = existing;
+          next[id] = rest;
+          left = true;
+        }
+      }
+      if (left) this.#loaded = false;
+    }
+    this.known = next;
+    return left;
   }
 
   /**
@@ -71,7 +108,13 @@ export class StationDirectory {
 
   /** Station name for an alert's `station_id`, or null while unknown. */
   nameOf(id: string, listed: readonly FleetStation[]): string | null {
-    return this.find(id, listed)?.name ?? null;
+    const found = this.find(id, listed);
+    return found ? stationNamesOf(found).primary : null;
+  }
+
+  /** Lifecycle of an alert's station when known, else undefined. */
+  lifecycleOf(id: string, listed: readonly FleetStation[]): string | undefined {
+    return this.find(id, listed)?.lifecycle;
   }
 
   /** IANA time zone for an alert's station, falling back to `"UTC"`. */

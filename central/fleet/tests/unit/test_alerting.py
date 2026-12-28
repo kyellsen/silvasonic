@@ -2,7 +2,7 @@
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from silvasonic.core.schemas.alerts import AlertCode
@@ -71,14 +71,25 @@ def _verdict(
 ) -> Verdict:
     """The verdict ``age`` after the report arrived."""
     arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+    now = arrived + age
     station = _station(document, last_report_at=arrived)
-    since = arrived - timedelta(days=1) if listened else arrived + age
-    rule = SilenceRule.at(arrived + age, listening_since=since, silent_after=PERIOD)
-    return verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD)
+    since = arrived - timedelta(days=1) if listened else now
+    rule = SilenceRule.at(now, listening_since=since, silent_after=PERIOD)
+    return verdict_of(station, read_report(station), rule=rule, stalled_after=PERIOD, now=now)
 
 
 @pytest.mark.unit
 class TestVerdict:
+    def test_verdict_of_requires_now_argument(self, example: dict[str, Any]) -> None:
+        """R7: omitting ``now`` raises TypeError instead of falling back to ``rule.cutoff``."""
+        arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
+        station = _station(example, last_report_at=arrived)
+        rule = SilenceRule.at(
+            arrived, listening_since=arrived - timedelta(days=1), silent_after=PERIOD
+        )
+        with pytest.raises(TypeError):
+            cast(Any, verdict_of)(station, read_report(station), rule=rule, stalled_after=PERIOD)
+
     def test_the_verdict_is_the_same_without_a_stored_report(self, example: dict[str, Any]) -> None:
         arrived = datetime(2027, 1, 1, 6, 30, 2, tzinfo=UTC)
         station = _station(None, last_report_at=None, lifecycle="prepared")
@@ -610,3 +621,240 @@ class TestDampingSettings:
             FleetServerSettings(ALERT_RESOLVE_HOLD_S=-1)
         with pytest.raises(ValidationError):
             FleetServerSettings(ALERT_CODE_BUDGET_PER_HOUR=0)
+
+
+class _RecordingNotifier:
+    """In-memory notifier recording every pushed alert message."""
+
+    def __init__(self) -> None:
+        self.sent: list[Any] = []
+
+    async def send(self, message: Any) -> None:
+        self.sent.append(message)
+
+    def take(self) -> list[Any]:
+        items = list(self.sent)
+        self.sent.clear()
+        return items
+
+
+class _SettableClock:
+    """Deterministic server clock for unit tests."""
+
+    def __init__(self, start: datetime) -> None:
+        self.current = start
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, **kwargs: float) -> datetime:
+        self.current += timedelta(**kwargs)
+        return self.current
+
+
+@pytest.mark.unit
+class TestBenchDuplicatePushGating:
+    """R8: bench-only duplicates are raised and shown, never pushed on deliver/field report."""
+
+    @staticmethod
+    def _report_with_serial(
+        example: dict[str, Any],
+        *,
+        station_id: str,
+        name: str,
+        sent_at: datetime,
+        serial: str,
+    ) -> dict[str, Any]:
+        import copy
+
+        doc = copy.deepcopy(example)
+        doc["id"] = str(uuid.uuid4())
+        doc["sent_at"] = timestamp(sent_at)
+        doc["station"]["id"] = station_id
+        doc["station"]["name"] = name
+        doc["station"]["hardware"]["serial_number"] = serial
+        for mic in doc.get("microphones") or []:
+            if mic.get("recording", {}).get("last_segment_at") is not None:
+                mic["recording"]["last_segment_at"] = timestamp(sent_at - timedelta(seconds=12))
+        return doc
+
+    async def _run_scenario(
+        self,
+        tmp_path: Any,
+        example: dict[str, Any],
+        *,
+        judge_on_bench: bool,
+        bench_serials: tuple[str, ...],
+        field_serials: tuple[str, ...],
+        verify_silent_resolve: bool = False,
+    ) -> tuple[list[dict[str, Any]], list[Any], list[dict[str, Any]], list[Any]]:
+        import httpx
+        from silvasonic.fleet.app import FleetServer, admin_app
+        from silvasonic.fleet.settings import FleetServerSettings
+
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        clock = _SettableClock(datetime(2027, 1, 1, 6, 0, 0, tzinfo=UTC))
+        notifier = _RecordingNotifier()
+        settings = FleetServerSettings(
+            DB_PATH=tmp_path / "fleet.db",
+            ADMIN_HOSTNAMES="127.0.0.1,localhost",
+        )
+        server = FleetServer(settings, clock=clock, notifier=notifier)
+        app = admin_app(server)
+        csrf = {"X-Silvasonic-Csrf": "1"}
+        station_id = str(uuid.uuid4())
+        name = "Bench Dup"
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1"
+            ) as client:
+                reg = await client.put(
+                    f"/api/v1/stations/{station_id}",
+                    json={"name": name, "group": "bench"},
+                    headers=csrf,
+                )
+                assert reg.status_code == 201, reg.text
+                tok = await client.post(
+                    "/api/v1/station-tokens",
+                    json={"name": name, "station_id": station_id},
+                    headers=csrf,
+                )
+                assert tok.status_code == 201, tok.text
+                headers = {"Authorization": f"Bearer {tok.json()['token']}"}
+
+                for serial in bench_serials:
+                    clock.advance(minutes=1)
+                    body = self._report_with_serial(
+                        example,
+                        station_id=station_id,
+                        name=name,
+                        sent_at=clock(),
+                        serial=serial,
+                    )
+                    resp = await client.post("/api/v1/reports", json=body, headers=headers)
+                    assert resp.status_code == 204, resp.text
+
+                bench_alerts: list[dict[str, Any]] = []
+                bench_pushes: list[Any] = []
+                if judge_on_bench:
+                    await server.watch.run_once()
+                    bench_alerts = (await client.get("/api/v1/alerts")).json()["items"]
+                    bench_pushes = notifier.take()
+
+                # Switch off for 6 minutes (> 5-minute quiet guard) and deliver.
+                clock.advance(minutes=6)
+                delivered = await client.patch(
+                    f"/api/v1/stations/{station_id}",
+                    json={"lifecycle": "delivered"},
+                    headers=csrf,
+                )
+                assert delivered.status_code == 200, delivered.text
+                await server.watch.run_once()
+                bench_pushes.extend(notifier.take())
+
+                # First field report(s) arrive within 15 minutes of the bench flip.
+                for serial in field_serials:
+                    clock.advance(minutes=1)
+                    body = self._report_with_serial(
+                        example,
+                        station_id=station_id,
+                        name=name,
+                        sent_at=clock(),
+                        serial=serial,
+                    )
+                    resp = await client.post("/api/v1/reports", json=body, headers=headers)
+                    assert resp.status_code == 204, resp.text
+                    await server.watch.run_once()
+
+                field_alerts = (await client.get("/api/v1/alerts")).json()["items"]
+                field_pushes = notifier.take()
+                if verify_silent_resolve:
+                    # Keep the single field device reporting through the 15m flip window + 10m
+                    # resolve hold; the duplicate alert resolves quietly with zero pushes.
+                    for _ in range(2):
+                        clock.advance(minutes=13)
+                        keepalive = self._report_with_serial(
+                            example,
+                            station_id=station_id,
+                            name=name,
+                            sent_at=clock(),
+                            serial=field_serials[-1],
+                        )
+                        resp = await client.post("/api/v1/reports", json=keepalive, headers=headers)
+                        assert resp.status_code == 204, resp.text
+                        await server.watch.run_once()
+                    resolved_alerts = (await client.get("/api/v1/alerts")).json()["items"]
+                    assert [(a["code"], a["state"]) for a in resolved_alerts] == [
+                        (DUPLICATE, "resolved")
+                    ]
+                    assert notifier.take() == []
+                return bench_alerts, bench_pushes, field_alerts, field_pushes
+        finally:
+            await server._engine.dispose()
+            await server._reader.dispose()
+
+    @pytest.mark.parametrize("judge_on_bench", [True, False], ids=["judged_on_bench", "unjudged"])
+    async def test_bench_duplicate_is_shown_but_not_pushed_on_deliver_or_field_report(
+        self, tmp_path: Any, example: dict[str, Any], judge_on_bench: bool
+    ) -> None:
+        """R8: bench duplicate never sends a push when delivered or on first field report."""
+        bench_alerts, bench_pushes, field_alerts, field_pushes = await self._run_scenario(
+            tmp_path,
+            example,
+            judge_on_bench=judge_on_bench,
+            bench_serials=("SER-A", "SER-B", "SER-A"),
+            field_serials=("SER-A",),
+            verify_silent_resolve=True,
+        )
+        if judge_on_bench:
+            assert [(a["code"], a["state"]) for a in bench_alerts] == [
+                (DUPLICATE, "active"),
+            ]
+        assert bench_pushes == []
+        assert [(a["code"], a["state"]) for a in field_alerts] == [(DUPLICATE, "active")]
+        assert field_pushes == [], f"bench duplicate was pushed after field report: {field_pushes}"
+
+    async def test_bench_flip_ending_on_other_board_does_not_push_on_single_field_device(
+        self, tmp_path: Any, example: dict[str, Any]
+    ) -> None:
+        """R8: bench A->B->A->B then only A in field does not push; B joining in field pushes."""
+        _ba, bench_pushes, alerts_one, pushes_one = await self._run_scenario(
+            tmp_path / "one",
+            example,
+            judge_on_bench=True,
+            bench_serials=("SER-A", "SER-B", "SER-A", "SER-B"),
+            field_serials=("SER-A",),
+        )
+        assert bench_pushes == []
+        assert [(a["code"], a["state"]) for a in alerts_one] == [(DUPLICATE, "active")]
+        assert pushes_one == [], f"single field device pushed bench duplicate: {pushes_one}"
+
+        _ba2, bench_pushes2, alerts_two, pushes_two = await self._run_scenario(
+            tmp_path / "two",
+            example,
+            judge_on_bench=True,
+            bench_serials=("SER-A", "SER-B", "SER-A", "SER-B"),
+            field_serials=("SER-A", "SER-B"),
+        )
+        assert bench_pushes2 == []
+        assert [(a["code"], a["state"]) for a in alerts_two] == [(DUPLICATE, "active")]
+        assert len(pushes_two) == 1
+        assert pushes_two[0].urgent is True
+
+    async def test_duplicate_seen_again_after_first_field_report_is_pushed(
+        self, tmp_path: Any, example: dict[str, Any]
+    ) -> None:
+        """R8: a duplicate seen after entering reporting still pushes immediately."""
+        bench_alerts, bench_pushes, field_alerts, field_pushes = await self._run_scenario(
+            tmp_path,
+            example,
+            judge_on_bench=True,
+            bench_serials=("SER-A", "SER-B", "SER-A"),
+            field_serials=("SER-A", "SER-B", "SER-A"),
+        )
+        assert [(a["code"], a["state"]) for a in bench_alerts] == [(DUPLICATE, "active")]
+        assert bench_pushes == []
+        assert [(a["code"], a["state"]) for a in field_alerts] == [(DUPLICATE, "active")]
+        assert len(field_pushes) == 1
+        assert field_pushes[0].urgent is True

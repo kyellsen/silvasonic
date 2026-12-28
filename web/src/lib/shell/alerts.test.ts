@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { alertDetail, alertPath, alertRemedy, minSeverityParam } from "./alerts.ts";
 
 const MICROPHONE = "01a24748-a3ed-7e11-8048-b9c8d01814e4";
@@ -46,6 +47,41 @@ describe("alertDetail", () => {
     expect(alertDetail(silent, names, "en", new Date("2026-12-05T17:32:24Z"))).toBe(
       "last report 2 hr. ago",
     );
+  });
+
+  it("names both board serials and when station.duplicate was seen, with an explanation in English and German", () => {
+    const duplicate = alert({
+      code: "station.duplicate",
+      severity: "critical",
+      params: {
+        board_serial: "10000000aaaa1111",
+        previous_board_serial: "10000000bbbb2222",
+        duplicate_seen_at: "2026-12-05T17:20:00Z",
+      },
+    });
+    const now = new Date("2026-12-05T17:30:00Z");
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      const enDetail = alertDetail(duplicate, names, "en", now);
+      expect(enDetail).toContain("10000000aaaa1111");
+      expect(enDetail).toContain("10000000bbbb2222");
+      expect(enDetail).toContain("10 min. ago");
+      const enRemedy = alertRemedy("station.duplicate");
+      expect(enRemedy).toBeTruthy();
+      expect(enRemedy?.toLowerCase()).toContain("two devices");
+
+      i18n.locale = "de";
+      const deDetail = alertDetail(duplicate, names, "de", now);
+      expect(deDetail).toContain("10000000aaaa1111");
+      expect(deDetail).toContain("10000000bbbb2222");
+      expect(deDetail).toContain("vor 10 Min.");
+      const deRemedy = alertRemedy("station.duplicate");
+      expect(deRemedy).toBeTruthy();
+      expect(deRemedy?.toLowerCase()).toContain("zwei geräte");
+    } finally {
+      i18n.locale = previous;
+    }
   });
 
   it("says how full the storage is and how many recordings wait", () => {

@@ -26,8 +26,6 @@ TimeoutStopSec=15s
 User=root
 Group=root
 
-Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=SILVASONIC_NETWORK_HELPER_SOCKET=/run/silvasonic-network-helper/network-helper.sock
 Environment=SILVASONIC_NETWORK_HELPER_SOCKET_MODE=0660
 Environment=SILVASONIC_NETWORK_HELPER_SOCKET_GROUP=silvasonic
@@ -37,12 +35,12 @@ Environment=SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S=90
 Environment=SILVASONIC_DEVELOPMENT_MODE=false
 EnvironmentFile=-/opt/silvasonic/current/release.env
 
-ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper
+ExecStart=/opt/silvasonic/current/bin/silvasonic-network-helper
 
-# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10; highest OOM score so the kernel
-# drops this helper long before any Recorder at -999).
-MemoryHigh=96M
-MemoryMax=128M
+# Resource Limits & QoS (ADR-0020, ADR-0042 §2.10, ADR-0059; highest OOM score so the
+# kernel drops this helper long before any Recorder at -999).
+MemoryHigh=24M
+MemoryMax=32M
 CPUWeight=20
 CPUQuota=25%
 IOWeight=50

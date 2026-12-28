@@ -58,6 +58,8 @@ class Station(Base):
     previous_board_serial: Mapped[str | None] = mapped_column(Text, nullable=True)
     board_serial_changed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     duplicate_seen_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    #: Server clock when a ``delivered`` station sent its first report from the field.
+    reporting_since: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class Token(Base):

@@ -70,6 +70,7 @@ Silvasonic has **one** central version file. All Python sub-packages (Controller
 | `ROADMAP.md` Milestone table                    | **YES**                          | Set version status to `✅ Current`, mark previous as `✅ Done`, the next milestone as `🔨 In Progress`; more than one may be in progress |
 | The milestone document                          | **YES**                          | Status, the tasks ticked with their evidence, the tasks moved to a later milestone by name, and the release notes: what a station can do with this release and what it cannot |
 | `tests/system/test_database_migration_image.py` | **YES**                          | One line in `RELEASED_SCHEMA_VERSIONS`: the tag and the schema version it leaves on its stations (`SCHEMA_VERSION`). The migration step's system test then runs the next rollout over that state |
+| `contracts/*/schema.prev.json`, `docs/api/openapi.prev.yaml`, `docs/api/fleet-openapi.prev.yaml` | **YES — Release author** | Run `uv run python scripts/contract_compat.py --refresh-baseline` in the release commit so the next cycle's breaking-change tests compare against the release being tagged |
 | Sub-package `pyproject.toml`                    | **NO**                           | Version is derived dynamically from `silvasonic-core`        |
 | `uv.lock`                                       | **YES — Indirectly**             | Run `uv lock` to sync the lockfile after `pyproject.toml` bump  |
 
@@ -118,7 +119,7 @@ Cut a dedicated branch from `origin/main` (e.g. `release/vX.Y.Z`). The release c
 
 ```bash
 git status
-git add -- packages/core/src/silvasonic/core/__init__.py pyproject.toml uv.lock ROADMAP.md README.md docs/development/milestones/ tests/system/test_database_migration_image.py
+git add -- packages/core/src/silvasonic/core/__init__.py pyproject.toml uv.lock ROADMAP.md README.md docs/development/milestones/ tests/system/test_database_migration_image.py contracts/*/schema.prev.json docs/api/openapi.prev.yaml docs/api/fleet-openapi.prev.yaml
 git diff --cached --stat
 git commit -m "chore(release): vX.Y.Z, <name>"
 ```

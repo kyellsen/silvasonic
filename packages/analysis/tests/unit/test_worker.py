@@ -355,7 +355,7 @@ class TestRun:
         assert worker.stats.summaries == 2
         assert worker.stats.final == 1
         assert worker.refresh.await_count == 2
-        assert worker.health.get_status()["components"]["fake"]["healthy"] is True
+        assert worker.health.get_status()["components"]["service"]["healthy"] is True
 
     @pytest.mark.parametrize("newest_first", [False, True])
     async def test_the_claim_takes_the_analyzer_s_conditions_and_order(
@@ -382,7 +382,9 @@ class TestRun:
         def claim(attempt: int) -> Any:
             if attempt == 1:
                 raise OperationalError("UPDATE recordings", {}, Exception("database is locked"))
-            unhealthy.append(worker.health.get_status()["components"]["fake"]["healthy"] is False)
+            unhealthy.append(
+                worker.health.get_status()["components"]["service"]["healthy"] is False
+            )
             return None
 
         seen = 0
@@ -398,7 +400,7 @@ class TestRun:
         healthy_at_round: list[bool] = []
 
         async def refresh() -> None:
-            healthy_at_round.append(worker.health.get_status()["components"]["fake"]["healthy"])
+            healthy_at_round.append(worker.health.get_status()["components"]["service"]["healthy"])
 
         worker.refresh.side_effect = refresh
         with patch.object(worker_module, "log") as log:
@@ -407,7 +409,7 @@ class TestRun:
         assert healthy_at_round == [True, False], "the error leaves health degraded"
         assert unhealthy == [False], "health recovers before the next claim"
         assert [call.args for call in log.warning.call_args_list] == [("fake.db_cycle_failed",)]
-        assert worker.health.get_status()["components"]["fake"]["healthy"] is True
+        assert worker.health.get_status()["components"]["service"]["healthy"] is True
 
     async def test_a_lost_claim_is_logged_and_the_loop_goes_on(
         self, worker: FakeWorker, pull: SimpleNamespace
@@ -418,7 +420,7 @@ class TestRun:
         def claim(attempt: int) -> Any:
             if attempt == 1:
                 return _recording()
-            healthy.append(worker.health.get_status()["components"]["fake"]["healthy"])
+            healthy.append(worker.health.get_status()["components"]["service"]["healthy"])
             return None
 
         _stop_after(worker, pull.claim, 2, result=claim)
@@ -599,16 +601,18 @@ class TestMarkerGatedLifecycle:
         assert svc.calls == []
         pull.claim.assert_not_called()
         assert svc.health.is_live()
-        assert svc.health.get_status()["components"]["fake"] == {
+        assert svc.health.get_status()["components"]["service"] == {
             "healthy": True,
             "details": "idle",
             "required": True,
+            "state": "idle",
         }
         status_file = runtime_dir / "test-fake" / "status.json"
         assert status_file.is_file()
         status_doc = json.loads(status_file.read_text(encoding="utf-8"))
         assert status_doc["activity"] == "idle"
-        assert status_doc["health"]["components"]["fake"]["details"] == "idle"
+        assert status_doc["health"]["components"]["service"]["details"] == "idle"
+        assert status_doc["health"]["components"]["service"]["state"] == "idle"
         assert events[0] == "READY"
         assert "WATCHDOG" in events
         assert events[-1] == "STOPPING"
@@ -670,7 +674,7 @@ class TestMarkerGatedLifecycle:
             pull.finish.assert_awaited_once()
             pull.release.assert_not_awaited()
             assert claim_count == 1, "must not claim another recording after marker removal"
-            assert svc.health.get_status()["components"]["fake"]["details"] == "idle"
+            assert svc.health.get_status()["components"]["service"]["details"] == "idle"
             assert activities[:2] == ["idle", "running"]
             assert activities[-1] == "idle"
 
@@ -728,7 +732,7 @@ class TestMarkerGatedLifecycle:
             svc.calls.append(f"ready_model:{attempts}")
             if attempts == 1:
                 held.set()
-                await svc.hold_unhealthy("fake", "model file not the pinned one")
+                await svc.hold_unhealthy("service", "model file not the pinned one")
                 return None
             return "model-b"
 
@@ -740,14 +744,15 @@ class TestMarkerGatedLifecycle:
 
             deadline = asyncio.get_running_loop().time() + 2.0
             while (
-                svc.health.get_status()["components"].get("fake", {}).get("healthy", True)
+                svc.health.get_status()["components"].get("service", {}).get("healthy", True)
                 and asyncio.get_running_loop().time() < deadline
             ):
                 await asyncio.sleep(0.01)
-            assert svc.health.get_status()["components"]["fake"] == {
+            assert svc.health.get_status()["components"]["service"] == {
                 "healthy": False,
                 "details": "model file not the pinned one",
                 "required": True,
+                "state": "failed",
             }
 
             # Removing the marker must interrupt hold_unhealthy, call release_model(), and go idle.
@@ -757,10 +762,11 @@ class TestMarkerGatedLifecycle:
                 await asyncio.sleep(0.01)
 
             assert svc.release_calls == 1
-            assert svc.health.get_status()["components"]["fake"] == {
+            assert svc.health.get_status()["components"]["service"] == {
                 "healthy": True,
                 "details": "idle",
                 "required": True,
+                "state": "idle",
             }
 
             # Re-creating the marker retries ready_model() and activates normally.
@@ -912,7 +918,7 @@ class TestMarkerGatedLifecycle:
                 await asyncio.sleep(0.02)
 
                 assert not run_task.done()
-                assert svc.health.get_status()["components"]["fake"]["details"] == "idle"
+                assert svc.health.get_status()["components"]["service"]["details"] == "idle"
                 warned = [call.args for call in mock_log.warning.call_args_list]
                 assert ("fake.release_model_failed",) in warned
 
@@ -952,7 +958,7 @@ class TestMarkerGatedLifecycle:
             assert svc.release_calls == 1
             assert svc.calls == ["ready_model", "release_model"]
             pull.claim.assert_not_awaited()
-            assert svc.health.get_status()["components"]["fake"]["details"] == "idle"
+            assert svc.health.get_status()["components"]["service"]["details"] == "idle"
         finally:
             svc._shutdown_event.set()
             await asyncio.wait_for(run_task, timeout=2.0)

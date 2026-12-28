@@ -38,6 +38,30 @@ if [ ! -x "$venv/python" ] || [ ! -x "$venv/pytest" ]; then
   echo "gate: no virtualenv at $project/.venv; run 'just setup' in the project"
   exit 2
 fi
+if command -v uv > /dev/null 2>&1; then
+  uv_out=""
+  uv_rc=0
+  uv_out=$(cd "$project" && uv sync --check --offline --frozen --all-packages --all-extras 2>&1) || uv_rc=$?
+  if [ "$uv_rc" -ne 0 ]; then
+    if [ "$uv_rc" -eq 1 ] && printf '%s\n' "$uv_out" | grep -qiE 'outdated|out of sync|would (install|uninstall|upgrade|downgrade|create|reinstall)'; then
+      echo "gate: virtualenv at $project/.venv is out of step with $project/uv.lock; run 'uv sync --frozen --all-packages --all-extras' in $project"
+    else
+      uv_last=$(
+        printf '%s\n' "$uv_out" | awk '
+          NF {
+            if (/^[[:space:]]+/) { line = line " " $0 }
+            else { line = $0 }
+          }
+          END { print line }
+        ' | tr -s '[:space:]' ' '
+      )
+      echo "gate: uv sync --check failed in $project (exit $uv_rc): ${uv_last:-no output}"
+    fi
+    exit 2
+  fi
+else
+  echo "gate: uv not on PATH; skipping virtualenv check against $project/uv.lock"
+fi
 base=$(git merge-base HEAD "${WORKPACK_GATE_BASE:-origin/main}") || exit 2
 mapfile -t changed_all < <(git diff --name-only "$base" HEAD)
 mapfile -t changed < <(git diff --name-only --diff-filter=ACMR "$base" HEAD)
@@ -127,9 +151,22 @@ step "unit suite" unit.txt "${heavy[@]}" env \
   -rfEs -p no:cacheprovider --basetemp="$scratch/pytest"
 grep -E '^(FAILED|ERROR) ' "$out/unit.txt" | cut -c1-240 | head -n 20
 
-integration_trigger='^(packages|services|central)/.*\.py$|(^|/)tests/integration/|^(packages|services|central)/.*/migrations/|^migrations/|^(packages|services|central|tests)/(.*/)?fixtures/|^fixtures/'
+cargo_environment() {
+  [ -d "$PWD/.tmp/cargo-home" ] && export CARGO_HOME=$PWD/.tmp/cargo-home
+  if command -v brew > /dev/null; then
+    PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export PKG_CONFIG_PATH
+  fi
+}
+
+integration_trigger='^(packages|services|central)/.*\.py$|(^|/)tests/integration/|^(packages|services|central)/.*/migrations/|^migrations/|^(packages|services|central|tests)/(.*/)?fixtures/|^fixtures/|^crates/silvasonic-network-helper/'
 if touched "$integration_trigger"; then
   if [ -S "$socket" ]; then
+    if [ -f Cargo.toml ] && command -v cargo > /dev/null 2>&1; then
+      cargo_environment
+      step "build network-helper" build_network_helper.txt "${heavy[@]}" \
+        cargo build --bin silvasonic-network-helper --offline --locked
+    fi
     integration_args_raw=$(tier_args cmd_integration) || {
       echo "gate: failed to read cmd_integration from scripts/test.py" >&2
       exit 2
@@ -147,14 +184,6 @@ if touched "$integration_trigger"; then
     echo "gate: integration suite: skipped, no Podman socket at $socket"
   fi
 fi
-
-cargo_environment() {
-  [ -d "$PWD/.tmp/cargo-home" ] && export CARGO_HOME=$PWD/.tmp/cargo-home
-  if command -v brew > /dev/null; then
-    PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    export PKG_CONFIG_PATH
-  fi
-}
 
 if [ -f Cargo.toml ] && touched '^(crates/|Cargo\.(toml|lock)$)'; then
   cargo_environment

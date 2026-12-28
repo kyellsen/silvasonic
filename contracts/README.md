@@ -11,6 +11,7 @@ Every contract lives under `contracts/<name>/`:
 ```text
 contracts/<name>/
 ├── schema.json          # Generated from packages/core — NEVER edit by hand
+├── schema.prev.json     # Schema of the last release (refreshed by the release author in the release commit)
 └── examples/
     ├── valid_*.json     # Payloads every implementation MUST accept
     ├── invalid_*.json   # Payloads every implementation MUST reject
@@ -24,12 +25,13 @@ The prose specification for each contract lives in [`docs/arch/contracts/`](../d
 | Contract | Source Pydantic Model | Prose Specification | Current Version |
 | --- | --- | --- | --- |
 | `recorder-config` | `silvasonic.core.schemas.recorder.RecorderConfig` | [Recorder Config](../docs/arch/contracts/recorder_config.md) | `1.0.0` |
-| `service-status` | `silvasonic.core.schemas.status.HeartbeatPayload` | [Service Status](../docs/arch/contracts/service_status.md) | `1.0.0` |
+| `service-status` | `silvasonic.core.schemas.status.HeartbeatPayload` | [Service Status](../docs/arch/contracts/service_status.md) | `1.1.0` |
 | `segment-journal` | `silvasonic.core.schemas.segment_journal.SegmentJournalEntry` | [Segment Journal](../docs/arch/contracts/segment_journal.md) | `1.1.0` |
 | `release-manifest` | `silvasonic.core.schemas.release.ReleaseManifest` | [Release Manifest](../docs/arch/contracts/release_manifest.md) | `1.1.0` |
-| `fleet-report` | `silvasonic.core.schemas.fleet.StationReport` | [Fleet Report](../docs/arch/contracts/fleet_report.md) | `1.0.0` |
+| `fleet-report` | `silvasonic.core.schemas.fleet.StationReport` | [Fleet Report](../docs/arch/contracts/fleet_report.md) | `1.1.0` |
 | `migration-journal` | `silvasonic.core.schemas.migration_journal.MigrationJournal` | [Migration Journal](../docs/arch/contracts/migration_journal.md) | `1.0.0` |
 | `slot-bundle` | `silvasonic.core.schemas.slot_bundle.SlotBundleManifest` | [Slot Bundle](../docs/arch/contracts/slot_bundle.md) | `1.0.0` |
+| `network-helper` | `silvasonic.core.schemas.network.NetworkHelperContract` | [Network Helper](../docs/arch/contracts/network_helper.md) | `1.0.0` |
 
 HTTP APIs remain specified in OpenAPI 3.1 under `docs/api/openapi.yaml` and `docs/api/fleet-openapi.yaml`; `fleet-report` exports the station report envelope directly from `StationReport` (which reuses the Station API's Pydantic models) and is tested for agreement with `docs/api/openapi.yaml`.
 
@@ -54,8 +56,9 @@ Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.P
 | `fleet-report` | `protocol_version` (integer `>= 1`) | `1` |
 | `migration-journal` | `contract_version` (integer `>= 1`) | `1` |
 | `slot-bundle` | `contract_version` (integer `>= 1`) | `1` |
+| `network-helper` | `v` (integer `>= 1`) | `1` |
 
-*   **Tolerant reading (B-2):** Within one major version, readers in both Python and Rust **ignore unknown fields at every level**. Neither `#[serde(deny_unknown_fields)]` nor Pydantic `extra="forbid"` is permitted in these contracts, except inside the closed discriminated union that needs it to distinguish variants (`DeviceSelector` variants in `recorder-config`). A reader refuses a document for version mismatch **only** when its major version field is greater than the highest major version the reader supports.
+*   **Tolerant reading (B-2):** Within one major version, readers in both Python and Rust **ignore unknown fields at every level**. Neither `#[serde(deny_unknown_fields)]` nor Pydantic `extra="forbid"` is permitted in these contracts, except inside the closed discriminated union that needs it to distinguish variants (`DeviceSelector` variants in `recorder-config`) and `network-helper` wire request models (ADR-0048: the helper refuses unknown request arguments so it never silently drops an unrecognised parameter, while responses and `last_trial.json` remain open). A reader refuses a document for version mismatch **only** when its major version field is greater than the highest major version the reader supports (for `network-helper` wire requests, `v` must equal `1`).
 *   **Unknown-field proof fixtures:** Every contract ships at least `examples/valid_unknown_top_level_field.json` and `examples/valid_unknown_nested_field.json`, which both JSON Schema validation and Pydantic / Rust readers must accept.
 *   **PATCH (`1.0.x`):** Documentation, description text, or example additions that do not change accepted or rejected payloads.
 *   **MINOR (`1.x.0`):** Backward-compatible additive changes only:
@@ -64,6 +67,7 @@ Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.P
     *   Within a major version, **nothing is removed**, renamed, or narrowed in type/enum, and no new required field is added.
 *   **MAJOR (`x.0.0`):** Breaking changes (removing/renaming a field, making a field required, narrowing a type or enum).
     *   For `fleet-report`, the wire `protocol_version` integer tracks major versions and the fleet server **must accept both the current (`N`) and previous (`N - 1`) protocol version** so stations and servers can upgrade independently.
+*   **Automated breaking-change gate:** Every contract ships the previous release's `schema.prev.json` beside `schema.json` (and `docs/api/openapi.prev.yaml` and `docs/api/fleet-openapi.prev.yaml` sit beside the OpenAPI documents). `tests/unit/test_contract_compat.py` and `scripts/contract_compat.py --check` fail when a property disappears, becomes required, narrows its type, bounds, or newly typed keys of an open object, loses an allowed enum value, or tightens OpenAPI operation security without a new major version (with OpenAPI documents governed by ADR-0032). The release author refreshes all `*.prev.*` baselines in the release commit via `uv run python scripts/contract_compat.py --refresh-baseline` ([release checklist §1](../docs/development/release_checklist.md)).
 
 ## How to Change a Contract
 
@@ -76,4 +80,4 @@ Each contract carries a Semantic Version in `x-contract-version` (`MAJOR.MINOR.P
    ```
 5. Add or update `examples/valid_*.json` and `examples/invalid_*.json` to cover the new behaviour — **never weaken or delete a historical valid example** within the same major version.
 6. Update the prose specification in `docs/arch/contracts/`.
-7. Run the contract unit tests (`tests/unit/test_contracts.py`) and the Rust contract test suite before committing.
+7. Run the contract unit tests (`tests/unit/test_contracts.py` and `tests/unit/test_contract_compat.py`) and the Rust contract test suite before committing.

@@ -60,6 +60,7 @@ from silvasonic.core.logging import configure_logging
 from silvasonic.core.redis import get_redis_connection
 from silvasonic.core.resources import ResourceCollector
 from silvasonic.core.runtime_status import RuntimeSettings, StatusFileWriter
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 
 logger = structlog.get_logger()
 
@@ -222,7 +223,9 @@ class ServiceContext:
         #    systemd mode (SILVASONIC_HEALTH_HTTP_ENABLED=false, ADR-0042).
         if not self.skip_health_server and _is_health_http_enabled():
             self._health_server = start_health_server(port=self.service_port, monitor=self.health)
-        self.health.update_status("init", True, "starting up")
+        self.health.update_status(
+            HealthComponent.INIT, True, "starting up", state=ComponentHealthState.STARTING
+        )
 
         # 3. Per-process resource monitoring (CPU, memory, optional NVMe)
         self._resource_collector = ResourceCollector(workspace_path=self.workspace_path)
@@ -375,7 +378,12 @@ class ServiceContext:
         if self._heartbeat is None or self._resource_collector is None:
             return
         try:
-            self.health.update_status("service", False, f"crash: {exc!r}")
+            self.health.update_status(
+                HealthComponent.SERVICE,
+                False,
+                f"crash: {exc!r}",
+                state=ComponentHealthState.FAILED,
+            )
             resources = self._resource_collector.collect()
             await self._heartbeat.publish_once(resources)
         except Exception:

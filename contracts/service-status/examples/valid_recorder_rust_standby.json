@@ -6,7 +6,8 @@
       "recorder": {
         "details": "standby: device_missing",
         "healthy": false,
-        "required": true
+        "required": true,
+        "state": "failed"
       }
     },
     "live": true,

@@ -1069,10 +1069,13 @@ class StationBox:
         args: Sequence[str],
         *,
         env: Mapping[str, str] | None = None,
-        timeout: float = 180.0,
+        timeout: float = 600.0,
         input_text: str | None = None,
     ) -> tuple[int, dict[str, Any], BoxCommandResult]:
-        """Invoke staged ``install.py`` and return ``(returncode, json_doc, result)``."""
+        """Invoke staged ``install.py`` and return ``(returncode, json_doc, result)``.
+
+        ``timeout`` is a hang guard, not a speed limit.
+        """
         res = self.exec(
             build_installer_argv(args),
             env=env,

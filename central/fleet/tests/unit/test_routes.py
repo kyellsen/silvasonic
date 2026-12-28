@@ -85,3 +85,144 @@ class TestTokenOf:
             "last_used_at",
         }
         assert "0" * 64 not in document.values()
+
+
+@pytest.mark.unit
+class TestReportProtocolVersion:
+    """Fleet server report intake checks ``protocol_version`` (accepts N and N - 1)."""
+
+    @staticmethod
+    def _minimal_report_doc(protocol_version: int | None = None) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "id": str(uuid.uuid4()),
+            "sent_at": "2027-01-01T06:30:00Z",
+            "station": {
+                "id": str(uuid.uuid4()),
+                "name": "Test Station",
+                "location": None,
+                "timezone": "UTC",
+                "language": "en",
+                "software": {"version": "0.9.6", "api_version": "1.0.0-draft.1"},
+                "hardware": {"model": None, "architecture": "aarch64", "serial_number": None},
+                "created_at": "2026-12-01T00:00:00Z",
+            },
+            "status": None,
+            "microphones": None,
+            "storage": None,
+            "detection_timeline": None,
+            "dropped_count": 0,
+        }
+        if protocol_version is not None:
+            doc["protocol_version"] = protocol_version
+        return doc
+
+    def test_refuses_higher_protocol_version_with_422(self) -> None:
+        import json
+
+        from silvasonic.apikit.problems import ApiError
+        from silvasonic.fleet.routes.reports import parse_report
+
+        body = json.dumps(self._minimal_report_doc(protocol_version=2)).encode("utf-8")
+        with pytest.raises(ApiError) as exc_info:
+            parse_report(body)
+
+        err = exc_info.value
+        assert err.status == 422
+        assert err.detail is not None and "protocol_version" in err.detail
+        assert any(
+            fe.pointer == "/protocol_version" and fe.code == "not_supported" for fe in err.errors
+        )
+
+    def test_refuses_higher_protocol_version_even_with_future_shape(self) -> None:
+        import json
+
+        from silvasonic.apikit.problems import ApiError
+        from silvasonic.fleet.routes.reports import parse_report
+
+        body = json.dumps({"protocol_version": 2, "future_envelope": True}).encode("utf-8")
+        with pytest.raises(ApiError) as exc_info:
+            parse_report(body)
+
+        err = exc_info.value
+        assert err.status == 422
+        assert any(
+            fe.pointer == "/protocol_version" and fe.code == "not_supported" for fe in err.errors
+        )
+
+    def test_accepts_current_and_previous_protocol_versions(self) -> None:
+        import json
+
+        from silvasonic.apikit.problems import ApiError
+        from silvasonic.fleet.routes.reports import parse_report
+
+        # At N = 2, the server accepts 2 (N) and 1 (N - 1), and refuses 3 (> N).
+        for accepted_version in (None, 1, 2):
+            body = json.dumps(self._minimal_report_doc(protocol_version=accepted_version)).encode()
+            report, _ = parse_report(body, current_protocol_version=2)
+            assert report.protocol_version == (accepted_version or 1)
+
+        with pytest.raises(ApiError) as too_new:
+            parse_report(
+                json.dumps(self._minimal_report_doc(protocol_version=3)).encode(),
+                current_protocol_version=2,
+            )
+        assert too_new.value.status == 422
+
+        # At N = 3, the server accepts 3 and 2, and refuses 1 (< N - 1) and 4 (> N).
+        for accepted_version in (2, 3):
+            body = json.dumps(self._minimal_report_doc(protocol_version=accepted_version)).encode()
+            report, _ = parse_report(body, current_protocol_version=3)
+            assert report.protocol_version == accepted_version
+
+        for refused_version in (1, 4):
+            with pytest.raises(ApiError) as exc_info:
+                parse_report(
+                    json.dumps(self._minimal_report_doc(protocol_version=refused_version)).encode(),
+                    current_protocol_version=3,
+                )
+            assert exc_info.value.status == 422
+            assert any(
+                fe.pointer == "/protocol_version" and fe.code == "not_supported"
+                for fe in exc_info.value.errors
+            )
+
+    @pytest.mark.parametrize(
+        "bad_version", ["\u00b2", "9" * 5000], ids=["superscript", "5000-digits"]
+    )
+    def test_a_digit_string_that_is_no_integer_is_refused_and_does_not_crash(
+        self, bad_version: str
+    ) -> None:
+        import json
+
+        from silvasonic.apikit.problems import ApiError
+        from silvasonic.fleet.routes.reports import parse_report
+
+        doc = self._minimal_report_doc()
+        doc["protocol_version"] = bad_version
+        with pytest.raises(ApiError) as exc_info:
+            parse_report(json.dumps(doc).encode("utf-8"))
+
+        assert exc_info.value.status == 422
+        assert any(fe.pointer == "/protocol_version" for fe in exc_info.value.errors)
+
+    @pytest.mark.parametrize("bad_version", [2.0, "2", 7.0, "2.0", "+2"])
+    def test_refuses_coercible_spellings_of_unsupported_protocol_version(
+        self, bad_version: Any
+    ) -> None:
+        import json
+
+        from silvasonic.apikit.problems import ApiError
+        from silvasonic.fleet.routes.reports import parse_report
+
+        doc = self._minimal_report_doc()
+        doc["protocol_version"] = bad_version
+        body = json.dumps(doc).encode("utf-8")
+
+        with pytest.raises(ApiError) as exc_info:
+            parse_report(body)
+
+        err = exc_info.value
+        assert err.status == 422
+        assert any(
+            fe.pointer == "/protocol_version" and fe.code == "not_supported" for fe in err.errors
+        )

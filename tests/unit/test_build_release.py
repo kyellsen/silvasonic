@@ -448,6 +448,72 @@ Version needs section '.gnu.version_r' contains 3 entries:
         assert errors, f"expected ABI error when {missing_soname} is absent"
         assert any(missing_soname in err for err in errors), errors
 
+    def test_network_helper_abi_check_allows_libc_gcc_loader_and_rejects_audio_libs(self) -> None:
+        """R3: helper ABI list allows only libc family, libgcc_s, and dynamic loader."""
+        recorder_required = build_release.DEBIAN13_REQUIRED_NEEDED
+        helper_required = build_release.DEBIAN13_NETWORK_HELPER_REQUIRED_NEEDED
+        helper_allowed = build_release.DEBIAN13_NETWORK_HELPER_ALLOWED_NEEDED
+        assert recorder_required == frozenset(
+            {"libasound.so.2", "libFLAC.so.14", "libsoxr.so.0", "libc.so.6"}
+        )
+        assert helper_required == frozenset({"libc.so.6"})
+        assert helper_allowed == frozenset(
+            {
+                "libc.so.6",
+                "libm.so.6",
+                "libdl.so.2",
+                "libpthread.so.0",
+                "librt.so.1",
+                "libgcc_s.so.1",
+                "ld-linux-aarch64.so.1",
+                "ld-linux-x86-64.so.2",
+            }
+        )
+
+        readelf_d_ok = "\n".join(
+            [
+                " 0x0000000000000001 (NEEDED) Shared library: [libgcc_s.so.1]",
+                " 0x0000000000000001 (NEEDED) Shared library: [libm.so.6]",
+                " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]",
+                " 0x0000000000000001 (NEEDED) Shared library: [ld-linux-aarch64.so.1]",
+            ]
+        )
+        readelf_v_ok = "\n".join(
+            [
+                "  0x0010:   Name: GLIBC_2.41  Flags: none  Version: 3",
+                "  0x0020:   Name: GCC_4.2.0  Flags: none  Version: 7",
+            ]
+        )
+        ldd_ok = "\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0000ffff80c00000)\n"
+        assert (
+            build_release.check_network_helper_debian13_abi_outputs(
+                readelf_d_ok, readelf_v_ok, ldd_ok
+            )
+            == []
+        )
+
+        # Any audio library in the network helper must be refused.
+        for audio_lib in ("libasound.so.2", "libFLAC.so.14", "libsoxr.so.0"):
+            bad_d = f"{readelf_d_ok}\n 0x0000000000000001 (NEEDED) Shared library: [{audio_lib}]\n"
+            errs = build_release.check_network_helper_debian13_abi_outputs(
+                bad_d, readelf_v_ok, ldd_ok
+            )
+            assert any(audio_lib in e for e in errs), f"{audio_lib} was not rejected: {errs}"
+
+        # Newer GLIBC, missing libc, PRIVATE symbol, or unresolved ldd entry must be refused.
+        errs_glibc = build_release.check_network_helper_debian13_abi_outputs(
+            readelf_d_ok,
+            "  0x0010:   Name: GLIBC_2.42  Flags: none  Version: 2\n",
+            ldd_ok,
+        )
+        assert any("GLIBC_2.42" in e for e in errs_glibc), errs_glibc
+        errs_missing_libc = build_release.check_network_helper_debian13_abi_outputs("", "", "")
+        assert any("libc.so.6" in e for e in errs_missing_libc), errs_missing_libc
+        errs_ldd = build_release.check_network_helper_debian13_abi_outputs(
+            readelf_d_ok, readelf_v_ok, "\tlibgcc_s.so.1 => not found\n"
+        )
+        assert any("not found" in e for e in errs_ldd), errs_ldd
+
     def test_main_outermost_json_error_boundary_and_help_exit_codes(
         self,
         tmp_path: Path,
@@ -556,6 +622,28 @@ class TestCiReleaseJobAndJustfile:
         assert "github.sha" in upload["with"]["name"]
         for forbidden in ("gh release", "podman push", "docker push", "ghcr.io"):
             assert forbidden not in commands
+
+    def test_ci_release_job_builds_and_abi_checks_network_helper_without_new_actions(
+        self,
+    ) -> None:
+        """R6: ci.yml builds and Debian-13 ABI-checks silvasonic-network-helper beside Recorder."""
+        workflow: dict[str, Any] = yaml.safe_load(_CI_WORKFLOW.read_text(encoding="utf-8"))
+
+        rust_commands = "\n".join(step.get("run", "") for step in workflow["jobs"]["rust"]["steps"])
+        assert "--bin silvasonic-recorder" in rust_commands
+        assert "--bin silvasonic-network-helper" in rust_commands
+
+        release_steps = workflow["jobs"]["release"]["steps"]
+        uses_steps = [step["uses"] for step in release_steps if "uses" in step]
+        assert len(uses_steps) == 2, f"no new action allowed in ci.yml release job: {uses_steps}"
+        build_step = next(
+            step for step in release_steps if "scripts/build_release.py" in step.get("run", "")
+        )
+        run_text = str(build_step["run"])
+        assert "silvasonic-network-helper" in run_text
+        assert "verify_network_helper_debian13_abi" in run_text
+        assert "SILVASONIC_RELEASE_VERSION" in run_text
+        assert "--version" in run_text
 
     def test_o6_resolve_commit_refuses_mismatched_commit_against_git_checkout(
         self, tmp_path: Path

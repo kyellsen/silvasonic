@@ -87,6 +87,7 @@ KNOWN_VECTOR_FILES: frozenset[tuple[str, str]] = frozenset(
     {
         ("recorder-config", "device_identity_vectors.json"),
         ("segment-journal", "segment_name_vectors.json"),
+        ("network-helper", "wire_vectors.json"),
     }
 )
 
@@ -99,14 +100,32 @@ CONTRACT_VERSION_FIELDS: dict[str, str] = {
     "fleet-report": "protocol_version",
     "migration-journal": "contract_version",
     "slot-bundle": "contract_version",
+    "network-helper": "v",
 }
 
-#: Only subschemas allowed to set ``additionalProperties: false`` (B-2 closed union).
+#: Only subschemas allowed to set ``additionalProperties: false`` (B-2 closed unions
+#: and network-helper wire request models that refuse unknown arguments per ADR-0048).
 ALLOWED_CLOSED_SUBSCHEMAS: dict[str, set[str]] = {
     "recorder-config": {
         "$defs.AlsaDeviceSelector",
         "$defs.UsbPortSelector",
         "$defs.UsbSerialSelector",
+    },
+    "network-helper": {
+        "$defs.AddNetworkArgs",
+        "$defs.AddNetworkRequest",
+        "$defs.ConnectArgs",
+        "$defs.ConnectRequest",
+        "$defs.ListNetworksRequest",
+        "$defs.NoArgs",
+        "$defs.RemoveNetworkArgs",
+        "$defs.RemoveNetworkRequest",
+        "$defs.ScanRequest",
+        "$defs.StatusRequest",
+        "$defs.UpdateNetworkArgs",
+        "$defs.UpdateNetworkRequest",
+        "$defs.UpdateWifiArgs",
+        "$defs.UpdateWifiRequest",
     },
 }
 
@@ -2120,3 +2139,235 @@ class TestSlotBundleContract:
 
         with pytest.raises(ValidationError):
             SlotBundleManifest.model_validate(payload)
+
+
+@pytest.mark.unit
+class TestNetworkHelperContract:
+    """network-helper v1.0.0 contract (ADR-0048, ADR-0059 §2.1, nhc1 R1-R3)."""
+
+    def test_network_helper_is_registered_and_documented(self) -> None:
+        names = {spec.name for spec in export_contracts.CONTRACTS}
+        assert "network-helper" in names
+
+        schema = _load_json(CONTRACTS_DIR / "network-helper" / "schema.json")
+        assert schema["x-contract-version"] == "1.0.0"
+        assert schema["$id"].endswith("/network-helper/v1.schema.json")
+
+        contracts_readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
+        row = next(line for line in contracts_readme.splitlines() if "`network-helper`" in line)
+        assert "`1.0.0`" in row
+
+        prose_spec = (ROOT / "docs" / "arch" / "contracts" / "network_helper.md").read_text(
+            encoding="utf-8"
+        )
+        assert "**Version:** `1.0.0`" in prose_spec
+
+        contracts_index = (ROOT / "docs" / "arch" / "contracts" / "index.md").read_text(
+            encoding="utf-8"
+        )
+        assert "`network-helper`" in contracts_index
+
+        mkdocs_text = (ROOT / "mkdocs.yml").read_text(encoding="utf-8")
+        assert "arch/contracts/network_helper.md" in mkdocs_text
+
+    def test_golden_messages_live_only_under_contracts_and_validate_against_schema(self) -> None:
+        from silvasonic.core import schemas
+        from silvasonic.core.schemas import network
+
+        assert schemas.NetworkHelperContract is network.NetworkHelperContract
+        legacy_dir = (
+            ROOT
+            / "packages"
+            / "core"
+            / "src"
+            / "silvasonic"
+            / "core"
+            / "schemas"
+            / "network_messages"
+        )
+        assert not legacy_dir.exists(), (
+            f"Legacy golden messages directory must not coexist with contracts/: {legacy_dir}"
+        )
+        messages_dir = CONTRACTS_DIR / "network-helper" / "messages"
+        assert messages_dir == network.MESSAGES_DIR
+
+        golden_paths = sorted(messages_dir.glob("*.json"))
+        assert len(golden_paths) == 32
+
+        schema = _load_json(CONTRACTS_DIR / "network-helper" / "schema.json")
+        validator = _schema_validator(schema)
+        for path in golden_paths:
+            msg = _load_json(path)
+            op, kind_part = path.stem.split(".", 1)
+            if kind_part.startswith("request"):
+                envelope: dict[str, Any] = {"v": 1, "request": msg}
+            elif kind_part.startswith("response"):
+                envelope = {"v": 1, f"{op}_response": msg}
+            elif kind_part.startswith("error"):
+                envelope = {"v": 1, "error_response": msg}
+            else:
+                pytest.fail(f"Unexpected golden message filename: {path.name}")
+
+            errors = list(validator.iter_errors(envelope))
+            assert errors == [], (
+                f"Golden message {path.name} failed network-helper/schema.json: "
+                f"{[e.message for e in errors]}"
+            )
+            network.NetworkHelperContract.model_validate(envelope)
+
+    def test_page_describes_every_recovery_scenario(self) -> None:
+        """A scenario name in the case file says nothing without its row on the page."""
+        vectors = json.loads(
+            (ROOT / "contracts/network-helper/examples/wire_vectors.json").read_text("utf-8")
+        )
+        used = {
+            case["recovery_scenario"]
+            for case in vectors["operator_cases"]
+            if "recovery_scenario" in case
+        }
+        page = (ROOT / "docs/arch/contracts/network_helper.md").read_text("utf-8")
+        section = page.partition("#### Recovery scenarios")[2].partition("\n### ")[0]
+        rows = [
+            [cell.strip() for cell in line.strip("|").split("|")]
+            for line in section.splitlines()
+            if line.startswith("| `")
+        ]
+        assert {row[0].strip("`") for row in rows} == used
+        assert all(len(row) == 4 and all(row) for row in rows)
+        assert len({tuple(row[1:]) for row in rows}) == len(rows), "two scenarios read the same"
+
+    def test_every_test_named_on_the_page_exists(self) -> None:
+        """The page points at a test where no case holds a rule; that test has to be there."""
+        page = (ROOT / "docs/arch/contracts/network_helper.md").read_text("utf-8")
+        named = set(re.findall(r"`(?:[\w./]+::)*(test_\w+)`", page))
+        assert named
+        defined = {
+            name
+            for root in ("services/network-helper/tests", "services/api/tests", "tests/unit")
+            for path in (ROOT / root).rglob("test_*.py")
+            for name in re.findall(r"def (test_\w+)\(", path.read_text("utf-8"))
+        }
+        assert named - defined == set()
+
+    def test_wire_vectors_cover_helper_operator_and_client_rules(self) -> None:
+        vectors = _load_json(CONTRACTS_DIR / "network-helper" / "examples" / "wire_vectors.json")
+        assert vectors["protocol_version"] == 1
+        assert vectors["max_message_bytes"] == 65536
+        assert len(vectors["helper_cases"]) >= 75
+        assert len(vectors["operator_cases"]) >= 18
+        assert len(vectors["client_cases"]) >= 25
+        names = [
+            case["name"]
+            for section in ("helper_cases", "operator_cases", "client_cases")
+            for case in vectors[section]
+        ]
+        assert len(names) == len(set(names)), "Duplicate case names in wire_vectors.json"
+
+        prose_spec = (ROOT / "docs" / "arch" / "contracts" / "network_helper.md").read_text(
+            encoding="utf-8"
+        )
+        vector_rules = {
+            case["rule"]
+            for section in ("helper_cases", "operator_cases", "client_cases")
+            for case in vectors[section]
+            if "rule" in case
+        }
+
+        # 1. Every top-level normative bullet in §2-§10 must carry a [rule: ...] tag,
+        #    and every normative table row in §4, §6, and §9 must carry a Rule cell
+        #    naming at least one rule ID from wire_vectors.json (F2, Decision 8).
+        section_lines = prose_spec.splitlines()
+        current_section = 0
+        untagged_bullets: list[str] = []
+        untagged_table_rows: list[str] = []
+        cited_rules: set[str] = set()
+        for line_no, line in enumerate(section_lines, start=1):
+            heading = re.match(r"^## (\d+)\.\s", line)
+            if heading is not None:
+                current_section = int(heading.group(1))
+                continue
+            if 2 <= current_section <= 10 and re.match(r"^(?:\*   |\d+\.\s{2})", line):
+                tag_match = re.search(r"\[rule:\s*([^\]]+)\]", line)
+                if tag_match is None:
+                    untagged_bullets.append(f"L{line_no}: {line[:80]}")
+                else:
+                    cited_rules.update(
+                        re.findall(r"`([a-z0-9_]+\.[a-z0-9_]+)`", tag_match.group(1))
+                    )
+            if current_section in (4, 6, 9) and line.startswith("|"):
+                cells = [c.strip() for c in line.strip().strip("|").split("|")]
+                if cells and not all(set(c) <= {"-", " ", ":"} for c in cells):
+                    if cells[-1] == "Rule":
+                        continue
+                    row_rules = re.findall(r"`([a-z0-9_]+\.[a-z0-9_]+)`", cells[-1])
+                    if not row_rules:
+                        untagged_table_rows.append(f"L{line_no}: {line[:80]}")
+                    else:
+                        cited_rules.update(row_rules)
+        assert not untagged_bullets, (
+            "Normative bullets in network_helper.md §2-§10 without [rule: ...] tag:\n"
+            + "\n".join(untagged_bullets)
+        )
+        assert not untagged_table_rows, (
+            "Normative table rows in network_helper.md §4/§6/§9 without rule tag:\n"
+            + "\n".join(untagged_table_rows)
+        )
+        assert cited_rules <= vector_rules, (
+            f"Rules cited in §2-§10 missing from wire_vectors.json: "
+            f"{sorted(cited_rules - vector_rules)}"
+        )
+
+        # 2. §12 Rule Coverage Index must match every rule ID in wire_vectors.json.
+        sec12_start = prose_spec.index("## 12. Rule Coverage Index")
+        sec13_start = prose_spec.index("## 13. Case File Vocabulary")
+        sec12_text = prose_spec[sec12_start:sec13_start]
+        indexed_rules = set(re.findall(r"^\|\s*`([a-z0-9_]+\.[a-z0-9_]+)`\s*\|", sec12_text, re.M))
+        assert indexed_rules == vector_rules, (
+            f"Mismatch between §12 index and wire_vectors.json: "
+            f"missing_from_vectors={sorted(indexed_rules - vector_rules)}, "
+            f"missing_from_index={sorted(vector_rules - indexed_rules)}"
+        )
+
+        # 3. Every key used anywhere in wire_vectors.json must be documented in §13 (F8).
+        used_keys: set[str] = set(vectors.keys())
+        for section_name in ("helper_cases", "operator_cases", "client_cases"):
+            for case in vectors[section_name]:
+                for key, val in case.items():
+                    used_keys.add(f"{section_name}.{key}")
+                    if key == "given" and isinstance(val, dict):
+                        for gkey, gval in val.items():
+                            used_keys.add(f"given.{gkey}")
+                            if gkey in ("profiles", "access_points") and isinstance(gval, list):
+                                for item in gval:
+                                    for ikey in item:
+                                        used_keys.add(f"given.{gkey}[].{ikey}")
+                            elif gkey == "next_activation" and isinstance(gval, dict):
+                                for nkey in gval:
+                                    used_keys.add(f"given.next_activation.{nkey}")
+                    elif key == "request_padded_json" and isinstance(val, dict):
+                        for pkey in val:
+                            used_keys.add(f"request_padded_json.{pkey}")
+                    elif key == "response_shape" and isinstance(val, dict):
+                        for skey, sval in val.items():
+                            used_keys.add(f"response_shape.{skey}")
+                            if skey == "error" and isinstance(sval, dict):
+                                for ekey in sval:
+                                    used_keys.add(f"response_shape.error.{ekey}")
+                    elif key == "expect_trial_final" and isinstance(val, dict):
+                        for tkey in val:
+                            used_keys.add(f"expect_trial_final.{tkey}")
+                    elif key == "refusal" and isinstance(val, dict):
+                        for rkey in val:
+                            used_keys.add(f"refusal.{rkey}")
+                    elif key == "expected_field_errors" and isinstance(val, list):
+                        for fe in val:
+                            for fkey in fe:
+                                used_keys.add(f"expected_field_errors[].{fkey}")
+
+        sec13_start = prose_spec.index("## 13. Case File Vocabulary")
+        sec13_text = prose_spec[sec13_start:]
+        documented_keys = set(re.findall(r"^\|\s*`([^`]+)`\s*\|", sec13_text, re.M))
+        undocumented = used_keys - documented_keys
+        assert not undocumented, (
+            f"wire_vectors.json keys missing from network_helper.md §13: {sorted(undocumented)}"
+        )

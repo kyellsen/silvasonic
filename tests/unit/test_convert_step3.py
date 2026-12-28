@@ -582,10 +582,13 @@ class TestStep3TimerOrderRealShrinkAndSigkill:
             fake_bin / "e2fsck",
             f'{sys.executable} {log_helper} e2fsck "$@"\nexec {real_e2fsck} "$@"\n',
         )
-        # Fake resize2fs records its PID/PGID, sleeps 0.35s so parent receives SIGINT, then runs
+        # Fake resize2fs records its PID/PGID, sleeps 0.35s so parent receives SIGINT, then runs.
+        # The record is renamed into place: a reader that sees the file sees its content.
         record_pgid = (
             f"import os, pathlib; "
-            f"pathlib.Path({str(r2fs_started)!r}).write_text(f'{{os.getpid()}} {{os.getpgrp()}}')"
+            f"part = pathlib.Path({str(r2fs_started) + '.part'!r}); "
+            f"part.write_text(f'{{os.getpid()}} {{os.getpgrp()}}'); "
+            f"part.replace({str(r2fs_started)!r})"
         )
         _make_fake_bin(
             fake_bin / "resize2fs",

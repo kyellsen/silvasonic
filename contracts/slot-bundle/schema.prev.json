@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://silvasonic.de/contracts/slot-bundle/v1.schema.json",
+  "x-contract-name": "slot-bundle",
+  "x-contract-version": "1.0.0",
+  "x-source-model": "silvasonic.core.schemas.slot_bundle.SlotBundleManifest",
+  "x-spec-doc": "docs/arch/contracts/slot_bundle.md",
+  "$defs": {
+    "SlotBundleModelRef": {
+      "description": "A pinned ML model file that must already be present on ``data`` at its expected hash.",
+      "properties": {
+        "id": {
+          "description": "Stable model asset identifier",
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "path": {
+          "description": "Relative POSIX path below <data_root>/models/",
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+)(?:/(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+))*$",
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Expected SHA-256 hex digest of the model file on data (64 lowercase hex digits)",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size_bytes": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional expected file size in bytes",
+          "title": "Size Bytes"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "sha256"
+      ],
+      "title": "SlotBundleModelRef",
+      "type": "object"
+    },
+    "SlotImageSpec": {
+      "description": "Uncompressed size and SHA-256 digest of one slot partition image.",
+      "properties": {
+        "size_bytes": {
+          "description": "Exact uncompressed image size in bytes written to and verified from the slot",
+          "minimum": 1,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "Expected SHA-256 hex digest of the uncompressed image (64 lowercase hex digits)",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "size_bytes",
+        "sha256"
+      ],
+      "title": "SlotImageSpec",
+      "type": "object"
+    }
+  },
+  "description": "Signed manifest (``manifest.json``) inside a Silvasonic A/B slot bundle (ADR-0044 §5.4).",
+  "properties": {
+    "contract_version": {
+      "default": 1,
+      "description": "Major version of the slot-bundle contract (absent means 1). Readers refuse only a higher major version.",
+      "minimum": 1,
+      "title": "Contract Version",
+      "type": "integer"
+    },
+    "release": {
+      "description": "Semantic version of the Silvasonic release inside this slot image (e.g. '0.14.0+a1b2c3d4')",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+      "title": "Release",
+      "type": "string"
+    },
+    "platform": {
+      "description": "Target hardware platform identifier (e.g. 'rpi5-arm64')",
+      "maxLength": 64,
+      "minLength": 3,
+      "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)+$",
+      "title": "Platform",
+      "type": "string"
+    },
+    "built_at": {
+      "description": "UTC RFC 3339 build timestamp of the slot bundle",
+      "format": "date-time",
+      "title": "Built At",
+      "type": "string"
+    },
+    "schema_head": {
+      "description": "SQLite PRAGMA user_version schema head shipped by this slot image",
+      "minimum": 1,
+      "title": "Schema Head",
+      "type": "integer"
+    },
+    "boot": {
+      "$ref": "#/$defs/SlotImageSpec",
+      "description": "Uncompressed size and SHA-256 of boot.img (FAT32 boot partition)"
+    },
+    "root": {
+      "$ref": "#/$defs/SlotImageSpec",
+      "description": "Uncompressed size and SHA-256 of root.img (ext4 read-only root partition)"
+    },
+    "models": {
+      "description": "Pinned ML models required on data before this bundle may be installed",
+      "items": {
+        "$ref": "#/$defs/SlotBundleModelRef"
+      },
+      "title": "Models",
+      "type": "array"
+    }
+  },
+  "required": [
+    "release",
+    "platform",
+    "built_at",
+    "schema_head",
+    "boot",
+    "root"
+  ],
+  "title": "SlotBundleManifest",
+  "type": "object"
+}

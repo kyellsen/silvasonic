@@ -6,7 +6,7 @@
 #
 # Steps:
 #   1. Auto-fix staged Python files via `just fix`
-#   2. Static analysis via `just check` (~2-5 s, no tests)
+#   2. Static checks + selective boundary gates via `just check`
 #   3. Web static checks (Biome + svelte-check) when files under web/ are staged
 #
 # The PATH line is not optional on this machine: Git runs hooks from a

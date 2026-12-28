@@ -257,6 +257,8 @@ async def accept_report(
         station.first_report_at = now
     if station.lifecycle == Lifecycle.DELIVERED.value:
         station.lifecycle = Lifecycle.REPORTING.value
+        if station.reporting_since is None:
+            station.reporting_since = now
     station.name = report.station.name
     station.last_report_at = now
     station.last_sent_at = report.sent_at

@@ -222,6 +222,9 @@ _GATEWAY_ENV_REL = "etc/silvasonic/gateway.env"
 _FLEET_ENV_REL = "etc/silvasonic/fleet.env"
 _FLEET_TOKEN_REL = f"{_CREDENTIALS_DIR_REL}/fleet-token"
 _NETWORK_HELPER_MARKER_REL = "etc/silvasonic/network-helper.enabled"
+_NETWORK_HELPER_UNIT_REL = "deploy/native/stage2/systemd/silvasonic-network-helper.service"
+_NETWORK_HELPER_BIN_REL = "bin/silvasonic-network-helper"
+_NETWORK_HELPER_EXEC_PATH = "/opt/silvasonic/current/bin/silvasonic-network-helper"
 _LEGACY_NH_WANTS_DIR_REL = "etc/systemd/system/silvasonic.target.wants"
 _LEGACY_NH_LINK_REL = f"{_LEGACY_NH_WANTS_DIR_REL}/silvasonic-network-helper.service"
 _SYSUSERS_DIR_REL = "etc/sysusers.d"
@@ -595,6 +598,42 @@ def _extract_execstart_binary(last_exec: str, *, source: str) -> str:
         raise InstallerError(EXIT_VERIFICATION, f"empty ExecStart= command in {source}")
     binary = tokens[0].lstrip("-@+!:")
     return _validate_absolute_exec_path(binary, source=source)
+
+
+def _unit_starts_native_network_helper(unit_text: str) -> bool:
+    """Return True iff the unit's effective ``ExecStart=`` launches the native helper binary."""
+    last_exec: str | None = None
+    for val in _parse_dropin_execstart_updates(unit_text):
+        last_exec = val
+    if last_exec is None:
+        return False
+    try:
+        tokens = shlex.split(last_exec)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    return tokens[0].lstrip("-@+!:") == _NETWORK_HELPER_EXEC_PATH
+
+
+def _mapping_requires_network_helper_binary(files: dict[str, bytes]) -> bool:
+    """Return True iff a tarball's Stage 2 network-helper unit launches the native binary."""
+    raw = files.get(_NETWORK_HELPER_UNIT_REL)
+    if raw is None:
+        return False
+    return _unit_starts_native_network_helper(raw.decode("utf-8", errors="replace"))
+
+
+def _release_requires_network_helper_binary(release_dir: Path) -> bool:
+    """Return True iff the unpacked Stage 2 network-helper unit launches the native binary."""
+    unit_path = release_dir / _NETWORK_HELPER_UNIT_REL
+    if not unit_path.is_file():
+        return False
+    try:
+        text = unit_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return _unit_starts_native_network_helper(text)
 
 
 def _caddy_binary_from_dropin(dropin_text: str, *, source: str = "caddy drop-in") -> str:
@@ -1492,6 +1531,16 @@ def _read_and_verify_tarball(
             EXIT_VERIFICATION,
             "Stage 2 release manifest is missing required 'venv/bin/python'",
         )
+    if (
+        is_stage2_manifest(manifest)
+        and _mapping_requires_network_helper_binary(host_files)
+        and _NETWORK_HELPER_BIN_REL not in listed
+    ):
+        raise InstallerError(
+            EXIT_VERIFICATION,
+            f"Stage 2 release manifest is missing required '{_NETWORK_HELPER_BIN_REL}' "
+            f"(referenced by {_NETWORK_HELPER_UNIT_REL})",
+        )
 
     release_id = f"{version}+{commit[:8]}"
     return manifest, host_files, release_id
@@ -2137,6 +2186,11 @@ def _unpack_release(
         if final_dir.exists():
             if owner is not None:
                 _verify_unpacked_binary_version(stage_dir, release_id, owner)
+                if is_stage2_manifest(manifest) and (
+                    _release_requires_network_helper_binary(stage_dir)
+                    or (stage_dir / _NETWORK_HELPER_BIN_REL).is_file()
+                ):
+                    _verify_unpacked_network_helper_version(stage_dir, release_id, owner)
             # Atomically exchange the verified, synced staging tree with the torn target so
             # ``current`` / ``previous`` never dangle or observe an unverified tree (F1 / R2).
             _atomic_exchange_dirs(stage_dir, final_dir)
@@ -2155,9 +2209,14 @@ def _unpack_release(
     return final_dir
 
 
-def _verify_unpacked_binary_version(release_dir: Path, release_id: str, owner: OwnerInfo) -> str:
-    """Run ``bin/silvasonic-recorder --version`` as ``owner.user`` and require ``release_id``."""
-    binary = release_dir / "bin" / "silvasonic-recorder"
+def _verify_unpacked_executable_version(
+    release_dir: Path,
+    rel_path: str,
+    release_id: str,
+    owner: OwnerInfo,
+) -> str:
+    """Run ``<rel_path> --version`` as ``owner.user`` and require ``release_id``."""
+    binary = release_dir / rel_path
     if not binary.is_file():
         raise InstallerError(EXIT_VERIFICATION, f"release binary missing at {binary}")
     proc = _run_tool(
@@ -2171,16 +2230,32 @@ def _verify_unpacked_binary_version(release_dir: Path, release_id: str, owner: O
         detail = stderr or stdout or f"exit code {proc.returncode}"
         raise InstallerError(
             EXIT_VERIFICATION,
-            f"unpacked binary failed --version as {owner.user}: {detail}",
+            f"unpacked binary {rel_path} failed --version as {owner.user}: {detail}",
         )
     first_line = stdout.splitlines()[0] if stdout else ""
     tokens = first_line.split()
     if release_id not in tokens:
         raise InstallerError(
             EXIT_VERIFICATION,
-            f"unpacked binary reported {first_line!r}, expected release {release_id!r}",
+            f"unpacked binary {rel_path} reported {first_line!r}, expected release {release_id!r}",
         )
     return stdout
+
+
+def _verify_unpacked_binary_version(release_dir: Path, release_id: str, owner: OwnerInfo) -> str:
+    """Run ``bin/silvasonic-recorder --version`` as ``owner.user`` and require ``release_id``."""
+    return _verify_unpacked_executable_version(
+        release_dir, "bin/silvasonic-recorder", release_id, owner
+    )
+
+
+def _verify_unpacked_network_helper_version(
+    release_dir: Path, release_id: str, owner: OwnerInfo
+) -> str:
+    """Run ``bin/silvasonic-network-helper --version`` as ``owner.user`` for ``release_id``."""
+    return _verify_unpacked_executable_version(
+        release_dir, _NETWORK_HELPER_BIN_REL, release_id, owner
+    )
 
 
 def _verify_unpacked_venv_imports(release_dir: Path, owner: OwnerInfo) -> None:
@@ -10580,6 +10655,14 @@ def _cmd_install_unlocked(
     actions.append(
         f"verify {release_dir / 'bin' / 'silvasonic-recorder'} --version as {owner.user}"
     )
+    has_helper_in_manifest = any(
+        isinstance(e, dict) and e.get("path") == _NETWORK_HELPER_BIN_REL
+        for e in manifest.get("artifacts", [])
+    )
+    if is_stage2 and (_mapping_requires_network_helper_binary(files) or has_helper_in_manifest):
+        actions.append(
+            f"verify {release_dir / 'bin' / 'silvasonic-network-helper'} --version as {owner.user}"
+        )
     if is_stage2:
         actions.append(
             f"verify {release_dir / 'venv' / 'bin' / 'python'} -I -B imports as {owner.user}"
@@ -10591,6 +10674,11 @@ def _cmd_install_unlocked(
         if (release_dir / "deploy" / "native" / "recorder_check.py").is_file():
             _load_recorder_check_module(root=root, release_id=release_id)
         version_output = _verify_unpacked_binary_version(release_dir, release_id, owner)
+        if is_stage2 and (
+            _release_requires_network_helper_binary(release_dir)
+            or (release_dir / _NETWORK_HELPER_BIN_REL).is_file()
+        ):
+            _verify_unpacked_network_helper_version(release_dir, release_id, owner)
         if is_stage2:
             _verify_unpacked_venv_imports(release_dir, owner)
 

@@ -585,10 +585,14 @@ def ensure_ephemeral_signing_cert(
     key_dir: Path,
     *,
     common_name: str = "Silvasonic VM Slot Test Signer",
-    days: int = 30,
-    min_remaining_days: int = 7,
+    days: int = 365,
+    min_remaining_days: int = 200,
 ) -> SigningKeyPair:
-    """Create (or reuse if still valid) a runtime-only RSA-2048 X.509 signing keypair."""
+    """Create (or reuse if still valid) a runtime-only RSA-2048 X.509 signing keypair.
+
+    The defaults keep a reused certificate above the 180 days the provisioning writer asks of
+    a bundle's signer (``bundle_cache.MIN_CERT_VALIDITY_DAYS``).
+    """
     key_dir.mkdir(parents=True, exist_ok=True)
     key_path = key_dir / "signing-key.pem"
     cert_path = key_dir / "signing-cert.pem"

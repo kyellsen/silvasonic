@@ -43,6 +43,7 @@ from silvasonic.core.database.pull import (
     release,
 )
 from silvasonic.core.schemas.analysis import AnalysisState
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 from silvasonic.core.service import SilvaService
 from silvasonic.core.worker_marker import (
     is_marker_present,
@@ -195,12 +196,19 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
         override = Path(raw.strip()) if raw and raw.strip() else None
         return marker_path(self.analyzer, markers_dir=override)
 
+    def _health_component(self) -> HealthComponent:
+        """Resolve this worker's closed ``HealthComponent`` enum member."""
+        try:
+            return HealthComponent(self.analyzer)
+        except ValueError:
+            return HealthComponent.SERVICE
+
     def _enter_idle_state(self) -> None:
         """Report healthy idle state for liveness and status heartbeats."""
-        self.health.update_status(self.analyzer, True, "idle")
+        self.health.update_status(self._health_component(), True, state=ComponentHealthState.IDLE)
         self.health.touch()
         if self._ctx.heartbeat is not None:
-            self._ctx.heartbeat.set_activity("idle")
+            self._ctx.heartbeat.set_activity(ComponentHealthState.IDLE.value)
 
     async def _wait_or_shutdown(self, delay_s: float) -> None:
         """Sleep up to *delay_s* seconds, waking immediately on shutdown."""
@@ -212,7 +220,8 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
 
     async def _poll_loop(self, model: ModelT, *, marker: Path | None) -> None:
         """Claim and analyse recordings until shutdown or *marker* removal."""
-        self.health.update_status(self.analyzer, True, "idle")
+        component = self._health_component()
+        self.health.update_status(component, True, state=ComponentHealthState.IDLE)
 
         while not self._shutdown_event.is_set():
             if marker is not None and not is_marker_present(marker):
@@ -225,7 +234,7 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
             await self._refresh_config()
 
             try:
-                self.health.update_status(self.analyzer, True, "polling")
+                self.health.update_status(component, True, state=ComponentHealthState.IDLE)
                 await self.before_claim()
 
                 recording = await claim_next(
@@ -262,7 +271,9 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
             except Exception as exc:
                 # Soft-fail transient database errors (ADR-0030)
                 log.warning(f"{self.analyzer}.db_cycle_failed", error=str(exc))
-                self.health.update_status(self.analyzer, False, "database_unavailable")
+                self.health.update_status(
+                    component, False, "database_unavailable", state=ComponentHealthState.FAILED
+                )
                 if marker is not None:
                     await self._wait_or_shutdown(
                         min(
@@ -362,7 +373,7 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
                     break
                 await self.on_ready(model)
                 if self._ctx.heartbeat is not None:
-                    self._ctx.heartbeat.set_activity("running")
+                    self._ctx.heartbeat.set_activity(ComponentHealthState.RUNNING.value)
 
                 await self._poll_loop(model, marker=marker)
                 if self._shutdown_event.is_set():
@@ -413,7 +424,12 @@ class AnalysisWorker[ModelT, StatsT: WorkerStats](SilvaService, ABC):
             await self._finish_fault(recording, Fault.FILE_MISSING, claimed_at, model)
             return
 
-        self.health.update_status(self.analyzer, True, f"analyzing {recording.id}")
+        self.health.update_status(
+            self._health_component(),
+            True,
+            f"analyzing {recording.id}",
+            state=ComponentHealthState.RUNNING,
+        )
         started = time.perf_counter()
         try:
             outcome = await self.analyse(recording, audio, model)

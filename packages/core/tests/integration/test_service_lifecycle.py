@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 import pytest
 from redis.asyncio import Redis
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
 from silvasonic.core.service import SilvaService
 from silvasonic.core.service_context import ServiceContext
 from silvasonic.test_utils.helpers import build_redis_url
@@ -89,7 +90,7 @@ class TestSilvaServiceLifecycleRedis:
 
         try:
             # Update health status and let heartbeat fire
-            svc.health.update_status("main", True, "running")
+            svc.health.update_status(HealthComponent.MAIN, True, state=ComponentHealthState.RUNNING)
             await asyncio.sleep(0.2)
         finally:
             await svc._teardown()
@@ -194,7 +195,7 @@ class TestSilvaServiceLifecycleRedis:
             await svc._setup()
 
         try:
-            svc.health.update_status("main", True, "ok")
+            svc.health.update_status(HealthComponent.MAIN, True, "ok")
             await asyncio.sleep(0.2)
         finally:
             await svc._teardown()
@@ -244,7 +245,7 @@ class TestServiceContextPubSub:
                 heartbeat_interval=0.1,
                 skip_health_server=True,
             ) as ctx:
-                ctx.health.update_status("test", True, "ok")
+                ctx.health.update_status(HealthComponent.MAIN, True, "ok")
                 # Wait for at least one heartbeat to fire
                 await asyncio.sleep(0.2)
 

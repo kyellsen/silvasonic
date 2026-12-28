@@ -224,6 +224,7 @@ def recorder_heartbeat(
     frames_dropped: int = 0,
     segments_promoted: int = 42,
     clock_synchronized: bool | None = True,
+    level_dbfs: float | None = None,
     at: datetime | None = None,
 ) -> HeartbeatPayload:
     """The typed native status payload of ``mic``'s Recorder: recording by default."""
@@ -248,6 +249,7 @@ def recorder_heartbeat(
             config_revision=1,
             profile_slug=mic.profile_slug,
             clock_synchronized=clock_synchronized,
+            level_dbfs=level_dbfs,
         ),
     )
 

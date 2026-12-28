@@ -92,8 +92,9 @@ silvasonic/
 │   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 │   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
 ├── crates/              # Rust workspace crates
-│   ├── silvasonic-dsp/      # Pure-Rust bat spectrogram & ultrasonic trigger kernels (ADR-0045)
-│   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
+│   ├── silvasonic-dsp/            # Pure-Rust bat spectrogram & ultrasonic trigger kernels (ADR-0045)
+│   ├── silvasonic-network-helper/ # Native Rust Wi-Fi host daemon (ADR-0048, ADR-0059 step 1)
+│   └── silvasonic-recorder/       # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
 ├── central/             # Central applications — off-station containers (ADR-0058)
 │   └── fleet/           # Fleet server & Console image (ADR-0047)
 ├── services/            # Station services & service READMEs
@@ -122,6 +123,7 @@ silvasonic/
 | **processor**  | 1    | Data ingestion, metadata indexing, and retention management (Janitor)                    | ✅ Running  |
 | **api**        | 1    | Station API — read-only slice of the `/api/v1` contract (ADR-0032), behind the Gateway's basic auth | 🚧 Partial  |
 | **recorder**   | 2    | Audio Capture — Native Rust binary (`crates/silvasonic-recorder`), dual-stream FLAC output (ADR-0042, ADR-0051) | ✅ Running  |
+| **network-helper** | Host | Wi-Fi management over NetworkManager D-Bus (ADR-0048, ADR-0059 step 1) — Stage 2 stations run the native Rust binary (`crates/silvasonic-network-helper`, opt-in, off by default); Python version (`services/network-helper`) stays in the repository and release venv for one more release (started by no Stage 2 unit) until the exchange is proved on a station | 🚧 Partial  |
 
 > For the full target architecture (13 services across two tiers) see **[VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md)**. For version milestones see **[ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)**.
 

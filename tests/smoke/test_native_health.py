@@ -270,10 +270,11 @@ class TestNativePythonServices:
         assert beat.service == "fleet-agent"
         assert beat.instance_id == "fleet-agent"
         assert beat.health["status"] == "ok"
-        assert beat.health["components"]["fleet"] == {
+        assert beat.health["components"]["fleet"].model_dump() == {
             "healthy": False,
             "details": "unreachable",
             "required": False,
+            "state": "failed",
         }
         assert proc.returncode is None
 

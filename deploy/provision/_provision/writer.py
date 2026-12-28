@@ -1,0 +1,2388 @@
+"""Operator-side station medium writer orchestrator (ADR-0057 §2.4, R1-R9).
+
+Runs unprivileged as the operator: validates the batch and bundle, discovers
+and safety-checks the target disk, reserves the next (or named) station under
+the ledger lock, confirms once with real ADR-0057 §2.4 storage figures,
+resolves runtime secrets, registers the station and mints a bound token on the
+fleet administration listener (falling back to ``token: pending`` when
+unreachable or legacy ``404``/``405``), stages the ``0700`` in-memory tree,
+records ``started`` in the ledger, invokes the single privileged child via
+``sudo`` with a non-secret plan, and records ``written`` in the ledger.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from _provision import (
+    DEFAULT_KEYRING_PATH,
+    DEFAULT_PERSISTENCE_TSV,
+    batch,
+    bundle_cache,
+    disks,
+    fleet_client,
+    ledger,
+    staging,
+)
+from _provision.secrets import (
+    SecretLeakError,
+    SecretRedactor,
+    SecretResolver,
+    assert_clean_subprocess_args,
+    run_clean_subprocess,
+)
+from _provision.writer_child import (
+    CHILD_ENROL_FLEET_ENV_STARTED_MARKER,
+    CHILD_WRITE_STARTED_MARKER,
+    ENROL_FLEET_ENV_SENTINEL_NAME,
+    DiskInspection,
+    EnrolPlan,
+    EnrolResult,
+    PlanManifestEntry,
+    PostWriteInterruptError,
+    PreWriteInterruptError,
+    WritePlan,
+    WriteResult,
+    inspect_target_disk,
+    save_enrol_plan,
+    save_write_plan,
+)
+
+#: Path to the single privileged child script started via ``sudo`` (R3).
+WRITER_CHILD_SCRIPT: Path = Path(__file__).resolve().parent / "writer_child.py"
+
+ConfirmFn = Callable[[str], str]
+ProgressFn = Callable[[str], None]
+ChildRunner = Callable[..., WriteResult]
+EnrolChildRunner = Callable[..., EnrolResult]
+InspectorRunner = Callable[..., DiskInspection]
+
+
+class WriteError(RuntimeError):
+    """Base error raised by the unprivileged ``write`` orchestrator."""
+
+
+class WriteAbortedError(WriteError):
+    """Raised when the operator declines confirmation before writing."""
+
+
+@dataclass(frozen=True)
+class ProvisionedMediumResult:
+    """Summary returned after a medium has been completely written and verified."""
+
+    batch_id: str
+    station_id: str
+    station_name: str
+    host: str
+    device_path: str
+    gpt_guid: str
+    bundle_release: str
+    token_id: str | None
+    token_prefix: str | None
+    token_status: str | None
+    ssh_host_key_fingerprints: dict[str, str]
+    total_bytes: int
+    total_seconds: float
+    token_may_exist_on_server: bool = False
+    known_hosts_remove_command: str | None = None
+    known_hosts_lines: tuple[str, ...] = ()
+    previous_medium: dict[str, Any] | None = None
+    unrevoked_token_ids: tuple[str, ...] = ()
+
+    @property
+    def short_id(self) -> str:
+        """Last six characters of ``station_id`` for the physical bench label (ADR-0057 §2.3)."""
+        return self.station_id[-6:]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict (zero secrets)."""
+        out: dict[str, Any] = {
+            "batch_id": self.batch_id,
+            "station_id": self.station_id,
+            "short_id": self.short_id,
+            "station_name": self.station_name,
+            "host": self.host,
+            "device_path": self.device_path,
+            "gpt_guid": self.gpt_guid,
+            "bundle_release": self.bundle_release,
+            "token_id": self.token_id,
+            "token_prefix": self.token_prefix,
+            "token_status": self.token_status,
+            "ssh_host_key_fingerprints": dict(self.ssh_host_key_fingerprints),
+            "total_bytes": self.total_bytes,
+            "total_seconds": round(self.total_seconds, 4),
+        }
+        if self.token_may_exist_on_server:
+            out["token_may_exist_on_server"] = True
+        if self.known_hosts_remove_command is not None:
+            out["known_hosts_remove_command"] = self.known_hosts_remove_command
+        if self.known_hosts_lines:
+            out["known_hosts_lines"] = list(self.known_hosts_lines)
+        if self.previous_medium is not None:
+            out["previous_medium"] = dict(self.previous_medium)
+        if self.unrevoked_token_ids:
+            out["unrevoked_token_ids"] = list(self.unrevoked_token_ids)
+        return out
+
+
+def _parse_child_refusal_json(
+    stdout_bytes: bytes, *, redactor: SecretRedactor | None
+) -> disks.DiskRefusalError | None:
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    if not stdout_text:
+        return None
+    with contextlib.suppress(json.JSONDecodeError):
+        refusal_doc = json.loads(stdout_text)
+        if (
+            isinstance(refusal_doc, dict)
+            and isinstance(refusal_doc.get("refusal_rule"), str)
+            and isinstance(refusal_doc.get("detail"), str)
+        ):
+            detail_msg = refusal_doc["detail"]
+            if redactor is not None:
+                detail_msg = redactor.redact(detail_msg)
+            return disks.DiskRefusalError(refusal_doc["refusal_rule"], detail_msg)
+    return None
+
+
+def run_sudo_inspector(
+    device_path: Path,
+    *,
+    redactor: SecretRedactor | None = None,
+    runner: disks.SubprocessRunner | None = None,
+) -> DiskInspection:
+    """Spawn the read-only root inspector via ``sudo writer_child.py --inspect`` (chief_2 #1)."""
+    cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--inspect", str(device_path)]
+    if runner is not None:
+        proc = runner(cmd, redactor=redactor, timeout=None)
+    else:
+        proc = run_clean_subprocess(cmd, redactor=redactor, timeout=None)
+    if proc.returncode != 0:
+        refusal = _parse_child_refusal_json(proc.stdout, redactor=redactor)
+        if refusal is not None:
+            raise refusal
+        stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+        if redactor is not None:
+            stderr_text = redactor.redact(stderr_text)
+        raise WriteError(
+            f"privileged disk inspection failed: {stderr_text or f'exit status {proc.returncode}'}"
+        )
+    try:
+        doc = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WriteError(f"privileged disk inspector returned invalid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise WriteError("privileged disk inspector returned non-object JSON")
+    return DiskInspection.from_dict(doc)
+
+
+def _run_sudo_child_json(
+    flag: str,
+    plan_path: Path,
+    *,
+    label: str,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    runner: disks.SubprocessRunner | None = None,
+) -> dict[str, Any]:
+    """Run ``sudo writer_child.py <flag> <plan_path>``, streaming stderr and returning JSON."""
+    cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), flag, str(plan_path)]
+    saw_write_started = False
+    internal_markers = {CHILD_WRITE_STARTED_MARKER, CHILD_ENROL_FLEET_ENV_STARTED_MARKER}
+    if runner is not None:
+        try:
+            proc = runner(cmd, redactor=redactor, timeout=None)
+        except KeyboardInterrupt as exc:
+            if not saw_write_started:
+                raise PreWriteInterruptError(
+                    f"privileged {label} cancelled before modifying medium"
+                ) from exc
+            raise
+        except (OSError, ValueError, SecretLeakError) as exc:
+            raise disks.DiskRefusalError(
+                disks.RULE_PRE_WRITE,
+                f"failed to start privileged {label} child before modifying medium: {exc}",
+            ) from exc
+        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        if redactor is not None:
+            stderr_text = redactor.redact(stderr_text)
+        for line in stderr_text.splitlines():
+            if line == CHILD_WRITE_STARTED_MARKER:
+                saw_write_started = True
+                continue
+            if line in internal_markers:
+                continue
+            if progress_fn is not None and line.strip():
+                progress_fn(line)
+        stdout_bytes = proc.stdout
+        returncode = proc.returncode
+    else:
+        try:
+            clean_env = assert_clean_subprocess_args(cmd, redactor=redactor)
+            popen_cm = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=clean_env,
+            )
+        except (OSError, ValueError, SecretLeakError) as exc:
+            raise disks.DiskRefusalError(
+                disks.RULE_PRE_WRITE,
+                f"failed to start privileged {label} child before modifying medium: {exc}",
+            ) from exc
+        stdout_chunks: list[bytes] = []
+        stderr_lines: list[str] = []
+        with popen_cm as popen:
+            assert popen.stdout is not None and popen.stderr is not None
+
+            def _drain_stdout() -> None:
+                assert popen.stdout is not None
+                stdout_chunks.append(popen.stdout.read())
+
+            out_thread = threading.Thread(target=_drain_stdout, daemon=True)
+            out_thread.start()
+            try:
+                for raw_line in popen.stderr:
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if redactor is not None:
+                        line = redactor.redact(line)
+                    if line == CHILD_WRITE_STARTED_MARKER:
+                        saw_write_started = True
+                        continue
+                    if line in internal_markers:
+                        continue
+                    stderr_lines.append(line)
+                    if progress_fn is not None and line:
+                        progress_fn(line)
+                out_thread.join()
+                returncode = popen.wait()
+            except KeyboardInterrupt as exc:
+                # L5 (R22) & M1: a SIGINT reaching only the parent may not stop the root
+                # child (terminate() on sudo raises PermissionError). Keep draining stderr
+                # until EOF regardless of repeated interrupts so a late
+                # CHILD_WRITE_STARTED_MARKER is never missed and the child pipe never
+                # blocks; wait for child exit, and never let PermissionError or
+                # TimeoutExpired replace the interrupt.
+                if popen.poll() is None:
+                    with contextlib.suppress(OSError):
+                        popen.terminate()
+                if popen.poll() is None and progress_fn is not None:
+                    progress_fn(
+                        f"Interrupt received; waiting for privileged {label} child to finish..."
+                    )
+                consecutive_kbi = 0
+                while True:
+                    try:
+                        raw_line = next(popen.stderr)
+                        consecutive_kbi = 0
+                    except StopIteration:
+                        break
+                    except KeyboardInterrupt:
+                        consecutive_kbi += 1
+                        if popen.poll() is not None and consecutive_kbi >= 2:
+                            break
+                        if popen.poll() is None and progress_fn is not None:
+                            progress_fn(f"Still waiting for privileged {label} child to finish...")
+                        continue
+                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if redactor is not None:
+                        line = redactor.redact(line)
+                    if line == CHILD_WRITE_STARTED_MARKER:
+                        saw_write_started = True
+                        continue
+                    if line in internal_markers:
+                        continue
+                    stderr_lines.append(line)
+                    if progress_fn is not None and line:
+                        progress_fn(line)
+                while popen.poll() is None:
+                    try:
+                        popen.wait()
+                    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                        continue
+                    except OSError:
+                        break
+                while out_thread.is_alive():
+                    try:
+                        out_thread.join(timeout=0.5)
+                    except KeyboardInterrupt:
+                        continue
+                if not saw_write_started and popen.poll() is not None:
+                    raise PreWriteInterruptError(
+                        f"privileged {label} cancelled before modifying medium"
+                    ) from exc
+                raise
+        stdout_bytes = b"".join(stdout_chunks)
+        stderr_text = "\n".join(stderr_lines)
+
+    if returncode != 0:
+        if not saw_write_started:
+            refusal = _parse_child_refusal_json(stdout_bytes, redactor=redactor)
+            if refusal is not None:
+                raise refusal
+        detail = stderr_text.strip() or f"exit status {returncode}"
+        if not saw_write_started:
+            raise disks.DiskRefusalError(
+                disks.RULE_PRE_WRITE,
+                f"privileged {label} child failed before modifying medium: {detail}",
+            )
+        raise WriteError(f"privileged {label} child failed: {detail}")
+    try:
+        doc = json.loads(stdout_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise WriteError(f"privileged {label} child returned invalid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise WriteError(f"privileged {label} child returned non-object JSON")
+    return doc
+
+
+def run_sudo_writer_child(
+    plan_path: Path,
+    *,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    runner: disks.SubprocessRunner | None = None,
+) -> WriteResult:
+    """Spawn the single privileged child via ``sudo`` and stream stderr progress live (M3)."""
+    doc = _run_sudo_child_json(
+        "--plan",
+        plan_path,
+        label="writer",
+        redactor=redactor,
+        progress_fn=progress_fn,
+        runner=runner,
+    )
+    try:
+        return WriteResult(
+            gpt_guid=str(doc["gpt_guid"]),
+            total_bytes=int(doc["total_bytes"]),
+            total_seconds=float(doc["total_seconds"]),
+            steps=(),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WriteError(f"privileged writer child returned malformed result JSON: {exc}") from exc
+
+
+def run_sudo_enrol_child(
+    plan_path: Path,
+    *,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    runner: disks.SubprocessRunner | None = None,
+) -> EnrolResult:
+    """Spawn the single privileged child via ``sudo --enrol-plan`` for ``enrol`` (R8)."""
+    doc = _run_sudo_child_json(
+        "--enrol-plan",
+        plan_path,
+        label="enrol",
+        redactor=redactor,
+        progress_fn=progress_fn,
+        runner=runner,
+    )
+    try:
+        return EnrolResult(
+            gpt_guid=str(doc["gpt_guid"]),
+            data_offset_bytes=int(doc["data_offset_bytes"]),
+            silvasonic_gid=int(doc["silvasonic_gid"]),
+            total_seconds=float(doc["total_seconds"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WriteError(f"privileged enrol child returned malformed result JSON: {exc}") from exc
+
+
+def _select_readback_files(manifest: staging.DataManifest) -> tuple[str, ...]:
+    """Select every identity and critical file under ``data/`` whose content must be read back."""
+    selected: list[str] = []
+    for entry in manifest.entries:
+        if entry.kind != "file":
+            continue
+        if (
+            entry.rel_path.startswith("identity/")
+            or entry.rel_path.startswith("host/ssh/")
+            or entry.rel_path
+            in {
+                "host/machine-id",
+                "host/hostname",
+                "host/wifi-country",
+                "update/state.json",
+                "update/provisioned.json",
+            }
+            or entry.rel_path.startswith("host/NetworkManager/system-connections/")
+        ):
+            selected.append(entry.rel_path)
+    return tuple(selected)
+
+
+def _discover_target_disk(
+    *,
+    device: Path | None,
+    rpiboot: bool,
+    gadget_dir: Path | None,
+    rpiboot_timeout_s: int,
+    facts_reader: disks.DiskFactsReader,
+    rpiboot_runner: disks.SubprocessRunner,
+    redactor: SecretRedactor,
+    progress_fn: ProgressFn,
+    settle_s: float,
+    poll_interval_s: float,
+    _allow_sparse_file_for_tests: bool,
+) -> tuple[disks.DiskInfo, list[disks.DiskInfo]]:
+    """Find the target disk via ``--device``, ``--rpiboot``, or newly inserted media."""
+    if device is not None and not rpiboot:
+        all_disks = facts_reader()
+        target = disks.resolve_device_disk(
+            device, all_disks, _allow_sparse_file_for_tests=_allow_sparse_file_for_tests
+        )
+        return target, all_disks
+
+    before = facts_reader()
+    if rpiboot:
+        rpiboot_bin = shutil.which("rpiboot")
+        if rpiboot_bin is None:
+            raise disks.RpibootError("rpiboot is not installed on PATH")
+        resolved_gadget = disks.find_rpiboot_gadget(Path(rpiboot_bin), gadget_dir=gadget_dir)
+        progress_fn(
+            "Unplug Pi power, hold its power button, connect USB-C to this machine, and release."
+        )
+        disks.boot_rpiboot_usb_disk_mode(
+            rpiboot_bin,
+            resolved_gadget,
+            timeout_s=rpiboot_timeout_s,
+            redactor=redactor,
+            runner=rpiboot_runner,
+        )
+        progress_fn("Waiting for the Pi's NVMe to appear over USB...")
+    else:
+        progress_fn("Insert the blank card or USB enclosure now; waiting for a new disk...")
+
+    appeared = disks.wait_for_new_disk(
+        before,
+        facts_reader=facts_reader,
+        settle_s=settle_s,
+        poll_interval_s=poll_interval_s,
+    )
+    if device is not None:
+        dev_real = str(device.resolve())
+        appeared = [d for d in appeared if d.path == str(device) or d.real_path == dev_real]
+    if not appeared:
+        raise disks.DiskError("no new target disk appeared before timeout")
+    if len(appeared) > 1:
+        listing = ", ".join(d.path for d in appeared)
+        raise disks.DiskError(
+            f"more than one new disk appeared ({listing}); pass --device <path> to choose one"
+        )
+    all_after = facts_reader()
+    return appeared[0], all_after
+
+
+def _build_confirmation_prompt(
+    disk: disks.DiskInfo,
+    station: batch.StationSpec,
+    *,
+    station_id: str,
+    batch_spec: batch.BatchSpec,
+    bundle_release: str,
+    figures: disks.SizeFigures | None,
+    needs_serial_override: bool,
+    needs_size_model_override: bool,
+    needs_wipe_serial: bool,
+    needs_replace_own_serial: bool = False,
+    replace_own_notice: str | None = None,
+    contents_summary: str | None = None,
+    prior_medium_warning: str | None = None,
+) -> str:
+    lines = [
+        f"Target disk: {disk.describe()}",
+        f"Station:     {station.name} (host={station.host}, group={batch_spec.group}, "
+        f"id=...{station_id[-6:]})",
+        f"Bundle:      {bundle_release}",
+    ]
+    if contents_summary is not None:
+        lines.append(f"Contents:    {contents_summary}")
+    if figures is not None:
+        lines.append(disks.format_size_figures_table(figures))
+    if replace_own_notice is not None:
+        lines.append(replace_own_notice)
+    if prior_medium_warning is not None:
+        lines.append(prior_medium_warning)
+
+    if needs_size_model_override:
+        expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
+        lines.append(
+            f"Disk serial is empty or duplicated. Type '{expected_gib} {disk.model}' "
+            "to confirm overwriting this disk: "
+        )
+    elif needs_serial_override or needs_wipe_serial or needs_replace_own_serial:
+        lines.append(
+            f"All data on {disk.path} will be erased. Type serial '{disk.serial}' to confirm: "
+        )
+    else:
+        lines.append(f"All data on {disk.path} will be erased. Write this medium? [y/N]: ")
+    return "\n".join(lines)
+
+
+def _needs_serial_check_override(disk: disks.DiskInfo, all_disks: Sequence[disks.DiskInfo]) -> bool:
+    serial = disk.serial.strip()
+    if not serial:
+        return True
+    return any(
+        other.real_path != disk.real_path and other.serial.strip() == serial for other in all_disks
+    )
+
+
+@dataclass(frozen=True)
+class _DiskOverrideFlags:
+    """Typed confirmation requirements computed once from inspected disk facts (F6)."""
+
+    needs_fixed_serial: bool
+    needs_size_model: bool
+    needs_wipe_serial: bool
+    needs_replace_own_serial: bool
+    pre_skip: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _ParsedConfirmation:
+    """Operator confirmation values parsed once for both full writes and ``enrol`` (F6)."""
+
+    confirmed_serial: str | None = None
+    confirmed_wipe_serial: str | None = None
+    confirmed_replace_serial: str | None = None
+    confirmed_model: str | None = None
+    confirmed_size_gib: str | None = None
+
+
+def _discover_and_inspect_target_disk(
+    *,
+    device: Path | None,
+    rpiboot: bool,
+    gadget_dir: Path | None,
+    rpiboot_timeout_s: int,
+    facts_reader: disks.DiskFactsReader,
+    rpiboot_runner: disks.SubprocessRunner,
+    inspector_runner: InspectorRunner | None,
+    redactor: SecretRedactor,
+    progress_fn: ProgressFn,
+    settle_s: float,
+    poll_interval_s: float,
+    _allow_sparse_file_for_tests: bool,
+) -> DiskInspection:
+    """Shared disk discovery + read-only root inspection used by write, replace, and enrol (F6)."""
+    discovered_disk, _discovered_all = _discover_target_disk(
+        device=device,
+        rpiboot=rpiboot,
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=rpiboot_timeout_s,
+        facts_reader=facts_reader,
+        rpiboot_runner=rpiboot_runner,
+        redactor=redactor,
+        progress_fn=progress_fn,
+        settle_s=settle_s,
+        poll_interval_s=poll_interval_s,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+    )
+    if inspector_runner is not None:
+        return inspector_runner(Path(discovered_disk.path), redactor=redactor)
+    if _allow_sparse_file_for_tests:
+        return inspect_target_disk(
+            Path(discovered_disk.path),
+            facts_reader=facts_reader,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=True,
+        )
+    return run_sudo_inspector(Path(discovered_disk.path), redactor=redactor)
+
+
+def _compute_disk_override_flags(
+    disk: disks.DiskInfo,
+    all_disks: Sequence[disks.DiskInfo],
+    pre_probe: disks.ExistingStationProbe,
+    *,
+    explicit_device: bool,
+    wipe: bool = False,
+    is_replace: bool = False,
+    station_id: str | None = None,
+    base_skip: frozenset[str] = frozenset(),
+) -> _DiskOverrideFlags:
+    """Compute which typed confirmation overrides apply and pre-confirmation skip rules (F6)."""
+    needs_fixed_serial = (
+        explicit_device
+        and disk.tran not in disks.ALLOWED_REMOVABLE_TRANSPORTS
+        and not disk.removable
+        and disks.RULE_FIXED_DISK not in base_skip
+    )
+    needs_size_model = (
+        explicit_device
+        and _needs_serial_check_override(disk, all_disks)
+        and disks.RULE_SERIAL not in base_skip
+    )
+    needs_wipe_serial = wipe and disks.RULE_STATION_DATA not in base_skip
+    needs_replace_own_serial = (
+        is_replace
+        and not wipe
+        and station_id is not None
+        and pre_probe.has_six_labels
+        and pre_probe.probe_error is None
+        and pre_probe.station_id == station_id
+        and disks.RULE_STATION_DATA not in base_skip
+    )
+    pre_skip = set(base_skip)
+    if needs_fixed_serial and disk.serial.strip():
+        pre_skip.add(disks.RULE_FIXED_DISK)
+    if needs_size_model:
+        pre_skip.add(disks.RULE_SERIAL)
+    if (needs_wipe_serial or needs_replace_own_serial) and disk.serial.strip():
+        pre_skip.add(disks.RULE_STATION_DATA)
+    return _DiskOverrideFlags(
+        needs_fixed_serial=needs_fixed_serial,
+        needs_size_model=needs_size_model,
+        needs_wipe_serial=needs_wipe_serial,
+        needs_replace_own_serial=needs_replace_own_serial,
+        pre_skip=frozenset(pre_skip),
+    )
+
+
+def _parse_confirmation_answer(
+    answer: str,
+    overrides: _DiskOverrideFlags,
+    *,
+    action_label: str,
+) -> _ParsedConfirmation:
+    """Parse one operator confirmation answer into typed override fields (F6)."""
+    trimmed = answer.strip()
+    if overrides.needs_size_model:
+        parts = trimmed.split(None, 1)
+        if len(parts) == 2:
+            return _ParsedConfirmation(confirmed_size_gib=parts[0], confirmed_model=parts[1])
+        return _ParsedConfirmation()
+    if (
+        overrides.needs_fixed_serial
+        or overrides.needs_wipe_serial
+        or overrides.needs_replace_own_serial
+    ):
+        return _ParsedConfirmation(
+            confirmed_serial=trimmed if overrides.needs_fixed_serial else None,
+            confirmed_wipe_serial=trimmed if overrides.needs_wipe_serial else None,
+            confirmed_replace_serial=trimmed if overrides.needs_replace_own_serial else None,
+        )
+    if trimmed.lower() not in {"y", "yes"}:
+        raise WriteAbortedError(f"{action_label} cancelled by operator; disk untouched")
+    return _ParsedConfirmation()
+
+
+def _provision_full_medium(
+    batch_path: Path,
+    *,
+    mode: Literal["write", "replace"],
+    station_name: str | None = None,
+    device: Path | None = None,
+    wipe: bool = False,
+    rpiboot: bool = False,
+    gadget_dir: Path | None = None,
+    rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
+    keyring_path: Path = DEFAULT_KEYRING_PATH,
+    cache_dir: Path | None = None,
+    model_cache: Path | None = None,
+    secret_command: str | Sequence[str] | None = None,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    confirm_fn: ConfirmFn | None = None,
+    prompt_text: Callable[[str], str] | None = None,
+    prompt_secret: Callable[[str], str] | None = None,
+    inspector_runner: InspectorRunner | None = None,
+    child_runner: ChildRunner | None = None,
+    rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
+    progress_fn: ProgressFn | None = None,
+    persistence_tsv: Path = DEFAULT_PERSISTENCE_TSV,
+    required_platform: str = bundle_cache.REQUIRED_PLATFORM,
+    settle_s: float = disks.SETTLE_S,
+    poll_interval_s: float = 0.5,
+    _allow_sparse_file_for_tests: bool = False,
+    _skip_checks_for_tests: frozenset[str] = frozenset(),
+) -> ProvisionedMediumResult:
+    """Shared full-medium writer for both ``write`` and ``replace`` (ADR-0057 §2.4-§2.7)."""
+    redactor = SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else input
+    is_replace = mode == "replace"
+
+    # 1-3. Validate batch & bundle, discover/inspect disk, and reserve station.
+    # L1 (R18): Ctrl-C anywhere before a disk is chosen or modified is a pre-write interrupt.
+    try:
+        spec0, issues0 = batch.parse_and_validate_batch(batch_path)
+        if spec0 is None or issues0:
+            formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues0)
+            raise WriteError(f"invalid batch file: {formatted}")
+
+        prepared = bundle_cache.prepare_bundle_and_models(
+            spec0.bundle_path,
+            expected_sha256=spec0.bundle_sha256,
+            keyring_path=keyring_path,
+            cache_dir=cache_dir,
+            model_source_cache=model_cache,
+            redactor=redactor,
+            required_platform=required_platform,
+        )
+        spec, issues = batch.parse_and_validate_batch(
+            batch_path,
+            known_profiles=prepared.profile_slugs,
+            max_microphones=prepared.max_microphones,
+        )
+        if spec is None or issues:
+            formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues)
+            raise WriteError(f"batch failed release-aware validation: {formatted}")
+
+        # R5 (L5): resolve and validate the fleet administration URL before disk confirmation
+        # and before any secret is requested.
+        resolved_admin_url: str | None = None
+        if spec.fleet_url is not None or fleet_admin_url is not None:
+            resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+
+        # 2. Discover target disk, then inspect it read-only via the root child (--inspect).
+        explicit_device = device is not None
+        inspection = _discover_and_inspect_target_disk(
+            device=device,
+            rpiboot=rpiboot,
+            gadget_dir=gadget_dir,
+            rpiboot_timeout_s=rpiboot_timeout_s,
+            facts_reader=facts_reader,
+            rpiboot_runner=rpiboot_runner,
+            inspector_runner=inspector_runner,
+            redactor=redactor,
+            progress_fn=emit,
+            settle_s=settle_s,
+            poll_interval_s=poll_interval_s,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        )
+        disk = inspection.disk
+        all_disks = list(inspection.all_disks)
+        pre_probe = inspection.station_probe
+
+        # 3. Reserve station under the ledger lock (parallel writes/replaces never collide).
+        ledger_path = ledger.ledger_path_for_batch(batch_path)
+        candidates = [(st.name, st.host) for st in spec.stations]
+        if is_replace:
+            if station_name is None:
+                raise WriteError("--station <name> is required for replace")
+            allow_reported_started = False
+            started_only_sid = ledger.started_only_station_id_for_replace(
+                ledger_path,
+                batch_id=spec.batch_id,
+                candidates=candidates,
+                station_name=station_name,
+            )
+            if started_only_sid is not None and resolved_admin_url is not None:
+                # Review 4 L4: if the ledger only has `started` (e.g. lost `written` line) but
+                # the fleet server already has a report from this station_id, that report proves
+                # a medium was finished and `replace` is allowed.
+                probe_client = fleet_client.FleetAdminClient(
+                    resolved_admin_url,
+                    redactor=redactor,
+                    transport=fleet_transport,
+                )
+                try:
+                    st_doc = probe_client.get_station(started_only_sid)
+                except fleet_client.FleetError:
+                    st_doc = None
+                if (
+                    st_doc is not None
+                    and st_doc.get("lifecycle") != "retired"
+                    and (
+                        st_doc.get("lifecycle") == "reporting"
+                        or st_doc.get("first_report_at") is not None
+                    )
+                ):
+                    allow_reported_started = True
+            reservation: ledger.StationReservation | None = ledger.reserve_station_for_replace(
+                ledger_path,
+                batch_id=spec.batch_id,
+                candidates=candidates,
+                station_name=station_name,
+                allow_reported_started=allow_reported_started,
+            )
+        else:
+            reservation = ledger.reserve_station_for_write(
+                ledger_path,
+                batch_id=spec.batch_id,
+                candidates=candidates,
+                station_name=station_name,
+            )
+        if reservation is None:
+            raise WriteError(
+                f"every station in batch {spec.batch_id!r} is already claimed or written"
+            )
+    except KeyboardInterrupt as exc:
+        if not isinstance(exc, PreWriteInterruptError):
+            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+        raise
+
+    station_spec = next(st for st in spec.stations if st.name == reservation.name)
+    started_written = False
+    fleet_registered = False
+    child_started = False
+    try:
+        allow_resume_id = (
+            reservation.station_id if (not is_replace and reservation.is_retry) else None
+        )
+        allow_replace_id = reservation.station_id if is_replace else None
+
+        # Pre-check non-overridable disk rules and see if confirmation needs typed tokens.
+        overrides = _compute_disk_override_flags(
+            disk,
+            all_disks,
+            pre_probe,
+            explicit_device=explicit_device,
+            wipe=wipe,
+            is_replace=is_replace,
+            station_id=reservation.station_id,
+            base_skip=_skip_checks_for_tests,
+        )
+        is_own_old_card = (
+            is_replace
+            and pre_probe.has_six_labels
+            and pre_probe.probe_error is None
+            and pre_probe.station_id == reservation.station_id
+        )
+        replace_own_notice: str | None = None
+        if overrides.needs_replace_own_serial or is_own_old_card:
+            if pre_probe.has_recordings:
+                rec_detail = (
+                    f"Recordings found on this medium ({', '.join(pre_probe.recording_samples)}); "
+                    "they will be permanently lost."
+                )
+            else:
+                rec_detail = (
+                    "No recordings were found on this medium, but any data on it will be "
+                    "permanently lost."
+                )
+            replace_own_notice = (
+                f"WARNING: {disk.path} is the old card of station {station_spec.name!r} "
+                f"(station-id={reservation.station_id}). {rec_detail}"
+            )
+
+        def _pre_probe_fn(_p: Path) -> disks.ExistingStationProbe:
+            return pre_probe
+
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=explicit_device,
+            allow_resume_station_id=allow_resume_id,
+            allow_replace_station_id=allow_replace_id,
+            allow_desktop_mounts_to_unmount=True,
+            probe_fn=_pre_probe_fn,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=overrides.pre_skip,
+        )
+
+        # Compute real storage figures (ADR-0057 §2.4) unless min_size is skipped for N5.
+        figures: disks.SizeFigures | None = None
+        if disks.RULE_MIN_SIZE not in _skip_checks_for_tests:
+            figures = disks.compute_size_figures(disk.size_bytes)
+
+        # Warn if retrying a `started` station when one or more distinct earlier interrupted
+        # media may still carry this station's identity (R6/L3, ADR §2.3).
+        current_serial = disk.serial.strip()
+        prior_candidates = (
+            reservation.prior_medium_serials
+            if reservation.prior_medium_serials
+            else (
+                (reservation.prior_medium_serial.strip(),)
+                if reservation.prior_medium_serial and reservation.prior_medium_serial.strip()
+                else ()
+            )
+        )
+        other_prior_serials = tuple(s for s in prior_candidates if s and s != current_serial)
+        prior_medium_warning: str | None = None
+        if reservation.is_retry and other_prior_serials:
+            serial_list = ", ".join(repr(s) for s in other_prior_serials)
+            current_desc = repr(current_serial) if current_serial else "(no serial)"
+            if len(other_prior_serials) == 1:
+                prior_medium_warning = (
+                    f"Warning: an interrupted write for station {station_spec.name!r} targeted "
+                    f"medium serial {serial_list}, whereas this disk has serial {current_desc}. "
+                    "Ensure the earlier medium is wiped or destroyed so two media never share "
+                    "one station identity."
+                )
+            else:
+                prior_medium_warning = (
+                    f"Warning: interrupted writes for station {station_spec.name!r} targeted "
+                    f"medium serials {serial_list}, whereas this disk has serial {current_desc}. "
+                    "Ensure every earlier medium is wiped or destroyed so two media never share "
+                    "one station identity."
+                )
+            emit(prior_medium_warning)
+
+        # 4. Print disk, contents, station, and §2.4 figures and ask ONCE (R8, chief_2 #1).
+        prompt = _build_confirmation_prompt(
+            disk,
+            station_spec,
+            station_id=reservation.station_id,
+            batch_spec=spec,
+            bundle_release=prepared.bundle_manifest.release,
+            figures=figures,
+            needs_serial_override=overrides.needs_fixed_serial,
+            needs_size_model_override=overrides.needs_size_model,
+            needs_wipe_serial=overrides.needs_wipe_serial,
+            needs_replace_own_serial=overrides.needs_replace_own_serial,
+            replace_own_notice=replace_own_notice,
+            contents_summary=inspection.contents_summary,
+            prior_medium_warning=prior_medium_warning,
+        )
+        conf = _parse_confirmation_answer(ask(prompt), overrides, action_label=mode)
+        confirmed_serial = conf.confirmed_serial
+        confirmed_wipe_serial = conf.confirmed_wipe_serial
+        confirmed_replace_serial = conf.confirmed_replace_serial
+        confirmed_model = conf.confirmed_model
+        confirmed_size_gib = conf.confirmed_size_gib
+
+        # Validate the full disk rule set with the operator's typed confirmation.
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=explicit_device,
+            confirmed_serial=confirmed_serial,
+            confirmed_model=confirmed_model,
+            confirmed_size_gib=confirmed_size_gib,
+            wipe=wipe,
+            confirmed_wipe_serial=confirmed_wipe_serial,
+            allow_resume_station_id=allow_resume_id,
+            allow_replace_station_id=allow_replace_id,
+            confirmed_replace_serial=confirmed_replace_serial,
+            allow_desktop_mounts_to_unmount=True,
+            probe_fn=_pre_probe_fn,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=_skip_checks_for_tests,
+        )
+
+        # 5. Resolve runtime secrets (never before disk validation & confirmation).
+        resolver = SecretResolver.from_environment(
+            cli_command=secret_command,
+            redactor=redactor,
+            prompt_text=prompt_text,
+            prompt_secret=prompt_secret,
+        )
+        gw_secret = resolver.resolve_gateway_login(station_spec.gateway_login)
+        wifi_secret = (
+            resolver.resolve_wifi(station_spec.wifi) if station_spec.wifi is not None else None
+        )
+
+        # 6. Fleet server registration & bound token (R7, R13, R14).
+        token_secret: str | None = None
+        token_id: str | None = None
+        token_prefix: str | None = None
+        token_status: str | None = None
+        token_may_exist_on_server = False
+        token_pending_reason: str | None = None
+        active_fleet_client: fleet_client.FleetAdminClient | None = None
+        older_token_ids_to_revoke: list[str] = []
+
+        if spec.fleet_url is not None:
+            if resolved_admin_url is None:
+                token_status = "pending"
+                token_pending_reason = "not_configured"
+                emit(
+                    "Fleet administration listener URL is not configured; finishing medium "
+                    "without fleet.env or token (token: pending)."
+                )
+            else:
+                client = fleet_client.FleetAdminClient(
+                    resolved_admin_url,
+                    redactor=redactor,
+                    transport=fleet_transport,
+                )
+                active_fleet_client = client
+                put_succeeded = False
+                try:
+                    # R3 (M3): once PUT may reach the server, preserve the station_id across
+                    # Ctrl-C, 5xx, or lost responses; only a 409 conflict on a fresh reservation
+                    # proves nothing was stored and releases the claim.
+                    if not is_replace:
+                        fleet_registered = True
+                    try:
+                        if is_replace:
+                            client.ensure_station_registered_for_existing(
+                                reservation.station_id,
+                                name=station_spec.name,
+                                group=spec.group,
+                            )
+                        else:
+                            client.register_station(
+                                reservation.station_id,
+                                name=station_spec.name,
+                                group=spec.group,
+                            )
+                    except fleet_client.FleetConflictError as conflict_exc:
+                        if not is_replace and not reservation.is_retry:
+                            fleet_registered = False
+                        if not is_replace and conflict_exc.code == "station_already_reported":
+                            raise fleet_client.FleetConflictError(
+                                409,
+                                f"{conflict_exc}; station {station_spec.name!r} has already "
+                                "reported from a finished medium — use "
+                                f"'provision.py replace {batch_path} "
+                                f"--station {station_spec.name!r}' instead of 'write'",
+                                code=conflict_exc.code,
+                            ) from conflict_exc
+                        raise
+                    put_succeeded = True
+
+                    server_token_ids = client.list_tokens_for_station(reservation.station_id)
+                    if is_replace:
+                        # R13: snapshot older tokens, mint the second token FIRST, and revoke
+                        # older tokens ONLY after the replacement medium is written and read back.
+                        older_token_ids_to_revoke = list(
+                            dict.fromkeys((*reservation.unrevoked_token_ids, *server_token_ids))
+                        )
+                    else:
+                        # Revoke every prior token by ledger id AND any server-side stray token
+                        # for this station_id (e.g. from a lost POST response or pre-started kill).
+                        for old_tid in dict.fromkeys(
+                            (*reservation.prior_token_ids, *server_token_ids)
+                        ):
+                            client.revoke_token(old_tid)
+                    minted = client.create_bound_token(
+                        name=station_spec.name,
+                        station_id=reservation.station_id,
+                    )
+                    token_secret = minted.token_secret
+                    token_id = minted.token_id
+                    token_prefix = minted.token_prefix
+                    token_status = "minted"
+                except fleet_client.FleetUnavailableError as exc:
+                    token_status = "pending"
+                    cause_detail = redactor.redact(str(exc))
+                    if put_succeeded:
+                        token_may_exist_on_server = True
+                        token_pending_reason = "token_request_no_answer"
+                        emit(
+                            f"Station registration succeeded for {station_spec.name!r} "
+                            f"({reservation.station_id}), but the token request failed without "
+                            f"an answer ({cause_detail}); a token may exist on the server "
+                            "(token: pending). Finishing medium without fleet.env or token; "
+                            f"once written, run 'provision.py enrol {batch_path} "
+                            f"--station {station_spec.name!r}' to revoke any stray server token "
+                            "and install a fresh one (an interrupted write revokes it on retry)."
+                        )
+                    elif exc.reason_kind == "certificate_refused":
+                        token_pending_reason = "certificate_refused"
+                        emit(
+                            f"Fleet administration server certificate refused ({cause_detail}); "
+                            "finishing medium without fleet.env or token (token: pending)."
+                        )
+                    elif exc.reason_kind == "tls_error":
+                        token_pending_reason = "tls_error"
+                        emit(
+                            f"Fleet administration server TLS error ({cause_detail}); "
+                            "finishing medium without fleet.env or token (token: pending)."
+                        )
+                    elif exc.reason_kind == "unsupported":
+                        token_pending_reason = "no_station_registration"
+                        emit(
+                            f"Fleet administration server has no station registration on this "
+                            f"server ({cause_detail}); finishing medium without fleet.env or "
+                            "token (token: pending)."
+                        )
+                    else:
+                        token_pending_reason = "unreachable"
+                        emit(
+                            f"Fleet administration server unreachable ({cause_detail}); "
+                            "finishing medium without fleet.env or token (token: pending)."
+                        )
+            if token_status == "pending":
+                if is_replace:
+                    prior_list = (
+                        ", ".join(reservation.unrevoked_token_ids)
+                        if reservation.unrevoked_token_ids
+                        else "existing server token(s)"
+                    )
+                    emit(
+                        f"Warning: the old medium's token ({prior_list}) for station "
+                        f"{station_spec.name!r} ({reservation.station_id}) is still valid on the "
+                        "server while the server is unavailable (token: pending); run "
+                        f"'provision.py enrol {batch_path} --station {station_spec.name!r}' "
+                        "once the server is reachable to revoke it and install a fresh token."
+                    )
+                elif reservation.prior_token_ids or reservation.prior_token_may_exist_on_server:
+                    if reservation.prior_token_ids:
+                        prior_list = ", ".join(reservation.prior_token_ids)
+                        emit(
+                            f"Warning: prior fleet token(s) ({prior_list}) for station "
+                            f"{station_spec.name!r} ({reservation.station_id}) from an interrupted "
+                            "run could not be revoked while the fleet administration server is "
+                            "unavailable (token: pending); once written, run "
+                            f"'provision.py enrol {batch_path} --station {station_spec.name!r}' "
+                            "to revoke them once the server is reachable."
+                        )
+                    if reservation.prior_token_may_exist_on_server:
+                        emit(
+                            f"Warning: a prior run for station {station_spec.name!r} "
+                            f"({reservation.station_id}) left a token that may exist on the server "
+                            "and could not be revoked while the fleet administration server is "
+                            "unavailable (token: pending); once written, run "
+                            f"'provision.py enrol {batch_path} --station {station_spec.name!r}' "
+                            "once the server is reachable to revoke it."
+                        )
+
+        def _revoke_new_token_best_effort() -> None:
+            if token_id is not None and active_fleet_client is not None:
+                try:
+                    active_fleet_client.revoke_token(token_id)
+                except Exception as rev_exc:
+                    cmd_hint = (
+                        f"provision.py replace {batch_path} --station {station_spec.name!r}"
+                        if is_replace
+                        else f"provision.py write {batch_path} --station {station_spec.name!r}"
+                    )
+                    ledger_note = (
+                        f"recorded in ledger {ledger_path.name}"
+                        if started_written
+                        else "not yet recorded in the ledger"
+                    )
+                    emit(
+                        f"Warning: failed to revoke freshly minted fleet token {token_id} for "
+                        f"station {station_spec.name!r} ({reservation.station_id}) "
+                        f"({redactor.redact(str(rev_exc))}); this token remains live on the "
+                        f"server ({ledger_note}). Run '{cmd_hint}' to revoke it."
+                    )
+
+        # 7. Step 1 (ledger): append `started` IMMEDIATELY after registration/token minting
+        #    and BEFORE staging or touching the disk (H1 / R2 / N6 / Review 4 L2).
+        medium_start = ledger.MediumRecord(
+            model=disk.model or None,
+            size_bytes=disk.size_bytes,
+            serial=disk.serial or None,
+            gpt_guid=None,
+        )
+        try:
+            started_event = ledger.record_write_started(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=prepared.bundle_manifest.release,
+                bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                medium=medium_start,
+                token_id=token_id,
+                token_prefix=token_prefix,
+                token_status=token_status,
+                token_may_exist_on_server=token_may_exist_on_server,
+                token_pending_reason=token_pending_reason,
+                ssh_host_key_fingerprints=None,
+                redactor=redactor,
+            )
+            started_written = True
+        except BaseException:
+            _revoke_new_token_best_effort()
+            raise
+
+        # 8. Stage 0700 in-memory tree, run single privileged child, and record completion.
+        del unmount_runner  # retained in signature for compatibility; unmounting runs in child.
+
+        def _cleanup_pre_write_refusal() -> None:
+            with contextlib.suppress(ledger.LedgerError):
+                ledger.mark_started_refused(
+                    ledger_path,
+                    reservation.name,
+                    started_event.timestamp,
+                    attempt_id=started_event.attempt_id,
+                )
+            _revoke_new_token_best_effort()
+
+        write_completed = False
+        saw_write_started = False
+
+        def _child_progress(line: str) -> None:
+            nonlocal saw_write_started
+            if line == CHILD_WRITE_STARTED_MARKER:
+                saw_write_started = True
+                return
+            emit(line)
+
+        try:
+            with staging.stage_station(
+                spec,
+                station_spec,
+                prepared=prepared,
+                gateway_login=gw_secret,
+                wifi=wifi_secret,
+                fleet_token=token_secret,
+                existing_station_id=reservation.station_id,
+                persistence_tsv=persistence_tsv,
+                redactor=redactor,
+            ) as staged:
+                plan = WritePlan(
+                    device_path=disk.path,
+                    expected_real_path=disk.real_path,
+                    expected_model=disk.model,
+                    expected_serial=disk.serial,
+                    expected_size_bytes=disk.size_bytes,
+                    expected_st_rdev=disk.st_rdev,
+                    expected_st_ino=disk.st_ino,
+                    boot_img_path=str(prepared.boot_img_path),
+                    boot_size_bytes=prepared.bundle_manifest.boot_size_bytes,
+                    boot_sha256=prepared.bundle_manifest.boot_sha256,
+                    root_img_path=str(prepared.root_img_path),
+                    root_size_bytes=prepared.bundle_manifest.root_size_bytes,
+                    root_sha256=prepared.bundle_manifest.root_sha256,
+                    bootsel_dir=str(staged.bootsel_dir),
+                    data_dir=str(staged.data_dir),
+                    data_manifest=tuple(
+                        PlanManifestEntry(
+                            rel_path=e.rel_path,
+                            kind=e.kind,
+                            uid=e.uid,
+                            gid=e.gid,
+                            mode=e.mode,
+                        )
+                        for e in staged.manifest.entries
+                    ),
+                    readback_files=_select_readback_files(staged.manifest),
+                    explicit_device=explicit_device,
+                    confirmed_serial=confirmed_serial,
+                    confirmed_model=confirmed_model,
+                    confirmed_size_gib=confirmed_size_gib,
+                    wipe=wipe,
+                    confirmed_wipe_serial=confirmed_wipe_serial,
+                    allow_resume_station_id=allow_resume_id,
+                    allow_replace_station_id=allow_replace_id,
+                    confirmed_replace_serial=confirmed_replace_serial,
+                    unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
+                    expected_sector_size=disk.logical_sector_size,
+                    check_inspected_contents=True,
+                    expected_children=disk.children,
+                    expected_mountpoints=disk.mountpoints,
+                    expected_fstype=disk.fstype,
+                    expected_contents_summary=inspection.contents_summary,
+                    expected_diskseq=disk.diskseq,
+                    expected_has_six_labels=pre_probe.has_six_labels,
+                    expected_station_id=pre_probe.station_id,
+                    expected_has_recordings=pre_probe.has_recordings,
+                )
+                plan_path = staged.root_dir / "write-plan.json"
+                save_write_plan(plan, plan_path)
+
+                runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
+                child_started = True
+                try:
+                    write_res = runner_fn(plan_path, redactor=redactor, progress_fn=_child_progress)
+                except (
+                    FileNotFoundError,
+                    PermissionError,
+                    ValueError,
+                    SecretLeakError,
+                ) as start_exc:
+                    # Review 3 L7: run_sudo_writer_child already turns child start failures
+                    # into DiskRefusalError(RULE_PRE_WRITE); only translate injected runners.
+                    if child_runner is not None and not saw_write_started:
+                        raise disks.DiskRefusalError(
+                            disks.RULE_PRE_WRITE,
+                            "failed to start privileged writer child before modifying medium: "
+                            f"{start_exc}",
+                        ) from start_exc
+                    raise
+                write_completed = True
+
+                medium_done = ledger.MediumRecord(
+                    model=disk.model or None,
+                    size_bytes=disk.size_bytes,
+                    serial=disk.serial or None,
+                    gpt_guid=write_res.gpt_guid,
+                )
+
+                if is_replace:
+                    # R13: NOW revoke every older token on the server after write+read-back!
+                    final_unrevoked: list[str] = []
+                    if token_status == "pending":
+                        final_unrevoked.extend(reservation.unrevoked_token_ids)
+                    elif active_fleet_client is not None and token_id is not None:
+                        revocation_list_failed = False
+                        listed_fresh = False
+                        to_revoke = list(older_token_ids_to_revoke)
+                        revoked_so_far: set[str] = set()
+                        try:
+                            try:
+                                fresh_server_ids = active_fleet_client.list_tokens_for_station(
+                                    reservation.station_id
+                                )
+                                listed_fresh = True
+                                to_revoke = list(dict.fromkeys((*to_revoke, *fresh_server_ids)))
+                            except fleet_client.FleetError as exc:
+                                revocation_list_failed = True
+                                token_may_exist_on_server = True
+                                emit(
+                                    f"Warning: could not list older fleet tokens for station "
+                                    f"{station_spec.name!r} ({reservation.station_id}) after "
+                                    f"writing replacement medium ({redactor.redact(str(exc))}); "
+                                    "the next 'replace' or 'enrol' will revoke any remaining "
+                                    "older tokens."
+                                )
+                            for old_tid in to_revoke:
+                                if old_tid == token_id:
+                                    continue
+                                try:
+                                    active_fleet_client.revoke_token(old_tid)
+                                    revoked_so_far.add(old_tid)
+                                except fleet_client.FleetError as exc:
+                                    final_unrevoked.append(old_tid)
+                                    emit(
+                                        f"Warning: failed to revoke older fleet token {old_tid} "
+                                        f"for station {station_spec.name!r} "
+                                        f"({reservation.station_id}) "
+                                        f"({redactor.redact(str(exc))}); it remains recorded in "
+                                        "the ledger and the next 'replace' or 'enrol' of this "
+                                        "station will revoke it."
+                                    )
+                            if revocation_list_failed and not final_unrevoked:
+                                final_unrevoked.extend(
+                                    tid for tid in older_token_ids_to_revoke if tid != token_id
+                                )
+                        except BaseException as rev_exc:
+                            # L1 & Review 4 L3: replacement medium is already finished and verified
+                            # with token_id; do NOT revoke token_id. Best-effort record `replaced`
+                            # with the still-unrevoked older token IDs so `enrol` can finish
+                            # revoking them without leaving an orphan token or stale state.
+                            if not listed_fresh:
+                                token_may_exist_on_server = True
+                            remaining_unrevoked = list(
+                                dict.fromkeys(
+                                    (
+                                        *final_unrevoked,
+                                        *(
+                                            tid
+                                            for tid in to_revoke
+                                            if tid != token_id and tid not in revoked_so_far
+                                        ),
+                                    )
+                                )
+                            )
+                            recorded_ok = False
+                            with contextlib.suppress(ledger.LedgerError):
+                                ledger.record_replaced(
+                                    ledger_path,
+                                    batch_id=spec.batch_id,
+                                    station_id=staged.station_id,
+                                    name=station_spec.name,
+                                    host=station_spec.host,
+                                    bundle_release=prepared.bundle_manifest.release,
+                                    bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                                    medium=medium_done,
+                                    previous_medium=reservation.previous_medium,
+                                    token_id=token_id,
+                                    token_prefix=token_prefix,
+                                    token_status=token_status,
+                                    token_may_exist_on_server=token_may_exist_on_server,
+                                    token_pending_reason=token_pending_reason,
+                                    unrevoked_token_ids=remaining_unrevoked,
+                                    ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                                    redactor=redactor,
+                                )
+                                recorded_ok = True
+                            if isinstance(rev_exc, KeyboardInterrupt):
+                                open_parts: list[str] = []
+                                if remaining_unrevoked:
+                                    open_parts.append(
+                                        "older token(s) still unrevoked: "
+                                        + ", ".join(remaining_unrevoked)
+                                    )
+                                elif not listed_fresh:
+                                    open_parts.append("older server tokens could not be listed")
+                                if not recorded_ok:
+                                    open_parts.append("ledger 'replaced' entry was not written")
+                                open_summary = (
+                                    "; ".join(open_parts)
+                                    if open_parts
+                                    else "older token revocation was interrupted"
+                                )
+                                msg = (
+                                    f"Interrupted after replacement medium for station "
+                                    f"{station_spec.name!r} ({staged.station_id}) was finished "
+                                    f"and verified (new token {token_id} is valid on the medium). "
+                                    f"Still open: {open_summary}. Run "
+                                    f"'provision.py enrol {batch_path} "
+                                    f"--station {station_spec.name!r}' to revoke any remaining "
+                                    "older tokens."
+                                )
+                                emit(msg)
+                                raise PostWriteInterruptError(msg) from rev_exc
+                            raise
+
+                    known_hosts_remove = f"ssh-keygen -R {station_spec.host}"
+                    known_hosts_lines = tuple(
+                        f"{station_spec.host} {staged.ssh_host_public_keys[algo]}"
+                        for algo, _ in staging.SSH_HOST_KEY_ALGORITHMS
+                        if algo in staged.ssh_host_public_keys
+                    )
+                    try:
+                        ledger.record_replaced(
+                            ledger_path,
+                            batch_id=spec.batch_id,
+                            station_id=staged.station_id,
+                            name=station_spec.name,
+                            host=station_spec.host,
+                            bundle_release=prepared.bundle_manifest.release,
+                            bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                            medium=medium_done,
+                            previous_medium=reservation.previous_medium,
+                            token_id=token_id,
+                            token_prefix=token_prefix,
+                            token_status=token_status,
+                            token_may_exist_on_server=token_may_exist_on_server,
+                            token_pending_reason=token_pending_reason,
+                            unrevoked_token_ids=final_unrevoked,
+                            ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                            redactor=redactor,
+                        )
+                    except ledger.LedgerError as exc:
+                        open_extra = (
+                            f"; older token(s) still unrevoked: {', '.join(final_unrevoked)}"
+                            if final_unrevoked
+                            else ""
+                        )
+                        msg = (
+                            f"Replacement medium for station {station_spec.name!r} "
+                            f"({staged.station_id}) is finished and verified (new token "
+                            f"{token_id or 'pending'} kept valid), but appending 'replaced' to "
+                            f"ledger {ledger_path.name} failed ({redactor.redact(str(exc))})"
+                            f"{open_extra}. Still open: ledger update."
+                        )
+                        emit(msg)
+                        raise ledger.LedgerError(msg) from exc
+                    except KeyboardInterrupt as exc:
+                        msg = (
+                            f"Interrupted after replacement medium for station "
+                            f"{station_spec.name!r} ({staged.station_id}) was finished and "
+                            f"verified (new token {token_id or 'pending'} kept valid). Still "
+                            f"open: appending 'replaced' to ledger {ledger_path.name}."
+                        )
+                        emit(msg)
+                        raise PostWriteInterruptError(msg) from exc
+                    if token_may_exist_on_server and token_status == "pending":
+                        emit(
+                            f"Notice: station {station_spec.name!r} ({staged.station_id}) "
+                            "replacement medium is written with token: pending, and an unrevoked "
+                            "token may exist on the server. Run "
+                            f"'provision.py enrol {batch_path} --station {station_spec.name!r}' "
+                            "to revoke older/stray tokens and install a fresh token."
+                        )
+                    return ProvisionedMediumResult(
+                        batch_id=spec.batch_id,
+                        station_id=staged.station_id,
+                        station_name=station_spec.name,
+                        host=station_spec.host,
+                        device_path=disk.path,
+                        gpt_guid=write_res.gpt_guid,
+                        bundle_release=prepared.bundle_manifest.release,
+                        token_id=token_id,
+                        token_prefix=token_prefix,
+                        token_status=token_status,
+                        ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
+                        total_bytes=write_res.total_bytes,
+                        total_seconds=write_res.total_seconds,
+                        token_may_exist_on_server=token_may_exist_on_server,
+                        known_hosts_remove_command=known_hosts_remove,
+                        known_hosts_lines=known_hosts_lines,
+                        previous_medium=(
+                            reservation.previous_medium.to_dict()
+                            if reservation.previous_medium is not None
+                            else None
+                        ),
+                        unrevoked_token_ids=tuple(dict.fromkeys(final_unrevoked)),
+                    )
+
+                # Step 7 (ledger): durably append `written` and clear active claim.
+                try:
+                    ledger.record_write_completed(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        station_id=staged.station_id,
+                        name=station_spec.name,
+                        host=station_spec.host,
+                        bundle_release=prepared.bundle_manifest.release,
+                        bundle_sha256=prepared.bundle_manifest.bundle_sha256,
+                        medium=medium_done,
+                        token_id=token_id,
+                        token_prefix=token_prefix,
+                        token_status=token_status,
+                        token_may_exist_on_server=token_may_exist_on_server,
+                        token_pending_reason=token_pending_reason,
+                        ssh_host_key_fingerprints=staged.ssh_host_key_fingerprints,
+                        redactor=redactor,
+                    )
+                except ledger.LedgerError as exc:
+                    msg = (
+                        f"Medium for station {station_spec.name!r} ({staged.station_id}) is "
+                        f"finished and verified, but appending 'written' to ledger "
+                        f"{ledger_path.name} failed ({redactor.redact(str(exc))}). "
+                        "Still open: ledger update."
+                    )
+                    emit(msg)
+                    raise ledger.LedgerError(msg) from exc
+                except KeyboardInterrupt as exc:
+                    msg = (
+                        f"Interrupted after medium for station {station_spec.name!r} "
+                        f"({staged.station_id}) was finished and verified. Still open: "
+                        f"appending 'written' to ledger {ledger_path.name}."
+                    )
+                    emit(msg)
+                    raise PostWriteInterruptError(msg) from exc
+                if token_may_exist_on_server:
+                    emit(
+                        f"Notice: station {station_spec.name!r} ({staged.station_id}) is written "
+                        "with token: pending, and a stray token may exist on the server. "
+                        f"Run 'provision.py enrol {batch_path} --station {station_spec.name!r}' "
+                        "to revoke it and install a token on this medium."
+                    )
+
+                return ProvisionedMediumResult(
+                    batch_id=spec.batch_id,
+                    station_id=staged.station_id,
+                    station_name=station_spec.name,
+                    host=station_spec.host,
+                    device_path=disk.path,
+                    gpt_guid=write_res.gpt_guid,
+                    bundle_release=prepared.bundle_manifest.release,
+                    token_id=token_id,
+                    token_prefix=token_prefix,
+                    token_status=token_status,
+                    ssh_host_key_fingerprints=dict(staged.ssh_host_key_fingerprints),
+                    total_bytes=write_res.total_bytes,
+                    total_seconds=write_res.total_seconds,
+                    token_may_exist_on_server=token_may_exist_on_server,
+                )
+        except disks.DiskRefusalError as exc:
+            # R1 (L1) & L7: only a refusal BEFORE the first byte is modified is a pre-write
+            # refusal; once CHILD_WRITE_STARTED_MARKER has been seen, every failure is an
+            # interrupted write (never marked refused in .claims.json).
+            if not saw_write_started:
+                _cleanup_pre_write_refusal()
+                raise
+            if is_replace and not write_completed:
+                _revoke_new_token_best_effort()
+            raise WriteError(f"write interrupted after modifying medium: {exc}") from exc
+        except BaseException as exc:
+            if not child_started or isinstance(exc, PreWriteInterruptError):
+                _cleanup_pre_write_refusal()
+                if isinstance(exc, KeyboardInterrupt) and not isinstance(
+                    exc, PreWriteInterruptError
+                ):
+                    raise PreWriteInterruptError("cancelled before modifying medium") from exc
+            elif is_replace and not write_completed:
+                # R13 (L1): a replacement write that fails BEFORE the replacement medium is
+                # written and read back leaves the old medium's token valid and revokes the
+                # newly minted token. Once read-back has succeeded (`write_completed`), the
+                # finished replacement medium holds the new token, so it must NOT be revoked
+                # on a post-read-back ledger error or interrupt.
+                _revoke_new_token_best_effort()
+            raise
+    except KeyboardInterrupt as exc:
+        if not child_started and not isinstance(exc, PreWriteInterruptError):
+            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+        raise
+    finally:
+        if not started_written and not fleet_registered:
+            with contextlib.suppress(ledger.LedgerError):
+                ledger.release_station_reservation(ledger_path, reservation.name)
+
+
+def write_station(
+    batch_path: Path,
+    *,
+    station_name: str | None = None,
+    device: Path | None = None,
+    wipe: bool = False,
+    rpiboot: bool = False,
+    gadget_dir: Path | None = None,
+    rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
+    keyring_path: Path = DEFAULT_KEYRING_PATH,
+    cache_dir: Path | None = None,
+    model_cache: Path | None = None,
+    secret_command: str | Sequence[str] | None = None,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    confirm_fn: ConfirmFn | None = None,
+    prompt_text: Callable[[str], str] | None = None,
+    prompt_secret: Callable[[str], str] | None = None,
+    inspector_runner: InspectorRunner | None = None,
+    child_runner: ChildRunner | None = None,
+    rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
+    progress_fn: ProgressFn | None = None,
+    persistence_tsv: Path = DEFAULT_PERSISTENCE_TSV,
+    required_platform: str = bundle_cache.REQUIRED_PLATFORM,
+    settle_s: float = disks.SETTLE_S,
+    poll_interval_s: float = 0.5,
+    _allow_sparse_file_for_tests: bool = False,
+    _skip_checks_for_tests: frozenset[str] = frozenset(),
+) -> ProvisionedMediumResult:
+    """Write, verify, and record one complete station medium (ADR-0057 §2.4)."""
+    return _provision_full_medium(
+        batch_path,
+        mode="write",
+        station_name=station_name,
+        device=device,
+        wipe=wipe,
+        rpiboot=rpiboot,
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=rpiboot_timeout_s,
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        model_cache=model_cache,
+        secret_command=secret_command,
+        fleet_admin_url=fleet_admin_url,
+        fleet_transport=fleet_transport,
+        facts_reader=facts_reader,
+        confirm_fn=confirm_fn,
+        prompt_text=prompt_text,
+        prompt_secret=prompt_secret,
+        inspector_runner=inspector_runner,
+        child_runner=child_runner,
+        rpiboot_runner=rpiboot_runner,
+        unmount_runner=unmount_runner,
+        progress_fn=progress_fn,
+        persistence_tsv=persistence_tsv,
+        required_platform=required_platform,
+        settle_s=settle_s,
+        poll_interval_s=poll_interval_s,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        _skip_checks_for_tests=_skip_checks_for_tests,
+    )
+
+
+def replace_station(
+    batch_path: Path,
+    *,
+    station_name: str,
+    device: Path | None = None,
+    wipe: bool = False,
+    rpiboot: bool = False,
+    gadget_dir: Path | None = None,
+    rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
+    keyring_path: Path = DEFAULT_KEYRING_PATH,
+    cache_dir: Path | None = None,
+    model_cache: Path | None = None,
+    secret_command: str | Sequence[str] | None = None,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    confirm_fn: ConfirmFn | None = None,
+    prompt_text: Callable[[str], str] | None = None,
+    prompt_secret: Callable[[str], str] | None = None,
+    inspector_runner: InspectorRunner | None = None,
+    child_runner: ChildRunner | None = None,
+    rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
+    progress_fn: ProgressFn | None = None,
+    persistence_tsv: Path = DEFAULT_PERSISTENCE_TSV,
+    required_platform: str = bundle_cache.REQUIRED_PLATFORM,
+    settle_s: float = disks.SETTLE_S,
+    poll_interval_s: float = 0.5,
+    _allow_sparse_file_for_tests: bool = False,
+    _skip_checks_for_tests: frozenset[str] = frozenset(),
+) -> ProvisionedMediumResult:
+    """Write a replacement medium for a known station, keeping station-id (ADR-0057 §2.5, §2.7)."""
+    return _provision_full_medium(
+        batch_path,
+        mode="replace",
+        station_name=station_name,
+        device=device,
+        wipe=wipe,
+        rpiboot=rpiboot,
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=rpiboot_timeout_s,
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        model_cache=model_cache,
+        secret_command=secret_command,
+        fleet_admin_url=fleet_admin_url,
+        fleet_transport=fleet_transport,
+        facts_reader=facts_reader,
+        confirm_fn=confirm_fn,
+        prompt_text=prompt_text,
+        prompt_secret=prompt_secret,
+        inspector_runner=inspector_runner,
+        child_runner=child_runner,
+        rpiboot_runner=rpiboot_runner,
+        unmount_runner=unmount_runner,
+        progress_fn=progress_fn,
+        persistence_tsv=persistence_tsv,
+        required_platform=required_platform,
+        settle_s=settle_s,
+        poll_interval_s=poll_interval_s,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        _skip_checks_for_tests=_skip_checks_for_tests,
+    )
+
+
+@dataclass(frozen=True)
+class EnrolledMediumResult:
+    """Summary returned after ``provision.py enrol`` writes and reads back fleet credentials."""
+
+    batch_id: str
+    station_id: str
+    station_name: str
+    host: str
+    device_path: str
+    gpt_guid: str
+    token_id: str
+    token_prefix: str
+    token_status: str
+    total_seconds: float
+
+    @property
+    def short_id(self) -> str:
+        """Last six characters of ``station_id``."""
+        return self.station_id[-6:]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict (zero secrets)."""
+        return {
+            "batch_id": self.batch_id,
+            "station_id": self.station_id,
+            "short_id": self.short_id,
+            "station_name": self.station_name,
+            "host": self.host,
+            "device_path": self.device_path,
+            "gpt_guid": self.gpt_guid,
+            "token_id": self.token_id,
+            "token_prefix": self.token_prefix,
+            "token_status": self.token_status,
+            "total_seconds": round(self.total_seconds, 4),
+        }
+
+
+def _build_enrol_confirmation_prompt(
+    disk: disks.DiskInfo,
+    station: batch.StationSpec,
+    *,
+    station_id: str,
+    batch_spec: batch.BatchSpec,
+    contents_summary: str,
+    needs_serial_override: bool,
+    needs_size_model_override: bool,
+    has_unfinished_replace: bool = False,
+    unfinished_replace_serials: Sequence[str] = (),
+    desktop_mounts: Sequence[str] = (),
+) -> str:
+    lines = [
+        f"Target disk: {disk.describe()}",
+        f"Station:     {station.name} (host={station.host}, group={batch_spec.group}, "
+        f"station-id={station_id})",
+        f"Contents:    {contents_summary}",
+        f"Fleet URL:   {batch_spec.fleet_url}",
+    ]
+    if desktop_mounts:
+        lines.append(
+            f"Mounted:     {', '.join(desktop_mounts)} "
+            "(medium is mounted and will be unmounted before checking and writing)"
+        )
+    if has_unfinished_replace:
+        ser_note = (
+            f" (medium: {', '.join(unfinished_replace_serials)})"
+            if unfinished_replace_serials
+            else ""
+        )
+        lines.append(
+            f"WARNING: An unfinished replacement for this station{ser_note} is being given up "
+            "(abandoned); that replacement medium must not be used."
+        )
+    if needs_size_model_override:
+        expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
+        lines.append(
+            f"Disk serial is empty or duplicated. Type '{expected_gib} {disk.model}' "
+            "to confirm writing fleet credentials to this medium: "
+        )
+    elif needs_serial_override:
+        lines.append(
+            f"Type serial '{disk.serial}' to confirm writing fleet credentials to {disk.path}: "
+        )
+    else:
+        lines.append(
+            f"Write fleet credentials (identity/fleet.env and fleet-token) to {disk.path}? [y/N]: "
+        )
+    return "\n".join(lines)
+
+
+def enrol_station(
+    batch_path: Path,
+    *,
+    station_name: str,
+    device: Path | None = None,
+    rpiboot: bool = False,
+    gadget_dir: Path | None = None,
+    rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    confirm_fn: ConfirmFn | None = None,
+    inspector_runner: InspectorRunner | None = None,
+    enrol_child_runner: EnrolChildRunner | None = None,
+    rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    progress_fn: ProgressFn | None = None,
+    settle_s: float = disks.SETTLE_S,
+    poll_interval_s: float = 0.5,
+    _allow_sparse_file_for_tests: bool = False,
+) -> EnrolledMediumResult:
+    """Enrol an offline-written medium on the fleet server without mounting (ADR-0057 §2.7)."""
+    redactor = SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else input
+
+    # 1-2. Validate batch & URLs and reserve station BEFORE touching any disk (R5, R7, R17).
+    try:
+        spec, issues = batch.parse_and_validate_batch(batch_path)
+        if spec is None or issues:
+            formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues)
+            raise WriteError(f"invalid batch file: {formatted}")
+        if spec.fleet_url is None:
+            raise WriteError(
+                f"batch {spec.batch_id!r} does not configure fleet_url; nothing to enrol"
+            )
+        resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+        if resolved_admin_url is None:
+            raise fleet_client.FleetError(
+                "fleet administration listener URL is required for enrol "
+                "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+            )
+
+        ledger_path = ledger.ledger_path_for_batch(batch_path)
+        candidates = [(st.name, st.host) for st in spec.stations]
+        reservation = ledger.reserve_station_for_enrol(
+            ledger_path,
+            batch_id=spec.batch_id,
+            candidates=candidates,
+            station_name=station_name,
+        )
+    except KeyboardInterrupt as exc:
+        if not isinstance(exc, PreWriteInterruptError):
+            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+        raise
+    station_spec = next(st for st in spec.stations if st.name == reservation.name)
+    enrolled_recorded = False
+    child_started = False
+    try:
+        # 3. Discover and read-only inspect the target medium (reusing write's exact helper, F6).
+        explicit_device = device is not None
+        inspection = _discover_and_inspect_target_disk(
+            device=device,
+            rpiboot=rpiboot,
+            gadget_dir=gadget_dir,
+            rpiboot_timeout_s=rpiboot_timeout_s,
+            facts_reader=facts_reader,
+            rpiboot_runner=rpiboot_runner,
+            inspector_runner=inspector_runner,
+            redactor=redactor,
+            progress_fn=emit,
+            settle_s=settle_s,
+            poll_interval_s=poll_interval_s,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        )
+        disk = inspection.disk
+        all_disks = list(inspection.all_disks)
+        pre_probe = inspection.station_probe
+
+        overrides = _compute_disk_override_flags(
+            disk,
+            all_disks,
+            pre_probe,
+            explicit_device=explicit_device,
+            base_skip=frozenset({disks.RULE_STATION_DATA}),
+        )
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=explicit_device,
+            allow_desktop_mounts_to_unmount=True,
+            probe_fn=lambda _p: pre_probe,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=overrides.pre_skip,
+        )
+        desktop_mounts = disk.desktop_mountpoints()
+        has_desktop_mounts = bool(desktop_mounts)
+        # F2: settle unrevoked older tokens left after a failed replace revocation.
+        # F3: allow resuming an unfinished enrol on a `token_status: pending` station even
+        #     when fleet.env was already written before a crash or read-back mismatch.
+        has_pending_revocations = reservation.last_token_status == "minted" and (
+            bool(reservation.pending_revocation_token_ids)
+            or reservation.last_token_may_exist_on_server
+        )
+        is_pending_enrol = reservation.last_token_status == "pending"
+        allow_existing_fleet_env = is_pending_enrol or (
+            has_pending_revocations and (pre_probe.has_fleet_env or has_desktop_mounts)
+        )
+        expected_gpt_guid = (
+            reservation.previous_medium.gpt_guid
+            if reservation.previous_medium is not None
+            else None
+        )
+        station_already_minted = (
+            reservation.last_token_status == "minted" and not has_pending_revocations
+        )
+        if has_desktop_mounts:
+            # Review 4 M1: a mounted read-write ext4 sets needs_recovery on disk; do not
+            # judge ext4 dirty flags or mounted ext4 reads in the parent. Enforce only
+            # ledger-only and GPT-header checks here; the child unmounts, drops cache, and
+            # runs full check_enrol_target_medium before modifying any byte.
+            if (
+                expected_gpt_guid is not None
+                and pre_probe.gpt_guid is not None
+                and pre_probe.gpt_guid.lower() != expected_gpt_guid.lower()
+            ):
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"{disk.path} does not match the station's current ledger medium "
+                    f"(GPT GUID {pre_probe.gpt_guid} != expected {expected_gpt_guid}); "
+                    "refusing to enrol an older or mismatched medium",
+                )
+            if station_already_minted:
+                raise disks.DiskRefusalError(
+                    disks.RULE_STATION_DATA,
+                    f"station {reservation.station_id} already has a minted fleet token in the "
+                    "ledger with no pending revocations",
+                )
+            emit(
+                f"Notice: {disk.path} is mounted at {', '.join(desktop_mounts)}; it will be "
+                "unmounted before checking the data filesystem and writing fleet credentials."
+            )
+            parent_silvasonic_gid: int | None = None
+        else:
+            disks.check_enrol_target_medium(
+                disk,
+                pre_probe,
+                expected_station_id=reservation.station_id,
+                allow_existing_fleet_env=allow_existing_fleet_env,
+                expected_gpt_guid=expected_gpt_guid,
+                station_already_minted=station_already_minted,
+            )
+            assert pre_probe.data_silvasonic_gid is not None
+            parent_silvasonic_gid = pre_probe.data_silvasonic_gid
+
+        # 4. Single confirmation showing the disk and the station found on it (R7).
+        prompt = _build_enrol_confirmation_prompt(
+            disk,
+            station_spec,
+            station_id=reservation.station_id,
+            batch_spec=spec,
+            contents_summary=inspection.contents_summary,
+            needs_serial_override=overrides.needs_fixed_serial,
+            needs_size_model_override=overrides.needs_size_model,
+            has_unfinished_replace=reservation.has_unfinished_replace,
+            unfinished_replace_serials=reservation.unfinished_replace_serials,
+            desktop_mounts=desktop_mounts,
+        )
+        conf = _parse_confirmation_answer(ask(prompt), overrides, action_label="enrol")
+        confirmed_serial = conf.confirmed_serial
+        confirmed_model = conf.confirmed_model
+        confirmed_size_gib = conf.confirmed_size_gib
+
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=explicit_device,
+            confirmed_serial=confirmed_serial,
+            confirmed_model=confirmed_model,
+            confirmed_size_gib=confirmed_size_gib,
+            allow_desktop_mounts_to_unmount=True,
+            probe_fn=lambda _p: pre_probe,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=frozenset({disks.RULE_STATION_DATA}),
+        )
+
+        # 5. Register (or verify existing) on the fleet server (R8, F2, F7).
+        client = fleet_client.FleetAdminClient(
+            resolved_admin_url,
+            redactor=redactor,
+            transport=fleet_transport,
+        )
+        client.ensure_station_registered_for_existing(
+            reservation.station_id,
+            name=station_spec.name,
+            group=spec.group,
+        )
+        existing_server_token_ids = client.list_tokens_for_station(reservation.station_id)
+
+        # F2 fast path: the medium already holds its minted token and we only need to revoke
+        # leftover older tokens from an earlier replace whose revocation failed.
+        if (
+            not has_desktop_mounts
+            and has_pending_revocations
+            and pre_probe.has_fleet_env
+            and pre_probe.has_fleet_token
+            and reservation.last_token_id is not None
+            and reservation.last_token_id in existing_server_token_ids
+        ):
+            settle_start = time.monotonic()
+            keep_tid = reservation.last_token_id
+            to_revoke = list(
+                dict.fromkeys(
+                    (
+                        *reservation.pending_revocation_token_ids,
+                        *reservation.prior_token_ids,
+                        *existing_server_token_ids,
+                    )
+                )
+            )
+            for old_tid in to_revoke:
+                if old_tid == keep_tid:
+                    continue
+                client.revoke_token(old_tid)
+            medium_done = ledger.MediumRecord(
+                model=disk.model or None,
+                size_bytes=disk.size_bytes,
+                serial=disk.serial or None,
+                gpt_guid=pre_probe.gpt_guid,
+            )
+            ledger.record_enrolled(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=reservation.prior_bundle_release,
+                bundle_sha256=reservation.prior_bundle_sha256,
+                medium=medium_done,
+                token_id=keep_tid,
+                token_prefix=reservation.last_token_prefix or "",
+                ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+                unrevoked_token_ids=(),
+                token_may_exist_on_server=False,
+                redactor=redactor,
+            )
+            enrolled_recorded = True
+            return EnrolledMediumResult(
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                station_name=station_spec.name,
+                host=station_spec.host,
+                device_path=disk.path,
+                gpt_guid=pre_probe.gpt_guid or "",
+                token_id=keep_tid,
+                token_prefix=reservation.last_token_prefix or "",
+                token_status="minted",
+                total_seconds=time.monotonic() - settle_start,
+            )
+
+        # F7: mint the new token FIRST and keep any older server tokens valid until the
+        # medium holds and reads back the new token + fleet.env!
+        try:
+            minted = client.create_bound_token(
+                name=station_spec.name,
+                station_id=reservation.station_id,
+            )
+        except fleet_client.FleetUnavailableError as exc:
+            # L3 (R20): the server may have minted a token whose answer was lost. List the
+            # station's tokens once and revoke stray token(s); if that fails too, emit the
+            # same notice as `write` and record it the same way in the ledger.
+            existing_set = set(existing_server_token_ids)
+            cleanup_ok = False
+            try:
+                after_ids = client.list_tokens_for_station(reservation.station_id)
+                if (
+                    reservation.last_completed_event == "replaced"
+                    or reservation.last_token_status == "minted"
+                ):
+                    stray_ids = [tid for tid in after_ids if tid not in existing_set]
+                else:
+                    stray_ids = list(after_ids)
+                for stray_tid in stray_ids:
+                    client.revoke_token(stray_tid)
+                cleanup_ok = True
+            except fleet_client.FleetError:
+                cleanup_ok = False
+            if cleanup_ok:
+                emit(
+                    f"Token request for station {station_spec.name!r} "
+                    f"({reservation.station_id}) failed without an answer "
+                    f"({redactor.redact(str(exc))}); listed the station's tokens and "
+                    "revoked any stray token on the server."
+                )
+            else:
+                recorded = False
+                with contextlib.suppress(ledger.LedgerError):
+                    stray_ev = ledger.record_write_started(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        station_id=reservation.station_id,
+                        name=station_spec.name,
+                        host=station_spec.host,
+                        bundle_release=reservation.prior_bundle_release,
+                        bundle_sha256=reservation.prior_bundle_sha256,
+                        medium=ledger.MediumRecord(
+                            model=disk.model or None,
+                            size_bytes=disk.size_bytes,
+                            serial=disk.serial or None,
+                            gpt_guid=pre_probe.gpt_guid,
+                        ),
+                        token_id=None,
+                        token_prefix=None,
+                        token_status="pending",
+                        token_may_exist_on_server=True,
+                        token_pending_reason="token_request_no_answer",
+                        redactor=redactor,
+                    )
+                    ledger.mark_started_refused(
+                        ledger_path,
+                        reservation.name,
+                        stray_ev.timestamp,
+                        attempt_id=stray_ev.attempt_id,
+                    )
+                    recorded = True
+                note = (
+                    f"recorded in ledger {ledger_path.name}"
+                    if recorded
+                    else "could not be recorded in the ledger"
+                )
+                emit(
+                    f"Station registration succeeded for {station_spec.name!r} "
+                    f"({reservation.station_id}), but the token request failed without an "
+                    f"answer ({redactor.redact(str(exc))}); a token may exist on the server "
+                    f"(token: pending, {note}). Run 'provision.py enrol {batch_path} "
+                    f"--station {station_spec.name!r}' to revoke any stray server token and "
+                    "install a fresh one."
+                )
+            raise
+
+        def _revoke_minted_enrol_token_or_record() -> None:
+            try:
+                client.revoke_token(minted.token_id)
+            except Exception as rev_exc:
+                # Review 4 L1: never silently swallow failed revocation of a newly minted
+                # enrol token; record it durably in the ledger (marked refused so the medium
+                # stays enrollable) and name station, token_id, and command to the operator.
+                recorded = False
+                with contextlib.suppress(ledger.LedgerError):
+                    orphan_ev = ledger.record_write_started(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        station_id=reservation.station_id,
+                        name=station_spec.name,
+                        host=station_spec.host,
+                        bundle_release=reservation.prior_bundle_release,
+                        bundle_sha256=reservation.prior_bundle_sha256,
+                        medium=ledger.MediumRecord(
+                            model=disk.model or None,
+                            size_bytes=disk.size_bytes,
+                            serial=disk.serial or None,
+                            gpt_guid=pre_probe.gpt_guid,
+                        ),
+                        token_id=minted.token_id,
+                        token_prefix=minted.token_prefix,
+                        token_status="minted",
+                        token_may_exist_on_server=True,
+                        unrevoked_token_ids=(minted.token_id,),
+                        redactor=redactor,
+                    )
+                    ledger.mark_started_refused(
+                        ledger_path,
+                        reservation.name,
+                        orphan_ev.timestamp,
+                        attempt_id=orphan_ev.attempt_id,
+                    )
+                    recorded = True
+                note = (
+                    f"recorded in ledger {ledger_path.name}"
+                    if recorded
+                    else "could not be recorded in the ledger"
+                )
+                emit(
+                    f"Warning: failed to revoke freshly minted fleet token {minted.token_id} for "
+                    f"station {station_spec.name!r} ({reservation.station_id}) "
+                    f"({redactor.redact(str(rev_exc))}); this token remains live on the server "
+                    f"({note}). Run 'provision.py enrol {batch_path} "
+                    f"--station {station_spec.name!r}' to revoke it and finish enrolment."
+                )
+
+        # 6. Stage credentials in 0700 RAM dir and run privileged root child (R8, R10).
+        sentinel_path: Path | None = None
+        token_revoked = False
+        try:
+            with staging.stage_fleet_credentials(
+                fleet_url=spec.fleet_url,
+                fleet_token=minted.token_secret,
+                silvasonic_gid=parent_silvasonic_gid if parent_silvasonic_gid is not None else 0,
+                redactor=redactor,
+            ) as staged_creds:
+                sentinel_path = staged_creds.root_dir / ENROL_FLEET_ENV_SENTINEL_NAME
+                plan = EnrolPlan(
+                    device_path=disk.path,
+                    expected_real_path=disk.real_path,
+                    expected_model=disk.model,
+                    expected_serial=disk.serial,
+                    expected_size_bytes=disk.size_bytes,
+                    expected_st_rdev=disk.st_rdev,
+                    expected_st_ino=disk.st_ino,
+                    expected_station_id=reservation.station_id,
+                    fleet_env_path=str(staged_creds.fleet_env_path),
+                    fleet_token_path=str(staged_creds.fleet_token_path),
+                    expected_silvasonic_gid=parent_silvasonic_gid,
+                    explicit_device=explicit_device,
+                    confirmed_serial=confirmed_serial,
+                    confirmed_model=confirmed_model,
+                    confirmed_size_gib=confirmed_size_gib,
+                    unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
+                    expected_sector_size=disk.logical_sector_size,
+                    check_inspected_contents=True,
+                    expected_children=disk.children,
+                    expected_mountpoints=disk.mountpoints,
+                    expected_fstype=disk.fstype,
+                    expected_contents_summary=inspection.contents_summary,
+                    expected_diskseq=disk.diskseq,
+                    expected_has_six_labels=pre_probe.has_six_labels,
+                    expected_has_recordings=pre_probe.has_recordings,
+                    allow_existing_fleet_env=allow_existing_fleet_env,
+                    expected_gpt_guid=expected_gpt_guid,
+                )
+                plan_path = staged_creds.root_dir / "enrol-plan.json"
+                save_enrol_plan(plan, plan_path)
+
+                runner_fn = (
+                    enrol_child_runner if enrol_child_runner is not None else run_sudo_enrol_child
+                )
+                child_started = True
+                try:
+                    enrol_res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+                except BaseException as exc:
+                    # R10 & R4: if fleet.env was NOT started on the medium yet, revoke the newly
+                    # minted token on EVERY exception so no orphan remains; if fleet.env WAS
+                    # started alongside the verified fleet-token, keep the token valid so the
+                    # medium never holds fleet.env with a revoked token.
+                    if not sentinel_path.exists():
+                        _revoke_minted_enrol_token_or_record()
+                        token_revoked = True
+                        if enrol_child_runner is not None and isinstance(
+                            exc,
+                            (FileNotFoundError, PermissionError, ValueError, SecretLeakError),
+                        ):
+                            raise disks.DiskRefusalError(
+                                disks.RULE_PRE_WRITE,
+                                "failed to start privileged enrol child before modifying medium: "
+                                f"{exc}",
+                            ) from exc
+                    raise
+        except BaseException:
+            # Staging or plan creation failed before the child started -> revoke once (R10, R4 M1).
+            if not token_revoked and not child_started:
+                _revoke_minted_enrol_token_or_record()
+            raise
+
+        # 7. F7: NOW revoke every older token on the server AFTER read-back succeeded.
+        final_unrevoked: list[str] = []
+        token_may_exist_after = False
+        to_revoke_after = list(
+            dict.fromkeys(
+                (
+                    *reservation.unrevoked_token_ids,
+                    *reservation.prior_token_ids,
+                    *existing_server_token_ids,
+                )
+            )
+        )
+        try:
+            try:
+                fresh_ids = client.list_tokens_for_station(reservation.station_id)
+                to_revoke_after = list(dict.fromkeys((*to_revoke_after, *fresh_ids)))
+            except fleet_client.FleetError as exc:
+                token_may_exist_after = True
+                emit(
+                    f"Warning: could not list older fleet tokens for station "
+                    f"{station_spec.name!r} ({reservation.station_id}) after enrol read-back "
+                    f"({redactor.redact(str(exc))}); the next 'enrol' or 'replace' will revoke "
+                    "any remaining older tokens."
+                )
+            for old_tid in to_revoke_after:
+                if old_tid == minted.token_id:
+                    continue
+                try:
+                    client.revoke_token(old_tid)
+                except fleet_client.FleetError as exc:
+                    final_unrevoked.append(old_tid)
+                    emit(
+                        f"Warning: failed to revoke older fleet token {old_tid} for station "
+                        f"{station_spec.name!r} ({reservation.station_id}) "
+                        f"({redactor.redact(str(exc))}); it remains recorded in the ledger and "
+                        "the next 'enrol' or 'replace' will revoke it."
+                    )
+
+            # 8. Append `enrolled` to ledger ONLY after read-back succeeded (R11).
+            medium_done = ledger.MediumRecord(
+                model=disk.model or None,
+                size_bytes=disk.size_bytes,
+                serial=disk.serial or None,
+                gpt_guid=enrol_res.gpt_guid,
+            )
+            ledger.record_enrolled(
+                ledger_path,
+                batch_id=spec.batch_id,
+                station_id=reservation.station_id,
+                name=station_spec.name,
+                host=station_spec.host,
+                bundle_release=reservation.prior_bundle_release,
+                bundle_sha256=reservation.prior_bundle_sha256,
+                medium=medium_done,
+                token_id=minted.token_id,
+                token_prefix=minted.token_prefix,
+                ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
+                unrevoked_token_ids=final_unrevoked,
+                token_may_exist_on_server=token_may_exist_after,
+                redactor=redactor,
+            )
+            enrolled_recorded = True
+        except ledger.LedgerError as exc:
+            msg = (
+                f"Enrolled medium for station {station_spec.name!r} ({reservation.station_id}) "
+                f"is finished and verified (new token {minted.token_id} installed), but "
+                f"appending 'enrolled' to ledger {ledger_path.name} failed "
+                f"({redactor.redact(str(exc))}). Still open: ledger update — re-run "
+                f"'provision.py enrol {batch_path} --station {station_spec.name!r}'."
+            )
+            emit(msg)
+            raise ledger.LedgerError(msg) from exc
+        except KeyboardInterrupt as exc:
+            msg = (
+                f"Interrupted after enrolled medium for station {station_spec.name!r} "
+                f"({reservation.station_id}) was finished and verified (new token "
+                f"{minted.token_id} installed). Still open: older token revocation or ledger "
+                f"'enrolled' update — re-run 'provision.py enrol {batch_path} "
+                f"--station {station_spec.name!r}'."
+            )
+            emit(msg)
+            raise PostWriteInterruptError(msg) from exc
+
+        return EnrolledMediumResult(
+            batch_id=spec.batch_id,
+            station_id=reservation.station_id,
+            station_name=station_spec.name,
+            host=station_spec.host,
+            device_path=disk.path,
+            gpt_guid=enrol_res.gpt_guid,
+            token_id=minted.token_id,
+            token_prefix=minted.token_prefix,
+            token_status="minted",
+            total_seconds=enrol_res.total_seconds,
+        )
+    except KeyboardInterrupt as exc:
+        if not child_started and not isinstance(exc, PreWriteInterruptError):
+            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+        raise
+    finally:
+        if not enrolled_recorded:
+            with contextlib.suppress(ledger.LedgerError):
+                ledger.release_station_reservation(ledger_path, reservation.name)

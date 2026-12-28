@@ -13,7 +13,10 @@ dependencies = [
     "silvasonic-analysis",
     "numpy",
     "onnxruntime",
+    "pydantic>=2.0.0",
     "soundfile",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "structlog>=24.0.0",
 ]
 
 [tool.hatch.version]

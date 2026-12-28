@@ -151,6 +151,50 @@ class TestRecorderHealthMonitor:
         assert item.status == "missing"
         assert [e["event"] for e in logs] == ["reconciler.recorder_status_missing"]
 
+    def test_higher_contract_version_is_refused_and_logged(self, tmp_path: Path) -> None:
+        """A status file with ``contract_version > 1`` is refused and reported in the log."""
+        v2_same_shape = json.loads(_status_payload(INSTANCE_A))
+        v2_same_shape["contract_version"] = 2
+        v2_new_shape = {"contract_version": 2, "service": "recorder", "instance_id": INSTANCE_B}
+
+        _write_status(tmp_path, INSTANCE_A, json.dumps(v2_same_shape), mtime_s=1_000.0)
+        _write_status(tmp_path, INSTANCE_B, json.dumps(v2_new_shape), mtime_s=1_000.0)
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+
+        with capture_logs() as logs:
+            obs = monitor.check([INSTANCE_A, INSTANCE_B])
+
+        for inst_id in (INSTANCE_A, INSTANCE_B):
+            item = obs[inst_id]
+            assert item.healthy is False
+            assert item.status == "malformed"
+            assert item.detail is not None
+            assert "contract_version" in item.detail
+            assert "2" in item.detail
+
+        malformed_logs = [
+            entry for entry in logs if entry["event"] == "reconciler.recorder_status_malformed"
+        ]
+        assert len(malformed_logs) == 2
+        assert all("contract_version" in str(entry.get("detail", "")) for entry in malformed_logs)
+
+    def test_unknown_component_and_state_within_v1_remain_healthy(self, tmp_path: Path) -> None:
+        """Forward tolerance (M1, B-2): newer v1.x component/state stays healthy, not malformed."""
+        raw_doc = json.loads(_status_payload(INSTANCE_A))
+        raw_doc["health"]["components"] = {
+            "recorder": {"healthy": True, "details": "ok", "required": True, "state": "degraded"},
+            "weather": {"healthy": True, "details": "warm", "required": False, "state": "new_mode"},
+        }
+        _write_status(tmp_path, INSTANCE_A, json.dumps(raw_doc), mtime_s=1_000.0)
+        mono, wall = _Clock(50.0), _Clock(1_000.0)
+        monitor = RecorderHealthMonitor(tmp_path, freshness=Freshness(monotonic=mono, wall=wall))
+
+        obs = monitor.check([INSTANCE_A])
+        item = obs[INSTANCE_A]
+        assert item.healthy is True
+        assert item.status == "recording"
+
     @pytest.mark.parametrize(
         ("label", "raw"),
         [

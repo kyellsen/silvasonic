@@ -2422,7 +2422,20 @@ class TestConfirmationAndTable2Failures:
         """Review 4 F1: Check 1 counts one shared limit from start across all Recorders."""
         import silvasonic_slot.confirm as confirm_mod
 
-        # Sub-case A (inverted demo d1): 0.4 s shared limit, mic0 at 0.3 s, mic1 at 0.5 s -> fail!
+        # Drive Check 1 with a synthetic monotonic clock advanced by poll_sleep so the
+        # test checks timeout-sharing logic without depending on wall-clock scheduling.
+        fake_now = 0.0
+
+        def _fake_monotonic() -> float:
+            return fake_now
+
+        def _advance_clock() -> None:
+            nonlocal fake_now
+            fake_now += 0.01
+
+        monkeypatch.setattr(time, "monotonic", _fake_monotonic)
+
+        # Sub-case A (inverted demo d1): 0.4 s shared limit, mic0 at 0.25 s, mic1 at 0.55 s -> fail!
         h = _make_harness(tmp_path / "r4-f1-a")
         rel = "0.14.0+22222222"
         h.set_recorder("mic0", release=rel)
@@ -2438,7 +2451,7 @@ class TestConfirmationAndTable2Failures:
             return doc, st, None
 
         sw._env.read_and_validate_status = status_a
-        sw._env.poll_sleep = lambda: time.sleep(0.01)
+        sw._env.poll_sleep = _advance_clock
         out = confirm_mod.run_confirmation(
             env=sw._env,
             expected_release=rel,
@@ -2457,7 +2470,7 @@ class TestConfirmationAndTable2Failures:
         assert elapsed < 0.55
 
         # Sub-case B: mic1 with its own longer wait (0.6 s from start) keeps that longer end,
-        # counted from start_monotonic (passes at 0.45 s, fails at 0.75 s before 0.72 s).
+        # counted from start_monotonic (passes at 0.45 s, fails at 0.8 s before 0.72 s).
         monkeypatch.setattr(
             confirm_mod,
             "compute_recording_timeout_s",

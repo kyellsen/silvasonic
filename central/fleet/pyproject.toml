@@ -10,6 +10,10 @@ requires-python = ">=3.14"
 dependencies = [
     "apprise>=1.9.0",
     "fastapi>=0.115.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "structlog>=24.0.0",
     "uvicorn[standard]>=0.30.0",
     "silvasonic-apikit",
     "silvasonic-core",

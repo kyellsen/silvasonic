@@ -219,6 +219,7 @@ class TestUnreadableCardList:
             "healthy": True,
             "details": "ok",
             "required": False,
+            "state": "running",
         }
 
     async def test_a_scan_that_flips_every_cycle_logs_at_powers_of_two(

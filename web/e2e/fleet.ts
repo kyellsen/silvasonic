@@ -67,6 +67,12 @@ export const healthy = {
   silent_since: null,
   clock_offset_s: 0.4,
   alerts: { critical_count: 0, warning_count: 0 },
+  lifecycle: "reporting",
+  group: null,
+  prepared_at: null,
+  registered_name: null,
+  previous_board_serial: null,
+  board_serial_changed_at: null,
   report: {
     id: "01a24790-1c3d-7e5f-8a9b-0c1d2e3f4a5b",
     sent_at: healthyAt,
@@ -103,6 +109,12 @@ export const silent = {
   silent_since: silentAt,
   clock_offset_s: -1.2,
   alerts: { critical_count: 1, warning_count: 0 },
+  lifecycle: "reporting",
+  group: null,
+  prepared_at: null,
+  registered_name: null,
+  previous_board_serial: null,
+  board_serial_changed_at: null,
   report: {
     id: "01a24791-2d4e-7f60-9bac-1d2e3f4a5b6c",
     sent_at: silentAt,
@@ -184,6 +196,12 @@ export const degraded = {
   silent_since: null,
   clock_offset_s: 45.0,
   alerts: { critical_count: 0, warning_count: 1 },
+  lifecycle: "reporting",
+  group: null,
+  prepared_at: null,
+  registered_name: null,
+  previous_board_serial: null,
+  board_serial_changed_at: null,
   report: {
     id: "01a24795-3e5f-7071-8cbd-2e3f4a5b6c88",
     sent_at: degradedAt,
@@ -318,3 +336,244 @@ export function createdLongToken(
     token: LONG_TOKEN_SECRET,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Station lifecycle fixtures (ADR-0057 §2.7): bench (unreported and reported),
+// on the way (`delivered`), retired (`retired`), and `station.duplicate` alert.
+// Every object is checked strictly against `FleetSchemas` with no casts.
+// ---------------------------------------------------------------------------
+
+const benchUnreportedId = "01a24780-1000-7000-8000-000000000001";
+
+/** A registered bench station that has not reported yet (oldest registered). */
+export const benchUnreported = {
+  id: benchUnreportedId,
+  name: "Heide 01",
+  state: "pending",
+  degraded_reasons: [],
+  first_report_at: null,
+  last_report_at: null,
+  silent_since: null,
+  clock_offset_s: null,
+  alerts: { critical_count: 0, warning_count: 0 },
+  lifecycle: "prepared",
+  group: "heide",
+  prepared_at: before(48 * 3600),
+  registered_name: "Heide 01",
+  previous_board_serial: null,
+  board_serial_changed_at: null,
+  report: null,
+} satisfies FleetSchemas["FleetStation"];
+
+const benchReportedId = "01a24780-1000-7000-8000-000000000002";
+const benchReportedAt = before(2 * 60);
+const benchMicId = "01a24781-1000-7000-8000-000000000002";
+
+/**
+ * A bench station that reported with the default station name while carrying a
+ * distinct label name (`registered_name`), an A/B slot, and a stalled mic.
+ */
+export const benchReported = {
+  id: benchReportedId,
+  name: "Silvasonic Station",
+  state: "ok",
+  degraded_reasons: [],
+  first_report_at: before(6 * 3600),
+  last_report_at: benchReportedAt,
+  silent_since: null,
+  clock_offset_s: 0.3,
+  alerts: { critical_count: 0, warning_count: 0 },
+  lifecycle: "prepared",
+  group: "heide",
+  prepared_at: before(12 * 3600),
+  registered_name: "Heide 02",
+  previous_board_serial: null,
+  board_serial_changed_at: null,
+  report: {
+    id: "01a24782-1000-7000-8000-000000000002",
+    sent_at: benchReportedAt,
+    station: {
+      ...recorded.station,
+      id: benchReportedId,
+      name: "Silvasonic Station",
+      timezone: "Europe/Berlin",
+      software: {
+        version: "0.11.4",
+        api_version: "1.0.0-draft.1",
+        slot: { booted: "b", accepted: true },
+      },
+      created_at: before(12 * 3600),
+    },
+    status: status(1, 1, benchReportedAt, { critical_count: 0, warning_count: 0 }),
+    microphones: [
+      {
+        ...(recorded.microphones.items[0] as Schemas["Microphone"]),
+        id: benchMicId,
+        name: "Bench Mic",
+        recording: {
+          state: "recording",
+          last_segment_at: before(30 * 60 + 10),
+          failure_reason: null,
+        },
+      },
+    ],
+    storage: recorded.storage,
+    detection_timeline: {
+      bucket: "day",
+      timezone: "Europe/Berlin",
+      items: [],
+    },
+    alerts: [],
+    dropped_count: 0,
+  },
+} satisfies FleetSchemas["FleetStation"];
+
+/** A bench station with an incomplete microphone count and an open critical alert. */
+export const benchTroubled = {
+  ...benchReported,
+  id: "01a24780-1000-7000-8000-000000000003",
+  registered_name: "Heide 03",
+  state: "error",
+  alerts: { critical_count: 1, warning_count: 0 },
+  prepared_at: before(4 * 3600),
+  report: {
+    ...benchReported.report,
+    id: "01a24782-1000-7000-8000-000000000003",
+    station: {
+      ...benchReported.report.station,
+      id: "01a24780-1000-7000-8000-000000000003",
+    },
+    status: status(1, 2, benchReportedAt, { critical_count: 1, warning_count: 0 }),
+  },
+} satisfies FleetSchemas["FleetStation"];
+
+const deliveredId = "01a24780-1000-7000-8000-000000000004";
+const deliveredLastBenchAt = before(2 * 3600);
+
+/** A station marked as delivered and on its way to the field. */
+export const deliveredStation = {
+  id: deliveredId,
+  name: "Silvasonic Station",
+  state: "ok",
+  degraded_reasons: [],
+  first_report_at: before(24 * 3600),
+  last_report_at: deliveredLastBenchAt,
+  silent_since: null,
+  clock_offset_s: 0.1,
+  alerts: { critical_count: 0, warning_count: 0 },
+  lifecycle: "delivered",
+  group: "moor",
+  prepared_at: before(36 * 3600),
+  registered_name: "Moor 01",
+  previous_board_serial: null,
+  board_serial_changed_at: null,
+  report: {
+    ...benchReported.report,
+    id: "01a24782-1000-7000-8000-000000000004",
+    sent_at: deliveredLastBenchAt,
+    station: {
+      ...benchReported.report.station,
+      id: deliveredId,
+      name: "Silvasonic Station",
+    },
+  },
+} satisfies FleetSchemas["FleetStation"];
+
+const retiredId = "01a24780-1000-7000-8000-000000000005";
+const retiredLastAt = before(72 * 3600);
+
+/** A retired station whose last report was `ok` and which once changed boards. */
+export const retiredStation = {
+  id: retiredId,
+  name: "Wald Alt",
+  state: "ok",
+  degraded_reasons: [],
+  first_report_at: "2026-10-01T08:00:00Z",
+  last_report_at: retiredLastAt,
+  silent_since: null,
+  clock_offset_s: 0.2,
+  alerts: { critical_count: 0, warning_count: 0 },
+  lifecycle: "retired",
+  group: "moor",
+  prepared_at: "2026-09-30T10:00:00Z",
+  registered_name: "Wald Alt",
+  previous_board_serial: "10000000abcd1234",
+  board_serial_changed_at: "2026-11-10T14:20:00Z",
+  report: {
+    ...healthy.report,
+    id: "01a24782-1000-7000-8000-000000000005",
+    sent_at: retiredLastAt,
+    station: {
+      ...healthy.report.station,
+      id: retiredId,
+      name: "Wald Alt",
+      timezone: "Europe/Berlin",
+    },
+  },
+} satisfies FleetSchemas["FleetStation"];
+
+/** A bench station switched off for three weeks: server keeps `state: "ok"` (L4). */
+const benchSwitchedOffId = "01a24780-1000-7000-8000-000000000006";
+const benchSwitchedOffAt = before(21 * 24 * 3600);
+export const benchSwitchedOff = {
+  ...benchReported,
+  id: benchSwitchedOffId,
+  name: "Heide Alt",
+  registered_name: "Heide Alt",
+  state: "ok",
+  first_report_at: before(22 * 24 * 3600),
+  last_report_at: benchSwitchedOffAt,
+  prepared_at: before(22 * 24 * 3600),
+  report: {
+    ...benchReported.report,
+    id: "01a24782-1000-7000-8000-000000000006",
+    sent_at: benchSwitchedOffAt,
+    station: {
+      ...benchReported.report.station,
+      id: benchSwitchedOffId,
+      name: "Heide Alt",
+    },
+    status: status(1, 1, benchSwitchedOffAt, { critical_count: 0, warning_count: 0 }),
+  },
+} satisfies FleetSchemas["FleetStation"];
+
+/** A station retired before it ever sent a report (L2). */
+export const retiredUnreported = {
+  ...benchUnreported,
+  id: "01a24780-1000-7000-8000-000000000007",
+  name: "Heide Nie",
+  registered_name: "Heide Nie",
+  lifecycle: "retired",
+  group: "heide",
+} satisfies FleetSchemas["FleetStation"];
+
+/** Active `station.duplicate` alert reporting two board serials under one station identity. */
+export const duplicateAlert = {
+  id: "01a24783-1000-7000-8000-000000000001",
+  station_id: healthy.id,
+  code: "station.duplicate",
+  severity: "critical",
+  state: "active",
+  subject: null,
+  params: {
+    board_serial: "10000000aaaa1111",
+    previous_board_serial: "10000000bbbb2222",
+    duplicate_seen_at: before(600),
+  },
+  raised_at: before(900),
+} satisfies FleetSchemas["FleetAlert"];
+
+/** Active critical alert on a `prepared` bench station (shown in Console, not sent out). */
+export const benchStallAlert = {
+  id: "01a24783-1000-7000-8000-000000000002",
+  station_id: benchTroubled.id,
+  code: "recording.stalled",
+  severity: "critical",
+  state: "active",
+  subject: { type: "microphone", id: benchMicId },
+  params: {
+    microphone_name: "Bench Mic",
+    last_segment_at: before(1800),
+  },
+  raised_at: before(1500),
+} satisfies FleetSchemas["FleetAlert"];

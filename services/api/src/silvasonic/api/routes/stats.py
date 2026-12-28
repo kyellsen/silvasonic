@@ -184,6 +184,8 @@ async def refuse_mixed_models(session: AsyncSession, models: set[str]) -> None:
                 _UNANSWERABLE,
                 f"These counts come from {len(ids)} models of {analyzer} "
                 f"({', '.join(ids)}); they are not added up. Choose with model_id.",
+                analyzer=analyzer,
+                model_ids=ids,
             )
 
 

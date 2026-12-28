@@ -89,4 +89,69 @@ describe("StationDirectory", () => {
     await pending;
     expect(dir2.loaded).toBe(false);
   });
+
+  it("uses the registered name first for bench stations and exposes their lifecycle", () => {
+    const bench = {
+      ...makeStation("b1", "Silvasonic Station", "ok"),
+      lifecycle: "prepared",
+      registered_name: "Heide 04",
+    } as unknown as FleetStation;
+    const directory = new StationDirectory();
+    directory.record([bench], false);
+    expect(directory.nameOf("b1", [])).toBe("Heide 04");
+    expect(directory.lifecycleOf("b1", [])).toBe("prepared");
+  });
+
+  it("clears stale prepared/delivered lifecycle once a complete lifecycle read no longer includes the station (M1)", async () => {
+    const delivered = {
+      ...makeStation("s-del", "Silvasonic Station", "ok", "Europe/Berlin"),
+      lifecycle: "delivered",
+      registered_name: "Moor 01",
+    } as unknown as FleetStation;
+    const reporting = {
+      ...makeStation("s-del", "Moor 01 Feld", "error", "Europe/Berlin"),
+      lifecycle: "reporting",
+      registered_name: "Moor 01",
+    } as unknown as FleetStation;
+
+    const directory = new StationDirectory();
+    const fetchAll = vi
+      .fn<() => Promise<ApiResult<FleetStationPage>>>()
+      .mockResolvedValueOnce(okPage([delivered]))
+      .mockResolvedValueOnce(okPage([reporting]));
+
+    // Initial load on "On the way" view populates directory once and records delivered station.
+    directory.recordLifecycles(["delivered"], [delivered], true);
+    await directory.ensure(fetchAll);
+    expect(directory.lifecycleOf("s-del", [delivered])).toBe("delivered");
+    expect(directory.loaded).toBe(true);
+
+    // Station reports from the field -> leaves `delivered`. Complete read of `delivered` now returns [].
+    const left = directory.recordLifecycles(["delivered"], [], true);
+    expect(left).toBe(true);
+    // Immediately stops claiming the station is still `delivered` while keeping a name & zone for alerts.
+    expect(directory.lifecycleOf("s-del", [])).toBeUndefined();
+    expect(directory.nameOf("s-del", [])).toBeTruthy();
+    expect(directory.zoneOf("s-del", [])).toBe("Europe/Berlin");
+    // Marks directory stale so the next ensure() fetches the updated `reporting` row.
+    expect(directory.loaded).toBe(false);
+    await directory.ensure(fetchAll);
+    expect(fetchAll).toHaveBeenCalledTimes(2);
+    expect(directory.lifecycleOf("s-del", [])).toBe("reporting");
+    expect(directory.nameOf("s-del", [])).toBe("Moor 01 Feld");
+  });
+
+  it("does not evict prepared/delivered lifecycles when a lifecycle read is truncated", () => {
+    const bench = {
+      ...makeStation("s-b", "Heide 01", "ok"),
+      lifecycle: "prepared",
+    } as unknown as FleetStation;
+    const directory = new StationDirectory();
+    directory.recordLifecycles(["prepared", "delivered"], [bench], true);
+    expect(directory.lifecycleOf("s-b", [])).toBe("prepared");
+
+    const changed = directory.recordLifecycles(["prepared", "delivered"], [], false);
+    expect(changed).toBe(false);
+    expect(directory.lifecycleOf("s-b", [])).toBe("prepared");
+  });
 });

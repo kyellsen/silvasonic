@@ -392,6 +392,7 @@ def prepare_bundle_and_models(
     model_source_cache: Path | None = None,
     now_utc: dt.datetime | None = None,
     redactor: SecretRedactor | None = None,
+    required_platform: str = REQUIRED_PLATFORM,
 ) -> PreparedBundle:
     """Verify bundle + cert, unpack images into cache, inspect release, and fetch/verify models."""
     effective_now = now_utc.astimezone(dt.UTC) if now_utc is not None else dt.datetime.now(dt.UTC)
@@ -414,9 +415,9 @@ def prepare_bundle_and_models(
             f"bundle SHA-256 mismatch: expected {expected_sha256}, got {manifest.bundle_sha256}"
         )
 
-    if manifest.platform != REQUIRED_PLATFORM:
+    if manifest.platform != required_platform:
         raise BundleCheckError(
-            f"unsupported bundle platform {manifest.platform!r} (expected {REQUIRED_PLATFORM!r})"
+            f"unsupported bundle platform {manifest.platform!r} (expected {required_platform!r})"
         )
 
     cert_not_after = _verify_signer_certificate_validity(

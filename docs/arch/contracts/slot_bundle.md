@@ -29,7 +29,7 @@ Top-level object (`SlotBundleManifest`):
 *   **`schema_head`** (integer `>= 1`, required): SQLite `PRAGMA user_version` schema head shipped by the slot image.
 *   **`boot`** (`SlotImageSpec`, required): Uncompressed `size_bytes` (`>= 1`) and lowercase 64-hex `sha256` of `boot.img`.
 *   **`root`** (`SlotImageSpec`, required): Uncompressed `size_bytes` (`>= 1`) and lowercase 64-hex `sha256` of `root.img`.
-*   **`models`** (array of `SlotBundleModelRef`, default `[]`): Pinned ML model files required under `<data_root>/models/` at their recorded `sha256` (and optional `size_bytes`).
+*   **`models`** (array of `SlotBundleModelRef`, default `[]`): Pinned ML model files required under `<data_root>/models/` at their recorded `sha256` (and optional `size_bytes`). The builder reads them from the release manifest inside the root image.
 
 ### 2.1 Cross-Field Rules (AS-IS)
 

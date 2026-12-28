@@ -1402,9 +1402,10 @@ export interface paths {
         head?: never;
         /**
          * Switch the Wi-Fi radio on or off, or set the Wi-Fi country
-         * @description Switching the radio off while it carries the station's only uplink (no Ethernet link
-         *     is up) would cut the station off: refused with `409 last_uplink` unless `confirm=true`
-         *     is passed. The station never changes the country by itself. While the station accepts
+         * @description Switching the radio off while no Ethernet link is up and Wi-Fi is connected, or still
+         *     connecting, would cut the station off: refused with `409 last_uplink` unless
+         *     `confirm=true` is passed. That holds without a way to the internet too, where `uplink`
+         *     is `null`. The station never changes the country by itself. While the station accepts
          *     no changes (`Info.writes_enabled: false`) this answers `403 writes_disabled`.
          */
         patch: operations["updateWifi"];
@@ -1480,8 +1481,9 @@ export interface paths {
         post?: never;
         /**
          * Forget a known network and its password
-         * @description Removing the network that carries the station's only uplink would cut the station off:
-         *     refused with `409 last_uplink` unless `confirm=true` is passed.
+         * @description Removing the network Wi-Fi is connected or connecting to, while no Ethernet link is up,
+         *     would cut the station off: refused with `409 last_uplink` unless `confirm=true` is
+         *     passed.
          */
         delete: operations["deleteKnownWifiNetwork"];
         options?: never;
@@ -1770,6 +1772,10 @@ export interface components {
                 code: string;
                 detail?: string;
             }[];
+            /** @description Analyzer whose models conflicted on `/stats/*` (`422` on `model_id`) */
+            analyzer?: string;
+            /** @description Model identifiers (`AnalysisModel.id`) present in the requested `/stats/*` window for `analyzer` */
+            model_ids?: string[];
         };
         Info: {
             /**
@@ -2120,7 +2126,7 @@ export interface components {
             /** @description UUIDv5 of the station, the code and the subject: the same while the condition holds, and the same again when it returns. */
             id: components["schemas"]["Uuid"];
             /**
-             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (an archive target is set and the upload fails, or the `sync` settings are invalid, whether or not they name a target; `params.pending_count`, `null` without a target, `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak of refusals ended a batch), `upload_failed` (one upload failed for no known reason), `config_invalid` (the `sync` settings are invalid, so nothing is uploaded until they are corrected) or `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget faster than the pace of the period allows; `params.used_bytes`, `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive target is set and its budget is used up or its period has ended; the upload goes on; `params.used_bytes`, `params.budget_bytes`, `params.phase`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than half the archive's `analysis_wait_h` (12 hours by default, never less than 30 minutes), after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`.
+             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (an archive target is set and the upload fails, or the `sync` settings are invalid, whether or not they name a target; `params.pending_count`, `null` without a target, `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak of refusals ended a batch), `upload_failed` (one upload failed for no known reason), `config_invalid` (the `sync` settings are invalid, so nothing is uploaded until they are corrected) or `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget faster than the pace of the period allows; `params.used_bytes`, `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive target is set and its budget is used up or its period has ended; the upload goes on; `params.used_bytes`, `params.budget_bytes`, `params.phase`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than half the archive's `analysis_wait_h` (12 hours by default, never less than 30 minutes), after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`, `station.duplicate`.
              * @example recording.stalled
              * @example station.silent
              * @example clock.unsynced

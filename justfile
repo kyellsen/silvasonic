@@ -102,7 +102,7 @@ lint:
 loc:
     @uv run scripts/loc.py
 
-# 🔍 Static quality gate (no tests; pass --full for Dep Audit + Containerfile Lint)
+# 🔍 Fast quality gate (static checks + selective boundary gates; pass --full for Dep Audit + Containerfile Lint)
 alias c := check
 check *targets:
     @{{ BOOTSTRAP_PYTHON }} scripts/check.py {{targets}}

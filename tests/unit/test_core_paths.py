@@ -22,6 +22,8 @@ _ALL_PATH_ENV_VARS = (
     "SILVASONIC_BATS_MODEL_DIR",
     "SILVASONIC_BIRDNET_DIR",
     "SILVASONIC_BATS_DIR",
+    "SILVASONIC_NETWORK_HELPER_DIR",
+    "SILVASONIC_NETWORK_HELPER_STATE_DIR",
 )
 
 
@@ -74,6 +76,7 @@ class TestPathPrecedence:
         assert paths.models_dir("bats") == Path("/app/models")
         assert paths.analyzer_dir("birdnet") == Path("/data/birdnet")
         assert paths.analyzer_dir("bats") == Path("/data/bats")
+        assert paths.network_helper_dir() == Path("/var/lib/silvasonic/network-helper")
 
     def test_data_root_resolves_all_subpaths(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from silvasonic.core import paths
@@ -90,6 +93,7 @@ class TestPathPrecedence:
         assert paths.models_dir("bats") == Path("/tmp/station/models/bats")
         assert paths.analyzer_dir("birdnet") == Path("/tmp/station/birdnet")
         assert paths.analyzer_dir("bats") == Path("/tmp/station/bats")
+        assert paths.network_helper_dir() == Path("/tmp/station/network-helper")
 
     def test_explicit_env_vars_win_over_data_root(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from silvasonic.core import paths
@@ -104,6 +108,7 @@ class TestPathPrecedence:
         monkeypatch.setenv("SILVASONIC_MODELS_DIR", "/custom/models")
         monkeypatch.setenv("SILVASONIC_BIRDNET_MODEL_DIR", "/custom/birdnet-models")
         monkeypatch.setenv("SILVASONIC_BIRDNET_DIR", "/custom/birdnet-ws")
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_STATE_DIR", "/custom/network-helper")
 
         assert paths.database_path() == Path("/custom/db/my.db")
         assert paths.recorder_dir() == Path("/custom/recordings")
@@ -115,6 +120,7 @@ class TestPathPrecedence:
         assert paths.models_dir("bats") == Path("/custom/models/bats")
         assert paths.analyzer_dir("birdnet") == Path("/custom/birdnet-ws")
         assert paths.analyzer_dir("bats") == Path("/tmp/station/bats")
+        assert paths.network_helper_dir() == Path("/custom/network-helper")
 
     def test_shipped_config_dir_override_does_not_redirect_writable_data_config(
         self, monkeypatch: pytest.MonkeyPatch
@@ -128,6 +134,19 @@ class TestPathPrecedence:
         assert paths.config_dir() == Path("/opt/silvasonic/current/share/config")
         assert paths.recorder_config_dir() == Path("/var/lib/silvasonic/config/recorder")
         assert paths.worker_markers_dir() == Path("/var/lib/silvasonic/config/modules")
+
+    def test_r3_finding9_compose_socket_env_does_not_redirect_network_helper_state_dir(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review r3 F9: SILVASONIC_NETWORK_HELPER_DIR is compose's socket dir, not state dir."""
+        from silvasonic.core import paths
+
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_DIR", "/run/silvasonic-network-helper")
+        assert paths.network_helper_dir() == Path("/var/lib/silvasonic/network-helper")
+
+        assert paths.NETWORK_HELPER_STATE_DIR_ENV == "SILVASONIC_NETWORK_HELPER_STATE_DIR"
+        monkeypatch.setenv("SILVASONIC_NETWORK_HELPER_STATE_DIR", "/custom/nh-state")
+        assert paths.network_helper_dir() == Path("/custom/nh-state")
 
     @pytest.mark.parametrize("bad_name", ["", ".", "..", "../etc", "bird/net", "bird net"])
     def test_invalid_analyzer_name_raises_value_error(self, bad_name: str) -> None:

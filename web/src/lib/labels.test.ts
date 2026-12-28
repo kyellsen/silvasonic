@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import {
+  alertTitle,
   budgetPhaseLabel,
   isAnalyzer,
+  isKnownAlert,
   isSpeciesCategory,
   moduleLabel,
   speciesGroupLabel,
+  stationLifecycleLabel,
   syncTargetLabel,
 } from "./labels.ts";
 
@@ -53,5 +56,42 @@ describe("the words for the contract's enums", () => {
     expect(budgetPhaseLabel("paused")).toBe("paused");
     expect(syncTargetLabel("ftp")).toBe("ftp");
     expect(speciesGroupLabel("mollusk")).toBe("mollusk");
+    expect(stationLifecycleLabel("staging")).toBe("staging");
+  });
+
+  it("names every station lifecycle in English and German and keeps unknown values verbatim", () => {
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(stationLifecycleLabel("reporting")).toBe("In the field");
+      expect(stationLifecycleLabel("prepared")).toBe("On the bench");
+      expect(stationLifecycleLabel("delivered")).toBe("On the way");
+      expect(stationLifecycleLabel("retired")).toBe("Retired");
+      expect(stationLifecycleLabel("experimental")).toBe("experimental");
+
+      i18n.locale = "de";
+      expect(stationLifecycleLabel("reporting")).toBe("Im Einsatz");
+      expect(stationLifecycleLabel("prepared")).toBe("Am Arbeitsplatz");
+      expect(stationLifecycleLabel("delivered")).toBe("Unterwegs");
+      expect(stationLifecycleLabel("retired")).toBe("Stillgelegt");
+      expect(stationLifecycleLabel("experimental")).toBe("experimental");
+    } finally {
+      i18n.locale = previous;
+    }
+  });
+
+  it("knows station.duplicate in English and German", () => {
+    const previous = i18n.locale;
+    try {
+      expect(isKnownAlert("station.duplicate")).toBe(true);
+      i18n.locale = "en";
+      expect(alertTitle("station.duplicate")).not.toBe("station.duplicate");
+      expect(alertTitle("station.duplicate").toLowerCase()).toContain("identity");
+      i18n.locale = "de";
+      expect(alertTitle("station.duplicate")).not.toBe("station.duplicate");
+      expect(alertTitle("station.duplicate").toLowerCase()).toContain("kennung");
+    } finally {
+      i18n.locale = previous;
+    }
   });
 });

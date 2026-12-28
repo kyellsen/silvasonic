@@ -172,6 +172,19 @@ name = "Meadow North"
         _, issues = batch.parse_and_validate_batch(batch_file)
         assert any(i.field == "batch.fleet_url" and i.line == 4 for i in issues)
 
+        # L4c: loopback http:// must also be refused (kills allow_http=True mutation).
+        batch_loopback = _write_batch(
+            tmp_path / "batch_loopback.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n'
+            'fleet_url = "http://127.0.0.1:8001"\n\n'
+            '[[stations]]\nname = "A"\ngateway_login = "gw"\n',
+        )
+        _, issues_loopback = batch.parse_and_validate_batch(batch_loopback)
+        assert any(
+            i.field == "batch.fleet_url" and i.code == "invalid_value" and i.line == 4
+            for i in issues_loopback
+        )
+
         batch_cred = _write_batch(
             tmp_path / "batch_cred.toml",
             f'[batch]\nid = "b1"\nbundle = "{bundle}"\n'
@@ -542,6 +555,47 @@ bogus_key = true
         for issue in issues:
             assert TEST_BCRYPT_HASH not in issue.message
             assert tok not in issue.message
+
+    def test_l4b_secret_value_in_free_text_fields_refused_as_secret_in_batch(
+        self, tmp_path: Path
+    ) -> None:
+        """R0/L4b: a bcrypt hash in name or fleet token in host is refused as secret_in_batch."""
+        from _provision import batch
+
+        bundle = tmp_path / "b.tar"
+        bundle.write_bytes(b"x")
+        tok = "sft_FREE_TEXT_HOST_SECRET_123456"
+        batch_file = _write_batch(
+            tmp_path / "free_text_secret.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle}"\n\n'
+            f'[[stations]]\nname = "{TEST_BCRYPT_HASH}"\n'
+            f'host = "{tok}"\ngateway_login = "gw"\n',
+        )
+        _, issues = batch.parse_and_validate_batch(batch_file)
+        assert any(i.field == "stations[0].name" and i.code == "secret_in_batch" for i in issues)
+        assert any(i.field == "stations[0].host" and i.code == "secret_in_batch" for i in issues)
+        for issue in issues:
+            assert TEST_BCRYPT_HASH not in issue.message
+            assert tok not in issue.message
+
+    def test_l6_raw_64_hex_wpa_key_is_refused_as_reference_name(self, tmp_path: Path) -> None:
+        """R0/L6: a raw 64-hex WPA key is refused as secret_in_batch, never a ref name."""
+        from _provision import batch
+        from _provision import secrets as prov_secrets
+
+        bundle = tmp_path / "b.tar"
+        bundle.write_bytes(b"x")
+        raw_hex_key = "ab" * 32
+        batch_file = _write_batch(
+            tmp_path / "hex_psk.toml",
+            f'[batch]\nid = "h"\nbundle = "{bundle}"\n\n'
+            f'[[stations]]\nname = "A"\ngateway_login = "gw"\n'
+            f'wifi = "{raw_hex_key}"\nwifi_country = "DE"\n',
+        )
+        _, issues = batch.parse_and_validate_batch(batch_file)
+        assert any(i.field == "stations[0].wifi" and i.code == "secret_in_batch" for i in issues)
+        with pytest.raises(prov_secrets.SecretResolutionError):
+            prov_secrets.validate_secret_ref(raw_hex_key, field="wifi")
 
 
 class TestCheckCliAndBundleModels:

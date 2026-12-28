@@ -21,10 +21,13 @@ import { m } from "#lib/paraglide/messages.js";
 let {
   state: storage,
   archived,
+  muted = false,
 }: {
   state: QueryState<Schemas["Storage"]>;
   /** Whether an archive is set, so that the storage holds what it still owes. */
   archived: boolean;
+  /** Mutes alarm colours and live badge for historical (retired/delivered) station views. */
+  muted?: boolean;
 } = $props();
 
 const BAR: Record<string, string> = {
@@ -47,7 +50,7 @@ function bytes(value: number | undefined): string | null {
 }
 </script>
 
-<Panel title={m.storage_usage()} follows="now">
+<Panel title={m.storage_usage()} follows={muted ? undefined : "now"}>
   <QueryView state={storage} lines={5}>
     {#snippet children(data)}
       <div data-testid="storage-usage">
@@ -69,7 +72,9 @@ function bytes(value: number | undefined): string | null {
           aria-valuenow={Math.round(data.used_percent)}
         >
           <div
-            class="h-full rounded-full {BAR[data.retention_level] ?? 'bg-primary'}"
+            class="h-full rounded-full {muted
+              ? 'bg-muted-foreground'
+              : (BAR[data.retention_level] ?? 'bg-primary')}"
             style:width="{Math.min(100, data.used_percent)}%"
           ></div>
           {#each thresholds(data) as threshold (threshold.name)}

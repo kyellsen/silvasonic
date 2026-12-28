@@ -63,6 +63,7 @@ class TestService:
             "healthy": False,
             "details": "unreachable",
             "required": False,
+            "state": "failed",
         }
 
     async def test_the_wait_ends_at_shutdown(self) -> None:

@@ -112,6 +112,7 @@ def _make_synthetic_stage2_bundle(
     commit: str = "1111111122222222333333334444444455555555",
     min_schema_version: int = 7,
     include_release_id_in_binary: bool = True,
+    include_release_id_in_helper_binary: bool = True,
     operator_scripts: tuple[str, ...] = ("install.py", "migrate_station.py", "recorder_check.py"),
 ) -> Path:
     """Create a minimal but structurally valid Stage 2 .tar.zst bundle for unit tests."""
@@ -121,9 +122,15 @@ def _make_synthetic_stage2_bundle(
         if include_release_id_in_binary
         else b"\x7fELF\x02\x01\x01\x00NO_VERSION_HERE\x00"
     )
+    helper_payload = (
+        f"\x7fELF\x02\x01\x01\x00FAKE_HELPER_PREFIX_{release_id}_SUFFIX\x00".encode()
+        if include_release_id_in_helper_binary
+        else b"\x7fELF\x02\x01\x01\x00NO_HELPER_VERSION_HERE\x00"
+    )
     site_mig_prefix = "venv/lib/python3.14/site-packages/silvasonic/core/database/migrations"
     files: dict[str, tuple[bytes, bool, str]] = {
         "bin/silvasonic-recorder": (binary_payload, True, "binary"),
+        "bin/silvasonic-network-helper": (helper_payload, True, "binary"),
         "release.env": (f"SILVASONIC_RELEASE_VERSION={release_id}\n".encode(), False, "config"),
         "python/bin/python3.14": (b"#!/bin/sh\nexit 0\n", True, "python_env"),
         "venv/bin/python": (b"#!/bin/sh\nexit 0\n", True, "python_env"),
@@ -324,6 +331,39 @@ class TestPinnedDigestsAndContentKeys:
         )
         k2 = compute_bundle_content_key(repo, arch="amd64", builder_containerfile=cf)
         assert k2 != k1
+
+    def test_bundle_and_slot_image_keys_change_when_network_helper_source_changes(
+        self, tmp_path: Path
+    ) -> None:
+        """R6: editing crates/silvasonic-network-helper busts both bundle and slot image keys."""
+        from silvasonic.test_utils.station_vm.slot_rehearsal import compute_slot_rehearsal_key
+
+        repo = tmp_path / "repo"
+        helper_src = repo / "crates" / "silvasonic-network-helper" / "src"
+        helper_src.mkdir(parents=True)
+        main_rs = helper_src / "main.rs"
+        build_rs = repo / "crates" / "silvasonic-network-helper" / "build.rs"
+        main_rs.write_text("fn main() {}\n", encoding="utf-8")
+        build_rs.write_text("fn main() {}\n", encoding="utf-8")
+
+        b1 = compute_bundle_content_key(repo, arch="amd64")
+        s1 = compute_slot_rehearsal_key(repo, arch="amd64", bundle_key=b1, cert_sha256="a" * 64)
+
+        # Changing Rust source busts both bundle cache key and slot image/bundle key.
+        main_rs.write_text("fn main() { /* changed */ }\n", encoding="utf-8")
+        b2 = compute_bundle_content_key(repo, arch="amd64")
+        s2 = compute_slot_rehearsal_key(repo, arch="amd64", bundle_key=b2, cert_sha256="a" * 64)
+        assert b2 != b1
+        assert s2 != s1
+
+        # Changing build.rs also busts both keys.
+        build_rs.write_text(
+            'fn main() { println!("cargo:rerun-if-env-changed=X"); }\n', encoding="utf-8"
+        )
+        b3 = compute_bundle_content_key(repo, arch="amd64")
+        s3 = compute_slot_rehearsal_key(repo, arch="amd64", bundle_key=b3, cert_sha256="a" * 64)
+        assert b3 != b2
+        assert s3 != s2
 
     def test_web_build_freshness_rejects_stale_build_and_accepts_fresh(
         self, tmp_path: Path
@@ -855,6 +895,8 @@ class TestBundleRepacking:
         )
         assert b"0.9.5+aaaaaaaa" in members["bin/silvasonic-recorder"]
         assert b"0.9.5+11111111" not in members["bin/silvasonic-recorder"]
+        assert b"0.9.5+aaaaaaaa" in members["bin/silvasonic-network-helper"]
+        assert b"0.9.5+11111111" not in members["bin/silvasonic-network-helper"]
 
         # Every manifest artifact hash and size matches the actual tar member bytes.
         by_path = {a["path"]: a for a in manifest["artifacts"]}
@@ -870,16 +912,27 @@ class TestBundleRepacking:
         with pytest.raises(BoxError, match="silvasonic-recorder"):
             repack_bundle(src, tmp_path / "out", new_commit="b" * 40)
 
+    def test_repack_bundle_refuses_network_helper_binary_without_embedded_release_id(
+        self, tmp_path: Path
+    ) -> None:
+        """R7: retagging refuses bin/silvasonic-network-helper without an embedded release id."""
+        src = _make_synthetic_stage2_bundle(
+            tmp_path / "src", include_release_id_in_helper_binary=False
+        )
+        with pytest.raises(BoxError, match="silvasonic-network-helper"):
+            repack_bundle(src, tmp_path / "out", new_commit="b" * 40)
+
     def test_retag_refuses_a_release_id_compiled_into_instructions(self) -> None:
         """A compiler may load a short string as two overlapping 8-byte constants."""
         data = b"rodata 0.9.5+11111111 text \x48\xb90.9.5+11\x48\xb811111111"
-        with pytest.raises(BoxError, match="compiled into"):
-            _retag_member_bytes(
-                "bin/silvasonic-recorder",
-                data,
-                old_release_id="0.9.5+11111111",
-                new_release_id="0.9.5+aaaaaaaa",
-            )
+        for binary_member in ("bin/silvasonic-recorder", "bin/silvasonic-network-helper"):
+            with pytest.raises(BoxError, match="compiled into"):
+                _retag_member_bytes(
+                    binary_member,
+                    data,
+                    old_release_id="0.9.5+11111111",
+                    new_release_id="0.9.5+aaaaaaaa",
+                )
 
     def test_standin_models_cache_and_repack(self, tmp_path: Path) -> None:
         src = _make_synthetic_stage2_bundle(tmp_path / "src")
@@ -1519,6 +1572,60 @@ class TestInBoxScriptsSyntaxAndDryCalls:
         )
         assert ok is True, reason
         assert obs_state == "recording"
+
+    @pytest.mark.parametrize("mode", ["recording", "standby"])
+    def test_standin_recorder_status_validates_against_service_status_contract(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        from jsonschema import Draft202012Validator
+        from silvasonic.core.schemas.status import HeartbeatPayload
+
+        script = ASSETS_DIR / "standin_recorder.py"
+        runtime_dir = tmp_path / "run"
+        runtime_dir.mkdir()
+        instance_id = "0869-0389-00000000BOX1"
+        release_id = "0.9.6+a1b2c3d4"
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(script),
+                "--instance",
+                instance_id,
+                "--mode",
+                mode,
+                "--once",
+            ],
+            env={
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "SILVASONIC_RUNTIME_PATH": str(runtime_dir),
+                "SILVASONIC_RELEASE_VERSION": release_id,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        status_path = runtime_dir / instance_id / "status.json"
+        payload = json.loads(status_path.read_text(encoding="utf-8"))
+
+        schema = json.loads(
+            (_REPO_ROOT / "contracts" / "service-status" / "schema.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        errors = list(Draft202012Validator(schema).iter_errors(payload))
+        assert errors == [], [e.message for e in errors]
+
+        beat = HeartbeatPayload.model_validate(payload)
+        assert beat.service == "recorder"
+        assert beat.instance_id == instance_id
+        assert beat.version == release_id
+        assert beat.recorder is not None
+        assert beat.recorder.state == mode
+        assert beat.recorder.start_count >= 1
 
     def test_box_event_wait_dry_calls(self, tmp_path: Path) -> None:
         script = ASSETS_DIR / "box_event_wait.py"

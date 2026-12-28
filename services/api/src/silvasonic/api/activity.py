@@ -86,6 +86,7 @@ def _activity_from_native_recorder(
         restart_count=max(0, rec.start_count - 1),
         restart_limit=None,
         failure_reason=failure,
+        level_dbfs=rec.level_dbfs,
     )
 
 

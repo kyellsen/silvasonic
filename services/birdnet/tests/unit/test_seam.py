@@ -1,6 +1,8 @@
 """BirdNET analyses calls that a segment boundary cuts in two."""
 
 import asyncio
+import itertools
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +15,7 @@ import pytest
 import soundfile as sf
 from silvasonic.birdnet.engine import LiteRtEngine
 from silvasonic.birdnet.service import (
+    CONTIGUITY_TOLERANCE_S,
     INPUT_SR,
     SEAM_SAMPLES,
     WINDOW_SAMPLES,
@@ -93,6 +96,29 @@ class TestIsContiguous:
     def test_contiguity(self, start: datetime, expected: bool) -> None:
         """Only a segment starting where the previous one ended counts."""
         assert is_contiguous(T0, 10.0, start) is expected
+
+    @pytest.mark.parametrize("ppm_key", ["178", "-178"])
+    def test_rate_tracked_run_stays_contiguous_at_178_ppm(self, ppm_key: str) -> None:
+        """R10: Real Recorder ±178 ppm starts stay contiguous; tolerance unchanged."""
+        assert CONTIGUITY_TOLERANCE_S == 1.0
+        # Real 6-hour (2,160 x 10 s) starts produced by the Rust Recorder's SegmentMetaRegistry
+        # (verified bit-for-bit by r10_shared_starts_fixture_matches_recorder_output).
+        fixture_path = (
+            Path(__file__).resolve().parents[4]
+            / "tests"
+            / "fixtures"
+            / "clk1_r10_starts_178ppm.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        offsets_us: list[int] = fixture["runs"][ppm_key]
+        assert len(offsets_us) == 2_160
+        origin = datetime.fromtimestamp(fixture["wall_origin_us"] / 1_000_000, tz=UTC)
+        starts = [origin + timedelta(microseconds=offset_us) for offset_us in offsets_us]
+        for prev_start, next_start in itertools.pairwise(starts):
+            assert is_contiguous(prev_start, 10.0, next_start) is True
+        # Contrast: an old 2.0 s re-anchor step still breaks the 1.0 s contiguity window.
+        assert is_contiguous(T0, 10.0, T0 + timedelta(seconds=8.0)) is False
+        assert is_contiguous(T0, 10.0, T0 + timedelta(seconds=12.0)) is False
 
 
 @pytest.mark.unit

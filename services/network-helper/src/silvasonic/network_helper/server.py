@@ -21,7 +21,11 @@ from typing import Any, Final
 
 import structlog
 from silvasonic.core.schemas import network
-from silvasonic.network_helper.protocol import handle_raw_request, unreadable_response
+from silvasonic.network_helper.protocol import (
+    encode_bounded_response,
+    handle_raw_request,
+    unreadable_response,
+)
 from silvasonic.network_helper.service import NetworkHelperService
 
 log = structlog.get_logger()
@@ -96,7 +100,7 @@ def resolve_group_gid(group: str | int) -> int:
     """Resolve a group name or numeric GID string to an integer GID."""
     if isinstance(group, int):
         return group
-    if group.isdigit():
+    if group.isascii() and group.isdigit():
         return int(group)
     try:
         return grp.getgrnam(group).gr_gid
@@ -208,6 +212,8 @@ class UnixSocketServer:
                 )
             self.socket_path.unlink()
 
+        await self.service.reconcile_startup_trial()
+
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         bound = False
         try:
@@ -295,7 +301,7 @@ class UnixSocketServer:
                 return
 
             response, op = await handle_raw_request(line, self.service)
-            encoded = network.encode_response(response)
+            encoded = encode_bounded_response(response)
             writer.write(encoded)
             await writer.drain()
             log.info(

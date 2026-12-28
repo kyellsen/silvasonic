@@ -113,9 +113,12 @@ _STAGE2_PYTHON_SERVICES: frozenset[str] = frozenset(
         "silvasonic-birdnet.service",
         "silvasonic-bats.service",
         "silvasonic-fleet-agent.service",
-        "silvasonic-network-helper.service",
     }
 )
+
+_STAGE2_USER_AND_PATH_SERVICES: frozenset[str] = _STAGE2_PYTHON_SERVICES | {
+    "silvasonic-network-helper.service",
+}
 
 _SERVICE_CONTEXT_UNITS: frozenset[str] = frozenset(
     {
@@ -222,7 +225,7 @@ _NON_ROOT_BASELINE_HARDENING: dict[str, str] = {
 }
 
 _FOUR_GB_BUDGET_CAP_MIB = 2560
-_EXPECTED_FOUR_GB_SUM_MIB = 2560
+_EXPECTED_FOUR_GB_SUM_MIB = 2464
 _RECORDERS_ON_DEFAULT_STATION = 2
 
 
@@ -1167,9 +1170,12 @@ class TestStage2UnitSetAndDirectives:
         }
         assert native_env.get("SILVASONIC_NETWORK_HELPER_SOCKET") == str(network.DEFAULT_SOCKET)
         assert native_env.get("SILVASONIC_NETWORK_HELPER_ALLOWED_USERS") == "silvasonic"
-        assert service["ExecStart"] == [
-            "/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper"
-        ]
+        assert native_env.get("SILVASONIC_DEVELOPMENT_MODE") == "false"
+        assert "-/opt/silvasonic/current/release.env" in service.get("EnvironmentFile", [])
+        assert not [k for k in native_env if k.startswith("PYTHON")], (
+            f"Stage 2 Rust network-helper unit must drop PYTHON* vars: {sorted(native_env)}"
+        )
+        assert service["ExecStart"] == ["/opt/silvasonic/current/bin/silvasonic-network-helper"]
 
         # Addendum #2: Stage 2 unit and Stage 1 prototype unit must agree so they cannot drift.
         parity_keys = (
@@ -1184,6 +1190,39 @@ class TestStage2UnitSetAndDirectives:
                 f"Stage 2 network-helper drifted from prototype unit on {key}: "
                 f"native={native_env.get(key)!r} vs prototype={proto_env.get(key)!r}"
             )
+
+    def test_no_stage2_unit_starts_network_helper_through_python(self) -> None:
+        """R8 gate: fail if any Stage 2 unit starts silvasonic.network_helper through Python."""
+
+        def _assert_no_python_network_helper(unit_texts: Mapping[str, str]) -> None:
+            for name, text in sorted(unit_texts.items()):
+                parsed = _parse_unit_text(text)
+                for key, vals in parsed["Service"].items():
+                    if not key.startswith("Exec"):
+                        continue
+                    for cmd in vals:
+                        if "silvasonic.network_helper" in cmd:
+                            raise AssertionError(
+                                f"{name} {key}= must not start silvasonic.network_helper "
+                                f"through Python: {cmd!r}"
+                            )
+
+        shipped = {
+            p.name: p.read_text(encoding="utf-8")
+            for p in sorted(_STAGE2_SYSTEMD_DIR.glob("*.service"))
+        }
+        assert "silvasonic-network-helper.service" in shipped
+        _assert_no_python_network_helper(shipped)
+
+        # Seeded fault check: substituting Python ExecStart in any Stage 2 unit must fail the gate.
+        for bad_exec in (
+            "/opt/silvasonic/current/venv/bin/python -m silvasonic.network_helper",
+            "/usr/bin/python3 -m silvasonic.network_helper",
+        ):
+            mutated = dict(shipped)
+            mutated["silvasonic-network-helper.service"] = f"[Service]\nExecStart={bad_exec}\n"
+            with pytest.raises(AssertionError, match=r"silvasonic\.network_helper"):
+                _assert_no_python_network_helper(mutated)
 
     def test_load_credential_strict_isolation(self) -> None:
         """E-4: encryption-key on controller & processor only; fleet-token on fleet-agent only."""
@@ -1480,7 +1519,7 @@ class TestStationUserRenderingViaInstaller:
         owner, desired = self._render_stage2_via_installer("units")
 
         unchanged: list[str] = []
-        for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
+        for unit_name in sorted(_STAGE2_USER_AND_PATH_SERVICES):
             host_rel = f"etc/systemd/system/{unit_name}"
             assert host_rel in desired
             rendered_text = desired[host_rel].decode("utf-8")
@@ -1690,7 +1729,7 @@ class TestNativeMemoryBudgetAndQos:
             "processor": 288,
             "api": 256,
             "fleet-agent": 128,
-            "network-helper": 128,
+            "network-helper": 32,
             "2x-recorder": 512,
             "birdnet": 512,
             "bats": 512,
@@ -1717,7 +1756,7 @@ class TestNativeMemoryBudgetAndQos:
             "silvasonic-birdnet.service": (448, 512, "50", "100%", "50", 500, 10),
             "silvasonic-bats.service": (448, 512, "50", "100%", "50", 500, 10),
             "silvasonic-fleet-agent.service": (96, 128, "20", "10%", "50", 300, 10),
-            "silvasonic-network-helper.service": (96, 128, "20", "25%", "50", 900, 10),
+            "silvasonic-network-helper.service": (24, 32, "20", "25%", "50", 900, 10),
             "silvasonic-recorder@.service": (192, 256, "1000", None, "1000", -999, -10),
         }
         for label, (high, max_, cpu_w, cpu_q, io_w, oom, nice) in expected_limits.items():
@@ -1768,6 +1807,98 @@ class TestNativeMemoryBudgetAndQos:
         assert helper == 900
         assert recorder < min(infra.values()) < min(workers.values()) < helper
 
+    def test_unit_memory_tables_in_readme_and_adr_0042_match_unit_files(self) -> None:
+        """Review 1 M2/L2: unit MemoryHigh/MemoryMax tables and 4 GB sum match unit files."""
+        unit_limits: dict[str, tuple[int, int]] = {}
+        unit_paths = (
+            *_STAGE2_SYSTEMD_DIR.glob("*.service"),
+            _SYSTEMD_DIR / "silvasonic-recorder@.service",
+            _CADDY_DROPIN,
+        )
+        for path in unit_paths:
+            service = _parse_unit(path)["Service"]
+            key = "caddy.service" if path == _CADDY_DROPIN else path.name
+            unit_limits[key] = (
+                _mib(service["MemoryHigh"][-1]),
+                _mib(service["MemoryMax"][-1]),
+            )
+
+        # 1. deploy/native/README.md Stage 2 File Inventory table + 4 GB budget line.
+        native_readme = (_NATIVE_DIR / "README.md").read_text(encoding="utf-8")
+        readme_checked: set[str] = set()
+        for line in native_readme.splitlines():
+            if not line.startswith("|"):
+                continue
+            cols = [c.strip() for c in line.strip("|").split("|")]
+            if len(cols) < 2:
+                continue
+            first = cols[0].strip("`")
+            if first == "stage2/caddy/caddy.service.d/silvasonic.conf":
+                unit_key = "caddy.service"
+            elif first.startswith("stage2/systemd/") and first.endswith(".service"):
+                unit_key = Path(first).name
+            else:
+                continue
+            if unit_key == "silvasonic-memory-class.service":
+                continue
+            match = re.search(r"`(\d+)M/(\d+)M`", cols[1])
+            assert match is not None, f"deploy/native/README.md row for {unit_key} lacks NNM/NNM"
+            found = (int(match.group(1)), int(match.group(2)))
+            assert found == unit_limits[unit_key], (
+                f"deploy/native/README.md row for {unit_key} has {found}, "
+                f"unit file has {unit_limits[unit_key]}"
+            )
+            readme_checked.add(unit_key)
+        assert "silvasonic-network-helper.service" in readme_checked
+        assert "caddy.service" in readme_checked
+
+        budget_match = re.search(
+            r"4 GB Pi 5 budget[^\n]*?`(\d+)\s*/\s*(\d+)\s*MiB`",
+            native_readme,
+        )
+        assert budget_match is not None, "deploy/native/README.md missing 4 GB Pi 5 budget sum"
+        assert int(budget_match.group(1)) == _EXPECTED_FOUR_GB_SUM_MIB
+        assert int(budget_match.group(2)) == _FOUR_GB_BUDGET_CAP_MIB
+
+        # 2. ADR-0042 §2.10 Unit Layout Table + steady-state sum line.
+        adr_text = _ADR_0042.read_text(encoding="utf-8")
+        section_start = adr_text.index("### 2.10 Unit Layout Table")
+        section_end = adr_text.index("### 2.11 ", section_start)
+        section = adr_text[section_start:section_end]
+        adr_checked: set[str] = set()
+        for line in section.splitlines():
+            if not line.startswith("|"):
+                continue
+            cols = [c.strip() for c in line.strip("|").split("|")]
+            if len(cols) < 6:
+                continue
+            unit_match = re.search(r"`([^`]+)`", cols[0])
+            if unit_match is None:
+                continue
+            raw_unit = unit_match.group(1)
+            if raw_unit == "silvasonic-recorder@<instance-id>.service":
+                unit_key = "silvasonic-recorder@.service"
+            elif raw_unit in unit_limits:
+                unit_key = raw_unit
+            else:
+                continue
+            lim_match = re.search(r"`(\d+)M`\s*/\s*`(\d+)M`", cols[5])
+            assert lim_match is not None, f"ADR-0042 §2.10 row for {unit_key} lacks `NNM` / `NNM`"
+            found = (int(lim_match.group(1)), int(lim_match.group(2)))
+            assert found == unit_limits[unit_key], (
+                f"ADR-0042 §2.10 row for {unit_key} has {found}, "
+                f"unit file has {unit_limits[unit_key]}"
+            )
+            adr_checked.add(unit_key)
+        assert adr_checked == set(unit_limits), (
+            f"ADR-0042 §2.10 table mismatch: missing {set(unit_limits) - adr_checked}"
+        )
+
+        sum_match = re.search(r"=\s*(\d+)\s*MiB\s*≤\s*(\d+)\s*MiB", section)
+        assert sum_match is not None, "ADR-0042 §2.10 missing 4 GB steady-state sum"
+        assert int(sum_match.group(1)) == _EXPECTED_FOUR_GB_SUM_MIB
+        assert int(sum_match.group(2)) == _FOUR_GB_BUDGET_CAP_MIB
+
 
 @pytest.mark.unit
 class TestSystemdAnalyzeVerify:
@@ -1786,6 +1917,7 @@ class TestSystemdAnalyzeVerify:
         for exe_rel in (
             "opt/silvasonic/current/venv/bin/python",
             "opt/silvasonic/current/bin/silvasonic-recorder",
+            "opt/silvasonic/current/bin/silvasonic-network-helper",
             "usr/bin/systemctl",
         ):
             exe = root / exe_rel
@@ -2211,7 +2343,7 @@ class TestTmpfilesJournaldAndReadWritePathsParity:
 
     def test_stage2_units_var_lib_read_write_paths_match_adr_0042_table(self) -> None:
         adr_rw = _adr_0042_var_lib_rw_paths()
-        for unit_name in sorted(_STAGE2_PYTHON_SERVICES):
+        for unit_name in sorted(_STAGE2_USER_AND_PATH_SERVICES):
             unit = _parse_unit(_STAGE2_SYSTEMD_DIR / unit_name)
             unit_var_lib = {
                 token.lstrip("-")
@@ -3082,6 +3214,8 @@ class TestAdr0056P6bMemoryClassAtBoot:
                 continue
             for py_file in sorted(base.rglob("*.py")):
                 source = py_file.read_text(encoding="utf-8")
+                if "ram_dropin" not in source:
+                    continue
                 tree = ast.parse(source, filename=str(py_file))
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Import):

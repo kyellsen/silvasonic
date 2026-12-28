@@ -1,0 +1,28 @@
+{
+  "contract_version": 1,
+  "service": "birdnet",
+  "instance_id": "birdnet",
+  "timestamp": 1798785000.0,
+  "health": {
+    "status": "ok",
+    "live": true,
+    "components": {
+      "birdnet": {
+        "healthy": true,
+        "details": "",
+        "required": true,
+        "state": "idle"
+      }
+    }
+  },
+  "activity": "idle",
+  "meta": {
+    "analysis": {
+      "backlog_pending": 0,
+      "total_analyzed": -1,
+      "total_detections": 0,
+      "total_errors": 0,
+      "avg_inference_ms": 0.0
+    }
+  }
+}

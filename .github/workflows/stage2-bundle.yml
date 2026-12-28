@@ -325,7 +325,7 @@ jobs:
           print(json.dumps(bc_result, indent=2))
           PYEOF
 
-          echo "=== Proof 3: Unprivileged venv/bin/python import of every Stage 2 service entry module ==="
+          echo "=== Proof 3: Unprivileged venv/bin/python import of every Stage 2 Python unit and Rust helper --version ==="
           runuser -u silvasonic -- env \
             PYTHONDONTWRITEBYTECODE=1 \
             OPENBLAS_NUM_THREADS=1 \
@@ -338,10 +338,12 @@ jobs:
           import silvasonic.core.database.migrate
           import silvasonic.core.database.recover
           import silvasonic.fleet_agent.__main__
-          import silvasonic.network_helper.__main__
           import silvasonic.processor.__main__
-          print('Imported all 9 Stage 2 service entry modules cleanly as unprivileged user')
+          print('Imported all 8 Stage 2 Python service entry modules cleanly as unprivileged user')
           "
+          NH_VERSION="$(runuser -u silvasonic -- "$RELEASE_DIR/bin/silvasonic-network-helper" --version)"
+          test "$NH_VERSION" = "silvasonic-network-helper ${RELEASE_ID}"
+          echo "Verified ${NH_VERSION} as unprivileged user"
 
           echo "=== Proof 4: deploy/native/install.py checks without systemd (--root fake host layout) ==="
           install -d -m 0700 /root/silvasonic-stage2-proof
@@ -431,6 +433,7 @@ jobs:
 
           for rel in (
               "opt/silvasonic/current/bin/silvasonic-recorder",
+              "opt/silvasonic/current/bin/silvasonic-network-helper",
               "etc/systemd/system/silvasonic.target",
               "etc/systemd/system/silvasonic-api.service",
               "etc/systemd/system/silvasonic-memory-class.service",
@@ -562,6 +565,11 @@ jobs:
           rel_id = f"{rel_version}+{rel_commit[:8]}"
           entries["bin/silvasonic-recorder"] = (
               f"#!/bin/sh\necho 'silvasonic-recorder {rel_id}'\n".encode("utf-8"),
+              True,
+              "binary",
+          )
+          entries["bin/silvasonic-network-helper"] = (
+              f"#!/bin/sh\necho 'silvasonic-network-helper {rel_id}'\n".encode("utf-8"),
               True,
               "binary",
           )

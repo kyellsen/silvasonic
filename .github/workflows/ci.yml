@@ -166,8 +166,8 @@ jobs:
       # main_protection ruleset requires both jobs before a PR can merge.
       # Locally the variable is unset and `just ci` runs the web gate itself.
       SILVASONIC_WEB_GATE: skip
-      # Turn missing native Caddy, web/build, Recorder, or BSG-BAT weights into
-      # hard failures rather than silent skips in native smoke and E2E tiers.
+      # Turn missing native Caddy, web/build, Recorder, network-helper, or BSG-BAT
+      # weights into hard failures rather than silent skips in integration, smoke, and E2E tiers.
       SILVASONIC_REQUIRE_NATIVE_TOOLS: "1"
       TIERS_BASE: ${{ needs.plan.outputs.tiers_base }}
 
@@ -215,7 +215,7 @@ jobs:
           # machines' version. The runner image has Ansible but not this.
           pipx install ansible-lint==26.11.1
 
-      - name: Install native audio libraries and Rust toolchain
+      - name: Install native audio libraries
         if: needs.plan.outputs.need_recorder == 'true'
         run: |
           # Native audio headers and flac CLI (Build Recorder and system/smoke tests;
@@ -223,7 +223,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             build-essential libasound2-dev libflac-dev libsoxr-dev flac pkg-config
-          # Rust toolchain for Build Recorder (same setup as the rust job)
+
+      - name: Install Rust toolchain
+        run: |
+          # No condition: the integration tests judge the network helper's Rust program, and
+          # the Recorder is built for system and smoke (same setup as the rust job).
           if ! command -v cargo >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --profile minimal
@@ -433,6 +437,9 @@ jobs:
       - name: Run Rust tests
         run: cargo test --workspace --locked
 
+      - name: Build native binaries
+        run: cargo build --bin silvasonic-recorder --bin silvasonic-network-helper --locked
+
   release:
     name: Native release (${{ matrix.arch }})
     needs: [plan, fast, ci, web, rust]
@@ -495,6 +502,11 @@ jobs:
                 --target-dir /tmp/cargo-target \
                 --output-dir /work/.tmp/releases \
                 --verify-debian13-abi
+              RELEASE_ID=$(python3 -c "import sys; from pathlib import Path; sys.path.insert(0, \"scripts\"); import build_release; print(f\"{build_release.read_workspace_version(Path(\".\"))}+{sys.argv[1][:8]}\")" "$COMMIT_SHA")
+              SILVASONIC_RELEASE_VERSION="$RELEASE_ID" \
+                cargo build --release --locked -p silvasonic-network-helper --target-dir /tmp/cargo-target
+              test "$(/tmp/cargo-target/release/silvasonic-network-helper --version)" = "silvasonic-network-helper ${RELEASE_ID}"
+              python3 -c "import sys; from pathlib import Path; sys.path.insert(0, \"scripts\"); import build_release; build_release.verify_network_helper_debian13_abi(Path(\"/tmp/cargo-target/release/silvasonic-network-helper\"), expected_arch=sys.argv[1])" "$TARGET_ARCH"
             '
 
       - name: Upload release tarball

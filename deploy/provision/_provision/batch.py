@@ -19,7 +19,7 @@ from typing import Any
 from zoneinfo import available_timezones
 
 from _provision import load_abp4_install_module
-from _provision.secrets import BCRYPT_INLINE_RE, SECRET_REF_RE, SecretRedactor
+from _provision.secrets import BCRYPT_INLINE_RE, SECRET_REF_RE, WPA_HEX_PSK_RE, SecretRedactor
 
 #: Default update mirror URL from ADR-0044 §2.4 and ADR-0057 §2.8.
 DEFAULT_UPDATE_URL: str = "https://updates.silvasonic.de"
@@ -454,6 +454,7 @@ def _validate_secret_ref_field(
         return None
     if (
         _value_looks_like_secret(raw)
+        or WPA_HEX_PSK_RE.fullmatch(raw)
         or ":" in raw
         or "=" in raw
         or "$" in raw
@@ -488,6 +489,7 @@ def _validate_ssh_key_file(
     field: str,
     line: int,
     issues: list[ValidationIssue],
+    require_exists: bool = True,
 ) -> Path | None:
     if not isinstance(raw_entry, str) or not raw_entry.strip():
         issues.append(
@@ -518,6 +520,8 @@ def _validate_ssh_key_file(
     path = Path(entry)
     resolved = path.resolve() if path.is_absolute() else (base_dir / path).resolve()
     if not resolved.exists() or not resolved.is_file():
+        if not require_exists:
+            return resolved
         issues.append(
             ValidationIssue(
                 line,
@@ -722,6 +726,7 @@ def _validate_shared_fields(
     known_profiles: Set[str] | None,
     max_microphones: int | None,
     issues: list[ValidationIssue],
+    require_external_files: bool = True,
 ) -> dict[str, Any]:
     """Validate any station/defaults keys present in *source* and return normalized values."""
     out: dict[str, Any] = {}
@@ -904,6 +909,7 @@ def _validate_shared_fields(
                     field=f"{prefix}.ssh_keys",
                     line=item_line,
                     issues=issues,
+                    require_exists=require_external_files,
                 )
                 if resolved is not None:
                     resolved_keys.append(resolved)
@@ -930,6 +936,23 @@ def _validate_shared_fields(
         )
 
     return out
+
+
+def extract_batch_id(batch_path: Path) -> str | None:
+    """Return ``[batch].id`` if present as a valid string, even when other fields fail."""
+    if not batch_path.exists() or not batch_path.is_file():
+        return None
+    try:
+        raw_doc = tomllib.loads(batch_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    raw_batch = raw_doc.get("batch")
+    if not isinstance(raw_batch, dict):
+        return None
+    raw_id = raw_batch.get("id")
+    if isinstance(raw_id, str) and _SLUG_ID_RE.fullmatch(raw_id):
+        return raw_id
+    return None
 
 
 def extract_bundle_reference(batch_path: Path) -> tuple[Path | None, str | None]:
@@ -977,6 +1000,7 @@ def parse_and_validate_batch(
     max_microphones: int | None = None,
     ledger_used_names: Set[str] | None = None,
     ledger_used_hosts: Set[str] | None = None,
+    require_external_files: bool = True,
 ) -> tuple[BatchSpec | None, list[ValidationIssue]]:
     """Parse and validate a TOML batch file, returning ``(spec_or_none, all_issues)``."""
     issues: list[ValidationIssue] = []
@@ -1066,7 +1090,9 @@ def parse_and_validate_batch(
         else:
             cand = Path(raw_bundle.strip())
             resolved_bundle = cand.resolve() if cand.is_absolute() else (base_dir / cand).resolve()
-            if not resolved_bundle.exists() or not resolved_bundle.is_file():
+            if require_external_files and (
+                not resolved_bundle.exists() or not resolved_bundle.is_file()
+            ):
                 issues.append(
                     ValidationIssue(
                         bundle_line,
@@ -1168,6 +1194,7 @@ def parse_and_validate_batch(
                 known_profiles=known_profiles,
                 max_microphones=max_microphones,
                 issues=issues,
+                require_external_files=require_external_files,
             )
 
     # ── [[stations]] ─────────────────────────────────────────────────────────
@@ -1216,6 +1243,7 @@ def parse_and_validate_batch(
                 known_profiles=known_profiles,
                 max_microphones=max_microphones,
                 issues=issues,
+                require_external_files=require_external_files,
             )
 
             # Name (required, 1..100 chars trimmed, no Cc/Cf control chars, unique)

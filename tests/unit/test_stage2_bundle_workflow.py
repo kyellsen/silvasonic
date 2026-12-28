@@ -122,8 +122,12 @@ def _derive_stage2_entry_modules() -> set[str]:
     ]
     assert stage2_units, "expected Stage 2 systemd service units in REQUIRED_STAGE2_FILES"
     for rel in stage2_units:
-        if rel == "deploy/native/stage2/systemd/silvasonic-memory-class.service":
-            # Plain systemd oneshot calling /usr/bin/systemctl, no Python (ADR-0056 §2.7 P6b).
+        if rel in (
+            "deploy/native/stage2/systemd/silvasonic-memory-class.service",
+            "deploy/native/stage2/systemd/silvasonic-network-helper.service",
+        ):
+            # Plain systemd oneshot (memory-class, ADR-0056 §2.7 P6b) and native Rust binary
+            # (network-helper, ADR-0059 step 1) do not start through Python.
             continue
         unit_text = (_ROOT / rel).read_text(encoding="utf-8")
         matches = [
@@ -695,6 +699,10 @@ class TestStage2BundleWorkflow:
             for alias in node.names
         }
         assert imported_modules == derived_modules
+        assert "bin/silvasonic-network-helper" in proof_run
+        assert '"$RELEASE_DIR/bin/silvasonic-network-helper" --version' in proof_run
+        assert '"opt/silvasonic/current/bin/silvasonic-network-helper"' in proof_run
+        assert 'entries["bin/silvasonic-network-helper"]' in proof_run
 
         assert 'install -m 0755 /usr/bin/caddy "$FAKE_ROOT/usr/bin/caddy"' in proof_run
         assert "$FAKE_BIN/caddy" not in proof_run
@@ -1323,6 +1331,9 @@ class TestStage2BundleWorkflow:
         fake_bin = tmp_path / "silvasonic-recorder"
         fake_bin.write_bytes(b"#!/bin/sh\necho 0.13.0+aaaaaaaa\n")
         fake_bin.chmod(0o755)
+        fake_helper_bin = tmp_path / "silvasonic-network-helper"
+        fake_helper_bin.write_bytes(b"#!/bin/sh\necho silvasonic-network-helper 0.13.0+aaaaaaaa\n")
+        fake_helper_bin.chmod(0o755)
 
         python_dir = tmp_path / "python"
         (python_dir / "bin").mkdir(parents=True)
@@ -1358,6 +1369,7 @@ class TestStage2BundleWorkflow:
         pkg = build_release.package_release(
             repo_root=_ROOT,
             binary_path=fake_bin,
+            network_helper_binary_path=fake_helper_bin,
             arch="arm64",
             commit=commit,
             output_dir=tmp_path / "out",

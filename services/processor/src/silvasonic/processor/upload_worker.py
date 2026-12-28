@@ -31,6 +31,12 @@ from silvasonic.core.crypto import load_encryption_key
 from silvasonic.core.database.models.system import Module, SettingsSection
 from silvasonic.core.health import HealthMonitor
 from silvasonic.core.schemas.settings import ArchiveSettings, SyncSettings
+from silvasonic.core.schemas.status import (
+    LEGACY_DETAIL_DISABLED,
+    LEGACY_DETAIL_OUTSIDE_WINDOW,
+    ComponentHealthState,
+    HealthComponent,
+)
 from silvasonic.processor.modules.archive_selection import FileChoice, select_files
 from silvasonic.processor.modules.audit_logger import (
     log_upload_attempt,
@@ -181,7 +187,13 @@ class UploadWorker:
         except KeyError, ValueError:
             return None
 
-    def _report(self, healthy: bool, details: str) -> None:
+    def _report(
+        self,
+        healthy: bool,
+        details: str = "",
+        *,
+        state: ComponentHealthState | None = None,
+    ) -> None:
         """Report the worker's state as an optional component of the Processor's health.
 
         Optional: an upload that fails, or settings that stop it, must not
@@ -189,7 +201,9 @@ class UploadWorker:
         Janitor and would be restarted for it.  The Station API reads the
         component itself (``GET /sync``, ``sync.failing``).
         """
-        self.health.update_status("upload_worker", healthy, details, required=False)
+        self.health.update_status(
+            HealthComponent.UPLOAD_WORKER, healthy, details, required=False, state=state
+        )
 
     def _set_zone(self, name: str | None) -> None:
         """Resolve the window's time zone; log once per change of ``station.timezone``."""
@@ -460,7 +474,7 @@ class UploadWorker:
             encryption_key = load_encryption_key()
         except RuntimeError as e:
             log.error("upload_worker.fatal", error=str(e))
-            self._report(False, "fatal: Missing encryption key")
+            self._report(False, "fatal: Missing encryption key", state=ComponentHealthState.FAILED)
             return
 
         while not self._shutdown_event.is_set():
@@ -468,29 +482,31 @@ class UploadWorker:
                 station, settings, enabled = await self._fetch_config()
 
                 if enabled and self.config_invalid:
-                    self._report(False, "error: config_invalid")
+                    self._report(False, "error: config_invalid", state=ComponentHealthState.FAILED)
                     await self._sleep(60)
                     continue
 
                 if not settings or not enabled:
-                    self._report(True, "state: disabled")
+                    self._report(True, LEGACY_DETAIL_DISABLED, state=ComponentHealthState.STOPPED)
                     await self._sleep(60)  # Default sleep if inactive
                     continue
 
                 if not settings.remote_type:
                     log.warning("upload_worker.no_remote_configured")
-                    self._report(False, "error: no_target")
+                    self._report(False, "error: no_target", state=ComponentHealthState.FAILED)
                     await self._sleep(settings.poll_interval_s)
                     continue
 
                 if station is None:
                     log.warning("upload_worker.no_station_id")
-                    self._report(False, "error: no_station_id")
+                    self._report(False, "error: no_station_id", state=ComponentHealthState.FAILED)
                     await self._sleep(settings.poll_interval_s)
                     continue
 
                 if not within_window(settings.window, self.zone, datetime.now(UTC)):
-                    self._report(True, "state: outside_window")
+                    self._report(
+                        True, LEGACY_DETAIL_OUTSIDE_WINDOW, state=ComponentHealthState.IDLE
+                    )
                     await self._sleep(settings.poll_interval_s)
                     continue
 
@@ -499,6 +515,7 @@ class UploadWorker:
                     True,
                     f"pending: {self.stats.total_pending}, target: {settings.remote_type}"
                     + self._archive_summary(),
+                    state=ComponentHealthState.RUNNING,
                 )
 
                 success = await self._process_batch(station, settings, encryption_key)
@@ -506,7 +523,7 @@ class UploadWorker:
                 if not success:
                     reason = self.abort_reason or "connection_error"
                     log.warning("upload_worker.batch_aborted", reason=reason)
-                    self._report(False, f"error: {reason}")
+                    self._report(False, f"error: {reason}", state=ComponentHealthState.FAILED)
 
                 await self._sleep(settings.poll_interval_s)
 
@@ -514,7 +531,7 @@ class UploadWorker:
                 log.exception("upload_worker.crash", exc_info=e)
                 # Only the type name: the message can quote decrypted settings, and
                 # health is served unauthenticated and sent to Redis (S-01).
-                self._report(False, f"crash: {type(e).__name__}")
+                self._report(False, f"crash: {type(e).__name__}", state=ComponentHealthState.FAILED)
                 await self._sleep(60)  # Fixed backoff on total crash
 
         self.stats.emit_final_summary()

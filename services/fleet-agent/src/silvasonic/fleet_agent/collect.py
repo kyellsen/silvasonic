@@ -215,7 +215,12 @@ def _error_detail(response: httpx.Response) -> str | None:
 
 
 def _mixed_model_candidates(response: httpx.Response) -> tuple[str, list[str]] | None:
-    """Return ``(analyzer, model_ids)`` from a Station API mixed-model ``422``, else ``None``."""
+    """Return ``(analyzer, model_ids)`` from a Station API mixed-model ``422``, else ``None``.
+
+    Reads the structured ``analyzer`` and ``model_ids`` fields of the RFC 9457
+    problem document first.  Falls back to parsing the field error prose only
+    for Station API releases predating those fields (removable in v0.11.0).
+    """
     if response.status_code != 422:
         return None
     try:
@@ -224,6 +229,17 @@ def _mixed_model_candidates(response: httpx.Response) -> tuple[str, list[str]] |
         return None
     if not isinstance(body, dict):
         return None
+
+    raw_analyzer = body.get("analyzer")
+    raw_model_ids = body.get("model_ids")
+    if isinstance(raw_analyzer, str) and raw_analyzer.strip() and isinstance(raw_model_ids, list):
+        candidates = [
+            item.strip() for item in raw_model_ids if isinstance(item, str) and item.strip()
+        ]
+        if len(candidates) >= 2:
+            return raw_analyzer.strip(), candidates
+
+    # Legacy prose fallback for Station API <= v0.9.6; removable in v0.11.0.
     errors = body.get("errors")
     if not isinstance(errors, list):
         return None

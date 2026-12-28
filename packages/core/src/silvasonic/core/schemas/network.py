@@ -50,10 +50,11 @@ The password is a :class:`~pydantic.SecretStr` in every model: no ``repr``,
 ``str``, ``model_dump()`` or validation error shows it.  The one place that
 writes it in plain text is the socket serialisation of :func:`encode_request`.
 
-``network_messages/`` holds the golden messages: one request, answer and
-refusal of every operation, as they cross the socket (pretty-printed; on
-the wire each is one line).  The tests of these models read them, the API's
-tests answer from them, and the helper takes them as its template.
+``contracts/network-helper/messages/`` holds the golden messages: one request,
+answer and refusal of every operation, as they cross the socket
+(pretty-printed; on the wire each is one line).  The tests of these models
+read them, the API's tests answer from them, and the helper takes them as its
+template.
 """
 
 from __future__ import annotations
@@ -78,6 +79,7 @@ from pydantic import (
     SecretStr,
     SerializationInfo,
     SerializerFunctionWrapHandler,
+    StrictInt,
     TypeAdapter,
     ValidationInfo,
     field_validator,
@@ -96,7 +98,9 @@ MAX_MESSAGE_BYTES: Final = 64 * 1024
 DEFAULT_SOCKET: Final = Path("/run/silvasonic-network-helper/network-helper.sock")
 
 #: The golden messages, ``<op>.<request|response|error>[-<variant>].json``.
-MESSAGES_DIR: Final = Path(__file__).with_name("network_messages")
+MESSAGES_DIR: Final = (
+    Path(__file__).resolve().parents[6] / "contracts" / "network-helper" / "messages"
+)
 
 Operation = Literal[
     "status",
@@ -148,8 +152,10 @@ _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
 
 
 def _canonical_uuid(value: object) -> object:
-    if isinstance(value, str) and not _UUID.fullmatch(value):
-        raise PydanticCustomError("uuid_parsing", "A message id is a UUID with hyphens")
+    if isinstance(value, str):
+        if not _UUID.fullmatch(value):
+            raise PydanticCustomError("uuid_parsing", "A message id is a UUID with hyphens")
+        return uuid.UUID(value)
     return value
 
 
@@ -214,6 +220,11 @@ WifiPassword = Annotated[
 def _ssid_bytes(value: str) -> str:
     if len(value.encode("utf-8")) > 32:
         raise PydanticCustomError("string_too_long", "A network name has at most 32 bytes")
+    if "\x00" in value:
+        raise PydanticCustomError(
+            "string_pattern_mismatch",
+            "A network name cannot contain a NUL character",
+        )
     return value
 
 
@@ -541,6 +552,11 @@ def decode_request(line: bytes) -> AnyRequest:
     return _REQUESTS.validate_json(line)
 
 
+def decode_request_object(data: Mapping[str, Any]) -> AnyRequest:
+    """Validate an already-decoded JSON request object; raises ``ValidationError``."""
+    return _REQUESTS.validate_python(data)
+
+
 # --- The socket: answers ---------------------------------------------------------
 
 
@@ -641,3 +657,138 @@ def golden_message(name: str) -> dict[str, Any]:
     """The golden message ``name``, e.g. ``"add_network.request"``."""
     message: dict[str, Any] = json.loads((MESSAGES_DIR / f"{name}.json").read_text("utf-8"))
     return message
+
+
+# --- Exported cross-language contract models (ADR-0059 §2.1) ---------------------
+
+
+class _OkResponse(BaseModel):
+    """Base envelope for a successful wire response (tolerant of unknown fields)."""
+
+    model_config = ConfigDict(strict=True)
+
+    v: int
+    id: MessageId
+    ok: Literal[True] = True
+
+
+class StatusResponse(_OkResponse):
+    """Successful wire response for ``status``."""
+
+    result: NetworkStatus
+
+
+class UpdateWifiResponse(_OkResponse):
+    """Successful wire response for ``update_wifi``."""
+
+    result: WifiRadio
+
+
+class ScanResponse(_OkResponse):
+    """Successful wire response for ``scan``."""
+
+    result: ScanResult
+
+
+class ListNetworksResponse(_OkResponse):
+    """Successful wire response for ``list_networks``."""
+
+    result: NetworkList
+
+
+class AddNetworkResponse(_OkResponse):
+    """Successful wire response for ``add_network``."""
+
+    result: KnownWifiNetwork
+
+
+class UpdateNetworkResponse(_OkResponse):
+    """Successful wire response for ``update_network``."""
+
+    result: NetworkUpdated
+
+
+class RemoveNetworkResponse(_OkResponse):
+    """Successful wire response for ``remove_network``."""
+
+    result: Removed
+
+
+class ConnectResponse(_OkResponse):
+    """Successful wire response for ``connect``."""
+
+    result: WifiTrial
+
+
+class ErrorResponse(BaseModel):
+    """Error wire response for any operation or an unreadable request."""
+
+    model_config = ConfigDict(strict=True)
+
+    v: int
+    id: MessageId | None
+    ok: Literal[False] = False
+    error: HelperError
+
+
+class NetworkHelperContract(BaseModel):
+    """Cross-language contract for the network helper wire protocol and trial state file.
+
+    Exported to ``contracts/network-helper/schema.json`` so Python and Rust
+    implementations share one definition for every request, per-operation
+    response, error envelope, and persisted ``last_trial.json`` payload
+    (ADR-0048, ADR-0059 §2.1).
+    """
+
+    v: StrictInt = Field(
+        default=PROTOCOL_VERSION,
+        ge=1,
+        description=(
+            "Major version of the network-helper contract (absent means 1 in this "
+            "contract container; wire requests must carry integer v=1)."
+        ),
+    )
+    request: Annotated[AnyRequest, Field(discriminator="op")] | None = Field(
+        default=None,
+        description="Any request sent from a client to the network helper, discriminated by op",
+    )
+    status_response: StatusResponse | None = Field(
+        default=None,
+        description="Successful wire response for status",
+    )
+    update_wifi_response: UpdateWifiResponse | None = Field(
+        default=None,
+        description="Successful wire response for update_wifi",
+    )
+    scan_response: ScanResponse | None = Field(
+        default=None,
+        description="Successful wire response for scan",
+    )
+    list_networks_response: ListNetworksResponse | None = Field(
+        default=None,
+        description="Successful wire response for list_networks",
+    )
+    add_network_response: AddNetworkResponse | None = Field(
+        default=None,
+        description="Successful wire response for add_network",
+    )
+    update_network_response: UpdateNetworkResponse | None = Field(
+        default=None,
+        description="Successful wire response for update_network",
+    )
+    remove_network_response: RemoveNetworkResponse | None = Field(
+        default=None,
+        description="Successful wire response for remove_network",
+    )
+    connect_response: ConnectResponse | None = Field(
+        default=None,
+        description="Successful wire response for connect",
+    )
+    error_response: ErrorResponse | None = Field(
+        default=None,
+        description="Error wire response for any operation or an unreadable request",
+    )
+    last_trial: WifiTrial | None = Field(
+        default=None,
+        description="Persisted last_trial.json state file written atomically by the helper",
+    )

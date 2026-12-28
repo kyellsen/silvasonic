@@ -53,6 +53,7 @@ if TYPE_CHECKING:
         MigrationJournalMigrationEntry,
         MigrationJournalRestoreEntry,
     )
+    from .network import NetworkHelperContract
     from .quantities import (
         QUANTITIES,
         QUANTITY_CATALOGUE,
@@ -133,6 +134,7 @@ __all__ = [
     "MigrationJournalMigrationEntry",
     "MigrationJournalRestoreEntry",
     "ModelAsset",
+    "NetworkHelperContract",
     "ObservationBatch",
     "ObservationQuality",
     "ObservationSeries",
@@ -205,6 +207,7 @@ _HOME: dict[str, str] = {
     "MigrationJournalEntry": "silvasonic.core.schemas.migration_journal",
     "MigrationJournalMigrationEntry": "silvasonic.core.schemas.migration_journal",
     "MigrationJournalRestoreEntry": "silvasonic.core.schemas.migration_journal",
+    "NetworkHelperContract": "silvasonic.core.schemas.network",
     "QUANTITIES": "silvasonic.core.schemas.quantities",
     "QUANTITY_CATALOGUE": "silvasonic.core.schemas.quantities",
     "QuantityDefinition": "silvasonic.core.schemas.quantities",

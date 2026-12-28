@@ -85,7 +85,7 @@ Dates are targets, not commitments. Full architectural detail and the unit layou
 
 - [x] The network helper runs as its own native host unit (ADR-0048), separate from the Recorder start, with the same socket interface (`deploy/native/stage2/systemd/silvasonic-network-helper.service`, `services/network-helper/src/silvasonic/network_helper/server.py`, tested in `tests/unit/test_native_units.py` and `services/network-helper/tests/unit/test_server.py`)
 - [ ] Setup access point: after 10 minutes without Ethernet and without a known network the station opens `Silvasonic-<short id>`, WPA2 with a password unique to the unit; it closes when a known network is joined, steps aside every 15 minutes for a scan, and `admin` can switch it off *(open — `services/network-helper/src/silvasonic/network_helper/dbus_backend.py` only reads `access_point_open`; AP lifecycle is not implemented)*
-- [ ] The connection type of ADR-0038 is read through the helper; no unprivileged station service needs the system D-Bus *(open — `metered=False` is hardcoded in `services/network-helper/src/silvasonic/network_helper/dbus_backend.py`; ADR-0038 remains Proposed)*
+- [ ] The connection type of ADR-0038 is read through the helper; no unprivileged station service needs the system D-Bus *(open — ADR-0038 remains Proposed; the helper already reports `uplink.type` and `Device.Metered`)*
 
 ---
 

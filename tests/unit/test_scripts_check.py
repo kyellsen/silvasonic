@@ -667,3 +667,284 @@ class TestRootConftestSlimming:
         with pytest.raises(StopIteration):
             next(gen)
         assert events == [("enter", args), ("exit", args)]
+
+
+@pytest.mark.unit
+class TestBoundaryGatesStage:
+    """R6: boundary gates run early in ``just check`` and are not duplicated in ``just ci``."""
+
+    def test_check_static_includes_boundary_gates_while_verify_and_ci_do_not(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``just check`` runs Boundary Gates; ``--verify`` and ``just ci`` skip duplicates."""
+        import ci as ci_module
+
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        static_stages: dict[str, object] = {}
+        verify_stages: dict[str, object] = {}
+
+        def capture(bucket: dict[str, object]) -> Any:
+            def fake_pipeline(all_stages: list[tuple[str, object]], **_kwargs: object) -> bool:
+                bucket.update(dict(all_stages))
+                return True
+
+            return fake_pipeline
+
+        monkeypatch.setattr(check.sys, "argv", ["scripts/check.py", "--static"])
+        with (
+            patch.object(check, "ensure_initialized"),
+            patch.object(check, "run_pipeline", side_effect=capture(static_stages)),
+        ):
+            check.main()
+
+        monkeypatch.setattr(check.sys, "argv", ["scripts/check.py", "--verify"])
+        with (
+            patch.object(check, "ensure_initialized"),
+            patch.object(check, "run_pipeline", side_effect=capture(verify_stages)),
+        ):
+            check.main()
+
+        assert "Boundary Gates" in static_stages
+        assert "Boundary Gates" in check.ALWAYS_RUN_STAGES
+        assert "Boundary Gates" not in verify_stages
+        assert "Boundary Gates" not in ci_module.ALWAYS_RUN_STAGES
+        assert "Boundary Gates" not in ci_module._PUSH_GATE_STAGES
+        ci_source = (Path(__file__).resolve().parents[2] / "scripts" / "ci.py").read_text(
+            encoding="utf-8"
+        )
+        assert '"Boundary Gates"' not in ci_source
+
+    def test_select_boundary_gates_narrows_by_changed_paths_and_fails_closed(self) -> None:
+        """Selects only matching boundary gates for Python, units, contracts, or web/ changes."""
+        select = check.select_boundary_gates
+
+        py_docs, web_docs = select(["README.md", "docs/adr/0001-something.md"])
+        assert py_docs == ()
+        assert web_docs is False
+
+        py_only, web_py = select(["services/api/src/silvasonic/api/app.py"])
+        assert "tests/unit/test_gate_imports.py" in py_only
+        assert "tests/unit/test_gate_table_writers.py" in py_only
+        assert "tests/unit/test_gate_orm_ddl.py" in py_only
+        assert "tests/unit/test_gate_central.py" in py_only
+        assert "tests/unit/test_gate_paths.py" in py_only
+        assert "tests/unit/test_contracts.py" in py_only
+        assert "packages/core/tests/unit/test_api_contract_models.py" in py_only
+        assert web_py is False
+
+        py_unit, web_unit = select(["deploy/native/stage2/systemd/silvasonic-api.service"])
+        assert "tests/unit/test_native_units.py" in py_unit
+        assert "tests/unit/test_gate_central.py" in py_unit
+        assert web_unit is False
+
+        py_contract, web_contract = select(["contracts/recorder-config/schema.json"])
+        assert "tests/unit/test_contracts.py" in py_contract
+        assert "packages/core/tests/unit/test_api_contract_models.py" in py_contract
+        assert web_contract is False
+
+        py_openapi, web_openapi = select(["docs/api/openapi.yaml"])
+        assert "tests/unit/test_contracts.py" in py_openapi
+        assert "packages/core/tests/unit/test_api_contract_models.py" in py_openapi
+        assert web_openapi is False
+
+        py_web, web_web = select(["web/src/lib/fleet/StationCard.svelte"])
+        assert py_web == ()
+        assert web_web is True
+
+        py_all, web_all = select(None)
+        assert "tests/unit/test_gate_imports.py" in py_all
+        assert "tests/unit/test_native_units.py" in py_all
+        assert "tests/unit/test_contracts.py" in py_all
+        assert web_all is True
+
+    def test_check_boundary_gates_skips_docs_only_without_spawning_subprocesses(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with patch("check.subprocess.Popen") as popen:
+            note = check.check_boundary_gates(changed_paths=["README.md"])
+        popen.assert_not_called()
+        assert note is not None
+        assert "skipping boundary gates" in capsys.readouterr().out
+
+    def test_check_boundary_gates_runs_python_and_web_and_fails_on_red(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pytest_bin = _executable(tmp_path / ".venv" / "bin" / "pytest")
+        vitest_bin = _executable(tmp_path / "web" / "node_modules" / ".bin" / "vitest")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        monkeypatch.delenv(check.WEB_GATE_VAR, raising=False)
+
+        spawned: list[list[str]] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> MagicMock:
+            spawned.append(cmd)
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.communicate.return_value = ("ok\n", "")
+            return proc
+
+        with patch("check.subprocess.Popen", side_effect=fake_popen):
+            note = check.check_boundary_gates(changed_paths=None)
+
+        assert note is None
+        assert len(spawned) == 2
+        assert spawned[0][0] == str(pytest_bin)
+        assert spawned[1] == [str(vitest_bin), "run", check.WEB_BOUNDARY_TEST]
+
+        def failing_popen(cmd: list[str], **_kwargs: object) -> MagicMock:
+            proc = MagicMock()
+            proc.returncode = 1 if cmd[0] == str(vitest_bin) else 0
+            proc.communicate.return_value = ("failed\n", "")
+            return proc
+
+        with (
+            patch("check.subprocess.Popen", side_effect=failing_popen),
+            pytest.raises(SystemExit, match="1"),
+        ):
+            check.check_boundary_gates(changed_paths=None)
+
+    def test_check_boundary_gates_creates_tmp_parent_before_spawning_pytest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 1: .tmp/ parent directory must exist before pytest --basetemp runs."""
+        _executable(tmp_path / ".venv" / "bin" / "pytest")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        assert not (tmp_path / ".tmp").exists()
+
+        saw_tmp_dir = False
+
+        def fake_popen(_cmd: list[str], **_kwargs: object) -> MagicMock:
+            nonlocal saw_tmp_dir
+            saw_tmp_dir = (tmp_path / ".tmp").is_dir()
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.communicate.return_value = ("ok\n", "")
+            return proc
+
+        with patch("check.subprocess.Popen", side_effect=fake_popen):
+            check.check_boundary_gates(changed_paths=["services/api/src/silvasonic/api/app.py"])
+
+        assert saw_tmp_dir is True
+
+    def test_clean_tree_with_only_python_committed_does_not_require_web_node_modules(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 2: clean tree with only Python committed vs merge base skips web gate."""
+        pytest_bin = _executable(tmp_path / ".venv" / "bin" / "pytest")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        monkeypatch.delenv(check.WEB_GATE_VAR, raising=False)
+
+        clean_status = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        spawned: list[list[str]] = []
+
+        def fake_popen(cmd: list[str], **_kwargs: object) -> MagicMock:
+            spawned.append(cmd)
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.communicate.return_value = ("ok\n", "")
+            return proc
+
+        with (
+            patch("check.subprocess.run", return_value=clean_status),
+            patch("tiers.default_push_base", return_value="1" * 40),
+            patch(
+                "tiers.changed_paths",
+                return_value=("services/api/src/silvasonic/api/app.py",),
+            ),
+            patch("check.subprocess.Popen", side_effect=fake_popen),
+        ):
+            check.check_boundary_gates(targets=(".",))
+
+        assert len(spawned) == 1
+        assert spawned[0][0] == str(pytest_bin)
+
+    def test_missing_web_node_modules_fails_before_spawning_pytest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 10: resolve web runner before starting pytest so pipes cannot hang or drop."""
+        _executable(tmp_path / ".venv" / "bin" / "pytest")
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        monkeypatch.delenv(check.WEB_GATE_VAR, raising=False)
+
+        with (
+            patch("check._web_boundary_cmd", return_value=None),
+            patch("check.subprocess.Popen") as popen,
+            pytest.raises(SystemExit, match="1"),
+        ):
+            check.check_boundary_gates(changed_paths=None)
+
+        popen.assert_not_called()
+
+    def test_dirty_readme_still_includes_committed_branch_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 11: a dirty README.md must not hide committed Python changes from the gate."""
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        dirty_readme = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=" M README.md\0", stderr=""
+        )
+        with (
+            patch("check.subprocess.run", return_value=dirty_readme),
+            patch("tiers.default_push_base", return_value="1" * 40),
+            patch(
+                "tiers.changed_paths",
+                return_value=("services/api/src/silvasonic/api/app.py",),
+            ),
+        ):
+            resolved = check._changed_paths_for_boundary_gates((".",))
+
+        assert resolved is not None
+        assert "README.md" in resolved
+        assert "services/api/src/silvasonic/api/app.py" in resolved
+
+    def test_r3_finding8_absolute_paths_inside_and_outside_project_root(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Review r3 F8: absolute paths inside PROJECT_ROOT match; outside select nothing."""
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+
+        inside_py = str(tmp_path / "services" / "api")
+        py_gates, run_web = check.select_boundary_gates([inside_py])
+        assert "tests/unit/test_gate_imports.py" in py_gates
+        assert run_web is False
+
+        inside_web = str(tmp_path / "web" / "src" / "lib" / "fleet" / "StationCard.svelte")
+        py_web, run_web_only = check.select_boundary_gates([inside_web])
+        assert py_web == ()
+        assert run_web_only is True
+
+        outside = str(tmp_path.parent / "other_project" / "services" / "api" / "app.py")
+        py_out, web_out = check.select_boundary_gates([outside])
+        assert py_out == ()
+        assert web_out is False
+
+        with patch("check.subprocess.Popen") as popen:
+            note = check.check_boundary_gates(targets=(outside,))
+        popen.assert_not_called()
+        assert note is not None
+        out = capsys.readouterr().out.lower()
+        assert "outside" in out
+
+    def test_r4_finding6_quoted_non_ascii_and_spaced_git_status_path_selects_gates(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Review r4 F6: git status -z handles spaces and non-ASCII paths without quoting."""
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        spaced_py = tmp_path / "services" / "api" / "src" / "silvasonic" / "api" / "ä file.py"
+        spaced_py.parent.mkdir(parents=True)
+        spaced_py.write_text("x = 1\n", encoding="utf-8")
+
+        monkeypatch.setattr(check, "PROJECT_ROOT", tmp_path)
+        with patch("tiers.default_push_base", return_value=None):
+            resolved = check._changed_paths_for_boundary_gates((".",))
+
+        assert resolved is not None
+        assert "services/api/src/silvasonic/api/ä file.py" in resolved, resolved
+        py_gates, run_web = check.select_boundary_gates(resolved)
+        assert "tests/unit/test_gate_imports.py" in py_gates
+        assert run_web is False

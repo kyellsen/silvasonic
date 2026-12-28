@@ -33,7 +33,7 @@ class TestMicrophones:
         mic = microphone(profile_slug="ultramic_384_evo")
         await station.add(mic)
         await station.add(recording(mic, T0), recording(mic, T0 + timedelta(seconds=10)))
-        status.beats.append(recorder_heartbeat(mic, start_count=2))
+        status.beats.append(recorder_heartbeat(mic, start_count=2, level_dbfs=-24.5))
 
         response = await client.get("/api/v1/microphones")
         assert response.status_code == 200
@@ -47,6 +47,7 @@ class TestMicrophones:
             "segment_count": 42,
             "restart_count": 1,
             "failure_reason": None,
+            "level_dbfs": -24.5,
         }
         assert item["hardware"]["alsa_name"] == "UltraMic384K"
 
@@ -78,6 +79,7 @@ class TestMicrophones:
             "state": "unknown",
             "last_segment_at": None,
             "failure_reason": None,
+            "level_dbfs": None,
         }
 
     async def test_filters(self, client: httpx.AsyncClient, station: Station) -> None:

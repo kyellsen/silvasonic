@@ -1361,3 +1361,115 @@ class TestNativeFlacAndJournal:
         since_all = datetime(2026, 12, 17, 22, 28, 0, tzinfo=UTC).timestamp()
         report = scan_streams(tmp_path, since=since_all, elapsed_s=300.0)["pi5-overlap-mic/raw"]
         assert report.restarts == 1
+
+    @pytest.mark.parametrize(("ppm_key", "at_seq"), [("178", 20), ("178", 50), ("-178", 20)])
+    def test_reanchor_accepts_rate_tracked_fixture_starts(
+        self, tmp_path: Path, ppm_key: str, at_seq: int
+    ) -> None:
+        """Rate-tracked starts from the shared Recorder fixture pass measure_station's guard."""
+        fixture_path = (
+            Path(__file__).resolve().parents[2]
+            / "tests"
+            / "fixtures"
+            / "clk1_r10_starts_178ppm.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        origin_us: int = fixture["wall_origin_us"]
+        offsets_us: list[int] = fixture["runs"][ppm_key][: at_seq + 5]
+        lag_s = 167.876
+        run_id = "c1a00001"
+        ws = tmp_path / "recorder" / f"mic-rate-{ppm_key}-{at_seq}"
+        (ws / "journal").mkdir(parents=True)
+
+        entries: list[dict[str, object]] = []
+        for seq, off_us in enumerate(offsets_us):
+            true_s = (origin_us + off_us) / 1_000_000.0
+            synced = seq >= at_seq
+            recorded_s = true_s if synced else true_s - lag_s
+            dt = datetime.fromtimestamp(recorded_s, tz=UTC)
+            entry = _journal_line(
+                stamp=dt.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                started_at=dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                duration_s=10,
+                run_id=run_id,
+                seq=seq,
+                raw_frames=3_840_000,
+                raw_rate=384_000,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=synced,
+            )
+            if seq == at_seq:
+                entry["clock_reanchor"] = {
+                    "run_id": run_id,
+                    "at_sequence": at_seq,
+                    "offset_s": lag_s,
+                }
+            entries.append(entry)
+
+        _write_journaled_files(ws, entries)
+        day = datetime.fromtimestamp(origin_us / 1_000_000.0, tz=UTC).strftime("%Y-%m-%d")
+        (ws / "journal" / f"segments-{day}.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8"
+        )
+
+        segs = read_journal_segments(ws)
+        by_seq = {seg.seq: seg for (stream, _), seg in segs.items() if stream == "raw"}
+        for seq in range(at_seq):
+            expected_s = (origin_us + offsets_us[seq]) / 1_000_000.0
+            assert by_seq[seq].start == pytest.approx(expected_s, abs=1e-4)
+
+    def test_reanchor_scales_same_run_overlap_tolerance_and_rejects_excess(
+        self, tmp_path: Path
+    ) -> None:
+        """Same-run tolerance scales as max(20 ms, 2 ms/s); larger overlaps are rejected."""
+        base_ts = datetime(2026, 12, 17, 22, 0, 0, tzinfo=UTC).timestamp()
+        lag_s = 120.0
+
+        def _run_case(name: str, dur_s: int, overlap_s: float) -> float:
+            ws = tmp_path / "recorder" / name
+            (ws / "journal").mkdir(parents=True)
+            t0_unsynced = base_ts - lag_s
+            t1_synced = base_ts + dur_s - overlap_s
+            dt0 = datetime.fromtimestamp(t0_unsynced, tz=UTC)
+            dt1 = datetime.fromtimestamp(t1_synced, tz=UTC)
+            run_id = "c1a00002"
+            e0 = _journal_line(
+                stamp=dt0.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                started_at=dt0.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                duration_s=dur_s,
+                run_id=run_id,
+                seq=0,
+                raw_frames=dur_s * 48_000,
+                raw_rate=48_000,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=False,
+            )
+            e1 = _journal_line(
+                stamp=dt1.strftime("%Y-%m-%dT%H-%M-%SZ"),
+                started_at=dt1.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                duration_s=dur_s,
+                run_id=run_id,
+                seq=1,
+                raw_frames=dur_s * 48_000,
+                raw_rate=48_000,
+                raw_size=64,
+                proc_frames=None,
+                clock_synced=True,
+            )
+            e1["clock_reanchor"] = {"run_id": run_id, "at_sequence": 1, "offset_s": lag_s}
+            _write_journaled_files(ws, [e0, e1])
+            (ws / "journal" / "segments-2026-12-17.jsonl").write_text(
+                "".join(json.dumps(e) + "\n" for e in (e0, e1)), encoding="utf-8"
+            )
+            segs = read_journal_segments(ws)
+            by_seq = {seg.seq: seg for (stream, _), seg in segs.items() if stream == "raw"}
+            return by_seq[0].start
+
+        # 120 s segment at +178 ppm (21.36 ms overlap <= 240 ms scaled bound): accepted.
+        assert _run_case("ok-120s", 120, 0.02136) == pytest.approx(base_ts, abs=1e-4)
+        # 120 s segment with 300 ms overlap (> 240 ms scaled bound): rejected (stays unsynced).
+        assert _run_case("bad-120s", 120, 0.300) == pytest.approx(base_ts - lag_s, abs=1e-4)
+        # 10 s segment with 25 ms overlap (> 20 ms floor): rejected (stays unsynced).
+        assert _run_case("bad-10s", 10, 0.025) == pytest.approx(base_ts - lag_s, abs=1e-4)

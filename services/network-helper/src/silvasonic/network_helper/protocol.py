@@ -3,7 +3,7 @@
 Decodes incoming request lines with :mod:`silvasonic.core.schemas.network`,
 dispatches to :class:`~silvasonic.network_helper.service.NetworkHelperService`,
 and encodes responses matching the golden fixtures in
-``packages/core/src/silvasonic/core/schemas/network_messages/``.
+``contracts/network-helper/messages/``.
 
 Passwords are never logged and never echoed in errors or results.
 """
@@ -24,6 +24,8 @@ from silvasonic.network_helper.service import NetworkHelperService
 log = structlog.get_logger()
 
 _OPERATIONS: Final[frozenset[str]] = frozenset(get_args(network.Operation))
+#: Maximum number of per-field validation errors returned in ``error.errors``.
+MAX_FIELD_ERRORS: Final[int] = 20
 _UUID_RE: Final = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
@@ -82,6 +84,8 @@ def _field_errors_from_validation(error: ValidationError) -> list[network.Helper
     """Convert Pydantic validation errors into ``{field, code}`` pairs without values."""
     fields: list[network.HelperFieldError] = []
     for problem in error.errors():
+        if len(fields) >= MAX_FIELD_ERRORS:
+            break
         loc = [str(part) for part in problem.get("loc", ())]
         if "args" in loc[:-1]:
             field_name = loc[loc.index("args") + 1]
@@ -94,11 +98,85 @@ def _field_errors_from_validation(error: ValidationError) -> list[network.Helper
     return fields
 
 
+def encode_bounded_response(response: network.HelperResponse) -> bytes:
+    """Encode ``response`` ensuring the serialized frame never exceeds ``MAX_MESSAGE_BYTES``."""
+    encoded = network.encode_response(response)
+    if len(encoded) <= network.MAX_MESSAGE_BYTES:
+        return encoded
+    if not response.ok and response.error is not None and response.error.errors:
+        trimmed = network.HelperResponse(
+            v=response.v,
+            id=response.id,
+            ok=False,
+            error=network.HelperError(
+                code=response.error.code,
+                detail=response.error.detail,
+                errors=None,
+            ),
+        )
+        encoded = network.encode_response(trimmed)
+        if len(encoded) <= network.MAX_MESSAGE_BYTES:
+            return encoded
+    log.warning(
+        "network_helper.response_too_large",
+        request_id=str(response.id) if response.id is not None else None,
+        size_bytes=len(encoded),
+    )
+    fallback = _error_response(
+        response.id,
+        code="internal",
+        detail="The response exceeded the maximum message size",
+    )
+    return network.encode_response(fallback)
+
+
+_MAX_EXACT_INT_DIGITS: Final = 18
+
+
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard JSON constants (``NaN``, ``Infinity``, ``-Infinity``)."""
+    raise ValueError(f"Non-standard JSON constant not allowed: {token}")
+
+
+def _parse_json_int(token: str) -> int:
+    """Parse a JSON integer without tripping Python's 4300-digit string limit.
+
+    Any integer exceeding 18 digits is guaranteed outside every wire integer
+    constraint (``v == 1``, ``priority in [-999, 999]``) and is clamped to a
+    signed sentinel of the same sign so validation reports ``unsupported_version``
+    or ``out_of_range`` consistently with non-Python implementations.
+    """
+    digits = token.lstrip("-")
+    if len(digits) > _MAX_EXACT_INT_DIGITS:
+        return -(10**18) if token.startswith("-") else 10**18
+    return int(token)
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject JSON objects containing duplicate keys (RFC 8259 §4)."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON object key not allowed: {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _parse_envelope_header(line: bytes) -> tuple[uuid.UUID | None, dict[str, Any] | None]:
-    """Best-effort parse of raw JSON to extract a canonical UUID ``id``."""
+    """Best-effort parse of strict UTF-8 JSON to extract a canonical UUID ``id``."""
+    if line.startswith(b"\xef\xbb\xbf"):
+        return None, None
     try:
-        decoded: Any = json.loads(line)
-    except ValueError, UnicodeDecodeError:
+        text = line.decode("utf-8")
+        decoded: Any = json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_int=_parse_json_int,
+            object_pairs_hook=_reject_duplicate_keys,
+        )
+        # An escaped lone surrogate is no character: encoding it again fails (ValueError).
+        json.dumps(decoded, ensure_ascii=False).encode("utf-8")
+    except ValueError, UnicodeDecodeError, RecursionError:
         return None, None
     if not isinstance(decoded, dict):
         return None, None
@@ -155,7 +233,7 @@ async def handle_raw_request(
         return unreadable_response(), None
 
     raw_version = raw.get("v")
-    if isinstance(raw_version, bool) or raw_version != network.PROTOCOL_VERSION:
+    if type(raw_version) is not int or raw_version != network.PROTOCOL_VERSION:
         return (
             _error_response(
                 request_id,
@@ -177,7 +255,7 @@ async def handle_raw_request(
         )
 
     try:
-        request = network.decode_request(line)
+        request = network.decode_request_object(raw)
     except ValidationError as error:
         return (
             _error_response(

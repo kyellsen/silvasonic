@@ -1,0 +1,1189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://silvasonic.de/contracts/fleet-report/v1.schema.json",
+  "x-contract-name": "fleet-report",
+  "x-contract-version": "1.0.0",
+  "x-source-model": "silvasonic.core.schemas.fleet.StationReport",
+  "x-spec-doc": "docs/arch/contracts/fleet_report.md",
+  "$defs": {
+    "Alert": {
+      "description": "A condition that needs attention (``Alert``).",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "state": {
+          "enum": [
+            "active",
+            "acknowledged",
+            "resolved"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ResourceRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        },
+        "raised_at": {
+          "format": "date-time",
+          "title": "Raised At",
+          "type": "string"
+        },
+        "acknowledged_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Acknowledged At"
+        },
+        "acknowledged_by": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Acknowledged By"
+        },
+        "resolved_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Resolved At"
+        }
+      },
+      "required": [
+        "id",
+        "code",
+        "severity",
+        "state",
+        "subject",
+        "params",
+        "raised_at",
+        "acknowledged_at",
+        "acknowledged_by",
+        "resolved_at"
+      ],
+      "title": "Alert",
+      "type": "object"
+    },
+    "AlertCounts": {
+      "description": "Active alerts by severity (``StationStatus.alerts``).",
+      "properties": {
+        "critical_count": {
+          "title": "Critical Count",
+          "type": "integer"
+        },
+        "warning_count": {
+          "title": "Warning Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "critical_count",
+        "warning_count"
+      ],
+      "title": "AlertCounts",
+      "type": "object"
+    },
+    "AnalysisSummary": {
+      "description": "The analysis backlog (``StationStatus.analysis``).",
+      "properties": {
+        "pending_count": {
+          "title": "Pending Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pending_count"
+      ],
+      "title": "AnalysisSummary",
+      "type": "object"
+    },
+    "CaptureConfig": {
+      "description": "What the assigned profile makes the microphone record (``CaptureConfig``).",
+      "properties": {
+        "sample_rate_hz": {
+          "title": "Sample Rate Hz",
+          "type": "integer"
+        },
+        "channels": {
+          "title": "Channels",
+          "type": "integer"
+        },
+        "sample_format": {
+          "enum": [
+            "S16LE",
+            "S24LE",
+            "S32LE"
+          ],
+          "title": "Sample Format",
+          "type": "string"
+        },
+        "segment_duration_s": {
+          "title": "Segment Duration S",
+          "type": "integer"
+        },
+        "raw_enabled": {
+          "title": "Raw Enabled",
+          "type": "boolean"
+        },
+        "processed_enabled": {
+          "title": "Processed Enabled",
+          "type": "boolean"
+        },
+        "gain_db": {
+          "title": "Gain Db",
+          "type": "number"
+        }
+      },
+      "required": [
+        "sample_rate_hz",
+        "channels",
+        "sample_format",
+        "segment_duration_s",
+        "raw_enabled",
+        "processed_enabled",
+        "gain_db"
+      ],
+      "title": "CaptureConfig",
+      "type": "object"
+    },
+    "ClockStatus": {
+      "description": "Whether the station clock follows a time source (``StationStatus.clock``).",
+      "properties": {
+        "synced": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Synced"
+        }
+      },
+      "required": [
+        "synced"
+      ],
+      "title": "ClockStatus",
+      "type": "object"
+    },
+    "ComponentStatus": {
+      "description": "One part of the station and what it does (``ComponentStatus``).",
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "running",
+            "idle",
+            "starting",
+            "stopped",
+            "failed",
+            "unknown"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Message"
+        },
+        "microphone_id": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Microphone Id"
+        },
+        "updated_at": {
+          "format": "date-time",
+          "title": "Updated At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "state",
+        "updated_at"
+      ],
+      "title": "ComponentStatus",
+      "type": "object"
+    },
+    "DetectionTimeline": {
+      "description": "Detections and species per time bucket (``DetectionTimeline``).",
+      "properties": {
+        "bucket": {
+          "title": "Bucket",
+          "type": "string"
+        },
+        "timezone": {
+          "title": "Timezone",
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/$defs/TimelineBucket"
+          },
+          "title": "Items",
+          "type": "array"
+        }
+      },
+      "required": [
+        "bucket",
+        "timezone",
+        "items"
+      ],
+      "title": "DetectionTimeline",
+      "type": "object"
+    },
+    "Location": {
+      "description": "Where the station stands (``Location``).",
+      "properties": {
+        "latitude": {
+          "maximum": 90,
+          "minimum": -90,
+          "title": "Latitude",
+          "type": "number"
+        },
+        "longitude": {
+          "maximum": 180,
+          "minimum": -180,
+          "title": "Longitude",
+          "type": "number"
+        },
+        "elevation_m": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Elevation M"
+        }
+      },
+      "required": [
+        "latitude",
+        "longitude"
+      ],
+      "title": "Location",
+      "type": "object"
+    },
+    "Microphone": {
+      "description": "One microphone with its recording state (``Microphone``).",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "hardware_id": {
+          "title": "Hardware Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "serial_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Serial Number"
+        },
+        "connection_state": {
+          "enum": [
+            "connected",
+            "disconnected"
+          ],
+          "title": "Connection State",
+          "type": "string"
+        },
+        "first_seen_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "First Seen At"
+        },
+        "last_seen_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Last Seen At"
+        },
+        "enrollment_state": {
+          "enum": [
+            "pending",
+            "enrolled",
+            "ignored"
+          ],
+          "title": "Enrollment State",
+          "type": "string"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "profile_slug": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Profile Slug"
+        },
+        "capture": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CaptureConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recording": {
+          "$ref": "#/$defs/RecordingActivity"
+        },
+        "hardware": {
+          "additionalProperties": true,
+          "title": "Hardware",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "hardware_id",
+        "name",
+        "model",
+        "serial_number",
+        "connection_state",
+        "first_seen_at",
+        "last_seen_at",
+        "enrollment_state",
+        "enabled",
+        "profile_slug",
+        "capture",
+        "recording",
+        "hardware"
+      ],
+      "title": "Microphone",
+      "type": "object"
+    },
+    "RecordingActivity": {
+      "description": "Whether and how a microphone records (``RecordingActivity``).\n\nThe counters come from the Recorder's heartbeat and are left out while\nno Recorder reports for the microphone.",
+      "properties": {
+        "state": {
+          "enum": [
+            "recording",
+            "starting",
+            "stopped",
+            "failed",
+            "unknown"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "last_segment_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Segment At"
+        },
+        "segment_count": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Segment Count"
+        },
+        "restart_count": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Restart Count"
+        },
+        "restart_limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Restart Limit"
+        },
+        "failure_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Reason"
+        }
+      },
+      "required": [
+        "state"
+      ],
+      "title": "RecordingActivity",
+      "type": "object"
+    },
+    "RecordingSummary": {
+      "description": "How many microphones record (``StationStatus.recording``).",
+      "properties": {
+        "recording_count": {
+          "description": "Microphones recording right now",
+          "title": "Recording Count",
+          "type": "integer"
+        },
+        "expected_count": {
+          "description": "Microphones connected, enrolled and enabled",
+          "title": "Expected Count",
+          "type": "integer"
+        },
+        "last_segment_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Last Segment At"
+        }
+      },
+      "required": [
+        "recording_count",
+        "expected_count",
+        "last_segment_at"
+      ],
+      "title": "RecordingSummary",
+      "type": "object"
+    },
+    "ResourceRef": {
+      "description": "The resource an alert or event is about (``ResourceRef``).",
+      "properties": {
+        "type": {
+          "title": "Type",
+          "type": "string"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "title": "ResourceRef",
+      "type": "object"
+    },
+    "Severity": {
+      "enum": [
+        "info",
+        "warning",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "Station": {
+      "description": "Identity, location and software of the station (``Station``).",
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "location": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Location"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timezone": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Timezone"
+        },
+        "language": {
+          "title": "Language",
+          "type": "string"
+        },
+        "software": {
+          "$ref": "#/$defs/StationSoftware"
+        },
+        "hardware": {
+          "$ref": "#/$defs/StationHardware"
+        },
+        "created_at": {
+          "format": "date-time",
+          "title": "Created At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "location",
+        "timezone",
+        "language",
+        "software",
+        "hardware",
+        "created_at"
+      ],
+      "title": "Station",
+      "type": "object"
+    },
+    "StationHardware": {
+      "description": "The computer the station runs on (``Station.hardware``).",
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "architecture": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Architecture"
+        },
+        "serial_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Serial Number"
+        }
+      },
+      "title": "StationHardware",
+      "type": "object"
+    },
+    "StationResources": {
+      "description": "What the station's computer uses right now (``StationStatus.resources``).",
+      "properties": {
+        "cpu_percent": {
+          "title": "Cpu Percent",
+          "type": "number"
+        },
+        "cpu_count": {
+          "title": "Cpu Count",
+          "type": "integer"
+        },
+        "memory_total_bytes": {
+          "title": "Memory Total Bytes",
+          "type": "integer"
+        },
+        "memory_used_bytes": {
+          "title": "Memory Used Bytes",
+          "type": "integer"
+        },
+        "temperature_c": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Temperature C"
+        }
+      },
+      "required": [
+        "cpu_percent",
+        "cpu_count",
+        "memory_total_bytes",
+        "memory_used_bytes",
+        "temperature_c"
+      ],
+      "title": "StationResources",
+      "type": "object"
+    },
+    "StationSoftware": {
+      "description": "Software the station runs (``Station.software``).",
+      "properties": {
+        "version": {
+          "title": "Version",
+          "type": "string"
+        },
+        "api_version": {
+          "title": "Api Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "api_version"
+      ],
+      "title": "StationSoftware",
+      "type": "object"
+    },
+    "StationStatus": {
+      "description": "Is everything running — one snapshot for the dashboard (``StationStatus``).",
+      "properties": {
+        "state": {
+          "enum": [
+            "ok",
+            "degraded",
+            "error"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "time": {
+          "format": "date-time",
+          "title": "Time",
+          "type": "string"
+        },
+        "clock": {
+          "$ref": "#/$defs/ClockStatus"
+        },
+        "uptime_s": {
+          "title": "Uptime S",
+          "type": "integer"
+        },
+        "resources": {
+          "$ref": "#/$defs/StationResources"
+        },
+        "storage": {
+          "$ref": "#/$defs/StorageUsage"
+        },
+        "recording": {
+          "$ref": "#/$defs/RecordingSummary"
+        },
+        "analysis": {
+          "$ref": "#/$defs/AnalysisSummary"
+        },
+        "sync": {
+          "$ref": "#/$defs/SyncSummary"
+        },
+        "alerts": {
+          "$ref": "#/$defs/AlertCounts"
+        },
+        "components": {
+          "items": {
+            "$ref": "#/$defs/ComponentStatus"
+          },
+          "title": "Components",
+          "type": "array"
+        }
+      },
+      "required": [
+        "state",
+        "time",
+        "clock",
+        "uptime_s",
+        "resources",
+        "storage",
+        "recording",
+        "analysis",
+        "sync",
+        "alerts",
+        "components"
+      ],
+      "title": "StationStatus",
+      "type": "object"
+    },
+    "Storage": {
+      "description": "Disk usage, retention level and forecast (``Storage``).",
+      "properties": {
+        "total_bytes": {
+          "title": "Total Bytes",
+          "type": "integer"
+        },
+        "used_bytes": {
+          "title": "Used Bytes",
+          "type": "integer"
+        },
+        "free_bytes": {
+          "title": "Free Bytes",
+          "type": "integer"
+        },
+        "used_percent": {
+          "title": "Used Percent",
+          "type": "number"
+        },
+        "retention_level": {
+          "enum": [
+            "normal",
+            "warning",
+            "critical",
+            "emergency"
+          ],
+          "title": "Retention Level",
+          "type": "string"
+        },
+        "thresholds": {
+          "$ref": "#/$defs/StorageThresholds"
+        },
+        "breakdown": {
+          "$ref": "#/$defs/StorageBreakdown"
+        },
+        "growth_bytes_per_day": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Growth Bytes Per Day"
+        },
+        "days_until_cleanup": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Days Until Cleanup"
+        },
+        "oldest_recording_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Oldest Recording At"
+        },
+        "held_for_archive_bytes": {
+          "default": 0,
+          "title": "Held For Archive Bytes",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_bytes",
+        "used_bytes",
+        "free_bytes",
+        "used_percent",
+        "retention_level",
+        "thresholds",
+        "breakdown",
+        "growth_bytes_per_day",
+        "days_until_cleanup",
+        "oldest_recording_at"
+      ],
+      "title": "Storage",
+      "type": "object"
+    },
+    "StorageBreakdown": {
+      "description": "What the recordings on disk take (``Storage.breakdown``).",
+      "properties": {
+        "recordings_raw_bytes": {
+          "title": "Recordings Raw Bytes",
+          "type": "integer"
+        },
+        "recordings_processed_bytes": {
+          "title": "Recordings Processed Bytes",
+          "type": "integer"
+        },
+        "clips_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Clips Bytes"
+        },
+        "other_bytes": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Other Bytes"
+        }
+      },
+      "required": [
+        "recordings_raw_bytes",
+        "recordings_processed_bytes"
+      ],
+      "title": "StorageBreakdown",
+      "type": "object"
+    },
+    "StorageThresholds": {
+      "description": "Disk use at which retention starts each level (``Storage.thresholds``).",
+      "properties": {
+        "warning_percent": {
+          "title": "Warning Percent",
+          "type": "number"
+        },
+        "critical_percent": {
+          "title": "Critical Percent",
+          "type": "number"
+        },
+        "emergency_percent": {
+          "title": "Emergency Percent",
+          "type": "number"
+        }
+      },
+      "required": [
+        "warning_percent",
+        "critical_percent",
+        "emergency_percent"
+      ],
+      "title": "StorageThresholds",
+      "type": "object"
+    },
+    "StorageUsage": {
+      "description": "Disk usage of the recordings' filesystem (``StorageUsage``).",
+      "properties": {
+        "total_bytes": {
+          "title": "Total Bytes",
+          "type": "integer"
+        },
+        "used_bytes": {
+          "title": "Used Bytes",
+          "type": "integer"
+        },
+        "free_bytes": {
+          "title": "Free Bytes",
+          "type": "integer"
+        },
+        "used_percent": {
+          "title": "Used Percent",
+          "type": "number"
+        },
+        "retention_level": {
+          "enum": [
+            "normal",
+            "warning",
+            "critical",
+            "emergency"
+          ],
+          "title": "Retention Level",
+          "type": "string"
+        }
+      },
+      "required": [
+        "total_bytes",
+        "used_bytes",
+        "free_bytes",
+        "used_percent",
+        "retention_level"
+      ],
+      "title": "StorageUsage",
+      "type": "object"
+    },
+    "SyncSummary": {
+      "description": "The upload in brief (``StationStatus.sync``).",
+      "properties": {
+        "state": {
+          "enum": [
+            "disabled",
+            "unconfigured",
+            "idle",
+            "uploading",
+            "waiting_for_window",
+            "failing"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "pending_count": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Pending Count"
+        }
+      },
+      "required": [
+        "state",
+        "pending_count"
+      ],
+      "title": "SyncSummary",
+      "type": "object"
+    },
+    "TimelineBucket": {
+      "description": "Detections and species in one time bucket (``DetectionTimeline.items[]``).",
+      "properties": {
+        "start": {
+          "format": "date-time",
+          "title": "Start",
+          "type": "string"
+        },
+        "detection_count": {
+          "title": "Detection Count",
+          "type": "integer"
+        },
+        "species_count": {
+          "title": "Species Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "detection_count",
+        "species_count"
+      ],
+      "title": "TimelineBucket",
+      "type": "object"
+    }
+  },
+  "description": "The station's own documents at one moment (``StationReport``).\n\nA part the station could not produce is ``None``.  ``station`` is always\nthere: the reporter remembers the last one it read.",
+  "properties": {
+    "protocol_version": {
+      "default": 1,
+      "description": "Fleet report protocol major version. Optional for stations predating this field (treated as 1). The fleet server accepts the current and the previous protocol version.",
+      "minimum": 1,
+      "title": "Protocol Version",
+      "type": "integer"
+    },
+    "id": {
+      "description": "UUIDv7 chosen by the station; makes delivery idempotent",
+      "format": "uuid",
+      "title": "Id",
+      "type": "string"
+    },
+    "sent_at": {
+      "format": "date-time",
+      "title": "Sent At",
+      "type": "string"
+    },
+    "station": {
+      "$ref": "#/$defs/Station"
+    },
+    "status": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/StationStatus"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "microphones": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/Microphone"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Microphones"
+    },
+    "storage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Storage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "detection_timeline": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DetectionTimeline"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "alerts": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/Alert"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Alerts"
+    },
+    "dropped_count": {
+      "minimum": 0,
+      "title": "Dropped Count",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "id",
+    "sent_at",
+    "station",
+    "status",
+    "microphones",
+    "storage",
+    "detection_timeline",
+    "dropped_count"
+  ],
+  "title": "StationReport",
+  "type": "object"
+}

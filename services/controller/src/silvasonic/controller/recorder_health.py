@@ -28,9 +28,11 @@ from silvasonic.core.schemas.status import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
     HEARTBEAT_TTL_MIN_S,
     HEARTBEAT_TTL_MULTIPLIER,
+    SERVICE_STATUS_SUPPORTED_MAJOR,
     HeartbeatPayload,
     RecorderStatus,
     RecorderStatusReason,
+    unsupported_status_contract_version,
 )
 
 log = structlog.get_logger()
@@ -196,6 +198,19 @@ class RecorderHealthMonitor:
         age_s: float,
     ) -> RecorderHealthObservation:
         """Validate one status document and classify its Recorder state."""
+        unsupported = unsupported_status_contract_version(document)
+        if unsupported is not None:
+            return RecorderHealthObservation(
+                instance_id=instance_id,
+                status="malformed",
+                healthy=False,
+                detail=(
+                    f"unsupported contract_version {unsupported} "
+                    f"(supported: <= {SERVICE_STATUS_SUPPORTED_MAJOR})"
+                ),
+                age_s=age_s,
+            )
+
         try:
             beat = HeartbeatPayload.model_validate_json(document)
         except (ValidationError, UnicodeDecodeError) as exc:
@@ -204,6 +219,18 @@ class RecorderHealthMonitor:
                 status="malformed",
                 healthy=False,
                 detail=str(exc)[:200],
+                age_s=age_s,
+            )
+
+        if beat.contract_version > SERVICE_STATUS_SUPPORTED_MAJOR:
+            return RecorderHealthObservation(
+                instance_id=instance_id,
+                status="malformed",
+                healthy=False,
+                detail=(
+                    f"unsupported contract_version {beat.contract_version} "
+                    f"(supported: <= {SERVICE_STATUS_SUPPORTED_MAJOR})"
+                ),
                 age_s=age_s,
             )
 

@@ -7,17 +7,20 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NoReturn
 
 import structlog
 from fastapi import APIRouter, Request, Response
 from pydantic import ValidationError
 from silvasonic.apikit.problems import ApiError, field_errors
+from silvasonic.core.schemas.api import ProblemFieldError
 from silvasonic.core.schemas.fleet import (
+    FLEET_PROTOCOL_VERSION,
     MAX_REPORT_BYTES,
     MAX_REPORT_DEPTH,
     REPORT_YEARS,
     StationReport,
+    supported_fleet_protocol_versions,
 )
 from silvasonic.fleet import models
 from silvasonic.fleet.alert_bounds import filter_report_alerts
@@ -210,12 +213,59 @@ async def _read_capped(request: Request, limit: int) -> bytes:
     return bytes(body)
 
 
-def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
+def _reject_unsupported_protocol_version(version: int, supported: frozenset[int]) -> NoReturn:
+    """Log and reject a report whose protocol major version is outside ``supported``."""
+    supported_sorted = sorted(supported)
+    supported_text = ", ".join(str(v) for v in supported_sorted)
+    logger.warning(
+        "fleet.report_unsupported_protocol_version",
+        protocol_version=version,
+        supported=supported_sorted,
+    )
+    raise ApiError(
+        422,
+        "validation_failed",
+        f"Report protocol_version {version} is not supported; "
+        f"this server accepts: {supported_text}.",
+        errors=[
+            ProblemFieldError(
+                pointer="/protocol_version",
+                code="not_supported",
+                detail=(
+                    f"protocol_version {version} is not supported (supported: {supported_text})."
+                ),
+            )
+        ],
+    )
+
+
+def _extract_raw_protocol_version(raw: Any) -> int | None:
+    """Return an integer protocol version from raw JSON (an int or an integer float).
+
+    Strings are left to the model: it reads ``"2"`` as 2, and the check after
+    validation refuses that version.
+    """
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+        return int(raw)
+    return None
+
+
+def parse_report(
+    body: bytes,
+    *,
+    current_protocol_version: int = FLEET_PROTOCOL_VERSION,
+) -> tuple[StationReport, dict[str, Any]]:
     """Validate a body as a report; return it with the document as received.
 
     The depth is checked on the bytes first, so the parser never descends
     into a body nested too deeply; its ``RecursionError`` stays caught as a
-    second net.
+    second net.  The protocol major version is checked before Pydantic model
+    validation so reports from unsupported protocol versions (outside ``N`` and
+    ``N - 1``) are refused with an explicit ``422`` naming ``/protocol_version``.
 
     Raises:
         ApiError: 422 ``validation_failed``, with one entry per invalid field.
@@ -236,6 +286,12 @@ def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
         raise ApiError(422, "validation_failed", "The body is not JSON.") from exc
     if not isinstance(document, dict):
         raise ApiError(422, "validation_failed", "The body is not a JSON object.")
+
+    supported = supported_fleet_protocol_versions(current_protocol_version)
+    raw_version = _extract_raw_protocol_version(document.get("protocol_version", 1))
+    if raw_version is not None and raw_version >= 1 and raw_version not in supported:
+        _reject_unsupported_protocol_version(raw_version, supported)
+
     try:
         report = StationReport.model_validate(document)
     except RecursionError as exc:
@@ -245,6 +301,8 @@ def parse_report(body: bytes) -> tuple[StationReport, dict[str, Any]]:
         raise ApiError(
             422, "validation_failed", "The report is invalid.", errors=field_errors(errors)
         ) from exc
+    if report.protocol_version not in supported:
+        _reject_unsupported_protocol_version(report.protocol_version, supported)
     if (reason := unstorable(report.model_dump())) is not None:
         raise ApiError(422, "validation_failed", reason)
     return report, document

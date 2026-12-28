@@ -1,12 +1,14 @@
 <script lang="ts">
-// One station in the Console's list (console draft §4), in the order of
-// weight: its state as the server judges it and the last contact, out of
-// contact prominently; then whether each microphone records, from the last
-// report; then its open alerts. Quieter facts follow. Times of day are told
-// in the station's zone and name it, durations against `now`. Of a station
-// out of contact, nothing is coloured as the present: its microphones show
-// what it last reported, with hollow dots. So does every station while the
-// list could not be read again (`past`): its state is the server's last word.
+// One station in the Console's list (console draft §4, ADR-0057 §2.7):
+// - Field (`reporting`, omitted, or unknown future lifecycle): state as the
+//   server judges it, last contact, silence banner, microphones, and quiet facts.
+// - Bench (`prepared`): registered age, not-reported notice before the first
+//   report, or last contact, microphone count, clock, version and slot after;
+//   never carries the alarm colour for silence.
+// - On the way (`delivered`): name, group, last seen on the bench, and a note
+//   that alarms begin with the first report from the field.
+// - Retired (`retired`): name, group, last contact; quiet, no colours of a
+//   present state, and never `ok`.
 import type { FleetSchemas } from "#lib/api/fleet.ts";
 import Facts from "#lib/components/Facts.svelte";
 import { cleanupForecast } from "#lib/components/forecast.ts";
@@ -18,10 +20,24 @@ import {
   recordingStateLabel,
   recordingTone,
   reportedLabel,
+  stationLifecycleLabel,
   stationStateLabel,
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
-import { detectionsToday, formatClockSummary, stateTone, zoneOf } from "./stations.ts";
+import { groupOf } from "./filters.ts";
+import {
+  detectionsToday,
+  formatBenchFacts,
+  formatClockSummary,
+  formatSlotSummary,
+  isBenchIdle,
+  isUnknownLifecycle,
+  softwareVersionOf,
+  stationCardDataState,
+  stationCardTone,
+  stationNamesOf,
+  zoneOf,
+} from "./stations.ts";
 
 let {
   station,
@@ -34,8 +50,17 @@ let {
   past?: boolean;
 } = $props();
 
+let lifecycle = $derived(station.lifecycle);
+let isBench = $derived(lifecycle === "prepared");
+let benchIdle = $derived(isBenchIdle(station, now));
+let isDelivered = $derived(lifecycle === "delivered");
+let isRetired = $derived(lifecycle === "retired");
+let unknownLifecycle = $derived(isUnknownLifecycle(lifecycle));
+
+let names = $derived(stationNamesOf(station));
+let group = $derived(groupOf(station));
 let report = $derived(station.report);
-let silent = $derived(station.state === "silent");
+let silent = $derived(!isBench && !isDelivered && !isRetired && station.state === "silent");
 let recording = $derived(report?.status?.recording ?? null);
 let forecast = $derived.by(() => {
   const storage = report?.storage;
@@ -48,8 +73,14 @@ let forecast = $derived.by(() => {
 let pending = $derived(report?.status?.sync?.pending_count ?? null);
 let zone = $derived(zoneOf(station));
 let clockText = $derived(formatClockSummary(station, i18n.locale));
+let benchFacts = $derived(formatBenchFacts(station, now, i18n.locale, past));
+let slotText = $derived(formatSlotSummary(station));
+let softwareVersion = $derived(softwareVersionOf(station));
 let today = $derived(detectionsToday(station, now));
 let stateId = $derived(`station-state-${station.id}`);
+
+let dotTone = $derived(stationCardTone(station, now, past));
+let cardDataState = $derived(stationCardDataState(station));
 
 /** What the last report said, as such while the station is out of contact or the list is old. */
 function reported(text: string): string {
@@ -65,29 +96,75 @@ function silentSince(since: string): string {
 <article
   class="@container flex flex-col gap-3 rounded-xl bg-card p-4 text-card-foreground ring-1 ring-foreground/10"
   data-testid="fleet-station"
-  data-state={station.state}
+  data-state={cardDataState}
+  data-lifecycle={lifecycle ?? "reporting"}
 >
   <header class="relative flex items-start gap-3">
-    <StateDot tone={past ? "unknown" : stateTone(station.state)} class="mt-2" />
+    <StateDot tone={dotTone} class="mt-2" />
     <div class="min-w-0 flex-1">
-      <h2 class="min-w-0 text-base font-semibold">
-        <a
-          href="/stations/{station.id}"
-          aria-describedby={stateId}
-          class="block max-w-full rounded-sm hover:underline focus-visible:underline pointer-coarse:after:absolute pointer-coarse:after:inset-0 pointer-coarse:after:content-['']"
-        >
-          <span class="block truncate">{station.name}</span>
-        </a>
-      </h2>
+      <div class="flex flex-wrap items-center gap-2">
+        <h2 class="min-w-0 text-base font-semibold">
+          <a
+            href="/stations/{station.id}"
+            aria-describedby={stateId}
+            class="block max-w-full rounded-sm hover:underline focus-visible:underline pointer-coarse:after:absolute pointer-coarse:after:inset-0 pointer-coarse:after:content-['']"
+          >
+            <span class="block truncate">{names.primary}</span>
+          </a>
+        </h2>
+        {#if unknownLifecycle && lifecycle}
+          <span
+            class="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground"
+            data-testid="fleet-station-lifecycle"
+          >
+            {stationLifecycleLabel(lifecycle)}
+          </span>
+        {/if}
+      </div>
+      {#if names.secondary}
+        <p class="truncate text-xs text-muted-foreground" data-testid="fleet-station-secondary-name">
+          {names.secondaryKind === "reported"
+            ? m.fc_name_reported_as({ name: names.secondary })
+            : m.fc_name_registered_as({ name: names.secondary })}
+        </p>
+      {/if}
       <p id={stateId} class="text-sm text-muted-foreground">
-        {reportedLabel(stationStateLabel(station.state), past)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}: {formatRelative(
-            new Date(station.last_report_at),
-            now,
-            i18n.locale,
-          )}{/if}
+        {#if isRetired}
+          {stationLifecycleLabel("retired")} · {station.last_report_at
+            ? `${m.fleet_last_contact()}: ${formatRelative(new Date(station.last_report_at), now, i18n.locale)}`
+            : m.fc_stations_retired_never_reported()}
+        {:else if isDelivered}
+          {stationLifecycleLabel("delivered")} · {station.last_report_at
+            ? m.fc_delivered_last_bench({
+                time: formatRelative(new Date(station.last_report_at), now, i18n.locale),
+              })
+            : m.fc_delivered_never_reported()}
+        {:else if isBench}
+          {#if report === null}
+            {m.fc_bench_not_reported()}{#if station.prepared_at}{" · "}{m.fc_bench_registered_ago({
+                age: formatRelative(new Date(station.prepared_at), now, i18n.locale),
+              })}{/if}
+          {:else}
+            {station.state === "silent"
+              ? stationLifecycleLabel("prepared")
+              : reportedLabel(stationStateLabel(station.state), past || benchIdle)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}: {formatRelative(
+                new Date(station.last_report_at),
+                now,
+                i18n.locale,
+              )}{/if}{#if station.prepared_at}{" · "}{m.fc_bench_registered_ago({
+                age: formatRelative(new Date(station.prepared_at), now, i18n.locale),
+              })}{/if}
+          {/if}
+        {:else}
+          {reportedLabel(stationStateLabel(station.state), past)}{#if station.last_report_at}{" · "}{m.fleet_last_contact()}: {formatRelative(
+              new Date(station.last_report_at),
+              now,
+              i18n.locale,
+            )}{/if}
+        {/if}
       </p>
     </div>
-    {#if station.alerts.critical_count > 0 || station.alerts.warning_count > 0}
+    {#if !isRetired && !isDelivered && (station.alerts.critical_count > 0 || station.alerts.warning_count > 0)}
       <div class="flex shrink-0 flex-col items-end gap-1 text-xs" data-testid="fleet-station-alerts">
         {#if station.alerts.critical_count > 0}
           <span class="num rounded-full bg-danger-soft px-2 py-0.5 text-danger-text">
@@ -103,83 +180,111 @@ function silentSince(since: string): string {
     {/if}
   </header>
 
-  {#if silent && station.silent_since}
-    <p
-      class="rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger-text"
-      data-testid="fleet-station-silent"
-    >
-      {silentSince(station.silent_since)}
-    </p>
-  {/if}
-
-  <section>
-    <p class="flex items-baseline gap-2 text-sm">
-      <span class="font-medium">{m.status_microphones()}</span>
-      {#if recording}
-        <span class="num ml-auto text-muted-foreground" data-testid="fleet-station-recording">
-          {reported(
-            m.status_recording_count({
-              recording: recording.recording_count,
-              expected: recording.expected_count,
-            }),
-          )}
-        </span>
-      {/if}
-    </p>
-    {#if report?.microphones && report.microphones.length > 0}
-      <ul class="mt-1 divide-y text-sm" data-testid="fleet-station-microphones">
-        {#each report.microphones as microphone (microphone.id)}
-          {@const activity = microphone.recording}
-          <li class="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1.5">
-            <span
-              class="flex min-w-[calc(60%+1.25rem)] flex-1 items-center gap-2 pointer-fine:@[32rem]:min-w-0"
-            >
-              <StateDot
-                tone={silent || past || activity.state === "unknown"
-                  ? "unknown"
-                  : recordingTone(activity)}
-              />
-              <span class="min-w-0 truncate">{microphone.name}</span>
-            </span>
-            <span class="ml-auto max-w-full text-muted-foreground pointer-fine:@[32rem]:shrink-0">
-              {reported(recordingStateLabel(activity.state))}{#if activity.last_segment_at}{" · "}{formatRelative(
-                  new Date(activity.last_segment_at),
-                  now,
-                  i18n.locale,
-                )}{/if}
-            </span>
-          </li>
-        {/each}
-      </ul>
-    {:else if !report || report.microphones === null}
-      <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_unreported()}</p>
-    {:else}
-      <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_none()}</p>
+  {#if isRetired}
+    {#if group}
+      <Facts rows={[{ term: m.fc_station_group(), value: group }]} />
     {/if}
-  </section>
+  {:else if isDelivered}
+    <p class="text-sm text-muted-foreground" data-testid="fleet-delivered-alarms-note">
+      {m.fc_delivered_alarms_note()}
+    </p>
+    {#if group}
+      <Facts rows={[{ term: m.fc_station_group(), value: group }]} />
+    {/if}
+  {:else if isBench}
+    {#if report !== null}
+      <Facts
+        rows={[
+          { term: m.fc_station_group(), value: group },
+          { term: m.status_microphones(), value: benchFacts.recording },
+          { term: m.fleet_clock(), value: benchFacts.clock },
+          { term: m.identity_software(), value: softwareVersion },
+          { term: m.fc_slot(), value: slotText },
+        ]}
+      />
+    {:else if group}
+      <Facts rows={[{ term: m.fc_station_group(), value: group }]} />
+    {/if}
+  {:else}
+    {#if silent && station.silent_since}
+      <p
+        class="rounded-lg bg-danger-soft px-3 py-2 text-sm font-medium text-danger-text"
+        data-testid="fleet-station-silent"
+      >
+        {silentSince(station.silent_since)}
+      </p>
+    {/if}
 
-  <Facts
-    rows={[
-      {
-        term: m.storage_usage(),
-        value: report?.storage ? formatPercent(report.storage.used_percent, i18n.locale) : null,
-      },
-      { term: m.storage_forecast(), value: forecast },
-      {
-        term: m.status_upload(),
-        value: pending === null ? null : m.status_upload_pending({ count: pending }),
-      },
-      { term: m.fleet_clock(), value: clockText },
-      {
-        term: m.fleet_detections_today(),
-        value: today
-          ? m.fleet_detections_today_count({
-              detections: formatNumber(today.detections, i18n.locale),
-              species: formatNumber(today.species, i18n.locale),
-            })
-          : null,
-      },
-      { term: m.identity_software(), value: report?.station.software.version ?? null },
-    ]}
-  />
+    <section>
+      <p class="flex items-baseline gap-2 text-sm">
+        <span class="font-medium">{m.status_microphones()}</span>
+        {#if recording}
+          <span class="num ml-auto text-muted-foreground" data-testid="fleet-station-recording">
+            {reported(
+              m.status_recording_count({
+                recording: recording.recording_count,
+                expected: recording.expected_count,
+              }),
+            )}
+          </span>
+        {/if}
+      </p>
+      {#if report?.microphones && report.microphones.length > 0}
+        <ul class="mt-1 divide-y text-sm" data-testid="fleet-station-microphones">
+          {#each report.microphones as microphone (microphone.id)}
+            {@const activity = microphone.recording}
+            <li class="flex flex-wrap items-center gap-x-2 gap-y-0.5 py-1.5">
+              <span
+                class="flex min-w-[calc(60%+1.25rem)] flex-1 items-center gap-2 pointer-fine:@[32rem]:min-w-0"
+              >
+                <StateDot
+                  tone={silent || past || activity.state === "unknown"
+                    ? "unknown"
+                    : recordingTone(activity)}
+                />
+                <span class="min-w-0 truncate">{microphone.name}</span>
+              </span>
+              <span class="ml-auto max-w-full text-muted-foreground pointer-fine:@[32rem]:shrink-0">
+                {reported(recordingStateLabel(activity.state))}{#if activity.last_segment_at}{" · "}{formatRelative(
+                    new Date(activity.last_segment_at),
+                    now,
+                    i18n.locale,
+                  )}{/if}
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {:else if !report || report.microphones === null}
+        <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_unreported()}</p>
+      {:else}
+        <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_none()}</p>
+      {/if}
+    </section>
+
+    <Facts
+      rows={[
+        { term: m.fc_station_group(), value: group },
+        {
+          term: m.storage_usage(),
+          value: report?.storage ? formatPercent(report.storage.used_percent, i18n.locale) : null,
+        },
+        { term: m.storage_forecast(), value: forecast },
+        {
+          term: m.status_upload(),
+          value: pending === null ? null : m.status_upload_pending({ count: pending }),
+        },
+        { term: m.fleet_clock(), value: clockText },
+        {
+          term: m.fleet_detections_today(),
+          value: today
+            ? m.fleet_detections_today_count({
+                detections: formatNumber(today.detections, i18n.locale),
+                species: formatNumber(today.species, i18n.locale),
+              })
+            : null,
+        },
+        { term: m.identity_software(), value: softwareVersion },
+      ]}
+    />
+  {/if}
 </article>

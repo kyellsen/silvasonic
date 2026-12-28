@@ -32,6 +32,8 @@ from silvasonic.core.schemas.status import (
     HEARTBEAT_TTL_MIN_S,
     HEARTBEAT_TTL_MULTIPLIER,
     HeartbeatPayload,
+    ServiceHealth,
+    ServiceMeta,
 )
 
 logger = structlog.get_logger()
@@ -156,9 +158,9 @@ class HeartbeatPublisher:
             service=self._service_name,
             instance_id=self._instance_id,
             timestamp=round(time.time(), 3),
-            health=health,
+            health=ServiceHealth.model_validate(health),
             activity=self._activity,
-            meta=meta,
+            meta=ServiceMeta.model_validate(meta),
             interval_s=self._interval,
             version=version,
         )

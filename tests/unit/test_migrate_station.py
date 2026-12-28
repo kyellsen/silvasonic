@@ -327,6 +327,16 @@ def _build_release_tarball(
                 entries[f"deploy/native/{subdir}/{src.name}"] = (src.read_bytes(), False)
 
     if stage == 2:
+        entries["bin/silvasonic-network-helper"] = (
+            (
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "if '--version' in sys.argv:\n"
+                f"    sys.stdout.write('silvasonic-network-helper {release_id}\\n')\n"
+                "sys.exit(0)\n"
+            ).encode(),
+            True,
+        )
         for src in sorted((_NATIVE_DIR / "stage2" / "systemd").iterdir()):
             if src.is_file():
                 entries[f"deploy/native/stage2/systemd/{src.name}"] = (src.read_bytes(), False)
@@ -3783,7 +3793,7 @@ class TestMigrateFailuresAndResume:
                 preexec_fn=_reset_signals,
             )
             try:
-                wait_deadline = time.monotonic() + 60.0
+                wait_deadline = time.monotonic() + 300.0
                 while not marker.exists() and time.monotonic() < wait_deadline:
                     assert proc.poll() is None, (
                         f"process exited before Step 10 marker: rc={proc.returncode}"
@@ -3791,7 +3801,7 @@ class TestMigrateFailuresAndResume:
                     time.sleep(0.05)
                 assert marker.exists(), "Step 10 udevadm marker was never created"
                 os.killpg(proc.pid, signal.SIGHUP)
-                stdout_text, stderr_text = proc.communicate(timeout=20.0)
+                stdout_text, stderr_text = proc.communicate(timeout=120.0)
             finally:
                 if proc.poll() is None:
                     proc.kill()

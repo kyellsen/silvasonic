@@ -8,11 +8,12 @@ and are never logged or returned.
 from __future__ import annotations
 
 import asyncio
+import copy
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from ipaddress import IPv4Address
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import SecretStr
 from silvasonic.core.schemas import network
@@ -95,6 +96,7 @@ class RadioState:
     uplink: network.NetworkUplink | None
     wifi: network.WifiRadio
     ethernet_up: bool
+    wifi_connected_or_connecting: bool = False
 
 
 class NetworkManagerBackend(Protocol):
@@ -141,6 +143,17 @@ class NetworkManagerBackend(Protocol):
         """Store a new Wi-Fi client profile without activating it."""
         ...
 
+    async def clone_wifi_profile(
+        self,
+        source_network_id: str,
+        *,
+        password: SecretStr | None,
+        hidden: bool | None,
+        priority: int | None,
+    ) -> network.KnownWifiNetwork:
+        """Create a replacement Wi-Fi profile copied from ``source_network_id``."""
+        ...
+
     async def update_wifi_profile(
         self,
         network_id: str,
@@ -174,6 +187,26 @@ class NetworkManagerBackend(Protocol):
         """Roll back a checkpoint explicitly on trial failure."""
         ...
 
+    async def list_active_checkpoints(self) -> list[str]:
+        """Return D-Bus object paths of active checkpoints covering the Wi-Fi device."""
+        ...
+
+    async def is_wifi_profile_connected(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is activated on Wi-Fi with IPv4 and a default route."""
+        ...
+
+    async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is currently activating or activated on Wi-Fi."""
+        ...
+
+    async def active_wifi_profile(self) -> str | None:
+        """Return the id of the Wi-Fi client profile that is activated, if any."""
+        ...
+
+    async def last_used_wifi_profile(self, *, exclude: str) -> str | None:
+        """Return the id of the Wi-Fi client profile connected last, other than ``exclude``."""
+        ...
+
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Activate a Wi-Fi client profile on the Wi-Fi device."""
         ...
@@ -202,6 +235,8 @@ class _StoredProfile:
     password: SecretStr | None = None
     hidden: bool = False
     priority: int = 0
+    autoconnect: bool = True
+    extra_settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_used: int = 0
 
     @property
@@ -229,6 +264,7 @@ class _CheckpointSnapshot:
     rollback_timeout_s: int
     delete_new_connections: bool
     previous_active_wifi_id: str | None
+    previous_wifi_activating: bool
     previous_wifi_enabled: bool
     existing_profile_ids: frozenset[str]
 
@@ -247,13 +283,14 @@ class InMemoryNetworkManagerBackend:
     access_point_open: bool = False
     ethernet_up: bool = False
     ethernet_ipv4: IPv4Address = field(default_factory=lambda: IPv4Address("192.0.2.40"))
-    ethernet_connected_at: datetime | None = field(
-        default_factory=lambda: datetime(2026, 12, 6, 7, 30, tzinfo=UTC)
-    )
+    ethernet_connected_at: datetime | None = None
     ethernet_metered: bool = False
 
     active_wifi_id: str | None = None
-    wifi_ipv4: IPv4Address = field(default_factory=lambda: IPv4Address("192.0.2.55"))
+    wifi_activating: bool = False
+    wifi_ipv4: IPv4Address | None = field(default_factory=lambda: IPv4Address("192.0.2.55"))
+    wifi_has_default_route: bool = True
+    wifi_gateway: IPv4Address | None = field(default_factory=lambda: IPv4Address("192.0.2.1"))
     wifi_connected_at: datetime | None = None
     wifi_signal_percent: int | None = 72
     wifi_band: str | None = "5ghz"
@@ -283,7 +320,10 @@ class InMemoryNetworkManagerBackend:
         password: str | None = None,
         hidden: bool = False,
         priority: int = 0,
+        autoconnect: bool = True,
+        extra_settings: dict[str, dict[str, Any]] | None = None,
         active: bool = False,
+        activating: bool = False,
     ) -> str:
         """Seed a Wi-Fi client profile directly (test helper)."""
         pid = profile_id or str(uuid.uuid4())
@@ -296,11 +336,18 @@ class InMemoryNetworkManagerBackend:
             password=SecretStr(password) if password is not None else None,
             hidden=hidden,
             priority=priority,
+            autoconnect=autoconnect,
+            extra_settings=copy.deepcopy(extra_settings) if extra_settings else {},
             last_used=self._usage_seq,
         )
         if active:
             self.active_wifi_id = pid
-            self.wifi_connected_at = datetime(2026, 12, 6, 8, 0, tzinfo=UTC)
+            self.wifi_activating = False
+            self.wifi_connected_at = None
+        elif activating:
+            self.active_wifi_id = pid
+            self.wifi_activating = True
+            self.wifi_connected_at = None
         return pid
 
     def seed_non_wifi_profile(
@@ -334,17 +381,20 @@ class InMemoryNetworkManagerBackend:
         """Return current uplink, Wi-Fi radio state, and Ethernet status."""
         self._require_available()
         wifi_link: network.WifiLink | None = None
+        wifi_connected_or_connecting = False
         if self.wifi_enabled and self.active_wifi_id is not None:
             active_profile = self.profiles.get(self.active_wifi_id)
             if active_profile is not None and active_profile.is_wifi_client:
-                wifi_link = network.WifiLink(
-                    network_id=active_profile.id,
-                    ssid=active_profile.ssid,
-                    connected_at=self.wifi_connected_at,
-                    signal_percent=self.wifi_signal_percent,
-                    band=self.wifi_band,
-                    link_rate_bits_per_s=self.wifi_link_rate_bits_per_s,
-                )
+                wifi_connected_or_connecting = True
+                if not self.wifi_activating:
+                    wifi_link = network.WifiLink(
+                        network_id=active_profile.id,
+                        ssid=active_profile.ssid,
+                        connected_at=self.wifi_connected_at,
+                        signal_percent=self.wifi_signal_percent,
+                        band=self.wifi_band,
+                        link_rate_bits_per_s=self.wifi_link_rate_bits_per_s,
+                    )
 
         uplink: network.NetworkUplink | None = None
         if self.ethernet_up:
@@ -354,7 +404,7 @@ class InMemoryNetworkManagerBackend:
                 ipv4_address=self.ethernet_ipv4,
                 metered=self.ethernet_metered,
             )
-        elif wifi_link is not None:
+        elif wifi_link is not None and self.wifi_has_default_route:
             uplink = network.NetworkUplink(
                 type="wifi",
                 connected_at=self.wifi_connected_at,
@@ -368,7 +418,12 @@ class InMemoryNetworkManagerBackend:
             access_point_open=self.access_point_open,
             link=wifi_link,
         )
-        return RadioState(uplink=uplink, wifi=radio, ethernet_up=self.ethernet_up)
+        return RadioState(
+            uplink=uplink,
+            wifi=radio,
+            ethernet_up=self.ethernet_up,
+            wifi_connected_or_connecting=wifi_connected_or_connecting,
+        )
 
     async def set_wifi_enabled(self, enabled: bool) -> None:
         """Enable or disable the Wi-Fi radio."""
@@ -376,6 +431,7 @@ class InMemoryNetworkManagerBackend:
         self.wifi_enabled = enabled
         if not enabled:
             self.active_wifi_id = None
+            self.wifi_activating = False
             self.wifi_connected_at = None
 
     async def set_wifi_country(self, country: str) -> None:
@@ -406,13 +462,18 @@ class InMemoryNetworkManagerBackend:
         self._require_available()
         clients = [p for p in self.profiles.values() if p.is_wifi_client]
         clients.sort(key=lambda p: (p.priority, p.last_used), reverse=True)
-        return [p.to_known(active=(p.id == self.active_wifi_id)) for p in clients]
+        return [
+            p.to_known(active=(p.id == self.active_wifi_id and not self.wifi_activating))
+            for p in clients
+        ]
 
     async def get_wifi_profile(self, network_id: str) -> network.KnownWifiNetwork:
         """Return one Wi-Fi client profile or raise ProfileNotFoundError."""
         self._require_available()
         profile = self._require_wifi_client(network_id)
-        return profile.to_known(active=(profile.id == self.active_wifi_id))
+        return profile.to_known(
+            active=(profile.id == self.active_wifi_id and not self.wifi_activating)
+        )
 
     async def add_wifi_profile(
         self,
@@ -439,6 +500,38 @@ class InMemoryNetworkManagerBackend:
         self.profiles[pid] = profile
         return profile.to_known(active=False)
 
+    async def clone_wifi_profile(
+        self,
+        source_network_id: str,
+        *,
+        password: SecretStr | None,
+        hidden: bool | None,
+        priority: int | None,
+    ) -> network.KnownWifiNetwork:
+        """Copy an existing Wi-Fi client profile with a new UUID and updated security."""
+        self._require_available()
+        source = self._require_wifi_client(source_network_id)
+        pid = str(uuid.uuid4())
+        self._usage_seq += 1
+        copied_extra = copy.deepcopy(source.extra_settings)
+        copied_extra.get("connection", {}).pop("timestamp", None)
+        copied_extra.get("802-11-wireless", {}).pop("seen-bssids", None)
+        copied_extra.pop("802-1x", None)
+        profile = _StoredProfile(
+            id=pid,
+            connection_type=source.connection_type,
+            mode=source.mode,
+            ssid=source.ssid,
+            password=password,
+            hidden=hidden if hidden is not None else source.hidden,
+            priority=priority if priority is not None else source.priority,
+            autoconnect=source.autoconnect,
+            extra_settings=copied_extra,
+            last_used=self._usage_seq,
+        )
+        self.profiles[pid] = profile
+        return profile.to_known(active=False)
+
     async def update_wifi_profile(
         self,
         network_id: str,
@@ -457,7 +550,9 @@ class InMemoryNetworkManagerBackend:
             profile.hidden = hidden
         if priority is not None:
             profile.priority = priority
-        return profile.to_known(active=(profile.id == self.active_wifi_id))
+        return profile.to_known(
+            active=(profile.id == self.active_wifi_id and not self.wifi_activating)
+        )
 
     async def remove_wifi_profile(self, network_id: str) -> None:
         """Remove a Wi-Fi client profile."""
@@ -466,6 +561,7 @@ class InMemoryNetworkManagerBackend:
         del self.profiles[network_id]
         if self.active_wifi_id == network_id:
             self.active_wifi_id = None
+            self.wifi_activating = False
             self.wifi_connected_at = None
 
     async def create_wifi_checkpoint(
@@ -482,6 +578,7 @@ class InMemoryNetworkManagerBackend:
             rollback_timeout_s=rollback_timeout_s,
             delete_new_connections=delete_new_connections,
             previous_active_wifi_id=self.active_wifi_id,
+            previous_wifi_activating=self.wifi_activating,
             previous_wifi_enabled=self.wifi_enabled,
             existing_profile_ids=frozenset(self.profiles.keys()),
         )
@@ -509,10 +606,52 @@ class InMemoryNetworkManagerBackend:
             return
         self.wifi_enabled = snapshot.previous_wifi_enabled
         self.active_wifi_id = snapshot.previous_active_wifi_id
+        self.wifi_activating = snapshot.previous_wifi_activating
         if snapshot.delete_new_connections:
             for pid in list(self.profiles.keys()):
                 if pid not in snapshot.existing_profile_ids:
                     del self.profiles[pid]
+
+    async def list_active_checkpoints(self) -> list[str]:
+        """Return currently active Wi-Fi checkpoint IDs."""
+        self._require_available()
+        return list(self._active_checkpoints.keys())
+
+    def _wifi_has_route(self) -> bool:
+        return (not self.ethernet_up and self.wifi_has_default_route) or (
+            self.wifi_gateway is not None
+        )
+
+    async def is_wifi_profile_connected(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is activated on Wi-Fi with IPv4 and default route."""
+        self._require_available()
+        return (
+            self.wifi_enabled
+            and self.active_wifi_id == network_id
+            and not self.wifi_activating
+            and self.wifi_ipv4 is not None
+            and self._wifi_has_route()
+        )
+
+    async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
+        """Return True iff ``network_id`` is activating or activated on Wi-Fi."""
+        self._require_available()
+        return self.wifi_enabled and self.active_wifi_id == network_id
+
+    async def active_wifi_profile(self) -> str | None:
+        """Return the activated Wi-Fi client profile, if any."""
+        self._require_available()
+        return self.active_wifi_id if self.wifi_enabled and not self.wifi_activating else None
+
+    async def last_used_wifi_profile(self, *, exclude: str) -> str | None:
+        """Return the Wi-Fi client profile connected last, other than ``exclude``."""
+        self._require_available()
+        used = [
+            p
+            for p in self.profiles.values()
+            if p.is_wifi_client and p.last_used and p.id != exclude
+        ]
+        return max(used, key=lambda p: p.last_used).id if used else None
 
     async def activate_wifi_profile(self, network_id: str) -> None:
         """Begin activating ``network_id``."""
@@ -533,8 +672,11 @@ class InMemoryNetworkManagerBackend:
         outcome = self.next_trial_result
         if outcome.connected:
             profile = self._require_wifi_client(network_id)
+            if self.wifi_ipv4 is None or not self._wifi_has_route():
+                return TrialResult(connected=False, reason="timeout")
             self._usage_seq += 1
             profile.last_used = self._usage_seq
             self.active_wifi_id = network_id
-            self.wifi_connected_at = datetime.now(UTC)
+            self.wifi_activating = False
+            self.wifi_connected_at = None
         return outcome

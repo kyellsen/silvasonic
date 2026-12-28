@@ -1,0 +1,42 @@
+{
+  "contract_version": 1,
+  "service": "recorder",
+  "instance_id": "0869-0389-00000000CAFE",
+  "timestamp": 1798785000.0,
+  "health": {
+    "status": "ok",
+    "live": true,
+    "components": {
+      "recorder": {
+        "healthy": true,
+        "details": "recording with new future state",
+        "required": true,
+        "state": "degraded"
+      },
+      "weather": {
+        "healthy": true,
+        "details": "warming up sensor",
+        "required": false,
+        "state": "warming_up"
+      }
+    }
+  },
+  "activity": "recording",
+  "meta": {
+    "resources": {
+      "cpu_percent": 1.2,
+      "memory_mb": 12.5
+    }
+  },
+  "interval_s": 10.0,
+  "version": "0.13.0+01234567",
+  "recorder": {
+    "state": "recording",
+    "start_count": 1,
+    "frames_dropped": 0,
+    "segments_promoted": 42,
+    "config_revision": 2,
+    "profile_slug": "ultramic-384k-evo",
+    "clock_synchronized": true
+  }
+}

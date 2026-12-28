@@ -95,6 +95,7 @@ const ALERT_RESOLUTIONS: Record<string, () => string> = {
   recording: () => m.fc_alert_resolution_recording(),
   not_expected: () => m.fc_alert_resolution_not_expected(),
   cleared: () => m.fc_alert_resolution_cleared(),
+  retired: () => m.fc_alert_resolution_retired(),
 };
 
 /**
@@ -135,6 +136,17 @@ export function alertDroppedCount(alert: FleetAlert): number | null {
 export function formatAlertDroppedReports(count: number, locale: string): string {
   if (count === 1) return m.fc_alert_dropped_reports_one();
   return m.fc_alert_dropped_reports({ count: formatNumber(count, locale) });
+}
+
+/**
+ * Localized notice when an alert belongs to a station whose alerts are shown
+ * in the Console but not sent out (`prepared` on the bench, `delivered` on the
+ * way; ADR-0057 §2.7). Null for field, retired, or unknown lifecycles.
+ */
+export function alertNotSentNote(lifecycle: string | null | undefined): string | null {
+  if (lifecycle === "prepared") return m.fc_alert_not_sent_bench();
+  if (lifecycle === "delivered") return m.fc_alert_not_sent_delivered();
+  return null;
 }
 
 /**

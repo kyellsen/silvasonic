@@ -6,7 +6,8 @@
       "recorder": {
         "details": "stopped: stall",
         "healthy": false,
-        "required": true
+        "required": true,
+        "state": "failed"
       }
     },
     "live": false,

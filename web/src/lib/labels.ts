@@ -169,6 +169,18 @@ export function stationStateLabel(state: string): string {
   return word(STATION_STATE, state);
 }
 
+const STATION_LIFECYCLE: Words = {
+  prepared: () => m.station_lifecycle_prepared(),
+  delivered: () => m.station_lifecycle_delivered(),
+  reporting: () => m.station_lifecycle_reporting(),
+  retired: () => m.station_lifecycle_retired(),
+} satisfies WordsFor<FleetSchemas["StationLifecycle"]>;
+
+/** Where a station stands in its life on the fleet server; an unknown value stays raw. */
+export function stationLifecycleLabel(lifecycle: string): string {
+  return word(STATION_LIFECYCLE, lifecycle);
+}
+
 const DELETION: Words = {
   retention: () => m.deletion_retention(),
   manual: () => m.deletion_manual(),
@@ -287,6 +299,7 @@ const ALERT: Words = {
   "clock.unsynced": () => m.alert_clock_unsynced(),
   "station.location_missing": () => m.alert_location_missing(),
   "station.silent": () => m.alert_station_silent(),
+  "station.duplicate": () => m.alert_station_duplicate(),
   "sync.failing": () => m.alert_sync_failing(),
   "analysis.failing": () => m.alert_analysis_failing(),
   "analysis.stalled": () => m.alert_analysis_stalled(),

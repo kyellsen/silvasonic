@@ -12,6 +12,7 @@ Stage 1 (default, ``--stage 1``) contains:
 
 Stage 2 (``--stage 2``) adds the full station stack (ADR-0042 §2.8, B-8, E-2):
 
+* ``bin/silvasonic-network-helper`` (the native network helper)
 * ``python/`` and ``venv/`` (including pre-compiled PEP 552 ``__pycache__/*.pyc``)
 * ``web/`` (static SvelteKit SPA from ``web/build``)
 * ``share/openapi.yaml`` and ``share/config/{defaults.yml,profiles/*.yml}``
@@ -108,6 +109,7 @@ REQUIRED_NATIVE_FILES: tuple[str, ...] = (
 #: Files required in a complete Stage 2 full-stack release tarball (S11-1, F1, A2).
 REQUIRED_STAGE2_FILES: tuple[str, ...] = (
     "bin/silvasonic-recorder",
+    "bin/silvasonic-network-helper",
     "release.env",
     "venv/bin/python",
     "venv/pyvenv.cfg",
@@ -162,6 +164,34 @@ DEBIAN13_REQUIRED_NEEDED: frozenset[str] = frozenset(
         "libasound.so.2",
         "libFLAC.so.14",
         "libsoxr.so.0",
+        "libc.so.6",
+    }
+)
+
+#: Debian 13 (Trixie) runtime ABI ceiling for ``silvasonic-network-helper``.
+DEBIAN13_NETWORK_HELPER_MAX_SYMBOL_VERSIONS: dict[str, tuple[int, ...]] = {
+    "GLIBC": (2, 41),
+    "GCC": (14, 2, 0),
+}
+
+#: Allowed ``DT_NEEDED`` SONAMEs for ``silvasonic-network-helper`` on Debian 13:
+#: strictly the C library family, ``libgcc_s``, and the dynamic loader (no audio libraries).
+DEBIAN13_NETWORK_HELPER_ALLOWED_NEEDED: frozenset[str] = frozenset(
+    {
+        "libc.so.6",
+        "libm.so.6",
+        "libdl.so.2",
+        "libpthread.so.0",
+        "librt.so.1",
+        "libgcc_s.so.1",
+        "ld-linux-aarch64.so.1",
+        "ld-linux-x86-64.so.2",
+    }
+)
+
+#: Required ``DT_NEEDED`` SONAMEs that ``silvasonic-network-helper`` must link on Debian 13.
+DEBIAN13_NETWORK_HELPER_REQUIRED_NEEDED: frozenset[str] = frozenset(
+    {
         "libc.so.6",
     }
 )
@@ -486,29 +516,37 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def check_debian13_abi_outputs(readelf_d: str, readelf_v: str, ldd_out: str) -> list[str]:
+def check_debian13_abi_outputs(
+    readelf_d: str,
+    readelf_v: str,
+    ldd_out: str,
+    *,
+    allowed_needed: frozenset[str] = DEBIAN13_ALLOWED_NEEDED,
+    required_needed: frozenset[str] = DEBIAN13_REQUIRED_NEEDED,
+    max_symbol_versions: dict[str, tuple[int, ...]] = DEBIAN13_MAX_SYMBOL_VERSIONS,
+) -> list[str]:
     """Validate ``readelf -d -W``, ``readelf -V -W``, and ``ldd`` output against Debian 13."""
     errors: list[str] = []
     needed = set(_NEEDED_RE.findall(readelf_d))
 
     for soname in sorted(needed):
-        if soname not in DEBIAN13_ALLOWED_NEEDED:
+        if soname not in allowed_needed:
             errors.append(
                 f"unexpected DT_NEEDED library {soname!r} "
-                f"(allowed on Debian 13: {sorted(DEBIAN13_ALLOWED_NEEDED)})"
+                f"(allowed on Debian 13: {sorted(allowed_needed)})"
             )
 
-    for soname in sorted(DEBIAN13_REQUIRED_NEEDED - needed):
+    for soname in sorted(required_needed - needed):
         errors.append(
             f"missing required DT_NEEDED library {soname!r} "
-            f"(required on Debian 13: {sorted(DEBIAN13_REQUIRED_NEEDED)})"
+            f"(required on Debian 13: {sorted(required_needed)})"
         )
 
     for family, ver_str in _VER_NEED_RE.findall(readelf_v):
         if ver_str == "PRIVATE":
             errors.append(f"forbidden private symbol version {family}_{ver_str}")
             continue
-        ceiling = DEBIAN13_MAX_SYMBOL_VERSIONS.get(family)
+        ceiling = max_symbol_versions.get(family)
         if ceiling is None:
             continue
         parsed = _parse_version_tuple(ver_str)
@@ -524,6 +562,22 @@ def check_debian13_abi_outputs(readelf_d: str, readelf_v: str, ldd_out: str) -> 
             errors.append(f"unresolved runtime library in ldd: {line.strip()}")
 
     return errors
+
+
+def check_network_helper_debian13_abi_outputs(
+    readelf_d: str,
+    readelf_v: str,
+    ldd_out: str,
+) -> list[str]:
+    """Validate ``silvasonic-network-helper`` ``readelf``/``ldd`` outputs against Debian 13."""
+    return check_debian13_abi_outputs(
+        readelf_d,
+        readelf_v,
+        ldd_out,
+        allowed_needed=DEBIAN13_NETWORK_HELPER_ALLOWED_NEEDED,
+        required_needed=DEBIAN13_NETWORK_HELPER_REQUIRED_NEEDED,
+        max_symbol_versions=DEBIAN13_NETWORK_HELPER_MAX_SYMBOL_VERSIONS,
+    )
 
 
 def verify_binary_architecture(binary_path: Path, arch: str, *, require_elf: bool = False) -> None:
@@ -564,7 +618,14 @@ def verify_binary_architecture(binary_path: Path, arch: str, *, require_elf: boo
         )
 
 
-def verify_debian13_abi(binary_path: Path, *, expected_arch: str | None = None) -> None:
+def verify_debian13_abi(
+    binary_path: Path,
+    *,
+    expected_arch: str | None = None,
+    allowed_needed: frozenset[str] = DEBIAN13_ALLOWED_NEEDED,
+    required_needed: frozenset[str] = DEBIAN13_REQUIRED_NEEDED,
+    max_symbol_versions: dict[str, tuple[int, ...]] = DEBIAN13_MAX_SYMBOL_VERSIONS,
+) -> None:
     """Run ``readelf`` and ``ldd`` on ``binary_path`` and raise on Debian 13 ABI mismatches."""
     if expected_arch is not None:
         verify_binary_architecture(binary_path, expected_arch, require_elf=True)
@@ -603,10 +664,32 @@ def verify_debian13_abi(binary_path: Path, *, expected_arch: str | None = None) 
     if proc_ldd.returncode != 0:
         raise ReleaseBuildError(f"ldd failed: {proc_ldd.stderr.strip()}")
 
-    errors = check_debian13_abi_outputs(proc_d.stdout, proc_v.stdout, proc_ldd.stdout)
+    errors = check_debian13_abi_outputs(
+        proc_d.stdout,
+        proc_v.stdout,
+        proc_ldd.stdout,
+        allowed_needed=allowed_needed,
+        required_needed=required_needed,
+        max_symbol_versions=max_symbol_versions,
+    )
     if errors:
         joined = "; ".join(errors)
         raise ReleaseBuildError(f"Debian 13 ABI check failed for {binary_path}: {joined}")
+
+
+def verify_network_helper_debian13_abi(
+    binary_path: Path,
+    *,
+    expected_arch: str | None = None,
+) -> None:
+    """Verify ``silvasonic-network-helper`` against its stricter Debian 13 ABI allowlist."""
+    verify_debian13_abi(
+        binary_path,
+        expected_arch=expected_arch,
+        allowed_needed=DEBIAN13_NETWORK_HELPER_ALLOWED_NEEDED,
+        required_needed=DEBIAN13_NETWORK_HELPER_REQUIRED_NEEDED,
+        max_symbol_versions=DEBIAN13_NETWORK_HELPER_MAX_SYMBOL_VERSIONS,
+    )
 
 
 def _append_existing_dirs(existing: str, candidates: tuple[str, ...]) -> str:
@@ -617,8 +700,9 @@ def _append_existing_dirs(existing: str, candidates: tuple[str, ...]) -> str:
     return os.pathsep.join(parts)
 
 
-def build_recorder_binary(
+def _build_cargo_binaries(
     *,
+    packages: Sequence[str],
     repo_root: Path,
     release_id: str,
     arch: str | None = None,
@@ -626,14 +710,14 @@ def build_recorder_binary(
     jobs: int | None = None,
     cargo_home: Path | None = None,
     target_dir: Path | None = None,
-) -> Path:
-    """Compile the release ``silvasonic-recorder`` binary with ``SILVASONIC_RELEASE_VERSION``."""
+) -> dict[str, Path]:
+    """Compile one or more release Rust binaries in a single ``cargo build`` call."""
     if arch is not None:
         host_arch = _default_arch()
         if arch != host_arch:
             raise ReleaseBuildError(
                 f"cannot natively compile for --arch {arch!r} on host architecture "
-                f"{host_arch!r}; build on a matching host or pass --binary <path>"
+                f"{host_arch!r}; build on a matching host or pass pre-built binary paths"
             )
     env = dict(os.environ)
     env["SILVASONIC_RELEASE_VERSION"] = release_id
@@ -654,7 +738,9 @@ def build_recorder_binary(
     if target_dir is not None:
         env["CARGO_TARGET_DIR"] = str(target_dir)
 
-    cmd = ["cargo", "build", "--release", "--locked", "-p", "silvasonic-recorder"]
+    cmd = ["cargo", "build", "--release", "--locked"]
+    for pkg in packages:
+        cmd.extend(["-p", pkg])
     if offline:
         cmd.append("--offline")
     if jobs is not None:
@@ -668,10 +754,61 @@ def build_recorder_binary(
         raise ReleaseBuildError(f"cargo build failed with exit code {proc.returncode}")
 
     resolved_target = target_dir if target_dir is not None else repo_root / "target"
-    binary_path = resolved_target / "release" / "silvasonic-recorder"
-    if not binary_path.is_file():
-        raise ReleaseBuildError(f"built binary not found at {binary_path}")
-    return binary_path
+    outputs: dict[str, Path] = {}
+    for pkg in packages:
+        binary_path = resolved_target / "release" / pkg
+        if not binary_path.is_file():
+            raise ReleaseBuildError(f"built binary not found at {binary_path}")
+        outputs[pkg] = binary_path
+    return outputs
+
+
+def build_recorder_binary(
+    *,
+    repo_root: Path,
+    release_id: str,
+    arch: str | None = None,
+    offline: bool = False,
+    jobs: int | None = None,
+    cargo_home: Path | None = None,
+    target_dir: Path | None = None,
+) -> Path:
+    """Compile the release ``silvasonic-recorder`` binary with ``SILVASONIC_RELEASE_VERSION``."""
+    outputs = _build_cargo_binaries(
+        packages=("silvasonic-recorder",),
+        repo_root=repo_root,
+        release_id=release_id,
+        arch=arch,
+        offline=offline,
+        jobs=jobs,
+        cargo_home=cargo_home,
+        target_dir=target_dir,
+    )
+    return outputs["silvasonic-recorder"]
+
+
+def build_stage2_binaries(
+    *,
+    repo_root: Path,
+    release_id: str,
+    arch: str | None = None,
+    offline: bool = False,
+    jobs: int | None = None,
+    cargo_home: Path | None = None,
+    target_dir: Path | None = None,
+) -> tuple[Path, Path]:
+    """Compile ``silvasonic-recorder`` and ``silvasonic-network-helper`` in one cargo call."""
+    outputs = _build_cargo_binaries(
+        packages=("silvasonic-recorder", "silvasonic-network-helper"),
+        repo_root=repo_root,
+        release_id=release_id,
+        arch=arch,
+        offline=offline,
+        jobs=jobs,
+        cargo_home=cargo_home,
+        target_dir=target_dir,
+    )
+    return outputs["silvasonic-recorder"], outputs["silvasonic-network-helper"]
 
 
 def _compress_zstd(raw_bytes: bytes) -> bytes:
@@ -1198,6 +1335,7 @@ def package_release(
     target_os: str = "debian-13",
     required_files: tuple[str, ...] | _DefaultRequiredSentinel | None = _DEFAULT_REQUIRED_FILES,
     stage: int = 1,
+    network_helper_binary_path: Path | None = None,
     python_dir: Path | None = None,
     venv_dir: Path | None = None,
     web_dir: Path | None = None,
@@ -1209,12 +1347,20 @@ def package_release(
     """Pack a Stage 1 or Stage 2 Silvasonic release bundle into a ``.tar.zst`` tarball."""
     if stage not in (1, 2):
         raise ReleaseBuildError(f"unsupported release stage {stage!r}; expected 1 or 2")
+    if stage == 1 and network_helper_binary_path is not None:
+        raise ReleaseBuildError("Stage 1 releases do not include bin/silvasonic-network-helper")
     if arch not in ARCH_TO_TARGET:
         expected = sorted(ARCH_TO_TARGET)
         raise ReleaseBuildError(f"unsupported arch {arch!r}; expected one of {expected}")
     if not binary_path.is_file():
         raise ReleaseBuildError(f"release binary is missing: {binary_path}")
     verify_binary_architecture(binary_path, arch, require_elf=False)
+    if network_helper_binary_path is not None:
+        if not network_helper_binary_path.is_file():
+            raise ReleaseBuildError(
+                f"network-helper release binary is missing: {network_helper_binary_path}"
+            )
+        verify_binary_architecture(network_helper_binary_path, arch, require_elf=False)
 
     version = read_workspace_version(repo_root)
     full_commit = resolve_commit(repo_root, commit)
@@ -1345,6 +1491,8 @@ def package_release(
     )
 
     stage2_entries: dict[str, Path] = {"bin/silvasonic-recorder": binary_path}
+    if network_helper_binary_path is not None:
+        stage2_entries["bin/silvasonic-network-helper"] = network_helper_binary_path
     for rel_path, src_path in _collect_native_files(repo_root):
         stage2_entries[rel_path] = src_path
     for rel_path, src_path in _collect_python_env_files(resolved_python_dir, resolved_venv_dir):
@@ -1510,6 +1658,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use a pre-built silvasonic-recorder binary instead of running cargo build.",
     )
     parser.add_argument(
+        "--network-helper-binary",
+        type=Path,
+        default=None,
+        help=(
+            "Stage 2: use a pre-built silvasonic-network-helper binary instead of running "
+            "cargo build (must be paired with --binary)."
+        ),
+    )
+    parser.add_argument(
         "--release-root",
         type=Path,
         default=None,
@@ -1604,6 +1761,7 @@ def main(argv: list[str] | None = None) -> int:
             stage2_flags = [
                 flag
                 for flag, val in (
+                    ("--network-helper-binary", args.network_helper_binary),
                     ("--release-root", args.release_root),
                     ("--python-dir", args.python_dir),
                     ("--venv-dir", args.venv_dir),
@@ -1626,21 +1784,46 @@ def main(argv: list[str] | None = None) -> int:
         commit = resolve_commit(repo_root, args.commit)
         release_id = f"{version}+{commit[:8]}"
 
-        if args.binary is not None:
-            binary_path = args.binary
+        network_helper_binary_path: Path | None = None
+        if args.stage == 1:
+            if args.binary is not None:
+                binary_path = args.binary
+            else:
+                binary_path = build_recorder_binary(
+                    repo_root=repo_root,
+                    release_id=release_id,
+                    arch=arch,
+                    offline=args.offline,
+                    jobs=args.jobs,
+                    cargo_home=args.cargo_home,
+                    target_dir=args.target_dir,
+                )
         else:
-            binary_path = build_recorder_binary(
-                repo_root=repo_root,
-                release_id=release_id,
-                arch=arch,
-                offline=args.offline,
-                jobs=args.jobs,
-                cargo_home=args.cargo_home,
-                target_dir=args.target_dir,
-            )
+            if (args.binary is None) != (args.network_helper_binary is None):
+                given = "--binary" if args.binary is not None else "--network-helper-binary"
+                missing = "--network-helper-binary" if args.binary is not None else "--binary"
+                raise ReleaseBuildError(
+                    f"Stage 2 build with {given} also requires {missing} "
+                    "(pass both pre-built binaries or omit both to build with cargo)"
+                )
+            if args.binary is not None and args.network_helper_binary is not None:
+                binary_path = args.binary
+                network_helper_binary_path = args.network_helper_binary
+            else:
+                binary_path, network_helper_binary_path = build_stage2_binaries(
+                    repo_root=repo_root,
+                    release_id=release_id,
+                    arch=arch,
+                    offline=args.offline,
+                    jobs=args.jobs,
+                    cargo_home=args.cargo_home,
+                    target_dir=args.target_dir,
+                )
 
         if args.verify_debian13_abi:
             verify_debian13_abi(binary_path, expected_arch=arch)
+            if network_helper_binary_path is not None:
+                verify_network_helper_debian13_abi(network_helper_binary_path, expected_arch=arch)
 
         if args.stage == 1:
             required: tuple[str, ...] | None = (
@@ -1688,6 +1871,7 @@ def main(argv: list[str] | None = None) -> int:
             result = package_release(
                 repo_root=repo_root,
                 binary_path=binary_path,
+                network_helper_binary_path=network_helper_binary_path,
                 arch=arch,
                 commit=commit,
                 output_dir=args.output_dir,

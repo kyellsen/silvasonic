@@ -8,12 +8,19 @@ description = "Silvasonic Station API — the /api/v1 contract over HTTP (ADR-00
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "anyio>=4.0.0",
     "argon2-cffi>=25.1.0",  # Argon2id password hashing (ADR-0034)
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "numpy>=2.0",  # Spectrograms; 2.0 transforms in single precision
+    "psutil>=5.9.0",
+    "pydantic>=2.0.0",
+    "pydantic-settings>=2.0.0",
     "soundfile>=0.13.0",  # Reads FLAC and legacy WAV recordings (ADR-0051)
     "pyyaml>=6.0",  # Reads the contract's planned operations (safe_load only)
+    "redis[hiredis]>=5.0.0",  # Legacy compose development status/log backend
+    "sqlalchemy[asyncio]>=2.0.0",
+    "structlog>=24.0.0",
     "silvasonic-apikit",
     "silvasonic-core",
 ]

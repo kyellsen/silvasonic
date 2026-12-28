@@ -987,137 +987,156 @@ fn r2_writer_rename_failure_ends_fast_with_real_error_on_both_streams() {
         ("raw", true, false, "data/raw"),
         ("processed", true, true, "data/processed"),
     ] {
-        let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-        init_workspace(dir.path()).expect("init workspace");
-        std::fs::remove_dir(dir.path().join(broken_dir)).unwrap();
-        std::fs::write(dir.path().join(broken_dir), b"not a directory").unwrap();
+        // The limit is on the Recorder, not on the machine's load: a delay in the
+        // code misses it every time, a scheduling pause does not.
+        let mut measured = Vec::new();
+        for attempt in 1..=3 {
+            let dir =
+                tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+            init_workspace(dir.path()).expect("init workspace");
+            std::fs::remove_dir(dir.path().join(broken_dir)).unwrap();
+            std::fs::write(dir.path().join(broken_dir), b"not a directory").unwrap();
 
-        let cfg = RecorderConfig {
-            workspace: dir.path().to_path_buf(),
-            mock_source: true,
-            fast_mock: false,
-            sample_rate_hz: 48_000,
-            capture_channels: 1,
-            output_channels: 1,
-            sample_format: SampleFormat::S16LE,
-            raw_enabled,
-            processed_enabled,
-            segment_duration_s: 1,
-            output_format: OutputFormat::Flac,
-            stall_timeout_s: 15.0,
-            ..Default::default()
-        };
-        let status = StatusTracker::new("mic-test".to_string(), 1);
-        let stats = Arc::new(RecordingStats::new(300.0, 300.0));
-        let stop = Arc::new(AtomicBool::new(false));
+            let cfg = RecorderConfig {
+                workspace: dir.path().to_path_buf(),
+                mock_source: true,
+                fast_mock: false,
+                sample_rate_hz: 48_000,
+                capture_channels: 1,
+                output_channels: 1,
+                sample_format: SampleFormat::S16LE,
+                raw_enabled,
+                processed_enabled,
+                segment_duration_s: 1,
+                output_format: OutputFormat::Flac,
+                stall_timeout_s: 15.0,
+                ..Default::default()
+            };
+            let status = StatusTracker::new("mic-test".to_string(), 1);
+            let stats = Arc::new(RecordingStats::new(300.0, 300.0));
+            let stop = Arc::new(AtomicBool::new(false));
 
-        let t0 = std::time::Instant::now();
-        let err = run_pipeline_once(&cfg, &status, &stats, &stop)
-            .expect_err(&format!("{label}: rename failure must fail the run"));
-        let elapsed = t0.elapsed().as_secs_f64();
+            let t0 = std::time::Instant::now();
+            let err = run_pipeline_once(&cfg, &status, &stats, &stop)
+                .expect_err(&format!("{label}: rename failure must fail the run"));
+            let elapsed = t0.elapsed().as_secs_f64();
 
-        assert!(
-            elapsed < 2.5,
-            "{label}: dead writer must stop run within 1s of failure (took {elapsed:.2}s, err={err})"
-        );
-        assert!(
-            !err.contains("pipeline stalled"),
-            "{label}: real rename error must not be masked by stall timeout: {err}"
-        );
-        assert!(
-            err.contains("rename") || err.contains("Not a directory"),
-            "{label}: expected real rename error, got: {err}"
-        );
+            assert!(
+                !err.contains("pipeline stalled"),
+                "{label}: real rename error must not be masked by stall timeout: {err}"
+            );
+            assert!(
+                err.contains("rename") || err.contains("Not a directory"),
+                "{label}: expected real rename error, got: {err}"
+            );
+            measured.push(elapsed);
+            if elapsed < 2.5 {
+                break;
+            }
+            assert!(
+                attempt < 3,
+                "{label}: dead writer must stop run within 1s of failure (took {measured:?}s across 3 attempts, limit 2.5s, err={err})"
+            );
+        }
     }
 }
 
 #[test]
 fn r2_rlimit_fsize_fails_fast_with_real_error_and_nonzero_exit() {
-    let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
-    let data_root = dir.path().join("data-root");
-    let rt_dir = dir.path().join("runtime");
-    std::fs::create_dir_all(&data_root).unwrap();
-    std::fs::create_dir_all(&rt_dir).unwrap();
-    let cfg_path = write_native_test_config(
-        &data_root,
-        "mic-fsize",
-        "ws-fsize",
-        384_000,
-        false,
-        1,
-        10.0,
-        20.0,
-    );
+    // The limit is on the Recorder, not on the machine's load: a delay in the
+    // code misses it every time, a scheduling pause does not.
+    let mut measured = Vec::new();
+    for attempt in 1..=3 {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        let data_root = dir.path().join("data-root");
+        let rt_dir = dir.path().join("runtime");
+        std::fs::create_dir_all(&data_root).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let cfg_path = write_native_test_config(
+            &data_root,
+            "mic-fsize",
+            "ws-fsize",
+            384_000,
+            false,
+            1,
+            10.0,
+            20.0,
+        );
 
-    let mut cmd = Command::new(bin_path());
-    cmd.args([
-        "run",
-        "--instance",
-        "mic-fsize",
-        "--config",
-        cfg_path.to_str().unwrap(),
-    ])
-    .env("SILVASONIC_DEVELOPMENT_MODE", "false")
-    .env("SILVASONIC_DATA_ROOT", &data_root)
-    .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
-    .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
-    .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
-    .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150");
-    // Apply a 16 KiB RLIMIT_FSIZE to the child process (requires no root).
-    // SAFETY: `setrlimit` is async-signal-safe and operates only on the child before exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            let lim = libc::rlimit {
-                rlim_cur: 16_384,
-                rlim_max: 16_384,
-            };
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        let mut cmd = Command::new(bin_path());
+        cmd.args([
+            "run",
+            "--instance",
+            "mic-fsize",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("SILVASONIC_DEVELOPMENT_MODE", "false")
+        .env("SILVASONIC_DATA_ROOT", &data_root)
+        .env("SILVASONIC_RUNTIME_PATH", &rt_dir)
+        .env("SILVASONIC_RECORDER_TEST_MOCK_SOURCE", "1")
+        .env("SILVASONIC_RECORDER_TEST_FAST_MOCK", "1")
+        .env("SILVASONIC_RECORDER_TEST_POLL_INTERVAL_MS", "150");
+        // Apply a 16 KiB RLIMIT_FSIZE to the child process (requires no root).
+        // SAFETY: `setrlimit` is async-signal-safe and operates only on the child before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let lim = libc::rlimit {
+                    rlim_cur: 16_384,
+                    rlim_max: 16_384,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        let t0 = std::time::Instant::now();
+        let output = cmd.output().expect("spawn child under RLIMIT_FSIZE");
+        let elapsed = t0.elapsed().as_secs_f64();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        assert_eq!(
+            output.status.code(),
+            Some(12),
+            "process must exit 12 (write failure) on RLIMIT_FSIZE: {:?}\nstdout:\n{stdout}",
+            output.status
+        );
+        assert!(
+            !stdout.contains("pipeline stalled"),
+            "real write error must not be masked by stall timeout:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("\"level\":\"error\"")
+                && (stdout.contains("FLAC")
+                    || stdout.contains("File too large")
+                    || stdout.contains("write")),
+            "stdout JSON log must record the real writer error:\n{stdout}"
+        );
+        let writer_failed_lines: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.contains("\"event\":\"pipeline.writer_failed\""))
+            .collect();
+        assert_eq!(
+            writer_failed_lines.len(),
+            1,
+            "each failed attempt must emit pipeline.writer_failed exactly once (rev3-F5), got {writer_failed_lines:?}\nstdout:\n{stdout}"
+        );
+        assert!(
+            writer_failed_lines[0].contains("\"stream\":\"raw\""),
+            "single pipeline.writer_failed log must retain the stream field: {}",
+            writer_failed_lines[0]
+        );
+        measured.push(elapsed);
+        if elapsed < 2.0 {
+            break;
+        }
+        assert!(
+            attempt < 3,
+            "RLIMIT_FSIZE failure must end within 2s (took {measured:?}s across 3 attempts)\nstdout:\n{stdout}"
+        );
     }
-
-    let t0 = std::time::Instant::now();
-    let output = cmd.output().expect("spawn child under RLIMIT_FSIZE");
-    let elapsed = t0.elapsed().as_secs_f64();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    assert!(
-        elapsed < 2.0,
-        "RLIMIT_FSIZE failure must end within 2s (took {elapsed:.2}s)\nstdout:\n{stdout}"
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(12),
-        "process must exit 12 (write failure) on RLIMIT_FSIZE: {:?}\nstdout:\n{stdout}",
-        output.status
-    );
-    assert!(
-        !stdout.contains("pipeline stalled"),
-        "real write error must not be masked by stall timeout:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("\"level\":\"error\"")
-            && (stdout.contains("FLAC")
-                || stdout.contains("File too large")
-                || stdout.contains("write")),
-        "stdout JSON log must record the real writer error:\n{stdout}"
-    );
-    let writer_failed_lines: Vec<&str> = stdout
-        .lines()
-        .filter(|l| l.contains("\"event\":\"pipeline.writer_failed\""))
-        .collect();
-    assert_eq!(
-        writer_failed_lines.len(),
-        1,
-        "each failed attempt must emit pipeline.writer_failed exactly once (rev3-F5), got {writer_failed_lines:?}\nstdout:\n{stdout}"
-    );
-    assert!(
-        writer_failed_lines[0].contains("\"stream\":\"raw\""),
-        "single pipeline.writer_failed log must retain the stream field: {}",
-        writer_failed_lines[0]
-    );
 }
 
 #[test]

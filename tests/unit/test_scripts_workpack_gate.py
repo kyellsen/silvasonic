@@ -325,6 +325,19 @@ def _build_harness(tmp_path: Path) -> GateHarness:
             f"#!{sys.executable}\nTOOL = {tool!r}\n" + logger_helper + f'print("{tool} ok")\n',
         )
 
+    _write_executable(
+        stub_bin / "uv",
+        f"#!{sys.executable}\n"
+        'TOOL = "uv"\n' + logger_helper + 'if os.environ.get("FAKE_UV_ERROR"):\n'
+        '    sys.stderr.write("context line before error\\n")\n'
+        '    sys.stderr.write(os.environ["FAKE_UV_ERROR"] + "\\n")\n'
+        '    raise SystemExit(int(os.environ.get("FAKE_UV_EXIT", "2")))\n'
+        'if os.environ.get("FAKE_UV_FAIL") == "1":\n'
+        '    sys.stderr.write("error: The virtual environment is out of sync with uv.lock\\n")\n'
+        "    raise SystemExit(1)\n"
+        'print("uv ok")\n',
+    )
+
     heavy_bin = stub_bin / "fake-heavy"
     _write_executable(
         heavy_bin,
@@ -800,3 +813,170 @@ class TestR3NotRunHereNotice:
         assert len(cargo) == 1
         assert cargo[0][0] == "test"
         assert cargo[0][-4:] == ["-p", "silvasonic-recorder", "--test", "native_units"]
+
+    def test_network_helper_crate_change_builds_binary_before_integration_suite(
+        self, tmp_path: Path
+    ) -> None:
+        """Changing ``crates/silvasonic-network-helper/`` builds the binary before integration."""
+        harness = _build_harness(tmp_path)
+        harness.commit({"Cargo.toml": "[workspace]\n"})
+        base = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=harness.clone,
+            env=_clean_git_env(),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        harness.commit({"crates/silvasonic-network-helper/src/lib.rs": "// edited\n"})
+
+        result, calls, _socket = harness.run_gate(
+            with_socket=True, extra_env={"WORKPACK_GATE_BASE": base}
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        build_idx = next(
+            idx
+            for idx, call in enumerate(calls)
+            if call["tool"] == "cargo"
+            and call["argv"]
+            == ["build", "--bin", "silvasonic-network-helper", "--offline", "--locked"]
+        )
+        int_idx = next(
+            idx
+            for idx, call in enumerate(calls)
+            if call["tool"] == "pytest"
+            and "-m" in call["argv"]
+            and call["argv"][call["argv"].index("-m") + 1] == "integration"
+        )
+        assert build_idx < int_idx, calls
+
+
+@pytest.mark.unit
+class TestR9VenvSyncCheck:
+    """R9: gate checks project .venv against uv.lock at start, stops with exit 2 if out of step."""
+
+    _EXPECTED_UV_ARGV: tuple[str, ...] = (
+        "sync",
+        "--check",
+        "--offline",
+        "--frozen",
+        "--all-packages",
+        "--all-extras",
+    )
+
+    def test_out_of_step_venv_stops_at_start_with_exit_2_one_line_and_touches_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        harness = _build_harness(tmp_path)
+        harness.commit({"docs/index.md": "# Docs updated\n"})
+        origin_before = sorted(p.relative_to(harness.origin) for p in harness.origin.rglob("*"))
+        git_status_before = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=harness.origin,
+            env=_clean_git_env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+
+        result, calls, _socket = harness.run_gate(
+            with_socket=False,
+            extra_env={"FAKE_UV_FAIL": "1"},
+        )
+
+        assert result.returncode == 2, result.stdout + result.stderr
+        output_lines = [
+            line for line in (result.stdout + result.stderr).splitlines() if line.strip()
+        ]
+        assert len(output_lines) == 1, output_lines
+        line = output_lines[0]
+        assert "uv.lock" in line and ".venv" in line, line
+        assert "uv sync --frozen --all-packages --all-extras" in line, line
+
+        assert len(calls) == 1, calls
+        uv_call = calls[0]
+        assert uv_call["tool"] == "uv"
+        assert tuple(uv_call["argv"]) == self._EXPECTED_UV_ARGV
+        assert uv_call["cwd"] == str(harness.origin)
+
+        # Nothing in the project checkout was modified.
+        origin_after = sorted(p.relative_to(harness.origin) for p in harness.origin.rglob("*"))
+        assert origin_after == origin_before
+        git_status_after = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=harness.origin,
+            env=_clean_git_env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        assert git_status_after == git_status_before, git_status_after
+
+    def test_in_step_venv_checks_project_checkout_first_and_proceeds_to_green(
+        self, tmp_path: Path
+    ) -> None:
+        harness = _build_harness(tmp_path)
+        harness.commit({"docs/index.md": "# Docs updated\n"})
+
+        result, calls, _socket = harness.run_gate(with_socket=False)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "gate: green" in result.stdout
+        assert calls and calls[0]["tool"] == "uv", calls
+        assert tuple(calls[0]["argv"]) == self._EXPECTED_UV_ARGV
+        assert calls[0]["cwd"] == str(harness.origin)
+
+    def test_without_uv_on_path_prints_one_line_and_proceeds(self, tmp_path: Path) -> None:
+        harness = _build_harness(tmp_path)
+        harness.commit({"docs/index.md": "# Docs updated\n"})
+
+        path_dirs = [
+            entry
+            for entry in os.environ.get("PATH", "").split(os.pathsep)
+            if entry and not (Path(entry) / "uv").exists()
+        ]
+        no_uv_path = os.pathsep.join(path_dirs)
+        assert shutil.which("uv", path=no_uv_path) is None
+
+        result, calls, _socket = harness.run_gate(
+            with_socket=False,
+            extra_env={"PATH": no_uv_path},
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "gate: green" in result.stdout
+        uv_notice_lines = [
+            line
+            for line in (result.stdout + result.stderr).splitlines()
+            if "uv" in line.lower() and line.startswith("gate:")
+        ]
+        assert len(uv_notice_lines) == 1, result.stdout + result.stderr
+        assert not [c for c in calls if c["tool"] == "uv"]
+        assert _pytest_calls(calls, "unit")
+
+    @pytest.mark.parametrize("uv_exit", ["2", "1"])
+    def test_uv_other_error_stops_with_exit_2_and_names_uv_last_line_not_out_of_step(
+        self, tmp_path: Path, uv_exit: str
+    ) -> None:
+        """L5 (R9): non-mismatch uv failures report uv's last line, never 'out of step'."""
+        harness = _build_harness(tmp_path)
+        harness.commit({"docs/index.md": "# Docs updated\n"})
+
+        result, calls, _socket = harness.run_gate(
+            with_socket=False,
+            extra_env={
+                "FAKE_UV_ERROR": "error: Failed to initialize cache at /proc/nope",
+                "FAKE_UV_EXIT": uv_exit,
+            },
+        )
+
+        assert result.returncode == 2, result.stdout + result.stderr
+        output_lines = [
+            line for line in (result.stdout + result.stderr).splitlines() if line.strip()
+        ]
+        assert len(output_lines) == 1, output_lines
+        line = output_lines[0]
+        assert "Failed to initialize cache at /proc/nope" in line, line
+        assert "out of step" not in line.lower(), line
+        assert len(calls) == 1 and calls[0]["tool"] == "uv", calls

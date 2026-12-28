@@ -1,6 +1,6 @@
 """Unit tests for the network helper's messages and the ``/network`` bodies (ADR-0048).
 
-The golden messages in ``silvasonic/core/schemas/network_messages/`` are the
+The golden messages in ``contracts/network-helper/messages/`` are the
 contract between the Station API and the network helper: every one is read
 here against the models, and the password never shows outside the one
 serialisation that puts it on the socket.

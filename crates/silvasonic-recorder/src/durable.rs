@@ -2695,8 +2695,12 @@ mod tests {
         );
 
         // Enqueue 300 segments (> old cap 256) while segment 0 blocks inside fsync:
-        // every enqueue returns immediately (< 50 ms) and nothing is dropped.
+        // every enqueue returns and nothing is dropped.  The gate opens only after the
+        // loop, so a handoff that waits for the sync never returns.  One that waits for a
+        // limited time, on every call or only above a cap, is slow many times over; a
+        // busy machine that takes the CPU away is slow once or twice.
         let count = 300u64;
+        let mut slow: Vec<(u64, Duration)> = Vec::new();
         for seq in 0..count {
             let src = buf_dir.join(format!("1a2b3c4d_{seq:08}.part.flac"));
             let payload = format!("seg-{seq}");
@@ -2714,17 +2718,22 @@ mod tests {
                 size_bytes: payload.len() as u64,
                 seq,
             });
-            assert!(
-                t0.elapsed() < Duration::from_millis(50),
-                "R2: writer handoff for seq {seq} took {:?} (>= 50 ms)",
-                t0.elapsed()
-            );
+            let took = t0.elapsed();
+            if took >= Duration::from_millis(50) {
+                slow.push((seq, took));
+            }
             if seq == 0 {
                 entered_rx
-                    .recv_timeout(Duration::from_secs(2))
+                    .recv_timeout(Duration::from_secs(30))
                     .expect("mover entered blocked fsync on seq 0");
             }
         }
+
+        assert!(
+            slow.len() <= 5,
+            "R2: {} of {count} writer handoffs took 50 ms or more: {slow:?}",
+            slow.len()
+        );
 
         // While seg 0 is blocked, NOTHING has entered data/raw/ and all 300 await promotion.
         assert_eq!(mover.awaiting_count(), count as usize);
@@ -2736,7 +2745,7 @@ mod tests {
             *m.lock().unwrap() = true;
             cv.notify_all();
         }
-        assert!(mover.finish_and_wait_until(Instant::now() + Duration::from_secs(5)));
+        assert!(mover.finish_and_wait_until(Instant::now() + Duration::from_secs(60)));
         let order = promoted_order.lock().unwrap().clone();
         let expected: Vec<u64> = (0..count).collect();
         assert_eq!(

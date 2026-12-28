@@ -22,6 +22,7 @@ from typing import Any
 from pydantic import BaseModel
 from silvasonic.core.schemas.fleet import StationReport
 from silvasonic.core.schemas.migration_journal import MigrationJournal
+from silvasonic.core.schemas.network import NetworkHelperContract
 from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.core.schemas.release import ReleaseManifest
 from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
@@ -58,7 +59,7 @@ CONTRACTS: tuple[ContractSpec, ...] = (
     ),
     ContractSpec(
         name="service-status",
-        version="1.0.0",
+        version="1.1.0",
         model=HeartbeatPayload,
         prose_doc="docs/arch/contracts/service_status.md",
     ),
@@ -76,7 +77,7 @@ CONTRACTS: tuple[ContractSpec, ...] = (
     ),
     ContractSpec(
         name="fleet-report",
-        version="1.0.0",
+        version="1.1.0",
         model=StationReport,
         prose_doc="docs/arch/contracts/fleet_report.md",
     ),
@@ -91,6 +92,12 @@ CONTRACTS: tuple[ContractSpec, ...] = (
         version="1.0.0",
         model=SlotBundleManifest,
         prose_doc="docs/arch/contracts/slot_bundle.md",
+    ),
+    ContractSpec(
+        name="network-helper",
+        version="1.0.0",
+        model=NetworkHelperContract,
+        prose_doc="docs/arch/contracts/network_helper.md",
     ),
 )
 
