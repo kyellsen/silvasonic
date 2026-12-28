@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 import psutil
 import structlog
@@ -29,11 +29,16 @@ from silvasonic.core.schemas.birdnet_models import (
     AUTO,
     MIB,
     MODEL_VARIABLE,
+    SMALLEST,
     RunnableModelKey,
     best_fitting,
     memory_of,
     runnable,
 )
+from silvasonic.core.schemas.status import ComponentHealthState, HealthComponent
+
+if TYPE_CHECKING:
+    from silvasonic.core.health import HealthMonitor
 
 log = structlog.get_logger()
 
@@ -52,8 +57,8 @@ RECORDERS_ON_A_DEFAULT_STATION: Final = 2
 #: A unit test (``tests/unit/test_compose_limits.py``) pins this constant to the unit file.
 RECORDER_MEMORY_LIMIT_MIB: Final = 256
 
-# What SILVASONIC_BIRDNET_MEMORY_LIMIT accepts: whole MiB or GiB, from what
-# V2.4 needs on the Pi (180 MiB) to four times the largest estimate.
+# What SILVASONIC_BIRDNET_MEMORY_LIMIT accepts: whole MiB or GiB, from 256m
+# to four times the largest estimate.
 _MEMORY_LIMIT_RE: Final = re.compile(r"[0-9]+[mMgG]")
 _FLOOR_MIB: Final = 256
 _CEILING_MIB: Final = 4096
@@ -82,7 +87,7 @@ class BirdnetEnvConfig(BaseSettings):
         """Drop a value no worker should start with, logged once as an error.
 
         The override is typed by hand; ``1024`` (bytes) or ``1 g`` would fail
-        the worker's create.  A start never fails for this variable: the
+        the worker's start.  A start never fails for this variable: the
         model's own limit applies instead.
         """
         if value is None or value == "":
@@ -112,6 +117,12 @@ class BirdnetChoice:
     budget_mib: int | None = None
     #: Whether the limit is the station's override.
     overridden: bool = False
+    #: ``False`` when ``auto`` found no build whose limit fits ``budget_mib``;
+    #: ``model`` and ``memory_limit`` still carry the smallest build's numbers,
+    #: never zero.
+    fits: bool = True
+    #: Fault message when ``fits`` is ``False``; ``None`` otherwise.
+    fault: str | None = None
 
 
 def host_memory_mib() -> int:
@@ -125,6 +136,28 @@ def birdnet_budget_mib(host_mib: int, recorder_limit_mib: int, other_workers_mib
     return host_mib - HOST_RESERVE_MIB - TIER1_LIMITS_MIB - recorders - other_workers_mib
 
 
+def report_choice_health(choice: BirdnetChoice, health: HealthMonitor | None) -> None:
+    """Surface a BirdNET model budget fault in the Controller's optional health entry."""
+    if health is None:
+        return
+    if not choice.fits:
+        health.update_status(
+            HealthComponent.BIRDNET,
+            False,
+            choice.fault or f"{choice.model} does not fit budget",
+            required=False,
+            state=ComponentHealthState.FAILED,
+        )
+    else:
+        health.update_status(
+            HealthComponent.BIRDNET,
+            True,
+            f"{choice.model} ({choice.memory_limit})",
+            required=False,
+            state=ComponentHealthState.RUNNING,
+        )
+
+
 def choose(
     setting: str,
     *,
@@ -132,32 +165,66 @@ def choose(
     recorder_limit_mib: int,
     other_workers_mib: int,
     override: str | None = None,
+    health: HealthMonitor | None = None,
+    log_fault: bool = True,
 ) -> BirdnetChoice:
-    """Resolve the ``model`` setting to a model and the limit that goes with it.
+    """Resolve the ``model`` setting to a build and the limit that goes with it.
 
-    A value that is neither a model nor ``auto`` (a setting a later release
-    dropped) runs as ``auto``.
+    A value that is neither a build nor ``auto`` (a setting a later release
+    dropped) runs as ``auto``.  When ``auto`` finds no build whose limit fits
+    the budget, it logs an error, marks ``fits=False``, updates ``health`` if
+    given, and returns the smallest build's numbers, never zero.
     """
     if runnable(setting):
-        return BirdnetChoice(
+        choice = BirdnetChoice(
             setting,
             setting,
             override or memory_of(setting).memory_limit,
             overridden=override is not None,
         )
+        report_choice_health(choice, health)
+        return choice
     budget = (
         mib(override)
         if override is not None
         else birdnet_budget_mib(host_mib, recorder_limit_mib, other_workers_mib)
     )
-    model = best_fitting(budget)
-    return BirdnetChoice(
-        setting if setting == AUTO else f"{setting} (as {AUTO})",
-        model,
-        override or memory_of(model).memory_limit,
-        budget_mib=budget,
-        overridden=override is not None,
-    )
+    fitted = best_fitting(budget)
+    smallest = memory_of(SMALLEST)
+    if fitted is None:
+        model: RunnableModelKey = smallest.key
+        limit = override or smallest.memory_limit
+        fault = (
+            f"no BirdNET model fits {budget} MiB budget "
+            f"({smallest.key} needs {smallest.limit_mib} MiB)"
+        )
+        if log_fault:
+            log.error(
+                "birdnet.no_model_fits",
+                budget_mib=budget,
+                needed_mib=smallest.limit_mib,
+                smallest_model=smallest.key,
+                memory_limit=limit,
+            )
+        choice = BirdnetChoice(
+            setting if setting == AUTO else f"{setting} (as {AUTO})",
+            model,
+            limit,
+            budget_mib=budget,
+            overridden=override is not None,
+            fits=False,
+            fault=fault,
+        )
+    else:
+        choice = BirdnetChoice(
+            setting if setting == AUTO else f"{setting} (as {AUTO})",
+            fitted,
+            override or memory_of(fitted).memory_limit,
+            budget_mib=budget,
+            overridden=override is not None,
+        )
+    report_choice_health(choice, health)
+    return choice
 
 
 def worker_environment(choice: BirdnetChoice) -> Mapping[str, str]:

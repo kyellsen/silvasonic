@@ -23,6 +23,10 @@ Each operation carries two markers:
 
 The file is written by hand only while the `api` service implements a part of it; its contract tests validate every implemented response against this file. Once the service implements the contract, the file becomes generated output: the service produces the document, the repository holds a committed copy, and the gate fails when the two differ or when a change breaks compatibility with `main`.
 
+Pre-v1.0.0 declared narrowings (advisory under [ADR-0032](../adr/0032-api-first-station-contract.md)):
+
+*   **2026-12-28 ([ADR-0046](../adr/0046-permissive-analysis-models.md) §6):** `BirdnetSettings.model` removed the retired `birdnet-2.4` enum value and changed its default to `auto` (`PATCH /settings/birdnet` answers `422 validation_failed` for `birdnet-2.4`).
+
 ## Fleet API
 
 > **Status:** partial — the contract of [ADR-0047](../adr/0047-fleet-stage-1-status-reports.md) (*accepted* on 2026-12-06). **AS-IS:** the fleet server implements its `core` operations, raises and resolves the alerts and sends their messages; which operations, is pinned in `central/fleet/tests/unit/test_contract_coverage.py`. The Fleet-Agent delivers to it in tests; no station reports yet.

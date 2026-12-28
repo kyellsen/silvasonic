@@ -1,10 +1,10 @@
-"""Unit tests: the Controller chooses BirdNET's model and its limit together (ADR-0020, ADR-0046).
+"""Unit tests: the Controller chooses BirdNET's build and its limit together (ADR-0020, ADR-0046).
 
-The ``model`` setting names a model or ``auto``.  ``auto`` takes the best
-model whose limit fits what the default station's budget leaves on this
-host; the limits are estimates until the Pi measures them, and so are the
-thresholds below.  The choice goes to the worker in ``SILVASONIC_BIRDNET_MODEL``
-and its limit into the container, both part of ``config_hash``.
+The ``model`` setting names a V3.0 build or ``auto``.  ``auto`` takes the best
+build whose limit fits what the default station's budget leaves on this host;
+where no build fits, the Controller logs an error, marks the optional
+``birdnet`` health entry unhealthy, and still gives the smallest build's
+numbers, never zero.
 """
 
 from __future__ import annotations
@@ -20,13 +20,17 @@ from silvasonic.controller.birdnet_model import (
     choose,
 )
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
-from silvasonic.core.schemas.birdnet_models import RunnableModelKey, memory_of
+from silvasonic.core.health import HealthMonitor
+from silvasonic.core.schemas.birdnet_models import (
+    SMALLEST,
+    RunnableModelKey,
+    memory_of,
+)
 from structlog.testing import capture_logs
 
 TWELVE_K: RunnableModelKey = "birdnet-plus-3.0-12k"
 FP16: RunnableModelKey = "birdnet-plus-3.0-12k-fp16"
 BNL: RunnableModelKey = "birdnet-plus-3.0-10k-bnl"
-V24: RunnableModelKey = "birdnet-2.4"
 #: What a 4 GB and an 8 GB Pi 5 show (ADR-0020 §2.1).
 PI_4GB, PI_8GB = 4030, 8062
 RECORDER = 256
@@ -42,52 +46,83 @@ def no_override(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         yield
 
 
-def _auto(host: int, *, bats: bool = False, override: str | None = None) -> str:
-    choice = choose(
-        "auto",
-        host_mib=host,
-        recorder_limit_mib=RECORDER,
-        other_workers_mib=512 if bats else 0,
-        override=override,
-    )
-    return choice.model
-
-
 @pytest.mark.unit
 class TestAuto:
-    """The thresholds that follow from today's estimated limits."""
+    """Table-driven Controller choices across host memory, bats, and overrides (R3, D4)."""
 
     def test_the_budget_on_a_4gb_pi_without_bats(self) -> None:
         """4030 - 1470 reserve - 928 Tier 1 - 2 x 256 Recorders."""
         assert birdnet_budget_mib(PI_4GB, RECORDER, 0) == 1120
 
     @pytest.mark.parametrize(
-        ("host", "bats", "model"),
+        ("host", "bats", "recorder_mib", "override", "model", "limit", "fits"),
         [
-            (PI_4GB, False, TWELVE_K),  # 1120 MiB left: the 12K's 1088 fits
-            (PI_4GB, True, V24),  # 608 MiB left: BNL's 768 does not fit, V2.4's 512 does
-            (PI_8GB, False, TWELVE_K),
-            (PI_8GB, True, TWELVE_K),
+            # 8 GB Pi: 12K fits with or without bats
+            (PI_8GB, False, RECORDER, None, TWELVE_K, "1088m", True),
+            (PI_8GB, True, RECORDER, None, TWELVE_K, "1088m", True),
+            # 4 GB Pi without bats: 1120 MiB left -> 12K's 1088 fits
+            (PI_4GB, False, RECORDER, None, TWELVE_K, "1088m", True),
+            # Budget too small for 12K (1088), enough for BNL (768): chooses BNL
+            (3700, False, RECORDER, None, BNL, "768m", True),
+            (PI_8GB, False, RECORDER, "1g", BNL, "1g", True),
+            (PI_4GB, False, RECORDER, "1088m", TWELVE_K, "1088m", True),
+            # 4 GB Pi with bats: 608 MiB left < BNL's 768 -> fault, smallest build's numbers
+            (PI_4GB, True, RECORDER, None, BNL, "768m", False),
+            # 4 GB Pi with 512m Recorders: 608 MiB left < BNL's 768 -> fault, smallest numbers
+            (PI_4GB, False, 512, None, BNL, "768m", False),
+            # Tiny host (negative budget): still smallest build's numbers, never zero
+            (2048, False, RECORDER, None, BNL, "768m", False),
+            # Override below BNL's 768: fault, override kept (never zero)
+            (PI_8GB, False, RECORDER, "512m", BNL, "512m", False),
         ],
     )
-    def test_board(self, host: int, bats: bool, model: str) -> None:
-        assert _auto(host, bats=bats) == model
+    def test_choice_table(
+        self,
+        host: int,
+        bats: bool,
+        recorder_mib: int,
+        override: str | None,
+        model: RunnableModelKey,
+        limit: str,
+        fits: bool,
+    ) -> None:
+        health = HealthMonitor()
+        with capture_logs() as logs:
+            choice = choose(
+                "auto",
+                host_mib=host,
+                recorder_limit_mib=recorder_mib,
+                other_workers_mib=512 if bats else 0,
+                override=override,
+                health=health,
+            )
+
+        assert (choice.model, choice.memory_limit, choice.fits) == (model, limit, fits)
+        assert birdnet_model.mib(choice.memory_limit) > 0
+        comp = health.get_status()["components"]["birdnet"]
+        assert comp["required"] is False
+        assert comp["healthy"] is fits
+        fault_events = [e for e in logs if e["event"] == "birdnet.no_model_fits"]
+        if fits:
+            assert choice.fault is None
+            assert fault_events == []
+        else:
+            assert choice.model == SMALLEST
+            assert choice.fault is not None
+            assert str(memory_of(SMALLEST).limit_mib) in choice.fault
+            assert str(choice.budget_mib) in choice.fault
+            assert comp["state"] == "failed"
+            assert choice.fault in comp["details"]
+            assert len(fault_events) == 1
+            assert fault_events[0]["log_level"] == "error"
+            assert fault_events[0]["needed_mib"] == memory_of(SMALLEST).limit_mib
 
     def test_the_limit_is_the_models(self) -> None:
         choice = choose("auto", host_mib=PI_8GB, recorder_limit_mib=RECORDER, other_workers_mib=0)
         assert choice.memory_limit == memory_of(TWELVE_K).memory_limit == "1088m"
         assert choice.budget_mib == birdnet_budget_mib(PI_8GB, RECORDER, 0)
         assert not choice.overridden
-
-    def test_recorders_at_512_leave_less(self) -> None:
-        """A station gone back to 512m Recorders counts them so: 608 MiB left."""
-        choice = choose("auto", host_mib=PI_4GB, recorder_limit_mib=512, other_workers_mib=0)
-        assert choice.model == V24
-
-    def test_with_an_override_auto_fits_the_models_limit_into_it(self) -> None:
-        assert _auto(PI_4GB, override="1088m") == TWELVE_K
-        assert _auto(PI_8GB, override="1g") == BNL
-        assert _auto(PI_8GB, override="512m") == V24
+        assert choice.fits
 
     def test_a_value_a_later_release_dropped_runs_as_auto(self) -> None:
         choice = choose(
@@ -95,17 +130,19 @@ class TestAuto:
         )
         assert choice.model == TWELVE_K
         assert choice.setting == "birdnet-9 (as auto)"
+        assert choice.fits
 
 
 @pytest.mark.unit
 class TestANamedModel:
-    """A model the setting names runs, with its own limit or the override."""
+    """A V3.0 build the setting names runs, with its own limit or the override."""
 
-    @pytest.mark.parametrize("model", [TWELVE_K, FP16, BNL, V24])
+    @pytest.mark.parametrize("model", [TWELVE_K, FP16, BNL])
     def test_its_own_limit(self, model: RunnableModelKey) -> None:
         choice = choose(model, host_mib=PI_4GB, recorder_limit_mib=RECORDER, other_workers_mib=512)
         assert (choice.model, choice.memory_limit) == (model, memory_of(model).memory_limit)
         assert choice.budget_mib is None
+        assert choice.fits
 
     def test_the_override_replaces_the_limit(self) -> None:
         choice = choose(
@@ -148,7 +185,7 @@ class TestTheOverride:
 
 
 @pytest.mark.unit
-def test_the_registrys_limit_is_the_default_models() -> None:
-    """``compose.yml``'s template says the registry's limit; it is the default model's."""
+def test_the_registrys_limit_matches_4gb_template() -> None:
+    """``compose.yml``'s template keeps the 4 GB station budget limit."""
     birdnet = next(w for w in SYSTEM_WORKERS if w.name == "birdnet")
-    assert birdnet.memory_limit == memory_of(V24).memory_limit
+    assert birdnet.memory_limit == "512m"

@@ -365,6 +365,12 @@ class TestOpenApiBaselinesAndAdr0032Rules:
             release_version=release_version,
         )
         assert station_result.blocking == [], station_result.blocking
+        # ADR-0046 §6 (2026-12-28): pre-v1.0.0 declared narrowing removing
+        # birdnet-2.4 from BirdnetSettings.model is advisory until the next
+        # release refreshes openapi.prev.yaml.
+        for finding in station_result.advisory:
+            assert finding.kind == "enum_value_removed", finding
+            assert "birdnet-2.4" in finding.detail, finding
 
         fleet_result = contract_compat.check_openapi_compat(
             fleet_prev,
