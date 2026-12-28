@@ -25,7 +25,7 @@ from measure_birdnet_models import (
     recorder_cgroups,
 )
 from silvasonic.controller import birdnet_model
-from silvasonic.core.schemas.birdnet_models import BY_QUALITY, memory_of
+from silvasonic.core.schemas.birdnet_models import BY_QUALITY
 
 
 @pytest.mark.unit
@@ -54,7 +54,8 @@ class TestTheSameRuleAsTheController:
             recorder_limit_mib=256,
             other_workers_mib=512 if bats else 0,
         )
-        assert auto_choice(limits, BOARDS[board], bats=bats) == controller.model
+        expected = controller.model if controller.fits else None
+        assert auto_choice(limits, BOARDS[board], bats=bats) == expected
 
 
 @pytest.mark.unit
@@ -76,7 +77,9 @@ class TestTheProbeContainer:
     """Beside the Recorder: expendable, one CPU, no network, the station's image as it is."""
 
     def test_command(self, tmp_path: Path) -> None:
-        command = probe_command("birdnet-2.4", tmp_path / "a", tmp_path / "o", 54.3, 10.1)
+        command = probe_command(
+            "birdnet-plus-3.0-10k-bnl", tmp_path / "a", tmp_path / "o", 54.3, 10.1
+        )
 
         for flag in ("--pull=never", "--network=none", "--cpus=1", "--oom-score-adj=500"):
             assert flag in command
@@ -126,13 +129,18 @@ class TestEvaluate:
 
     @pytest.fixture
     def out(self, tmp_path: Path) -> Path:
-        v24 = _result("birdnet-2.4", [("Turdus merula", 0.9), ("Parus major", 0.6)], 200)
+        bnl = _result(
+            "birdnet-plus-3.0-10k-bnl", [("Turdus merula", 0.9), ("Parus major", 0.6)], 479
+        )
         twelve_k = _result(
             "birdnet-plus-3.0-12k",
             [("Turdus merula", 0.8), ("Nannus troglodytes", 0.7), ("Strix aluco", 0.3)],
             690,
         )
-        files = {"birdnet-2.4": (v24, [150, 180]), "birdnet-plus-3.0-12k": (twelve_k, [500, 680])}
+        files = {
+            "birdnet-plus-3.0-10k-bnl": (bnl, [400, 479]),
+            "birdnet-plus-3.0-12k": (twelve_k, [500, 680]),
+        }
         for model, (result, anon) in files.items():
             (tmp_path / f"{model}.json").write_text(json.dumps(result))
             (tmp_path / f"{model}.cgroup.json").write_text(json.dumps(_cgroup(anon)))
@@ -145,10 +153,15 @@ class TestEvaluate:
         assert (
             "| birdnet-plus-3.0-12k | 1.00 | 0.100 | 680 | 730 | 690 | 0.90 | 1088 | no" in report
         )
-        assert "| birdnet-2.4 | 1.00 | 0.100 | 180 | 230 | 200 | 0.90 | 320 | no" in report
-        assert "- Pi 5, 8 GB, bat worker on: birdnet-plus-3.0-12k" in report
         assert (
-            "only birdnet-plus-3.0-12k ['Nannus troglodytes'], only V2.4 ['Parus major']" in report
+            "| birdnet-plus-3.0-10k-bnl | 1.00 | 0.100 | 479 | 529 | 479 | 0.90 | 768 | no"
+            in report
+        )
+        assert "- Pi 5, 8 GB, bat worker on: birdnet-plus-3.0-12k" in report
+        assert "- Pi 5, 4 GB, bat worker on: none (hold)" in report
+        assert (
+            "only birdnet-plus-3.0-10k-bnl ['Parus major'], only 12K ['Nannus troglodytes']"
+            in report
         )
 
     def test_listen_list_strong_detections_only(self, out: Path) -> None:
@@ -157,15 +170,11 @@ class TestEvaluate:
         with (out / "listen.csv").open(encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         assert {(r["model"], r["scientific_name"]) for r in rows} == {
-            ("birdnet-2.4", "Turdus merula"),
-            ("birdnet-2.4", "Parus major"),
+            ("birdnet-plus-3.0-10k-bnl", "Turdus merula"),
+            ("birdnet-plus-3.0-10k-bnl", "Parus major"),
             ("birdnet-plus-3.0-12k", "Turdus merula"),
             ("birdnet-plus-3.0-12k", "Nannus troglodytes"),
         }
-
-    def test_today_v24s_limit_would_shrink(self) -> None:
-        """A reminder the evaluation makes plain: 512 MiB is more than V2.4's peak asks for."""
-        assert limit_for(180) < memory_of("birdnet-2.4").limit_mib
 
 
 @pytest.mark.unit

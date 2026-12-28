@@ -305,13 +305,13 @@ def _make_station_and_slot_b_fixture(
     # Model file on station
     model_data = b"BIRDNET-MODEL-BYTES" * 100
     model_sha = hashlib.sha256(model_data).hexdigest()
-    model_rel = "birdnet/model.tflite"
+    model_rel = "birdnet/model.onnx"
     model_file = root / "var/lib/silvasonic/models" / model_rel
     model_file.parent.mkdir(parents=True, exist_ok=True)
     model_file.write_bytes(model_data)
     models_spec = [
         {
-            "id": "birdnet-v2.4",
+            "id": "birdnet-v3.0-10k-bnl-fp16",
             "path": model_rel,
             "sha256": model_sha,
             "size_bytes": len(model_data),
@@ -739,7 +739,7 @@ class TestPreActivationVerificationR4:
         (fx["root"] / "etc/silvasonic/fleet.env").unlink()
 
         # Defect 4: model hash mismatch
-        mpath = fx["root"] / "var/lib/silvasonic/models/birdnet/model.tflite"
+        mpath = fx["root"] / "var/lib/silvasonic/models/birdnet/model.onnx"
         saved_model = mpath.read_bytes()
         mpath.write_bytes(b"CORRUPT-MODEL")
         f4 = step7.verify_slot_b_ready(

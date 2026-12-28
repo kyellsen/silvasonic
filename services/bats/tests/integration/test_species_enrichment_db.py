@@ -237,7 +237,7 @@ async def test_each_analyzer_looks_up_only_its_own_species(tmp_path: Path) -> No
             insert(Species).values(
                 id="turdus-merula",
                 analyzer="birdnet",
-                label_set="birdnet-2-4",
+                label_set="birdnet-plus-3-0-global-12k",
                 label=BLACKBIRD,
                 scientific_name="Turdus merula",
                 common_names={"en": "Eurasian Blackbird"},

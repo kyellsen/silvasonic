@@ -69,7 +69,7 @@ CATEGORY_VALIDATIONS: frozenset[str] = frozenset(get_args(CategoryValidation))
 #: is milestone v0.16.0 Phase 6).  Unknown categories default to ``unvalidated``
 #: in :func:`validation_of`.
 _CATEGORY_VALIDATION: dict[str, CategoryValidation] = {
-    # BirdNET+ V3.0 (mAP 0.552) and V2.4 (mAP 0.272) on the WABAD benchmark:
+    # BirdNET+ V3.0 (mAP 0.552 on the WABAD benchmark):
     # docs/adr/0046-permissive-analysis-models.md (§5).
     "bird": "benchmarked",
     # BSG-BAT: docs/development/research/prior_art_2026_11.md (§2.1) and

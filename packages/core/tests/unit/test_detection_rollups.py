@@ -34,7 +34,7 @@ RECORDINGS = {
     UNSYNCED_RECORDING: RecordingFacts(MICROPHONE, clock_synced=False),
 }
 NOON = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
-MODEL = "birdnet-2-4-55f3e405"
+MODEL = "birdnet-plus-3-0-10k-bnl-11111111"
 OTHER_MODEL = "birdnet-3-0-1-1486452f"
 
 

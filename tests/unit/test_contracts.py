@@ -1253,8 +1253,8 @@ class TestSchemaBoundaryInvariants:
     def test_model_asset_source_url_accepts_standard_https_url(self) -> None:
         asset = ModelAsset(
             id="model-test",
-            path="birdnet/v2.4/model.onnx",
-            source_url="https://example.invalid/models/v2.4/model.onnx?rev=1#sha",
+            path="birdnet/v3.0/model.onnx",
+            source_url="https://example.invalid/models/v3.0/model.onnx?rev=1#sha",
             size_bytes=128,
             sha256="a" * 64,
             license="MIT",
@@ -2039,8 +2039,8 @@ class TestSlotBundleContract:
             },
             "models": [
                 {
-                    "id": "birdnet-v2.4",
-                    "path": "birdnet/v2.4/model.tflite",
+                    "id": "birdnet-v3.0-10k-bnl-fp16",
+                    "path": "birdnet/BirdNET+_V3.0_Global_10K_FP16_BNL.onnx",
                     "sha256": "c" * 64,
                     "size_bytes": 12345678,
                 }

@@ -21,12 +21,12 @@
   ],
   "models": [
     {
-      "id": "birdnet-2.4-weights",
-      "path": "birdnet/v2.4/BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite",
-      "source_url": "https://zenodo.org/records/15050749/files/BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite",
-      "size_bytes": 51200000,
+      "id": "birdnet-v3.0-12k-fp32",
+      "path": "birdnet/BirdNET+_V3.0_Global_12K_FP32.onnx",
+      "source_url": "https://zenodo.org/api/records/24362980/files/BirdNET+_V3.0_Global_12K_FP32.onnx/content",
+      "size_bytes": 345175452,
       "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
-      "license": "CC-BY-NC-SA-4.0",
+      "license": "Apache-2.0",
       "future_quantization": "fp32"
     }
   ]

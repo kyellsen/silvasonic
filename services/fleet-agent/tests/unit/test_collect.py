@@ -244,7 +244,7 @@ class TestTimeline:
     async def test_mixed_model_422_selects_active_model_and_merges_other_analyzers(
         self, station_api: StationApi
     ) -> None:
-        old_id = "birdnet-2-4-55f3e405"
+        old_id = "birdnet-plus-3-0-10k-bnl-11111111"
         new_id = "birdnet-global-12k-3-0-1486452f"
         original_handle = station_api.handle
 
@@ -350,7 +350,7 @@ class TestTimeline:
         self, station_api: StationApi
     ) -> None:
         """Structured ``analyzer`` and ``model_ids`` on the 422 problem avoid prose parsing."""
-        old_id = "birdnet-2-4-55f3e405"
+        old_id = "birdnet-plus-3-0-10k-bnl-11111111"
         new_id = "birdnet-global-12k-3-0-1486452f"
         original_handle = station_api.handle
 

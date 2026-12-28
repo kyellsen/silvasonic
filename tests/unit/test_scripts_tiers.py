@@ -316,7 +316,7 @@ class TestRealPathTable:
             ["scripts/build_release.py"],
             ["services/bats/Containerfile"],
             ["services/gateway/Containerfile"],
-            ["services/birdnet/notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt"],
+            ["services/birdnet/src/silvasonic/birdnet/v3_downloads.sha256"],
             ["services/api/src/silvasonic/api/app.py"],
             ["packages/core/src/silvasonic/core/database/session.py"],
             ["tests/unit/test_scripts_check.py"],

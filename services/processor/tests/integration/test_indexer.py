@@ -1372,18 +1372,18 @@ class TestClockReanchorCorrection:
                 workspace_name=ws_name,
             )
             model = AnalysisModel(
-                id="birdnet-2.4-rc5test",
+                id="birdnet-plus-3.0-rc5test",
                 analyzer="birdnet",
-                name="BirdNET",
-                version="2.4",
+                name="BirdNET+",
+                version="3.0-12k",
                 weights_sha256="a" * 64,
-                license="MIT",
-                label_set="birdnet-2.4",
+                license="Apache-2.0",
+                label_set="birdnet-plus-3-0-global-12k",
             )
             sp_robin = Species(
                 id="erithacus-rubecula",
                 analyzer="birdnet",
-                label_set="birdnet-2.4",
+                label_set="birdnet-plus-3-0-global-12k",
                 label="Erithacus rubecula_European Robin",
                 scientific_name="Erithacus rubecula",
                 common_names={"en": "European Robin"},
@@ -1392,7 +1392,7 @@ class TestClockReanchorCorrection:
             sp_blackbird = Species(
                 id="turdus-merula",
                 analyzer="birdnet",
-                label_set="birdnet-2.4",
+                label_set="birdnet-plus-3-0-global-12k",
                 label="Turdus merula_Eurasian Blackbird",
                 scientific_name="Turdus merula",
                 common_names={"en": "Eurasian Blackbird"},
@@ -1710,18 +1710,18 @@ class TestClockReanchorCorrection:
                 workspace_name=ws_name,
             )
             model = AnalysisModel(
-                id="birdnet-2.4-rc5race",
+                id="birdnet-plus-3.0-rc5race",
                 analyzer="birdnet",
-                name="BirdNET",
-                version="2.4",
+                name="BirdNET+",
+                version="3.0-12k",
                 weights_sha256="b" * 64,
-                license="MIT",
-                label_set="birdnet-2.4",
+                license="Apache-2.0",
+                label_set="birdnet-plus-3-0-global-12k",
             )
             sp_robin = Species(
                 id="erithacus-rubecula",
                 analyzer="birdnet",
-                label_set="birdnet-2.4",
+                label_set="birdnet-plus-3-0-global-12k",
                 label="Erithacus rubecula_European Robin",
                 scientific_name="Erithacus rubecula",
                 common_names={"en": "European Robin"},
@@ -1730,7 +1730,7 @@ class TestClockReanchorCorrection:
             sp_blackbird = Species(
                 id="turdus-merula",
                 analyzer="birdnet",
-                label_set="birdnet-2.4",
+                label_set="birdnet-plus-3-0-global-12k",
                 label="Turdus merula_Eurasian Blackbird",
                 scientific_name="Turdus merula",
                 common_names={"en": "Eurasian Blackbird"},

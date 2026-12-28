@@ -183,7 +183,7 @@ _NETWORK_EXCEPTIONS: dict[str, str] = {
 
 _MDWE_EXCEPTIONS: dict[str, str] = {
     "silvasonic-processor.service": "soundfile/cffi dynamic FFI closures require W^X exemption.",
-    "silvasonic-birdnet.service": "ONNX Runtime / LiteRT JIT code generation requires W^X.",
+    "silvasonic-birdnet.service": "ONNX Runtime JIT code generation requires W^X.",
     "silvasonic-bats.service": "ONNX Runtime JIT execution requires W^X.",
 }
 

@@ -83,7 +83,7 @@ class TestPython315WatchLogic:
             "onnxruntime-1.33.0-cp315-cp315-manylinux_2_28_x86_64.whl"
         ) == {"x86_64"}
         assert watch.wheel_supports_cp315_linux(
-            "ai_edge_litert-2.5.0-cp315-cp315-manylinux_2_27_aarch64.whl"
+            "soxr-1.0.0-cp315-cp315-manylinux_2_27_aarch64.whl"
         ) == {"aarch64"}
         # Free-threaded cp315t alone is NOT standard CPython 3.15
         assert (
@@ -111,11 +111,10 @@ class TestPython315WatchLogic:
             "aarch64",
         }
 
-    def test_extracts_both_known_blockers_from_real_uv_lock(self) -> None:
+    def test_extracts_known_blocker_from_real_uv_lock(self) -> None:
         packages = watch.extract_cp314_linux_packages(_ROOT / "uv.lock")
         names = {pkg.name for pkg in packages}
 
-        assert "ai-edge-litert" in names
         assert "onnxruntime" in names
         # Pure-Python packages must not be listed as cp314 blockers
         assert "fastapi" not in names
@@ -155,11 +154,11 @@ class TestPython315WatchLogic:
         lock.write_text(
             f"""
 [[package]]
-name = "ai-edge-litert"
-version = "2.4.1"
+name = "soxr"
+version = "0.5.0"
 wheels = [
-  {{ url = "{base}/ai_edge_litert-2.4.1-cp314-cp314-manylinux_2_27_x86_64.whl" }},
-  {{ url = "{base}/ai_edge_litert-2.4.1-cp314-cp314-manylinux_2_27_aarch64.whl" }},
+  {{ url = "{base}/soxr-0.5.0-cp314-cp314-manylinux_2_27_x86_64.whl" }},
+  {{ url = "{base}/soxr-0.5.0-cp314-cp314-manylinux_2_27_aarch64.whl" }},
 ]
 
 [[package]]
@@ -175,16 +174,16 @@ wheels = [
         issue_body = tmp_path / "issue.md"
         monkeypatch.setenv("GITHUB_OUTPUT", str(out_file))
 
-        litert_x86 = "ai_edge_litert-2.5.0-cp315-cp315-manylinux_2_27_x86_64.whl"
-        litert_arm = "ai_edge_litert-2.5.0-cp315-cp315-manylinux_2_27_aarch64.whl"
+        soxr_x86 = "soxr-1.0.0-cp315-cp315-manylinux_2_27_x86_64.whl"
+        soxr_arm = "soxr-1.0.0-cp315-cp315-manylinux_2_27_aarch64.whl"
         payloads: dict[str, dict[str, Any]] = {
-            "ai-edge-litert": {
-                "info": {"version": "2.5.0"},
+            "soxr": {
+                "info": {"version": "1.0.0"},
                 "releases": {
-                    "2.5.0": [
-                        {"filename": litert_x86, "yanked": False},
+                    "1.0.0": [
+                        {"filename": soxr_x86, "yanked": False},
                         # aarch64 wheel is yanked -> still blocked!
-                        {"filename": litert_arm, "yanked": True},
+                        {"filename": soxr_arm, "yanked": True},
                     ]
                 },
             },
@@ -217,7 +216,7 @@ wheels = [
         assert len(results) == 2
         out_text = out_file.read_text(encoding="utf-8")
         assert "all_ready=false" in out_text
-        assert "blockers=ai-edge-litert" in out_text
+        assert "blockers=soxr" in out_text
 
     def test_ready_writes_upgrade_checklist_when_all_blockers_clear(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -229,10 +228,10 @@ wheels = [
         lock.write_text(
             f"""
 [[package]]
-name = "ai-edge-litert"
-version = "2.4.1"
+name = "soxr"
+version = "0.5.0"
 wheels = [
-  {{ url = "{base}/ai_edge_litert-2.4.1-cp314-cp314-manylinux_2_27_x86_64.whl" }},
+  {{ url = "{base}/soxr-0.5.0-cp314-cp314-manylinux_2_27_x86_64.whl" }},
 ]
 
 [[package]]
@@ -279,5 +278,5 @@ wheels = [
         body = issue_body.read_text(encoding="utf-8")
         assert "ADR-0043" in body
         assert "uv lock -p 3.15" in body
-        assert "`ai-edge-litert`" in body
+        assert "`soxr`" in body
         assert "`onnxruntime`" in body

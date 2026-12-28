@@ -591,7 +591,7 @@ jobs:
 
           whl_path = cache_dir / "offline-pkg-1.0.whl"
           with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              zf.writestr("pkg/offline-member.tflite", member_bytes)
+              zf.writestr("pkg/offline-member.onnx", member_bytes)
           whl_sha = hashlib.sha256(whl_path.read_bytes()).hexdigest()
           whl_url = "https://127.0.0.1:1/wheels/offline-pkg-1.0.whl"
 
@@ -630,14 +630,14 @@ jobs:
                   },
                   {
                       "id": "proof6-archive",
-                      "path": "birdnet/offline-member.tflite",
+                      "path": "birdnet/offline-member.onnx",
                       "source_url": whl_url,
                       "size_bytes": len(member_bytes),
                       "sha256": hashlib.sha256(member_bytes).hexdigest(),
                       "license": "MIT",
                       "archive_url": whl_url,
                       "archive_sha256": whl_sha,
-                      "archive_member": "pkg/offline-member.tflite",
+                      "archive_member": "pkg/offline-member.onnx",
                   },
               ],
           }
@@ -673,7 +673,7 @@ jobs:
             "$CACHE_TARBALL" \
             > "$OFFLINE_WORK/cache-ok.json"
           test -f "$CACHE_ROOT/var/lib/silvasonic/models/birdnet/offline-direct.onnx"
-          test -f "$CACHE_ROOT/var/lib/silvasonic/models/birdnet/offline-member.tflite"
+          test -f "$CACHE_ROOT/var/lib/silvasonic/models/birdnet/offline-member.onnx"
 
           # 6c. Remove one cached model and retry on a clean models/ dir -> must fail offline (exit 4).
           rm -f "$POPULATED_CACHE/birdnet/offline-direct.onnx"

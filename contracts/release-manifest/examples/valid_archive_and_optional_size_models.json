@@ -24,11 +24,11 @@
   ],
   "models": [
     {
-      "id": "birdnet-v2.4-labels-de",
-      "path": "birdnet/BirdNET_GLOBAL_6K_V2.4_Labels_de.txt",
-      "source_url": "https://raw.githubusercontent.com/birdnet-team/BirdNET-Analyzer/63871af6de567e1f12b86d2b7dec9f2d31aad90f/birdnet_analyzer/labels/V2.4/BirdNET_GLOBAL_6K_V2.4_Labels_de.txt",
-      "sha256": "57c1cad5221ea12d993e76274b2d74a965a143893d96ba2c3473b3b060047b84",
-      "license": "CC-BY-NC-SA-4.0"
+      "id": "birdnet-v3.0-license",
+      "path": "birdnet/MODEL_LICENSE.txt",
+      "source_url": "https://zenodo.org/api/records/24362980/files/MODEL_LICENSE.txt/content",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "license": "Apache-2.0"
     },
     {
       "id": "birdnet-v3.0-geomodel-14k-fp32",

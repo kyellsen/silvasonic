@@ -269,7 +269,7 @@ class TestWorkerMarkerZeroHeavyImports:
             "import sys, silvasonic.core.worker_marker\n"
             "forbidden = (\n"
             "    'numpy', 'scipy', 'soundfile', 'soxr', 'onnxruntime',\n"
-            "    'ai_edge_litert', 'torch', 'silvasonic.analysis',\n"
+            "    'torch', 'silvasonic.analysis',\n"
             "    'pydantic', 'sqlalchemy', 'structlog',\n"
             ")\n"
             "loaded = sorted(m for m in forbidden if m in sys.modules)\n"

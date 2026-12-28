@@ -15,8 +15,8 @@
   },
   "models": [
     {
-      "id": "birdnet-v2.4",
-      "path": "birdnet/v2.4/model.tflite",
+      "id": "birdnet-v3.0-10k-bnl-fp16",
+      "path": "birdnet/BirdNET+_V3.0_Global_10K_FP16_BNL.onnx",
       "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "extra_hint": "ignored"
     }

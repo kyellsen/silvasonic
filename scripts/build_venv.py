@@ -111,7 +111,6 @@ BASE_REQUIRED_IMPORTS: tuple[str, ...] = (
     "silvasonic.core.database.recover",
     "silvasonic.core.enrichment",
     "onnxruntime",
-    "ai_edge_litert",
     "numpy",
     "soundfile",
     "soxr",
@@ -142,11 +141,6 @@ DEBIAN13_ALLOWED_NEEDED: frozenset[str] = frozenset(
         "ld-linux-x86-64.so.2",
     }
 )
-
-#: Optional third-party hardware NPU accelerator plugin subtrees whose vendor SDK
-#: ``DT_NEEDED`` entries (e.g. Qualcomm QNN / Intel OpenVINO) are never loaded on
-#: CPU stations.  ``GLIBC <= 2.41`` is still enforced on these libraries.
-OPTIONAL_DT_NEEDED_SUBPATHS: tuple[tuple[str, ...], ...] = (("ai_edge_litert", "vendors"),)
 
 _ARCH_TO_ELF_MACHINE: dict[str, int] = {
     "amd64": 62,
@@ -1034,16 +1028,6 @@ def glibc_exceeds_ceiling(version: tuple[int, ...], ceiling: tuple[int, ...]) ->
     return padded_ver > padded_ceil
 
 
-def _is_optional_vendor_plugin(rel_path: str) -> bool:
-    parts = Path(rel_path).parts
-    for pattern in OPTIONAL_DT_NEEDED_SUBPATHS:
-        span = len(pattern)
-        for idx in range(len(parts) - span + 1):
-            if parts[idx : idx + span] == pattern:
-                return True
-    return False
-
-
 def _origin_library_in_tree(soname: str, so_path: Path, release_dir: Path) -> bool:
     if not soname.startswith("$ORIGIN/"):
         return False
@@ -1078,18 +1062,17 @@ def check_elf_abi_outputs(
                 f"GLIBC_{ceiling}"
             )
 
-    if not _is_optional_vendor_plugin(rel_path):
-        for soname in sorted(set(_NEEDED_RE.findall(readelf_d))):
-            if soname in allowed_needed:
-                continue
-            if soname in bundled_sonames:
-                continue
-            if _origin_library_in_tree(soname, so_path, release_dir):
-                continue
-            errors.append(
-                f"{rel_path}: disallowed external DT_NEEDED library {soname!r} "
-                f"(neither bundled in release tree nor in Debian 13 allowlist)"
-            )
+    for soname in sorted(set(_NEEDED_RE.findall(readelf_d))):
+        if soname in allowed_needed:
+            continue
+        if soname in bundled_sonames:
+            continue
+        if _origin_library_in_tree(soname, so_path, release_dir):
+            continue
+        errors.append(
+            f"{rel_path}: disallowed external DT_NEEDED library {soname!r} "
+            f"(neither bundled in release tree nor in Debian 13 allowlist)"
+        )
 
     return errors
 

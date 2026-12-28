@@ -235,7 +235,6 @@ def _make_stage2_fixture(
         dst_birdnet = repo / "services" / "birdnet" / "src" / "silvasonic" / "birdnet"
         dst_birdnet.mkdir(parents=True)
         for pin_name in (
-            "v24_common_names.sha256",
             "v3_downloads.sha256",
             "v3_unpacked.sha256",
         ):

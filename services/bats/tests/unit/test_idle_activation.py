@@ -48,7 +48,6 @@ _FORBIDDEN_MODULES = (
     "soundfile",
     "soxr",
     "onnxruntime",
-    "ai_edge_litert",
     "torch",
 )
 #: Warm-cache idle RSS requirement (Ruling E-1): ~86 MiB measured when reading
@@ -588,7 +587,6 @@ FORBIDDEN = (
     "soundfile",
     "soxr",
     "onnxruntime",
-    "ai_edge_litert",
     "torch",
     "httpx",
 )
