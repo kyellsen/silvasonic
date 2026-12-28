@@ -1,0 +1,6979 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Bioacoustic Monitoring System Documentation">
+      
+      
+        <meta name="author" content="Silvasonic Team">
+      
+      
+        <link rel="canonical" href="https://docs.silvasonic.de/arch/contracts/network_helper/">
+      
+      
+        <link rel="prev" href="../slot_bundle/">
+      
+      
+        <link rel="next" href="../../../services/controller/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../../../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
+    
+    
+      
+        <title>Network Helper - Silvasonic</title>
+      
+    
+    
+      <link rel="stylesheet" href="../../../assets/stylesheets/main.57a0d79d.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    <body dir="ltr">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#contract-network-helper" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href="../../.." title="Silvasonic" class="md-header__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Silvasonic
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Network Helper
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href="../../.." title="Silvasonic" class="md-nav__button md-logo" aria-label="Silvasonic" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Silvasonic
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/kyellsen/silvasonic" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../.." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../AGENTS/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agents
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../VISION/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vision
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../ROADMAP/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Roadmap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../STRUCTURE/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Documentation Structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Architecture
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../filesystem_governance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Filesystem Governance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../messaging_patterns/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Messaging Patterns & Protocols
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../port_allocation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Port Allocation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../microphone_profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Microphone Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../lite_station/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lite Station (Pi Zero 2 W)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../lifecycle-configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lifecycle & Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Station API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6_8" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_6_8" id="__nav_6_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data Contracts
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_6_8_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_6_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Data Contracts
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../recorder_config/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Config
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../service_status/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Status
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../segment_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Segment Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release_manifest/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Manifest
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../fleet_report/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Report
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migration_journal/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migration Journal
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../slot_bundle/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Slot Bundle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-purpose" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Purpose
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-transport-framing-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Transport &amp; Framing (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-order-of-checks-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Order of Checks (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-error-codes-field-mapping-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Error Codes &amp; Field Mapping (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Error Codes &amp; Field Mapping (AS-IS)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-wire-error-codes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 Wire Error Codes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-field-validation-codes-errorerrors" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 Field Validation Codes (error.errors)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-strict-value-type-rules-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Strict Value &amp; Type Rules (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-time-limits-trial-outcomes-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Time Limits &amp; Trial Outcomes (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-secret-hygiene-passwords-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Secret Hygiene — Passwords (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-socket-ownership-mode-peer-authentication-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Socket Ownership, Mode &amp; Peer Authentication (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#9-environment-variables-readiness-exit-codes-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Environment Variables, Readiness &amp; Exit Codes (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#10-on-disk-state-files-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10. On-Disk State Files (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="10. On-Disk State Files (AS-IS)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#101-last_trialjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10.1 last_trial.json
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#102-wifi-country" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10.2 wifi-country
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#11-compatibility-b-2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        11. Compatibility (B-2)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#12-rule-coverage-index-wire_vectorsjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        12. Rule Coverage Index (wire_vectors.json)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#13-case-file-vocabulary-wire_vectorsjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13. Case File Vocabulary (wire_vectors.json)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="13. Case File Vocabulary (wire_vectors.json)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#131-top-level-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.1 Top-Level Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#132-helper_cases-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.2 helper_cases Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#133-given-stand-in-state-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.3 given Stand-In State Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#134-operator_cases-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.4 operator_cases Keys
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="13.4 operator_cases Keys">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#recovery-scenarios" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Recovery scenarios
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#135-client_cases-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.5 client_cases Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Services
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Services
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Database Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Redis Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../frontend_design_system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    UI/UX Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../frontend_features/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Feature Specs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../web_interface_shell/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface Shell
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/weather/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Weather Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/tailscale/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Tailscale Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/fleet_agent/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet-Agent Service
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Central Applications
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Central Applications
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../services/fleet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_9" >
+        
+          
+          <label class="md-nav__link" for="__nav_9" id="__nav_9_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Deployment
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_9_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_9">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Deployment
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../deployment/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../deployment/fleet_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Fleet Server
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_10" >
+        
+          
+          <label class="md-nav__link" for="__nav_10" id="__nav_10_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADRs
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_10_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_10">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    ADRs
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0001-use-uv/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0001: Use uv
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0002-use-pyproject-toml/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0002: Use pyproject.toml
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0003-frontend-architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0003: Frontend Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0004-use-podman/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0004: Use Podman
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0005-two-worlds-separation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0005: Two-Worlds Separation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0006-bind-mounts-over-volumes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0006: Bind Mounts over Volumes
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0007-rootless-os-compliance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0007: Rootless OS Compliance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0008-domain-driven-isolation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0008: Domain-Driven Isolation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0009-zero-trust-data-sharing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0009: Zero-Trust Data Sharing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0010-naming-conventions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0010: Naming Conventions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0011-audio-recording-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0011: Audio Recording Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0012-use-pydantic/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0012: Use Pydantic
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0013-tier2-container-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0013: Tier 2 Container Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0014-dual-deployment-strategy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0014: Dual Deployment Strategy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0015-nvme-only-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0015: NVMe-Only Storage Policy
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0016-hybrid-yaml-db-profiles/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0016: Hybrid YAML/DB Profiles
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0017-service-state-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0017: Service State Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0018-worker-pull-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0018: Worker Pull Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0019-unified-service-infrastructure/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0019: Unified Service Infrastructure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0020-resource-limits-qos/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0020: Resource Limits & QoS
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0021-frontend-design-system/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0021: Frontend Design System
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0022-live-log-streaming/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0022: Live Log Streaming
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0023-configuration-management/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0023: Configuration Management
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0024-ffmpeg-audio-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0024: FFmpeg Audio Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0025-recordings-standard-table/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0025: Recordings Standard Table
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0026-timescaledb-edge-analytics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0026: TimescaleDB Edge Analytics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0027-birdnet-inference-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0027: BirdNET Inference Engine
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0028-logging-cadence-and-stats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0028: Logging Cadence & Stats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0029-system-worker-orchestration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0029: System Worker Orchestration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0030-database-resilience/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0030: Database Runtime Resilience
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0031-runtime-tuning-snapshot-refresh/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0031: Runtime Tuning Snapshot Refresh
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0032-api-first-station-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0032: API-First Station Contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0033-unified-naming-and-global-identifiers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0033: Unified Naming and Global Identifiers
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0034-authentication-and-authorization/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0034: Authentication and Authorization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0035-https-and-certificates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0035: HTTPS and Certificates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0036-svelte-spa-frontend/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0036: Svelte SPA Frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0037-sqlite-station-database/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0037: SQLite Station Database
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0038-connection-classes-and-upload-path/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0038: Connection Classes and Upload Path
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0039-schema-migrations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0039: Schema Migrations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0040-storage-classes/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0040: Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0041-service-status-and-logs-without-redis/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0041: Status and Logs without Redis
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0042-native-units-rust-first/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0042: Native systemd Units & Rust-First
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0043-python-3-14/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0043: Python 3.14
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0044-rollout-and-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0044: Rollout, A/B OS Images and Pull Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0045-rust-signal-kernels/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0045: Rust Signal Kernels
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0046-permissive-analysis-models/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0046: Permissive Analysis Models
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0047-fleet-stage-1-status-reports/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0047: Fleet Stage 1 Status Reports
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0048-network-setup-wifi/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0048: Network Setup of a Station — Wi-Fi
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0049-reference-hardware-media-and-platforms/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0049: Reference Hardware, Storage Media and Platforms
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0050-fleet-platform-identity-and-tenancy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0050: Fleet Platform Identity, Tenancy and Remote Access
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0051-rust-recorder-and-flac-first-storage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0051: Native Rust Recorder & FLAC-First Storage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0053-environmental-data-model-and-sources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0053: Environmental Data Model and Sources
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0055-agent-native-access-mcp/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0055: Agent-Native Access (MCP)
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0056-station-state-layout-for-ab-updates/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0056: Station State Layout for A/B Updates
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0057-provisioning-new-stations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0057: Provisioning New Stations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0058-central-applications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0058: Central Applications
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0059-station-services-to-rust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0059: Station Services to Rust
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_11" >
+        
+          
+          <label class="md-nav__link" for="__nav_11" id="__nav_11_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Development
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_11_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_11">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Development
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_1_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.1.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_3_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.3.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_4_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.4.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_5_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.5.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_6_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.6.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_7_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_7_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.7.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_8_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_8_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.8.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_9_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_9_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_9_2/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.2
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_9_3/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.3
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_9_4/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.4
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_9_5/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.5
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_9_6/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.9.6
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_10_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.10.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_11_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.11.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_12_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.12.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_13_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.13.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_14_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.14.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_15_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.15.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_16_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.16.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_0_17_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v0.17.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_1_0_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.0.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_1_2_0/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone v1.2.0
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/milestone_fleet_stage_1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Fleet Stage 1
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/milestones/_template/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Milestone Template
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/commit/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Commit Message Guidelines
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/service_blueprint/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Service Blueprint
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/testing/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Testing Guide
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/release_checklist/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Release Checklist
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/research/prior_art_2026_11/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Prior-Art Survey 2026-11
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/research/bsg_bat_check_2026_12/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BSG-BAT Model Check 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../development/research/container_exit_inventory/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Container Exit Inventory 2026-12
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_12" >
+        
+          
+          <label class="md-nav__link" for="__nav_12" id="__nav_12_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    User Stories
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_12_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_12">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    User Stories
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/controller/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Controller
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/recorder/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recorder
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/birdnet/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    BirdNET
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/bats/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bats
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/processor/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Processor
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/gateway/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gateway
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/icecast/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Icecast
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/cloud_sync/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Cloud Sync
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/web_interface/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Web-Interface
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/dashboard/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Dashboard
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../user_stories/api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../hardware/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hardware
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../glossary/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Glossary
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-purpose" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Purpose
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-transport-framing-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. Transport &amp; Framing (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-order-of-checks-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Order of Checks (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-error-codes-field-mapping-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Error Codes &amp; Field Mapping (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Error Codes &amp; Field Mapping (AS-IS)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-wire-error-codes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 Wire Error Codes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-field-validation-codes-errorerrors" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 Field Validation Codes (error.errors)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-strict-value-type-rules-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Strict Value &amp; Type Rules (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-time-limits-trial-outcomes-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Time Limits &amp; Trial Outcomes (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-secret-hygiene-passwords-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Secret Hygiene — Passwords (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#8-socket-ownership-mode-peer-authentication-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        8. Socket Ownership, Mode &amp; Peer Authentication (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#9-environment-variables-readiness-exit-codes-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        9. Environment Variables, Readiness &amp; Exit Codes (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#10-on-disk-state-files-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10. On-Disk State Files (AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="10. On-Disk State Files (AS-IS)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#101-last_trialjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10.1 last_trial.json
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#102-wifi-country" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        10.2 wifi-country
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#11-compatibility-b-2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        11. Compatibility (B-2)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#12-rule-coverage-index-wire_vectorsjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        12. Rule Coverage Index (wire_vectors.json)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#13-case-file-vocabulary-wire_vectorsjson" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13. Case File Vocabulary (wire_vectors.json)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="13. Case File Vocabulary (wire_vectors.json)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#131-top-level-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.1 Top-Level Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#132-helper_cases-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.2 helper_cases Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#133-given-stand-in-state-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.3 given Stand-In State Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#134-operator_cases-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.4 operator_cases Keys
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="13.4 operator_cases Keys">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#recovery-scenarios" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Recovery scenarios
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#135-client_cases-keys" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        13.5 client_cases Keys
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="contract-network-helper">Contract: <code>network-helper</code><a class="headerlink" href="#contract-network-helper" title="Permanent link">&para;</a></h1>
+<blockquote>
+<p><strong>Status:</strong> Normative (<strong>AS-IS</strong> wire protocol, framing, peer auth, D-Bus safety rules, and <code>last_trial.json</code> persistence) · <strong>Version:</strong> <code>1.0.0</code>
+<strong>Source Model:</strong> <code>silvasonic.core.schemas.network.NetworkHelperContract</code> (with all eight <code>*Request</code> / <code>*Args</code> / <code>*Response</code> models, <code>ErrorResponse</code>, <code>HelperError</code>, <code>HelperFieldError</code>, and <code>WifiTrial</code>)
+<strong>JSON Schema:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/schema.json"><code>contracts/network-helper/schema.json</code></a>
+<strong>Golden Messages:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/messages/"><code>contracts/network-helper/messages/</code></a> (32 canonical fixtures)
+<strong>Wire &amp; Client Cases:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json"><code>contracts/network-helper/examples/wire_vectors.json</code></a>
+<strong>Authority:</strong> <a href="../../../adr/0048-network-setup-wifi/">ADR-0048</a>, <a href="../../../adr/0042-native-units-rust-first/">ADR-0042</a> (§2.2, §2.4, §2.10, B-2), <a href="../../../adr/0059-station-services-to-rust/">ADR-0059</a> (§2.1)</p>
+</blockquote>
+<h2 id="1-purpose">1. Purpose<a class="headerlink" href="#1-purpose" title="Permanent link">&para;</a></h2>
+<p><strong>AS-IS:</strong> The network helper is the single privileged host daemon that talks to NetworkManager over the system D-Bus to read station uplink state, scan for Wi-Fi networks, manage Wi-Fi client profiles, toggle the Wi-Fi radio, persist the regulatory country, and run checkpoint-guarded connection trials. The Station API is its sole client over a local Unix domain socket.</p>
+<p>This contract defines the complete process boundary — wire schema, framing, check order, error mapping, strictness, secret hygiene, socket hardening, environment variables, exit codes, readiness signalling, and on-disk state files — so implementations are drop-in interchangeable without touching the Station API. Two implementations exist and pass the black-box integration suite (<code>services/network-helper/tests/integration/</code>): the Python implementation (<code>services/network-helper</code>) and the Rust implementation (<code>crates/silvasonic-network-helper</code>, <a href="../../../adr/0059-station-services-to-rust/">ADR-0059</a> step 1). Stage 2 stations run the Rust binary (<code>/opt/silvasonic/current/bin/silvasonic-network-helper</code>, off by default behind <code>/etc/silvasonic/network-helper.enabled</code>); the Python implementation stays in the repository and in the Stage 2 release's venv for one more release (started by no Stage 2 station unit, kept for comparison and as the judge in the suites) and is removed in the release after the one that proves the exchange on a station (<strong>TO-BE</strong>).</p>
+<h2 id="2-transport-framing-as-is">2. Transport &amp; Framing (AS-IS)<a class="headerlink" href="#2-transport-framing-as-is" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Transport:</strong> Stream Unix domain socket (<code>AF_UNIX</code>, <code>SOCK_STREAM</code>). [rule: <code>operator.readiness_and_mode</code>]</li>
+<li><strong>One request per connection:</strong> The client opens a connection, writes one UTF-8 JSON object terminated by LF (<code>\n</code>, <code>0x0a</code>), reads one compact UTF-8 JSON object terminated by LF (<code>\n</code>), and the helper closes the connection immediately after writing and draining the response. [rule: <code>framing.one_request_per_connection</code>]</li>
+<li><strong>Maximum message size (<code>MAX_MESSAGE_BYTES = 65536</code> bytes, 64 KiB, LF included):</strong> [rule: <code>framing.size_limit</code>, <code>framing.max_response_and_errors_limit</code>, <code>framing.oversized_success_fallback</code>]<ul>
+<li>A request of up to and including <code>65536</code> bytes (at most <code>65535</code> payload bytes plus <code>\n</code>) is accepted.</li>
+<li>A request exceeding <code>65536</code> bytes (more than <code>65535</code> bytes before <code>\n</code>, or <code>65537+</code> bytes total) is rejected with <code>unreadable.error</code> (<code>{"v":1,"id":null,"ok":false,"error":{"code":"invalid","detail":"The request is not a JSON object with an id"}}\n</code>) and the connection is closed.</li>
+<li>A helper response NEVER exceeds <code>65536</code> bytes (LF included), and validation <code>error.errors</code> contains at most <code>20</code> entries (<code>MAX_FIELD_ERRORS = 20</code>); if an error response would still exceed <code>65536</code> bytes, <code>errors</code> is dropped, and any other oversized response (such as an oversized <code>list_networks</code> result) falls back to a compact <code>internal</code> error envelope (<code>&lt;= 65536</code> bytes).</li>
+<li>The Station API client refuses to send any encoded request larger than <code>65536</code> bytes before touching the socket (<code>422 validation_failed</code>), and treats any response larger than <code>65536</code> bytes as <code>503 network_unavailable</code>.</li>
+</ul>
+</li>
+<li><strong>Second line on the same connection:</strong> Ignored. The helper reads exactly one line, writes one response line, and closes the connection; any second line written on the same socket is never parsed or executed. [rule: <code>framing.one_request_per_connection</code>]</li>
+<li><strong>Half line (EOF before <code>\n</code>):</strong> The helper closes the connection with <strong>no response</strong> (0 bytes). [rule: <code>framing.half_line</code>]</li>
+<li><strong>Empty or whitespace-only line (<code>\n</code>, <code>"   \n"</code>):</strong> Fails JSON decoding; the helper answers with <code>unreadable.error</code> (<code>id: null</code>, <code>code: "invalid"</code>) and closes. [rule: <code>framing.empty_line</code>]</li>
+<li><strong>Strict UTF-8 &amp; RFC 8259 JSON:</strong> The line must be valid UTF-8 without a byte order mark (UTF-8 BOM <code>0xEF 0xBB 0xBF</code>, UTF-16BE/LE, and invalid UTF-8 bytes are all rejected) and must conform to standard RFC 8259 JSON (non-standard tokens <code>NaN</code>, <code>Infinity</code>, and <code>-Infinity</code>, duplicate JSON object keys such as <code>{"v":2,"v":1,...}</code>, escaped lone surrogates such as <code>"\ud800"</code> in any key or value, and excessively nested inputs that exceed parser recursion limits are rejected; a program chooses its own limit, at least 32 levels where no request needs more than three, and whether the refusal of a deeper one still echoes a readable <code>id</code> is left open). Any failure answers with <code>unreadable.error</code> (<code>id: null</code>, <code>code: "invalid"</code>) and closes without logging a traceback. [rule: <code>framing.non_utf8</code>, <code>framing.strict_json</code>]</li>
+<li><strong>Compact response encoding:</strong> Responses are serialized as single-line UTF-8 JSON with <code>separators=(",", ":")</code> and trailing <code>\n</code>. Null optional envelope keys (<code>result</code> on error, <code>error</code> on success, <code>detail</code>/<code>errors</code> when null inside <code>error</code>) are omitted, whereas <code>"id": null</code> is always kept on <code>unreadable.error</code>. [rule: <code>framing.empty_line</code>, <code>ops.remove_network</code>]</li>
+</ul>
+<h2 id="3-order-of-checks-as-is">3. Order of Checks (AS-IS)<a class="headerlink" href="#3-order-of-checks-as-is" title="Permanent link">&para;</a></h2>
+<p>Every incoming connection passes through the following checks in strict order; the first failure terminates handling:</p>
+<ol>
+<li><strong>Peer identity (<code>SO_PEERCRED</code>):</strong> Checked immediately on <code>accept()</code>, before reading any byte. An unauthorized peer receives <strong>no response</strong> (connection closed immediately with 0 bytes) and logs <code>network_helper.peer_rejected</code>. [rule: <code>order.peer_first</code>]</li>
+<li><strong>Framing, read timeout, and size limit:</strong> Reads until <code>\n</code> with a <code>65536</code>-byte limit (LF included) and a <code>5.0 s</code> read timeout. EOF before <code>\n</code> or read timeout closes with <strong>no response</strong> (0 bytes); exceeding <code>65536</code> bytes answers <code>unreadable.error</code> (<code>v: 1</code>, <code>id: null</code>, <code>ok: false</code>, <code>error.code: "invalid"</code>). [rule: <code>framing.half_line</code>, <code>framing.read_timeout</code>, <code>framing.size_limit</code>]</li>
+<li><strong>Strict UTF-8, JSON object, and canonical UUID <code>id</code>:</strong> The line must be strict UTF-8 (no BOM, no UTF-16), decode as strict RFC 8259 JSON (no <code>NaN</code>/<code>Infinity</code>) to a JSON object (<code>{...}</code>), and carry string <code>id</code> matching <code>^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$</code>. Any failure answers <code>unreadable.error</code> (<code>id: null</code>, <code>code: "invalid"</code>). From step 4 onward, the helper always echoes the request's <code>id</code> in <strong>canonical lowercase hyphenated form</strong> (uppercase hex digits are accepted on input and normalised to lowercase). [rule: <code>order.json_before_version</code>, <code>order.id_canonical_lowercase</code>]</li>
+<li><strong>Protocol version (<code>v</code>):</strong> <code>v</code> must be the exact JSON integer <code>1</code> (never omitted, <code>null</code>, boolean <code>true</code>/<code>false</code>, float <code>1.0</code>, string <code>"1"</code>, or any integer other than <code>1</code>). Failure answers <code>unsupported_version</code> with the echoed <code>id</code>. [rule: <code>order.version_before_operation</code>, <code>strict.version</code>]</li>
+<li><strong>Operation (<code>op</code>):</strong> <code>op</code> must be a string in the closed set <code>{status, update_wifi, scan, list_networks, add_network, update_network, remove_network, connect}</code>. Failure answers <code>unsupported_operation</code> with the echoed <code>id</code>. [rule: <code>order.operation_before_parameters</code>]</li>
+<li><strong>Strict parameter and envelope validation:</strong> Validates the full request against the operation's strict schema (<code>extra="forbid"</code> on request envelope and <code>args</code>, strict JSON types, null guards, non-empty merge patches, numeric bounds, UTF-8 SSID byte length, ISO 3166-1 alpha-2 country, WPA2/WPA3 passphrase rules). Failure answers <code>invalid</code> with <code>error.errors: [{field, code}]</code> and never echoes any input value. [rule: <code>error.field_mapping</code>, <code>strict.types</code>, <code>strict.unknown_field</code>, <code>strict.null_guard</code>, <code>strict.merge_patch</code>]</li>
+<li><strong>Domain and NetworkManager execution:</strong> [rule: <code>ops.update_wifi</code>, <code>ops.scan</code>, <code>ops.list_networks</code>, <code>ops.add_network</code>, <code>ops.update_network</code>, <code>ops.remove_network</code>, <code>ops.connect</code>, <code>ops.reads_during_trial</code>, <code>ops.confirm_last_uplink</code>, <code>error.trial_running</code>, <code>error.not_found</code>, <code>error.last_uplink</code>, <code>error.networkmanager_unavailable</code>, <code>error.internal</code>]<ul>
+<li>Write operations (<code>update_wifi</code>, <code>add_network</code>, <code>update_network</code>, <code>remove_network</code>, <code>connect</code>) serialize under a write lock and reject with <code>trial_running</code> while a connection trial is active. Read operations (<code>status</code>, <code>scan</code>, <code>list_networks</code>) execute concurrently even while a trial runs.</li>
+<li>Profile operations (<code>update_network</code>, <code>remove_network</code>, <code>connect</code>) verify the target UUID exists and is a Wi-Fi client (<code>802-11-wireless</code>, mode <code>infrastructure</code> or unset) profile; Ethernet, VPN, bridge, setup AP (<code>mode=ap</code>), and unknown UUIDs are rejected with <code>not_found</code>.</li>
+<li>Destructive uplink changes (<code>update_wifi</code> with <code>enabled: false</code>, <code>remove_network</code> on a Wi-Fi profile that is activated or activating) are rejected with <code>last_uplink</code> whenever Wi-Fi is connected or being connected (<code>ActiveConnection.State</code> <code>1</code> <code>ACTIVATING</code> or <code>2</code> <code>ACTIVATED</code>, also while Wi-Fi has no default route), Ethernet is not up, and <code>confirm</code> is <code>false</code>; a refused write makes no partial change (for example, <code>update_wifi</code> with both <code>enabled: false</code> and <code>country</code> leaves <code>wifi-country</code> untouched); setting <code>confirm: true</code> or having an active Ethernet link lifts the guard.</li>
+</ul>
+</li>
+</ol>
+<h2 id="4-error-codes-field-mapping-as-is">4. Error Codes &amp; Field Mapping (AS-IS)<a class="headerlink" href="#4-error-codes-field-mapping-as-is" title="Permanent link">&para;</a></h2>
+<h3 id="41-wire-error-codes">4.1 Wire Error Codes<a class="headerlink" href="#41-wire-error-codes" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Wire <code>error.code</code></th>
+<th>Kind</th>
+<th>Operations that may emit it</th>
+<th>Station API Client Mapping</th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>last_uplink</code></td>
+<td>Refusal</td>
+<td><code>update_wifi</code>, <code>remove_network</code></td>
+<td><code>409 last_uplink</code></td>
+<td><code>error.last_uplink</code></td>
+</tr>
+<tr>
+<td><code>trial_running</code></td>
+<td>Refusal</td>
+<td><code>update_wifi</code>, <code>add_network</code>, <code>update_network</code>, <code>remove_network</code>, <code>connect</code></td>
+<td><code>409 conflict</code></td>
+<td><code>error.trial_running</code></td>
+</tr>
+<tr>
+<td><code>not_found</code></td>
+<td>Refusal</td>
+<td><code>update_network</code>, <code>remove_network</code>, <code>connect</code></td>
+<td><code>404 not_found</code></td>
+<td><code>error.not_found</code></td>
+</tr>
+<tr>
+<td><code>invalid</code></td>
+<td>Refusal / Envelope</td>
+<td>Any (invalid envelope/arguments; unreadable requests with <code>id: null</code>)</td>
+<td><code>422 validation_failed</code> for ops in <code>REFUSALS</code> (<code>update_wifi</code>, <code>add_network</code>, <code>update_network</code>); <code>503</code> otherwise</td>
+<td><code>error.field_mapping</code></td>
+</tr>
+<tr>
+<td><code>networkmanager_unavailable</code></td>
+<td>Failure</td>
+<td>Any</td>
+<td><code>503 network_unavailable</code></td>
+<td><code>error.networkmanager_unavailable</code></td>
+</tr>
+<tr>
+<td><code>unsupported_version</code></td>
+<td>Failure</td>
+<td>Any</td>
+<td><code>503 network_unavailable</code></td>
+<td><code>strict.version</code></td>
+</tr>
+<tr>
+<td><code>unsupported_operation</code></td>
+<td>Failure</td>
+<td>Any</td>
+<td><code>503 network_unavailable</code></td>
+<td><code>order.operation_before_parameters</code></td>
+</tr>
+<tr>
+<td><code>internal</code></td>
+<td>Failure</td>
+<td>Any</td>
+<td><code>503 network_unavailable</code></td>
+<td><code>error.internal</code></td>
+</tr>
+</tbody>
+</table>
+<p>The Station API client <strong>never</strong> forwards <code>error.detail</code> from the helper; it emits its own problem text. <code>error.detail</code> is <strong>informational, non-normative human-readable prose</strong> for operator diagnostics — clients MUST match only on <code>error.code</code> and <code>error.errors</code>, while helpers SHOULD emit a short non-empty English sentence containing no secrets or request values (for example, <code>add_network.error.json</code> illustrates <code>"The network was not stored"</code> whereas the Python helper emits <code>"The request arguments are not valid"</code>). Every other envelope, result, and error field and key set is normative: a v1.0 helper MUST NOT emit undocumented extra keys. Any refusal code outside <code>REFUSALS[op]</code>, any unknown error code, any transport/timeout/EOF/size error, any <code>v != 1</code>, any mismatched <code>id</code>, or any <code>result</code> that fails the operation's response schema maps to <code>503 network_unavailable</code> (never <code>500</code>).</p>
+<h3 id="42-field-validation-codes-errorerrors">4.2 Field Validation Codes (<code>error.errors</code>)<a class="headerlink" href="#42-field-validation-codes-errorerrors" title="Permanent link">&para;</a></h3>
+<p>When <code>error.code == "invalid"</code> on a request with a readable <code>id</code>, <code>error.errors</code> is a list of at most <code>20</code> <code>{"field": "&lt;name&gt;", "code": "&lt;code&gt;"}</code> objects (never containing values; capped so oversized error arrays never exceed <code>65536</code> bytes):</p>
+<table>
+<thead>
+<tr>
+<th>Fault</th>
+<th><code>field</code></th>
+<th><code>code</code></th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Missing required field (e.g. <code>ssid</code>, <code>network_id</code>, <code>args</code> on ops requiring args)</td>
+<td>Field name (or <code>"args"</code>)</td>
+<td><code>required</code></td>
+<td><code>error.field_mapping</code></td>
+</tr>
+<tr>
+<td>Empty merge patch (<code>update_wifi</code> without <code>enabled</code>/<code>country</code>; <code>update_network</code> without <code>password</code>/<code>hidden</code>/<code>priority</code>)</td>
+<td><code>"args"</code></td>
+<td><code>required</code></td>
+<td><code>strict.merge_patch</code></td>
+</tr>
+<tr>
+<td>String below minimum length (<code>ssid == ""</code>, password <code>&lt; 8</code> chars)</td>
+<td>Field name</td>
+<td><code>too_short</code></td>
+<td><code>error.field_mapping</code>, <code>secrets.never_in_answer_or_log</code></td>
+</tr>
+<tr>
+<td>String above maximum length (<code>ssid &gt; 32</code> UTF-8 bytes, password <code>&gt; 64</code> chars)</td>
+<td>Field name</td>
+<td><code>too_long</code></td>
+<td><code>error.field_mapping</code>, <code>secrets.never_in_answer_or_log</code></td>
+</tr>
+<tr>
+<td>Integer outside bounds (<code>priority &lt; -999</code> or <code>&gt; 999</code>)</td>
+<td>Field name</td>
+<td><code>out_of_range</code></td>
+<td><code>error.field_mapping</code></td>
+</tr>
+<tr>
+<td>Unknown field on request envelope or <code>args</code></td>
+<td>The unknown key name</td>
+<td><code>not_allowed</code></td>
+<td><code>strict.unknown_field</code></td>
+</tr>
+<tr>
+<td><code>null</code> on any argument other than <code>password</code></td>
+<td>Field name</td>
+<td><code>not_allowed</code></td>
+<td><code>strict.null_guard</code></td>
+</tr>
+<tr>
+<td>Wrong JSON type (e.g. string for int, int for bool, float for int, int for password)</td>
+<td>Field name</td>
+<td><code>invalid_type</code></td>
+<td><code>strict.types</code></td>
+</tr>
+<tr>
+<td>Format mismatch (<code>country</code> not <code>^[A-Z]{2}$</code>, <code>ssid</code> containing NUL <code>U+0000</code>, 64-char password with non-hex, password with non-printable ASCII)</td>
+<td>Field name</td>
+<td><code>invalid_format</code></td>
+<td><code>error.field_mapping</code>, <code>secrets.never_in_answer_or_log</code></td>
+</tr>
+<tr>
+<td>Non-object <code>args</code> (e.g. <code>args: []</code>) or any other validation failure</td>
+<td><code>"args"</code> or field name</td>
+<td><code>invalid</code></td>
+<td><code>error.field_mapping</code></td>
+</tr>
+</tbody>
+</table>
+<p>The Station API client maps <code>network_id</code> and <code>confirm</code> to bare parameter names and every other <code>field</code> to an RFC 6901 JSON Pointer (<code>/&lt;escaped&gt;</code>), collapsing any unrecognised per-field code to <code>"invalid"</code>.</p>
+<h2 id="5-strict-value-type-rules-as-is">5. Strict Value &amp; Type Rules (AS-IS)<a class="headerlink" href="#5-strict-value-type-rules-as-is" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>No coercion on requests or response envelopes:</strong> Integers reject strings (<code>"10"</code>), floats (<code>1.0</code>), and booleans (<code>true</code>); valid RFC 8259 JSON integers of any digit length within the 64 KiB frame ceiling are parsed as integers (never failing with <code>id: null</code> <code>unreadable.error</code>), yielding <code>unsupported_version</code> for <code>v</code> or <code>out_of_range</code> for <code>priority</code> with the echoed <code>id</code>; booleans reject integers (<code>1</code>, <code>0</code>) and strings (<code>"true"</code>, <code>"yes"</code>, <code>"false"</code>); strings reject numbers and booleans; <code>id</code> must be a canonical 36-character hyphenated UUID (32-char hex without hyphens is rejected). [rule: <code>strict.types</code>, <code>strict.version</code>, <code>order.json_before_version</code>]</li>
+<li><strong>Unknown fields (asymmetric by design, ADR-0048 &amp; B-2):</strong> Requests (<code>*Request</code>, <code>*Args</code>) set <code>additionalProperties: false</code> (<code>extra="forbid"</code>) and refuse unknown fields with <code>not_allowed</code>, whereas responses (<code>*Response</code>, <code>ErrorResponse</code>, result models) and <code>last_trial.json</code> (<code>WifiTrial</code>) ignore unknown fields at every level within major version <code>1</code>. [rule: <code>strict.unknown_field</code>]</li>
+<li><strong>Null vs absent arguments:</strong> Only <code>password</code> (in <code>add_network</code> and <code>update_network</code>) accepts <code>null</code> (open network); in <code>update_network</code>, absent <code>password</code> preserves the stored password while <code>"password": null</code> removes Wi-Fi security; optional arguments left unset are omitted rather than sent as <code>null</code>; on <code>status</code>, <code>scan</code>, and <code>list_networks</code>, omitting <code>"args"</code> is accepted as <code>{}</code>. [rule: <code>strict.null_guard</code>, <code>strict.password_null_vs_absent</code>, <code>strict.omit_args_on_reads</code>]</li>
+<li><strong>Domain value rules:</strong> <code>ssid</code> is 1..32 UTF-8 bytes on input without NUL (<code>U+0000</code>, which D-Bus strings forbid; rejected with <code>invalid_format</code>; non-UTF-8 bytes from NetworkManager decode with U+FFFD replacement and empty SSIDs are omitted from <code>scan</code>); <code>password</code> is 8..63 printable ASCII (<code>0x20</code>–<code>0x7E</code>) or 64 hex digits; <code>country</code> is <code>^[A-Z]{2}$</code> (unset or <code>"00"</code> reports <code>null</code>); <code>priority</code> is <code>[-999, 999]</code> and <code>list_networks</code> orders by <code>(priority desc, timestamp desc)</code> while reporting a still-<code>ACTIVATING</code> (<code>ActiveConnection.State == 1</code>) profile as <code>active: false</code>; <code>scan</code> deduplicates by SSID keeping strongest signal and sorts by <code>signal_percent desc</code>; read operations (<code>status</code>, <code>list_networks</code>, <code>scan</code>) skip NetworkManager profiles, active connections, and access points that vanish between listing and property read rather than failing with <code>internal</code>. [rule: <code>error.field_mapping</code>, <code>ops.scan_normalization</code>, <code>ops.list_ordering</code>, <code>ops.activating_not_active</code>, <code>operator.wifi_country</code>]</li>
+<li><strong>Stored NetworkManager profile settings:</strong> Every newly created Wi-Fi client profile (<code>add_network</code>) is stored with <code>connection.autoconnect = true</code>, <code>802-11-wireless.mode = "infrastructure"</code>, <code>ipv4.method = "auto"</code>, and <code>ipv6.method = "auto"</code>. Whenever a password is stored — on <code>add_network</code>, on an inactive profile <code>update_network</code>, or on an active-profile password-change replacement — <code>802-11-wireless-security</code> sets <code>key-mgmt = "wpa-psk"</code> and <code>psk-flags = 0</code> (system-owned secret); when <code>password</code> is <code>null</code>, <code>802-11-wireless-security</code> is absent. [rule: <code>ops.stored_profile_settings</code>]</li>
+<li><strong>Access points in <code>scan</code>:</strong> <code>security</code> is <code>"enterprise"</code> when the WPA or RSN flags name 802.1X, else <code>"personal"</code> when they name PSK or SAE, else <code>"other"</code> when the access point sets the privacy flag (WEP) or any other WPA/RSN flag, else <code>"open"</code>. <code>band</code> is <code>"2.4ghz"</code> from 2400 to 2500 MHz, <code>"5ghz"</code> from 4900 to 5900 MHz and <code>"6ghz"</code> from 5925 to 7125 MHz; a frequency outside these ranges counts as <code>"5ghz"</code> above 2500 MHz and as <code>"2.4ghz"</code> below. [rule: <code>ops.scan_normalization</code>]</li>
+<li><strong>Password change on the active profile keeps all other stored settings:</strong> When <code>update_network</code> changes <code>password</code> on the currently active Wi-Fi profile and creates a replacement profile for a checkpoint-guarded trial, the replacement is a copy of the old profile's stored settings returned by <code>GetSettings</code> (never calling <code>GetSecrets</code>, and never logging or echoing the old secret). New or changed are only <code>connection.uuid</code> (fresh UUID), <code>802-11-wireless-security</code> (<code>key-mgmt = "wpa-psk"</code>, <code>psk</code>, <code>psk-flags = 0</code> for a password; absent for <code>password: null</code>), and <code>connection.autoconnect-priority</code> / <code>802-11-wireless.hidden</code> where the request explicitly sets them. NetworkManager-managed metadata (<code>connection.timestamp</code>, <code>802-11-wireless.seen-bssids</code>) and any <code>802-1x</code> section are removed. Every other stored setting — including manual IPv4 addresses, gateway and DNS, <code>connection.interface-name</code>, <code>connection.permissions</code>, <code>connection.autoconnect = false</code>, and settings unknown to the helper — survives with its original D-Bus type. (Changing <code>priority</code> or <code>hidden</code> without <code>password</code> updates the profile in place.) [rule: <code>trial.password_change_preserves_fields</code>]</li>
+<li><strong>Uplink <code>metered</code> and <code>connected_at</code> in <code>status</code>:</strong> <code>uplink.metered</code> is <code>true</code> when NetworkManager's <code>Device.Metered</code> property on the active uplink's device reports <code>1</code> (<code>NM_METERED_YES</code>) or <code>3</code> (<code>NM_METERED_GUESS_YES</code>) and <code>false</code> otherwise (<code>0</code> <code>UNKNOWN</code>, <code>2</code> <code>NO</code>, <code>4</code> <code>GUESS_NO</code>), for both Ethernet and Wi-Fi uplinks. <code>uplink.connected_at</code> and <code>wifi.link.connected_at</code> stay <code>null</code>, because NetworkManager does not offer the time a connection began. [rule: <code>ops.status_metered</code>]</li>
+</ul>
+<h2 id="6-time-limits-trial-outcomes-as-is">6. Time Limits &amp; Trial Outcomes (AS-IS)<a class="headerlink" href="#6-time-limits-trial-outcomes-as-is" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Limit</th>
+<th>Default</th>
+<th>Configurable via</th>
+<th>Behaviour on expiry</th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Helper request read timeout</td>
+<td><code>5.0 s</code></td>
+<td>Internal (<code>DEFAULT_READ_TIMEOUT_S</code>)</td>
+<td>Closes connection with no response</td>
+<td><code>framing.read_timeout</code></td>
+</tr>
+<tr>
+<td>NetworkManager D-Bus call timeout</td>
+<td><code>10.0 s</code></td>
+<td>Internal (<code>DEFAULT_DBUS_CALL_TIMEOUT_S</code>, capped by <code>trial_timeout_s</code> when shorter)</td>
+<td>Counts as NetworkManager not answering: answers <code>networkmanager_unavailable</code> for requests, and elapsed time counts toward <code>trial_timeout_s</code></td>
+<td><code>operator.dbus_timeout</code></td>
+</tr>
+<tr>
+<td>Connection trial rollback timeout</td>
+<td><code>90 s</code></td>
+<td><code>SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S</code></td>
+<td>NetworkManager rolls back checkpoint autonomously (even if helper died); helper records <code>outcome: "rolled_back", reason: "timeout"</code></td>
+<td><code>trial.default_timeout</code>, <code>trial.outcomes</code></td>
+</tr>
+<tr>
+<td>Helper activation watch &amp; poll interval</td>
+<td><code>0.5 s</code></td>
+<td>Internal (<code>_POLL_INTERVAL_S</code>)</td>
+<td>Subscribes to <code>Device.StateChanged</code> before <code>ActivateConnection</code> (so transient <code>FAILED</code> (120) → <code>DISCONNECTED</code> (30) transitions are never missed) and polls monotonically until <code>Device.State == 100</code> (<code>ACTIVATED</code>), <code>ActiveConnection.State == 2</code> (<code>ACTIVATED</code>), matching UUID, valid IPv4 address, and a default route (<code>ActiveConnection.Default == true</code> or non-zero <code>IP4Config.Gateway</code>, so a Wi-Fi trial succeeds even when Ethernet carries the default route; never counting activated-without-IPv4 or activated-without-route as connected, and retrying unreadable NetworkManager answers), or failed, or timeout</td>
+<td><code>trial.outcomes</code>, <code>trial.requires_ipv4</code>, <code>trial.requires_default_route</code></td>
+</tr>
+<tr>
+<td>Way back after a rollback</td>
+<td><code>30 s</code>, or the trial rollback timeout when shorter</td>
+<td>Internal (<code>_RETURN_LIMIT_S</code>; a look every <code>0.5 s</code>, at most 3 activations)</td>
+<td>The trial ends as <code>rolled_back</code> with the reason it had, and writes are accepted again</td>
+<td><code>trial.returns_to_previous</code></td>
+</tr>
+<tr>
+<td>Station API client timeout (normal ops)</td>
+<td><code>10.0 s</code></td>
+<td><code>NetworkHelper(timeout_s=...)</code></td>
+<td>Client raises <code>503 network_unavailable</code></td>
+<td><code>client.timeout</code></td>
+</tr>
+<tr>
+<td>Station API client timeout (<code>scan</code>)</td>
+<td><code>20.0 s</code></td>
+<td><code>NetworkHelper(scan_timeout_s=...)</code></td>
+<td>Client raises <code>503 network_unavailable</code></td>
+<td><code>client.timeout</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Trial failure reason mapping (libnm <code>NMDeviceStateReason</code>):</strong> <code>7</code> (<code>NO_SECRETS</code>) and <code>8</code> (<code>SUPPLICANT_DISCONNECT</code>) map to <code>wrong_password</code>; <code>53</code> (<code>SSID_NOT_FOUND</code>) maps to <code>not_in_reach</code>; <code>5</code> (<code>IP_CONFIG_UNAVAILABLE</code>), <code>15</code> (<code>DHCP_START_FAILED</code>), <code>16</code> (<code>DHCP_ERROR</code>), and <code>17</code> (<code>DHCP_FAILED</code>) map to <code>no_address</code>; expiry or any other reason maps to <code>timeout</code>. [rule: <code>trial.outcomes</code>]</li>
+</ul>
+<h2 id="7-secret-hygiene-passwords-as-is">7. Secret Hygiene — Passwords (AS-IS)<a class="headerlink" href="#7-secret-hygiene-passwords-as-is" title="Permanent link">&para;</a></h2>
+<p>A Wi-Fi password exists in plain text <strong>only</strong> in the single request line on the Unix socket (<code>add_network</code>, <code>update_network</code>) and in the D-Bus <code>a{sa{sv}}</code> dictionary passed to NetworkManager's <code>Settings.AddConnection</code> or <code>Settings.Connection.Update</code> (<code>802-11-wireless-security.psk</code> with <code>psk-flags = 0</code>).</p>
+<ul>
+<li><strong>Never echoed or logged:</strong> A password MUST NEVER appear in any socket response (profiles report <code>has_password: true</code>), any validation or runtime error message / <code>detail</code> / <code>errors</code> entry (nor its actual length), helper or Station API stdout/stderr logs, <code>last_trial.json</code> or <code>wifi-country</code>, or any process argument list (<code>/proc/&lt;pid&gt;/cmdline</code>). [rule: <code>secrets.never_in_answer_or_log</code>, <code>ops.add_network</code>]</li>
+</ul>
+<h2 id="8-socket-ownership-mode-peer-authentication-as-is">8. Socket Ownership, Mode &amp; Peer Authentication (AS-IS)<a class="headerlink" href="#8-socket-ownership-mode-peer-authentication-as-is" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Default path &amp; mode:</strong> Default path <code>/run/silvasonic-network-helper/network-helper.sock</code>; bound under a process <code>umask</code> matching <code>SILVASONIC_NETWORK_HELPER_SOCKET_MODE</code> (default <code>0660</code>, honours non-default modes such as <code>0600</code>), restoring the previous <code>umask</code> immediately; the helper never calls <code>chmod</code> on the socket or parent directory. [rule: <code>operator.readiness_and_mode</code>, <code>operator.socket_mode</code>]</li>
+<li><strong>Group ownership:</strong> When <code>SILVASONIC_NETWORK_HELPER_SOCKET_GROUP</code> is set (group name or ASCII numeric GID), the helper resolves it before binding and calls <code>chown(path, -1, gid, follow_symlinks=False)</code> (<code>lchown</code>) after bind and before <code>listen()</code> / <code>READY=1</code>. Unknown or invalid group values (including Unicode digits such as <code>²</code>) abort startup with exit <code>1</code>. [rule: <code>operator.socket_group</code>, <code>operator.exit_codes</code>, <code>operator.invalid_config</code>]</li>
+<li><strong>Parent directory &amp; socket-path hardening:</strong> Running as <code>root</code> (<code>euid == 0</code>), the immediate parent must already exist as a real directory (not a symlink), owned by <code>uid 0</code>, and not group- or world-writable (<code>mode &amp; 0o022 == 0</code>); running unprivileged, an existing parent must be a real directory (not a symlink) owned by <code>euid</code>, and a missing parent is created only beneath an existing real directory owned by <code>euid</code>. An existing file at the socket path is unlinked only if <code>S_ISSOCK</code>; any regular file, directory, symlink, or overlong path (&gt; 108 bytes) aborts startup with exit <code>1</code> untouched. [rule: <code>operator.socket_hardening</code>]</li>
+<li><strong>Peer authentication (<code>SO_PEERCRED</code>):</strong> Reads kernel <code>(pid, uid, gid)</code> on every accepted connection. If <code>ALLOWED_USERS</code>, <code>ALLOWED_UIDS</code>, and <code>ALLOWED_GIDS</code> are all unset/blank, only the helper's own UID is permitted; <code>ALLOWED_USERS</code> usernames resolve via <code>pwd.getpwnam</code> at startup and union with <code>ALLOWED_UIDS</code> (unknown usernames exit <code>1</code>); when both UID and GID allowlists are configured, a peer must satisfy <strong>both</strong> (primary GID only); comma-only <code>ALLOWED_UIDS</code> or <code>ALLOWED_GIDS</code> strings (<code>" , "</code>) produce an empty allowlist (fail-closed), whereas comma-only <code>ALLOWED_USERS</code> (<code>" , "</code>) counts as unset (admitting the helper's own UID when <code>ALLOWED_UIDS</code> and <code>ALLOWED_GIDS</code> are also unset). [rule: <code>order.peer_first</code>, <code>peer.uid_and_gid_both_required</code>, <code>peer.comma_only_fail_closed</code>, <code>peer.users_and_uids_union</code>, <code>operator.exit_codes</code>]</li>
+</ul>
+<h2 id="9-environment-variables-readiness-exit-codes-as-is">9. Environment Variables, Readiness &amp; Exit Codes (AS-IS)<a class="headerlink" href="#9-environment-variables-readiness-exit-codes-as-is" title="Permanent link">&para;</a></h2>
+<table>
+<thead>
+<tr>
+<th>Variable</th>
+<th>Default</th>
+<th>Semantics</th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_SOCKET</code></td>
+<td><code>/run/silvasonic-network-helper/network-helper.sock</code></td>
+<td>Unix domain socket path</td>
+<td><code>operator.readiness_and_mode</code>, <code>operator.socket_hardening</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_SOCKET_MODE</code></td>
+<td><code>0660</code></td>
+<td>Strict ASCII octal permission mode (<code>0000</code>–<code>0777</code>, 1–4 digits <code>0</code>–<code>7</code>, no <code>0o</code> prefix or underscores) applied via <code>umask</code> at <code>bind()</code></td>
+<td><code>operator.readiness_and_mode</code>, <code>operator.socket_mode</code>, <code>operator.invalid_config</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_SOCKET_GROUP</code></td>
+<td>Unset</td>
+<td>Group name or ASCII numeric GID for <code>lchown</code> before <code>listen()</code></td>
+<td><code>operator.socket_group</code>, <code>operator.exit_codes</code>, <code>operator.invalid_config</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_ALLOWED_USERS</code></td>
+<td>Unset</td>
+<td>Comma-separated usernames resolved via <code>pwd.getpwnam</code> and unioned with <code>ALLOWED_UIDS</code></td>
+<td><code>peer.users_and_uids_union</code>, <code>operator.exit_codes</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_ALLOWED_UIDS</code></td>
+<td>Unset</td>
+<td>Comma-separated strict ASCII decimal <code>uint32</code> UIDs (<code>0</code>–<code>4294967295</code>, no underscores or non-ASCII digits) permitted by <code>SO_PEERCRED</code></td>
+<td><code>peer.comma_only_fail_closed</code>, <code>operator.invalid_config</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_ALLOWED_GIDS</code></td>
+<td>Unset</td>
+<td>Comma-separated strict ASCII decimal <code>uint32</code> primary GIDs (<code>0</code>–<code>4294967295</code>, no underscores or non-ASCII digits) permitted by <code>SO_PEERCRED</code></td>
+<td><code>peer.uid_and_gid_both_required</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_STATE_DIR</code></td>
+<td><code>&lt;SILVASONIC_DATA_ROOT&gt;/network-helper</code> or <code>/var/lib/silvasonic/network-helper</code></td>
+<td>Writable directory for <code>last_trial.json</code> (default) and <code>wifi-country</code></td>
+<td><code>operator.wifi_country</code>, <code>operator.unwritable_state_dir</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_STATE_PATH</code></td>
+<td><code>&lt;STATE_DIR&gt;/last_trial.json</code></td>
+<td>Explicit file path for persisted <code>WifiTrial</code> state</td>
+<td><code>operator.state_path</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S</code></td>
+<td><code>90</code></td>
+<td>Strict ASCII decimal <code>uint32</code> (<code>1</code>–<code>4294967295</code>, matching NetworkManager's D-Bus <code>u</code> parameter, no underscores or non-ASCII digits) seconds for NetworkManager checkpoint rollback timeout</td>
+<td><code>trial.default_timeout</code>, <code>trial.outcomes</code>, <code>operator.invalid_config</code></td>
+</tr>
+<tr>
+<td><code>SILVASONIC_DEVELOPMENT_MODE</code></td>
+<td><code>True</code></td>
+<td>Set <code>false</code> in production units for pure structured JSON lines on stdout (<code>service: "network-helper"</code>)</td>
+<td><code>operator.invalid_config</code></td>
+</tr>
+<tr>
+<td><code>NOTIFY_SOCKET</code></td>
+<td>Unset</td>
+<td>systemd <code>sd_notify</code> datagram socket path (no-op when unset/blank)</td>
+<td><code>operator.readiness_and_mode</code>, <code>operator.signals</code></td>
+</tr>
+<tr>
+<td><code>DBUS_SYSTEM_BUS_ADDRESS</code></td>
+<td>System bus default</td>
+<td>Standard D-Bus address read by the system D-Bus client (used by tests for private bus isolation)</td>
+<td><code>error.networkmanager_unavailable</code></td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li><strong>Readiness signal (<code>sd_notify</code>) &amp; signals:</strong> Emits <code>READY=1</code> to <code>NOTIFY_SOCKET</code> strictly <strong>after</strong> socket bind, <code>lchown</code>, and <code>listen()</code> succeed, without blocking startup on NetworkManager (even if NetworkManager is absent or silent). Emits <code>STOPPING=1</code> on <code>SIGTERM</code> or <code>SIGINT</code> strictly <strong>before</strong> closing and unlinking the socket, then exits <code>0</code> (<code>wire_vectors.json</code> checks <code>STOPPING=1</code> delivery and socket unlinking; strict syscall ordering between <code>STOPPING=1</code> and <code>close()</code>/<code>unlink()</code> cannot be observed race-free from outside the process and is held by the in-process unit test <code>test_ready_sent_strictly_after_socket_accepts_and_stopping_before_unlink</code> instead). [rule: <code>operator.readiness_and_mode</code>, <code>operator.signals</code>, <code>operator.silent_nm_startup</code>]</li>
+<li><strong>Configuration &amp; startup exit codes:</strong> Exit <code>0</code> on clean <code>SIGTERM</code>/<code>SIGINT</code> shutdown; <strong>every</strong> startup failure (non-ASCII-octal/out-of-range <code>SOCKET_MODE</code>, non-ASCII-decimal/out-of-range <code>ALLOWED_UIDS</code>/<code>ALLOWED_GIDS</code>, non-ASCII-decimal or out-of-range <code>TRIAL_TIMEOUT_S</code>, unknown <code>ALLOWED_USERS</code>, unknown/invalid <code>SOCKET_GROUP</code>, hardened parent failure, non-socket/overlong socket path, any bind <code>OSError</code>, or any unexpected startup error) emits <strong>one</strong> structured JSON error log event (<code>network_helper.invalid_config</code>, <code>network_helper.unknown_allowed_user</code>, <code>network_helper.socket_setup_failed</code>, or <code>network_helper.startup_failed</code>), leaves stderr empty (no traceback), and exits <code>1</code> without binding the socket or sending <code>READY=1</code>. [rule: <code>operator.exit_codes</code>, <code>operator.invalid_config</code>, <code>operator.socket_hardening</code>]</li>
+</ul>
+<h2 id="10-on-disk-state-files-as-is">10. On-Disk State Files (AS-IS)<a class="headerlink" href="#10-on-disk-state-files-as-is" title="Permanent link">&para;</a></h2>
+<h3 id="101-last_trialjson">10.1 <code>last_trial.json</code><a class="headerlink" href="#101-last_trialjson" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>Schema, location, atomic write &amp; permissions:</strong> Validated by <code>#/$defs/WifiTrial</code> in <code>contracts/network-helper/schema.json</code> (never contains a password). Stored at <code>SILVASONIC_NETWORK_HELPER_STATE_PATH</code> (default <code>&lt;STATE_DIR&gt;/last_trial.json</code>) by writing to a temporary file in the same directory opened with mode <code>0600</code>, flushing and <code>fsync</code>ing, and replacing the target atomically via rename. State persistence is best-effort: on any write or rename failure, the helper removes the temporary file (leaving no temporary file behind in the state directory), logs <code>network_helper.state_save_failed</code>, and never aborts the request or skips trial monitoring. [rule: <code>operator.state_path</code>, <code>operator.unwritable_state_dir</code>, <code>operator.last_trial_recovery</code>]</li>
+<li><strong>Trial start &amp; immediate failure cleanup:</strong> On trial start, <code>last_trial.json</code> (<code>outcome: "running"</code>, <code>finished_at: null</code>) is written as soon as the checkpoint and target profile exist and <strong>before</strong> <code>ActivateConnection</code> is called. If <code>AddConnection</code> fails after <code>CheckpointCreate</code> during an active-profile password change, the helper rolls back the checkpoint immediately, answers <code>internal</code>, and accepts subsequent writes. If <code>ActivateConnection</code> fails immediately, the helper rolls back the checkpoint, restores the previous <code>last_trial</code> record in memory and on disk (or removes <code>last_trial.json</code> if none existed), answers <code>internal</code>, and accepts subsequent writes. [rule: <code>trial.add_failure_rollback</code>, <code>trial.activate_failure_rollback</code>, <code>trial.activate_failure_restores_last_trial</code>]</li>
+<li><strong>The way back:</strong> A checkpoint alone does not bring the station back. NetworkManager restores what was active with the settings of that activation; if the stored profile was changed since then (by <code>update_network</code> with <code>priority</code> or <code>hidden</code>, or outside Silvasonic), it refuses its own restored connection ("The connection was modified since activation") and does not try again. After every rollback the helper therefore looks whether the profile that was active before the trial is active again, and activates it if it is neither active nor being activated. <code>rolled_back</code> is reported only when the station is back, the profile no longer exists, NetworkManager does not answer, or the limit of §6 is reached. After a restart of the helper the profile is <code>replaces_network_id</code>, or else the Wi-Fi client profile with the newest <code>connection.timestamp</code> other than the tried one; there, any Wi-Fi network NetworkManager has joined meanwhile is kept, and nothing is activated while the radio is off. [rule: <code>trial.returns_to_previous</code>]</li>
+<li><strong>Non-blocking startup recovery &amp; silent NetworkManager:</strong> Startup never blocks on NetworkManager: if <code>last_trial.json</code> exists with <code>outcome == "running"</code>, the helper binds the Unix socket, emits <code>READY=1</code>, and reconciles the trial in the background. Until background recovery resolves the trial, write operations answer <code>trial_running</code>. Recovery inspects NetworkManager's <code>Checkpoints</code> property (filtering strictly to checkpoints whose <code>org.freedesktop.NetworkManager.Checkpoint.Devices</code> includes the Wi-Fi device — foreign checkpoints on other devices are ignored and never destroyed). While NetworkManager lists the trial's Wi-Fi checkpoint, the helper stays <code>running</code> and refuses writes regardless of wall-clock <code>started_at</code>; <code>trial_timeout_s</code> counts only while NetworkManager does not answer (whether absent or silent past the <code>10 s</code> D-Bus call timeout), using a monotonic clock from when the unanswered call began. [rule: <code>operator.silent_nm_startup</code>, <code>operator.dbus_timeout</code>, <code>operator.last_trial_recovery</code>, <code>operator.live_checkpoint_recovery</code>]</li>
+<li><strong>Commit ordering, vanished vs transient errors &amp; orphan replacement cleanup:</strong> A trial counts as <code>connected</code> <strong>only</strong> under the same full activation condition as a normal trial (<code>Device.State == 100 ACTIVATED</code>, <code>ActiveConnection.State == 2 ACTIVATED</code>, matching UUID, valid IPv4 address, and a default route via <code>ActiveConnection.Default == true</code> or non-zero <code>IP4Config.Gateway</code> — never while still <code>ACTIVATING</code> <code>State == 1</code>, without IPv4, or without a route); only D-Bus vanished-object errors (<code>UnknownObject</code>, <code>UnknownInterface</code>, <code>UnknownMethod</code>, <code>UnknownProperty</code>, or <code>InterfaceNotFoundError</code>) skip a vanished entry, whereas any other transient D-Bus read error (for example <code>LimitsExceeded</code> on <code>DeviceType</code>, <code>Checkpoint.Devices</code>, an active connection including <code>Default</code>, or <code>IP4Config</code> including <code>AddressData</code> and <code>Gateway</code>) is never treated as an empty checkpoint list, a missing route, or <code>rolled_back</code> and is retried on the next poll. In both normal trials and recovery, the old profile (<code>replaces_network_id</code>) is deleted <strong>only after</strong> <code>CheckpointDestroy</code> succeeds; if <code>CheckpointDestroy</code> fails, the helper records <code>rolled_back</code> and deletes nothing (if a clean read confirms no Wi-Fi checkpoint is listed any more and the replacement profile is already connected, the commit already happened before the restart and the helper removes the old profile and records <code>connected</code>). Conversely, when a trial with <code>replaces_network_id</code> ends as <code>rolled_back</code> (either during a normal trial — for example if NetworkManager restarted mid-trial and lost its in-memory checkpoint — or during startup recovery after a reboot) and NetworkManager answers at rollback time confirming no Wi-Fi checkpoint exists any more, the helper removes the replacement profile (<code>network_id</code>) <strong>only if</strong> the old profile (<code>replaces_network_id</code>) still exists <strong>and</strong> the replacement is neither active (<code>ACTIVATED</code>) nor being activated (<code>ACTIVATING</code>); in every other case (including if NetworkManager was unreachable for the entire monotonic recovery timeout, after which the helper does not retroactively delete profiles once <code>rolled_back</code> is finalized) nothing is deleted. Missing, unreadable, non-UTF-8, or corrupt JSON reports <code>last_trial: null</code>, logs <code>network_helper.state_load_failed</code>, and never prevents startup. [rule: <code>operator.live_checkpoint_recovery</code>, <code>operator.rolled_back_orphan_cleanup</code>, <code>operator.corrupt_last_trial</code>, <code>trial.requires_default_route</code>]</li>
+</ul>
+<h3 id="102-wifi-country">10.2 <code>wifi-country</code><a class="headerlink" href="#102-wifi-country" title="Permanent link">&para;</a></h3>
+<ul>
+<li><strong>AS-IS storage:</strong> Stored at <code>&lt;STATE_DIR&gt;/wifi-country</code> as <code>&lt;CC&gt;\n</code> (uppercase ISO 3166-1 alpha-2) via atomic temporary-file rename in the same directory. On any write or rename failure, the helper removes the temporary file (leaving no temporary file behind in the state directory) and fails the <code>update_wifi</code> request with <code>internal</code>. Missing, unreadable, non-UTF-8, empty, invalid, or <code>"00"</code> reads as <code>null</code> (logging <code>network_helper.country_load_failed</code> on I/O or decode errors) without preventing startup or failing <code>status</code>. [rule: <code>operator.wifi_country</code>]</li>
+</ul>
+<blockquote>
+<p><strong>TO-BE (ADR-0048 §2.1):</strong> The regulatory country belongs in the operating system's regulatory setting rather than an isolated helper file; <code>wifi-country</code> is the interim AS-IS store until the station regulatory-domain wiring is completed (tracked in <code>docs/development/milestones/milestone_0_11_0.md</code>).</p>
+</blockquote>
+<h2 id="11-compatibility-b-2">11. Compatibility (B-2)<a class="headerlink" href="#11-compatibility-b-2" title="Permanent link">&para;</a></h2>
+<p>Within major version <code>1</code>:</p>
+<ul>
+<li>Wire requests carry <code>v: 1</code> strictly and forbid unknown fields (<code>additionalProperties: false</code>).</li>
+<li>Wire responses (<code>*Response</code>, <code>ErrorResponse</code>, result models) and <code>last_trial.json</code> ignore unknown fields at every level so additive v1 minor changes remain backward-compatible.</li>
+<li>The <code>NetworkHelperContract</code> wrapper validates <code>valid_unknown_top_level_field.json</code> and <code>valid_unknown_nested_field.json</code>, and all 32 golden messages in <code>contracts/network-helper/messages/</code> plus all cases in <code>contracts/network-helper/examples/wire_vectors.json</code> are language-neutral fixtures runnable by both Python and Rust implementations.</li>
+</ul>
+<h2 id="12-rule-coverage-index-wire_vectorsjson">12. Rule Coverage Index (<code>wire_vectors.json</code>)<a class="headerlink" href="#12-rule-coverage-index-wire_vectorsjson" title="Permanent link">&para;</a></h2>
+<p>Every normative rule bullet in §2–§10 and every normative table row in §4, §6, and §9 above is backed by language-neutral cases in <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json"><code>wire_vectors.json</code></a>:</p>
+<table>
+<thead>
+<tr>
+<th>Rule ID</th>
+<th>Section</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>framing.empty_line</code></td>
+<td>§2 Empty / whitespace-only lines</td>
+</tr>
+<tr>
+<td><code>framing.half_line</code></td>
+<td>§2 Half-line EOF without <code>\n</code></td>
+</tr>
+<tr>
+<td><code>framing.non_utf8</code></td>
+<td>§2 Strict UTF-8 (invalid bytes, UTF-8 BOM, UTF-16BE)</td>
+</tr>
+<tr>
+<td><code>framing.strict_json</code></td>
+<td>§2 Strict RFC 8259 JSON (no <code>NaN</code>/<code>Infinity</code>, duplicate keys or lone surrogates)</td>
+</tr>
+<tr>
+<td><code>framing.one_request_per_connection</code></td>
+<td>§2 Second line on same socket ignored</td>
+</tr>
+<tr>
+<td><code>framing.size_limit</code></td>
+<td>§2 Exact 64 KiB boundary (<code>65536</code> ok, <code>65537</code> rejected)</td>
+</tr>
+<tr>
+<td><code>framing.max_response_and_errors_limit</code></td>
+<td>§2 / §4.2 Validation <code>error.errors</code> capped at <code>20</code> entries and helper responses never exceed <code>65536</code> bytes</td>
+</tr>
+<tr>
+<td><code>framing.oversized_success_fallback</code></td>
+<td>§2 Oversized success response (<code>&gt; 65536</code> bytes) falls back to a compact <code>internal</code> error (<code>&lt;= 65536</code> bytes)</td>
+</tr>
+<tr>
+<td><code>framing.read_timeout</code></td>
+<td>§3 / §6 Per-connection read timeout closes with 0 bytes</td>
+</tr>
+<tr>
+<td><code>peer.uid_and_gid_both_required</code></td>
+<td>§8 Both UID and primary GID must match when both configured</td>
+</tr>
+<tr>
+<td><code>peer.comma_only_fail_closed</code></td>
+<td>§8 Comma-only <code>ALLOWED_UIDS</code> fails closed; comma-only <code>ALLOWED_USERS</code> counts as unset</td>
+</tr>
+<tr>
+<td><code>peer.users_and_uids_union</code></td>
+<td>§8 <code>ALLOWED_USERS</code> and <code>ALLOWED_UIDS</code> unioned</td>
+</tr>
+<tr>
+<td><code>order.peer_first</code></td>
+<td>§3 Peer identity checked before framing/JSON</td>
+</tr>
+<tr>
+<td><code>order.json_before_version</code></td>
+<td>§3 Valid JSON object + canonical UUID <code>id</code> checked before <code>v</code></td>
+</tr>
+<tr>
+<td><code>order.id_canonical_lowercase</code></td>
+<td>§3 Uppercase UUID <code>id</code> accepted and echoed lowercase</td>
+</tr>
+<tr>
+<td><code>order.version_before_operation</code></td>
+<td>§3 <code>v</code> checked before <code>op</code></td>
+</tr>
+<tr>
+<td><code>order.operation_before_parameters</code></td>
+<td>§3 <code>op</code> checked before <code>args</code></td>
+</tr>
+<tr>
+<td><code>strict.version</code></td>
+<td>§3 / §5 Strict integer <code>v: 1</code> (no bool, float, string, missing)</td>
+</tr>
+<tr>
+<td><code>strict.types</code></td>
+<td>§5 No JSON type coercion</td>
+</tr>
+<tr>
+<td><code>strict.unknown_field</code></td>
+<td>§5 Unknown top-level and <code>args</code> fields rejected</td>
+</tr>
+<tr>
+<td><code>strict.null_guard</code></td>
+<td>§5 <code>null</code> rejected on non-password arguments</td>
+</tr>
+<tr>
+<td><code>strict.merge_patch</code></td>
+<td>§5 Empty merge patches rejected</td>
+</tr>
+<tr>
+<td><code>strict.omit_args_on_reads</code></td>
+<td>§5 Omitted <code>args</code> accepted on <code>status</code>, <code>scan</code>, <code>list_networks</code></td>
+</tr>
+<tr>
+<td><code>strict.password_null_vs_absent</code></td>
+<td>§5 <code>password: null</code> clears secret; absent <code>password</code> preserves it</td>
+</tr>
+<tr>
+<td><code>secrets.never_in_answer_or_log</code></td>
+<td>§7 Passwords never appear in answers, errors, or logs</td>
+</tr>
+<tr>
+<td><code>ops.update_wifi</code></td>
+<td>§3 / §4 <code>update_wifi</code> success</td>
+</tr>
+<tr>
+<td><code>ops.scan</code></td>
+<td>§3 / §4 <code>scan</code> success</td>
+</tr>
+<tr>
+<td><code>ops.scan_normalization</code></td>
+<td>§5 <code>scan</code> deduplication, hidden omission, invalid UTF-8 replacement, vanished AP skip</td>
+</tr>
+<tr>
+<td><code>ops.list_networks</code></td>
+<td>§3 / §4 <code>list_networks</code> success</td>
+</tr>
+<tr>
+<td><code>ops.list_ordering</code></td>
+<td>§5 <code>list_networks</code> ordering by priority desc then timestamp desc</td>
+</tr>
+<tr>
+<td><code>ops.activating_not_active</code></td>
+<td>§5 Still-activating (<code>State=1</code>) profile reported as <code>active: false</code></td>
+</tr>
+<tr>
+<td><code>ops.add_network</code></td>
+<td>§3 / §4 <code>add_network</code> success</td>
+</tr>
+<tr>
+<td><code>ops.stored_profile_settings</code></td>
+<td>§5 / §7 Stored profiles carry <code>autoconnect=true</code>, <code>mode=infrastructure</code>, <code>ipv4/ipv6=auto</code>, and <code>key-mgmt=wpa-psk</code> + <code>psk-flags=0</code> on add, inactive update, and replacement</td>
+</tr>
+<tr>
+<td><code>ops.update_network</code></td>
+<td>§3 / §4 <code>update_network</code> success</td>
+</tr>
+<tr>
+<td><code>ops.remove_network</code></td>
+<td>§3 / §4 <code>remove_network</code> success</td>
+</tr>
+<tr>
+<td><code>ops.connect</code></td>
+<td>§3 / §4 <code>connect</code> success</td>
+</tr>
+<tr>
+<td><code>ops.reads_during_trial</code></td>
+<td>§3 Read ops succeed while a trial is running</td>
+</tr>
+<tr>
+<td><code>ops.confirm_last_uplink</code></td>
+<td>§3 <code>confirm: true</code> or active Ethernet lifts <code>last_uplink</code> refusal</td>
+</tr>
+<tr>
+<td><code>ops.status_metered</code></td>
+<td>§5 <code>status</code> reads <code>uplink.metered</code> from <code>Device.Metered</code> (<code>yes</code>/<code>guess-yes</code>) for Ethernet and Wi-Fi; <code>connected_at</code> stays <code>null</code></td>
+</tr>
+<tr>
+<td><code>trial.default_timeout</code></td>
+<td>§6 / §9 Default checkpoint rollback timeout is <code>90 s</code> when env unset</td>
+</tr>
+<tr>
+<td><code>trial.outcomes</code></td>
+<td>§6 Trial completion (<code>connected</code>) and failure reasons (<code>timeout</code>, <code>wrong_password</code>, <code>not_in_reach</code>, <code>no_address</code>)</td>
+</tr>
+<tr>
+<td><code>trial.requires_ipv4</code></td>
+<td>§6 Normal trial without IPv4 rolls back and keeps the old profile</td>
+</tr>
+<tr>
+<td><code>trial.requires_default_route</code></td>
+<td>§6 / §10.1 Trial and recovery require a default route (<code>Default</code> or IPv4 gateway) in addition to IPv4</td>
+</tr>
+<tr>
+<td><code>trial.returns_to_previous</code></td>
+<td>§6 / §10.1 After a rollback the station is in the network it was in, also when that profile was edited while in use</td>
+</tr>
+<tr>
+<td><code>trial.add_failure_rollback</code></td>
+<td>§10.1 Failed <code>AddConnection</code> after checkpoint rolls back immediately and unblocks writes</td>
+</tr>
+<tr>
+<td><code>trial.activate_failure_rollback</code></td>
+<td>§10.1 Failed <code>ActivateConnection</code> rolls back checkpoint and restores prior <code>last_trial</code></td>
+</tr>
+<tr>
+<td><code>trial.activate_failure_restores_last_trial</code></td>
+<td>§10.1 Failed <code>ActivateConnection</code> clears <code>last_trial.json</code> when no prior trial existed</td>
+</tr>
+<tr>
+<td><code>trial.password_change_preserves_fields</code></td>
+<td>§5 Password change on active profile copies all stored settings with D-Bus types, updates UUID/security/overrides, and strips NM metadata and <code>802-1x</code></td>
+</tr>
+<tr>
+<td><code>client.timeout</code></td>
+<td>§6 Station API client maps socket read timeouts (<code>timeout_s</code>, <code>scan_timeout_s</code>) to <code>503 network_unavailable</code></td>
+</tr>
+<tr>
+<td><code>error.field_mapping</code></td>
+<td>§4.2 Every per-field validation code</td>
+</tr>
+<tr>
+<td><code>error.last_uplink</code></td>
+<td>§4.1 <code>last_uplink</code> refusal on <code>update_wifi</code> and <code>remove_network</code></td>
+</tr>
+<tr>
+<td><code>error.trial_running</code></td>
+<td>§4.1 <code>trial_running</code> refusal during active trial</td>
+</tr>
+<tr>
+<td><code>error.not_found</code></td>
+<td>§4.1 <code>not_found</code> refusal for unknown and non-Wi-Fi profiles</td>
+</tr>
+<tr>
+<td><code>error.networkmanager_unavailable</code></td>
+<td>§4.1 <code>networkmanager_unavailable</code> when NM is absent</td>
+</tr>
+<tr>
+<td><code>error.internal</code></td>
+<td>§4.1 <code>internal</code> when scan fails</td>
+</tr>
+<tr>
+<td><code>operator.exit_codes</code></td>
+<td>§9 Exit code <code>1</code> on unknown user / unknown socket group</td>
+</tr>
+<tr>
+<td><code>operator.invalid_config</code></td>
+<td>§9 Invalid config (numeric, Unicode digit group) logs one JSON error and exits <code>1</code> with empty stderr</td>
+</tr>
+<tr>
+<td><code>operator.socket_hardening</code></td>
+<td>§8 Non-socket file, symlink, symlink parent, or overlong path exits <code>1</code> untouched with empty stderr</td>
+</tr>
+<tr>
+<td><code>operator.socket_group</code></td>
+<td>§8 <code>SOCKET_GROUP</code> sets socket group to a non-primary supplementary GID via <code>lchown</code></td>
+</tr>
+<tr>
+<td><code>operator.socket_mode</code></td>
+<td>§8 / §9 <code>SOCKET_MODE=0600</code> applies non-default octal socket permissions via <code>umask</code></td>
+</tr>
+<tr>
+<td><code>operator.readiness_and_mode</code></td>
+<td>§8 / §9 <code>READY=1</code>, <code>0660</code>, <code>STOPPING=1</code>, exit <code>0</code>, unlink</td>
+</tr>
+<tr>
+<td><code>operator.signals</code></td>
+<td>§9 <code>SIGINT</code> emits <code>STOPPING=1</code>, unlinks socket, exits <code>0</code></td>
+</tr>
+<tr>
+<td><code>operator.dbus_timeout</code></td>
+<td>§6 / §10.1 Silent NetworkManager trips D-Bus call timeout (<code>networkmanager_unavailable</code> and monotonic trial rollback)</td>
+</tr>
+<tr>
+<td><code>operator.silent_nm_startup</code></td>
+<td>§9 / §10.1 Startup binds socket and emits <code>READY=1</code> even when NetworkManager is silent; writes answer <code>trial_running</code> and recovery rolls back after <code>trial_timeout_s</code></td>
+</tr>
+<tr>
+<td><code>operator.state_path</code></td>
+<td>§10.1 <code>STATE_PATH</code> override persists trial file (<code>0600</code>)</td>
+</tr>
+<tr>
+<td><code>operator.unwritable_state_dir</code></td>
+<td>§10.1 Read-only state dir or failed rename leaves no temp file and logs warning without wedging trials</td>
+</tr>
+<tr>
+<td><code>operator.last_trial_recovery</code></td>
+<td>§10.1 Orphaned <code>running</code> trial recovered atomically (<code>0600</code>)</td>
+</tr>
+<tr>
+<td><code>operator.live_checkpoint_recovery</code></td>
+<td>§10.1 Restart during live checkpoint stays <code>running</code> regardless of wall clock, retries transient D-Bus errors, then commits/rolls back</td>
+</tr>
+<tr>
+<td><code>operator.rolled_back_orphan_cleanup</code></td>
+<td>§10.1 Rolled-back replacement removed when no checkpoint exists iff old profile exists and replacement is neither active nor activating</td>
+</tr>
+<tr>
+<td><code>operator.corrupt_last_trial</code></td>
+<td>§10.1 Corrupt or non-UTF-8 <code>last_trial.json</code> starts cleanly and reports <code>last_trial: null</code></td>
+</tr>
+<tr>
+<td><code>operator.wifi_country</code></td>
+<td>§10.2 <code>00</code> or non-UTF-8 reads as <code>null</code>; <code>update_wifi(country)</code> persists <code>&lt;CC&gt;\n</code> and cleans up its temp file on failed rename</td>
+</tr>
+</tbody>
+</table>
+<h2 id="13-case-file-vocabulary-wire_vectorsjson">13. Case File Vocabulary (<code>wire_vectors.json</code>)<a class="headerlink" href="#13-case-file-vocabulary-wire_vectorsjson" title="Permanent link">&para;</a></h2>
+<p>Every key used in <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/network-helper/examples/wire_vectors.json"><code>wire_vectors.json</code></a> is defined below so a case can be read without reading Python. The runner is one: <code>services/network-helper/tests/integration/test_helper_blackbox.py</code> starts the program named in <code>SILVASONIC_NETWORK_HELPER_BIN</code>, whatever its language, and is what decides whether an implementation keeps this contract. No implementation writes a second runner for <code>helper_cases</code> and <code>operator_cases</code>; a case that names a <code>recovery_scenario</code> has its steps and checks in that runner, described in §13.4.</p>
+<h3 id="131-top-level-keys">13.1 Top-Level Keys<a class="headerlink" href="#131-top-level-keys" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>description</code></td>
+<td>Human-readable file description</td>
+</tr>
+<tr>
+<td><code>protocol_version</code></td>
+<td>Wire protocol major version (<code>1</code>)</td>
+</tr>
+<tr>
+<td><code>max_message_bytes</code></td>
+<td>Wire frame ceiling in bytes (<code>65536</code>, LF included)</td>
+</tr>
+<tr>
+<td><code>helper_cases</code></td>
+<td>Array of request/response cases executed against the live helper process</td>
+</tr>
+<tr>
+<td><code>operator_cases</code></td>
+<td>Array of startup, signal, hardening, recovery, and state-file cases executed against the live helper process</td>
+</tr>
+<tr>
+<td><code>client_cases</code></td>
+<td>Array of response-decoding and error-mapping cases executed against the Station API client</td>
+</tr>
+</tbody>
+</table>
+<h3 id="132-helper_cases-keys">13.2 <code>helper_cases</code> Keys<a class="headerlink" href="#132-helper_cases-keys" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>helper_cases.name</code></td>
+<td>Unique case identifier</td>
+</tr>
+<tr>
+<td><code>helper_cases.rule</code></td>
+<td>Rule ID from §12</td>
+</tr>
+<tr>
+<td><code>helper_cases.env</code></td>
+<td>Optional map of extra helper environment variables for this case</td>
+</tr>
+<tr>
+<td><code>helper_cases.peer</code></td>
+<td>Optional <code>SO_PEERCRED</code> test mode: <code>"unauthorized"</code> (disallowed UID), <code>"uid_ok_gid_wrong"</code> (allowed UID + disallowed GID), <code>"comma_only_allowlist"</code> (<code>ALLOWED_UIDS=" , "</code>), <code>"comma_only_users_allowlist"</code> (<code>ALLOWED_USERS=" , "</code>), <code>"users_and_uids_union"</code> (current user in <code>ALLOWED_USERS</code> + foreign UID in <code>ALLOWED_UIDS</code>)</td>
+</tr>
+<tr>
+<td><code>helper_cases.given</code></td>
+<td>Optional initial stand-in state (keys below)</td>
+</tr>
+<tr>
+<td><code>helper_cases.request_text</code></td>
+<td>UTF-8 request bytes sent verbatim on the Unix socket</td>
+</tr>
+<tr>
+<td><code>helper_cases.request_hex</code></td>
+<td>Raw hex-encoded request bytes sent verbatim on the Unix socket</td>
+</tr>
+<tr>
+<td><code>helper_cases.request_padded_json</code></td>
+<td>Object <code>{payload, total_bytes}</code> padded with trailing ASCII spaces + <code>\n</code> to exact <code>total_bytes</code></td>
+</tr>
+<tr>
+<td><code>request_padded_json.payload</code></td>
+<td>JSON object serialized compactly before padding</td>
+</tr>
+<tr>
+<td><code>request_padded_json.total_bytes</code></td>
+<td>Exact total byte length including trailing <code>\n</code></td>
+</tr>
+<tr>
+<td><code>helper_cases.request_many_unknown_fields</code></td>
+<td>Object <code>{id, op, count}</code> generating a request with <code>count</code> unknown top-level keys (<code>k0</code>..<code>k&lt;count-1&gt;</code>)</td>
+</tr>
+<tr>
+<td><code>helper_cases.request_repeated</code></td>
+<td>Object <code>{text, count, suffix?}</code> repeating <code>text</code> <code>count</code> times followed by <code>suffix</code> (e.g. <code>65535</code> <code>[</code> + <code>\n</code>)</td>
+</tr>
+<tr>
+<td><code>helper_cases.request_mode</code></td>
+<td>Optional socket send mode: <code>"half_line_timeout"</code> sends bytes without closing write half and waits for server read-timeout EOF</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect</code></td>
+<td><code>"response"</code> (single JSON line + <code>\n</code>) or <code>"close_no_response"</code> (0 bytes + EOF)</td>
+</tr>
+<tr>
+<td><code>helper_cases.response_exact_golden</code></td>
+<td>Stem of golden file in <code>contracts/network-helper/messages/</code> the reply must equal verbatim</td>
+</tr>
+<tr>
+<td><code>helper_cases.response_shape</code></td>
+<td>Expected envelope fields (<code>v</code>, <code>id</code>, <code>ok</code>, optional <code>error</code>)</td>
+</tr>
+<tr>
+<td><code>response_shape.v</code></td>
+<td>Expected protocol version (<code>1</code>)</td>
+</tr>
+<tr>
+<td><code>response_shape.id</code></td>
+<td>Expected echoed canonical UUID string or <code>null</code></td>
+</tr>
+<tr>
+<td><code>response_shape.ok</code></td>
+<td>Expected boolean <code>ok</code> flag</td>
+</tr>
+<tr>
+<td><code>response_shape.error</code></td>
+<td>Expected error object (<code>code</code>, optional <code>errors</code>)</td>
+</tr>
+<tr>
+<td><code>response_shape.error.code</code></td>
+<td>Expected wire <code>error.code</code> string</td>
+</tr>
+<tr>
+<td><code>response_shape.error.errors</code></td>
+<td>Expected exact list of <code>{field, code}</code> objects</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_max_response_bytes</code></td>
+<td>Assert encoded response frame length (LF included) is <code>&lt;=</code> this byte ceiling</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_error_entries_count</code></td>
+<td>Assert <code>len(reply.error.errors)</code> equals this exact integer</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_profiles_unchanged</code></td>
+<td>When <code>true</code>, assert stored profiles and <code>WirelessEnabled</code> are unchanged after a refused write</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_checkpoint_rolled_back</code></td>
+<td>When <code>true</code>, assert no live checkpoint remains and <code>checkpoints_rolled_back</code> has 1 entry</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_followup_write_ok</code></td>
+<td>When <code>true</code>, clear injected backend faults and assert a subsequent <code>add_network</code> succeeds</td>
+</tr>
+<tr>
+<td><code>helper_cases.result_equals</code></td>
+<td>Expected exact <code>result</code> JSON object</td>
+</tr>
+<tr>
+<td><code>helper_cases.result_fields</code></td>
+<td>Expected subset of key/value pairs inside <code>result</code></td>
+</tr>
+<tr>
+<td><code>helper_cases.forbidden_substrings</code></td>
+<td>Strings that must not appear in reply bytes, helper stdout, or helper stderr</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_eof_after_first_line</code></td>
+<td>When <code>true</code>, verify a second request line on the same connection had no side effect</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_trial_final</code></td>
+<td>After an <code>ok: true</code> trial start, poll <code>status</code> until finished and assert <code>{outcome, reason}</code></td>
+</tr>
+<tr>
+<td><code>expect_trial_final.outcome</code></td>
+<td>Expected final <code>WifiTrial.outcome</code> (<code>"connected"</code> or <code>"rolled_back"</code>)</td>
+</tr>
+<tr>
+<td><code>expect_trial_final.reason</code></td>
+<td>Expected final <code>WifiTrial.reason</code> (<code>null</code>, <code>"timeout"</code>, <code>"wrong_password"</code>, <code>"not_in_reach"</code>, <code>"no_address"</code>)</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_profiles_after_trial</code></td>
+<td>Expected list of <code>{ssid, priority, hidden}</code> profiles reported by <code>list_networks</code> after trial completion</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_profile_uuids_after_trial</code></td>
+<td>Expected exact set of profile UUIDs stored in NetworkManager after trial completion</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_no_get_secrets</code></td>
+<td>When <code>true</code>, assert the helper never invoked <code>Settings.Connection.GetSecrets</code> on NetworkManager</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_stored_profile_settings</code></td>
+<td>Expected NetworkManager profile settings (<code>autoconnect</code>, <code>mode</code>, <code>ipv4_method</code>, <code>ipv6_method</code>, <code>key_mgmt</code>, <code>psk_flags</code>, <code>psk</code>, plus optional <code>absent_sections</code>, <code>absent_keys</code>, and <code>exact_variants</code> mapping <code>"section.key"</code> to <code>{sig, value}</code>) on the stored Wi-Fi profile</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_country_file_contents</code></td>
+<td>Expected exact contents of <code>&lt;state_dir&gt;/wifi-country</code> after the request</td>
+</tr>
+<tr>
+<td><code>helper_cases.expect_checkpoint_timeout_s</code></td>
+<td>Expected <code>rollback_timeout</code> seconds passed to NetworkManager's <code>CheckpointCreate</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="133-given-stand-in-state-keys">13.3 <code>given</code> Stand-In State Keys<a class="headerlink" href="#133-given-stand-in-state-keys" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>given.nm_running</code></td>
+<td>Boolean (default <code>true</code>); <code>false</code> stops the NetworkManager stand-in before the request</td>
+</tr>
+<tr>
+<td><code>given.ethernet_up</code></td>
+<td>Boolean (default <code>false</code>); whether Ethernet carries an active default uplink</td>
+</tr>
+<tr>
+<td><code>given.ethernet_metered</code></td>
+<td>Integer <code>NMMetered</code> value on the Ethernet <code>Device.Metered</code> property (<code>0</code> unknown, <code>1</code> yes, <code>2</code> no, <code>3</code> guess-yes, <code>4</code> guess-no; default <code>2</code>)</td>
+</tr>
+<tr>
+<td><code>given.wifi_metered</code></td>
+<td>Integer <code>NMMetered</code> value on the Wi-Fi <code>Device.Metered</code> property (<code>0</code>–<code>4</code>; default <code>2</code>)</td>
+</tr>
+<tr>
+<td><code>given.wifi_has_default_route</code></td>
+<td>Boolean (default <code>true</code>); whether an active Wi-Fi connection carries the default route (when <code>false</code> and no explicit gateway is set, <code>Default</code> is <code>false</code> and <code>IP4Config.Gateway</code> is <code>""</code>)</td>
+</tr>
+<tr>
+<td><code>given.country</code></td>
+<td>Optional ISO 3166-1 alpha-2 country code pre-seeded into <code>&lt;state_dir&gt;/wifi-country</code> before start</td>
+</tr>
+<tr>
+<td><code>given.fail_scan</code></td>
+<td>Boolean (default <code>false</code>); <code>true</code> makes <code>RequestScan</code> return a D-Bus error</td>
+</tr>
+<tr>
+<td><code>given.fail_add_connection</code></td>
+<td>Boolean (default <code>false</code>); <code>true</code> makes <code>Settings.AddConnection</code> return a D-Bus error</td>
+</tr>
+<tr>
+<td><code>given.fail_activate_call</code></td>
+<td>Boolean (default <code>false</code>); <code>true</code> makes <code>ActivateConnection</code> return a D-Bus error</td>
+</tr>
+<tr>
+<td><code>given.trial_running</code></td>
+<td>Boolean (default <code>false</code>); <code>true</code> starts a hanging trial on <code>profiles[0]</code> before sending the case's request</td>
+</tr>
+<tr>
+<td><code>given.profiles</code></td>
+<td>Array of pre-seeded NetworkManager connection profiles</td>
+</tr>
+<tr>
+<td><code>given.profiles[].uuid</code></td>
+<td>Profile UUID string</td>
+</tr>
+<tr>
+<td><code>given.profiles[].type</code></td>
+<td>NM connection type (default <code>"802-11-wireless"</code>, e.g. <code>"802-3-ethernet"</code>)</td>
+</tr>
+<tr>
+<td><code>given.profiles[].ssid</code></td>
+<td>Wi-Fi SSID string</td>
+</tr>
+<tr>
+<td><code>given.profiles[].password</code></td>
+<td>Optional PSK string or <code>null</code> for open profile</td>
+</tr>
+<tr>
+<td><code>given.profiles[].hidden</code></td>
+<td>Boolean <code>802-11-wireless.hidden</code> flag (default <code>false</code>)</td>
+</tr>
+<tr>
+<td><code>given.profiles[].priority</code></td>
+<td>Integer <code>autoconnect-priority</code> (default <code>0</code>)</td>
+</tr>
+<tr>
+<td><code>given.profiles[].timestamp</code></td>
+<td>Integer <code>connection.timestamp</code> (default <code>0</code>)</td>
+</tr>
+<tr>
+<td><code>given.profiles[].autoconnect</code></td>
+<td>Boolean <code>connection.autoconnect</code> (default <code>true</code>)</td>
+</tr>
+<tr>
+<td><code>given.profiles[].active</code></td>
+<td>Boolean (default <code>false</code>); whether this Wi-Fi profile starts active (<code>ACTIVATED</code>)</td>
+</tr>
+<tr>
+<td><code>given.profiles[].activating</code></td>
+<td>Boolean (default <code>false</code>); whether this Wi-Fi profile starts activating (<code>State=1</code>, <code>PREPARE</code>, no IPv4)</td>
+</tr>
+<tr>
+<td><code>given.profiles[].extra_settings</code></td>
+<td>Optional map <code>{section: {key: {sig, value}}}</code> of typed NetworkManager 1.52 D-Bus settings merged onto the seeded profile (nested <code>{sig, value}</code> objects are supported recursively for <code>aa{sv}</code>)</td>
+</tr>
+<tr>
+<td><code>given.access_points</code></td>
+<td>Array of visible 802.11 access points on the Wi-Fi device</td>
+</tr>
+<tr>
+<td><code>given.access_points[].ssid</code></td>
+<td>UTF-8 SSID string</td>
+</tr>
+<tr>
+<td><code>given.access_points[].ssid_hex</code></td>
+<td>Raw hex-encoded SSID bytes (overrides <code>ssid</code>, used for hidden <code>""</code> or invalid UTF-8)</td>
+</tr>
+<tr>
+<td><code>given.access_points[].strength</code></td>
+<td>Signal percentage (<code>0</code>–<code>100</code>)</td>
+</tr>
+<tr>
+<td><code>given.access_points[].frequency</code></td>
+<td>Channel frequency in MHz (default <code>5180</code>)</td>
+</tr>
+<tr>
+<td><code>given.access_points[].security</code></td>
+<td><code>"open"</code> (no flag), <code>"personal"</code> (privacy, WPA with PSK), <code>"personal_sae"</code> (privacy, RSN with SAE only), <code>"enterprise"</code> (privacy, RSN with 802.1X), or <code>"wep"</code> (privacy flag alone)</td>
+</tr>
+<tr>
+<td><code>given.vanished_access_points</code></td>
+<td>Integer count of access point paths listed by <code>GetAllAccessPoints</code> whose D-Bus objects are already unexported</td>
+</tr>
+<tr>
+<td><code>given.vanished_active_connections</code></td>
+<td>Integer count of active connection paths listed by <code>ActiveConnections</code> whose D-Bus objects are already unexported</td>
+</tr>
+<tr>
+<td><code>given.vanished_profiles</code></td>
+<td>Integer count of settings profile paths listed by <code>ListConnections</code> whose D-Bus objects are already unexported</td>
+</tr>
+<tr>
+<td><code>given.generated_profiles_count</code></td>
+<td>Integer count of synthetic Wi-Fi profiles pre-seeded to test large response sizes</td>
+</tr>
+<tr>
+<td><code>given.next_activation</code></td>
+<td>Scripted outcome for the next <code>ActivateConnection</code> call</td>
+</tr>
+<tr>
+<td><code>given.next_activation.succeed</code></td>
+<td>Boolean (default <code>true</code>); whether activation reaches <code>ACTIVATED</code> (100)</td>
+</tr>
+<tr>
+<td><code>given.next_activation.delay_s</code></td>
+<td>Seconds before activation completes/fails (default <code>0.05</code>)</td>
+</tr>
+<tr>
+<td><code>given.next_activation.fail_reason</code></td>
+<td>libnm <code>NMDeviceStateReason</code> integer emitted on <code>StateChanged(120, ...)</code></td>
+</tr>
+<tr>
+<td><code>given.next_activation.hang</code></td>
+<td>Boolean (default <code>false</code>); <code>true</code> stays <code>ACTIVATING</code> (<code>State=1</code>, <code>PREPARE</code>) until checkpoint rollback</td>
+</tr>
+<tr>
+<td><code>given.next_activation.ipv4_address</code></td>
+<td>Optional IPv4 address string assigned on activation (default <code>"192.0.2.55"</code>; <code>""</code> simulates activated without IPv4)</td>
+</tr>
+<tr>
+<td><code>given.next_activation.has_default_route</code></td>
+<td>Boolean (default <code>true</code>); whether the activated Wi-Fi connection reports a default route</td>
+</tr>
+<tr>
+<td><code>given.next_activation.gateway</code></td>
+<td>Optional IPv4 gateway string exposed by <code>IP4Config.Gateway</code> on activation (defaults to <code>"192.0.2.1"</code> when <code>has_default_route</code> is <code>true</code>, <code>""</code> when <code>false</code>)</td>
+</tr>
+</tbody>
+</table>
+<h3 id="134-operator_cases-keys">13.4 <code>operator_cases</code> Keys<a class="headerlink" href="#134-operator_cases-keys" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>operator_cases.name</code></td>
+<td>Unique case identifier</td>
+</tr>
+<tr>
+<td><code>operator_cases.rule</code></td>
+<td>Rule ID from §12</td>
+</tr>
+<tr>
+<td><code>operator_cases.env</code></td>
+<td>Optional map of extra helper environment variables</td>
+</tr>
+<tr>
+<td><code>operator_cases.precreate_regular_file_at_socket</code></td>
+<td>Write a regular file with this text at the socket path before start</td>
+</tr>
+<tr>
+<td><code>operator_cases.precreate_symlink_at_socket</code></td>
+<td>Create a symlink at the socket path pointing to a target file with this text</td>
+</tr>
+<tr>
+<td><code>operator_cases.precreate_parent_symlink</code></td>
+<td>Place the socket path beneath a symlinked parent directory</td>
+</tr>
+<tr>
+<td><code>operator_cases.overlong_socket_path</code></td>
+<td>Use a socket path longer than Linux's 108-byte <code>sun_path</code> limit</td>
+</tr>
+<tr>
+<td><code>operator_cases.use_non_primary_gid_as_socket_group</code></td>
+<td>Set <code>SILVASONIC_NETWORK_HELPER_SOCKET_GROUP</code> to a supplementary GID from <code>os.getgroups()</code> distinct from the test process's primary GID (skip locally if none available, fail in CI)</td>
+</tr>
+<tr>
+<td><code>operator_cases.custom_state_path_name</code></td>
+<td>Set <code>SILVASONIC_NETWORK_HELPER_STATE_PATH</code> to <code>&lt;state_dir&gt;/&lt;name&gt;</code> and run a quick trial</td>
+</tr>
+<tr>
+<td><code>operator_cases.readonly_state_dir</code></td>
+<td><code>chmod 0555</code> on <code>state_dir</code> before start and run a hanging trial</td>
+</tr>
+<tr>
+<td><code>operator_cases.precreate_dir_at_state_path</code></td>
+<td>Create a directory at <code>last_trial.json</code> so temp-file write succeeds but atomic rename fails with <code>OSError</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.precreate_dir_at_country_path</code></td>
+<td>Create a directory at <code>wifi-country</code> so temp-file write succeeds but atomic rename fails with <code>OSError</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_country_update_error</code></td>
+<td>Expected wire <code>error.code</code> (e.g. <code>"internal"</code>) when <code>update_wifi(country)</code> fails</td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_no_temp_files_in_state_dir</code></td>
+<td>Assert no leftover temporary file remains in <code>state_dir</code> after a failed write/rename</td>
+</tr>
+<tr>
+<td><code>operator_cases.recovery_scenario</code></td>
+<td>Name of a crash, recovery or time-limit scenario of the table "Recovery scenarios" below</td>
+</tr>
+<tr>
+<td><code>operator_cases.seed_last_trial</code></td>
+<td>JSON object written to <code>last_trial.json</code> before start</td>
+</tr>
+<tr>
+<td><code>operator_cases.seed_corrupt_last_trial</code></td>
+<td>Raw corrupt UTF-8 text written to <code>last_trial.json</code> before start</td>
+</tr>
+<tr>
+<td><code>operator_cases.seed_last_trial_hex</code></td>
+<td>Raw hex-encoded bytes written to <code>last_trial.json</code> before start (for non-UTF-8 tests)</td>
+</tr>
+<tr>
+<td><code>operator_cases.seed_wifi_country</code></td>
+<td>Raw UTF-8 text written to <code>&lt;state_dir&gt;/wifi-country</code> before start</td>
+</tr>
+<tr>
+<td><code>operator_cases.seed_wifi_country_hex</code></td>
+<td>Raw hex-encoded bytes written to <code>&lt;state_dir&gt;/wifi-country</code> before start (for non-UTF-8 tests)</td>
+</tr>
+<tr>
+<td><code>operator_cases.stop_signal</code></td>
+<td>Shutdown signal sent to helper (<code>"SIGTERM"</code> default or <code>"SIGINT"</code>)</td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_exit_code</code></td>
+<td>Expected process exit code (<code>0</code> or <code>1</code>)</td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_socket_created</code></td>
+<td>When <code>false</code>, assert no socket file was created</td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_socket_gid_matches_non_primary</code></td>
+<td>Assert socket <code>st_gid</code> equals the non-primary supplementary GID configured via <code>SOCKET_GROUP</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_socket_unlinked_on_exit</code></td>
+<td>Assert socket path is removed on clean exit</td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_regular_file_intact</code></td>
+<td>Assert pre-existing regular file at socket path was untouched</td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_symlink_target_intact</code></td>
+<td>Assert pre-existing symlink and its target file were untouched</td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_notify_datagrams</code></td>
+<td>Expected exact list of <code>NOTIFY_SOCKET</code> datagram strings on failed start</td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_ready_datagram</code></td>
+<td>Expected first <code>NOTIFY_SOCKET</code> datagram (<code>"READY=1"</code>)</td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_stopping_datagram</code></td>
+<td>Expected <code>NOTIFY_SOCKET</code> datagram on shutdown (<code>"STOPPING=1"</code>)</td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_socket_mode_octal</code></td>
+<td>Expected octal permission mode of bound socket (e.g. <code>"0660"</code>)</td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_file_mode_octal</code></td>
+<td>Expected octal permission mode of <code>last_trial.json</code> (e.g. <code>"0600"</code>)</td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_last_trial_null</code></td>
+<td>Assert <code>status.result.last_trial</code> is <code>null</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_last_trial_outcome</code></td>
+<td>Expected <code>last_trial.outcome</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_last_trial_reason</code></td>
+<td>Expected <code>last_trial.reason</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_last_trial_finished_non_null</code></td>
+<td>Assert <code>last_trial.finished_at</code> is non-null</td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_initial_country</code></td>
+<td>Expected initial <code>status.result.wifi.country</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.set_country</code></td>
+<td>Country code sent via <code>update_wifi</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_persisted_country_file</code></td>
+<td>Expected contents of <code>&lt;state_dir&gt;/wifi-country</code> after <code>update_wifi</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.expected_updated_country</code></td>
+<td>Expected <code>wifi.country</code> after <code>update_wifi</code></td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_json_error_event</code></td>
+<td>Expected <code>event</code> name of a <code>level: "error"</code> JSON log line on stdout</td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_json_log_event</code></td>
+<td>Expected <code>event</code> name of a JSON log line on stdout</td>
+</tr>
+<tr>
+<td><code>operator_cases.expect_stderr_empty</code></td>
+<td>When <code>true</code>, assert helper wrote 0 bytes to stderr (no traceback)</td>
+</tr>
+</tbody>
+</table>
+<h4 id="recovery-scenarios">Recovery scenarios<a class="headerlink" href="#recovery-scenarios" title="Permanent link">&para;</a></h4>
+<p>"Trial file" is <code>last_trial.json</code>, "old" and "new" are the profiles a password change replaces and creates, "locked" means that a write is refused with <code>trial_running</code>. Every scenario ends with a clean stop and the outcome of the case file.</p>
+<table>
+<thead>
+<tr>
+<th>Scenario</th>
+<th>Before</th>
+<th>Steps</th>
+<th>Must hold afterwards</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>connected</code></td>
+<td>One active profile, one candidate whose activation hangs</td>
+<td><code>connect</code> to the candidate, <code>SIGKILL</code>, start again, then the activation completes</td>
+<td>Locked and <code>running</code> until then; the checkpoint is committed</td>
+</tr>
+<tr>
+<td><code>rollback</code></td>
+<td>As <code>connected</code></td>
+<td>As <code>connected</code>, but NetworkManager rolls the checkpoint back</td>
+<td>Locked and <code>running</code> until then</td>
+</tr>
+<tr>
+<td><code>rollback_past_started_at</code></td>
+<td>As <code>connected</code></td>
+<td>As <code>rollback</code>, with <code>started_at</code> three hours in the past before the second start</td>
+<td>The old time does not end the trial while the checkpoint lives; locked until the rollback</td>
+</tr>
+<tr>
+<td><code>rollback_future_started_at</code></td>
+<td>As <code>connected</code></td>
+<td>As <code>rollback</code>, with <code>started_at</code> three hours in the future</td>
+<td>The future time changes nothing; locked until the rollback</td>
+</tr>
+<tr>
+<td><code>nm_absent_timeout</code></td>
+<td>NetworkManager is not on the bus; the trial file says <code>running</code> since three hours</td>
+<td>Start, wait for the time limit, NetworkManager comes up</td>
+<td>Locked until the limit, counted from the start of the helper; <code>finished_at</code> is set</td>
+</tr>
+<tr>
+<td><code>transient_device_type_error</code></td>
+<td>Old and new profile, new one active, live checkpoint, trial file <code>running</code>; the first read of <code>Device.DeviceType</code> fails</td>
+<td>Start</td>
+<td>The read is repeated; the checkpoint is committed before old is deleted; new stays</td>
+</tr>
+<tr>
+<td><code>transient_checkpoint_devices_error</code></td>
+<td>The same; the first read of <code>Checkpoint.Devices</code> fails</td>
+<td>Start</td>
+<td>The read is repeated; the checkpoint is committed before old is deleted; new stays</td>
+</tr>
+<tr>
+<td><code>transient_active_conn_error</code></td>
+<td>The same without a checkpoint; the first read of <code>Connection.Active.Type</code> fails</td>
+<td>Start</td>
+<td>Old is deleted, new stays</td>
+</tr>
+<tr>
+<td><code>transient_ip4_error</code></td>
+<td>The same without a checkpoint; the first read of <code>IP4Config.AddressData</code> fails</td>
+<td>Start</td>
+<td>Old is deleted, new stays; an unreadable address is not a missing one</td>
+</tr>
+<tr>
+<td><code>transient_gateway_error</code></td>
+<td>Ethernet up (default route), old and new profile, new active with IPv4 and Wi-Fi gateway, no checkpoint, trial file <code>running</code>; the first read of <code>IP4Config.Gateway</code> fails</td>
+<td>Start</td>
+<td>Old is deleted, new stays; an unreadable gateway is not a missing route</td>
+</tr>
+<tr>
+<td><code>transient_default_error</code></td>
+<td>Old and new profile, new active with IPv4 and <code>Default=true</code> without gateway, no checkpoint, trial file <code>running</code>; the first read of <code>Connection.Active.Default</code> fails</td>
+<td>Start</td>
+<td>Old is deleted, new stays; an unreadable default flag is not a missing route</td>
+</tr>
+<tr>
+<td><code>no_default_route_rollback</code></td>
+<td>One active profile, one candidate whose activation hangs</td>
+<td><code>connect</code> to the candidate, <code>SIGKILL</code>, start again, candidate activates with IPv4 but no default route and no gateway, then NetworkManager rolls the checkpoint back</td>
+<td>Locked and <code>running</code> while unrouted (checkpoint not committed); rolls back to old profile with <code>timeout</code></td>
+</tr>
+<tr>
+<td><code>rollback_edited_active</code></td>
+<td>One active profile, an older one, and a candidate with the newest timestamp whose activation hangs</td>
+<td><code>update_network</code> with a new <code>priority</code> for the active one, <code>connect</code> to the candidate, <code>SIGKILL</code>, start again, then NetworkManager rolls the checkpoint back and refuses the edited profile</td>
+<td>Locked and <code>running</code> until then; the helper activates the profile that was active</td>
+</tr>
+<tr>
+<td><code>activate_failure_rollback_and_restore</code></td>
+<td>One active profile, trial file <code>connected</code> from an earlier trial; <code>ActivateConnection</code> fails</td>
+<td><code>update_network</code> with a new password</td>
+<td>Answer <code>internal</code>; checkpoint rolled back; only the old profile exists; the earlier trial stands again in answer and file; the next write succeeds</td>
+</tr>
+<tr>
+<td><code>activate_failure_clears_absent_trial</code></td>
+<td>One inactive profile, no trial file; <code>ActivateConnection</code> fails</td>
+<td><code>connect</code></td>
+<td>Answer <code>internal</code>; checkpoint rolled back; <code>last_trial</code> is <code>null</code> and no file exists; the next write succeeds</td>
+</tr>
+<tr>
+<td><code>silent_nm_running_trial</code></td>
+<td>One profile whose activation hangs</td>
+<td><code>connect</code>, then NetworkManager stops answering</td>
+<td>The trial ends at its limit; <code>finished_at</code> is set</td>
+</tr>
+<tr>
+<td><code>silent_nm_startup</code></td>
+<td>NetworkManager answers nothing; trial file <code>running</code></td>
+<td>Start with a long limit</td>
+<td>Socket and <code>READY=1</code> do not wait for NetworkManager; locked</td>
+</tr>
+<tr>
+<td><code>silent_nm_startup_timeout</code></td>
+<td>As <code>silent_nm_startup</code></td>
+<td>Start with a short limit</td>
+<td>The trial ends at the limit though nothing answers; <code>finished_at</code> is set</td>
+</tr>
+<tr>
+<td><code>silent_nm_request</code></td>
+<td>No trial</td>
+<td>Start, NetworkManager stops answering, <code>status</code></td>
+<td>Answer <code>networkmanager_unavailable</code></td>
+</tr>
+<tr>
+<td><code>nm_restart_during_password_trial</code></td>
+<td>One active profile</td>
+<td><code>update_network</code> with a new password whose activation hangs; NetworkManager restarts, loses the checkpoint and reconnects old</td>
+<td>Old stays, new is deleted</td>
+</tr>
+<tr>
+<td><code>reboot_orphan_removed</code></td>
+<td>Old and new exist, neither active, no checkpoint, trial file <code>running</code></td>
+<td>Start</td>
+<td>New is deleted, old stays</td>
+</tr>
+<tr>
+<td><code>reboot_orphan_kept_old_gone</code></td>
+<td>Only new exists, not active</td>
+<td>Start</td>
+<td>New stays: it is the only one left</td>
+</tr>
+<tr>
+<td><code>reboot_orphan_kept_active</code></td>
+<td>Old and new exist, new is active without an address</td>
+<td>Start</td>
+<td>Both stay: a profile in use is never deleted</td>
+</tr>
+<tr>
+<td><code>reboot_orphan_kept_activating</code></td>
+<td>Old and new exist, new is activating</td>
+<td>Start</td>
+<td>Both stay</td>
+</tr>
+</tbody>
+</table>
+<h3 id="135-client_cases-keys">13.5 <code>client_cases</code> Keys<a class="headerlink" href="#135-client_cases-keys" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>client_cases.name</code></td>
+<td>Unique case identifier</td>
+</tr>
+<tr>
+<td><code>client_cases.rule</code></td>
+<td>Optional rule ID from §12</td>
+</tr>
+<tr>
+<td><code>client_cases.op</code></td>
+<td>Helper operation invoked on the Station API client</td>
+</tr>
+<tr>
+<td><code>client_cases.args</code></td>
+<td>Optional operation arguments (supports <code>network_id_repeat_char</code> + <code>network_id_length</code> for oversized request tests)</td>
+</tr>
+<tr>
+<td><code>client_cases.golden_response</code></td>
+<td>Stem of golden message file used as the mock server's reply</td>
+</tr>
+<tr>
+<td><code>client_cases.refusal</code></td>
+<td>Synthetic wire error object <code>{code, errors?}</code> sent by the mock server</td>
+</tr>
+<tr>
+<td><code>refusal.code</code></td>
+<td>Synthetic wire <code>error.code</code> string</td>
+</tr>
+<tr>
+<td><code>refusal.errors</code></td>
+<td>Optional synthetic list of <code>{field, code}</code> field errors</td>
+</tr>
+<tr>
+<td><code>client_cases.response_extra_top</code></td>
+<td>Extra unknown top-level keys merged into the mock server reply (B-2 check)</td>
+</tr>
+<tr>
+<td><code>client_cases.response_extra_nested_wifi</code></td>
+<td>Extra unknown keys merged into <code>result.wifi</code> in the mock server reply (B-2 check)</td>
+</tr>
+<tr>
+<td><code>client_cases.response_overrides</code></td>
+<td>Envelope field overrides merged into the mock server reply (e.g. <code>v: 2</code>, wrong <code>id</code>)</td>
+</tr>
+<tr>
+<td><code>client_cases.pad_response_to_bytes</code></td>
+<td>Adds an unknown <code>"pad"</code> string field filled with <code>"x"</code> characters to the mock server JSON reply so the encoded line (including <code>\n</code>) has this exact byte length</td>
+</tr>
+<tr>
+<td><code>client_cases.raw_response_mode</code></td>
+<td>Special mock server mode: <code>"hang_up"</code> (closes with 0 bytes) or <code>"timeout"</code> (sleeps past client timeout)</td>
+</tr>
+<tr>
+<td><code>client_cases.raw_response_hex</code></td>
+<td>Raw hex-encoded bytes written by the mock server</td>
+</tr>
+<tr>
+<td><code>client_cases.raw_response_text</code></td>
+<td>Raw UTF-8 text written by the mock server</td>
+</tr>
+<tr>
+<td><code>client_cases.expect</code></td>
+<td><code>"ok"</code> (client succeeds) or <code>"api_error"</code> (client raises <code>ApiError</code>)</td>
+</tr>
+<tr>
+<td><code>client_cases.status</code></td>
+<td>Expected HTTP status code on <code>ApiError</code></td>
+</tr>
+<tr>
+<td><code>client_cases.code</code></td>
+<td>Expected Station API problem code on <code>ApiError</code></td>
+</tr>
+<tr>
+<td><code>client_cases.expected_field_errors</code></td>
+<td>Expected list of <code>{pointer, code}</code> field errors on <code>ApiError</code></td>
+</tr>
+<tr>
+<td><code>expected_field_errors[].pointer</code></td>
+<td>Expected bare param name (<code>network_id</code>, <code>confirm</code>) or RFC 6901 JSON Pointer</td>
+</tr>
+<tr>
+<td><code>expected_field_errors[].code</code></td>
+<td>Expected normalized field error code</td>
+</tr>
+<tr>
+<td><code>client_cases.expect_no_socket_exchange</code></td>
+<td>When <code>true</code>, assert client rejected the request before connecting to the socket</td>
+</tr>
+</tbody>
+</table>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "../../..", "features": [], "search": "../../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>

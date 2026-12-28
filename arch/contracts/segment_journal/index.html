@@ -974,6 +974,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4995,7 +5023,11 @@
 <li><strong><code>segment</code></strong>: Canonical segment stem matching the grammar above (no <code>.flac</code>/<code>.wav</code> extension, no directory prefix).</li>
 <li><strong><code>run_id</code></strong>: 8-character lowercase hex Recorder process run identifier matching <code>{run_id}</code> in <code>segment</code>.</li>
 <li><strong><code>sequence</code></strong>: Zero-based integer sequence counter (<code>&gt;= 0</code>) matching <code>{seq:08d}</code> in <code>segment</code>.</li>
-<li><strong><code>started_at</code></strong>: UTC RFC 3339 timestamp of the first audio sample frame in this segment.</li>
+<li><strong><code>started_at</code></strong>: UTC RFC 3339 microsecond timestamp of the first audio sample frame in this segment.<ul>
+<li><strong>Accuracy &amp; monotonicity:</strong> For a synchronised run (<code>clock_synced: true</code>) on a device within <code>±1,000 ppm</code> of its nominal sample rate, the Recorder maps actual written frames to <code>CLOCK_MONOTONIC</code> with a per-session second-order loop (scaled by <code>segment_duration_s</code>) and adds the live <code>CLOCK_REALTIME - CLOCK_MONOTONIC</code> offset beside it (<a href="../../../adr/0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>). <code>started_at</code> stays within <code>±50 ms</code> of the true capture start after settling (<code>10 minutes</code> on <code>10 s</code> segments; <code>max(10 minutes, 10 segments)</code> on longer segments, verified up to <code>300 s</code>; <code>±100 ms</code> during initial lock on <code>10 s</code> segments) and is strictly increasing across segments of a run except at a genuine backward step of the wall clock (<code>&gt;= 1 ms</code>). Late segment-0 or post-XRUN anchors and persistent monotonic clock slews (3+ consecutive positive residuals) recover via bounded phase-only pull-in without disturbing the learned rate; where xruns interrupt the start-up itself, the settling time counts from the last of them.</li>
+<li><strong>What readers may rely on:</strong> Because stored frame counts and <code>sample_rate_hz</code> remain nominal (no resampling), a contiguous pair of segments in one rate-tracked run has its paper end (<code>started_at + frames / sample_rate_hz</code>) within <code>±20 ms</code> of the next segment's <code>started_at</code> for <code>10 s</code> segments, scaling up to <code>±2 ms/s</code> of segment duration for longer segments (<code>±240 ms</code> at <code>120 s</code>, <code>±600 ms</code> at <code>300 s</code>) — overlapping slightly when the microphone runs faster than nominal (accepted by the Indexer's same-run <code>clock_reanchor</code> boundary check, which uses the same <code>max(20 ms, 2 ms/s)</code> tolerance) and sitting slightly before it when slower. Historical journals from release 0.9.6 and earlier, legacy filename fallbacks, and devices beyond <code>±1,000 ppm</code> may still exhibit up to <code>±2 s</code> <code>wall_drift</code> steps; readers must therefore keep their wider tolerances (<code>1 s</code> in BirdNET, <code>2 s</code> in coverage, <code>2.5 s</code> in <code>verify</code>).</li>
+</ul>
+</li>
 <li><strong><code>clock_synced</code></strong>: Boolean indicating whether the host system clock was synchronised (<code>adjtimex</code>) at segment start (<code>false</code> corresponds to the <code>_unsynced</code> suffix).</li>
 <li><strong><code>frames_lost_before</code></strong> (integer <code>&gt;= 0</code>): Whole audio frames lost at the capture sample rate between the end of the preceding segment in this run and this segment's start (<code>0</code> when contiguous or at the start of a run; <code>&gt; 0</code> after ALSA xruns or ring-buffer overruns). Gaps are <strong>never</strong> expressed in floating-point seconds, and <strong><code>duration_s</code> is omitted</strong> (exact duration is <code>frames / sample_rate_hz</code>).</li>
 <li><strong><code>files</code></strong>: Object keyed by stream name:<ul>

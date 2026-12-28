@@ -868,6 +868,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/contracts/network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5360,7 +5388,7 @@
 <ul>
 <li>[x] The network helper runs as its own native host unit (ADR-0048), separate from the Recorder start, with the same socket interface (<code>deploy/native/stage2/systemd/silvasonic-network-helper.service</code>, <code>services/network-helper/src/silvasonic/network_helper/server.py</code>, tested in <code>tests/unit/test_native_units.py</code> and <code>services/network-helper/tests/unit/test_server.py</code>)</li>
 <li>[ ] Setup access point: after 10 minutes without Ethernet and without a known network the station opens <code>Silvasonic-&lt;short id&gt;</code>, WPA2 with a password unique to the unit; it closes when a known network is joined, steps aside every 15 minutes for a scan, and <code>admin</code> can switch it off <em>(open — <code>services/network-helper/src/silvasonic/network_helper/dbus_backend.py</code> only reads <code>access_point_open</code>; AP lifecycle is not implemented)</em></li>
-<li>[ ] The connection type of ADR-0038 is read through the helper; no unprivileged station service needs the system D-Bus <em>(open — <code>metered=False</code> is hardcoded in <code>services/network-helper/src/silvasonic/network_helper/dbus_backend.py</code>; ADR-0038 remains Proposed)</em></li>
+<li>[ ] The connection type of ADR-0038 is read through the helper; no unprivileged station service needs the system D-Bus <em>(open — ADR-0038 remains Proposed; the helper already reports <code>uplink.type</code> and <code>Device.Metered</code>)</em></li>
 </ul>
 <hr />
 <h2 id="carried-over-from-v090-to-be">Carried Over from v0.9.0 (TO-BE)<a class="headerlink" href="#carried-over-from-v090-to-be" title="Permanent link">&para;</a></h2>

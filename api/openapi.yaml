@@ -1650,9 +1650,10 @@ paths:
       operationId: updateWifi
       summary: Switch the Wi-Fi radio on or off, or set the Wi-Fi country
       description: |-
-        Switching the radio off while it carries the station's only uplink (no Ethernet link
-        is up) would cut the station off: refused with `409 last_uplink` unless `confirm=true`
-        is passed. The station never changes the country by itself. While the station accepts
+        Switching the radio off while no Ethernet link is up and Wi-Fi is connected, or still
+        connecting, would cut the station off: refused with `409 last_uplink` unless
+        `confirm=true` is passed. That holds without a way to the internet too, where `uplink`
+        is `null`. The station never changes the country by itself. While the station accepts
         no changes (`Info.writes_enabled: false`) this answers `403 writes_disabled`.
       x-maturity: core
       x-required-role: admin
@@ -1749,8 +1750,9 @@ paths:
       operationId: deleteKnownWifiNetwork
       summary: Forget a known network and its password
       description: |-
-        Removing the network that carries the station's only uplink would cut the station off:
-        refused with `409 last_uplink` unless `confirm=true` is passed.
+        Removing the network Wi-Fi is connected or connecting to, while no Ethernet link is up,
+        would cut the station off: refused with `409 last_uplink` unless `confirm=true` is
+        passed.
       x-maturity: core
       x-required-role: admin
       parameters: [{$ref: '#/components/parameters/Confirm'}]
@@ -2019,6 +2021,13 @@ components:
               pointer: {type: string, description: 'JSON Pointer into the request body, or the parameter name', examples: [/min_confidence]}
               code: {type: string, examples: [out_of_range]}
               detail: {type: string}
+        analyzer:
+          type: string
+          description: 'Analyzer whose models conflicted on `/stats/*` (`422` on `model_id`)'
+        model_ids:
+          type: array
+          items: {type: string}
+          description: 'Model identifiers (`AnalysisModel.id`) present in the requested `/stats/*` window for `analyzer`'
 
     # ───── meta ─────
     Info:
@@ -2423,7 +2432,7 @@ components:
             resource limits or hardware; not
             raised while the analyzer is `analysis.stalled`; subject: the module;
             `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server:
-            `station.silent`.
+            `station.silent`, `station.duplicate`.
           examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, sync.budget_ahead, sync.budget_exhausted, analysis.failing, analysis.stalled, analysis.lagging, microphone.disconnected, analysis.backlog, module.failed, update.available]
         severity: {$ref: '#/components/schemas/Severity'}
         state: {$ref: '#/components/schemas/AlertState'}

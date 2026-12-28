@@ -952,6 +952,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -4935,7 +4963,7 @@
 <td><code>service-status</code></td>
 <td><code>&lt;runtime_path&gt;/&lt;instance_id&gt;/status.json</code></td>
 <td>Every service → API, Controller</td>
-<td><strong>AS-IS</strong> (<code>RecorderStatus</code> <strong>TO-BE</strong>)</td>
+<td><strong>AS-IS</strong></td>
 <td><a href="service_status/">Service Status</a></td>
 </tr>
 <tr>
@@ -4956,7 +4984,7 @@
 <td><code>fleet-report</code></td>
 <td>Outbound HTTPS <code>POST /api/v1/reports</code></td>
 <td>Fleet-Agent → Fleet Server</td>
-<td><strong>AS-IS</strong> (<code>protocol_version</code> <strong>TO-BE</strong> in services)</td>
+<td><strong>AS-IS</strong></td>
 <td><a href="fleet_report/">Fleet Report</a></td>
 </tr>
 <tr>
@@ -4972,6 +5000,13 @@
 <td>Slot Bundle Builder → <code>silvasonic-slot</code></td>
 <td><strong>AS-IS</strong></td>
 <td><a href="slot_bundle/">Slot Bundle</a></td>
+</tr>
+<tr>
+<td><code>network-helper</code></td>
+<td>Unix socket (<code>/run/silvasonic-network-helper/network-helper.sock</code>) &amp; <code>last_trial.json</code></td>
+<td>Station API ↔ Network Helper</td>
+<td><strong>AS-IS</strong></td>
+<td><a href="network_helper/">Network Helper</a></td>
 </tr>
 </tbody>
 </table>

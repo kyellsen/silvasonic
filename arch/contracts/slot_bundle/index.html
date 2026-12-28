@@ -18,7 +18,7 @@
         <link rel="prev" href="../migration_journal/">
       
       
-        <link rel="next" href="../../../services/controller/">
+        <link rel="next" href="../network_helper/">
       
       
         
@@ -975,6 +975,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -4979,7 +5007,7 @@
 <li><strong><code>schema_head</code></strong> (integer <code>&gt;= 1</code>, required): SQLite <code>PRAGMA user_version</code> schema head shipped by the slot image.</li>
 <li><strong><code>boot</code></strong> (<code>SlotImageSpec</code>, required): Uncompressed <code>size_bytes</code> (<code>&gt;= 1</code>) and lowercase 64-hex <code>sha256</code> of <code>boot.img</code>.</li>
 <li><strong><code>root</code></strong> (<code>SlotImageSpec</code>, required): Uncompressed <code>size_bytes</code> (<code>&gt;= 1</code>) and lowercase 64-hex <code>sha256</code> of <code>root.img</code>.</li>
-<li><strong><code>models</code></strong> (array of <code>SlotBundleModelRef</code>, default <code>[]</code>): Pinned ML model files required under <code>&lt;data_root&gt;/models/</code> at their recorded <code>sha256</code> (and optional <code>size_bytes</code>).</li>
+<li><strong><code>models</code></strong> (array of <code>SlotBundleModelRef</code>, default <code>[]</code>): Pinned ML model files required under <code>&lt;data_root&gt;/models/</code> at their recorded <code>sha256</code> (and optional <code>size_bytes</code>). The builder reads them from the release manifest inside the root image.</li>
 </ul>
 <h3 id="21-cross-field-rules-as-is">2.1 Cross-Field Rules (AS-IS)<a class="headerlink" href="#21-cross-field-rules-as-is" title="Permanent link">&para;</a></h3>
 <p>Enforced by the Pydantic model and runtime readers:</p>

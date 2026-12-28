@@ -1073,6 +1073,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="arch/contracts/network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5218,19 +5246,20 @@
 <a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>│   ├── core/            # silvasonic-core: service base class, DB, Redis, heartbeat
 <a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>│   └── test-utils/      # silvasonic-test-utils: shared testcontainer fixtures
 <a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>├── crates/              # Rust workspace crates
-<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>│   ├── silvasonic-dsp/      # Pure-Rust bat spectrogram &amp; ultrasonic trigger kernels (ADR-0045)
-<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>│   └── silvasonic-recorder/ # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
-<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>├── central/             # Central applications — off-station containers (ADR-0058)
-<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>│   └── fleet/           # Fleet server &amp; Console image (ADR-0047)
-<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>├── services/            # Station services &amp; service READMEs
-<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>│   ├── api/             # Station API (/api/v1, read-only slice)
-<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>│   ├── database/        # Station database docs (SQLite file, no container)
-<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>│   ├── controller/      # Hardware/config &amp; analysis worker manager
-<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>│   ├── gateway/         # Caddy reverse proxy, HTTPS termination &amp; routing
-<a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a>│   ├── processor/       # Data ingestion, indexing &amp; retention (Janitor)
-<a id="__codelineno-2-28" name="__codelineno-2-28" href="#__codelineno-2-28"></a>│   └── recorder/        # Native Recorder documentation (binary in crates/silvasonic-recorder)
-<a id="__codelineno-2-29" name="__codelineno-2-29" href="#__codelineno-2-29"></a>├── scripts/             # Build &amp; lifecycle scripts (Python)
-<a id="__codelineno-2-30" name="__codelineno-2-30" href="#__codelineno-2-30"></a>└── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>│   ├── silvasonic-dsp/            # Pure-Rust bat spectrogram &amp; ultrasonic trigger kernels (ADR-0045)
+<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>│   ├── silvasonic-network-helper/ # Native Rust Wi-Fi host daemon (ADR-0048, ADR-0059 step 1)
+<a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a>│   └── silvasonic-recorder/       # Native ALSA + libsoxr + libFLAC Recorder (ADR-0051)
+<a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>├── central/             # Central applications — off-station containers (ADR-0058)
+<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a>│   └── fleet/           # Fleet server &amp; Console image (ADR-0047)
+<a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a>├── services/            # Station services &amp; service READMEs
+<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>│   ├── api/             # Station API (/api/v1, read-only slice)
+<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>│   ├── database/        # Station database docs (SQLite file, no container)
+<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>│   ├── controller/      # Hardware/config &amp; analysis worker manager
+<a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a>│   ├── gateway/         # Caddy reverse proxy, HTTPS termination &amp; routing
+<a id="__codelineno-2-28" name="__codelineno-2-28" href="#__codelineno-2-28"></a>│   ├── processor/       # Data ingestion, indexing &amp; retention (Janitor)
+<a id="__codelineno-2-29" name="__codelineno-2-29" href="#__codelineno-2-29"></a>│   └── recorder/        # Native Recorder documentation (binary in crates/silvasonic-recorder)
+<a id="__codelineno-2-30" name="__codelineno-2-30" href="#__codelineno-2-30"></a>├── scripts/             # Build &amp; lifecycle scripts (Python)
+<a id="__codelineno-2-31" name="__codelineno-2-31" href="#__codelineno-2-31"></a>└── tests/               # Cross-cutting tests (integration, system, smoke, e2e)
 </code></pre></div>
 <hr />
 <h2 id="current-services">Current Services<a class="headerlink" href="#current-services" title="Permanent link">&para;</a></h2>
@@ -5286,6 +5315,12 @@
 <td>2</td>
 <td>Audio Capture — Native Rust binary (<code>crates/silvasonic-recorder</code>), dual-stream FLAC output (ADR-0042, ADR-0051)</td>
 <td>✅ Running</td>
+</tr>
+<tr>
+<td><strong>network-helper</strong></td>
+<td>Host</td>
+<td>Wi-Fi management over NetworkManager D-Bus (ADR-0048, ADR-0059 step 1) — Stage 2 stations run the native Rust binary (<code>crates/silvasonic-network-helper</code>, opt-in, off by default); Python version (<code>services/network-helper</code>) stays in the repository and release venv for one more release (started by no Stage 2 unit) until the exchange is proved on a station</td>
+<td>🚧 Partial</td>
 </tr>
 </tbody>
 </table>

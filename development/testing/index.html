@@ -868,6 +868,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5978,25 +6006,26 @@ a test stage that collects no test fails instead of passing empty.</p>
 <a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>just<span class="w"> </span>test-cov-all<span class="w">    </span><span class="c1"># Combined coverage map (Unit+Int+System+Smoke+E2E)</span>
 </code></pre></div>
 <h3 id="quality-gates">Quality Gates<a class="headerlink" href="#quality-gates" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>just<span class="w"> </span>c<span class="w">               </span><span class="c1"># Static quality gate only (~2-5s, no tests; run by pre-commit):</span>
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">                     </span><span class="c1">#   Lock + Ruff + Type-ignore + Tiers + Release + Workflow Audit + ty + Rust Static</span>
-<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>just<span class="w"> </span>c<span class="w"> </span>--full<span class="w">        </span><span class="c1"># Static gate + Dep Audit + Containerfile Lint (still no tests)</span>
-<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>just<span class="w"> </span><span class="nb">test</span><span class="w">            </span><span class="c1"># Dev tests: Unit + Integration + Rust (honours TIERS_BASE; run by pre-push)</span>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>just<span class="w"> </span>v<span class="w">               </span><span class="c1"># Manual local verification:</span>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">                     </span><span class="c1">#   Static gate + Unit + Rust + DB-Integration Tests (Podman / Testcontainers)</span>
-<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>just<span class="w"> </span>ci<span class="w">              </span><span class="c1"># Full CI pipeline (obeys TIERS_BASE; pass --full to run every stage):</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">                     </span><span class="c1">#   Lock → Audit → Containerfile → Lint → Tiers → Release → Workflow Audit</span>
-<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">                     </span><span class="c1">#   → ty → Rust Static → Web → Unit → Rust Tests → Int → Clear → Build Images</span>
-<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">                     </span><span class="c1">#   → Build Recorder → System → Smoke → E2E</span>
-<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>just<span class="w"> </span>ci-push<span class="w">         </span><span class="c1"># Fast slice: static gate + [tool.tiers].push tiers (obeys TIERS_BASE)</span>
-<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>just<span class="w"> </span>ci-rest<span class="w">         </span><span class="c1"># Remaining slice: every tier after ci-push (obeys TIERS_BASE)</span>
-<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>just<span class="w"> </span>push<span class="w"> </span><span class="o">[</span>args...<span class="o">]</span><span class="w">  </span><span class="c1"># Clean tree → selected `just ci` (via SILVASONIC_HEAVY) → git push → `local-ci`</span>
-<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>just<span class="w"> </span>attest<span class="w">          </span><span class="c1"># Marking half: clean-tree `just ci` + `local-ci` commit status (no git push)</span>
-<a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>just<span class="w"> </span>attest<span class="w"> </span>--dry-run<span class="w">  </span><span class="c1"># Same run, prints the `gh api` call without posting</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>just<span class="w"> </span>c<span class="w">               </span><span class="c1"># Static checks + selective Boundary Gates (run by pre-commit):</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">                     </span><span class="c1">#   Lock + Ruff + Type-ignore + Tiers + Release + Workflow Audit + ty</span>
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">                     </span><span class="c1">#   + Rust Static + Boundary Gates (when Python, units, contracts or web/ changed)</span>
+<a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>just<span class="w"> </span>c<span class="w"> </span>--full<span class="w">        </span><span class="c1"># Default gate + Dep Audit + Containerfile Lint</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>just<span class="w"> </span><span class="nb">test</span><span class="w">            </span><span class="c1"># Dev tests: Unit + Integration + Rust (honours TIERS_BASE; run by pre-push)</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>just<span class="w"> </span>v<span class="w">               </span><span class="c1"># Manual local verification:</span>
+<a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">                     </span><span class="c1">#   Static gate + Unit + Rust + DB-Integration Tests (Podman / Testcontainers)</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>just<span class="w"> </span>ci<span class="w">              </span><span class="c1"># Full CI pipeline (obeys TIERS_BASE; pass --full to run every stage):</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">                     </span><span class="c1">#   Lock → Audit → Containerfile → Lint → Tiers → Release → Workflow Audit</span>
+<a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">                     </span><span class="c1">#   → ty → Rust Static → Web → Unit → Rust Tests → Int → Clear → Build Images</span>
+<a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a><span class="w">                     </span><span class="c1">#   → Build Recorder → System → Smoke → E2E</span>
+<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>just<span class="w"> </span>ci-push<span class="w">         </span><span class="c1"># Fast slice: static gate + [tool.tiers].push tiers (obeys TIERS_BASE)</span>
+<a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>just<span class="w"> </span>ci-rest<span class="w">         </span><span class="c1"># Remaining slice: every tier after ci-push (obeys TIERS_BASE)</span>
+<a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>just<span class="w"> </span>push<span class="w"> </span><span class="o">[</span>args...<span class="o">]</span><span class="w">  </span><span class="c1"># Clean tree → selected `just ci` (via SILVASONIC_HEAVY) → git push → `local-ci`</span>
+<a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>just<span class="w"> </span>attest<span class="w">          </span><span class="c1"># Marking half: clean-tree `just ci` + `local-ci` commit status (no git push)</span>
+<a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>just<span class="w"> </span>attest<span class="w"> </span>--dry-run<span class="w">  </span><span class="c1"># Same run, prints the `gh api` call without posting</span>
 </code></pre></div>
 <blockquote>
 <p>[!NOTE]
-The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code>just install-hooks</code> / <code>core.hooksPath</code>) run <code>commit-msg</code> (Conventional Commits), <code>pre-commit</code> (<code>just fix</code> on staged Python files, <code>just check</code> — static gate only, no tests — and, only when files under <code>web/</code> are staged, Biome lint + <code>svelte-check</code> via <code>scripts/web_check.py</code>), and <code>pre-push</code> (skips tag-only <code>refs/tags/...</code> and delete-only pushes, refuses immediately if a pushed branch ref is not <code>HEAD</code> or a tracked file differs from <code>HEAD</code> while allowing untracked files, skips redundant local checks when invoked from <code>just push</code> via <code>SILVASONIC_PUSH_VERIFIED_SHA</code>, and otherwise runs <code>just check</code> followed by <code>just test</code> narrowed via <code>TIERS_BASE=&lt;upstream&gt;</code> for a single branch ref, while global hooks such as <code>private-address-guard</code> still run).</p>
+The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code>just install-hooks</code> / <code>core.hooksPath</code>) run <code>commit-msg</code> (Conventional Commits), <code>pre-commit</code> (<code>just fix</code> on staged Python files, <code>just check</code> — static checks plus selective boundary gates — and, only when files under <code>web/</code> are staged, Biome lint + <code>svelte-check</code> via <code>scripts/web_check.py</code>), and <code>pre-push</code> (skips tag-only <code>refs/tags/...</code> and delete-only pushes, refuses immediately if a pushed branch ref is not <code>HEAD</code> or a tracked file differs from <code>HEAD</code> while allowing untracked files, skips redundant local checks when invoked from <code>just push</code> via <code>SILVASONIC_PUSH_VERIFIED_SHA</code>, and otherwise runs <code>just check</code> followed by <code>just test</code> narrowed via <code>TIERS_BASE=&lt;upstream&gt;</code> for a single branch ref, while global hooks such as <code>private-address-guard</code> still run).</p>
 </blockquote>
 <h3 id="when-to-run-what">When to Run What<a class="headerlink" href="#when-to-run-what" title="Permanent link">&para;</a></h3>
 <table>
@@ -6011,7 +6040,7 @@ The versioned Git hooks in <code>scripts/git-hooks/</code> (configured via <code
 <tr>
 <td>Before every commit</td>
 <td><code>just c</code></td>
-<td>Static gate only, no tests (pre-commit)</td>
+<td>Static checks + selective boundary gates (pre-commit)</td>
 </tr>
 <tr>
 <td>During development</td>
@@ -6108,7 +6137,8 @@ by hand the same way:</p>
 </ul>
 <h3 id="architecture-rules">Architecture Rules<a class="headerlink" href="#architecture-rules" title="Permanent link">&para;</a></h3>
 <p>Unit tests in <code>tests/unit/test_gate_*.py</code> hold module boundaries that no
-single service's tests see, so <code>just test-unit</code> / <code>just ci-push</code> fail when one is crossed. Each lists
+single service's tests see, so <code>just check</code> (via selective Boundary Gates) and
+<code>just test-unit</code> / <code>just ci-push</code> fail when one is crossed. Each lists
 today's deviations by name with the reason; a new deviation is an edit to
 that list, visible in review.</p>
 <table>
@@ -6129,7 +6159,15 @@ that list, visible in review.</p>
 </tr>
 <tr>
 <td><code>test_gate_imports.py</code></td>
-<td>No service imports another, <code>core</code> no service, <code>core.schemas</code> not <code>core.database</code>; the Recorder reaches neither the database nor the Station API's schemas and the Fleet Agent not <code>core.database</code> through any chain of load-time imports; the Controller imports neither <code>podman</code> nor <code>redis</code>/<code>core.redis</code>; the fleet server imports no station model, settings schema or <code>core.redis</code>. Read with <code>ast</code>, nothing is imported.</td>
+<td>No service imports another, <code>core</code> no service, <code>core.schemas</code> not <code>core.database</code>; the Fleet Agent and Network Helper reach no <code>core.database</code>, <code>sqlalchemy</code>, <code>aiosqlite</code>, or <code>sqlite3</code> through any chain of runtime imports (module-level or inside functions); <code>core.database.pull</code> and <code>core.database.analysis_models</code> are imported by analyzers and <code>silvasonic.analysis</code> only; <code>importlib.import_module</code>/<code>__import__</code> with <code>silvasonic.*</code> or unlisted non-literals are rejected; every package declares every third-party module it imports in its own <code>pyproject.toml</code>; the Controller imports neither <code>podman</code> nor <code>redis</code>/<code>core.redis</code>; central apps reach only <code>CENTRAL_ALLOWED_MODULES</code> (resolving lazy <code>_HOME</code> re-exports). Read with <code>ast</code>, nothing is imported (plus one fleet startup subprocess check).</td>
+</tr>
+<tr>
+<td><code>test_gate_central.py</code></td>
+<td>Central applications (<code>central/&lt;app&gt;/</code>) ship a <code>Containerfile</code> and a Quadlet (<code>deploy/&lt;app&gt;/*.container</code>) built from it, are not started or pulled in by any systemd unit/drop-in, and are excluded from station releases; station deployment trees reference no container engine outside ratcheted per-scope legacy conversion allowances.</td>
+</tr>
+<tr>
+<td><code>test_gate_paths.py</code></td>
+<td>Every call or reference to a resolver of <code>core/paths.py</code> or <code>marker_path</code> comes from a package listed in <code>RESOLVER_OWNERSHIP</code> (separately for readers and writers, but a write is seen only where it stands next to the resolver call; a path handed on through a constructor or a settings field is not followed); hand-built paths, <code>DEFAULT_*</code> constants, and path environment variable reads below the station data root outside <code>core/paths.py</code> are reported.</td>
 </tr>
 </tbody>
 </table>
@@ -6176,7 +6214,7 @@ that list, visible in review.</p>
 <p>Exercises the real Stage 2 native release bundle on Debian 13 under systemd (ROADMAP Stage 2b (2), ADR-0056 §6.2) while the container-era <code>system</code> tests remain in place. Every case installs, updates or breaks a complete station:</p>
 <ul>
 <li><strong>Box &amp; helper (<code>silvasonic.test_utils.station_box</code>):</strong> Starts isolated rootless Podman containers from the Debian 13 digest pinned in <code>.github/workflows/stage2-bundle.yml</code> for the host's architecture (<code>--platform linux/&lt;arch&gt;</code>) with systemd as PID 1, Debian's packaged Caddy, <code>--network=none</code> (no fixed host ports, no shared state, multiple boxes in parallel), bounded waits (<code>systemctl is-system-running --wait</code> with <code>inotify</code> for <code>/run/systemd/private</code>, <code>journalctl --follow</code> with a 0.5 s safety wake, Linux <code>inotify</code>, and timeouts on host-side Podman calls), journal collection before removal on failure, and unconditional removal. <code>just test-box</code> prepares the architecture-keyed box image, base Stage 2 bundle, and derived test variants once before pytest starts (outside test timeouts), checking that each pinned base image is present locally for the host architecture without pulling automatically; fixtures only locate the prepared artifacts. Set <code>SILVASONIC_BOX_BUNDLE</code> to reuse an already-built Stage 2 tarball.</li>
-<li><strong>Second release without a second build:</strong> Update tests derive a second release tarball from the finished bundle under a new 40-character commit id by retagging <code>manifest.json</code>, <code>release.env</code>, <code>venv/pyvenv.cfg</code>, <code>venv/bin/*</code> shebangs, and the same-length embedded release id in <code>bin/silvasonic-recorder</code> without re-running Cargo, <code>uv</code>, or <code>pnpm</code>.</li>
+<li><strong>Second release without a second build:</strong> Update tests derive a second release tarball from the finished bundle under a new 40-character commit id by retagging <code>manifest.json</code>, <code>release.env</code>, <code>venv/pyvenv.cfg</code>, <code>venv/bin/*</code> shebangs, and the same-length embedded release id in <code>bin/silvasonic-recorder</code> and <code>bin/silvasonic-network-helper</code> without re-running Cargo, <code>uv</code>, or <code>pnpm</code>.</li>
 <li><strong>No microphone, said honestly:</strong> The box has no sound device. The tests assert that <code>silvasonic-recorder@.service</code> loads, is not wanted or started by <code>silvasonic.target</code>, and is never stopped by read-only, idempotent, update, or rollback installer calls. Where the installer's "recording again" check is exercised, a box-only per-instance drop-in fixture (<code>standin_recorder.py</code>) stands in — never a switch in product code — and tests assert <code>ActiveState=active</code>, <code>MainPID &gt; 0</code>, and <code>recording</code> status for the active release. Without <code>--skip-recorder</code>, tests assert that <code>accept_station.py</code> fails strictly the two named no-microphone checks (<code>recorder</code>, <code>api</code>).</li>
 <li><strong>Offline stand-in models &amp; kill limits:</strong> Models are never downloaded. Tests exercise <code>install.py --offline-models --models-cache</code> with deterministic stand-in files (direct + archive member) and unreachable <code>https://127.0.0.1:1/</code> URLs, leaving upstream HTTPS model downloads, large-archive I/O, and live ML inference weights outside this tier (covered by <code>test_model_assets.py</code> and the pipeline tests). Likewise, <code>podman kill --signal=SIGKILL</code> abruptly kills all processes in the box without discarding host kernel page-cache writes, so missing <code>fsync</code>/rename durability against physical power loss stays unproved here.</li>
 <li><strong>Cases (<code>tests/box/</code>):</strong> (a) fresh install into a pre-seeded root and <code>accept_station.py</code>, (b) update to a second bundle with active stand-in Recorder, (c) automatic rollback when a service fails after the switch (keeping the stand-in Recorder recording), (d) manual <code>rollback</code> (keeping the stand-in Recorder recording), (e) hard container <code>SIGKILL</code> + restart during unpack, after the switch, and between a pre-switch migration and the switch, where the station must come back on its own, (f) update across a schema change, rollback (<code>--restore-database</code>), and update again over seeded <code>recordings</code>/<code>detections</code>/<code>settings</code> rows for both a synthetic <code>N -&gt; N+1 -&gt; N -&gt; N+1</code> upgrade and the real <code>N-1 -&gt; N -&gt; N-1 -&gt; N</code> migration built with the product migrator, (g) ADR-0056 P2 transient migration, <code>/var/lib/silvasonic-install</code> records, set-aside pruning, hold, and rollback across the record move with a real <code>v0.9.5</code> legacy installer update, and (h) ADR-0056 P3 truly empty Debian 13 root (refusing missing <code>gateway.env</code> before changing anything, then provisioning UID/GID <code>450</code> and directories with only <code>gateway.env</code>, verifying <code>RequiresMountsFor=</code> and Recorder <code>critical-chain</code>), operator-only <code>station.env</code> update and rollback preserving existing user UID/GID and directory modes, deviating <code>station.env</code> with <code>silvasonic-network-helper.service</code> started and restarted without creating anything under <code>/var/lib/silvasonic</code> or <code>/run/silvasonic</code>, and rollback to the real pre-P3 release (<code>156a7291</code>) followed by running its own installer and re-upgrading. Missing or unusable Podman fails the tier instead of silently skipping.</li>
@@ -6193,6 +6231,8 @@ that list, visible in review.</p>
 </code></pre></div></li>
 <li><strong>Real-image A/B slot rehearsal on the Pi 5 firmware stand-in rig (ADR-0044 §5, <code>slot_rehearsal.py</code>, <code>tests/vm/test_slot_rehearsal.py</code>):</strong></li>
 <li><strong>Prepare once, run offline in seconds:</strong> <code>just build-vm-slots</code> (<code>python -m silvasonic.test_utils.station_vm build-slots</code>; pass <code>--offline</code> once <code>.tmp/image-cache</code> is populated) builds and caches the three content-keyed amd64 slot images (base release A, same-schema release B, higher-schema release B via <code>scripts/build_image.py</code>), generates ephemeral runtime-only signing and foreign X.509 certificates (never committed), patches VM variants rootlessly via <code>debugfs -w</code> (boot channel behind <code>/usr/local/sbin/reboot</code>, <code>SILVASONIC_SLOT_DT_ROOT=/run/silvasonic-dt</code> + <code>SILVASONIC_SLOT_PLATFORM</code> drop-ins and <code>confirm</code> <code>ExecCondition</code>, <code>vm-usb-mic.service</code>, <code>/etc/ssh/sshd_config.d/10-vm.conf</code> enabling only <code>PermitRootLogin prohibit-password</code> and <code>AllowUsers root station</code> so <code>HostKey</code> and <code>AuthorizedKeysFile</code> continue to come from the image's <code>50-silvasonic.conf</code>, and slot A's <code>/etc/machine-id</code>), signs the slot bundles (<code>scripts/build_slot_bundle.py</code>) plus unsigned/foreign/tampered negative bundles, seeds <code>data.img</code> rootlessly via <code>mke2fs</code> + <code>debugfs -w</code>, and assembles the 6-partition ADR-0044 §5.2 GPT base disk. <code>just test-vm-slots</code> (<code>scripts/test.py vm-slots</code>) builds and downloads nothing (<code>uv run --offline --no-sync</code>), starts each case on a fast QCOW2 or CoW/sparse overlay, runs under a default systemd <code>MemoryMax=12G</code> cap (overridable via <code>SILVASONIC_TEST_MEMORY_MAX</code>, with worker count bounded to both host RAM and the active memory cap at 2 GiB guest + 512 MiB overhead per guest, at most 4 guests; override via <code>SILVASONIC_VM_SLOT_WORKERS</code>), enforces a per-case timeout and a 900 s wall-clock suite budget (<code>SILVASONIC_VM_SLOT_MAX_TOTAL_S=0</code> disables the cap for TCG), saves each failed guest's journal to <code>guest-journal.log</code> inside <code>tmp_path</code>, and asserts in every running-station case that the virtual USB microphone's Recorder finished a valid FLAC segment after the last boot. Covers ADR-0044 §5.7 Cases 1, 2, 3, 7, 8, and 13 (split into parallel <code>13a</code> same-schema and <code>13b</code> schema-guard tests, each faulting the Recorder's 120 s check rather than waiting on the 600 s deadline). The first boot of a new device (ADR-0057 §2.10, N1 and N9, <code>tests/vm/test_slot_first_boot.py</code>) runs in the same suite. Measured on real images with KVM and four guests at a time, before those two joined: 404 s in total (Case 1 = 90 s, 2 = 105 s, 3 = 169 s, 7 = 157 s, 8 = 169 s, 13a = 287 s, 13b = 232 s); with them 604 s.</li>
+<li><strong>A written disk (<code>tests/vm/test_provision_write_vm.py</code>, part of <code>just test-vm-slots</code>):</strong> <code>provision.py write</code> fills a blank sparse disk, which then passes its first boot on slot A, confirms slot B in one trial, lets the batch file's operator in and records (ADR-0057 §2.6).</li>
+<li><strong>The network helper against a live NetworkManager (<code>tests/vm/test_network_helper_vm.py</code>, part of <code>just test-vm-slots</code>):</strong> the image's own unit runs the shipped Rust binary by default, the checkout's Python helper when <code>SILVASONIC_NETWORK_HELPER_BIN=python</code> (with Python's <code>96M</code>/<code>128M</code> limits), or another compiled binary when <code>SILVASONIC_NETWORK_HELPER_BIN=&lt;path&gt;</code>, verifying <code>/proc/&lt;MainPID&gt;/exe</code> after startup. <code>mac80211_hwsim</code> simulates four radios: the station's and three access points, one of them without a router. Five cases: joining and switching with a wrong and a right password; no router; a new password that changes nothing else; the way back to a network edited while in use; a killed helper. The stand-in of the black-box suite learns from here: what a live NetworkManager does differently goes into <code>_nm_standin.py</code> with a test.</li>
 <li><strong>Real-image A/B slot fault rehearsal (<code>vm-slots-faults</code>, <code>tests/vm/test_slot_rehearsal_faults.py</code>, <code>just test-vm-slots-faults</code>):</strong> Dedicated stage running offline against the same artifacts prepared by <code>just build-vm-slots</code> under the same <code>MemoryMax=12G</code> cap and worker limit (up to four 2 GiB guests in parallel), reusing content-keyed session checkpoints (<code>getbasetemp()</code> without xdist; <code>getbasetemp().parent</code> across sibling xdist workers within one run), enforcing per-case timeouts, leaving <code>guest-journal.log</code> in <code>tmp_path</code> on failure, and asserting a 30-minute (1800 s) wall-clock target (1562 s with four guests on the workstation, 2026-12-24; <code>SILVASONIC_VM_SLOT_FAULTS_MAX_TOTAL_S=0</code> disables the cap for TCG). Where ten-minute or one-hour timers would otherwise stall the stage, tests scale them down strictly via guest-only drop-ins (never in product files), while <code>test_case_06c_real_600s_deadline_timer</code> proves the single unscaled real 600 s deadline. Every case and sub-case that ends in a running station proves the virtual USB microphone's current-boot Recorder run (<code>run_id</code> + <code>status.json</code> <code>state=recording</code> &amp; <code>segments_promoted &gt;= 1</code> + journal entry) finished a valid promoted <code>.flac</code> file (never <code>*.part.flac</code> or a shutdown file from the previous boot):<ul>
 <li><strong>Case 4</strong> (<code>test_case_04a_*</code> through <code>04i_*</code>, with step 3 split into <code>04b1</code> and <code>04b2</code>): QEMU <code>SIGKILL</code> power cuts (<code>cache=none</code>) at every write point of ADR-0044 §5.4 steps 2–10 (<code>ALL_WRITE_KILL_POINTS</code>, step 7, and all nine <code>GUARD_WRITE_KILL_POINTS</code>) split across ten parallel tests (at most five cuts per test) via a trial-only guest kill hook that modifies no product file, reports by writing its marker to <code>/dev/ttyS0</code> every second until the cut (the units' own output stays the journal: the login prompt hangs that terminal up, and a unit that prints there fails), and <code>exec</code>s <code>/usr/local/sbin/silvasonic-slot</code> verbatim on retries (<code>04g</code>/<code>04h</code>/<code>04i</code> arm and disarm on the read-only root partition so the guest kernel replays <code>data</code>'s own dirty ext4 journal on every recovery boot), verifying the post-cut slot, Recorder continuity, and retry convergence, plus the step-2-skipped control proving clean post-Step-4 <code>root-b</code> (<code>boot_sha256</code> + <code>e2fsck -fn</code>) changes hash after the cut while <code>activate</code> still arms it.</li>
 <li><strong>Case 5</strong> (<code>test_case_05a_*</code>, <code>05b_*</code>, <code>05c_*</code>): ADR-0056 §6.3 on the slots — trial never reaches target (migration hung before <code>silvasonic.target</code>, ended by scaled 45 s deadline timer, no migration ran, recover does nothing), acceptance fails after migration (backup restored, one new set-aside DB at schema <code>N+1</code>), power cuts in the migration (both at <code>journal.intent.after_write</code> and <code>migrate.after_commit</code>), and missing pre-migration backup (recover exits 14 with structured <code>recover.backup_invalid</code> reason in journal, all five DB clients stay down, Recorder keeps recording, plus a journal-removed control on the same post-trial disk proving exit 10 is distinguished from exit 14), plus ADR-0056 §6.3's "in every case" invariants (recordings before, during, and after preserved on <code>data</code> with reboot-only cross-run gaps <code>&lt;= 60 s</code> and an explicit trial <code>run_id</code> required wherever the trial reaches user space, same <code>station</code> login and station identifier across slots, and each slot's own models verified against <code>/var/lib/silvasonic/models</code>), and both controls (recover unit removed; journal write removed) exercised on both the acceptance-failed and <code>migrate.after_commit</code> post-cut disks.</li>
@@ -6341,6 +6381,11 @@ This section defines the qualitative boundaries for tests. It is especially crit
 <td><code>cargo test --workspace</code></td>
 </tr>
 <tr>
+<td>Build Network Helper</td>
+<td>Yes</td>
+<td><code>cargo build</code> native <code>silvasonic-network-helper</code></td>
+</tr>
+<tr>
 <td>Integration Tests</td>
 <td>Yes</td>
 <td><code>@pytest.mark.integration</code> (testcontainers)</td>
@@ -6394,7 +6439,9 @@ checkout meanwhile.
 WARN. On GitHub the job <code>ci</code> sets it, since the job <code>web</code> runs the same gate
 from a fresh checkout and checks that no tracked file changed; the summary
 there says "runs in the web job".
-<code>just c</code> and <code>just v</code> have no Web Gate.</p>
+<code>just c</code> runs only the fast web boundary test (<code>web/src/lib/boundaries.test.ts</code>)
+inside <code>Boundary Gates</code> when <code>web/</code> changed (and honours <code>SILVASONIC_WEB_GATE=skip</code>);
+neither <code>just c</code> nor <code>just v</code> runs the full <code>pnpm run gate</code> Web Gate.</p>
 <p><strong>Build Images</strong> labels every image it builds with a build ID of this run
 (<code>SILVASONIC_BUILD_ID</code>, label <code>org.silvasonic.build</code>) and removes the
 unnamed images earlier runs left behind (only those with the label). CI builds
@@ -6498,6 +6545,7 @@ strictly the template's binding vocabulary (<code>push</code>, <code>paths.&lt;t
 the Python, YAML, workflow, and Containerfile static stages of <code>check --full</code>
 always run (while <code>Rust Static</code> follows the <code>rust</code> tier), every omitted tier
 stage prints one line (<code>skipped (no changed path needs it)</code>),
+<code>Build Network Helper</code> runs only when <code>integration</code> is selected,
 <code>Build Images</code> runs only when a selected stage needs images (<code>images</code>, <code>system</code>,
 or <code>smoke</code> — building only <code>fleet</code> when <code>system</code> and <code>images</code> are not selected),
 and <code>Build Recorder</code> runs only when <code>system</code> or <code>smoke</code> is

@@ -868,6 +868,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -6241,9 +6269,9 @@
 </tr>
 <tr>
 <td>ND7</td>
-<td><strong>The Console</strong></td>
-<td><code>web/**</code></td>
-<td>The list by lifecycle; a prepared station with its bench report</td>
+<td><strong>The Console</strong> — <strong>AS-IS (built)</strong></td>
+<td><code>web/**</code>, <code>docs/api/openapi.yaml</code> (<code>station.duplicate</code> description)</td>
+<td><strong>AS-IS:</strong> Four lifecycle views on <code>/stations</code> (field default, bench oldest-first without silence alarm colour, on-the-way, retired never <code>ok</code>), bench and on-the-way counts (omitted on error), multi-page fetching with a page cap, client-side group filter, dual reported/registered names, <code>station.duplicate</code> alert wording and bench-unsent alert note, <code>/stations/&lt;id&gt;</code> lifecycle/group/registration/board-change facts and empty-panel-free unreported view, admin-gated <em>Mark as delivered</em> (advisories + 5-minute refusal) and <em>Retire</em> (shared typed-name confirmation component), retired token creation lock, and unknown lifecycle fallback</td>
 <td>unit, e2e</td>
 <td>default</td>
 <td>ND4, ND6</td>

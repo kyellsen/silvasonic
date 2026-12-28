@@ -868,6 +868,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../arch/contracts/network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5439,7 +5467,7 @@
 </blockquote>
 <ul>
 <li>[x] Network helper: a root systemd unit on the host that talks to NetworkManager over D-Bus, reaches Wi-Fi client profiles only, listens on a Unix socket with <code>SO_PEERCRED</code>, with a memory limit and a high <code>OOMScoreAdjust</code> (<code>services/network-helper/src/silvasonic/network_helper/dbus_backend.py</code>, <code>server.py</code>, <code>deploy/native/stage2/systemd/silvasonic-network-helper.service</code> with <code>MemoryMax=128M</code>, <code>OOMScoreAdjust=900</code>, <code>SILVASONIC_NETWORK_HELPER_ALLOWED_USERS=silvasonic</code>, tested in <code>services/network-helper/tests/unit/test_dbus_backend.py</code>, <code>test_server.py</code>, <code>tests/unit/test_deploy_network_helper.py</code>; native host unit on <code>/run/silvasonic-network-helper/network-helper.sock</code> without containers since v0.9.4, ADR-0042)</li>
-<li>[ ] Network helper: the trial of a network under a NetworkManager checkpoint (Wi-Fi device only, <code>DELETE_NEW_CONNECTIONS</code>), its outcome kept for <code>GET /network</code>; tested on the Raspberry Pi against a real NetworkManager <em>(built in part — checkpoint trial and outcome persistence implemented in <code>services/network-helper/src/silvasonic/network_helper/dbus_backend.py</code> and <code>service.py</code>, unit-tested in <code>services/network-helper/tests/unit/test_dbus_backend.py</code> and <code>test_backend.py</code>; testing on the Raspberry Pi against a real NetworkManager needs the station)</em></li>
+<li>[ ] Network helper: the trial of a network under a NetworkManager checkpoint (Wi-Fi device only, <code>DELETE_NEW_CONNECTIONS</code>), its outcome kept for <code>GET /network</code>; tested on the Raspberry Pi against a real NetworkManager <em>(built in part — checkpoint trial and outcome persistence implemented in <code>services/network-helper/src/silvasonic/network_helper/dbus_backend.py</code> and <code>service.py</code>, verified end-to-end against a private-bus NetworkManager 1.52 stand-in in <code>services/network-helper/tests/integration/test_helper_blackbox.py</code> and persistence unit-tested in <code>services/network-helper/tests/unit/test_backend.py</code>; testing on the Raspberry Pi against a real NetworkManager needs the station)</em></li>
 <li>[ ] Network helper: the Wi-Fi country through the operating system's mechanism, read off the station first <em>(built in part — <code>FileCountryStore</code> in <code>services/network-helper/src/silvasonic/network_helper/dbus_backend.py</code> stores the country in <code>/var/lib/silvasonic/network-helper/wifi-country</code>, unit-tested in <code>services/network-helper/tests/unit/test_dbus_backend.py</code>; wiring the OS regulatory-domain mechanism and reading it off the station first are missing — needs the station)</em></li>
 <li>[x] The prototype playbook installs the helper (<code>deploy/prototype/station.yml</code> installs it when <code>-e silvasonic_network_helper=true</code>, default <code>false</code>, tested in <code>tests/unit/test_deploy_network_helper.py</code>; on native stations since v0.9.4, <code>deploy/native/install.py</code> installs <code>deploy/native/stage2/systemd/silvasonic-network-helper.service</code>, tested in <code>tests/unit/test_stage2_installer.py</code>)</li>
 <li>[x] Settings page "Network": known networks in priority order, add, change, remove and connect now, radio on and off, country with the time zone's proposal, scan, last trial; a warning while the page is served over plain HTTP (ADR-0048 §2.3) — <code>/settings/network</code>, <code>e2e/network.spec.ts</code> against played answers; on a station only once the helper serves <code>/network</code></li>

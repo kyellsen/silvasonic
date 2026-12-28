@@ -812,6 +812,34 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="4. Payload Structure (B-2, B-5)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-typed-servicehealth-and-component-states-v110" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 Typed ServiceHealth and Component States (v1.1.0)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-typed-analysismeta-v110" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 Typed AnalysisMeta (v1.1.0)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -972,6 +1000,34 @@
     
   
     Slot Bundle
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
   
 
     
@@ -4918,6 +4974,34 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="4. Payload Structure (B-2, B-5)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-typed-servicehealth-and-component-states-v110" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 Typed ServiceHealth and Component States (v1.1.0)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-typed-analysismeta-v110" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 Typed AnalysisMeta (v1.1.0)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4964,8 +5048,8 @@
 
 <h1 id="contract-service-status">Contract: <code>service-status</code><a class="headerlink" href="#contract-service-status" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Normative (<strong>AS-IS</strong> envelope &amp; API reader; <strong>TO-BE</strong> typed <code>RecorderStatus</code>, <code>version</code>, and <code>stopped</code> semantics in Stage 1–2) · <strong>Version:</strong> <code>1.0.0</code>
-<strong>Source Model:</strong> <code>silvasonic.core.schemas.status.HeartbeatPayload</code> (with nested <code>RecorderStatus</code>)
+<p><strong>Status:</strong> Normative (<strong>AS-IS</strong> envelope, typed health components/states, <code>AnalysisMeta</code>, typed <code>RecorderStatus</code>, <code>version</code>, and <code>stopped</code> semantics) · <strong>Version:</strong> <code>1.1.0</code>
+<strong>Source Model:</strong> <code>silvasonic.core.schemas.status.HeartbeatPayload</code> (with <code>ServiceHealth</code>, <code>ComponentHealth</code>, <code>HealthComponent</code>, <code>ComponentHealthState</code>, <code>ServiceMeta</code>, <code>AnalysisMeta</code>, <code>RecorderStatus</code>)
 <strong>JSON Schema:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/service-status/schema.json"><code>contracts/service-status/schema.json</code></a>
 <strong>Authority:</strong> <a href="../../../adr/0041-service-status-and-logs-without-redis/">ADR-0041</a>, <a href="../../../adr/0042-native-units-rust-first/">ADR-0042</a> (D-4, D-5, D-8, B-2, B-3, B-3a, B-5, B-5a)</p>
 </blockquote>
@@ -4990,12 +5074,24 @@
 <h2 id="4-payload-structure-b-2-b-5">4. Payload Structure (B-2, B-5)<a class="headerlink" href="#4-payload-structure-b-2-b-5" title="Permanent link">&para;</a></h2>
 <p>Top-level fields on <code>HeartbeatPayload</code>:</p>
 <ul>
-<li><strong><code>contract_version</code></strong> (optional integer <code>&gt;= 1</code>, default <code>1</code>): Contract major version (absent means <code>1</code>). Readers refuse only <code>contract_version &gt; 1</code>.</li>
-<li><strong><code>service</code>, <code>instance_id</code>, <code>timestamp</code>, <code>health</code>, <code>activity</code>, <code>meta</code></strong> (required): Base status envelope emitted by every station service.</li>
+<li><strong><code>contract_version</code></strong> (optional integer <code>&gt;= 1</code>, default <code>1</code>): Contract major version (absent means <code>1</code>). Readers refuse any document with <code>contract_version &gt; 1</code> before full schema validation: <code>silvasonic.api.heartbeats</code> logs <code>api.heartbeat_unsupported_version</code> and drops the document, <code>silvasonic.controller.recorder_health</code> logs <code>reconciler.recorder_status_malformed</code> and records the refused version in <code>detail</code>, <code>StatusFilesMonitor</code> reports the refused version in the <code>status_files</code> health detail, and the Rust parser (<code>parse_service_status</code>) returns <code>Err(ContractError)</code>.</li>
+<li><strong><code>service</code>, <code>instance_id</code>, <code>timestamp</code>, <code>activity</code></strong> (required): Base status envelope emitted by every station service.</li>
+<li><strong><code>health</code></strong> (required, <a href="#41-typed-servicehealth-and-component-states-v110"><code>ServiceHealth</code></a>): Typed service health object carrying <code>status</code> (<code>"ok"</code> or <code>"error"</code>), optional <code>live</code> (<code>bool</code>), and <code>components</code> keyed by <code>HealthComponent</code> (closed for writers, open-on-read for non-empty string keys from newer v1 minor releases).</li>
+<li><strong><code>meta</code></strong> (required, <a href="#42-typed-analysismeta-v110"><code>ServiceMeta</code></a>): Open telemetry map carrying optional <code>resources</code>, typed <code>analysis</code> counters (<code>AnalysisMeta</code>) for analysis workers, and optional service-specific sections.</li>
 <li><strong><code>interval_s</code></strong> (optional float <code>&gt; 0</code>, default <code>10.0</code> when absent/null): Expected seconds until the next status update.</li>
 <li><strong><code>version</code></strong> (optional non-empty string, B-5, B-5a): For the native Recorder, <strong>one version source</strong> compiled in at build time from <code>SILVASONIC_RELEASE_VERSION</code> (<code>&lt;version&gt;+&lt;short_sha&gt;</code>, matching <code>&lt;manifest.version&gt;+&lt;manifest.commit[:8]&gt;</code> and the release directory basename <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code>), or <code>&lt;crate&gt;-dev</code> otherwise (e.g. <code>"0.13.0-dev"</code>). <code>--version</code> and <code>status.json</code> <code>version</code> report this exact string; the installer refuses any binary naming another release and verifies <code>status.version == &lt;manifest.version&gt;+&lt;manifest.commit[:8]&gt;</code> during rolling restarts and acceptance (B-5a, B-8). Optional for every service.</li>
-<li><strong><code>recorder</code></strong> (optional <a href="#5-typed-recorderstatus-model-b-5"><code>RecorderStatus</code></a>): Typed status block emitted by native Recorder instances. Keeping <code>recorder</code> as its own typed top-level field (rather than tightening <code>meta: dict[str, Any]</code>) exports <code>$defs.RecorderStatus</code> directly from Pydantic while keeping <code>HeartbeatPayload</code> 100 % backward-compatible with legacy Python Recorder <code>meta.recording</code> dicts during the Stage 1 transition.</li>
+<li><strong><code>recorder</code></strong> (optional <a href="#5-typed-recorderstatus-model-b-5"><code>RecorderStatus</code></a>): Typed status block emitted by native Recorder instances. Keeping <code>recorder</code> as its own typed top-level field (rather than tightening <code>meta</code>) exports <code>$defs.RecorderStatus</code> directly from Pydantic while keeping <code>HeartbeatPayload</code> 100 % backward-compatible with legacy Python Recorder <code>meta.recording</code> dicts during the Stage 1 transition.</li>
 </ul>
+<h3 id="41-typed-servicehealth-and-component-states-v110">4.1 Typed <code>ServiceHealth</code> and Component States (v1.1.0)<a class="headerlink" href="#41-typed-servicehealth-and-component-states-v110" title="Permanent link">&para;</a></h3>
+<p>Within major version <code>1</code>, <code>health</code> (<code>ServiceHealth</code>) and each entry in <code>health.components</code> (<code>ComponentHealth</code>) are typed in <code>silvasonic.core.schemas.status</code> and exported into <code>contracts/service-status/schema.json</code>:</p>
+<ul>
+<li><strong><code>HealthComponent</code></strong> (closed string enum for writers; open-on-read for non-empty strings within v1): <code>init</code>, <code>main</code>, <code>service</code>, <code>database</code>, <code>database_schema</code>, <code>recorder</code>, <code>disk_space</code>, <code>controller</code>, <code>reconciler</code>, <code>recorders</code>, <code>device_scan</code>, <code>worker_markers</code>, <code>status_files</code>, <code>processor</code>, <code>indexer</code>, <code>janitor</code>, <code>upload_worker</code>, <code>birdnet</code>, <code>bats</code>, <code>fleet</code>.</li>
+<li><strong><code>ComponentHealthState</code></strong> (closed string enum for writers; unknown non-empty strings read as <code>null</code>/absent within v1): <code>running</code>, <code>idle</code>, <code>starting</code>, <code>stopped</code>, <code>failed</code>.</li>
+<li><strong><code>ComponentHealth</code></strong>: <code>healthy</code> (required <code>bool</code>), <code>details</code> (optional <code>str</code>, default <code>""</code>), <code>required</code> (optional <code>bool</code>, default <code>true</code>), and <code>state</code> (optional <code>ComponentHealthState | null</code>, default <code>null</code>; unknown non-empty strings from newer v1 minor releases deserialize as <code>null</code>).</li>
+<li><strong>Rolling-update compatibility (v1.0.0 ↔ v1.1.0):</strong> <code>state</code> is optional so readers accept status files written by services of the previous release (<code>&lt;= v0.9.6</code>) that still encode idle/stopped states in <code>details</code> (<code>"idle"</code>, <code>"polling"</code>, <code>"state: outside_window"</code>, <code>"state: disabled"</code>). Writers likewise keep those <code>details</code> strings during the transition (via constants in <code>silvasonic.core.schemas.status</code>) so <code>v0.9.6</code> readers classify staggered restarts accurately. When <code>state</code> is present, new readers use <code>state</code> directly and treat <code>details</code> as operator-facing prose; the legacy <code>details</code> compatibility layer is marked with <code>LEGACY_DETAILS_REMOVE_IN = "v0.11.0"</code>.</li>
+</ul>
+<h3 id="42-typed-analysismeta-v110">4.2 Typed <code>AnalysisMeta</code> (v1.1.0)<a class="headerlink" href="#42-typed-analysismeta-v110" title="Permanent link">&para;</a></h3>
+<p>Analysis workers (BirdNET, bats) emit their operational counters under <code>meta.analysis</code> using the typed <code>AnalysisMeta</code> model (<code>backlog_pending</code>, <code>total_analyzed</code>, <code>total_detections</code>, <code>total_errors</code>, <code>avg_inference_ms</code>, plus optional <code>total_silent</code>, <code>total_skipped</code>, <code>windows_total</code>, <code>windows_active</code>). <code>ServiceMeta</code> remains open (<code>additionalProperties: true</code>) for other telemetry sections (<code>resources</code>, <code>host_resources</code>, <code>recording</code>, <code>indexer</code>, <code>janitor</code>, <code>cloud_sync</code>, <code>model</code>, etc.).</p>
 <h2 id="5-typed-recorderstatus-model-b-5">5. Typed <code>RecorderStatus</code> Model (B-5)<a class="headerlink" href="#5-typed-recorderstatus-model-b-5" title="Permanent link">&para;</a></h2>
 <p><code>RecorderStatus</code> is an open, typed model with <strong>no <code>watchdog_*</code> keys and no <code>oom_score_adj</code></strong>:</p>
 <ul>
@@ -5015,7 +5111,7 @@
 </ul>
 <p><strong>Station API mapping rule (Stage 2, B-5):</strong> When <code>beat.recorder</code> is present, the Station API reads <code>RecorderStatus</code> (<code>restart_count = start_count - 1</code>, <code>restart_limit</code> omitted, <code>failure_reason = reason</code>, <code>segment_count = segments_promoted</code>, <code>clock_synchronized</code>); otherwise it falls back to legacy <code>beat.meta["recording"]</code> (<code>watchdog_*</code> keys). The published Station API OpenAPI contract stays unchanged (note: <code>ActivityState</code> currently defines <code>recording</code>, <code>starting</code>, <code>stopped</code>, <code>failed</code>, <code>unknown</code> and has no <code>standby</code> member; see <a href="../../../adr/0042-native-units-rust-first/#5-open-points">ADR-0042 §5</a>).</p>
 <h2 id="6-compatibility-b-2">6. Compatibility (B-2)<a class="headerlink" href="#6-compatibility-b-2" title="Permanent link">&para;</a></h2>
-<p>Within major version <code>1</code>, readers in both Python and Rust ignore unknown fields at both top level (<code>HeartbeatPayload</code>) and nested levels (<code>RecorderStatus</code>, <code>health</code>, <code>meta</code>), and refuse only <code>contract_version &gt; 1</code>. Both languages validate <code>valid_unknown_top_level_field.json</code> and <code>valid_unknown_nested_field.json</code>.</p>
+<p>Within major version <code>1</code>, readers in both Python and Rust ignore unknown fields at both top level (<code>HeartbeatPayload</code>) and nested levels (<code>RecorderStatus</code>, <code>health</code>, <code>meta</code>), tolerate unknown non-empty component names and read unknown non-empty component states as absent (<code>None</code>), and refuse only <code>contract_version &gt; 1</code>. Both languages validate <code>valid_unknown_top_level_field.json</code>, <code>valid_unknown_nested_field.json</code>, and <code>valid_unknown_component_and_state.json</code>.</p>
 
 
 

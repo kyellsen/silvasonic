@@ -1164,6 +1164,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../arch/contracts/network_helper/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Network Helper
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5348,7 +5376,7 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 <h3 id="containerized-as-is-replaced-on-stations-by-adr-0042">Containerized (AS-IS — Replaced on Stations by ADR-0042)<a class="headerlink" href="#containerized-as-is-replaced-on-stations-by-adr-0042" title="Permanent link">&para;</a></h3>
 <p><strong>AS-IS:</strong> Station services currently run in <strong>Podman containers</strong> (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0004-use-podman.md">ADR-0004</a>, superseded for stations by <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>). Processes run as root inside each container, with rootless Podman mapping container-root to the unprivileged host user.</p>
 <h3 id="native-systemd-units-rust-first-language-split-to-be-adr-0042">Native systemd Units &amp; Rust-First Language Split (TO-BE — ADR-0042)<a class="headerlink" href="#native-systemd-units-rust-first-language-split-to-be-adr-0042" title="Permanent link">&para;</a></h3>
-<p><strong>TO-BE:</strong> Decided on 2026-12-10 (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>): every station service runs directly on the host as a <strong>native systemd system unit</strong> under the dedicated unprivileged user <code>silvasonic</code> (with <strong>no root code besides the station installer and, later, the network helper</strong>, plus system-package Caddy), with <strong>no containers, no Podman, and no Redis on stations</strong>. Rust is used for the standalone native Recorder (FLAC local storage accepted via <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0051-rust-recorder-and-flac-first-storage.md">ADR-0051</a>, direct cut-over 2026-12-11), ultrasonic bat trigger/DSP, and any compute block meeting <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0045-rust-signal-kernels.md">ADR-0045</a>'s admission rule (plus the root network helper later strictly for security: no interpreter as root), while ecosystem-bound services stay in <strong>Python</strong> (Processor, Station API, BirdNET, reduced Controller, and the off-station Fleet Server). Tolerant cross-language contracts are defined once in <code>packages/core</code> and exported to JSON Schema under <code>contracts/</code>. The off-station <strong>fleet server</strong> (<code>central/fleet</code>) stays a container deployed as a Podman Quadlet (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md">ADR-0047</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md">ADR-0058</a>).</p>
+<p><strong>TO-BE:</strong> Decided on 2026-12-10 (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0042-native-units-rust-first.md">ADR-0042</a>): every station service runs directly on the host as a <strong>native systemd system unit</strong> under the dedicated unprivileged user <code>silvasonic</code> (with <strong>no root code besides the station installer and the network helper</strong>, plus system-package Caddy), with <strong>no containers, no Podman, and no Redis on stations</strong>. Rust is used for the standalone native Recorder (FLAC local storage accepted via <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0051-rust-recorder-and-flac-first-storage.md">ADR-0051</a>, direct cut-over 2026-12-11), ultrasonic bat trigger/DSP, and any compute block meeting <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0045-rust-signal-kernels.md">ADR-0045</a>'s admission rule (plus the root network helper, strictly for security: no interpreter as root), while ecosystem-bound services stay in <strong>Python</strong> (Processor, Station API, BirdNET, reduced Controller, and the off-station Fleet Server). Tolerant cross-language contracts are defined once in <code>packages/core</code> and exported to JSON Schema under <code>contracts/</code>. The off-station <strong>fleet server</strong> (<code>central/fleet</code>) stays a container deployed as a Podman Quadlet (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0047-fleet-stage-1-status-reports.md">ADR-0047</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0058-central-applications.md">ADR-0058</a>).</p>
 <h3 id="store-forward">Store &amp; Forward<a class="headerlink" href="#store-forward" title="Permanent link">&para;</a></h3>
 <p><strong>TO-BE:</strong> Recordings are written to the local disk (SD card or SSD) first. Synchronization to central infrastructure happens opportunistically — the station never depends on network connectivity for its primary mission.</p>
 <hr />
@@ -5409,7 +5437,7 @@ Any operation that risks the continuity of sound recording is forbidden.</p>
 </tr>
 <tr>
 <td><strong>network-helper</strong></td>
-<td>Minimal root host system unit managing NetworkManager Wi-Fi profiles over D-Bus behind a <code>SO_PEERCRED</code> Unix socket (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0048-network-setup-wifi.md">ADR-0048</a>; Python AS-IS, Rust rewrite post-MVP strictly for security — no interpreter as root — per ADR-0042)</td>
+<td>Minimal root host system unit managing NetworkManager Wi-Fi profiles over D-Bus behind a <code>SO_PEERCRED</code> Unix socket (<a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0048-network-setup-wifi.md">ADR-0048</a>; Stage 2 runs the native Rust binary under <a href="https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0059-station-services-to-rust.md">ADR-0059</a> step 1 — no interpreter as root; Python version stays for one more release)</td>
 <td>Optional</td>
 <td>✅ AS-IS</td>
 </tr>
