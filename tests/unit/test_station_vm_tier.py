@@ -351,6 +351,20 @@ class TestVmSuiteWiring:
         ).read_text(encoding="utf-8")
         assert "comm -13" in sh_text, "expected dpkg-query before/after diff via comm -13"
 
+    def test_vm_tier_runs_only_suites_that_build_vm_prepares(self) -> None:
+        """`just test-vm` leaves out every suite with artifacts of its own."""
+        cmd = test_runner.cmd_vm()
+        for suite in (
+            "test_slot_rehearsal.py",
+            "test_slot_first_boot.py",
+            "test_provision_write_vm.py",
+            "test_network_helper_vm.py",
+            "test_slot_rehearsal_faults.py",
+            "test_convert_steps_6_to_11.py",
+        ):
+            assert (_ROOT / "tests" / "vm" / suite).is_file()
+            assert f"--ignore=tests/vm/{suite}" in cmd
+
     def test_slot_rehearsal_suite_recipes_docs_and_retired_grub_case(self) -> None:
         """AB3b R9/R10: recipes, offline vm-slots runner, docs, and retired GRUB case."""
         assert "vm-slots" in test_runner.SUITES
