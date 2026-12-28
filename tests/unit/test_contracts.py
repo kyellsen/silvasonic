@@ -1312,19 +1312,19 @@ class TestReleaseManifestV11ModelAsset:
             **base,
             "models": [
                 {
-                    "id": "birdnet-v24-label-de",
-                    "path": "birdnet/BirdNET_GLOBAL_6K_V2.4_Labels_de.txt",
-                    "source_url": "https://example.invalid/labels/V2.4/Labels_de.txt",
+                    "id": "birdnet-v3-license",
+                    "path": "birdnet/MODEL_LICENSE.txt",
+                    "source_url": "https://example.invalid/models/MODEL_LICENSE.txt",
                     "sha256": "1" * 64,
-                    "license": "CC-BY-NC-SA-4.0",
+                    "license": "Apache-2.0",
                 },
                 {
-                    "id": "birdnet-v24-label-fr",
-                    "path": "birdnet/BirdNET_GLOBAL_6K_V2.4_Labels_fr.txt",
-                    "source_url": "https://example.invalid/labels/V2.4/Labels_fr.txt",
+                    "id": "birdnet-v3-labels",
+                    "path": "birdnet/BirdNET+_V3.0_Global_12K_Labels.csv",
+                    "source_url": "https://example.invalid/models/Labels.csv",
                     "size_bytes": None,
                     "sha256": "2" * 64,
-                    "license": "CC-BY-NC-SA-4.0",
+                    "license": "Apache-2.0",
                 },
                 {
                     "id": "birdnet-v3-geomodel",
