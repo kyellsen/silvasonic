@@ -32,7 +32,7 @@ from silvasonic.birdnet.models import (
     BIRDNET_PLUS_V3_0_12K_FP16,
 )
 from silvasonic.birdnet.service import INPUT_SR, BirdNETService, NonFiniteScoresError
-from silvasonic.core.schemas.birdnet_models import MODEL_VARIABLE
+from silvasonic.core.schemas.birdnet_models import MODEL_VARIABLE, SMALLEST, memory_of
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
 from silvasonic.test_utils.loops import budgeted
 from sqlalchemy.exc import OperationalError
@@ -513,7 +513,9 @@ class TestFallbackAtStart:
         assert model_runtime.load_engine.call_count == 1
         birdnet = service.health.get_status()["components"]["birdnet"]
         assert birdnet["healthy"] is False
-        assert birdnet["details"] == "no model files"
+        assert "no model files" in birdnet["details"]
+        assert "unbounded" in birdnet["details"]
+        assert f"{memory_of(SMALLEST).peak_mib} MiB" in birdnet["details"]
 
     async def test_ends_when_neither_the_new_nor_the_old_model_loads(
         self, service: BirdNETService, model_runtime: SimpleNamespace

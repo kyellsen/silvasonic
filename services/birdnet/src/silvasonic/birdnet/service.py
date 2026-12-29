@@ -1009,8 +1009,16 @@ class BirdNETService(SilvaService):
             # Outside the except block, like in ``_switch_model``: a model
             # half loaded must be gone before the next one loads.
             gc.collect()
+        if error is not None:
+            limit = memory_max_mib()
+            smallest = memory_of(SMALLEST)
+            has = f"{limit} MiB (memory.max)" if limit is not None else "unbounded memory"
+            needed_mib = smallest.limit_mib if key == AUTO else smallest.peak_mib
+            raise NoModelLoadedError(
+                f"{error}; worker has {has}, {smallest.key} needs {needed_mib} MiB"
+            )
         raise NoModelLoadedError(
-            error or unfit_reason or f"no model of {key!r} fits in {memory_max_mib()} MiB"
+            unfit_reason or f"no model of {key!r} fits in {memory_max_mib()} MiB"
         )
 
     def _release_model(self) -> None:
