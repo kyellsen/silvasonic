@@ -236,3 +236,60 @@ class TestReview3L3PlainDecodeErrors:
         assert "import " not in summary_t, summary_t
         assert "/" not in summary_t, summary_t
         assert "timed out" in summary_t.lower(), summary_t
+
+
+class TestReview3L4StrictSwitcherValidation:
+    """L4: empty checks, unknown check status, or overall=fail must fail as hardware_check."""
+
+    @pytest.mark.parametrize(
+        ("label", "overall", "checks"),
+        [
+            ("empty-checks", "ok", []),
+            (
+                "unknown-status",
+                "ok",
+                [
+                    {
+                        "name": "fan",
+                        "status": "mystery",
+                        "summary": "unexpected",
+                        "remedy": None,
+                        "details": {},
+                    }
+                ],
+            ),
+            (
+                "overall-fail-only",
+                "fail",
+                [
+                    {
+                        "name": "bootloader",
+                        "status": "ok",
+                        "summary": "ok",
+                        "remedy": None,
+                        "details": {},
+                    }
+                ],
+            ),
+        ],
+    )
+    def test_l4_invalid_or_inconsistent_bench_doc_fails_as_hardware_check_even_rc_zero(
+        self,
+        tmp_path: Path,
+        label: str,
+        overall: str,
+        checks: list[dict[str, object]],
+    ) -> None:
+        h = _make_provisioned_harness(tmp_path / label)
+
+        def _fake_bench(cmd: list[str], _timeout_s: float) -> subprocess.CompletedProcess[str]:
+            out_idx = cmd.index("--output") + 1
+            _write_bench_doc(Path(cmd[out_idx]), overall=overall, checks=checks)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        sw = h.make_switcher()
+        sw._cfg.hardware_bench_runner = _fake_bench
+        res = sw.first_boot()
+        assert res["result"] == "failed", (label, res)
+        assert res["failed_check"] == "hardware_check", (label, res)
+        assert h.boot_backend.tryboot_armed is False
