@@ -1904,7 +1904,9 @@ class TestUpdateTrustAndEndToEnd:
                 expected_channel="stable",
             )
 
-    def test_d9_trust_transition_across_three_keyring_stages(self, tmp_path: Path) -> None:
+    def test_d9_trust_transition_across_three_keyring_stages(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         """D9: old-only -> old+root -> root-only keyring transition."""
         import signing_ca
         import update_channel
@@ -1935,8 +1937,9 @@ class TestUpdateTrustAndEndToEnd:
             slot_bundle.verify_and_read_bundle(bundle_old, keyring_path=kr_old_only).release
             == "0.14.0+10000000"
         )
-        with pytest.raises(slot_bundle.BundleVerificationError):
+        with pytest.raises(slot_bundle.BundleVerificationError) as exc_stage1:
             slot_bundle.verify_and_read_bundle(bundle_new, keyring_path=kr_old_only)
+        assert exc_stage1.value.code == "certificate_untrusted"
 
         # Stage 2: transition keyring (old + root) accepts BOTH.
         assert (
@@ -1949,8 +1952,9 @@ class TestUpdateTrustAndEndToEnd:
         )
 
         # Stage 3: root-only keyring refuses old-key bundle, accepts new-signer bundle.
-        with pytest.raises(slot_bundle.BundleVerificationError):
+        with pytest.raises(slot_bundle.BundleVerificationError) as exc_stage3:
             slot_bundle.verify_and_read_bundle(bundle_old, keyring_path=kr_root_only)
+        assert exc_stage3.value.code == "certificate_untrusted"
         assert (
             slot_bundle.verify_and_read_bundle(bundle_new, keyring_path=kr_root_only).release
             == "0.14.1+20000000"
@@ -1983,9 +1987,11 @@ class TestUpdateTrustAndEndToEnd:
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(kr_root_only)])
             == 0
         )
+        capsys.readouterr()
         assert (
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(kr_old_only)]) != 0
         )
+        assert "cms signature verification failed" in capsys.readouterr().err.lower()
 
     def test_intermediate_ca_chain_verifies_with_chain_and_fails_without_it(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -2017,8 +2023,9 @@ class TestUpdateTrustAndEndToEnd:
         # Station's unchanged reader verifies with embedded intermediate, refuses without it.
         parsed = slot_bundle.verify_and_read_bundle(bundle_with_chain, keyring_path=pki["keyring"])
         assert parsed.release == "0.15.0+cccccccc"
-        with pytest.raises(slot_bundle.BundleVerificationError):
+        with pytest.raises(slot_bundle.BundleVerificationError) as exc_no_chain:
             slot_bundle.verify_and_read_bundle(bundle_no_chain, keyring_path=pki["keyring"])
+        assert exc_no_chain.value.code == "certificate_untrusted"
 
         # Publisher with --chain succeeds and tree verifies against root-only keyring.
         tree = tmp_path / "tree"
