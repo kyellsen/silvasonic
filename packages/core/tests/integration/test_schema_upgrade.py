@@ -38,6 +38,7 @@ from silvasonic.core.database.schema import (
 )
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.core.schemas.settings import SETTINGS_SECTIONS
+from silvasonic.core.schemas.species import CHIROPTERA_GENERA, genus_of
 from silvasonic.test_utils.schema import (
     REBUILD_MODULES,
     connect,
@@ -79,7 +80,11 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
     ``environment_*`` tables (refusing to run when ``weather_observations``
     holds a row).  0008 turns a stored ``birdnet.model`` of ``birdnet-2.4``
     into ``auto`` and leaves every other value untouched (the fixtures hold
-    ``birdnet-plus-3.0-10k-bnl``, so it changes none of them).
+    ``birdnet-plus-3.0-10k-bnl``, so it changes none of them).  0009 moves
+    ``species`` rows of category ``mammal`` whose genus is in
+    :data:`CHIROPTERA_GENERA` to ``bat`` and ``human`` rows of record type
+    ``species`` to ``sound_class`` (the fixtures hold birds and ``engine``,
+    so it changes none of them).
     """
     if version < 2:
         for row in rows["settings"]:
@@ -197,6 +202,15 @@ def expected_at_head(rows: Rows, version: int) -> Rows:
             if isinstance(value, dict) and value.get("model") == "birdnet-2.4":
                 row["value"] = json.dumps({**value, "model": "auto"}, separators=(",", ":"))
                 row["revision"] += 1
+    if version < 9:
+        for row in rows["species"]:
+            if (
+                row["category"] == "mammal"
+                and genus_of(str(row["scientific_name"])) in CHIROPTERA_GENERA
+            ):
+                row["category"] = "bat"
+            if row["category"] == "human" and row["record_type"] == "species":
+                row["record_type"] = "sound_class"
     return rows
 
 
