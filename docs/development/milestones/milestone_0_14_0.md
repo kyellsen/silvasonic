@@ -2,7 +2,7 @@
 
 > **Target:** v0.14.0 — A station is installed from one image and updates itself in place, with a way back
 >
-> **Status:** 🔨 In Progress — the first station's A/B slots before 2027-01-01 ([ADR-0044 §5](../../adr/0044-rollout-and-updates.md), proposed 2026-12-22; reached on 2026-12-24, the first update through a slot bundle is v0.9.7); the update server, the channels, the automatic mode and the update screens stay deferred until after the MVP
+> **Status:** 🔨 In Progress — the first station's A/B slots before 2027-01-01 ([ADR-0044 §5](../../adr/0044-rollout-and-updates.md), proposed 2026-12-22; reached on 2026-12-24, the first update through a slot bundle is v0.9.7); since 2026-12-29 the hardware check, the channels, the offline root CA and the pull client come before a second station is rolled out (owner; Phase 1c); the update screens stay deferred until after the MVP
 >
 > **References:** [ADR-0044](../../adr/0044-rollout-and-updates.md), [ADR-0033](../../adr/0033-unified-naming-and-global-identifiers.md), [ADR-0037](../../adr/0037-sqlite-station-database.md), [ADR-0038](../../adr/0038-connection-classes-and-upload-path.md), [ADR-0039](../../adr/0039-schema-migrations.md), [ADR-0048](../../adr/0048-network-setup-wifi.md), [ADR-0049](../../adr/0049-reference-hardware-media-and-platforms.md), [Deployment](../../deployment/README.md), [Release Checklist](../release_checklist.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -70,9 +70,29 @@ The packages, their files, proofs, tiers and order are [ADR-0044 §5.8](../../ad
 
 ---
 
+## Phase 1c: Hardware Check and Remote Updates (TO-BE, before a second station)
+
+> **Changed on 2026-12-29 (owner):** both come before the second station is rolled out, and the way has to hold for several hundred devices. This ends the deferral of [ADR-0044 §5.1](../../adr/0044-rollout-and-updates.md) for the tasks of Phases 2 and 4 that name the manifests, the channels, the staged rollout, the offline root CA and the pull client, and answers question 2 of [ADR-0057 §5](../../adr/0057-provisioning-new-stations.md).
+
+**Goal:** A device is prepared by writing one card or SSD once, shows at its first start that its hardware works, and takes every later update by itself.
+
+### Tasks
+
+- [ ] The amendment to ADR-0044: the repository's own switcher and slot bundle stay in RAUC's place, and what the manifest, the staged rollout and the pull client guarantee
+- [ ] hw1: a hardware check in the image, part of the first acceptance: what the device has, against what its batch expects of it (a fan, an SSD or power over Ethernet is missed only where it is expected). It never delays or prevents a recording
+- [ ] up1: a contract for the signed channel manifest (platform, channel, version, size and SHA-256 of the bundle, a serial that only rises, an end date, the share of the staged rollout with test vectors), the publishing tool, and the tool that makes the offline root CA and its signing certificates
+- [ ] The change of trust: a bundle signed with today's certificate brings the root CA onto a station, and a bundle signed by an intermediate certificate is accepted afterwards
+- [ ] up2: the pull client on the station, with its own timer, independent of the Station API and the Controller; no version older than the installed one, no restart outside the permitted window, and no load that the Recorder could feel
+- [ ] hw2, up3: the hardware and update state in the Station API, the fleet report and the Console
+- [ ] The real root CA is made and kept offline (owner)
+- [ ] `updates.silvasonic.de` exists (the owner decides where it is hosted)
+- [ ] The second station is written, passes its hardware check and takes one update without a hand on it
+
+---
+
 ## Phase 2: Versioned Images & Update Endpoint (TO-BE)
 
-> *2026-12-22:* deferred with the update server (ADR-0044 §5.1), except that every bundle is signed from the first update on; the first key is the owner's question (ADR-0044 §5.9, 2).
+> *2026-12-22:* deferred with the update server (ADR-0044 §5.1), except that every bundle is signed from the first update on; the first key is the owner's question (ADR-0044 §5.9, 2). *2026-12-29:* the manifests, the root CA and the staged rollout are built in Phase 1c, with the slot bundle in place of a `.raucb`; the build in CI on a tag still waits.
 
 **Goal:** A station runs the exact bit-identical signed artifact CI built and soaked on `beta`.
 

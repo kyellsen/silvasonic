@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import multiprocessing as mp
 import random
@@ -63,12 +64,12 @@ def _concurrent_writer_worker(
     conn = sqlite3.connect(db_path, isolation_level=None, timeout=60)
     try:
         ready.set()
-        waits: list[float] = []
+        waits: list[tuple[float, float]] = []
         seq = 0
         while not stop.is_set():
             started = time.perf_counter()
             conn.execute("BEGIN IMMEDIATE")
-            waits.append(time.perf_counter() - started)
+            waits.append((started, time.perf_counter()))
             conn.execute(
                 "INSERT OR REPLACE INTO modules (id, enabled, updated_at) "
                 "VALUES ('concurrent_indexer', 1, ?)",
@@ -1919,7 +1920,11 @@ class TestShortChunkedTransactions:
     async def test_concurrent_process_writer_is_not_starved_during_large_batch(
         self, writer_db: tuple[Path, AsyncEngine, async_sessionmaker[AsyncSession]]
     ) -> None:
-        """A second OS process writing continuously never waits more than ~one chunk (H1)."""
+        """A second OS process gets the write lock between the chunks of a large batch (H1).
+
+        No limit here is a duration a busy machine can exceed: load only lengthens the gaps
+        between the batch's transactions, and a wait is judged by how many of them passed it.
+        """
         path, _, factory = writer_db
         start = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
         row_count = 20_000
@@ -1993,7 +1998,7 @@ class TestShortChunkedTransactions:
             fetch=_fetch(start, window_end, row_count=row_count),
         )
 
-        tx_durations: list[float] = []
+        transactions: list[tuple[float, float]] = []
 
         @asynccontextmanager
         async def timed_factory() -> AsyncGenerator[AsyncSession]:
@@ -2001,7 +2006,7 @@ class TestShortChunkedTransactions:
                 await session.connection()
                 started = time.perf_counter()
                 yield session
-            tx_durations.append(time.perf_counter() - started)
+            transactions.append((started, time.perf_counter()))
 
         ctx = mp.get_context("spawn")
         ready = ctx.Event()
@@ -2013,7 +2018,7 @@ class TestShortChunkedTransactions:
         )
         _start_spawned(proc)
         try:
-            assert ready.wait(timeout=10)
+            assert ready.wait(timeout=60)
             await asyncio.sleep(0.1)
             await write_observation_batch(
                 cast(async_sessionmaker[AsyncSession], timed_factory),
@@ -2021,20 +2026,24 @@ class TestShortChunkedTransactions:
             )
         finally:
             stop.set()
-            waits: list[float] = out.get(timeout=10)
-            proc.join(timeout=10)
+            waits: list[tuple[float, float]] = out.get(timeout=60)
+            proc.join(timeout=60)
 
         assert proc.exitcode == 0
         assert len(waits) >= 3
-        longest_tx = max(tx_durations)
-        longest_wait = max(waits)
-        # The relative assertion carries the starvation claim; the absolute wait cap stays above
-        # loaded-host jitter and below the unpaused starvation failure (> 1 s) (P4, F3).
-        assert longest_wait < 0.8, f"other writer waited too long: {longest_wait * 1000:.0f} ms"
-        # Without yielding past SQLite's 100 ms busy poll, longest_wait exceeds 300-1000+ ms.
-        assert longest_wait < max(5 * longest_tx, 0.25), (
-            f"other writer starved: longest_wait={longest_wait * 1000:.0f} ms "
-            f"vs longest_tx={longest_tx * 1000:.0f} ms across {len(tx_durations)} tx"
+        # SQLite's busy handler polls at least every 100 ms, so a gap longer than that is
+        # one in which a waiting writer wakes up to a free lock.
+        gaps = [after[0] - before[1] for before, after in itertools.pairwise(transactions)]
+        assert len(gaps) >= row_count // MAX_ROWS_PER_TRANSACTION
+        assert min(gaps) > 0.1, f"shortest gap between transactions: {min(gaps) * 1000:.0f} ms"
+        # perf_counter is CLOCK_MONOTONIC, the same in both processes.
+        passed = max(
+            sum(1 for tx in transactions if asked <= tx[0] and tx[1] <= granted)
+            for asked, granted in waits
+        )
+        # With the pause none or one passes, without it a third to a half of them.
+        assert passed < len(transactions) // 4, (
+            f"{passed} of {len(transactions)} transactions passed one waiting writer"
         )
 
     async def test_stale_scan_is_bounded_when_no_rows_are_stale(
