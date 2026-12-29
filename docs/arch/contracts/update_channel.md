@@ -45,7 +45,7 @@ Top-level signed payload (`UpdateChannelPayload`):
 
 ### 2.1 Cross-Field Rules (AS-IS)
 
-Enforced by `UpdateChannelPayload`, `scripts/update_channel.py`, and station readers:
+Enforced by `UpdateChannelPayload` and `scripts/update_channel.py` (**AS-IS**), and by future station readers (**TO-BE**):
 
 1.  `expires_at` MUST be strictly greater than `published_at` (`expires_at > published_at`).
 2.  `rollout.groups` entries are distinct.

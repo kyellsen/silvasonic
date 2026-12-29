@@ -22,7 +22,7 @@ Dotfiles in `<tree>` (such as `.update-channel.lock` and atomic `.tmp.*` staging
 
 ## 2. Static File Server Requirements (AS-IS)
 
-Any static web server or object storage behind a TLS proxy works as long as it meets four requirements:
+Any static web server or object storage behind a TLS proxy works as long as it meets five requirements:
 
 | Requirement | Rule | Why |
 | --- | --- | --- |
@@ -63,6 +63,8 @@ Caddy terminates HTTPS automatically via ACME/Let's Encrypt, handles HTTP `Range
 
 Never publish directly on the public host and never upload a channel file before its referenced bundle exists on the server.
 
+> **Important (`sequence` continuity):** The served tree is the only place each channel's monotonic `sequence` counter lives ([ADR-0044 §6 D4](../adr/0044-rollout-and-updates.md#61-decisions)). Before publishing from a new workstation, a second laptop, or a recovered disk, sync the live `v1/` tree down from the update server first (or inspect the served channel's `sequence` with `show --keyring` and pass `--min-sequence <last+1>`). Publishing onto a missing channel file starts at `sequence: 1`, which stations that have already seen a higher sequence will reject.
+
 1. **Build and verify locally:**
    ```bash
    python3 scripts/update_channel.py --tree ./update-tree publish \
@@ -76,10 +78,12 @@ Never publish directly on the public host and never upload a channel file before
    python3 scripts/update_channel.py --tree ./update-tree verify \
      --keyring ./slot-keyring.pem
    ```
-   Check the active channels, expiries, and signing certificate end date with:
+   Check the active channels, expiries, channel signer end date (`signer_expires`), and referenced bundle signer end date (`bundle_signer_expires`) with:
    ```bash
-   python3 scripts/update_channel.py --tree ./update-tree show
+   python3 scripts/update_channel.py --tree ./update-tree show \
+     --keyring ./slot-keyring.pem
    ```
+   (Without `--keyring`, `show` prints unverified metadata and notes this on stderr.)
 2. **Upload bundles FIRST** (excluding dotfiles and lock files, without `--delete`):
    ```bash
    rsync -av --exclude='.*' \
@@ -118,7 +122,7 @@ python3 scripts/signing_ca.py create-root --out /mnt/offline-ca/root-ca
 *   **Two physically separate offline copies:** Copy `/mnt/offline-ca/root-ca` (`root.key.pem`, mode `0600`, and `root.cert.pem`, mode `0644`, inside the `0700` directory) onto **two** separate, labelled offline storage media (for example, two encrypted USB drives stored in two separate physical locations).
 *   **Separate passphrase storage:** Keep the root key's passphrase in an offline-accessible password vault or sealed backup stored separately from the media.
 *   **Never online:** The root private key (`root.key.pem`) MUST NEVER be placed on GitHub, a CI runner, the update host, a cloud sync folder, or a station. Only the public certificate (`root.cert.pem`) enters keyrings and repositories.
-*   **Verify both copies** before locking them away by reading `root.cert.pem` and checking its SHA-256 fingerprint (`scripts/signing_ca.py keyring --add root.cert.pem --out /tmp-check.pem`).
+*   **Verify both copies** before locking them away by reading `root.cert.pem` and checking its SHA-256 fingerprint (`python3 scripts/signing_ca.py keyring --add root.cert.pem --out ./check-keyring.pem`, then remove `./check-keyring.pem`).
 
 ### 4.2 Trust Transition from Today's Certificate (D9)
 
@@ -145,14 +149,15 @@ python3 scripts/signing_ca.py issue-signer \
   --days 730
 ```
 
-`issue-signer` never modifies `--root` and refuses any validity extending past the root CA's expiry. Because stations trust the root CA, no keyring change is needed for routine signer rotation: begin signing new bundles and channel revisions with the new signer, run `update_channel.py refresh` on active channels so their embedded signer certificate is updated, and securely delete the retired signer's private key.
+`issue-signer` never modifies `--root` and refuses any validity extending past the root CA's expiry. Because stations trust the root CA, no keyring change is needed for routine signer rotation: begin signing new bundles and channel revisions with the new signer, run `update_channel.py refresh` on active channels so their embedded channel signer certificate is updated, and securely delete the retired signer's private key. Note that any already-published slot bundle still carries the retired signer certificate inside `manifest.json.cms` and will stop verifying on stations once that certificate reaches its `notAfter` (`bundle_signer_expires` in `show`); rebuild or re-sign active bundles before that date (`refresh` warns when the referenced bundle's signer is within 180 days of expiry or already expired).
 
 ### 4.4 When a Signing Key Is Lost or Compromised
 
 *   **Lost without suspected compromise (e.g. hardware failure):**
-    1. Bring out one of the two offline root CA copies and issue a new signing certificate (`scripts/signing_ca.py issue-signer`).
-    2. Run `update_channel.py refresh` on every active channel with the new signer and verify the tree (`update_channel.py verify`).
-    3. Upload the refreshed channel files. Existing signed bundles on the mirror remain verifiable until the lost key's certificate expires; future builds use the new signer.
+    1. Restore your local `--tree` from the live update server first (or verify each live channel's `sequence` and pass `--min-sequence <last+1>`), so `sequence` never restarts at `1`.
+    2. Bring out one of the two offline root CA copies and issue a new signing certificate (`scripts/signing_ca.py issue-signer`).
+    3. Run `update_channel.py refresh` on every active channel with the new signer and verify the tree (`update_channel.py verify`).
+    4. Upload the refreshed channel files. Existing signed bundles on the mirror remain verifiable only until the lost key's certificate expires (`bundle_signer_expires` in `show`); rebuild and publish fresh bundles signed by the new key before that expiry.
 *   **Suspected or confirmed compromise of a signing private key:**
     1. Because stations verify offline without CRL/OCSP, any certificate issued by a trusted root remains accepted until its `notAfter` date unless the trust anchor changes.
     2. **Pause active channels immediately** if you still control a clean signing path, and audit all files currently on the update server (`update_channel.py verify` plus hash comparison against known-good build logs).
@@ -163,7 +168,8 @@ python3 scripts/signing_ca.py issue-signer \
 *   **Warning window (< 180 days left on the signing certificate):** `update_channel.py` prints a warning on stderr on every publication. Rotate promptly using §4.3.
 *   **Signing certificate already expired:** `update_channel.py` refuses to sign with it, and stations refuse any bundle or channel signed by an expired certificate (`openssl cms -verify -attime <now>`). Recovery requires **no station visit**:
     1. Issue a new signing certificate from the offline root CA (§4.3).
-    2. Rebuild or re-sign any offered slot bundle whose embedded signer has expired, then `publish` or `refresh` every active channel with the new signer.
-    3. Verify locally (`update_channel.py verify`) and upload (bundles first, then channels). Stations still trust the 20-year root CA and resume pulling automatically.
+    2. `update_channel.py` verifies the previous channel file at its own `published_at` timestamp, so you can immediately run `pause`, `refresh`, `wave`, `publish`, or `promote` with the new signer without losing `sequence` continuity.
+    3. Rebuild or re-sign any offered slot bundle whose embedded signer has expired (`bundle_signer_expires` in `show`), then `publish` (or `refresh` if the bundle was already signed by a still-valid signer) every active channel with the new signer.
+    4. Verify locally (`update_channel.py verify`) and upload (bundles first, then channels). Stations still trust the 20-year root CA and resume pulling automatically.
 *   **Channel `expires_at` passed (without cert expiry):** Stations treat an expired channel as "no update" and report it without interrupting recording ([ADR-0044 §6 D4](../adr/0044-rollout-and-updates.md#61-decisions)). Run `update_channel.py refresh` with a valid signer and upload the refreshed channel file.
 *   **Offline root CA approaching expiry (well before year 20):** Create a replacement offline root CA at least two years in advance, ship a transition keyring carrying both old and new root CAs signed under the old root (the D9 pattern), then drop the old root once the fleet has migrated. A station that misses a root CA expiry altogether cannot verify signed updates after that date and must be recovered by hand.
