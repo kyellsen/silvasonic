@@ -361,6 +361,215 @@ class TestTimeline:
         assert response.status_code == 422
         assert response.json()["errors"][0]["pointer"] == "timezone"
 
+    async def test_without_include_categories_answer_is_unchanged_byte_for_byte(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Without ``include_categories``, ``categories`` is absent from every bucket."""
+        await _rollups(station)
+        default_resp = await client.get(TIMELINE, params={"bucket": "day"})
+        false_resp = await client.get(
+            TIMELINE, params={"bucket": "day", "include_categories": "false"}
+        )
+        assert default_resp.status_code == 200
+        assert default_resp.content == false_resp.content
+        for item in default_resp.json()["items"]:
+            assert "categories" not in item
+
+    async def test_include_categories_order_sound_classes_and_agreement_with_stats_categories(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """Per-bucket categories follow SpeciesCategory order and agree with /stats/categories."""
+        mic = microphone()
+        # Seed out of SpeciesCategory order: environment, human, insect, bird.
+        engine = species("Engine", {"en": "Engine"}, category="environment")
+        engine.record_type = "sound_class"
+        siren = species("Siren", {"en": "Siren"}, category="environment")
+        siren.record_type = "sound_class"
+        human = species("Homo sapiens", {"en": "Human"}, category="human")
+        human.record_type = "sound_class"
+        cricket = species("Gryllus campestris", {"en": "Field Cricket"}, category="insect")
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        robin = species("Erithacus rubecula", {"en": "European Robin"}, category="bird")
+
+        day1 = recording(mic, T0)
+        day2 = recording(mic, T0 + timedelta(days=1))
+        await station.add(mic, engine, siren, human, cricket, blackbird, robin)
+        await station.add(day1, day2)
+        await station.detect(
+            # Day 1: 2 birds (3 detections, 2 species), 1 insect (1 det), 2 environment classes
+            # (3 dets, 2 classes), 1 human voice (1 det, 1 class).
+            detection(day1, blackbird, 1.0, confidence=0.9),
+            detection(day1, blackbird, 2.0, confidence=0.8),
+            detection(day1, robin, 3.0, confidence=0.7),
+            detection(day1, cricket, 4.0, confidence=0.6),
+            detection(day1, engine, 5.0, confidence=0.9),
+            detection(day1, engine, 6.0, confidence=0.5),
+            detection(day1, siren, 7.0, confidence=0.8),
+            detection(day1, human, 8.0, confidence=0.75),
+            # Day 2: only sound classes (no biological species).
+            detection(day2, engine, 1.0, confidence=0.85),
+        )
+
+        body = await _get(client, TIMELINE, bucket="day", include_categories="true")
+        assert len(body["items"]) == 2
+        d1, d2 = body["items"]
+
+        # Bucket totals: detection_count includes sound classes; species_count counts species only.
+        assert (d1["detection_count"], d1["species_count"]) == (8, 3)
+        assert d1["categories"] == [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 3,
+                "species_count": 2,
+            },
+            {
+                "category": "insect",
+                "record_type": "species",
+                "detection_count": 1,
+                "species_count": 1,
+            },
+            {
+                "category": "human",
+                "record_type": "sound_class",
+                "detection_count": 1,
+                "species_count": 1,
+            },
+            {
+                "category": "environment",
+                "record_type": "sound_class",
+                "detection_count": 3,
+                "species_count": 2,
+            },
+        ]
+
+        # Day 2 has only environment sound class -> bucket species_count is 0,
+        # while the sound-class category counts 1 distinct class.
+        assert (d2["detection_count"], d2["species_count"]) == (1, 0)
+        assert d2["categories"] == [
+            {
+                "category": "environment",
+                "record_type": "sound_class",
+                "detection_count": 1,
+                "species_count": 1,
+            }
+        ]
+
+        # Sum of detection_count per category across buckets agrees with /stats/categories.
+        cats_resp = await _get(client, CATEGORIES)
+        expected_totals = {item["category"]: item["detection_count"] for item in cats_resp["items"]}
+        summed: dict[str, int] = {}
+        for bucket in body["items"]:
+            for entry in bucket["categories"]:
+                summed[entry["category"]] = (
+                    summed.get(entry["category"], 0) + entry["detection_count"]
+                )
+        assert summed == expected_totals
+
+    async def test_include_categories_applies_filters_and_refuses_mixed_models(
+        self, client: httpx.AsyncClient, station: Station
+    ) -> None:
+        """category, analyzer, model_id and min_confidence narrow totals and categories alike."""
+        (bats_model,) = await _register(
+            station, other_test_model("bats-1").model_copy(update={"analyzer": "bats"})
+        )
+        mic = microphone()
+        blackbird = species("Turdus merula", {"en": "Common Blackbird"}, category="bird")
+        pipistrelle = species(
+            "Pipistrellus pipistrellus",
+            {"en": "Common Pipistrelle"},
+            analyzer="bats",
+            category="bat",
+        )
+        engine = species("Engine", {"en": "Engine"}, category="environment")
+        engine.record_type = "sound_class"
+        rec = recording(mic, T0)
+        await station.add(mic, blackbird, pipistrelle, engine)
+        await station.add(rec)
+        await station.detect(
+            detection(rec, blackbird, 1.0, confidence=0.85),
+            detection(rec, blackbird, 2.0, confidence=0.45),
+            detection(rec, engine, 3.0, confidence=0.9),
+            detection(rec, pipistrelle, 4.0, confidence=0.8, analyzer="bats", model_id=bats_model),
+        )
+
+        # Filter by analyzer=bats
+        bats_only = await _get(
+            client, TIMELINE, bucket="day", analyzer="bats", include_categories="true"
+        )
+        assert [
+            (item["detection_count"], item["species_count"], item["categories"])
+            for item in bats_only["items"]
+        ] == [
+            (
+                1,
+                1,
+                [
+                    {
+                        "category": "bat",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    }
+                ],
+            )
+        ]
+
+        # Filter by category=bird,environment and min_confidence=0.8
+        filtered = await _get(
+            client,
+            TIMELINE,
+            bucket="day",
+            category="bird,environment",
+            min_confidence=0.8,
+            include_categories="true",
+        )
+        assert [
+            (item["detection_count"], item["species_count"], item["categories"])
+            for item in filtered["items"]
+        ] == [
+            (
+                2,
+                1,
+                [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    },
+                    {
+                        "category": "environment",
+                        "record_type": "sound_class",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    },
+                ],
+            )
+        ]
+
+        # Filter by model_id agrees with /stats/categories?model_id=...
+        by_model = await _get(
+            client,
+            TIMELINE,
+            bucket="day",
+            model_id=TEST_MODEL_ID,
+            include_categories="true",
+        )
+        cats_by_model = await _get(client, CATEGORIES, model_id=TEST_MODEL_ID)
+        assert {
+            entry["category"]: entry["detection_count"]
+            for entry in by_model["items"][0]["categories"]
+        } == {item["category"]: item["detection_count"] for item in cats_by_model["items"]}
+
+        # A second birdnet model still triggers 422 mixed-model refusal with include_categories.
+        (newer_birdnet,) = await _register(station, other_test_model("2.0"))
+        await station.detect(detection(rec, blackbird, 5.0, model_id=newer_birdnet))
+        refused = await client.get(TIMELINE, params={"bucket": "day", "include_categories": "true"})
+        assert refused.status_code == 422
+        assert refused.json()["errors"][0]["pointer"] == "model_id"
+        assert refused.json()["analyzer"] == "birdnet"
+
 
 @pytest.mark.integration
 class TestHeatmap:

@@ -34,6 +34,49 @@ class TestApiSchemas:
         )
         assert json.loads(bucket.model_dump_json())["start"] == "2026-11-10T06:00:00Z"
 
+    def test_timeline_bucket_categories_distinguishes_absent_empty_and_present(self) -> None:
+        """Absent categories omit the key; an empty list stays []; populated items serialise."""
+        start = datetime(2026, 11, 10, 0, tzinfo=UTC)
+        absent = api.TimelineBucket(start=start, detection_count=3, species_count=1)
+        assert "categories" not in json.loads(absent.model_dump_json())
+
+        empty = api.TimelineBucket(start=start, detection_count=0, species_count=0, categories=[])
+        assert json.loads(empty.model_dump_json())["categories"] == []
+
+        populated = api.TimelineBucket(
+            start=start,
+            detection_count=5,
+            species_count=2,
+            categories=[
+                api.TimelineCategoryCount(
+                    category="bird",
+                    record_type="species",
+                    detection_count=3,
+                    species_count=2,
+                ),
+                api.TimelineCategoryCount(
+                    category="human",
+                    record_type="sound_class",
+                    detection_count=2,
+                    species_count=1,
+                ),
+            ],
+        )
+        assert json.loads(populated.model_dump_json())["categories"] == [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 3,
+                "species_count": 2,
+            },
+            {
+                "category": "human",
+                "record_type": "sound_class",
+                "detection_count": 2,
+                "species_count": 1,
+            },
+        ]
+
     def test_naive_timestamp_is_refused(self) -> None:
         """A time without zone cannot reach a response."""
         with pytest.raises(ValidationError):
