@@ -375,3 +375,38 @@ class TestReview3L6ActiveRecordingWorkspaces:
             env2, collect_inventory(env2), HardwareExpected(microphones_expected=1)
         )
         assert res2["status"] == "fail", res2
+
+
+class TestReview3C1NoThermalPolicySwitch:
+    """C1: fan check drives cur_state only and never touches thermal_zone0/policy."""
+
+    def test_c1_fan_check_never_writes_thermal_policy(self, tmp_path: Path) -> None:
+        from silvasonic_hardware.bench import HardwareExpected, check_fan
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
+        rpm_path, cur_path, policy_path = fx.set_fan(
+            rpm=1100,
+            cur_state=1,
+            max_state=4,
+            policy="step_wise",
+            available_policies="step_wise user_space",
+        )
+        seen_policies: list[str] = []
+        seen_states: list[str] = []
+        env = fx.build_env()
+
+        def _spy_sleep(secs: float) -> None:
+            fx.clock.now += secs
+            seen_policies.append(policy_path.read_text(encoding="utf-8").strip())
+            state_now = cur_path.read_text(encoding="utf-8").strip()
+            seen_states.append(state_now)
+            if state_now == "4":
+                rpm_path.write_text("4200\n", encoding="utf-8")
+
+        env.sleep = _spy_sleep
+        res = check_fan(env, HardwareExpected(fan=True))
+        assert res["status"] == "ok", res
+        assert seen_states and all(s == "4" for s in seen_states), seen_states
+        assert all(p == "step_wise" for p in seen_policies), seen_policies
+        assert cur_path.read_text(encoding="utf-8").strip() == "1"
+        assert policy_path.read_text(encoding="utf-8").strip() == "step_wise"
