@@ -364,16 +364,21 @@ class TestTimeline:
     async def test_without_include_categories_answer_is_unchanged_byte_for_byte(
         self, client: httpx.AsyncClient, station: Station
     ) -> None:
-        """Without ``include_categories``, ``categories`` is absent from every bucket."""
+        """Without ``include_categories``, the wire payload matches the pre-bn3 bytes exactly."""
         await _rollups(station)
+        expected = (
+            b'{"bucket":"day","timezone":"UTC","items":['
+            b'{"start":"2026-11-09T00:00:00Z","detection_count":3,"species_count":1},'
+            b'{"start":"2026-11-10T00:00:00Z","detection_count":1,"species_count":1}'
+            b"]}"
+        )
         default_resp = await client.get(TIMELINE, params={"bucket": "day"})
         false_resp = await client.get(
             TIMELINE, params={"bucket": "day", "include_categories": "false"}
         )
         assert default_resp.status_code == 200
-        assert default_resp.content == false_resp.content
-        for item in default_resp.json()["items"]:
-            assert "categories" not in item
+        assert default_resp.content == expected
+        assert false_resp.content == expected
 
     async def test_include_categories_order_sound_classes_and_agreement_with_stats_categories(
         self, client: httpx.AsyncClient, station: Station

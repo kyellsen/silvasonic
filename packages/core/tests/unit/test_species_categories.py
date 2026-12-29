@@ -1,5 +1,7 @@
 """Unit tests for species categories (ADR-0046, bug hunt X-09)."""
 
+import re
+from pathlib import Path
 from typing import get_args
 
 import pytest
@@ -7,6 +9,7 @@ from silvasonic.core.schemas.species import (
     CHIROPTERA_GENERA,
     NON_SPECIES_CATEGORIES,
     SPECIES_CATEGORIES,
+    SPECIES_CATEGORY_ORDER,
     CategoryValidation,
     SpeciesCategory,
     category_of_taxon_group,
@@ -152,3 +155,21 @@ class TestCategoryValidation:
         """Field validation has not been completed for any category yet."""
         for category in get_args(SpeciesCategory):
             assert validation_of(category) != "validated", category
+
+    def test_web_category_validation_matches_core(self) -> None:
+        """The Fleet Console's ``CATEGORY_VALIDATION`` table stays in lockstep with Python."""
+        repo_root = Path(__file__).resolve().parents[4]
+        groups_ts = (repo_root / "web" / "src" / "lib" / "species" / "groups.ts").read_text(
+            encoding="utf-8"
+        )
+        block_match = re.search(
+            r"export const CATEGORY_VALIDATION\s*=\s*\{(?P<body>[^}]+)\}\s*as const",
+            groups_ts,
+            re.DOTALL,
+        )
+        assert block_match is not None, "CATEGORY_VALIDATION table not found in groups.ts"
+        pairs = re.findall(r'(\w+)\s*:\s*"(\w+)"', block_match.group("body"))
+        assert [key for key, _ in pairs] == list(SPECIES_CATEGORY_ORDER)
+        assert dict(pairs) == {
+            category: validation_of(category) for category in SPECIES_CATEGORY_ORDER
+        }
