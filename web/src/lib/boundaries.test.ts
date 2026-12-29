@@ -934,6 +934,24 @@ describe("web import boundaries (ADR-0058 §2.3)", () => {
     expect(seeded.some((msg) => msg.includes("lib/components/z.ts"))).toBe(true);
   });
 
+  it("blocks fleet imports of station-only lib/species/picture.svelte.ts", () => {
+    const seeded = findBoundaryViolations(
+      {
+        "lib/fleet/Portrait.svelte":
+          '<script lang="ts">\nimport { speciesPictureUrl } from "#lib/species/picture.svelte.ts";\n</script>',
+        "lib/species/picture.svelte.ts": 'export const speciesPictureUrl = () => "/x";\n',
+      },
+      {},
+    ).violations;
+    expect(
+      seeded.some(
+        (msg) =>
+          msg.includes("lib/fleet/Portrait.svelte") &&
+          msg.includes("lib/species/picture.svelte.ts"),
+      ),
+    ).toBe(true);
+  });
+
   it(
     "enforces fleet/station import boundaries across web/src",
     () => {
