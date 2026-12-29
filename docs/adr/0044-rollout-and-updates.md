@@ -57,7 +57,7 @@ Every Raspberry Pi 5 station image — on an endurance SD card (reference defaul
 
 An A/B bootloader reverts only the OS/code slot, **not** the SQLite database on `data`. To close the rollback gap left open in [ADR-0039](0039-schema-migrations.md) (where slot A would refuse a newer schema with exit code 4):
 
-1. While slot A records normally, RAUC verifies the bundle signature and streams the update into the inactive slot B.
+1. While slot A records normally, the switcher (`silvasonic-slot`) verifies the signed slot bundle's CMS signature and writes the update into the inactive slot B.
 2. Inside the permitted reboot window — and only if disk space is healthy — the updater takes a consistent pre-migration database backup (`VACUUM INTO`, [ADR-0037](0037-sqlite-station-database.md)) on `data` and writes an atomic upgrade marker (`pending_upgrade.json`: target slot, previous version, pre-migration schema version, backup path).
 3. Hardware watchdog is armed; Pi 5 firmware boots once into slot B via `tryboot`.
 4. Slot B runs schema migrations and performs a **strictly local health check**: OS boot completed, migration succeeded, Recorder writes genuine audio samples, local Station API responds healthy. **The health check never depends on internet or fleet connectivity**, so a station in a dead zone never rolls back erroneously.
@@ -65,7 +65,7 @@ An A/B bootloader reverts only the OS/code slot, **not** the SQLite database on 
 6. **On failure, hang or watchdog reset back into slot A:** an early one-shot boot unit in slot A detects the open `pending_upgrade.json` marker indicating slot B did not confirm, automatically restores the pre-migration SQLite backup before any database client starts, logs the rollback reason, and clears the marker. Recording resumes cleanly on slot A.
 7. Schema migrations follow expand-and-contract / additive evolution wherever practical to minimize risk across long offline version jumps.
 
-*Corrected 2026-12-22 (§5.4, §5.5):* the firmware tries the other slot exactly once and counts nothing. A slot becomes permanent by one write to `autoboot.txt`, not by `rauc status mark-good`. The backup of step 2 and its record are the migration step's own journal ([ADR-0056 §2.3](0056-station-state-layout-for-ab-updates.md)), and the unit of step 6 is `silvasonic-database-recover.service` ([ADR-0056 §2.4](0056-station-state-layout-for-ab-updates.md)): it decides from the database version and the journal and reads no `pending_upgrade.json`.
+*Corrected 2026-12-22 (§5.4, §5.5) and 2026-12-29 (§6, D8):* the firmware tries the other slot exactly once and counts nothing. `silvasonic-slot` verifies and writes `.slot.tar` bundles (RAUC and `.raucb` are not used), and a slot becomes permanent by one write to `autoboot.txt`, not by `rauc status mark-good`. The backup of step 2 and its record are the migration step's own journal ([ADR-0056 §2.3](0056-station-state-layout-for-ab-updates.md)), and the unit of step 6 is `silvasonic-database-recover.service` ([ADR-0056 §2.4](0056-station-state-layout-for-ab-updates.md)): it decides from the database version and the journal and reads no `pending_upgrade.json`.
 
 ### 2.4 Update Domain, Release Funnel & Cryptography (10+ Years)
 
@@ -85,14 +85,14 @@ An A/B bootloader reverts only the OS/code slot, **not** the SQLite database on 
 *   **Update mode setting:**
     *   `auto` *(default)* — checks daily with random jitter, downloads into slot B in the background, reboots only inside the permitted window.
     *   `notify` — shows the available version and changelog in the UI; installs only after admin confirmation.
-    *   `manual` — no automatic checks; updates only via uploaded `.raucb` bundle or CLI.
+    *   `manual` — no automatic checks; updates only via uploaded signed slot bundle (`.slot.tar`) or CLI.
 *   **Capture-protection defaults:** no automatic updates over metered links ([ADR-0038 §2.5](0038-connection-classes-and-upload-path.md)); configurable reboot window (e.g., midday rather than nocturnal bat activity or dawn chorus); no reboot under critical disk pressure or failed DB backup; one-click "Boot previous version" rollback in the UI.
 *   **Remote configuration safety (for Fleet Stage 2):** remote config or profile changes pushed/pulled via a fleet must pass strict schema validation, roll out to canary first, and keep the Recorder's last-known-good configuration as automatic fallback.
 
 ## 3. Options Considered
 
 *   **Hardware Secure Boot / OTP eFuses / TPM:** Rejected. Physical tampering with an outdoor Pi's SD card is outside Silvasonic's threat model, and permanent eFuses complicate repair, data recovery and hardware reuse.
-*   **Custom TLS Server PKI / ignoring TLS validation:** Rejected. Stations reach public HTTPS (`updates.silvasonic.de`), not air-gapped factory networks; standard public TLS plus independent RAUC bundle signatures cover both transport and artifact integrity.
+*   **Custom TLS Server PKI / ignoring TLS validation:** Rejected. Stations reach public HTTPS (`updates.silvasonic.de`), not air-gapped factory networks; standard public TLS plus independent CMS signatures on bundles and channels cover both transport and artifact integrity.
 *   **Push updates via MQTT / WebSockets or Ansible Pull over Tailscale:** Rejected. Adds persistent brokers or VPN lock-in ([ADR-0047](0047-fleet-stage-1-status-reports.md)); outbound HTTPS pull works behind every residential router and CGNAT for 10+ years, and Tailscale stays optional owner remote access ([ADR-0035](0035-https-and-certificates.md)).
 *   **Container registry (`ghcr.io`) + `podman auto-update` for station services:** Rejected. Station services leave containers in v0.13.0; `ghcr.io` remains solely for the fleet server image ([ADR-0047](0047-fleet-stage-1-status-reports.md)).
 *   **Separate OS and application update ecosystems:** Rejected for the Pi 5 appliance. Untested version combinations between OS, native audio libraries, Python and Silvasonic are a major failure source over a 10-year lifetime.
@@ -105,10 +105,10 @@ An A/B bootloader reverts only the OS/code slot, **not** the SQLite database on 
     *   Every Pi 5 station is flashed from one CI-built image and updates itself safely behind any NAT without operator SSH access or VPN lock-in.
     *   Bit-identical promotion from `beta` to `stable` ensures field devices run the exact bytes soaked on Kyell's hardware.
     *   Automatic pre-migration backup restore closes the SQLite schema-mismatch gap on watchdog fallback.
-    *   CRA-aligned auto-update default while preserving full user sovereignty (`notify` / `manual`, configurable mirror URL, offline `.raucb`).
+    *   CRA-aligned auto-update default while preserving full user sovereignty (`notify` / `manual`, configurable mirror URL, offline signed slot bundle).
 *   **Negative:**
     *   Requires maintaining an offline Root CA and certificate rotation procedure.
-    *   Full bundles transfer more bytes than deltas until RAUC adaptive/casync is enabled (mitigated by waiting for unmetered connections).
+    *   Full slot bundles transfer more bytes than deltas (mitigated by waiting for unmetered connections; delta updates remain deferred).
     *   `silvasonic-birdnet` must install cleanly from `uv.lock` (no `uv pip install -e`) before CI image builds are reproducible.
 *   **Documents affected by the amendment of 2026-12-22:** [ADR-0056](0056-station-state-layout-for-ab-updates.md) (fact note, §2.11, §6.3), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md) (Stage 2a-AB, Stage 2b, Post-MVP), [Milestone v0.14.0](../development/milestones/milestone_0_14_0.md). These still state the deferral and change with the first package of §5.8: [ADR-0042](0042-native-units-rust-first.md) §2.8 and its tables, [VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md), `docs/index.md`; [ADR-0048](0048-network-setup-wifi.md) gets the place of the network profiles from §5.3, and [ADR-0049](0049-reference-hardware-media-and-platforms.md) §2.2 its ring-buffer figures from the first image on a card station.
 *   **Documents affected:** [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md), [VISION.md](https://github.com/kyellsen/silvasonic/blob/main/VISION.md), [Milestone v0.13.0](../development/milestones/milestone_0_13_0.md), [Milestone v0.14.0](../development/milestones/milestone_0_14_0.md), [Milestone v0.11.0](../development/milestones/milestone_0_11_0.md) (update settings UI).

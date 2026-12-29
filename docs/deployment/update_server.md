@@ -18,7 +18,7 @@ Silvasonic stations pull updates from a plain static HTTPS file tree ([ADR-0044 
             └── silvasonic-<release>-<platform>-<sha256[:12]>.slot.tar
 ```
 
-Dotfiles in `<tree>` (such as `.update-channel.lock` and atomic `.tmp.*` staging files) are local publisher artefacts and MUST NOT be uploaded or served.
+Dotfiles in `<tree>` (such as `.update-channel.lock`, atomic `.tmp.*` staging files, and `.uc-sign-*` / `.uc-verify-*` work directories) are local publisher artefacts and MUST NOT be uploaded or served.
 
 ## 2. Static File Server Requirements (AS-IS)
 
@@ -78,12 +78,12 @@ Never publish directly on the public host and never upload a channel file before
    python3 scripts/update_channel.py --tree ./update-tree verify \
      --keyring ./slot-keyring.pem
    ```
-   Check the active channels, expiries, channel signer end date (`signer_expires`), and referenced bundle signer end date (`bundle_signer_expires`) with:
+   Check the active channels, expiries, channel signer end date (`signer_expires`), referenced bundle signer end date (`bundle_signer_expires`), and signature status (`status=verified` or `status=signer_expired`) with:
    ```bash
    python3 scripts/update_channel.py --tree ./update-tree show \
      --keyring ./slot-keyring.pem
    ```
-   (Without `--keyring`, `show` prints unverified metadata and notes this on stderr.)
+   (Without `--keyring`, `show` prints `status=unverified` and notes this on stderr. `verify` fails with a non-zero exit code if zero channels match or if any channel signer has expired.)
 2. **Upload bundles FIRST** (excluding dotfiles and lock files, without `--delete`):
    ```bash
    rsync -av --exclude='.*' \
@@ -96,16 +96,16 @@ Never publish directly on the public host and never upload a channel file before
      ./update-tree/v1/ user@updates.example.org:/srv/updates/v1/ \
      --include='*/' --include='*.json' --exclude='*'
    ```
-4. **Promote without rebuilding** (`promote --from beta --to stable`) or **advance a wave** (`wave --channel stable --percent 25`) updates only the channel `.json` file; upload step 3 alone is sufficient because the bundle is already live.
-5. **Prune old bundles after a grace period:**
+4. **Promote without rebuilding** (`promote --from beta --to stable`) or **advance a wave** (`wave --channel stable --percent 25`) updates only the channel `.json` file; upload step 3 alone is sufficient because the bundle is already live. Re-publishing or promoting the same release onto an existing channel keeps its current `groups`, `percent`, and `paused` state unless changed explicitly. Emergency `pause` works even on a workstation that holds only the channel `.json` files without the local multi-GB bundle files, and all state-changing commands (`publish`, `promote`, `wave`, `pause`, `resume`, `refresh`) accept `--min-sequence`.
+5. **Prune old bundles and orphaned temp artefacts after a grace period:**
    ```bash
-   # Inspect unreferenced bundles first (dry run)
+   # Inspect unreferenced bundles and orphaned staging/work artefacts first (dry run)
    python3 scripts/update_channel.py --tree ./update-tree prune
 
    # Delete locally only once in-flight downloads have finished
    python3 scripts/update_channel.py --tree ./update-tree prune --yes
    ```
-   Remove the pruned bundle files from the remote host only after the updated channel files have been live long enough for in-flight station downloads to complete.
+   `prune --yes` removes unreferenced bundles as well as orphaned `.tmp.*` files and `.uc-sign-*` / `.uc-verify-*` work directories left by an interrupted publisher run. Remove the pruned bundle files from the remote host only after the updated channel files have been live long enough for in-flight station downloads to complete.
 
 ## 4. Offline Root CA Runbook (AS-IS / TO-BE)
 
@@ -154,13 +154,13 @@ python3 scripts/signing_ca.py issue-signer \
 ### 4.4 When a Signing Key Is Lost or Compromised
 
 *   **Lost without suspected compromise (e.g. hardware failure):**
-    1. Restore your local `--tree` from the live update server first (or verify each live channel's `sequence` and pass `--min-sequence <last+1>`), so `sequence` never restarts at `1`.
+    1. Restore your local `--tree` from the live update server first (and pass `--min-sequence <last+1>` to `refresh`, `pause`, `resume`, `wave`, `publish`, or `promote` whenever you want a guaranteed lower bound), so `sequence` never restarts at `1`.
     2. Bring out one of the two offline root CA copies and issue a new signing certificate (`scripts/signing_ca.py issue-signer`).
     3. Run `update_channel.py refresh` on every active channel with the new signer and verify the tree (`update_channel.py verify`).
     4. Upload the refreshed channel files. Existing signed bundles on the mirror remain verifiable only until the lost key's certificate expires (`bundle_signer_expires` in `show`); rebuild and publish fresh bundles signed by the new key before that expiry.
 *   **Suspected or confirmed compromise of a signing private key:**
     1. Because stations verify offline without CRL/OCSP, any certificate issued by a trusted root remains accepted until its `notAfter` date unless the trust anchor changes.
-    2. **Pause active channels immediately** if you still control a clean signing path, and audit all files currently on the update server (`update_channel.py verify` plus hash comparison against known-good build logs).
+    2. **Pause active channels immediately** (`update_channel.py pause` works even without local multi-GB bundle files) if you still control a clean signing path, and audit all files currently on the update server (`update_channel.py verify` plus hash comparison against known-good build logs).
     3. **Replace the trust anchor to revoke immediately:** create a new offline root CA (`create-root`), issue a fresh signer from it, ship a transition bundle containing **only** the new root CA in its keyring (removing the compromised root once stations update — or via a two-step D9 transition if delivered via an uncompromised key), and rebuild/re-sign all offered bundles and channels under the new root.
 
 ### 4.5 When a Signing Certificate or Root CA Runs Out
@@ -168,8 +168,9 @@ python3 scripts/signing_ca.py issue-signer \
 *   **Warning window (< 180 days left on the signing certificate):** `update_channel.py` prints a warning on stderr on every publication. Rotate promptly using §4.3.
 *   **Signing certificate already expired:** `update_channel.py` refuses to sign with it, and stations refuse any bundle or channel signed by an expired certificate (`openssl cms -verify -attime <now>`). Recovery requires **no station visit**:
     1. Issue a new signing certificate from the offline root CA (§4.3).
-    2. `update_channel.py` verifies the previous channel file at its own `published_at` timestamp, so you can immediately run `pause`, `refresh`, `wave`, `publish`, or `promote` with the new signer without losing `sequence` continuity.
-    3. Rebuild or re-sign any offered slot bundle whose embedded signer has expired (`bundle_signer_expires` in `show`), then `publish` (or `refresh` if the bundle was already signed by a still-valid signer) every active channel with the new signer.
-    4. Verify locally (`update_channel.py verify`) and upload (bundles first, then channels). Stations still trust the 20-year root CA and resume pulling automatically.
+    2. Inspect the served tree with `update_channel.py show --keyring ./slot-keyring.pem` (which marks expired channel signers as `status=signer_expired` and prints each channel's `release`, `seq`, `wave`, and `bundle_signer_expires`) to verify that the carried-over channel state is genuine.
+    3. By default, `update_channel.py` refuses an existing channel whose signer has expired so a stolen retired key cannot inject a forged channel state. After confirming the channel contents in step 2, pass `--allow-expired-previous` once to `pause`, `refresh`, `wave`, `publish`, or `promote` with the new signer; the command warns with the carried-over `seq`, `release`, `bundle`, and `rollout` and signs the new revision under the new key without losing `sequence` continuity.
+    4. Rebuild or re-sign any offered slot bundle whose embedded signer has expired (`bundle_signer_expires` in `show`), then `publish` (or `refresh` if the bundle was already signed by a still-valid signer) every active channel with the new signer.
+    5. Verify locally (`update_channel.py verify`) and upload (bundles first, then channels). Stations still trust the 20-year root CA and resume pulling automatically.
 *   **Channel `expires_at` passed (without cert expiry):** Stations treat an expired channel as "no update" and report it without interrupting recording ([ADR-0044 §6 D4](../adr/0044-rollout-and-updates.md#61-decisions)). Run `update_channel.py refresh` with a valid signer and upload the refreshed channel file.
 *   **Offline root CA approaching expiry (well before year 20):** Create a replacement offline root CA at least two years in advance, ship a transition keyring carrying both old and new root CAs signed under the old root (the D9 pattern), then drop the old root once the fleet has migrated. A station that misses a root CA expiry altogether cannot verify signed updates after that date and must be recovered by hand.
