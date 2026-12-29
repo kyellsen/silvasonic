@@ -2255,6 +2255,10 @@
 </table>
 <h2 id="keeping-it-honest">Keeping it honest<a class="headerlink" href="#keeping-it-honest" title="Permanent link">¶</a></h2>
 <p>The file is written by hand only while the <code>api</code> service implements a part of it; its contract tests validate every implemented response against this file. Once the service implements the contract, the file becomes generated output: the service produces the document, the repository holds a committed copy, and the gate fails when the two differ or when a change breaks compatibility with <code>main</code>.</p>
+<p>Pre-v1.0.0 declared narrowings (advisory under <a href="../adr/0032-api-first-station-contract/">ADR-0032</a>):</p>
+<ul>
+<li><strong>2026-12-28 (<a href="../adr/0046-permissive-analysis-models/">ADR-0046</a> §6):</strong> <code>BirdnetSettings.model</code> removed the retired <code>birdnet-2.4</code> enum value and changed its default to <code>auto</code> (<code>PATCH /settings/birdnet</code> answers <code>422 validation_failed</code> for <code>birdnet-2.4</code>).</li>
+</ul>
 <h2 id="fleet-api">Fleet API<a class="headerlink" href="#fleet-api" title="Permanent link">¶</a></h2>
 <blockquote>
 <p><strong>Status:</strong> partial — the contract of <a href="../adr/0047-fleet-stage-1-status-reports/">ADR-0047</a> (<em>accepted</em> on 2026-12-06). <strong>AS-IS:</strong> the fleet server implements its <code>core</code> operations, raises and resolves the alerts and sends their messages; which operations, is pinned in <code>central/fleet/tests/unit/test_contract_coverage.py</code>. The Fleet-Agent delivers to it in tests; no station reports yet.</p>

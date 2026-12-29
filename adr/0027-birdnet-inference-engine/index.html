@@ -5274,7 +5274,7 @@
 
 <h1 id="adr-0027-birdnet-inference-engine">ADR-0027: BirdNET Inference Engine<a class="headerlink" href="#adr-0027-birdnet-inference-engine" title="Permanent link">&para;</a></h1>
 <h2 id="status">Status<a class="headerlink" href="#status" title="Permanent link">&para;</a></h2>
-<p>Accepted, amended by <a href="../0046-permissive-analysis-models/">ADR-0046</a> (2026-12-02): the model becomes BirdNET+ V3.0, run through the <code>birdnet</code> package on ONNX Runtime. The reasons below (no TensorFlow, a small image) stay the yardstick.</p>
+<p>Accepted, amended by <a href="../0046-permissive-analysis-models/">ADR-0046</a> (2026-12-02 and 2026-12-28): BirdNET V2.4 and <code>ai-edge-litert</code> are removed; BirdNET+ V3.0 on ONNX Runtime is the only bird model, run natively without CLI wrappers or TensorFlow. The reasons below (no TensorFlow, a small image) stay the yardstick.</p>
 <h2 id="context">Context<a class="headerlink" href="#context" title="Permanent link">&para;</a></h2>
 <p>Milestone 0.8.0 requires an on-device avian species classification worker for the Raspberry Pi 5. We evaluated two approaches:
 1. <strong>Native <code>ai-edge-litert</code></strong>: Raw TFLite model using the new official PyPI package, with ~60 lines of custom sigmoid, label mapping, meta-model location filtering, and 3s windowing logic.
@@ -5433,9 +5433,9 @@
 </ul>
 <h2 id="references">References<a class="headerlink" href="#references" title="Permanent link">&para;</a></h2>
 <ul>
-<li><a href="https://github.com/kyellsen/silvasonic/blob/main/scripts/spikes/birdnet/spike_v3.py">Spike v3 Script</a></li>
-<li><a href="https://github.com/kyellsen/silvasonic/blob/main/scripts/spikes/birdnet/micro_bench.py">Micro Benchmark</a></li>
-<li><a href="https://github.com/kyellsen/silvasonic/blob/main/scripts/spikes/birdnet/head2head.py">Head-to-Head Benchmark</a></li>
+<li><a href="https://github.com/kyellsen/silvasonic/blob/571a15cb9f133ed92b3d3487b30880766e85b56d/scripts/spikes/birdnet/spike_v3.py">Spike v3 Script</a></li>
+<li><a href="https://github.com/kyellsen/silvasonic/blob/571a15cb9f133ed92b3d3487b30880766e85b56d/scripts/spikes/birdnet/micro_bench.py">Micro Benchmark</a></li>
+<li><a href="https://github.com/kyellsen/silvasonic/blob/571a15cb9f133ed92b3d3487b30880766e85b56d/scripts/spikes/birdnet/head2head.py">Head-to-Head Benchmark</a></li>
 <li><a href="../../development/milestones/milestone_0_8_0/">Milestone v0.8.0 Phase 1</a></li>
 <li><a href="../0019-unified-service-infrastructure/">ADR-0019: Unified Service Infrastructure</a></li>
 <li><a href="../0020-resource-limits-qos/">ADR-0020: Resource Limits &amp; QoS</a></li>

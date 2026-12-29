@@ -76,6 +76,13 @@ info:
     deprecated operation announces it with the `Deprecation` and `Sunset`
     response headers before it disappears in the next major version.
 
+    Pre-v1.0.0 declared narrowings (ADR-0032 advisory until v1.0.0):
+
+    - `2026-12-28` (`ADR-0046` §6): `BirdnetSettings.model` (used by
+      `GET /settings`, `GET /settings/{section}`, `PATCH /settings/{section}`)
+      removed the retired `birdnet-2.4` enum value and changed its default to
+      `auto`. Clients sending `birdnet-2.4` receive `422 validation_failed`.
+
     ## Fleet
 
     A fleet server serves the same resource schemas under
@@ -2613,7 +2620,7 @@ components:
         activity: {type: [boolean, 'null'], description: 'Whether the analyzer''s activity trigger fired: sound of its kind (for `bats`, ultrasound) in at least one window, whether or not a species was named. `null` for an analyzer without a trigger and while it has not finished (`done`)'}
         model:
           type: [string, 'null']
-          examples: [birdnet-2.4]
+          examples: [birdnet-plus-3.0-12k]
           description: >-
             The model that gave up on the recording, as the analyzer's `model` setting names it;
             set only on `failed` with reason `attempts_exhausted`, since another model tries the
@@ -2671,7 +2678,7 @@ components:
         confidence: {type: number, minimum: 0, maximum: 1}
         clock_synced: {type: boolean, description: Inherited from the recording}
         clip_url: {type: [string, 'null'], format: uri-reference}
-        model_version: {type: [string, 'null'], examples: [v2.4]}
+        model_version: {type: [string, 'null'], examples: ['3.0']}
         details: {type: object, additionalProperties: true, description: Analyzer-specific parameters the result was produced with}
         review: {$ref: '#/components/schemas/DetectionReview'}
     DetectionUpdate:
@@ -3104,7 +3111,7 @@ components:
         sensitivity: {type: number, minimum: 0.5, maximum: 1.5, default: 1.0, description: "Slope on the model's logit; BirdNET-Analyzer's own range"}
         overlap_s: {type: number, minimum: 0, exclusiveMaximum: 3.0, default: 0, description: Overlap of consecutive analysis windows; below the 3 s window}
         clip_padding_s: {type: number, minimum: 0, maximum: 10, default: 3, description: "Audio kept before and after a detection's window in its clip"}
-        model: {type: string, enum: [auto, birdnet-plus-3.0-12k, birdnet-plus-3.0-12k-fp16, birdnet-plus-3.0-10k-bnl, birdnet-2.4], default: birdnet-2.4, description: "Which model analyses, or auto: the best model the station's memory holds; a change recreates the worker with the limit that model needs"}
+        model: {type: string, enum: [auto, birdnet-plus-3.0-12k, birdnet-plus-3.0-12k-fp16, birdnet-plus-3.0-10k-bnl], default: auto, description: "Which BirdNET+ V3.0 build analyses, or auto: the best build the station's memory holds"}
         thread_count: {type: integer, minimum: 1, maximum: 4, default: 1, description: "Inference threads of the model, read when a model loads; at most the reference station's four cores"}
         processing_order: {type: string, enum: [oldest_first, newest_first], default: oldest_first}
     BatsSettings:
