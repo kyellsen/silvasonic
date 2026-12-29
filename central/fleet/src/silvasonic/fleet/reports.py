@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.schemas.api import TimelineBucket, TimelineCategoryCount
 from silvasonic.core.schemas.fleet import TIMELINE_DAYS, StationReport
+from silvasonic.core.schemas.species import SPECIES_CATEGORY_ORDER, record_type_of
 from silvasonic.fleet import models
 from silvasonic.fleet.judgement import report_state
 from silvasonic.fleet.lifecycle import DUPLICATE_FLIP_WINDOW, Lifecycle
@@ -121,7 +122,11 @@ def _valid_category_name(name: str) -> str | None:
 def _sanitize_day_categories(
     items: list[TimelineCategoryCount],
 ) -> tuple[list[TimelineCategoryCount], list[str]]:
-    """Keep bounded, distinct, non-negative category entries for one day; drop offenders."""
+    """Keep bounded, distinct, non-negative category entries for one day; drop offenders.
+
+    The record type of a category this server knows is its own, not the
+    reported one, so no report files human voices among the animals.
+    """
     kept: list[TimelineCategoryCount] = []
     seen: set[str] = set()
     reasons: list[str] = []
@@ -144,6 +149,8 @@ def _sanitize_day_categories(
             reasons.append("too_many_categories")
             continue
         seen.add(entry.category)
+        if entry.category in SPECIES_CATEGORY_ORDER:
+            entry = entry.model_copy(update={"record_type": record_type_of(entry.category)})
         kept.append(entry)
     return kept, reasons
 
