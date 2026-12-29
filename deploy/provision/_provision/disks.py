@@ -177,10 +177,12 @@ class DiskInfo:
     is_regular_file: bool = False
     logical_sector_size: int = table.SECTOR_SIZE
     diskseq: int | None = None
+    usb_port: str | None = None
+    usb_speed: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "path": self.path,
             "real_path": self.real_path,
@@ -202,6 +204,11 @@ class DiskInfo:
             "logical_sector_size": self.logical_sector_size,
             "diskseq": self.diskseq,
         }
+        if self.usb_port is not None:
+            out["usb_port"] = self.usb_port
+        if self.usb_speed is not None:
+            out["usb_speed"] = self.usb_speed
+        return out
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> DiskInfo:
@@ -210,6 +217,8 @@ class DiskInfo:
         diskseq: int | None = None
         if raw_diskseq is not None and not isinstance(raw_diskseq, bool):
             diskseq = int(raw_diskseq)
+        raw_usb_port = doc.get("usb_port")
+        raw_usb_speed = doc.get("usb_speed")
         return cls(
             name=str(doc["name"]),
             path=str(doc["path"]),
@@ -231,6 +240,8 @@ class DiskInfo:
             is_regular_file=bool(doc.get("is_regular_file", False)),
             logical_sector_size=int(doc.get("logical_sector_size", table.SECTOR_SIZE)),
             diskseq=diskseq,
+            usb_port=str(raw_usb_port) if isinstance(raw_usb_port, str) else None,
+            usb_speed=str(raw_usb_speed) if isinstance(raw_usb_speed, str) else None,
         )
 
     def _walk_children(self) -> list[DiskChild]:
@@ -424,6 +435,19 @@ def _clean_mountpoints(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+_USB_IFACE_PORT_RE: re.Pattern[str] = re.compile(r"^(\d+-\d+(?:\.\d+)*):")
+_USB_PORT_SEGMENT_RE: re.Pattern[str] = re.compile(r"^\d+-\d+(?:\.\d+)*$")
+
+_USB_SPEED_LABELS: Mapping[str, str] = {
+    "1.5": "1.5 Mb/s (USB 1.0)",
+    "12": "12 Mb/s (USB 1.1)",
+    "480": "480 Mb/s (USB 2.0)",
+    "5000": "5000 Mb/s (USB 3.0)",
+    "10000": "10000 Mb/s (USB 3.1)",
+    "20000": "20000 Mb/s (USB 3.2)",
+}
+
+
 def read_sysfs_diskseq(disk_name: str, *, sys_block_root: Path = Path("/sys/block")) -> int | None:
     """Read the kernel's ``/sys/block/<disk>/diskseq`` sequence number if offered (R1)."""
     base = Path(disk_name).name
@@ -440,6 +464,115 @@ def read_sysfs_diskseq(disk_name: str, *, sys_block_root: Path = Path("/sys/bloc
         return int(raw)
     except ValueError:
         return None
+
+
+def read_disk_usb_port(
+    disk_name: str,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+) -> str | None:
+    """Resolve the sysfs USB port path (e.g. ``1-2.3``) backing block device *disk_name* (R2)."""
+    base = Path(disk_name).name
+    if not base:
+        return None
+    dev_link = sys_block_root / base / "device"
+    candidate = dev_link if (dev_link.exists() or dev_link.is_symlink()) else sys_block_root / base
+    if not candidate.exists() and not candidate.is_symlink():
+        return None
+    try:
+        resolved = Path(os.path.realpath(str(candidate)))
+    except OSError:
+        return None
+
+    # Prefer the deepest USB interface segment (<port>:<cfg>.<iface>) so a port behind a hub
+    # (1-2.3) never matches its parent hub port (1-2).
+    parts = resolved.parts
+    for seg in reversed(parts):
+        m = _USB_IFACE_PORT_RE.match(seg)
+        if m is not None:
+            return m.group(1)
+    for seg in reversed(parts):
+        if _USB_PORT_SEGMENT_RE.match(seg):
+            return seg
+    return None
+
+
+def _format_usb_speed_mbps(raw_speed: str) -> str | None:
+    cleaned = raw_speed.strip()
+    if not cleaned:
+        return None
+    if cleaned in _USB_SPEED_LABELS:
+        return _USB_SPEED_LABELS[cleaned]
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return None
+    if val <= 0:
+        return None
+    return f"{cleaned} Mb/s"
+
+
+def read_disk_usb_speed(
+    disk_name: str,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+    sys_usb_root: Path = Path("/sys/bus/usb/devices"),
+) -> str | None:
+    """Read the negotiated USB link speed for *disk_name* from sysfs if available (R7)."""
+    port = read_disk_usb_port(disk_name, sys_block_root=sys_block_root)
+    if port is not None:
+        speed_file = sys_usb_root / port / "speed"
+        try:
+            raw = speed_file.read_text(encoding="ascii").strip()
+            formatted = _format_usb_speed_mbps(raw)
+            if formatted is not None:
+                return formatted
+        except OSError:
+            pass
+    # Fallback: walk up from resolved /sys/block/<disk>/device to find a USB device speed file.
+    base = Path(disk_name).name
+    if not base:
+        return None
+    dev_link = sys_block_root / base / "device"
+    if not dev_link.exists() and not dev_link.is_symlink():
+        return None
+    try:
+        cur = Path(os.path.realpath(str(dev_link)))
+    except OSError:
+        return None
+    for ancestor in (cur, *cur.parents):
+        if port is not None and ancestor.name == port:
+            try:
+                raw = (ancestor / "speed").read_text(encoding="ascii").strip()
+                formatted = _format_usb_speed_mbps(raw)
+                if formatted is not None:
+                    return formatted
+            except OSError:
+                break
+    return None
+
+
+def resolve_disk_usb_port(
+    disk: DiskInfo,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+) -> str | None:
+    """Return ``disk.usb_port`` if populated, else look it up in *sys_block_root* (R2)."""
+    if disk.usb_port is not None:
+        return disk.usb_port
+    return read_disk_usb_port(disk.name, sys_block_root=sys_block_root)
+
+
+def resolve_disk_usb_speed(
+    disk: DiskInfo,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+    sys_usb_root: Path = Path("/sys/bus/usb/devices"),
+) -> str | None:
+    """Return ``disk.usb_speed`` if populated, else read it from sysfs (R7)."""
+    if disk.usb_speed is not None:
+        return disk.usb_speed
+    return read_disk_usb_speed(disk.name, sys_block_root=sys_block_root, sys_usb_root=sys_usb_root)
 
 
 def _parse_child_node(entry: Mapping[str, Any], swaps: Collection[str]) -> DiskChild:
@@ -475,6 +608,8 @@ def parse_lsblk_disks(
     swaps: Collection[str] = (),
     stat_fn: Callable[[str], os.stat_result | None] | None = None,
     diskseq_fn: Callable[[str], int | None] | None = None,
+    usb_port_fn: Callable[[str], str | None] | None = None,
+    usb_speed_fn: Callable[[str], str | None] | None = None,
 ) -> list[DiskInfo]:
     """Parse ``lsblk --json --bytes --paths`` output into :class:`DiskInfo` objects."""
     try:
@@ -533,6 +668,8 @@ def parse_lsblk_disks(
             logical_sector_size = table.SECTOR_SIZE
 
         diskseq = diskseq_fn(name) if diskseq_fn is not None and disk_type == "disk" else None
+        usb_port = usb_port_fn(name) if usb_port_fn is not None and disk_type == "disk" else None
+        usb_speed = usb_speed_fn(name) if usb_speed_fn is not None and disk_type == "disk" else None
 
         disks.append(
             DiskInfo(
@@ -556,6 +693,8 @@ def parse_lsblk_disks(
                 is_regular_file=is_reg,
                 logical_sector_size=logical_sector_size,
                 diskseq=diskseq,
+                usb_port=usb_port,
+                usb_speed=usb_speed,
             )
         )
     return disks
@@ -594,6 +733,8 @@ def read_disk_facts(*, redactor: SecretRedactor | None = None) -> list[DiskInfo]
         swaps=swaps,
         stat_fn=_safe_stat,
         diskseq_fn=read_sysfs_diskseq,
+        usb_port_fn=read_disk_usb_port,
+        usb_speed_fn=read_disk_usb_speed,
     )
 
 
@@ -646,6 +787,8 @@ def resolve_device_disk(
                     else disk.is_regular_file,
                     logical_sector_size=disk.logical_sector_size,
                     diskseq=disk.diskseq,
+                    usb_port=disk.usb_port,
+                    usb_speed=disk.usb_speed,
                 )
             return disk
 
@@ -728,6 +871,7 @@ def wait_for_new_disk(
     before: Sequence[DiskInfo],
     *,
     facts_reader: DiskFactsReader = read_disk_facts,
+    disk_filter: Callable[[DiskInfo], bool] | None = None,
     timeout_s: float = APPEAR_TIMEOUT_S,
     settle_s: float = SETTLE_S,
     poll_interval_s: float = 0.5,
@@ -742,6 +886,8 @@ def wait_for_new_disk(
 
     while monotonic() < deadline:
         current = find_new_disks(before, facts_reader())
+        if disk_filter is not None:
+            current = [d for d in current if disk_filter(d)]
         current_names = [d.name for d in current]
         if current_names != seen_names:
             seen_names = current_names
@@ -1567,7 +1713,7 @@ def format_size_figures_table(figures: SizeFigures) -> str:
     return "\n".join(lines)
 
 
-# ── rpiboot for NVMe (R9, ADR-0057 §2.4 & §2.11) ────────────────────────────
+# ── rpiboot for USB-C medium writing (R1, R2, ADR-0057 §2.4 & §2.11) ─────────
 
 
 def find_rpiboot_gadget(rpiboot_path: Path, *, gadget_dir: Path | None = None) -> Path:
@@ -1588,6 +1734,7 @@ def boot_rpiboot_usb_disk_mode(
     rpiboot_bin: str,
     gadget_dir: Path,
     *,
+    serial: str | None = None,
     timeout_s: int = RPIBOOT_TIMEOUT_S,
     redactor: SecretRedactor | None = None,
     runner: SubprocessRunner = run_clean_subprocess,
@@ -1598,7 +1745,10 @@ def boot_rpiboot_usb_disk_mode(
     if timeout_s <= 0:
         raise RpibootError(f"rpiboot timeout must be positive, got {timeout_s}")
 
-    cmd = ["sudo", "timeout", str(timeout_s), rpiboot_bin, "-d", str(gadget_dir)]
+    cmd = ["sudo", "timeout", str(timeout_s), rpiboot_bin]
+    if serial is not None:
+        cmd.extend(["-i", serial])
+    cmd.extend(["-d", str(gadget_dir)])
     try:
         proc = runner(cmd, redactor=redactor, timeout=None)
     except FileNotFoundError as exc:

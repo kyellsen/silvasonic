@@ -76,6 +76,9 @@ _ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
         "bundle_sha256",
         "medium",
         "previous_medium",
+        "way",
+        "board_serial_suffix",
+        "bootloader",
         "token_id",
         "token_prefix",
         "token_status",
@@ -87,6 +90,11 @@ _ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
         "attempt_id",
     }
 )
+
+ProvisionWay = Literal["usb", "reader"]
+_BOOTLOADER_DATE_RE: re.Pattern[str] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_BOOTLOADER_SHA_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+_BOARD_SUFFIX_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9]{1,12}$")
 
 
 class LedgerError(RuntimeError):
@@ -151,6 +159,63 @@ class MediumRecord:
 
 
 @dataclass(frozen=True)
+class BootloaderRecord:
+    """Non-secret bootloader update outcome recorded in the ledger (usb1, D3, R5)."""
+
+    status: Literal["written", "skipped"]
+    date: str | None = None
+    sha256: str | None = None
+    reason: Literal["already_current", "never"] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        out: dict[str, Any] = {"status": self.status}
+        if self.date is not None:
+            out["date"] = self.date
+        if self.sha256 is not None:
+            out["sha256"] = self.sha256
+        if self.reason is not None:
+            out["reason"] = self.reason
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BootloaderRecord:
+        """Validate and parse a :class:`BootloaderRecord`."""
+        extra = set(data) - {"status", "date", "sha256", "reason"}
+        if extra:
+            raise ValueError(f"unexpected bootloader keys: {sorted(extra)}")
+        raw_status = data.get("status")
+        if raw_status == "written":
+            status: Literal["written", "skipped"] = "written"
+        elif raw_status == "skipped":
+            status = "skipped"
+        else:
+            raise ValueError(f"invalid bootloader.status: {raw_status!r}")
+        raw_date = data.get("date")
+        date_val: str | None = None
+        if raw_date is not None:
+            if not isinstance(raw_date, str) or not _BOOTLOADER_DATE_RE.fullmatch(raw_date):
+                raise ValueError(f"invalid bootloader.date: {raw_date!r}")
+            date_val = raw_date
+        raw_sha = data.get("sha256")
+        sha_val: str | None = None
+        if raw_sha is not None:
+            if not isinstance(raw_sha, str) or not _BOOTLOADER_SHA_RE.fullmatch(raw_sha.lower()):
+                raise ValueError(f"invalid bootloader.sha256: {raw_sha!r}")
+            sha_val = raw_sha.lower()
+        raw_reason = data.get("reason")
+        reason_val: Literal["already_current", "never"] | None = None
+        if raw_reason is not None:
+            if raw_reason == "already_current":
+                reason_val = "already_current"
+            elif raw_reason == "never":
+                reason_val = "never"
+            else:
+                raise ValueError(f"invalid bootloader.reason: {raw_reason!r}")
+        return cls(status=status, date=date_val, sha256=sha_val, reason=reason_val)
+
+
+@dataclass(frozen=True)
 class LedgerEvent:
     """One append-only event line in ``<batch>.ledger.jsonl``."""
 
@@ -163,6 +228,9 @@ class LedgerEvent:
     bundle_sha256: str | None = None
     medium: MediumRecord | None = None
     previous_medium: MediumRecord | None = None
+    way: ProvisionWay | None = None
+    board_serial_suffix: str | None = None
+    bootloader: BootloaderRecord | None = None
     token_id: str | None = None
     token_prefix: str | None = None
     token_status: str | None = None
@@ -198,6 +266,12 @@ class LedgerEvent:
         }
         if self.previous_medium is not None:
             out["previous_medium"] = self.previous_medium.to_dict()
+        if self.way is not None:
+            out["way"] = self.way
+        if self.board_serial_suffix is not None:
+            out["board_serial_suffix"] = self.board_serial_suffix
+        if self.bootloader is not None:
+            out["bootloader"] = self.bootloader.to_dict()
         if self.attempt_id is not None:
             out["attempt_id"] = self.attempt_id
         if self.token_may_exist_on_server:
@@ -254,6 +328,32 @@ class LedgerEvent:
                 raise ValueError("previous_medium must be an object or null")
             previous_medium = MediumRecord.from_dict(raw_prev_medium)
 
+        raw_way = data.get("way")
+        way: ProvisionWay | None = None
+        if raw_way is not None:
+            if raw_way == "usb":
+                way = "usb"
+            elif raw_way == "reader":
+                way = "reader"
+            else:
+                raise ValueError(f"invalid ledger way: {raw_way!r}")
+
+        raw_board_suffix = data.get("board_serial_suffix")
+        board_serial_suffix: str | None = None
+        if raw_board_suffix is not None:
+            if not isinstance(raw_board_suffix, str) or not _BOARD_SUFFIX_RE.fullmatch(
+                raw_board_suffix
+            ):
+                raise ValueError(f"invalid ledger board_serial_suffix: {raw_board_suffix!r}")
+            board_serial_suffix = raw_board_suffix
+
+        raw_bootloader = data.get("bootloader")
+        bootloader: BootloaderRecord | None = None
+        if raw_bootloader is not None:
+            if not isinstance(raw_bootloader, Mapping):
+                raise ValueError("bootloader must be an object or null")
+            bootloader = BootloaderRecord.from_dict(raw_bootloader)
+
         raw_unrevoked = data.get("unrevoked_token_ids")
         unrevoked_token_ids: tuple[str, ...] = ()
         if raw_unrevoked is not None:
@@ -306,6 +406,9 @@ class LedgerEvent:
             ),
             medium=medium,
             previous_medium=previous_medium,
+            way=way,
+            board_serial_suffix=board_serial_suffix,
+            bootloader=bootloader,
             token_id=data.get("token_id") if isinstance(data.get("token_id"), str) else None,
             token_prefix=(
                 data.get("token_prefix") if isinstance(data.get("token_prefix"), str) else None
@@ -1233,6 +1336,9 @@ def record_write_started(
     bundle_release: str | None,
     bundle_sha256: str | None,
     medium: MediumRecord | None = None,
+    way: ProvisionWay | None = None,
+    board_serial_suffix: str | None = None,
+    bootloader: BootloaderRecord | None = None,
     token_id: str | None = None,
     token_prefix: str | None = None,
     token_status: str | None = None,
@@ -1252,6 +1358,9 @@ def record_write_started(
         bundle_release=bundle_release,
         bundle_sha256=bundle_sha256,
         medium=medium,
+        way=way,
+        board_serial_suffix=board_serial_suffix,
+        bootloader=bootloader,
         token_id=token_id,
         token_prefix=token_prefix,
         token_status=token_status,
@@ -1278,6 +1387,9 @@ def record_write_completed(
     bundle_release: str,
     bundle_sha256: str,
     medium: MediumRecord,
+    way: ProvisionWay | None = None,
+    board_serial_suffix: str | None = None,
+    bootloader: BootloaderRecord | None = None,
     token_id: str | None = None,
     token_prefix: str | None = None,
     token_status: str | None = None,
@@ -1296,6 +1408,9 @@ def record_write_completed(
         bundle_release=bundle_release,
         bundle_sha256=bundle_sha256,
         medium=medium,
+        way=way,
+        board_serial_suffix=board_serial_suffix,
+        bootloader=bootloader,
         token_id=token_id,
         token_prefix=token_prefix,
         token_status=token_status,
@@ -1449,6 +1564,8 @@ def record_enrolled(
     bundle_release: str | None,
     bundle_sha256: str | None,
     medium: MediumRecord,
+    way: ProvisionWay | None = None,
+    board_serial_suffix: str | None = None,
     token_id: str,
     token_prefix: str,
     ssh_host_key_fingerprints: Mapping[str, str] | None = None,
@@ -1466,6 +1583,8 @@ def record_enrolled(
         bundle_release=bundle_release,
         bundle_sha256=bundle_sha256,
         medium=medium,
+        way=way,
+        board_serial_suffix=board_serial_suffix,
         token_id=token_id,
         token_prefix=token_prefix,
         token_status="minted",
@@ -1641,6 +1760,9 @@ def record_replaced(
     bundle_sha256: str,
     medium: MediumRecord,
     previous_medium: MediumRecord | None,
+    way: ProvisionWay | None = None,
+    board_serial_suffix: str | None = None,
+    bootloader: BootloaderRecord | None = None,
     token_id: str | None = None,
     token_prefix: str | None = None,
     token_status: str | None = None,
@@ -1661,6 +1783,9 @@ def record_replaced(
         bundle_sha256=bundle_sha256,
         medium=medium,
         previous_medium=previous_medium,
+        way=way,
+        board_serial_suffix=board_serial_suffix,
+        bootloader=bootloader,
         token_id=token_id,
         token_prefix=token_prefix,
         token_status=token_status,

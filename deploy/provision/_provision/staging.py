@@ -74,7 +74,7 @@ _CLEANUP_SIGNALS: tuple[signal.Signals, ...] = (
     signal.SIGALRM,
 )
 
-_STAGING_DIR_PID_RE: re.Pattern[str] = re.compile(r"^silvasonic-provision-(\d+)-")
+_STAGING_DIR_PID_RE: re.Pattern[str] = re.compile(r"^silvasonic-(?:provision|bootloader)-(\d+)-")
 _OCTAL_ESCAPE_RE: re.Pattern[str] = re.compile(r"\\([0-7]{3})")
 _SSH_FP_RE: re.Pattern[str] = re.compile(r"\b(SHA256:[A-Za-z0-9+/=]+)\b")
 
@@ -1103,6 +1103,31 @@ def stage_station(
             manifest=DataManifest(entries=ordered_entries),
             ssh_host_public_keys=public_keys,
         )
+    finally:
+        _unregister_and_remove_dir(staging_root)
+
+
+@contextlib.contextmanager
+def private_staging_dir(
+    *,
+    prefix: str = "silvasonic-provision-",
+    staging_base: Path = DEFAULT_STAGING_BASE,
+) -> Generator[Path]:
+    """Create a ``0700`` in-memory staging directory cleaned up on exit or signal."""
+    if not staging_base.is_dir():
+        raise StagingError(f"staging base directory does not exist: {staging_base}")
+    if not is_in_memory_path(staging_base):
+        raise StagingError(
+            f"refusing to create staging directory on non-in-memory path {staging_base} "
+            "(expected tmpfs/ramfs such as /dev/shm)"
+        )
+
+    sweep_stale_staging_dirs(staging_base)
+    staging_root = Path(tempfile.mkdtemp(prefix=f"{prefix}{os.getpid()}-", dir=str(staging_base)))
+    _register_active_dir(staging_root)
+    try:
+        os.chmod(staging_root, 0o700)
+        yield staging_root
     finally:
         _unregister_and_remove_dir(staging_root)
 

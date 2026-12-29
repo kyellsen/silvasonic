@@ -443,15 +443,22 @@ class WriteResult:
     total_bytes: int
     total_seconds: float
     steps: tuple[StepTiming, ...]
+    images_seconds: float | None = None
+    readback_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict."""
-        return {
+        out: dict[str, Any] = {
             "gpt_guid": self.gpt_guid,
             "total_bytes": self.total_bytes,
             "total_seconds": round(self.total_seconds, 4),
             "steps": [s.to_dict() for s in self.steps],
         }
+        if self.images_seconds is not None:
+            out["images_seconds"] = round(self.images_seconds, 4)
+        if self.readback_seconds is not None:
+            out["readback_seconds"] = round(self.readback_seconds, 4)
+        return out
 
 
 def _save_json_plan_file(payload_dict: Mapping[str, Any], path: Path) -> None:
@@ -1486,6 +1493,8 @@ def execute_write_plan(
     steps_log: list[StepTiming] = []
     total_start = time.monotonic()
     total_bytes = 0
+    images_seconds = 0.0
+    readback_seconds = 0.0
 
     def _record_step(name: str, nbytes: int, t0: float) -> None:
         nonlocal total_bytes
@@ -1572,6 +1581,7 @@ def execute_write_plan(
         )
         mcopy_img = filesystems.mcopy_target(real_path, offset_bytes=bootsel_off)
         with handle.yield_to_external_tool():
+            t_w = time.monotonic()
             p_vfat = _run_tool(mkfs_cmd, redactor=redactor)
             if p_vfat.returncode != 0:
                 err = p_vfat.stderr.decode("utf-8", errors="replace").strip()
@@ -1583,6 +1593,8 @@ def execute_write_plan(
             if p_mcopy.returncode != 0:
                 err = p_mcopy.stderr.decode("utf-8", errors="replace").strip()
                 raise WriterChildError(f"mcopy autoboot.txt failed: {err}")
+            images_seconds += time.monotonic() - t_w
+        t_rb = time.monotonic()
         _drop_page_cache(handle.fd, bootsel_off, bootsel_size)
         with handle.yield_to_external_tool():
             p_mtype = _run_tool(
@@ -1591,6 +1603,7 @@ def execute_write_plan(
             )
             if p_mtype.returncode != 0 or p_mtype.stdout != expected_autoboot:
                 raise ReadbackError("bootsel autoboot.txt read-back mismatch")
+        readback_seconds += time.monotonic() - t_rb
         _emit_step("after_bootsel")
         _record_step("bootsel", len(expected_autoboot), t0)
 
@@ -1611,6 +1624,7 @@ def execute_write_plan(
                     f"({part.size_bytes(layout.sector_size)} B)"
                 )
             off = part.offset_bytes(layout.sector_size)
+            t_w = time.monotonic()
             written_bytes = write_image_to_fd(
                 img_path,
                 handle.fd,
@@ -1618,7 +1632,10 @@ def execute_write_plan(
                 img_size,
                 allow_sparse_skip=allow_sparse,
             )
+            images_seconds += time.monotonic() - t_w
+            t_rb = time.monotonic()
             actual_sha = hash_fd_range(handle.fd, off, img_size)
+            readback_seconds += time.monotonic() - t_rb
             if actual_sha != expected_sha:
                 raise ReadbackError(
                     f"{label} image read-back SHA-256 mismatch: "
@@ -1640,6 +1657,7 @@ def execute_write_plan(
             r_target = filesystems.ext4_offset_target(real_path, offset_bytes=r_off)
 
             safe_src = _assert_safe_debugfs_path(str(mid_src))
+            t_w = time.monotonic()
             with handle.yield_to_external_tool():
                 _run_debugfs_script(
                     r_target,
@@ -1654,7 +1672,9 @@ def execute_write_plan(
                     work_dir=work_dir,
                     redactor=redactor,
                 )
+            images_seconds += time.monotonic() - t_w
 
+            t_rb = time.monotonic()
             _drop_page_cache(handle.fd, r_off, r_part.size_bytes(layout.sector_size))
             with handle.yield_to_external_tool():
                 actual_mid = _debugfs_cat_bytes(r_target, "/etc/machine-id", redactor=redactor)
@@ -1672,6 +1692,7 @@ def execute_write_plan(
                 )
 
             post_mid_root_hashes[root_label] = hash_fd_range(handle.fd, r_off, plan.root_size_bytes)
+            readback_seconds += time.monotonic() - t_rb
             _emit_step(f"after_machine_id_{root_label}")
             _record_step(f"machine-id-{root_label}", len(expected_mid_bytes), t0)
 
@@ -1689,6 +1710,7 @@ def execute_write_plan(
             offset_bytes=data_off,
             size_bytes=data_size,
         )
+        t_w = time.monotonic()
         with handle.yield_to_external_tool():
             p_mkfs = _run_tool(mke2fs_cmd, redactor=redactor)
             if p_mkfs.returncode != 0:
@@ -1715,7 +1737,9 @@ def execute_write_plan(
                     work_dir=work_dir,
                     redactor=redactor,
                 )
+        images_seconds += time.monotonic() - t_w
 
+        t_rb = time.monotonic()
         _drop_page_cache(handle.fd, data_off, data_size)
         with handle.yield_to_external_tool():
             # e2fsck -fn read-only consistency check.
@@ -1790,6 +1814,7 @@ def execute_write_plan(
                     f"slot {label} hash changed after creating data partition "
                     f"(expected {want_sha}, got {got_sha})"
                 )
+        readback_seconds += time.monotonic() - t_rb
 
         _emit_step("after_data")
         _record_step("data", rb_bytes_total + rehash_bytes, t0)
@@ -1802,7 +1827,10 @@ def execute_write_plan(
         def _gpt_hook(point: str) -> None:
             _emit_step(f"gpt_{point}")
 
+        t_w = time.monotonic()
         _write_gpt_on_fd(handle.fd, layout, identifiers, hook=_gpt_hook)
+        images_seconds += time.monotonic() - t_w
+        t_rb = time.monotonic()
         ent_sectors = table.entry_array_sectors(layout.sector_size)
         primary_table_size = (2 + ent_sectors) * layout.sector_size
         backup_entries_lba = (layout.total_sectors - 1) - ent_sectors
@@ -1836,6 +1864,7 @@ def execute_write_plan(
                     f"GPT read-back partition {want_p.label!r} mismatch: got {got_p!r}"
                 )
 
+        readback_seconds += time.monotonic() - t_rb
         _emit_step("after_gpt")
         _record_step("gpt", 68 * table.SECTOR_SIZE, t0)
     except disks.DiskRefusalError as exc:
@@ -1858,6 +1887,8 @@ def execute_write_plan(
         total_bytes=total_bytes,
         total_seconds=total_elapsed,
         steps=tuple(steps_log),
+        images_seconds=images_seconds,
+        readback_seconds=readback_seconds,
     )
 
 
