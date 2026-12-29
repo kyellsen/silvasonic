@@ -504,6 +504,7 @@ class TestReview2L1ToL4AndL6L8L9:
             "CPUQuota=400%",
             "IOWeight=1",
             "OOMScoreAdjust=500",
+            "TimeoutStartSec=270",
         ):
             assert prop in cmd, f"missing property {prop!r} in {cmd}"
         sep_idx = cmd.index("--")
