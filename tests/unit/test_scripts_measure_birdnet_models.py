@@ -35,6 +35,19 @@ class TestTheSameRuleAsTheController:
     def test_models_best_first(self) -> None:
         assert list(MODELS) == [m.key for m in BY_QUALITY]
 
+    def test_memory_class_constants_match_controller(self) -> None:
+        assert (
+            measure_birdnet_models.MEMORY_CLASS_THRESHOLD_MIB
+            == birdnet_model.NATIVE_MEMORY_CLASS_THRESHOLD_MIB
+        )
+        assert (
+            measure_birdnet_models.FOUR_GB_LIMIT_MIB == birdnet_model.NATIVE_BIRDNET_SMALL_LIMIT_MIB
+        )
+        assert (
+            measure_birdnet_models.EIGHT_GB_LIMIT_MIB
+            == birdnet_model.NATIVE_BIRDNET_LARGE_LIMIT_MIB
+        )
+
     @pytest.mark.parametrize("board", sorted(BOARDS))
     @pytest.mark.parametrize("bats", [False, True])
     def test_with_todays_limits_it_chooses_what_the_controller_chooses(

@@ -69,13 +69,11 @@ PROBE_MEMORY = "1536m"
 #: How often the probe's cgroup and the Recorder's segments are read.
 SAMPLE_S = 1.0
 RECORDER_CHECK_S = 10.0
-#: ``auto``'s budget, as ``controller/birdnet_model.py`` computes it (a unit
-#: test holds the numbers equal): host less reserve, Tier 1, two Recorders.
-HOST_RESERVE_MIB = 1470
-TIER1_LIMITS_MIB = 928
-RECORDERS = 2
-RECORDER_LIMIT_MIB = 256
-BATS_LIMIT_MIB = 512
+#: Native systemd unit limits per host RAM class, as ``controller/birdnet_model.py``
+#: and ``silvasonic-memory-class.service`` enforce (a unit test holds them equal).
+MEMORY_CLASS_THRESHOLD_MIB = 4096
+FOUR_GB_LIMIT_MIB = 768
+EIGHT_GB_LIMIT_MIB = 1152
 BOARDS = {"Pi 5, 4 GB": 4030, "Pi 5, 8 GB": 8062}
 
 
@@ -331,12 +329,15 @@ def limit_for(private_peak_mib: float) -> int:
     return math.ceil(1.5 * private_peak_mib / 64) * 64
 
 
-def auto_choice(limits: Mapping[str, int], board_mib: int, *, bats: bool) -> str | None:
-    """What ``auto`` would choose with these limits: the best V3.0 build that fits, or ``None``."""
-    budget = (
-        board_mib - HOST_RESERVE_MIB - TIER1_LIMITS_MIB - RECORDERS * RECORDER_LIMIT_MIB
-        - (BATS_LIMIT_MIB if bats else 0)
-    )  # fmt: skip
+def auto_choice(limits: Mapping[str, int], board_mib: int, *, bats: bool = False) -> str | None:
+    """What ``auto`` would choose with these limits under the board's native unit limit.
+
+    On native systemd stations, ``silvasonic-birdnet.service`` carries a fixed
+    ``MemoryMax`` per host RAM class (``768 MiB`` up to ``4096 MiB``, ``1152 MiB``
+    above), independent of whether the bat worker is enabled.
+    """
+    _ = bats
+    budget = EIGHT_GB_LIMIT_MIB if board_mib > MEMORY_CLASS_THRESHOLD_MIB else FOUR_GB_LIMIT_MIB
     for model in MODELS:
         if model in limits and limits[model] <= budget:
             return model
