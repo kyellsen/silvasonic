@@ -2312,6 +2312,120 @@ class TestUpdateTrustAndEndToEnd:
         with pytest.raises(update_channel.UpdateChannelError, match="CMS signature"):
             update_channel.show_tree(tree=tree, keyring_path=pki["keyring"], now_utc=later)
 
+    def test_pause_succeeds_without_local_bundle_and_state_commands_accept_min_sequence(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Review 2 F4: pause needs no local bundle; state commands accept --min-sequence."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--percent",
+                    "25",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+
+        # Refresh with --min-sequence 7 advances sequence to 7.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "refresh",
+                    "--channel",
+                    "stable",
+                    "--min-sequence",
+                    "7",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        env7 = json.loads((tree / "v1" / "rpi5-arm64" / "stable.json").read_text("utf-8"))
+        doc7 = json.loads(base64.b64decode(env7["payload"]).decode("utf-8"))
+        assert doc7["sequence"] == 7
+
+        # Remove the local bundle file (workstation has channel files only).
+        bundle_file = tree / "v1" / "rpi5-arm64" / doc7["bundle"]["path"]
+        bundle_file.unlink()
+
+        # Emergency pause still succeeds (and honours --min-sequence 20).
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "pause",
+                    "--channel",
+                    "stable",
+                    "--min-sequence",
+                    "20",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert "not present locally" in capsys.readouterr().err.lower()
+        env20 = json.loads((tree / "v1" / "rpi5-arm64" / "stable.json").read_text("utf-8"))
+        doc20 = json.loads(base64.b64decode(env20["payload"]).decode("utf-8"))
+        assert doc20["sequence"] == 20
+        assert doc20["rollout"]["paused"] is True
+
+        # Non-pause commands (resume/refresh) still refuse when local bundle is missing.
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "resume",
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+        assert "missing" in capsys.readouterr().err.lower()
+
     def test_real_sigkill_leaves_verifiable_tree_and_prune_cleans_orphaned_tmp_files(
         self, tmp_path: Path
     ) -> None:
