@@ -4127,6 +4127,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#phase-1c-hardware-check-and-remote-updates-to-be-before-a-second-station" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 1c: Hardware Check and Remote Updates (TO-BE, before a second station)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 1c: Hardware Check and Remote Updates (TO-BE, before a second station)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#phase-2-versioned-images-update-endpoint-to-be" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4139,7 +4167,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_2" class="md-nav__link">
+  <a href="#tasks_3" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -4167,7 +4195,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_3" class="md-nav__link">
+  <a href="#tasks_4" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -4195,7 +4223,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_4" class="md-nav__link">
+  <a href="#tasks_5" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -5178,6 +5206,34 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#phase-1c-hardware-check-and-remote-updates-to-be-before-a-second-station" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Phase 1c: Hardware Check and Remote Updates (TO-BE, before a second station)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="Phase 1c: Hardware Check and Remote Updates (TO-BE, before a second station)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#tasks_2" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tasks
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#phase-2-versioned-images-update-endpoint-to-be" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5190,7 +5246,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_2" class="md-nav__link">
+  <a href="#tasks_3" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -5218,7 +5274,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_3" class="md-nav__link">
+  <a href="#tasks_4" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -5246,7 +5302,7 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#tasks_4" class="md-nav__link">
+  <a href="#tasks_5" class="md-nav__link">
     <span class="md-ellipsis">
       
         Tasks
@@ -5317,7 +5373,7 @@
 <h1 id="milestone-v0140-rollout-updates">Milestone v0.14.0 — Rollout &amp; Updates<a class="headerlink" href="#milestone-v0140-rollout-updates" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.14.0 — A station is installed from one image and updates itself in place, with a way back</p>
-<p><strong>Status:</strong> 🔨 In Progress — the first station's A/B slots before 2027-01-01 (<a href="../../../adr/0044-rollout-and-updates/">ADR-0044 §5</a>, proposed 2026-12-22; reached on 2026-12-24, the first update through a slot bundle is v0.9.7); the update server, the channels, the automatic mode and the update screens stay deferred until after the MVP</p>
+<p><strong>Status:</strong> 🔨 In Progress — the first station's A/B slots before 2027-01-01 (<a href="../../../adr/0044-rollout-and-updates/">ADR-0044 §5</a>, proposed 2026-12-22; reached on 2026-12-24, the first update through a slot bundle is v0.9.7); since 2026-12-29 the hardware check, the channels, the offline root CA and the pull client come before a second station is rolled out (owner; Phase 1c); the update screens stay deferred until after the MVP</p>
 <p><strong>References:</strong> <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a>, <a href="../../../adr/0033-unified-naming-and-global-identifiers/">ADR-0033</a>, <a href="../../../adr/0037-sqlite-station-database/">ADR-0037</a>, <a href="../../../adr/0038-connection-classes-and-upload-path/">ADR-0038</a>, <a href="../../../adr/0039-schema-migrations/">ADR-0039</a>, <a href="../../../adr/0048-network-setup-wifi/">ADR-0048</a>, <a href="../../../adr/0049-reference-hardware-media-and-platforms/">ADR-0049</a>, <a href="../../../deployment/">Deployment</a>, <a href="../../release_checklist/">Release Checklist</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <code>n/a</code></p>
 </blockquote>
@@ -5383,12 +5439,30 @@
 </ul>
 <p><strong>Not in this step</strong> (ADR-0044 §5.1): a rollback by the operator to a slot with a lower schema head (AB6), flashing a fresh medium, the update server and pulling, channels and the staged rollout, the offline root CA (a bundle is signed all the same), the modes <code>auto</code> and <code>notify</code>, the update screens, RAUC, the image build in CI on a tag.</p>
 <hr />
+<h2 id="phase-1c-hardware-check-and-remote-updates-to-be-before-a-second-station">Phase 1c: Hardware Check and Remote Updates (TO-BE, before a second station)<a class="headerlink" href="#phase-1c-hardware-check-and-remote-updates-to-be-before-a-second-station" title="Permanent link">&para;</a></h2>
+<blockquote>
+<p><strong>Changed on 2026-12-29 (owner):</strong> both come before the second station is rolled out, and the way has to hold for several hundred devices. This ends the deferral of <a href="../../../adr/0044-rollout-and-updates/">ADR-0044 §5.1</a> for the tasks of Phases 2 and 4 that name the manifests, the channels, the staged rollout, the offline root CA and the pull client, and answers question 2 of <a href="../../../adr/0057-provisioning-new-stations/">ADR-0057 §5</a>.</p>
+</blockquote>
+<p><strong>Goal:</strong> A device is prepared by writing one card or SSD once, shows at its first start that its hardware works, and takes every later update by itself.</p>
+<h3 id="tasks_2">Tasks<a class="headerlink" href="#tasks_2" title="Permanent link">&para;</a></h3>
+<ul>
+<li>[ ] The amendment to ADR-0044: the repository's own switcher and slot bundle stay in RAUC's place, and what the manifest, the staged rollout and the pull client guarantee</li>
+<li>[ ] hw1: a hardware check in the image, part of the first acceptance: what the device has, against what its batch expects of it (a fan, an SSD or power over Ethernet is missed only where it is expected). It never delays or prevents a recording</li>
+<li>[ ] up1: a contract for the signed channel manifest (platform, channel, version, size and SHA-256 of the bundle, a serial that only rises, an end date, the share of the staged rollout with test vectors), the publishing tool, and the tool that makes the offline root CA and its signing certificates</li>
+<li>[ ] The change of trust: a bundle signed with today's certificate brings the root CA onto a station, and a bundle signed by an intermediate certificate is accepted afterwards</li>
+<li>[ ] up2: the pull client on the station, with its own timer, independent of the Station API and the Controller; no version older than the installed one, no restart outside the permitted window, and no load that the Recorder could feel</li>
+<li>[ ] hw2, up3: the hardware and update state in the Station API, the fleet report and the Console</li>
+<li>[ ] The real root CA is made and kept offline (owner)</li>
+<li>[ ] <code>updates.silvasonic.de</code> exists (the owner decides where it is hosted)</li>
+<li>[ ] The second station is written, passes its hardware check and takes one update without a hand on it</li>
+</ul>
+<hr />
 <h2 id="phase-2-versioned-images-update-endpoint-to-be">Phase 2: Versioned Images &amp; Update Endpoint (TO-BE)<a class="headerlink" href="#phase-2-versioned-images-update-endpoint-to-be" title="Permanent link">&para;</a></h2>
 <blockquote>
-<p><em>2026-12-22:</em> deferred with the update server (ADR-0044 §5.1), except that every bundle is signed from the first update on; the first key is the owner's question (ADR-0044 §5.9, 2).</p>
+<p><em>2026-12-22:</em> deferred with the update server (ADR-0044 §5.1), except that every bundle is signed from the first update on; the first key is the owner's question (ADR-0044 §5.9, 2). <em>2026-12-29:</em> the manifests, the root CA and the staged rollout are built in Phase 1c, with the slot bundle in place of a <code>.raucb</code>; the build in CI on a tag still waits.</p>
 </blockquote>
 <p><strong>Goal:</strong> A station runs the exact bit-identical signed artifact CI built and soaked on <code>beta</code>.</p>
-<h3 id="tasks_2">Tasks<a class="headerlink" href="#tasks_2" title="Permanent link">&para;</a></h3>
+<h3 id="tasks_3">Tasks<a class="headerlink" href="#tasks_3" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[ ] Reproducible lockfile install verified across every station package (<code>uv sync --frozen</code>; BirdNET no longer installs past <code>uv.lock</code>)</li>
 <li>[ ] Offline Root CA (15–20 year lifetime) + rotatable intermediate signing certificate workflow for RAUC <code>.raucb</code> bundles</li>
@@ -5399,7 +5473,7 @@
 <hr />
 <h2 id="phase-3-installation-to-be">Phase 3: Installation (TO-BE)<a class="headerlink" href="#phase-3-installation-to-be" title="Permanent link">&para;</a></h2>
 <p><strong>Goal:</strong> A fresh Raspberry Pi 5 becomes a running station by writing one image to its SD card or NVMe.</p>
-<h3 id="tasks_3">Tasks<a class="headerlink" href="#tasks_3" title="Permanent link">&para;</a></h3>
+<h3 id="tasks_4">Tasks<a class="headerlink" href="#tasks_4" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[ ] Image build (<code>rpi-image-gen</code>): read-only OS slot, native systemd units, lockfile venv and static Station app (no Podman or station containers); <code>boot</code> + <code>slot-a</code> (10–12 GB) + <code>slot-b</code> (10–12 GB) + <code>data</code> partition (created/expanded on first boot, or preserving an existing <code>data</code> partition from the 2027-01-01 rollout) — <em>2026-12-22:</em> the table is the six partitions of ADR-0044 §5.2, with roots of 12 GiB; the first images are built by AB1 of Phase 1b, and <code>rpi-image-gen</code> is decided again with the build in CI (ADR-0044 §5.3)</li>
 <li>[ ] One command writes the image to SD card or over USB (<code>rpiboot</code>) for NVMe and sets bootloader boot order; <code>scripts/flash_station.py</code> is its starting point — <em>2026-12-22:</em> writing a fresh medium with the six partitions waits for the first station that is flashed fresh (ADR-0044 §5.1); the first station is converted where it stands</li>
@@ -5410,7 +5484,7 @@
 <hr />
 <h2 id="phase-4-update-rollback-user-controls-to-be">Phase 4: Update, Rollback &amp; User Controls (TO-BE)<a class="headerlink" href="#phase-4-update-rollback-user-controls-to-be" title="Permanent link">&para;</a></h2>
 <p><strong>Goal:</strong> An update either confirms locally healthy on the new slot or returns automatically to the previous slot with its pre-migration database intact and recording continuing.</p>
-<h3 id="tasks_4">Tasks<a class="headerlink" href="#tasks_4" title="Permanent link">&para;</a></h3>
+<h3 id="tasks_5">Tasks<a class="headerlink" href="#tasks_5" title="Permanent link">&para;</a></h3>
 <ul>
 <li>[ ] Decoupled pull updater (<code>silvasonic-updater.timer</code> + <code>rauc</code>), independent of Station API and Controller; verifies bundle signature and enforces software anti-rollback (<code>version &gt;= installed</code> in <code>auto</code> mode)</li>
 <li>[ ] Pre-switch safety: <code>VACUUM INTO</code> pre-migration backup on <code>data</code> (ADR-0037) + atomic <code>pending_upgrade.json</code> marker; refuse switch on critical disk pressure, failed backup or metered uplink (ADR-0038) — <em>2026-12-22:</em> the backup and its record are the migration step's journal, built (ADR-0056 P1); no <code>pending_upgrade.json</code> is built; the refusals before a switch are step 1 of ADR-0044 §5.4</li>
