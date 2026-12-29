@@ -9,10 +9,16 @@ import io
 import json
 import secrets
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
 import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SLOT_LIB = ROOT / "deploy" / "slot" / "usr" / "local" / "libexec"
+if str(SLOT_LIB) not in sys.path:
+    sys.path.insert(0, str(SLOT_LIB))
 
 
 def _make_self_signed(
