@@ -198,10 +198,23 @@ describe("statistics minimum confidence in whole tenths (R2)", () => {
     }
   });
 
-  it("computes the floor from settings rounded down to a whole tenth", () => {
+  it("computes the floor from settings rounded down to a whole tenth, respecting analyzer (D5)", () => {
     expect(statsConfidenceFloor(SETTINGS, "all")).toBe(0.5);
     expect(statsConfidenceFloor(SETTINGS, "bird")).toBe(0.6);
     expect(statsConfidenceFloor(SETTINGS, "bat")).toBe(0.5);
+    expect(statsConfidenceFloor(SETTINGS, "bat", "birdnet")).toBe(0.6);
+    expect(statsConfidenceFloor(SETTINGS, "bat", "bats")).toBe(0.5);
+    const lowBirdnet = {
+      birdnet: { min_confidence: 0.25 },
+      bats: { min_confidence: 0.5 },
+    } as unknown as Schemas["Settings"];
+    expect(statsConfidenceFloor(lowBirdnet, "bat")).toBe(0.2);
+    expect(statsConfidenceFloor(lowBirdnet, "bat", "birdnet")).toBe(0.2);
+    expect(statsConfidenceFloor(lowBirdnet, "bat", "bats")).toBe(0.5);
+    const birdnetOnly = {
+      birdnet: { min_confidence: 0.35 },
+    } as unknown as Schemas["Settings"];
+    expect(statsConfidenceFloor(birdnetOnly, "bat")).toBe(0.3);
     expect(statsConfidenceFloor(null, "all")).toBe(0);
     const high = { birdnet: { min_confidence: 0.99 } } as unknown as Schemas["Settings"];
     expect(statsConfidenceFloor(high, "bird")).toBe(0.9);

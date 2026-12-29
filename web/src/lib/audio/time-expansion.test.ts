@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { defaultBand, presetsFor } from "#lib/spectrogram/band.ts";
+import { audioOf } from "#lib/timeline/audio.ts";
 import { decodeFlacFrames, flacByteRangeForFrames, parseFlacHeader } from "./flac.ts";
 import {
   buildExpandedAudioBuffer,
@@ -614,6 +616,65 @@ describe("time expansion rate threshold and window calculation", () => {
     expect(recordingFocusSeconds(recording, [bird, bat], null)).toBe(25);
     expect(recordingFocusSeconds(recording, [bird], null)).toBe(6.5);
     expect(recordingFocusSeconds(recording, [], null)).toBeNull();
+  });
+
+  it("plays a BirdNET bat in the 48 kHz stream like any other BirdNET detection, not ultrasonic (D5, R6)", async () => {
+    // A BirdNET clip of Myotis myotis comes from the 48 kHz processed stream.
+    const birdnetBatWav = encodeWav([Int32Array.from(new Int16Array(4800))], 48_000, {
+      bitsPerSample: 16,
+    });
+    const { fetchImpl: fetchBirdnet } = rangeFetch(birdnetBatWav, "audio/wav");
+    const birdnetHeader = await probeAudioHeader("/api/v1/detections/birdnet-bat/clip", {
+      fetchImpl: fetchBirdnet,
+    });
+    expect(birdnetHeader?.sampleRate).toBe(48_000);
+    expect(isUltrasonicRate(birdnetHeader?.sampleRate)).toBe(false);
+
+    // By contrast, a clip from the bat worker at 384 kHz triggers 10x time expansion.
+    const batsWorkerWav = encodeWav([Int32Array.from(new Int16Array(3840))], 384_000, {
+      bitsPerSample: 16,
+    });
+    const { fetchImpl: fetchBats } = rangeFetch(batsWorkerWav, "audio/wav");
+    const batsHeader = await probeAudioHeader("/api/v1/detections/bats-worker/clip", {
+      fetchImpl: fetchBats,
+    });
+    expect(batsHeader?.sampleRate).toBe(384_000);
+    expect(isUltrasonicRate(batsHeader?.sampleRate)).toBe(true);
+
+    // Recording focus for time expansion follows analyzer === "bats", never a BirdNET bat.
+    const recording = {
+      duration_s: 60,
+      sample_rate_hz: 48_000,
+      raw: {
+        available: true,
+        sample_rate_hz: 48_000,
+        size_bytes: 1000,
+        audio_url: "/api/v1/recordings/r1/audio?stream=raw",
+      },
+      processed: {
+        available: true,
+        sample_rate_hz: 48_000,
+        size_bytes: 1000,
+        audio_url: "/api/v1/recordings/r1/audio?stream=processed",
+      },
+    } as Parameters<typeof audioOf>[0];
+    expect(audioOf(recording)).toBe("/api/v1/recordings/r1/audio?stream=processed");
+    expect(defaultBand(48_000)).toEqual({ minHz: 0, maxHz: 24_000 });
+    expect(presetsFor(48_000).map((preset) => preset.id)).toEqual(["full"]);
+
+    const birdnetBat = {
+      analyzer: "birdnet",
+      offset_s: 5,
+      started_at: "2026-12-05T17:38:49Z",
+      ended_at: "2026-12-05T17:38:52Z",
+    } as Parameters<typeof recordingFocusSeconds>[1][number];
+    const batsWorkerDet = {
+      analyzer: "bats",
+      offset_s: 30,
+      started_at: "2026-12-05T17:39:14Z",
+      ended_at: "2026-12-05T17:39:16Z",
+    } as Parameters<typeof recordingFocusSeconds>[1][number];
+    expect(recordingFocusSeconds(recording, [birdnetBat, batsWorkerDet], null)).toBe(31);
   });
 
   it("computes focus inside a long clip from clip_start_s and formats window seconds", () => {
