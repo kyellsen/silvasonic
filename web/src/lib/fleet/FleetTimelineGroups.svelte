@@ -9,7 +9,11 @@ import { formatDay } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { groupDisplayName, groupIcon } from "#lib/species/groups.ts";
-import { summarizeTimelineCategories, type TimelineItem } from "./categories.ts";
+import {
+  formatDetectionCount,
+  summarizeTimelineCategories,
+  type TimelineItem,
+} from "./categories.ts";
 
 let {
   items,
@@ -91,9 +95,7 @@ let badgeClass = $derived(
                 {/if}
               </span>
               <span class="num shrink-0 text-muted-foreground">
-                {m.fleet_timeline_detections({
-                  count: formatNumber(entry.detectionCount, i18n.locale),
-                })}
+                {formatDetectionCount(entry.detectionCount, i18n.locale)}
               </span>
             </li>
           {/each}
@@ -127,9 +129,7 @@ let badgeClass = $derived(
                   {/if}
                 </span>
                 <span class="num shrink-0 text-muted-foreground">
-                  {m.fleet_timeline_detections({
-                    count: formatNumber(entry.detectionCount, i18n.locale),
-                  })}
+                  {formatDetectionCount(entry.detectionCount, i18n.locale)}
                 </span>
               </li>
             {/each}

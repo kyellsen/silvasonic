@@ -6,12 +6,17 @@
 // keeping animals apart from sound classes. Days without categories stay plain rows.
 import ChevronDown from "@lucide/svelte/icons/chevron-down";
 import { SvelteSet } from "svelte/reactivity";
-import { formatNumber } from "#lib/format/number.ts";
 import { formatDay } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { groupDisplayName, groupIcon } from "#lib/species/groups.ts";
-import { dayGroupsOf, formatClassCount, type TimelineItem } from "./categories.ts";
+import {
+  dayGroupsOf,
+  formatClassCount,
+  formatDetectionCount,
+  formatSpeciesCount,
+  type TimelineItem,
+} from "./categories.ts";
 
 let {
   items,
@@ -64,11 +69,7 @@ function panelIdFor(start: string): string {
             <span>{dateText}</span>
           </span>
           <span class="num text-foreground">
-            {m.fleet_timeline_detections({
-              count: formatNumber(day.detection_count, i18n.locale),
-            })} · {m.fleet_timeline_species({
-              count: formatNumber(day.species_count, i18n.locale),
-            })}
+            {formatDetectionCount(day.detection_count, i18n.locale)} · {formatSpeciesCount(day.species_count, i18n.locale)}
           </span>
         </button>
 
@@ -97,11 +98,7 @@ function panelIdFor(start: string): string {
                         {/if}
                       </span>
                       <span class="num shrink-0 text-muted-foreground">
-                        {m.fleet_timeline_detections({
-                          count: formatNumber(entry.detectionCount, i18n.locale),
-                        })} · {m.fleet_timeline_species({
-                          count: formatNumber(entry.speciesCount, i18n.locale),
-                        })}
+                        {formatDetectionCount(entry.detectionCount, i18n.locale)} · {formatSpeciesCount(entry.speciesCount, i18n.locale)}
                       </span>
                     </li>
                   {/each}
@@ -138,9 +135,7 @@ function panelIdFor(start: string): string {
                           {/if}
                         </span>
                         <span class="num shrink-0 text-muted-foreground">
-                          {m.fleet_timeline_detections({
-                            count: formatNumber(entry.detectionCount, i18n.locale),
-                          })} · {formatClassCount(entry.speciesCount, i18n.locale)}
+                          {formatDetectionCount(entry.detectionCount, i18n.locale)} · {formatClassCount(entry.speciesCount, i18n.locale)}
                         </span>
                       </li>
                     {/each}
@@ -154,11 +149,7 @@ function panelIdFor(start: string): string {
         <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 py-2">
           <span class="text-muted-foreground">{dateText}</span>
           <span class="num">
-            {m.fleet_timeline_detections({
-              count: formatNumber(day.detection_count, i18n.locale),
-            })} · {m.fleet_timeline_species({
-              count: formatNumber(day.species_count, i18n.locale),
-            })}
+            {formatDetectionCount(day.detection_count, i18n.locale)} · {formatSpeciesCount(day.species_count, i18n.locale)}
           </span>
         </div>
       {/if}

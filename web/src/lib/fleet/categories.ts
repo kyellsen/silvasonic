@@ -93,6 +93,18 @@ export function dayGroupsOf(
   return { animals, soundClasses };
 }
 
+/** Formats a count of detections with singular/plural wording. */
+export function formatDetectionCount(count: number, locale: string): string {
+  if (count === 1) return m.fleet_timeline_detections_one();
+  return m.fleet_timeline_detections({ count: formatNumber(count, locale) });
+}
+
+/** Formats a single day's species count with singular/plural wording. */
+export function formatSpeciesCount(count: number, locale: string): string {
+  if (count === 1) return m.fleet_timeline_species_one();
+  return m.fleet_timeline_species({ count: formatNumber(count, locale) });
+}
+
 /** Formats a single day's sound-class count with singular/plural wording. */
 export function formatClassCount(count: number, locale: string): string {
   if (count === 1) return m.fc_groups_classes_one();
