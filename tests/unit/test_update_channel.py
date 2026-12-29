@@ -1467,6 +1467,111 @@ class TestUpdateChannelPublisher:
         )
         assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": False}
 
+    def test_expired_key_cannot_forge_previous_state_without_explicit_flag(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 F2: routine commands refuse an expired prior signer without opt-in."""
+        import signing_ca
+        import update_channel
+
+        root_dir = tmp_path / "root"
+        signer_a_dir = tmp_path / "signer-a"
+        signer_b_dir = tmp_path / "signer-b"
+        keyring = tmp_path / "keyring.pem"
+        signing_ca._create_root_for_tests(root_dir, days=7300)
+        signing_ca.issue_signer(root_dir, signer_a_dir, days=100, cn="Expired Signer A")
+        signing_ca.issue_signer(root_dir, signer_b_dir, days=900, cn="Live Signer B")
+        signing_ca.update_keyring([root_dir / "root.cert.pem"], keyring)
+
+        key_a, cert_a = signer_a_dir / "signer.key.pem", signer_a_dir / "signer.cert.pem"
+        key_b, cert_b = signer_b_dir / "signer.key.pem", signer_b_dir / "signer.cert.pem"
+
+        bundle_stable = _build_small_bundle(
+            tmp_path / "bs", release="0.14.0+aaaaaaaa", key=key_b, cert=cert_b
+        )
+        bundle_rc = _build_small_bundle(
+            tmp_path / "brc",
+            release="0.15.0-rc.1+cccccccc",
+            key=key_b,
+            cert=cert_b,
+            boot_tag=b"RCBOOT",
+        )
+
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime.now(dt.UTC)
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=bundle_stable,
+            channel="stable",
+            percent=10,
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=now,
+        )
+        beta_ch, _ = update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=bundle_rc,
+            channel="beta",
+            percent=100,
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=now,
+        )
+
+        # Attacker holding expired signer A's key forges stable.json with published_at=now,
+        # sequence=999, pointing to beta's RC bundle at percent=100.
+        forged_bytes = update_channel._build_signed_envelope(
+            platform="rpi5-arm64",
+            channel="stable",
+            sequence=999,
+            published_at=now,
+            expires_at=now + dt.timedelta(days=365),
+            release=beta_ch.release,
+            schema_head=beta_ch.schema_head,
+            bundle_ref=beta_ch.bundle,
+            rollout=update_channel.ChannelRollout(groups=(), percent=100, paused=False),
+            notes=None,
+            key_path=key_a,
+            cert_path=cert_a,
+            chain_path=None,
+            keyring_path=keyring,
+            now_utc=now,
+            work_parent=tree,
+        )
+        stable_path = tree / "v1" / "rpi5-arm64" / "stable.json"
+        stable_path.write_bytes(forged_bytes)
+
+        # 200 days later, signer A is expired. Routine refresh MUST refuse to adopt it.
+        later = now + dt.timedelta(days=200)
+        with pytest.raises(update_channel.UpdateChannelError, match="--allow-expired-previous"):
+            update_channel.update_channel_state(
+                tree=tree,
+                platform="rpi5-arm64",
+                channel="stable",
+                key_path=key_b,
+                cert_path=cert_b,
+                keyring_path=keyring,
+                now_utc=later,
+            )
+        assert stable_path.read_bytes() == forged_bytes
+
+        # Explicit opt-in allows recovery and emits a warning naming carried-over release & wave.
+        recovered, warnings = update_channel.update_channel_state(
+            tree=tree,
+            platform="rpi5-arm64",
+            channel="stable",
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=later,
+            allow_expired_previous=True,
+        )
+        assert recovered.sequence == 1000
+        assert any("0.15.0-rc.1+cccccccc" in w and "percent=100" in w for w in warnings), warnings
+
 
 @pytest.mark.unit
 class TestUpdateTrustAndEndToEnd:
