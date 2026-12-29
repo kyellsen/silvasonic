@@ -35,6 +35,7 @@ _CARD_NUM_RE = re.compile(r"^card(\d+)$")
 _PART_SUFFIX_RE = re.compile(r"^(mmcblk\d+|nvme\d+n\d+)p\d+$")
 _SIMPLE_PART_RE = re.compile(r"^([a-z]+)\d+$")
 _RATES_NUM_RE = re.compile(r"\d+")
+_VCGENCMD_THROTTLED_RE = re.compile(r"^throttled=0x([0-9a-fA-F]{1,8})$")
 
 
 def _read_board(env: HardwareEnvironment) -> dict[str, Any]:
@@ -423,7 +424,11 @@ def read_temperature_c(env: HardwareEnvironment) -> float | None:
 
 
 def read_throttled_raw(env: HardwareEnvironment) -> int | None:
-    """Read the Pi firmware ``get_throttled`` hex bitmask from sysfs, or ``None``."""
+    """Read Pi firmware throttling/undervoltage bitmask: sysfs first, else ``vcgencmd`` (M1).
+
+    When falling back to ``vcgencmd get_throttled``, enforces at most one subprocess
+    per second (using ``env.monotonic()``) and parses ``throttled=0x<hex>`` strictly.
+    """
     candidates: list[Path] = []
     fw_drv = env.sys_root / "bus" / "platform" / "drivers" / "raspberrypi-firmware"
     if fw_drv.is_dir():
@@ -441,7 +446,20 @@ def read_throttled_raw(env: HardwareEnvironment) -> int | None:
             return int(raw, 16)
         except ValueError:
             continue
-    return None
+
+    now_m = env.monotonic()
+    if env._vcgencmd_last_m is not None and (now_m - env._vcgencmd_last_m) < 1.0:
+        return env._vcgencmd_last_val
+
+    proc = env.cmd_runner(["vcgencmd", "get_throttled"])
+    parsed: int | None = None
+    if proc.returncode == 0 and proc.stdout:
+        match = _VCGENCMD_THROTTLED_RE.match(proc.stdout.strip())
+        if match is not None:
+            parsed = int(match.group(1), 16)
+    env._vcgencmd_last_m = now_m
+    env._vcgencmd_last_val = parsed
+    return parsed
 
 
 def _read_rpi_volt_alarm(env: HardwareEnvironment) -> bool | None:

@@ -1026,7 +1026,7 @@ def check_thermal(
             "thermal",
             "warn",
             f"{temp_desc}; throttling and undervoltage flags not readable",
-            remedy="verify Pi firmware sysfs get_throttled reporting",
+            remedy="verify Pi firmware get_throttled (sysfs or vcgencmd) reporting",
             details={
                 "temp_before_c": temp_before,
                 "peak_temp_c": peak_temp,

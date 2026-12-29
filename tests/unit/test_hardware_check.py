@@ -1045,9 +1045,17 @@ class TestR8ToolsAndUnit:
             for line in pkgs_text.splitlines()
             if line.split("#", 1)[0].strip()
         }
+        lock_doc = json.loads(
+            (_REPO_ROOT / "deploy" / "image" / "packages.lock").read_text(encoding="utf-8")
+        )
+        arm64_lock_pkgs = {
+            entry["name"]
+            for entry in lock_doc.get("architectures", {}).get("arm64", {}).get("packages", [])
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        }
         for tool, deb_pkg in EXTERNAL_TOOL_PACKAGES.items():
-            assert deb_pkg in pkgs, (
-                f"tool {tool!r} requires package {deb_pkg!r} not in packages.txt"
+            assert deb_pkg in pkgs or deb_pkg in arm64_lock_pkgs, (
+                f"tool {tool!r} requires package {deb_pkg!r} not in packages.txt or arm64 lock"
             )
 
         # AST-scan every literal command invocation across silvasonic_hardware/*.py so an

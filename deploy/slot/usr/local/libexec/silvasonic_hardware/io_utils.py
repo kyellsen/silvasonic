@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,7 @@ SILVASONIC_PARTITION_LABELS: frozenset[str] = frozenset(
     {"bootsel", "data", "boot-a", "boot-b", "root-a", "root-b"}
 )
 
-#: Every external command this package may invoke and the Debian package shipping it (R8).
+#: Every external command this package may invoke and the Debian package shipping it (R8, M1).
 EXTERNAL_TOOL_PACKAGES: dict[str, str] = {
     "ip": "iproute2",
     "nmcli": "network-manager",
@@ -43,6 +43,7 @@ EXTERNAL_TOOL_PACKAGES: dict[str, str] = {
     "systemd-run": "systemd",
     "blkid": "util-linux",
     "findmnt": "util-linux",
+    "vcgencmd": "raspi-utils-core",
 }
 
 CommandRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
@@ -225,11 +226,12 @@ def write_json_atomic_0644(path: Path, payload: dict[str, Any]) -> None:
 
 
 def default_cmd_runner(
-    cmd: list[str], *, timeout: float = 15.0
+    cmd: list[str], *, timeout: float | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run an external command safely without raising on missing binary or timeout."""
+    eff_timeout = timeout if timeout is not None else (2.0 if cmd[:1] == ["vcgencmd"] else 15.0)
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=eff_timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(cmd, 127, "", str(exc))
 
@@ -271,6 +273,8 @@ class HardwareEnvironment:
     network_timeout_s: float = 90.0
     fan_sample_count: int = 8
     fan_sample_interval_s: float = 0.5
+    _vcgencmd_last_m: float | None = field(default=None, init=False, repr=False)
+    _vcgencmd_last_val: int | None = field(default=None, init=False, repr=False)
 
 
 def build_default_environment(
