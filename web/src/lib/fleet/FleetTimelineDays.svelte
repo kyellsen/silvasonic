@@ -16,12 +16,19 @@ import { dayGroupsOf, type TimelineItem } from "./categories.ts";
 let {
   items,
   zone,
+  muted = false,
 }: {
   items: readonly TimelineItem[];
   zone: string;
+  muted?: boolean;
 } = $props();
 
 const expanded = new SvelteSet<string>();
+let badgeClass = $derived(
+  muted
+    ? "rounded-full bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground"
+    : "rounded-full bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning-text",
+);
 
 function toggle(start: string): void {
   if (expanded.has(start)) expanded.delete(start);
@@ -84,10 +91,7 @@ function panelIdFor(start: string): string {
                           {groupDisplayName(entry.category)}
                         </span>
                         {#if entry.unvalidated}
-                          <span
-                            class="rounded-full bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning-text"
-                            data-testid="group-unvalidated"
-                          >
+                          <span class={badgeClass} data-testid="group-unvalidated">
                             {m.discover_group_unvalidated()}
                           </span>
                         {/if}
@@ -128,10 +132,7 @@ function panelIdFor(start: string): string {
                             {groupDisplayName(entry.category)}
                           </span>
                           {#if entry.unvalidated}
-                            <span
-                              class="rounded-full bg-warning-soft px-1.5 py-0.5 text-xs font-medium text-warning-text"
-                              data-testid="group-unvalidated"
-                            >
+                            <span class={badgeClass} data-testid="group-unvalidated">
                               {m.discover_group_unvalidated()}
                             </span>
                           {/if}

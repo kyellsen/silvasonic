@@ -678,8 +678,16 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                         label={m.fleet_timeline_title()}
                         height={200}
                       />
-                      <FleetTimelineGroups items={timeline.items} {zone} />
-                      <FleetTimelineDays items={timeline.items} {zone} />
+                      <FleetTimelineGroups
+                        items={timeline.items}
+                        {zone}
+                        muted={inactiveLifecycle}
+                      />
+                      <FleetTimelineDays
+                        items={timeline.items}
+                        {zone}
+                        muted={inactiveLifecycle}
+                      />
                     {/if}
                   {/snippet}
                 </QueryView>

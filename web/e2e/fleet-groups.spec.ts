@@ -14,7 +14,7 @@
 import { expect, type Page, test } from "@playwright/test";
 import type { components } from "../src/lib/api/fleet-schema.d.ts";
 import { clock, playBack } from "./api.ts";
-import { fleet, healthy } from "./fleet.ts";
+import { fleet, healthy, retiredStation } from "./fleet.ts";
 
 type FleetSchemas = components["schemas"];
 
@@ -411,4 +411,22 @@ test("R6: phone width 375 px has no horizontal overflow, >= 44 px day toggles, a
       await context.close();
     }
   }
+});
+
+test("R5: retired station keeps unvalidated labels muted without warning alarm colours", async ({
+  page,
+}) => {
+  await playBack(page, {
+    ...fleet,
+    [`/stations/${retiredStation.id}`]: retiredStation,
+    [`/stations/${retiredStation.id}/stats/detections/timeline`]: TIMELINE_WITH_GROUPS,
+  });
+  await page.goto(`/stations/${retiredStation.id}`);
+  const section = page.getByTestId("fleet-groups-heard");
+  await expect(section).toBeVisible();
+  await expect(section.getByTestId("group-unvalidated")).toHaveCount(4);
+  await expect(section.locator(".bg-warning-soft")).toHaveCount(0);
+
+  await page.getByTestId("fleet-day-toggle").first().click();
+  await expect(page.getByTestId("fleet-timeline-days").locator(".bg-warning-soft")).toHaveCount(0);
 });
