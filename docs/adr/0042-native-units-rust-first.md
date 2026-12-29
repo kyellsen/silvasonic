@@ -108,14 +108,14 @@ The Controller is rebuilt **once, natively only, in Stage 2** (B-10), shedding a
 
 ### 2.6 Resource Limits & QoS under systemd (D-6, B-9)
 
-[ADR-0020](0020-resource-limits-qos.md)'s 4 GB Pi 5 memory budget (2560 MiB cap across two Recorders, all infrastructure services, and both analysis workers) and OOM priority hierarchy move verbatim to systemd cgroup v2 unit directives:
+[ADR-0020](0020-resource-limits-qos.md)'s 4 GB Pi 5 native memory budget (2720 MiB cap across two Recorders, all infrastructure services, and both analysis workers; raised from 2560 MiB on 2026-12-29 when BirdNET moved to `640M/768M` under [ADR-0046 §6](0046-permissive-analysis-models.md)) and OOM priority hierarchy move verbatim to systemd cgroup v2 unit directives:
 
 *   `MemoryHigh` (soft throttle ceiling before hard OOM) and `MemoryMax` (hard cap; for analysis workers, fixed per device RAM class and written once by the installer as a drop-in per B-9).
 *   `CPUWeight` (relative scheduling share under contention) and `CPUQuota` (upper bound on background/helper services).
 *   `IOWeight` (block I/O priority — now enforceable because system units have `io` controller access).
 *   `OOMScoreAdjust` (`-999` Recorder, `300` core infrastructure, `500` analysis workers, `900` network helper) and `Nice` (`-10` Recorder, `0` infrastructure, `+10` analysis workers).
 
-Removing Redis freed 128 MiB, accommodating `silvasonic-network-helper.service` (originally 128 MiB in Python; lowered to `32 MiB` with the native Rust binary on 2026-12-27 under [ADR-0059](0059-station-services-to-rust.md) §2.3 step 1) and the Processor's `288M` ceiling while holding the total default 4 GB Pi 5 shipped budget at **2464 MiB ≤ 2560 MiB** (96 MiB remaining headroom; see §2.10, updated 2026-12-27).
+Removing Redis freed 128 MiB, accommodating `silvasonic-network-helper.service` (originally 128 MiB in Python; lowered to `32 MiB` with the native Rust binary on 2026-12-27 under [ADR-0059](0059-station-services-to-rust.md) §2.3 step 1) and the Processor's `288M` ceiling; raising BirdNET to `640M/768M` on 2026-12-29 ([ADR-0046 §6](0046-permissive-analysis-models.md)) brought the total default 4 GB Pi 5 shipped budget to **2720 MiB ≤ 2720 MiB** (0 MiB remaining headroom; see §2.10, updated 2026-12-29).
 
 ### 2.7 Single-Source Tolerant Contracts (D-7, D-8, B-2, B-4, B-5, B-7, B-8)
 

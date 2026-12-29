@@ -288,7 +288,7 @@ PINNED: dict[str, BirdnetModel] = {
     )
 }
 
-#: The models a station may run, by key: every pinned one.  Which of them
-#: runs, and in how much memory, the Controller decides
-#: (``silvasonic.core.schemas.birdnet_models``).
+#: The models a station may run, by key: every pinned one.  Which build runs
+#: under a given cgroup memory limit is defined in
+#: ``silvasonic.core.schemas.birdnet_models``.
 MODELS: dict[str, BirdnetModel] = PINNED

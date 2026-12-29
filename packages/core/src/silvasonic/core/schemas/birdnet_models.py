@@ -1,10 +1,12 @@
 """Which BirdNET+ V3.0 build a station runs, and in how much memory (ADR-0020, ADR-0046).
 
-The Controller decides and the worker follows: the Controller gives the
-worker its memory limit when it starts it, so it also chooses the build that
-has to fit in it, and passes the choice on in :data:`MODEL_VARIABLE`.  The
-worker checks it against its own limit once more and steps down the chain
-(:func:`fallback_chain`) where a build does not fit or does not load.
+Systemd sets the worker's cgroup memory limit per device RAM class
+(``silvasonic-birdnet.service`` / ``silvasonic-memory-class.service``).  The
+worker reads the database ``model`` setting and evaluates it against its own
+cgroup ``memory.max`` (``auto`` picks by ``limit_mib``; a named build steps
+down :func:`fallback_chain` by ``peak_mib`` and holds if even ``BNL`` does not
+fit or load).  The Controller applies the same rule against the shipped unit
+memory class.
 
 Every build has two numbers here: the peak it needs to run at all, and the
 limit its worker gets, 1.5 times the peak (ADR-0020's margin), rounded up to
@@ -28,7 +30,8 @@ RunnableModelKey = Literal[
 #: The value of the ``model`` setting that lets the station choose by its memory.
 AUTO: Final = "auto"
 
-#: The variable that tells the worker the model the Controller chose.
+#: Optional environment variable pinning the build for the worker (no native
+#: unit sets it; unset lets the database ``model`` setting decide).
 MODEL_VARIABLE: Final = "SILVASONIC_BIRDNET_MODEL"
 
 MIB: Final = 1024 * 1024
