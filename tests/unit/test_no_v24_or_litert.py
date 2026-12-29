@@ -156,6 +156,25 @@ def find_violations() -> list[str]:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "TFLite Interpreter",
+        "tflite_runtime",
+        "BirdNET+ V2.4",
+        "V2.4 512m",
+        "birdnet-2.4",
+        "ai-edge-litert",
+        "birdnetlib",
+        "birdnet_GLOBAL_6K",
+    ],
+)
+def test_forbidden_pattern_catches_all_v24_and_litert_spellings(sample: str) -> None:
+    """Every plausible spelling of BirdNET V2.4 or LiteRT/TFLite trips the guard."""
+    assert _FORBIDDEN.search(sample) is not None, f"Guard missed {sample!r}"
+
+
+@pytest.mark.unit
 def test_no_v24_or_litert_outside_allowlist() -> None:
     """No product code, config, pin, script, or present-tense doc mentions V2.4 or LiteRT."""
     violations = find_violations()
