@@ -657,11 +657,20 @@ async def _main():
     finished = asyncio.Event()
     recorded_detections = []
 
+    from silvasonic.birdnet.species import ModelLabel
+
     class _FakeTable:
-        labels = ("Turdus merula_Eurasian Blackbird",)
+        labels = (
+            ModelLabel(
+                label="Turdus merula_Eurasian Blackbird",
+                scientific_name="Turdus merula",
+                category="bird",
+                common_names={"en": "Eurasian Blackbird"},
+            ),
+        )
         names = ["Turdus merula_Eurasian Blackbird"]
         def by_name(self):
-            return {}
+            return {label.label: label for label in self.labels}
 
     class _FakeEngine:
         sample_rate_hz = 48_000

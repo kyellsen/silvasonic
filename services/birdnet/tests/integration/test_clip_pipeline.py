@@ -14,7 +14,7 @@ from silvasonic.birdnet.engine import OnnxEngine
 from silvasonic.birdnet.labels import LabelTable
 from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K
 from silvasonic.birdnet.service import INPUT_SR, WINDOW_SAMPLES, BirdNETService
-from silvasonic.birdnet.species import fallback_label
+from silvasonic.birdnet.species import ModelLabel
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.analysis import AnalysisModel
 from silvasonic.core.database.models.detections import Detection
@@ -123,7 +123,20 @@ class TestClipPipeline:
             patch(
                 "silvasonic.birdnet.service.read_label_table",
                 return_value=LabelTable(
-                    labels=(fallback_label("Dummy_label"), fallback_label("Erithacus_rubecula")),
+                    labels=(
+                        ModelLabel(
+                            label="Dummy_label",
+                            scientific_name="Dummy",
+                            category="other",
+                            common_names={"en": "label"},
+                        ),
+                        ModelLabel(
+                            label="Erithacus_rubecula",
+                            scientific_name="Erithacus",
+                            category="bird",
+                            common_names={"en": "rubecula"},
+                        ),
+                    ),
                     geo_index=np.arange(2),
                 ),
             ),

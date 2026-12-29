@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K
 from silvasonic.birdnet.service import BirdNETService, register_models
-from silvasonic.birdnet.species import fallback_label, label_species_id, register_species
+from silvasonic.birdnet.species import ModelLabel, label_species_id, register_species
 from silvasonic.core.database.models.detections import Detection, DetectionRollup
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.database.models.system import Microphone
@@ -42,7 +42,21 @@ async def recording(station_db: Path, service: BirdNETService) -> Recording:
     """A claimed recording of one microphone, with the model and both species registered."""
     await register_models(service.model)
     await register_species(
-        [fallback_label(BLACKBIRD), fallback_label(GREAT_TIT)], service.model.acoustic.label_set
+        [
+            ModelLabel(
+                label=BLACKBIRD,
+                scientific_name="Turdus merula",
+                category="bird",
+                common_names={"en": "Eurasian Blackbird"},
+            ),
+            ModelLabel(
+                label=GREAT_TIT,
+                scientific_name="Parus major",
+                category="bird",
+                common_names={"en": "Great Tit"},
+            ),
+        ],
+        service.model.acoustic.label_set,
     )
     async with get_session() as session:
         microphone = Microphone(

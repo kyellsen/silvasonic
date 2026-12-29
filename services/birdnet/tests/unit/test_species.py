@@ -3,7 +3,6 @@
 import pytest
 from silvasonic.birdnet.species import (
     ModelLabel,
-    fallback_label,
     label_species_id,
     species_row,
     split_label,
@@ -31,14 +30,6 @@ class TestLabelParsing:
     def test_species_id_collapses_non_alphanumerics(self) -> None:
         assert label_species_id("Human vocal_Human vocal") == "human-vocal"
         assert label_species_id("Poecile  (atricapillus)_Chickadee") == "poecile-atricapillus"
-
-    def test_fallback_label_uses_parsed_names(self) -> None:
-        robin = fallback_label("Erithacus rubecula_European Robin")
-        assert robin.scientific_name == "Erithacus rubecula"
-        assert robin.common_names == {"en": "European Robin"}
-        assert robin.species_id == "erithacus-rubecula"
-        assert robin.category == "other"
-        assert fallback_label("Noise").common_names == {}
 
 
 @pytest.mark.unit

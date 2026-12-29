@@ -70,17 +70,6 @@ def label_species_id(label: str) -> str:
     return species_id(split_label(label)[0])
 
 
-def fallback_label(label: str) -> ModelLabel:
-    """Describe a label when no label table entry is available."""
-    scientific, common = split_label(label)
-    return ModelLabel(
-        label=label,
-        scientific_name=scientific,
-        category="other",
-        common_names={"en": common} if common else {},
-    )
-
-
 def species_row(model_label: ModelLabel, label_set: str) -> dict[str, Any]:
     """Build the minimal ``species`` row for a class of ``label_set``."""
     return {

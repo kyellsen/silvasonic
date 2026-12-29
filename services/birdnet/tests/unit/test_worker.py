@@ -11,9 +11,12 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
+from silvasonic.birdnet.labels import LabelTable
 from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, ModelFileError
 from silvasonic.birdnet.service import BirdNETService
+from silvasonic.birdnet.species import ModelLabel
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
 from silvasonic.core.database.pull import MAX_ATTEMPTS, ClaimLostError
 from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED
@@ -509,9 +512,23 @@ class TestLostClaim:
         return svc
 
     async def test_the_result_is_dropped_and_the_next_claim_follows(
-        self, service: BirdNETService, loop_wait: Callable[..., AsyncMock]
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """Not counted, no error, nothing handed on, no wait for the database."""
+        model_runtime.read_label_table.return_value = LabelTable(
+            labels=(
+                ModelLabel(
+                    label="Turdus merula_Eurasian Blackbird",
+                    scientific_name="Turdus merula",
+                    category="bird",
+                    common_names={"en": "Eurasian Blackbird"},
+                ),
+            ),
+            geo_index=np.array([0], dtype=np.int64),
+        )
         detection = SimpleNamespace(label="Turdus merula_Eurasian Blackbird")
         claim = AsyncMock(side_effect=budgeted([_claimed(1), None]))
         finish = AsyncMock(side_effect=ClaimLostError("birdnet", uuid.UUID(int=1)))
@@ -609,9 +626,23 @@ class TestDatabaseErrorsDuringAnAnalysis:
         self._assert_soft_fail(service, wait)
 
     async def test_registering_the_species_fails(
-        self, service: BirdNETService, loop_wait: Callable[..., AsyncMock]
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """Nothing is stored: the claim stays ``running`` for the next attempt."""
+        model_runtime.read_label_table.return_value = LabelTable(
+            labels=(
+                ModelLabel(
+                    label="Turdus merula_Eurasian Blackbird",
+                    scientific_name="Turdus merula",
+                    category="bird",
+                    common_names={"en": "Eurasian Blackbird"},
+                ),
+            ),
+            geo_index=np.array([0], dtype=np.int64),
+        )
         detection = MagicMock(label="Turdus merula_Eurasian Blackbird")
         finish = AsyncMock()
         wait = await self._run(

@@ -22,7 +22,6 @@ from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K, MODELS, BirdnetMode
 from silvasonic.birdnet.species import (
     ModelLabel,
     add_missing_common_names,
-    fallback_label,
     label_species_id,
     register_species,
 )
@@ -827,9 +826,11 @@ class BirdNETService(SilvaService):
             log.warning("birdnet.claim_release_failed", recording_id=recording.id, error=str(exc))
 
     def _model_labels(self, labels: Iterable[str]) -> list[ModelLabel]:
-        """Describe detected labels as classes of the model's label set."""
-        known = self.label_table.by_name() if self.label_table is not None else {}
-        return [known.get(label) or fallback_label(label) for label in sorted(set(labels))]
+        """Describe detected labels as classes of the loaded model's label table."""
+        if self.label_table is None:
+            raise RuntimeError("label_table is not loaded")
+        known = self.label_table.by_name()
+        return [known[label] for label in sorted(set(labels))]
 
     async def _activate_model(self, key: str) -> tuple[OnnxEngine, list[str]]:
         """Load the model the ``model`` setting names; the one in use until then stays.
