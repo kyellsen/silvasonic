@@ -154,6 +154,39 @@ class TestANamedModel:
         )
         assert (choice.model, choice.memory_limit, choice.overridden) == (TWELVE_K, "1536m", True)
 
+    @pytest.mark.parametrize("model", [TWELVE_K, FP16, BNL])
+    def test_named_build_reports_fault_when_no_build_fits(self, model: RunnableModelKey) -> None:
+        """A named build on a station where no build fits logs a fault and marks health failed."""
+        health = HealthMonitor()
+        with capture_logs() as logs:
+            choice = choose(
+                model,
+                host_mib=PI_4GB,
+                recorder_limit_mib=RECORDER,
+                other_workers_mib=512,
+                health=health,
+            )
+
+        assert choice.model == model
+        assert choice.memory_limit == memory_of(model).memory_limit
+        assert birdnet_model.mib(choice.memory_limit) > 0
+        assert choice.fits is False
+        assert choice.budget_mib == 608
+        assert choice.fault is not None
+        assert "608" in choice.fault
+        assert str(memory_of(SMALLEST).limit_mib) in choice.fault
+
+        fault_events = [e for e in logs if e["event"] == "birdnet.no_model_fits"]
+        assert len(fault_events) == 1
+        assert fault_events[0]["log_level"] == "error"
+        assert fault_events[0]["budget_mib"] == 608
+        assert fault_events[0]["needed_mib"] == memory_of(SMALLEST).limit_mib
+
+        comp = health.get_status()["components"]["birdnet"]
+        assert comp["healthy"] is False
+        assert comp["required"] is False
+        assert comp["state"] == "failed"
+
 
 @pytest.mark.unit
 class TestTheOverride:

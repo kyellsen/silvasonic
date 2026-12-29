@@ -1,0 +1,135 @@
+"""Agreement between Controller's native budget check and BirdNET's cgroup check (M2).
+
+On a native systemd station, ``silvasonic-birdnet.service`` carries the base
+4 GB ``MemoryMax=`` directive and ``silvasonic-memory-class.service`` raises it
+at boot when ``ConditionMemory=>4096M`` holds.  Neither unit sets
+``SILVASONIC_BIRDNET_MODEL``, so the worker evaluates ``model="auto"`` against
+its own cgroup ``memory.max`` while the Controller's ``NativeReconciliationLoop``
+checks the station budget.  Both sides must agree on whether ``auto`` fits.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from silvasonic.birdnet.service import BirdNETService
+from silvasonic.controller.native_reconciler import NativeReconciliationLoop
+from silvasonic.controller.recorder_config import RecorderConfigStore
+from silvasonic.controller.worker_markers import WorkerMarkerStore, WorkerModuleStates
+from silvasonic.core.health import HealthMonitor
+
+_ROOT = Path(__file__).resolve().parents[2]
+_BIRDNET_UNIT = _ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic-birdnet.service"
+_MEMORY_CLASS_UNIT = (
+    _ROOT / "deploy" / "native" / "stage2" / "systemd" / "silvasonic-memory-class.service"
+)
+
+
+def _parse_mib(raw: str) -> int:
+    value = int(raw[:-1])
+    unit = raw[-1].upper()
+    if unit == "G":
+        return value * 1024
+    if unit == "M":
+        return value
+    raise ValueError(f"Unsupported systemd memory unit: {raw!r}")
+
+
+def _unit_birdnet_limits() -> tuple[int, int, int]:
+    """Return ``(threshold_mib, small_limit_mib, large_limit_mib)`` from the systemd units."""
+    birdnet_text = _BIRDNET_UNIT.read_text(encoding="utf-8")
+    small_match = re.search(r"^MemoryMax=([0-9]+[MG])$", birdnet_text, re.MULTILINE)
+    assert small_match is not None, f"MemoryMax= not found in {_BIRDNET_UNIT}"
+    small_mib = _parse_mib(small_match.group(1))
+
+    mc_text = _MEMORY_CLASS_UNIT.read_text(encoding="utf-8")
+    cond_match = re.search(r"^ConditionMemory=>([0-9]+[MG])$", mc_text, re.MULTILINE)
+    assert cond_match is not None, f"ConditionMemory=> not found in {_MEMORY_CLASS_UNIT}"
+    threshold_mib = _parse_mib(cond_match.group(1))
+
+    large_match = re.search(
+        r"silvasonic-birdnet\.service\b.*?\bMemoryMax=([0-9]+[MG])",
+        mc_text,
+    )
+    assert large_match is not None, f"birdnet MemoryMax= not found in {_MEMORY_CLASS_UNIT}"
+    large_mib = _parse_mib(large_match.group(1))
+
+    return threshold_mib, small_mib, large_mib
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("host_mib", "bats_enabled"),
+    [
+        (4030, False),  # 4 GB Pi 5 without bats
+        (4030, True),  # 4 GB Pi 5 with bats
+        (8062, False),  # 8 GB Pi 5 without bats
+        (8062, True),  # 8 GB Pi 5 with bats
+    ],
+)
+def test_controller_and_worker_agree_on_native_station_auto_fit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host_mib: int,
+    bats_enabled: bool,
+) -> None:
+    """Controller native budget check and BirdNET cgroup check agree for ``auto``."""
+    monkeypatch.delenv("SILVASONIC_BIRDNET_MEMORY_LIMIT", raising=False)
+    monkeypatch.delenv("SILVASONIC_BIRDNET_MODEL", raising=False)
+
+    threshold_mib, small_mib, large_mib = _unit_birdnet_limits()
+    unit_limit_mib = large_mib if host_mib > threshold_mib else small_mib
+
+    # Worker side: real cgroup v2 memory.max set to the systemd unit's MemoryMax.
+    proc_cgroup = tmp_path / "proc_cgroup"
+    proc_cgroup.write_text("0::/system.slice/silvasonic-birdnet.service\n", encoding="utf-8")
+    cg_root = tmp_path / "cgroup"
+    unit_cg = cg_root / "system.slice" / "silvasonic-birdnet.service"
+    unit_cg.mkdir(parents=True)
+    (unit_cg / "memory.max").write_text(f"{unit_limit_mib * 1024 * 1024}\n", encoding="ascii")
+
+    with (
+        patch.dict(
+            "os.environ",
+            {
+                "SILVASONIC_INSTANCE_ID": "birdnet-agree",
+                "SILVASONIC_WORKSPACE_DIR": str(tmp_path / "birdnet"),
+            },
+        ),
+        patch("silvasonic.birdnet.service.PROC_SELF_CGROUP", proc_cgroup),
+        patch("silvasonic.birdnet.service.CGROUP_ROOT", cg_root),
+    ):
+        worker = BirdNETService()
+        candidates, _reason = worker._candidates("auto")
+    worker_has_candidate = bool(candidates)
+
+    # Controller side: real NativeReconciliationLoop._check_birdnet_model_budget.
+    health = HealthMonitor()
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir()
+    loop = NativeReconciliationLoop(
+        hardware_evaluator=MagicMock(),
+        recorder_config_store=RecorderConfigStore(
+            tmp_path / "config" / "recorder", recorder_dir=tmp_path / "recorder"
+        ),
+        worker_marker_store=WorkerMarkerStore(tmp_path / "config" / "modules"),
+        runtime_path=runtime_dir,
+        interval=1.0,
+    )
+    loop.set_health(health)
+
+    enabled = frozenset({"birdnet", "bats"} if bats_enabled else {"birdnet"})
+    disabled = frozenset() if bats_enabled else frozenset({"bats"})
+    module_states = WorkerModuleStates(enabled=enabled, disabled=disabled, missing=frozenset())
+    with patch("silvasonic.controller.birdnet_model.host_memory_mib", return_value=host_mib):
+        loop._check_birdnet_model_budget(module_states, "auto")
+
+    controller_fits = loop._last_birdnet_fault is None
+    assert controller_fits == worker_has_candidate, (
+        f"host={host_mib} MiB bats={bats_enabled} unit_MemoryMax={unit_limit_mib} MiB: "
+        f"controller_fits={controller_fits} (fault={loop._last_birdnet_fault!r}) "
+        f"!= worker_has_candidate={worker_has_candidate} (candidates={candidates!r})"
+    )
