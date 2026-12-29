@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
-import { dayGroupsOf, summarizeTimelineCategories } from "./categories.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import { dayGroupsOf, formatClassCount, summarizeTimelineCategories } from "./categories.ts";
 
 type Bucket = FleetSchemas["DetectionTimeline"]["items"][number];
 
@@ -85,7 +86,7 @@ describe("fleet timeline categories (R5, D5, D6)", () => {
     }
   });
 
-  it("reports coverage 'partial' with the earliest day that carries groups", () => {
+  it("reports coverage 'since' only when every day from that date onward carries groups", () => {
     const items: Bucket[] = [
       { start: "2026-12-03T00:00:00Z", detection_count: 80, species_count: 9 },
       { start: "2026-12-04T00:00:00Z", detection_count: 90, species_count: 11 },
@@ -100,13 +101,74 @@ describe("fleet timeline categories (R5, D5, D6)", () => {
       },
     ];
     const summary = summarizeTimelineCategories(items);
-    expect(summary.coverage).toEqual({ kind: "partial", sinceStart: "2026-12-05T00:00:00Z" });
+    expect(summary.coverage).toEqual({ kind: "since", sinceStart: "2026-12-05T00:00:00Z" });
     expect(summary.animals).toEqual([
       { category: "bird", recordType: "species", detectionCount: 45, unvalidated: false },
     ]);
     expect(summary.soundClasses).toEqual([
       { category: "human", recordType: "sound_class", detectionCount: 2, unvalidated: true },
     ]);
+  });
+
+  it("reports coverage 'until' after a downgrade and 'gaps' when uncounted days lie between counted ones", () => {
+    const downgraded: Bucket[] = [
+      {
+        start: "2026-12-01T00:00:00Z",
+        detection_count: 10,
+        species_count: 3,
+        categories: [
+          { category: "bird", record_type: "species", detection_count: 10, species_count: 3 },
+        ],
+      },
+      { start: "2026-12-02T00:00:00Z", detection_count: 500, species_count: 18 },
+      { start: "2026-12-03T00:00:00Z", detection_count: 600, species_count: 20 },
+    ];
+    expect(summarizeTimelineCategories(downgraded).coverage).toEqual({
+      kind: "until",
+      untilStart: "2026-12-01T00:00:00Z",
+      countedDays: 1,
+      totalDays: 3,
+    });
+
+    const gapped: Bucket[] = [
+      {
+        start: "2026-12-01T00:00:00Z",
+        detection_count: 10,
+        species_count: 3,
+        categories: [
+          { category: "bird", record_type: "species", detection_count: 10, species_count: 3 },
+        ],
+      },
+      { start: "2026-12-02T00:00:00Z", detection_count: 500, species_count: 18 },
+      {
+        start: "2026-12-03T00:00:00Z",
+        detection_count: 20,
+        species_count: 4,
+        categories: [
+          { category: "bird", record_type: "species", detection_count: 20, species_count: 4 },
+        ],
+      },
+    ];
+    expect(summarizeTimelineCategories(gapped).coverage).toEqual({
+      kind: "gaps",
+      countedDays: 2,
+      totalDays: 3,
+    });
+  });
+
+  it("formats singular and plural sound-class counts in English and German", () => {
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(formatClassCount(1, "en")).toBe("1 class");
+      expect(formatClassCount(2, "en")).toBe("2 classes");
+
+      i18n.locale = "de";
+      expect(formatClassCount(1, "de")).toBe("1 Klasse");
+      expect(formatClassCount(2, "de")).toBe("2 Klassen");
+    } finally {
+      i18n.locale = previous;
+    }
   });
 
   it("keeps unknown open-enum categories after known ones in alphabetical order and keeps single-day species counts", () => {
