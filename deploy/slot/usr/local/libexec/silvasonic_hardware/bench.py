@@ -1,0 +1,1564 @@
+"""Active first-boot hardware bench checks and status formatting (R2, R5, R6, D3, D5).
+
+Never opens a microphone device (judges audio on Recorder-promoted segments
+instead), runs CPU/I/O tests at the lowest priority, restores fan state and
+thermal governor on every exit path including SIGTERM, deletes temporary
+storage test files on every exit path, and never modifies ``provisioned.json``
+or any A/B slot state.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import math
+import mmap
+import multiprocessing
+import os
+import re
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from types import FrameType
+from typing import Any, Literal
+
+from .inventory import (
+    collect_inventory,
+    collect_silvasonic_media_labels,
+    find_cpu_thermal_zone,
+    find_fan_cooling_device,
+    has_global_ip_address,
+    read_fan_rpm,
+    read_meminfo_mib,
+    read_temperature_c,
+    read_throttled_raw,
+)
+from .io_utils import (
+    DEFAULT_BENCH_OUTPUT_PATH,
+    HARDWARE_SCHEMA_VERSION,
+    HardwareEnvironment,
+    read_int_opt,
+    read_text_opt,
+    set_idle_io_priority,
+    set_lowest_cpu_priority,
+    utc_now_iso,
+    write_json_atomic_0644,
+)
+from .profiles import device_matches_profile, load_profile_match_rules
+
+#: Minimum Pi 5 bootloader date supporting partition-filtered config.txt (ADR-0044 §5.2).
+MIN_BOOTLOADER_DATE = "2025-03-10"
+
+#: Minimum free space on ``/data`` required to run the 256 MiB medium test (R2).
+MIN_MEDIUM_FREE_BYTES = 2 * 1024**3
+
+#: Minimum sequential write speed on ``/data`` (MiB/s, R2).
+MIN_MEDIUM_WRITE_MIB_S = 10.0
+
+#: Hard cap on write phase duration so a broken card cannot exceed the 150 s budget (R2).
+MEDIUM_WRITE_MAX_SECONDS = 45.0
+
+#: Hard cap on read-back phase duration (R2).
+MEDIUM_READ_MAX_SECONDS = 30.0
+
+#: Fan speed threshold at max cooling state (rpm, R2).
+MIN_FAN_PEAK_RPM = 2000
+
+#: Thermal failure threshold under 30 s full load (°C, R2).
+MAX_THERMAL_TEMP_C = 80.0
+
+#: Minimum acceptable negotiated supply current when ``power = "supply"`` (mA, R2).
+MIN_SUPPLY_CURRENT_MA = 5000
+
+#: Tolerance for comparing Linux MemTotal against nominal board RAM GiB (R4).
+RAM_USABLE_RATIO = 0.85
+
+#: Headroom reserved inside a cgroup memory limit for Python parent + child + kernel overhead.
+CGROUP_MEMORY_HEADROOM_MIB = 128
+
+#: Valid bench check result states (D3).
+CheckStatus = Literal["ok", "warn", "fail", "skipped"]
+MediumKindExpected = Literal["sd", "nvme", "any"]
+PowerKindExpected = Literal["supply", "poe"]
+
+_BTIME_RE = re.compile(r"^btime\s+(\d+)\s*$", re.MULTILINE)
+_VALID_NETWORK_KINDS = frozenset({"ethernet", "wifi"})
+_VALID_MEDIUM_KINDS = frozenset({"sd", "nvme", "any"})
+_VALID_POWER_KINDS = frozenset({"supply", "poe"})
+
+_SIGNAL_ANALYZE_SCRIPT = (
+    "import json, sys, numpy as np, soundfile as sf\n"
+    "path = sys.argv[1]\n"
+    "total = 0\n"
+    "first_val = None\n"
+    "all_identical = True\n"
+    "clipped = 0\n"
+    "peak = 0.0\n"
+    "sum_sq = 0.0\n"
+    "with sf.SoundFile(path, 'r') as f:\n"
+    "    sr = int(f.samplerate)\n"
+    "    ch = int(f.channels)\n"
+    "    for block in f.blocks(blocksize=65536, dtype='float32', always_2d=True):\n"
+    "        if block.size == 0:\n"
+    "            continue\n"
+    "        if first_val is None:\n"
+    "            first_val = float(block.flat[0])\n"
+    "        if all_identical and not bool(np.all(block == first_val)):\n"
+    "            all_identical = False\n"
+    "        abs_b = np.abs(block)\n"
+    "        b_peak = float(abs_b.max())\n"
+    "        if b_peak > peak:\n"
+    "            peak = b_peak\n"
+    "        clipped += int(np.count_nonzero(abs_b >= 0.999))\n"
+    "        sum_sq += float(np.sum(block.astype(np.float64) ** 2))\n"
+    "        total += int(block.size)\n"
+    "rms = (sum_sq / total) ** 0.5 if total > 0 else 0.0\n"
+    "clip_ratio = (clipped / total) if total > 0 else 0.0\n"
+    "print(json.dumps({\n"
+    "    'sample_rate': sr,\n"
+    "    'channels': ch,\n"
+    "    'samples': total,\n"
+    "    'all_identical': bool(total == 0 or all_identical),\n"
+    "    'peak': peak,\n"
+    "    'rms': rms,\n"
+    "    'clipped_samples': clipped,\n"
+    "    'clip_ratio': clip_ratio,\n"
+    "}))\n"
+)
+
+
+class StopFlag:
+    """Signal-safe stop flag: signal handlers only flip a boolean and never raise (Rule 4)."""
+
+    def __init__(self) -> None:
+        """Initialize stop flag unset."""
+        self.requested: bool = False
+        self.signum: int | None = None
+
+    def handle_signal(self, signum: int, _frame: FrameType | None) -> None:
+        """Record termination signal without raising."""
+        self.requested = True
+        self.signum = signum
+
+
+class HardwareCheckReadError(RuntimeError):
+    """Raised when ``hardware-check.json`` exists but cannot be parsed or validated."""
+
+
+@dataclass(frozen=True)
+class HardwareExpected:
+    """Hardware expectations resolved from ``provisioned.json`` or R4 defaults."""
+
+    ram_gib_min: int = 4
+    fan: bool = True
+    medium: MediumKindExpected = "any"
+    network: tuple[str, ...] = ("ethernet",)
+    power: PowerKindExpected = "supply"
+    microphone_profile: str | None = None
+    microphones_expected: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize expectations into a JSON-compatible dictionary."""
+        return {
+            "ram_gib_min": self.ram_gib_min,
+            "fan": self.fan,
+            "medium": self.medium,
+            "network": list(self.network),
+            "power": self.power,
+            "microphone_profile": self.microphone_profile,
+            "microphones_expected": self.microphones_expected,
+        }
+
+    @classmethod
+    def from_provisioned_doc(cls, doc: dict[str, Any] | None) -> HardwareExpected:
+        """Parse expectations from ``update/provisioned.json``, falling back to R4 defaults."""
+        if not isinstance(doc, dict):
+            return cls()
+        raw_mics = doc.get("microphones_expected", 1)
+        mics = (
+            raw_mics
+            if isinstance(raw_mics, int) and not isinstance(raw_mics, bool) and raw_mics >= 0
+            else 1
+        )
+        hw = doc.get("hardware_expected")
+        if not isinstance(hw, dict):
+            return cls(microphones_expected=mics)
+
+        raw_ram = hw.get("ram_gib_min", 4)
+        ram_gib_min = (
+            raw_ram
+            if isinstance(raw_ram, int) and not isinstance(raw_ram, bool) and raw_ram >= 1
+            else 4
+        )
+
+        raw_fan = hw.get("fan", True)
+        fan = raw_fan if isinstance(raw_fan, bool) else True
+
+        raw_med = hw.get("medium", "any")
+        medium: MediumKindExpected = (
+            raw_med if isinstance(raw_med, str) and raw_med in _VALID_MEDIUM_KINDS else "any"
+        )
+
+        raw_net = hw.get("network")
+        if isinstance(raw_net, list) and all(
+            isinstance(x, str) and x in _VALID_NETWORK_KINDS for x in raw_net
+        ):
+            network = tuple(dict.fromkeys(raw_net))
+        else:
+            network = ("ethernet",)
+
+        raw_power = hw.get("power", "supply")
+        power: PowerKindExpected = (
+            raw_power
+            if isinstance(raw_power, str) and raw_power in _VALID_POWER_KINDS
+            else "supply"
+        )
+
+        raw_prof = hw.get("microphone_profile")
+        mic_profile = raw_prof if isinstance(raw_prof, str) and raw_prof.strip() else None
+
+        return cls(
+            ram_gib_min=ram_gib_min,
+            fan=fan,
+            medium=medium,
+            network=network,
+            power=power,
+            microphone_profile=mic_profile,
+            microphones_expected=mics,
+        )
+
+
+def _make_check(
+    name: str,
+    status: CheckStatus,
+    summary: str,
+    *,
+    remedy: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "status": status,
+        "summary": summary,
+        "remedy": remedy,
+        "details": details or {},
+    }
+
+
+def _read_cgroup_memory_limit_mib(env: HardwareEnvironment) -> int | None:
+    """Read the effective cgroup v2 ``min(memory.high, memory.max)`` in MiB, or ``None``."""
+    cg_text = read_text_opt(env.proc_root / "self" / "cgroup")
+    if cg_text is None:
+        return None
+    rel_path: str | None = None
+    for line in cg_text.splitlines():
+        if line.startswith("0::"):
+            rel_path = line[3:].strip().lstrip("/")
+            break
+    if rel_path is None:
+        return None
+    cg_dir = (
+        env.sys_root / "fs" / "cgroup" / rel_path if rel_path else env.sys_root / "fs" / "cgroup"
+    )
+    limits_mib: list[int] = []
+    for filename in ("memory.high", "memory.max"):
+        raw = read_text_opt(cg_dir / filename)
+        if raw is None or raw == "max":
+            continue
+        if raw.isdigit():
+            val_bytes = int(raw)
+            if val_bytes > 0:
+                limits_mib.append(val_bytes // (1024 * 1024))
+    return min(limits_mib) if limits_mib else None
+
+
+def compute_memory_test_mib(env: HardwareEnvironment, *, available_mib: int) -> int:
+    """Compute pattern test size: <= 40 % of available RAM, bounded by cgroup limit (R2)."""
+    forty_pct = int(available_mib * 0.40)
+    budget = min(forty_pct, env.mem_test_max_mib)
+    cg_limit = _read_cgroup_memory_limit_mib(env)
+    if cg_limit is not None:
+        cg_budget = max(0, cg_limit - CGROUP_MEMORY_HEADROOM_MIB)
+        budget = min(budget, cg_budget)
+    return max(0, budget)
+
+
+def check_bootloader(inventory: dict[str, Any]) -> dict[str, Any]:
+    """Check Pi 5 bootloader build date >= 2025-03-10 (R2)."""
+    bl = inventory.get("bootloader") or {}
+    build_date = bl.get("build_date")
+    if not isinstance(build_date, str) or not build_date:
+        return _make_check(
+            "bootloader",
+            "warn",
+            "bootloader build date not readable",
+            remedy="verify that the Raspberry Pi 5 EEPROM bootloader is 2025-03-10 or later",
+            details={"build_date": None, "min_date": MIN_BOOTLOADER_DATE},
+        )
+    if build_date < MIN_BOOTLOADER_DATE:
+        return _make_check(
+            "bootloader",
+            "fail",
+            f"bootloader date {build_date} is older than {MIN_BOOTLOADER_DATE}",
+            remedy="update the Raspberry Pi 5 EEPROM bootloader at the bench",
+            details={"build_date": build_date, "min_date": MIN_BOOTLOADER_DATE},
+        )
+    return _make_check(
+        "bootloader",
+        "ok",
+        f"bootloader date {build_date} (>= {MIN_BOOTLOADER_DATE})",
+        details={"build_date": build_date, "min_date": MIN_BOOTLOADER_DATE},
+    )
+
+
+def check_memory(
+    env: HardwareEnvironment,
+    inventory: dict[str, Any],
+    expected: HardwareExpected,
+    *,
+    stop_flag: StopFlag | None = None,
+) -> dict[str, Any]:
+    """Verify installed RAM >= expected GiB and run a bounded mmap pattern test (R2, R4)."""
+    mem = inventory.get("memory") or {}
+    total_mib = mem.get("total_mib")
+    _tot, avail_mib = read_meminfo_mib(env)
+    min_usable_mib = int(expected.ram_gib_min * 1024 * RAM_USABLE_RATIO)
+    if not isinstance(total_mib, int):
+        return _make_check(
+            "memory",
+            "fail",
+            "installed RAM could not be read from /proc/meminfo",
+            remedy="check system memory reporting",
+            details={"expected_gib_min": expected.ram_gib_min},
+        )
+    if total_mib < min_usable_mib:
+        return _make_check(
+            "memory",
+            "fail",
+            f"installed RAM {total_mib} MiB is below expected {expected.ram_gib_min} GiB",
+            remedy=f"use a board with at least {expected.ram_gib_min} GiB RAM or adjust the batch",
+            details={
+                "total_mib": total_mib,
+                "expected_gib_min": expected.ram_gib_min,
+                "min_usable_mib": min_usable_mib,
+            },
+        )
+    if avail_mib is None:
+        return _make_check(
+            "memory",
+            "warn",
+            f"{total_mib} MiB installed; available RAM unreadable so pattern test skipped",
+            remedy="check /proc/meminfo MemAvailable",
+            details={"total_mib": total_mib, "tested_mib": 0},
+        )
+
+    test_mib = compute_memory_test_mib(env, available_mib=avail_mib)
+    if test_mib < 1:
+        return _make_check(
+            "memory",
+            "skipped",
+            f"{total_mib} MiB installed; pattern test skipped (unit/available budget < 1 MiB)",
+            details={"total_mib": total_mib, "available_mib": avail_mib, "tested_mib": 0},
+        )
+
+    mib_bytes = 1024 * 1024
+    base_pattern = os.urandom(mib_bytes)
+    bad_blocks = 0
+    interrupted = False
+    try:
+        with mmap.mmap(-1, test_mib * mib_bytes) as buf:
+            for idx in range(test_mib):
+                if stop_flag is not None and stop_flag.requested:
+                    interrupted = True
+                    break
+                tag = idx.to_bytes(4, "big")
+                chunk = tag + base_pattern[4:]
+                start = idx * mib_bytes
+                buf[start : start + mib_bytes] = chunk
+            if not interrupted:
+                for idx in range(test_mib):
+                    if stop_flag is not None and stop_flag.requested:
+                        interrupted = True
+                        break
+                    tag = idx.to_bytes(4, "big")
+                    expected_chunk = tag + base_pattern[4:]
+                    start = idx * mib_bytes
+                    if buf[start : start + mib_bytes] != expected_chunk:
+                        bad_blocks += 1
+    except OSError as exc:
+        return _make_check(
+            "memory",
+            "fail",
+            f"memory pattern test failed to allocate {test_mib} MiB: {exc}",
+            remedy="check memory limits and board RAM",
+            details={"total_mib": total_mib, "tested_mib": test_mib},
+        )
+
+    if interrupted:
+        return _make_check(
+            "memory",
+            "fail",
+            "memory test interrupted by termination signal",
+            remedy="re-run 'silvasonic-hardware bench' to complete the memory test",
+            details={"total_mib": total_mib, "tested_mib": test_mib},
+        )
+    if bad_blocks > 0:
+        return _make_check(
+            "memory",
+            "fail",
+            f"{bad_blocks} bad 1 MiB block(s) detected in {test_mib} MiB pattern test",
+            remedy="replace the Raspberry Pi 5 board (RAM fault)",
+            details={"total_mib": total_mib, "tested_mib": test_mib, "bad_blocks": bad_blocks},
+        )
+    return _make_check(
+        "memory",
+        "ok",
+        f"{total_mib} MiB installed, {test_mib} MiB pattern test passed",
+        details={"total_mib": total_mib, "tested_mib": test_mib, "bad_blocks": 0},
+    )
+
+
+def check_fan(
+    env: HardwareEnvironment,
+    expected: HardwareExpected,
+    *,
+    stop_flag: StopFlag | None = None,
+) -> dict[str, Any]:
+    """Drive pwm-fan to max_state, confirm speed rises > 2000 rpm, always restore state (R2)."""
+    if not expected.fan:
+        return _make_check(
+            "fan",
+            "skipped",
+            "fan not expected by station configuration",
+            details={"expected": False},
+        )
+
+    idle_rpm = read_fan_rpm(env)
+    if idle_rpm is None:
+        return _make_check(
+            "fan",
+            "fail",
+            "no speed measured",
+            remedy="check that its plug sits in the board's fan header",
+            details={"idle_rpm": None, "peak_rpm": None},
+        )
+
+    cdev = find_fan_cooling_device(env)
+    if cdev is None:
+        return _make_check(
+            "fan",
+            "fail",
+            f"{idle_rpm} rpm measured, but pwm-fan cooling device is missing",
+            remedy="check the board's fan header and kernel pwm-fan driver",
+            details={"idle_rpm": idle_rpm, "peak_rpm": None},
+        )
+
+    cur_state_path = cdev / "cur_state"
+    max_state_path = cdev / "max_state"
+    prev_state = read_text_opt(cur_state_path)
+    max_state = read_text_opt(max_state_path)
+    if prev_state is None or max_state is None:
+        return _make_check(
+            "fan",
+            "fail",
+            f"{idle_rpm} rpm measured, but fan state cannot be read",
+            remedy="check pwm-fan sysfs permissions and hardware",
+            details={"idle_rpm": idle_rpm, "peak_rpm": None},
+        )
+
+    zone = find_cpu_thermal_zone(env)
+    policy_path = (zone / "policy") if zone is not None else None
+    avail_policies_path = (zone / "available_policies") if zone is not None else None
+    prev_policy = read_text_opt(policy_path) if policy_path is not None else None
+    avail_policies = (
+        (read_text_opt(avail_policies_path) or "").split() if avail_policies_path else []
+    )
+    switched_policy = False
+    peak_rpm = idle_rpm
+    interrupted = False
+
+    try:
+        if (
+            policy_path is not None
+            and prev_policy is not None
+            and "user_space" in avail_policies
+            and prev_policy != "user_space"
+        ):
+            policy_path.write_text("user_space\n", encoding="utf-8")
+            switched_policy = True
+
+        for _ in range(max(1, env.fan_sample_count)):
+            if stop_flag is not None and stop_flag.requested:
+                interrupted = True
+                break
+            cur_state_path.write_text(f"{max_state}\n", encoding="utf-8")
+            env.sleep(env.fan_sample_interval_s)
+            if stop_flag is not None and stop_flag.requested:
+                interrupted = True
+                break
+            cur_rpm = read_fan_rpm(env)
+            if cur_rpm is not None and cur_rpm > peak_rpm:
+                peak_rpm = cur_rpm
+    except OSError as exc:
+        return _make_check(
+            "fan",
+            "fail",
+            f"fan control failed ({exc})",
+            remedy="check that its plug sits in the board's fan header",
+            details={"idle_rpm": idle_rpm, "peak_rpm": peak_rpm},
+        )
+    finally:
+        # Always restore BOTH cooling state and thermal governor (R2), independently.
+        with contextlib.suppress(OSError):
+            cur_state_path.write_text(f"{prev_state}\n", encoding="utf-8")
+        if switched_policy and policy_path is not None and prev_policy is not None:
+            with contextlib.suppress(OSError):
+                policy_path.write_text(f"{prev_policy}\n", encoding="utf-8")
+
+    if interrupted:
+        return _make_check(
+            "fan",
+            "fail",
+            "fan test interrupted by termination signal (state and governor restored)",
+            remedy="re-run 'silvasonic-hardware bench' to complete the fan check",
+            details={"idle_rpm": idle_rpm, "peak_rpm": peak_rpm},
+        )
+
+    already_at_max = prev_state == max_state
+    rose = peak_rpm > idle_rpm or (already_at_max and peak_rpm > MIN_FAN_PEAK_RPM)
+    if not rose or peak_rpm <= MIN_FAN_PEAK_RPM:
+        return _make_check(
+            "fan",
+            "fail",
+            f"fan speed did not rise above {MIN_FAN_PEAK_RPM} rpm "
+            f"({idle_rpm} rpm before, {peak_rpm} rpm at max state)",
+            remedy=(
+                "check that its plug sits in the board's fan header and that the blades turn freely"
+            ),
+            details={"idle_rpm": idle_rpm, "peak_rpm": peak_rpm},
+        )
+
+    return _make_check(
+        "fan",
+        "ok",
+        f"{idle_rpm} rpm idle, {peak_rpm} rpm at max state",
+        details={"idle_rpm": idle_rpm, "peak_rpm": peak_rpm},
+    )
+
+
+def check_medium(
+    env: HardwareEnvironment,
+    inventory: dict[str, Any],
+    expected: HardwareExpected,
+    *,
+    stop_flag: StopFlag | None = None,
+) -> dict[str, Any]:
+    """Verify boot medium kind and 256 MiB write/fdatasync/readback test on ``/data`` (R2)."""
+    boot_med = inventory.get("boot_medium") or {}
+    actual_kind = boot_med.get("kind")
+    if expected.medium != "any" and actual_kind != expected.medium:
+        return _make_check(
+            "medium",
+            "fail",
+            f"booted from {actual_kind or 'unknown'} medium, expected {expected.medium}",
+            remedy=f"check the boot order and verify the station boots from {expected.medium}",
+            details={"expected_kind": expected.medium, "actual_kind": actual_kind},
+        )
+
+    target_dir = env.data_dir / "update" if (env.data_dir / "update").is_dir() else env.data_dir
+    try:
+        free_bytes = env.free_space_bytes(target_dir)
+    except OSError as exc:
+        return _make_check(
+            "medium",
+            "fail",
+            f"cannot check free space on {target_dir}: {exc}",
+            remedy="verify that the /data partition is mounted read-write",
+            details={"expected_kind": expected.medium, "actual_kind": actual_kind},
+        )
+
+    if free_bytes < MIN_MEDIUM_FREE_BYTES:
+        free_gib = free_bytes / (1024**3)
+        return _make_check(
+            "medium",
+            "skipped",
+            f"less than 2 GiB free on /data ({free_gib:.2f} GiB available)",
+            details={
+                "expected_kind": expected.medium,
+                "actual_kind": actual_kind,
+                "free_bytes": free_bytes,
+            },
+        )
+
+    total_mib = max(1, env.medium_test_mib)
+    chunk_mib = max(1, min(env.medium_chunk_mib, total_mib))
+    chunk_count = max(1, total_mib // chunk_mib)
+    actual_total_mib = chunk_count * chunk_mib
+    chunk_bytes = chunk_mib * 1024 * 1024
+
+    set_idle_io_priority()
+    base_chunk = os.urandom(chunk_bytes)
+    expected_digests: list[bytes] = []
+
+    fd = -1
+    temp_path: Path | None = None
+    try:
+        fd, raw_path = tempfile.mkstemp(prefix=".hwcheck-", dir=str(target_dir))
+        temp_path = Path(raw_path)
+
+        write_start = env.monotonic()
+        worst_chunk_s = 0.0
+        bytes_written = 0
+        timed_out_write = False
+        interrupted = False
+
+        for idx in range(chunk_count):
+            if stop_flag is not None and stop_flag.requested:
+                interrupted = True
+                break
+            tag = idx.to_bytes(4, "big")
+            block = tag + base_chunk[4:]
+            expected_digests.append(hashlib.sha256(block).digest())
+
+            c_start = env.monotonic()
+            view = memoryview(block)
+            pos = 0
+            while pos < len(view):
+                written = os.write(fd, view[pos:])
+                if written <= 0:
+                    raise OSError("short write to /data")
+                pos += written
+            os.fdatasync(fd)
+            c_elapsed = max(0.0, env.monotonic() - c_start)
+            if c_elapsed > worst_chunk_s:
+                worst_chunk_s = c_elapsed
+            bytes_written += chunk_bytes
+            if env.monotonic() - write_start > MEDIUM_WRITE_MAX_SECONDS:
+                timed_out_write = True
+                break
+
+        write_elapsed = max(env.monotonic() - write_start, 1e-6)
+        written_mib = bytes_written / (1024 * 1024)
+        write_mib_s = written_mib / write_elapsed
+
+        if interrupted:
+            return _make_check(
+                "medium",
+                "fail",
+                "medium test interrupted by termination signal",
+                remedy="re-run 'silvasonic-hardware bench' to complete the medium test",
+                details={"written_mib": round(written_mib, 1)},
+            )
+        if timed_out_write:
+            return _make_check(
+                "medium",
+                "fail",
+                f"write speed {write_mib_s:.1f} MiB/s is below 10 MiB/s (exceeded write budget)",
+                remedy="replace the storage medium with an endurance SD card or NVMe SSD",
+                details={
+                    "write_mib_s": round(write_mib_s, 2),
+                    "written_mib": round(written_mib, 1),
+                },
+            )
+
+        # Drop page cache before reading back so we verify data from the medium itself (R2).
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if fadvise is not None and dontneed is not None:
+            with contextlib.suppress(OSError):
+                fadvise(fd, 0, 0, dontneed)
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        read_start = env.monotonic()
+        read_ok = True
+        for idx in range(chunk_count):
+            if stop_flag is not None and stop_flag.requested:
+                interrupted = True
+                break
+            chunks_read: list[bytes] = []
+            remaining = chunk_bytes
+            while remaining > 0:
+                piece = os.read(fd, remaining)
+                if not piece:
+                    read_ok = False
+                    break
+                chunks_read.append(piece)
+                remaining -= len(piece)
+            if not read_ok:
+                break
+            got = b"".join(chunks_read)
+            if hashlib.sha256(got).digest() != expected_digests[idx]:
+                read_ok = False
+                break
+            if env.monotonic() - read_start > MEDIUM_READ_MAX_SECONDS:
+                read_ok = False
+                break
+        read_elapsed = max(env.monotonic() - read_start, 1e-6)
+        read_mib_s = actual_total_mib / read_elapsed
+    except OSError as exc:
+        return _make_check(
+            "medium",
+            "fail",
+            f"storage medium I/O error on /data: {exc}",
+            remedy="replace the storage medium",
+            details={"expected_kind": expected.medium, "actual_kind": actual_kind},
+        )
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if temp_path is not None:
+            with contextlib.suppress(OSError):
+                temp_path.unlink(missing_ok=True)
+
+    if interrupted:
+        return _make_check(
+            "medium",
+            "fail",
+            "medium test interrupted during read-back",
+            remedy="re-run 'silvasonic-hardware bench' to complete the medium test",
+        )
+    if not read_ok:
+        return _make_check(
+            "medium",
+            "fail",
+            f"read-back verification mismatch after writing {actual_total_mib} MiB on /data",
+            remedy="replace the storage medium (data corruption detected)",
+            details={
+                "actual_kind": actual_kind,
+                "write_mib_s": round(write_mib_s, 2),
+                "read_mib_s": round(read_mib_s, 2),
+                "tested_mib": actual_total_mib,
+            },
+        )
+    if write_mib_s < MIN_MEDIUM_WRITE_MIB_S:
+        return _make_check(
+            "medium",
+            "fail",
+            f"write speed {write_mib_s:.1f} MiB/s is below 10 MiB/s on /data",
+            remedy="replace the storage medium with a faster endurance card or NVMe SSD",
+            details={
+                "actual_kind": actual_kind,
+                "write_mib_s": round(write_mib_s, 2),
+                "read_mib_s": round(read_mib_s, 2),
+                "slowest_chunk_ms": round(worst_chunk_s * 1000.0, 1),
+                "tested_mib": actual_total_mib,
+            },
+        )
+    return _make_check(
+        "medium",
+        "ok",
+        f"{actual_kind or 'medium'} write {write_mib_s:.1f} MiB/s, read {read_mib_s:.1f} MiB/s "
+        f"({actual_total_mib} MiB verified)",
+        details={
+            "actual_kind": actual_kind,
+            "write_mib_s": round(write_mib_s, 2),
+            "read_mib_s": round(read_mib_s, 2),
+            "slowest_chunk_ms": round(worst_chunk_s * 1000.0, 1),
+            "tested_mib": actual_total_mib,
+        },
+    )
+
+
+def _cpu_burn_worker(duration_s: float) -> None:
+    """CPU stress worker running at the lowest CPU and I/O priority (D5)."""
+    set_lowest_cpu_priority()
+    set_idle_io_priority()
+    end = time.monotonic() + duration_s
+    while time.monotonic() < end:
+        math.factorial(3000)
+
+
+def _run_default_cpu_load(
+    env: HardwareEnvironment,
+    duration_s: float,
+    stop_flag: StopFlag | None,
+    on_tick: list[float],
+    fan_peaks: list[int],
+) -> bool:
+    """Spawn one lowest-priority burn worker per CPU core for ``duration_s`` seconds."""
+    n_workers = max(1, env.cpu_count())
+    procs = [
+        multiprocessing.Process(target=_cpu_burn_worker, args=(duration_s,))
+        for _ in range(n_workers)
+    ]
+    interrupted = False
+    try:
+        for p in procs:
+            p.start()
+        end = env.monotonic() + duration_s
+        while env.monotonic() < end:
+            if stop_flag is not None and stop_flag.requested:
+                interrupted = True
+                break
+            cur_t = read_temperature_c(env)
+            if cur_t is not None:
+                on_tick.append(cur_t)
+            cur_rpm = read_fan_rpm(env)
+            if cur_rpm is not None:
+                fan_peaks.append(cur_rpm)
+            remaining = end - env.monotonic()
+            if remaining > 0:
+                env.sleep(min(1.0, remaining))
+    finally:
+        if interrupted:
+            for p in procs:
+                if p.is_alive():
+                    with contextlib.suppress(OSError):
+                        p.terminate()
+        for p in procs:
+            p.join(timeout=5.0)
+            if p.is_alive():
+                with contextlib.suppress(OSError):
+                    p.kill()
+                p.join(timeout=2.0)
+    return interrupted
+
+
+def check_thermal(
+    env: HardwareEnvironment,
+    *,
+    stop_flag: StopFlag | None = None,
+) -> dict[str, Any]:
+    """Run 30 s full CPU load at lowest weight; fail at >= 80 °C or new throttle/UV flags (R2)."""
+    temp_before = read_temperature_c(env)
+    throttled_before = read_throttled_raw(env)
+    temps: list[float] = [temp_before] if temp_before is not None else []
+    fan_peaks: list[int] = []
+    rpm_before = read_fan_rpm(env)
+    if rpm_before is not None:
+        fan_peaks.append(rpm_before)
+
+    interrupted = False
+    if env.load_runner is not None:
+        env.load_runner(env.load_duration_s, stop_flag)
+        if stop_flag is not None and stop_flag.requested:
+            interrupted = True
+    else:
+        interrupted = _run_default_cpu_load(env, env.load_duration_s, stop_flag, temps, fan_peaks)
+
+    temp_after = read_temperature_c(env)
+    if temp_after is not None:
+        temps.append(temp_after)
+    rpm_after = read_fan_rpm(env)
+    if rpm_after is not None:
+        fan_peaks.append(rpm_after)
+    throttled_after = read_throttled_raw(env)
+
+    peak_temp = max(temps) if temps else None
+    peak_rpm = max(fan_peaks) if fan_peaks else None
+
+    if interrupted:
+        return _make_check(
+            "thermal",
+            "fail",
+            "thermal load test interrupted by termination signal",
+            remedy="re-run 'silvasonic-hardware bench' to complete the thermal check",
+            details={"temp_before_c": temp_before, "peak_temp_c": peak_temp},
+        )
+
+    # Check for any NEW undervoltage/throttling flag or currently active flag during load.
+    new_flags = 0
+    if throttled_after is not None:
+        before_val = throttled_before if throttled_before is not None else 0
+        new_flags = (throttled_after & ~before_val) | (throttled_after & 0xF)
+
+    if new_flags != 0:
+        return _make_check(
+            "thermal",
+            "fail",
+            f"new undervoltage or throttling flags during load (0x{throttled_after:x})",
+            remedy="check the power supply, heatsink, and fan cooling",
+            details={
+                "temp_before_c": temp_before,
+                "peak_temp_c": peak_temp,
+                "peak_fan_rpm": peak_rpm,
+                "throttled_before": f"0x{throttled_before:x}"
+                if throttled_before is not None
+                else None,
+                "throttled_after": (
+                    f"0x{throttled_after:x}" if throttled_after is not None else None
+                ),
+                "new_flags": f"0x{new_flags:x}",
+            },
+        )
+
+    if peak_temp is None:
+        return _make_check(
+            "thermal",
+            "skipped",
+            "thermal sensor not readable",
+            details={"temp_before_c": None, "peak_temp_c": None},
+        )
+
+    if peak_temp >= MAX_THERMAL_TEMP_C:
+        return _make_check(
+            "thermal",
+            "fail",
+            f"peak temperature {peak_temp:.1f} °C reached >= {MAX_THERMAL_TEMP_C:.0f} °C "
+            f"under {env.load_duration_s:.0f} s full load",
+            remedy="check the heatsink mounting, thermal pad, and fan airflow",
+            details={
+                "temp_before_c": temp_before,
+                "peak_temp_c": peak_temp,
+                "peak_fan_rpm": peak_rpm,
+            },
+        )
+
+    return _make_check(
+        "thermal",
+        "ok",
+        f"{temp_before:.1f} °C before, {peak_temp:.1f} °C peak under "
+        f"{env.load_duration_s:.0f} s full load"
+        if temp_before is not None
+        else f"{peak_temp:.1f} °C peak under {env.load_duration_s:.0f} s full load",
+        details={
+            "temp_before_c": temp_before,
+            "peak_temp_c": peak_temp,
+            "peak_fan_rpm": peak_rpm,
+        },
+    )
+
+
+def check_power(inventory: dict[str, Any], expected: HardwareExpected) -> dict[str, Any]:
+    """Fail on undervoltage; warn on < 5 A for ``supply``, ok with value for ``poe`` (R2)."""
+    thr = inventory.get("throttling") or {}
+    uv_now = thr.get("undervoltage_now")
+    uv_occ = thr.get("undervoltage_occurred")
+    raw_hex = thr.get("raw_hex")
+    pwr = inventory.get("power") or {}
+    max_cur = pwr.get("max_current_ma")
+    usb_en = pwr.get("usb_max_current_enable")
+
+    if uv_now is True or uv_occ is True:
+        return _make_check(
+            "power",
+            "fail",
+            f"undervoltage detected (flags {raw_hex or 'alarm'})",
+            remedy="check the power supply, USB-C cable, or PoE HAT/splitter",
+            details={
+                "expected_power": expected.power,
+                "max_current_ma": max_cur,
+                "usb_max_current_enable": usb_en,
+                "throttled_hex": raw_hex,
+            },
+        )
+
+    if expected.power == "poe":
+        cur_text = (
+            f"{max_cur} mA negotiated" if isinstance(max_cur, int) else "USB-C current not reported"
+        )
+        return _make_check(
+            "power",
+            "ok",
+            f"PoE expected; {cur_text}",
+            details={
+                "expected_power": "poe",
+                "max_current_ma": max_cur,
+                "usb_max_current_enable": usb_en,
+            },
+        )
+
+    if not isinstance(max_cur, int):
+        return _make_check(
+            "power",
+            "warn",
+            "negotiated supply current not readable",
+            remedy="verify a 5 V / 5 A USB-C PD power supply is connected",
+            details={"expected_power": "supply", "max_current_ma": None},
+        )
+
+    if max_cur < MIN_SUPPLY_CURRENT_MA:
+        return _make_check(
+            "power",
+            "warn",
+            f"{max_cur} mA negotiated (below {MIN_SUPPLY_CURRENT_MA} mA)",
+            remedy="use a 5 V / 5 A USB-C PD power supply and cable",
+            details={
+                "expected_power": "supply",
+                "max_current_ma": max_cur,
+                "usb_max_current_enable": usb_en,
+            },
+        )
+
+    return _make_check(
+        "power",
+        "ok",
+        f"{max_cur} mA negotiated (USB max current {'on' if usb_en else 'off'})",
+        details={
+            "expected_power": "supply",
+            "max_current_ma": max_cur,
+            "usb_max_current_enable": usb_en,
+        },
+    )
+
+
+def _nmcli_devices(env: HardwareEnvironment) -> list[tuple[str, str, str]]:
+    """Query NetworkManager device states without requesting SSIDs/connection names (R6)."""
+    proc = env.cmd_runner(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"])
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    out: list[tuple[str, str, str]] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(":")
+        if len(parts) < 3:
+            continue
+        dev, dev_type, state = parts[0].strip(), parts[1].strip().lower(), parts[2].strip().lower()
+        if dev and dev_type in _VALID_NETWORK_KINDS:
+            out.append((dev, dev_type, state))
+    return out
+
+
+def check_network(
+    env: HardwareEnvironment,
+    expected: HardwareExpected,
+    *,
+    stop_flag: StopFlag | None = None,
+) -> dict[str, Any]:
+    """Wait up to 90 s for all expected kinds to be connected in NM with addresses at once (R2)."""
+    expected_kinds = tuple(dict.fromkeys(expected.network))
+    if not expected_kinds:
+        return _make_check(
+            "network",
+            "skipped",
+            "no network interface expected by station configuration",
+            details={"expected": []},
+        )
+
+    deadline = env.monotonic() + env.network_timeout_s
+    connect_attempted: set[str] = set()
+    connected_by_kind: dict[str, str] = {}
+    interrupted = False
+
+    while True:
+        nm_devs = _nmcli_devices(env)
+        connected_by_kind = {}
+        for dev, kind, state in nm_devs:
+            if kind not in expected_kinds:
+                continue
+            if state == "connected" or state.startswith("connected "):
+                if has_global_ip_address(env, dev) is True:
+                    connected_by_kind.setdefault(kind, dev)
+            elif state == "disconnected" and dev not in connect_attempted:
+                connect_attempted.add(dev)
+                env.cmd_runner(["nmcli", "-w", "10", "dev", "connect", dev])
+
+        if all(k in connected_by_kind for k in expected_kinds):
+            break
+        if stop_flag is not None and stop_flag.requested:
+            interrupted = True
+            break
+        remaining = deadline - env.monotonic()
+        if remaining <= 0:
+            break
+        env.sleep(min(2.0, remaining))
+
+    if interrupted:
+        return _make_check(
+            "network",
+            "fail",
+            "network check interrupted by termination signal",
+            remedy="re-run 'silvasonic-hardware bench' to complete the network check",
+        )
+
+    missing = [k for k in expected_kinds if k not in connected_by_kind]
+    if missing:
+        missing_str = ", ".join(missing)
+        remedies: list[str] = []
+        if "ethernet" in missing:
+            remedies.append("check the Ethernet cable and switch port")
+        if "wifi" in missing:
+            remedies.append("check the Wi-Fi credentials, country setting, and access point")
+        return _make_check(
+            "network",
+            "fail",
+            f"{missing_str} not activated in NetworkManager with an address within "
+            f"{env.network_timeout_s:.0f} s",
+            remedy="; ".join(remedies) or "check network connectivity",
+            details={
+                "expected": list(expected_kinds),
+                "connected": {k: v for k, v in sorted(connected_by_kind.items())},
+                "missing": missing,
+            },
+        )
+
+    details: dict[str, Any] = {
+        "expected": list(expected_kinds),
+        "connected": {k: v for k, v in sorted(connected_by_kind.items())},
+    }
+
+    if "ethernet" in connected_by_kind:
+        eth_dev = connected_by_kind["ethernet"]
+        raw_speed = read_int_opt(env.sys_root / "class" / "net" / eth_dev / "speed")
+        speed_mbps = raw_speed if raw_speed is not None and raw_speed > 0 else None
+        details["ethernet_speed_mbps"] = speed_mbps
+        if speed_mbps is not None and speed_mbps < 100:
+            return _make_check(
+                "network",
+                "fail",
+                f"ethernet ({eth_dev}) link speed {speed_mbps} Mbit/s is below 100 Mbit/s",
+                remedy="check the Ethernet cable and switch port",
+                details=details,
+            )
+        if speed_mbps is not None and speed_mbps < 1000:
+            return _make_check(
+                "network",
+                "warn",
+                f"ethernet ({eth_dev}) link speed {speed_mbps} Mbit/s is below 1000 Mbit/s",
+                remedy="check the Ethernet cable (Cat5e or better) and switch port",
+                details=details,
+            )
+        if speed_mbps is None:
+            return _make_check(
+                "network",
+                "warn",
+                f"all expected interfaces active ({', '.join(expected_kinds)}); "
+                f"ethernet ({eth_dev}) link speed not readable",
+                remedy="verify the Ethernet link speed on the switch",
+                details=details,
+            )
+        return _make_check(
+            "network",
+            "ok",
+            f"all expected interfaces active ({', '.join(expected_kinds)}), "
+            f"ethernet {speed_mbps} Mbit/s",
+            details=details,
+        )
+
+    return _make_check(
+        "network",
+        "ok",
+        f"all expected interfaces active ({', '.join(expected_kinds)})",
+        details=details,
+    )
+
+
+def _read_boot_btime(env: HardwareEnvironment) -> int | None:
+    text = read_text_opt(env.proc_root / "stat")
+    if text is None:
+        return None
+    m = _BTIME_RE.search(text)
+    return int(m.group(1)) if m else None
+
+
+def _find_promoted_segments_since_boot(env: HardwareEnvironment) -> list[Path]:
+    """Return the newest promoted FLAC/WAV segment per Recorder workspace since this boot."""
+    rec_root = env.recorder_data_dir
+    if not rec_root.is_dir():
+        return []
+    btime = _read_boot_btime(env)
+    newest_by_ws: dict[str, tuple[float, Path]] = {}
+    with contextlib.suppress(OSError):
+        for ws_dir in sorted(rec_root.iterdir()):
+            if not ws_dir.is_dir():
+                continue
+            raw_dir = ws_dir / "data" / "raw"
+            if not raw_dir.is_dir():
+                continue
+            for ext in ("*.flac", "*.wav"):
+                for cand in raw_dir.rglob(ext):
+                    if cand.name.endswith((".part.flac", ".part.wav")):
+                        continue
+                    try:
+                        st = cand.stat()
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                        continue
+                    if btime is not None and st.st_mtime < btime - 2.0:
+                        continue
+                    prev = newest_by_ws.get(ws_dir.name)
+                    if prev is None or st.st_mtime > prev[0]:
+                        newest_by_ws[ws_dir.name] = (st.st_mtime, cand)
+    return [pair[1] for _ws, pair in sorted(newest_by_ws.items())]
+
+
+def _analyze_segment_subprocess(env: HardwareEnvironment, segment_path: Path) -> dict[str, Any]:
+    if env.signal_analyzer is not None:
+        return env.signal_analyzer(segment_path)
+    cmd = [
+        str(env.release_python),
+        "-I",
+        "-B",
+        "-c",
+        _SIGNAL_ANALYZE_SCRIPT,
+        str(segment_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30.0)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(f"signal decode failed: {detail}")
+    parsed = json.loads(proc.stdout)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("signal decoder returned non-object JSON")
+    return parsed
+
+
+def check_microphone(
+    env: HardwareEnvironment,
+    inventory: dict[str, Any],
+    expected: HardwareExpected,
+) -> dict[str, Any]:
+    """Verify capture count, profile USB match, and promoted segment audio signal (R2, D5)."""
+    if expected.microphones_expected == 0:
+        return _make_check(
+            "microphone",
+            "skipped",
+            "no microphones expected",
+            details={"expected_count": 0},
+        )
+
+    devices = list(inventory.get("audio_devices") or [])
+    if len(devices) != expected.microphones_expected:
+        return _make_check(
+            "microphone",
+            "fail",
+            f"found {len(devices)} capture USB audio device(s), expected "
+            f"{expected.microphones_expected}",
+            remedy="check the USB microphone connection and hub power",
+            details={
+                "expected_count": expected.microphones_expected,
+                "found_count": len(devices),
+            },
+        )
+
+    profile_slug = expected.microphone_profile
+    if profile_slug and profile_slug != "generic_usb":
+        rules = load_profile_match_rules(env.profiles_dir, profile_slug)
+        if rules is None or not rules.has_criteria():
+            return _make_check(
+                "microphone",
+                "fail",
+                f"expected microphone profile {profile_slug!r} has no match rules in release",
+                remedy="check the batch file's microphone_profile against the release profiles",
+                details={"expected_profile": profile_slug},
+            )
+        if not any(device_matches_profile(d, rules) for d in devices):
+            found_ids = [d.get("usb_id") or d.get("name") for d in devices]
+            return _make_check(
+                "microphone",
+                "fail",
+                f"no connected microphone matches expected profile {profile_slug!r} "
+                f"(found: {', '.join(str(x) for x in found_ids)})",
+                remedy=f"connect a {profile_slug} microphone or update the batch profile",
+                details={
+                    "expected_profile": profile_slug,
+                    "found_devices": found_ids,
+                },
+            )
+
+    segments = _find_promoted_segments_since_boot(env)
+    if not segments:
+        return _make_check(
+            "microphone",
+            "fail",
+            "no promoted audio segment found since this boot",
+            remedy="check that silvasonic-recorder is running and writing segments to /data",
+            details={"expected_count": expected.microphones_expected, "segments_checked": 0},
+        )
+
+    clipped_any = False
+    analyzed: list[dict[str, Any]] = []
+    for seg_path in segments[: expected.microphones_expected]:
+        try:
+            metrics = _analyze_segment_subprocess(env, seg_path)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            return _make_check(
+                "microphone",
+                "fail",
+                f"could not decode promoted segment {seg_path.name}: {exc}",
+                remedy="check Recorder output format and release soundfile environment",
+                details={"segment": seg_path.name},
+            )
+        analyzed.append(
+            {
+                "segment": seg_path.name,
+                "sample_rate": metrics.get("sample_rate"),
+                "channels": metrics.get("channels"),
+                "samples": metrics.get("samples"),
+                "peak": round(float(metrics.get("peak", 0.0)), 4),
+                "rms": round(float(metrics.get("rms", 0.0)), 6),
+                "clip_ratio": round(float(metrics.get("clip_ratio", 0.0)), 6),
+            }
+        )
+        if metrics.get("all_identical") is True or int(metrics.get("samples", 0)) == 0:
+            return _make_check(
+                "microphone",
+                "fail",
+                f"promoted segment {seg_path.name} contains identical samples "
+                "(silent or stuck ADC)",
+                remedy="check the microphone capsule, cable, and mute switch",
+                details={"segments": analyzed},
+            )
+        peak = float(metrics.get("peak", 0.0))
+        clip_ratio = float(metrics.get("clip_ratio", 0.0))
+        if peak >= 0.999 and clip_ratio >= 0.001:
+            clipped_any = True
+
+    if clipped_any:
+        return _make_check(
+            "microphone",
+            "warn",
+            f"{len(devices)} capture device(s) verified; promoted segment is clipped",
+            remedy="check microphone gain, placement, or loud bench noise",
+            details={
+                "expected_count": expected.microphones_expected,
+                "expected_profile": profile_slug,
+                "segments": analyzed,
+            },
+        )
+
+    return _make_check(
+        "microphone",
+        "ok",
+        f"{len(devices)} capture device(s) verified; signal present and unclipped",
+        details={
+            "expected_count": expected.microphones_expected,
+            "expected_profile": profile_slug,
+            "segments": analyzed,
+        },
+    )
+
+
+def check_duplicate_medium(
+    env: HardwareEnvironment,
+    inventory: dict[str, Any],
+) -> dict[str, Any]:
+    """Fail if a second medium carries Silvasonic partition labels, naming both (R2)."""
+    all_media = collect_silvasonic_media_labels(env)
+    if len(all_media) <= 1:
+        boot_dev = (inventory.get("boot_medium") or {}).get("device")
+        return _make_check(
+            "duplicate_medium",
+            "ok",
+            "no second Silvasonic medium detected",
+            details={"media": sorted(all_media.keys()) or ([boot_dev] if boot_dev else [])},
+        )
+
+    label_to_disks: dict[str, list[str]] = {}
+    for disk, labels in all_media.items():
+        for lbl in labels:
+            label_to_disks.setdefault(lbl, []).append(disk)
+    shared = sorted(lbl for lbl, disks in label_to_disks.items() if len(disks) > 1)
+    media_names = sorted(all_media.keys())
+    label_desc = ", ".join(shared) if shared else "Silvasonic"
+    return _make_check(
+        "duplicate_medium",
+        "fail",
+        f"duplicate Silvasonic partition labels ({label_desc}) found on {', '.join(media_names)}",
+        remedy="remove the second Silvasonic medium before booting the station",
+        details={"media": media_names, "shared_labels": shared},
+    )
+
+
+def _snapshot_recorders(env: HardwareEnvironment) -> dict[str, dict[str, Any]]:
+    """Read current Recorder runtime status files without touching audio hardware."""
+    out: dict[str, dict[str, Any]] = {}
+    if not env.recorder_run_dir.is_dir():
+        return out
+    with contextlib.suppress(OSError):
+        for inst_dir in sorted(env.recorder_run_dir.iterdir()):
+            status_path = inst_dir / "status.json"
+            if not status_path.is_file():
+                continue
+            try:
+                doc = json.loads(status_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            rec = doc.get("recorder")
+            if not isinstance(rec, dict):
+                continue
+            out[inst_dir.name] = {
+                "state": rec.get("state"),
+                "start_count": int(rec.get("start_count") or 0),
+                "frames_dropped": int(rec.get("frames_dropped") or 0),
+                "segments_promoted": int(rec.get("segments_promoted") or 0),
+            }
+    return out
+
+
+def check_recording_continuity(
+    before: dict[str, dict[str, Any]],
+    after: dict[str, dict[str, Any]],
+    *,
+    expected: HardwareExpected,
+) -> dict[str, Any]:
+    """Fail if any recording Recorder dropped frames, restarted, or stopped during bench (D5)."""
+    active_before = {inst: st for inst, st in before.items() if st.get("state") == "recording"}
+    if not active_before:
+        if expected.microphones_expected == 0:
+            return _make_check(
+                "recording",
+                "skipped",
+                "no active Recorders before bench (microphones_expected=0)",
+            )
+        return _make_check(
+            "recording",
+            "warn",
+            "no Recorder status snapshot available before bench",
+            remedy="verify silvasonic-recorder status files under /run/silvasonic",
+        )
+
+    issues: list[str] = []
+    for inst, b in sorted(active_before.items()):
+        a = after.get(inst)
+        if a is None:
+            issues.append(f"{inst}: status disappeared during bench")
+            continue
+        if a.get("state") != "recording":
+            issues.append(f"{inst}: left recording state ({a.get('state')!r})")
+        if int(a["start_count"]) > int(b["start_count"]):
+            issues.append(f"{inst}: restarted during bench")
+        dropped_delta = int(a["frames_dropped"]) - int(b["frames_dropped"])
+        if dropped_delta > 0:
+            issues.append(f"{inst}: dropped {dropped_delta} audio frame(s) during bench")
+        if int(a["segments_promoted"]) < int(b["segments_promoted"]):
+            issues.append(f"{inst}: segments_promoted decreased during bench")
+
+    if issues:
+        return _make_check(
+            "recording",
+            "fail",
+            "recording disturbed during bench: " + "; ".join(issues),
+            remedy="check medium write speed, power supply, and USB bandwidth",
+            details={"issues": issues},
+        )
+
+    return _make_check(
+        "recording",
+        "ok",
+        f"{len(active_before)} Recorder(s) ran without lost frames or interruption during bench",
+        details={"recorders_checked": sorted(active_before.keys())},
+    )
+
+
+def run_bench(
+    env: HardwareEnvironment,
+    expected: HardwareExpected,
+    *,
+    output_path: Path | None = DEFAULT_BENCH_OUTPUT_PATH,
+    install_signal_handlers: bool = False,
+) -> dict[str, Any]:
+    """Run all active R2 + D5 bench checks and write ``hardware-check.json`` (mode ``0644``)."""
+    stop = StopFlag()
+    prev_handlers: dict[signal.Signals, Any] = {}
+    if install_signal_handlers:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(OSError, ValueError):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, stop.handle_signal)
+
+    start_m = env.monotonic()
+    try:
+        inventory = collect_inventory(env)
+        recorders_before = _snapshot_recorders(env)
+
+        checks: list[dict[str, Any]] = [
+            check_bootloader(inventory),
+            check_duplicate_medium(env, inventory),
+            check_memory(env, inventory, expected, stop_flag=stop),
+            check_fan(env, expected, stop_flag=stop),
+            check_medium(env, inventory, expected, stop_flag=stop),
+            check_thermal(env, stop_flag=stop),
+            check_power(collect_inventory(env), expected),
+            check_network(env, expected, stop_flag=stop),
+            check_microphone(env, inventory, expected),
+        ]
+
+        recorders_after = _snapshot_recorders(env)
+        checks.append(
+            check_recording_continuity(recorders_before, recorders_after, expected=expected)
+        )
+    finally:
+        for sig, prev in prev_handlers.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, prev)
+
+    statuses = {c["status"] for c in checks}
+    overall: Literal["ok", "warn", "fail"]
+    if "fail" in statuses:
+        overall = "fail"
+    elif "warn" in statuses:
+        overall = "warn"
+    else:
+        overall = "ok"
+
+    result: dict[str, Any] = {
+        "schema_version": HARDWARE_SCHEMA_VERSION,
+        "checked_at": utc_now_iso(env.now_utc()),
+        "duration_s": round(max(0.0, env.monotonic() - start_m), 2),
+        "overall": overall,
+        "expected": expected.to_dict(),
+        "checks": checks,
+        "inventory": inventory,
+    }
+    if output_path is not None:
+        write_json_atomic_0644(output_path, result)
+    return result
+
+
+def read_hardware_check(path: Path) -> dict[str, Any] | None:
+    """Read and validate ``hardware-check.json`` (tolerant of unknown v1 keys), or ``None``."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise HardwareCheckReadError(f"cannot stat {path}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise HardwareCheckReadError(f"refusing symlink or non-regular file at {path}")
+
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HardwareCheckReadError(f"cannot parse {path}: {exc}") from exc
+
+    if not isinstance(doc, dict):
+        raise HardwareCheckReadError(f"hardware-check.json at {path} must be a JSON object")
+    ver = doc.get("schema_version")
+    if (
+        isinstance(ver, bool)
+        or not isinstance(ver, int)
+        or ver < 1
+        or ver > HARDWARE_SCHEMA_VERSION
+    ):
+        raise HardwareCheckReadError(
+            f"unsupported hardware-check.json schema_version {ver!r} "
+            f"(expected 1..{HARDWARE_SCHEMA_VERSION})"
+        )
+    checks = doc.get("checks")
+    if not isinstance(checks, list):
+        raise HardwareCheckReadError("hardware-check.json missing checks list")
+    return doc
+
+
+def format_hardware_check_lines(doc: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return ``(status, plain_line)`` for every ``fail`` and ``warn`` check (R5)."""
+    lines: list[tuple[str, str]] = []
+    checks = doc.get("checks")
+    if not isinstance(checks, list):
+        return lines
+    for item in checks:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status")
+        if status not in ("fail", "warn"):
+            continue
+        name = str(item.get("name") or "hardware")
+        summary = " ".join(str(item.get("summary") or status).split())
+        remedy_raw = item.get("remedy")
+        remedy = " ".join(str(remedy_raw).split()) if isinstance(remedy_raw, str) else ""
+        text = f"{name}: {summary}; {remedy}" if remedy else f"{name}: {summary}"
+        lines.append((status, text))
+    return lines
