@@ -508,6 +508,55 @@ class TestDailyCounts:
         assert len(items[1]["categories"]) <= 32
         assert len(items[1]["categories"]) > 0
 
+    async def test_dropped_daily_categories_log_at_most_once_per_hour_per_station(
+        self,
+        app: FastAPI,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """Dropped daily categories are counted per station and logged at most once an hour."""
+
+        def _hostile_report() -> dict[str, Any]:
+            rep = build_report(example, clock())
+            rep["detection_timeline"]["items"][0]["categories"] = [
+                {
+                    "category": "x" * 200,
+                    "record_type": "species",
+                    "detection_count": 4,
+                    "species_count": 1,
+                }
+            ]
+            return rep
+
+        first = _hostile_report()
+        station_id = uuid.UUID(first["station"]["id"])
+
+        with capture_logs() as logs:
+            assert (
+                await client.post(REPORTS, json=first, headers=bearer(secret))
+            ).status_code == 204
+            clock.advance(minutes=1)
+            assert (
+                await client.post(REPORTS, json=_hostile_report(), headers=bearer(secret))
+            ).status_code == 204
+            clock.advance(hours=1)
+            assert (
+                await client.post(REPORTS, json=_hostile_report(), headers=bearer(secret))
+            ).status_code == 204
+
+        drop_logs = [
+            entry for entry in logs if entry.get("event") == "fleet.daily_categories_dropped"
+        ]
+        assert len(drop_logs) == 2
+        assert drop_logs[0]["total_dropped"] == 1
+        assert drop_logs[1]["total_dropped"] == 3
+        assert app.state.category_drops.count(station_id) == 3
+
+        assert (await client.delete(f"{PREFIX}/stations/{station_id}")).status_code == 204
+        assert app.state.category_drops.count(station_id) == 0
+
 
 @pytest.mark.integration
 class TestRefusingReports:
