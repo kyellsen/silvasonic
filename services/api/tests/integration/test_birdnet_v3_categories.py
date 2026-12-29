@@ -489,3 +489,156 @@ class TestApiAfterMigration0009:
             assert [(d["species_id"], d["analyzer"]) for d in bats] == [
                 ("myotis-myotis", "birdnet")
             ]
+
+    async def test_shared_bat_species_analyzer_filter_and_analyzers_list(
+        self, tmp_path: Path
+    ) -> None:
+        """``/species`` filters and reports ``analyzers`` by who heard the animal, not row creator.
+
+        Regression for Finding 1 (D5): *Vespertilio murinus* is registered by
+        ``birdnet`` first (migrated from ``mammal`` to ``bat`` in 0009) and then
+        also detected by ``bats``.  ``GET /species?category=bat&analyzer=bats``
+        must include it with ``bats``'s own detection count, and
+        ``GET /species/vespertilio-murinus`` must list both analyzers.
+        """
+        db_path = tmp_path / "silvasonic.db"
+        _seed_v8_database(db_path, include_bats_worker=True)
+
+        connection = connect(db_path)
+        try:
+            # BirdNET creates the Vespertilio murinus row (pre-0009: mammal).
+            connection.execute(
+                """
+                INSERT INTO species (
+                    id, analyzer, label_set, label, scientific_name, common_names,
+                    descriptions, category, record_type
+                ) VALUES (
+                    'vespertilio-murinus', 'birdnet', 'birdnet-plus-3-0-global-12k',
+                    'Vespertilio murinus_Parti-coloured Bat', 'Vespertilio murinus',
+                    '{"en": "Parti-coloured Bat", "de": "Zweifarbfledermaus"}',
+                    '{}', 'mammal', 'species'
+                )
+                """
+            )
+            # Never-detected species registered by bats to cover detected=false.
+            connection.execute(
+                """
+                INSERT INTO species (
+                    id, analyzer, label_set, label, scientific_name, common_names,
+                    descriptions, category, record_type
+                ) VALUES (
+                    'nyctalus-leisleri', 'bats', 'bsg-bat-1',
+                    'Nyctalus leisleri', 'Nyctalus leisleri',
+                    '{"en": "Lesser Noctule"}',
+                    '{}', 'bat', 'species'
+                )
+                """
+            )
+            # Both birdnet and bats detect Vespertilio murinus.
+            connection.executemany(
+                """
+                INSERT INTO detections (
+                    id, started_at, ended_at, recording_id, analyzer, model_id,
+                    confidence, label, species_id, details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+                """,
+                [
+                    (
+                        "019ad5c0000070008000000000000201",
+                        HOUR_US + 30_000_000,
+                        HOUR_US + 33_000_000,
+                        REC_ID,
+                        "birdnet",
+                        BIRDNET_MODEL_ID,
+                        0.79,
+                        "Vespertilio murinus_Parti-coloured Bat",
+                        "vespertilio-murinus",
+                    ),
+                    (
+                        "019ad5c0000070008000000000000202",
+                        HOUR_US + 40_000_000,
+                        HOUR_US + 41_000_000,
+                        REC_ID,
+                        "bats",
+                        BATS_MODEL_ID,
+                        0.94,
+                        "Vespertilio murinus",
+                        "vespertilio-murinus",
+                    ),
+                ],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        result = migration_runner.run(db_path, lock_timeout_s=5)
+        assert (result.before, result.after) == (8, SCHEMA_VERSION)
+
+        workspace = tmp_path / "workspace"
+        for name in ("recorder", "birdnet", "bats"):
+            (workspace / name).mkdir(parents=True, exist_ok=True)
+        reader = create_station_engine(db_path, read_only=True)
+        settings = ApiSettings(
+            API_STORAGE_PATH=tmp_path,
+            API_RECORDINGS_PATH=workspace / "recorder",
+            API_ANALYZER_WORKSPACES_PATH=workspace,
+            API_ANALYSIS_REFRESH_S=0,
+        )
+        app = create_app(settings, engine=reader, status_source=StaticStatus(beats=[]))
+        transport = httpx.ASGITransport(app=app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://station") as client:
+                det_bats = (
+                    await client.get(
+                        "/api/v1/detections", params={"category": "bat", "analyzer": "bats"}
+                    )
+                ).json()["items"]
+                sp_bats = (
+                    await client.get(
+                        "/api/v1/species", params={"category": "bat", "analyzer": "bats"}
+                    )
+                ).json()["items"]
+                assert {d["species_id"] for d in det_bats} == {
+                    "pipistrellus-pipistrellus",
+                    "vespertilio-murinus",
+                }
+                assert {s["id"] for s in sp_bats} == {
+                    "pipistrellus-pipistrellus",
+                    "vespertilio-murinus",
+                }
+                vesp_under_bats = next(s for s in sp_bats if s["id"] == "vespertilio-murinus")
+                assert vesp_under_bats["stats"]["detection_count"] == 1
+                assert vesp_under_bats["stats"]["max_confidence"] == 0.94
+                assert vesp_under_bats["analyzers"] == ["bats", "birdnet"]
+
+                sp_birdnet = (
+                    await client.get(
+                        "/api/v1/species", params={"category": "bat", "analyzer": "birdnet"}
+                    )
+                ).json()["items"]
+                assert {s["id"] for s in sp_birdnet} == {"myotis-myotis", "vespertilio-murinus"}
+                vesp_under_birdnet = next(s for s in sp_birdnet if s["id"] == "vespertilio-murinus")
+                assert vesp_under_birdnet["stats"]["detection_count"] == 1
+                assert vesp_under_birdnet["stats"]["max_confidence"] == 0.79
+                assert vesp_under_birdnet["analyzers"] == ["bats", "birdnet"]
+
+                portrait = (await client.get("/api/v1/species/vespertilio-murinus")).json()
+                assert portrait["category"] == "bat"
+                assert portrait["analyzers"] == ["bats", "birdnet"]
+                assert portrait["stats"]["detection_count"] == 2
+
+                # detected=false with analyzer=bats includes both bats-detected and
+                # bats-registered species (never-detected nyctalus-leisleri).
+                sp_bats_all = (
+                    await client.get(
+                        "/api/v1/species",
+                        params={"category": "bat", "analyzer": "bats", "detected": "false"},
+                    )
+                ).json()["items"]
+                assert {s["id"] for s in sp_bats_all} == {
+                    "pipistrellus-pipistrellus",
+                    "vespertilio-murinus",
+                    "nyctalus-leisleri",
+                }
+        finally:
+            await reader.dispose()
