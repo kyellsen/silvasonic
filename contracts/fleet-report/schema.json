@@ -1121,6 +1121,21 @@
         "species_count": {
           "title": "Species Count",
           "type": "integer"
+        },
+        "categories": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/TimelineCategoryCount"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Categories"
         }
       },
       "required": [
@@ -1129,6 +1144,39 @@
         "species_count"
       ],
       "title": "TimelineBucket",
+      "type": "object"
+    },
+    "TimelineCategoryCount": {
+      "description": "Detections and classes of one category in a timeline bucket (``TimelineCategoryCount``).",
+      "properties": {
+        "category": {
+          "title": "Category",
+          "type": "string"
+        },
+        "record_type": {
+          "enum": [
+            "species",
+            "sound_class"
+          ],
+          "title": "Record Type",
+          "type": "string"
+        },
+        "detection_count": {
+          "title": "Detection Count",
+          "type": "integer"
+        },
+        "species_count": {
+          "title": "Species Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "category",
+        "record_type",
+        "detection_count",
+        "species_count"
+      ],
+      "title": "TimelineCategoryCount",
       "type": "object"
     }
   },

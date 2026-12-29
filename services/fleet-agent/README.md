@@ -23,7 +23,7 @@
 
 ### Inputs
 
-*   The Station API on the internal network: `GET /api/v1/station`, `/station/status`, `/microphones` (every page), `/storage`, `/stats/detections/timeline` with `bucket=day` from the station's midnight seven days ago, and `/alerts` (every page).
+*   The Station API on the internal network: `GET /api/v1/station`, `/station/status`, `/microphones` (every page), `/storage`, `/stats/detections/timeline` with `bucket=day` and `include_categories=true` from the station's midnight seven days ago, and `/alerts` (every page).
 *   Its configuration from the environment: the fleet server's address, the fleet station token, and optionally `SILVASONIC_FLEET_STATION_TOKEN_PATH` for the station-owned Station API Bearer token file (ADR-0034 §5.2).
 
 ### Processing
@@ -31,7 +31,7 @@
 *   Each part of the report is the document the Station API served, checked against the shape the contract names for it. A part that cannot be read, or that does not have that shape, is `null`. Fields a newer Station API adds pass through unchanged.
 *   The `station` document is remembered: when it cannot be read, the last one stands in, so a report always carries an identity. Before it has been read once, no report is built.
 *   The location leaves with two decimals (about a kilometre) and without its elevation (ADR-0047 §2.5).
-*   The daily timeline is read every 15 minutes, not every interval; a failed read is tried again at the next turn. Its `from` timestamp is ceiled to the next whole UTC hour (from midnight seven days ago in the station's time zone). While two models of one analyzer are in the 7-day window, the timeline holds the active (most recently producing) model of each conflicting analyzer combined with the other analyzers' counts in that window, without adding up two models of the same analyzer. A station whose time zone is not a whole number of hours from UTC gets no day timeline yet.
+*   The daily timeline is read every 15 minutes, not every interval; a failed read is tried again at the next turn. Its `from` timestamp is ceiled to the next whole UTC hour (from midnight seven days ago in the station's time zone) and every daily timeline request asks for per-category counts (`include_categories=true`), while hourly active-model probes do not. While two models of one analyzer are in the 7-day window, the timeline holds the active (most recently producing) model of each conflicting analyzer combined with the other analyzers' counts and per-category counts in that window, without adding up two models of the same analyzer (if any contributing document lacks `categories` on a day, the merged day omits `categories` rather than showing half). A station whose time zone is not a whole number of hours from UTC gets no day timeline yet.
 *   One attempt per interval, no queue. A report that does not arrive is dropped and counted; the next carries the count (`dropped_count`) and the count starts again at zero once one arrives.
 
 ### Outputs

@@ -22,6 +22,8 @@ import StorageCard from "#lib/components/StorageCard.svelte";
 import { alertNotSentNote } from "#lib/fleet/alerts.ts";
 import DeliverStationPanel from "#lib/fleet/DeliverStationPanel.svelte";
 import FleetAlertsPanel from "#lib/fleet/FleetAlertsPanel.svelte";
+import FleetTimelineDays from "#lib/fleet/FleetTimelineDays.svelte";
+import FleetTimelineGroups from "#lib/fleet/FleetTimelineGroups.svelte";
 import { groupOf } from "#lib/fleet/filters.ts";
 import { consoleHead } from "#lib/fleet/head.svelte.ts";
 import {
@@ -676,22 +678,16 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                         label={m.fleet_timeline_title()}
                         height={200}
                       />
-                      <ul class="mt-3 divide-y text-sm" data-testid="fleet-timeline-days">
-                        {#each timeline.items.toReversed() as day (day.start)}
-                          <li class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-0.5 py-1.5">
-                            <span class="text-muted-foreground">
-                              {formatDay(new Date(day.start), i18n.locale, zone)}
-                            </span>
-                            <span class="num">
-                              {m.fleet_timeline_detections({
-                                count: formatNumber(day.detection_count, i18n.locale),
-                              })} · {m.fleet_timeline_species({
-                                count: formatNumber(day.species_count, i18n.locale),
-                              })}
-                            </span>
-                          </li>
-                        {/each}
-                      </ul>
+                      <FleetTimelineGroups
+                        items={timeline.items}
+                        {zone}
+                        muted={inactiveLifecycle}
+                      />
+                      <FleetTimelineDays
+                        items={timeline.items}
+                        {zone}
+                        muted={inactiveLifecycle}
+                      />
                     {/if}
                   {/snippet}
                 </QueryView>

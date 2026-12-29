@@ -597,6 +597,103 @@ class TestDetectionTimeline:
         contract.assert_conforms(response)
         assert response.json()["code"] == "not_found"
 
+    async def test_timeline_delivers_categories_with_constant_query_count(
+        self,
+        app: Any,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        clock: FakeClock,
+        contract: Contract,
+    ) -> None:
+        """R4: GET timeline delivers categories in order with O(1) SQL queries."""
+        from datetime import UTC, datetime, timedelta
+
+        from sqlalchemy import event
+
+        one_day = {
+            **_day("2027-01-01T00:00:00Z", 37, 6),
+            "categories": [
+                {
+                    "category": "human",
+                    "record_type": "sound_class",
+                    "detection_count": 2,
+                    "species_count": 1,
+                },
+                {
+                    "category": "bird",
+                    "record_type": "species",
+                    "detection_count": 35,
+                    "species_count": 6,
+                },
+            ],
+        }
+        station_small = await fleet.add("Small", detection_timeline=_timeline(one_day))
+
+        base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+        many_days = [
+            {
+                **_day((base - timedelta(days=offset)).isoformat().replace("+00:00", "Z"), 20, 4),
+                "categories": [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 15,
+                        "species_count": 3,
+                    },
+                    {
+                        "category": "bat",
+                        "record_type": "species",
+                        "detection_count": 5,
+                        "species_count": 1,
+                    },
+                ],
+            }
+            for offset in range(7, -1, -1)
+        ]
+        station_many = await fleet.add("Many", detection_timeline=_timeline(*many_days))
+
+        sync_engine = app.state.sessions.kw["bind"].sync_engine
+        queries: list[str] = []
+
+        def _count_query(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+            queries.append(statement)
+
+        event.listen(sync_engine, "before_cursor_execute", _count_query)
+        try:
+            queries.clear()
+            small_resp = await client.get(self._url(station_small.id), params={"bucket": "day"})
+            small_queries = len(queries)
+
+            queries.clear()
+            many_resp = await client.get(self._url(station_many.id), params={"bucket": "day"})
+            many_queries = len(queries)
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", _count_query)
+
+        assert small_resp.status_code == 200
+        assert many_resp.status_code == 200
+        contract.assert_conforms(small_resp)
+        contract.assert_conforms(many_resp)
+        # Ordered in SPECIES_CATEGORY_ORDER (bird before human)
+        assert small_resp.json()["items"][0]["categories"] == [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 35,
+                "species_count": 6,
+            },
+            {
+                "category": "human",
+                "record_type": "sound_class",
+                "detection_count": 2,
+                "species_count": 1,
+            },
+        ]
+        assert len(many_resp.json()["items"]) == 8
+        assert all(len(item["categories"]) == 2 for item in many_resp.json()["items"])
+        assert many_queries == small_queries
+        assert many_queries <= 4
+
 
 @pytest.mark.integration
 class TestWhatTheServerDoesNotHold:

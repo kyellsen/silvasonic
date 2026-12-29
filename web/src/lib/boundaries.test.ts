@@ -37,7 +37,6 @@ const BOUNDARIES = {
     "lib/overview",
     "lib/review",
     "lib/settings",
-    "lib/species",
     "lib/spectrogram",
     "lib/station",
     "lib/timeline",
@@ -53,12 +52,23 @@ const BOUNDARIES = {
     "lib/paraglide",
     "lib/range",
     "lib/shell",
+    "lib/species",
     "lib/theme",
   ],
 } as const;
 
 type Side = keyof typeof BOUNDARIES;
 type TypedClientToken = "fetch" | "/api/v1" | "API_BASE";
+
+/**
+ * Station-only files that live inside a shared folder (e.g. station species
+ * portrait URLs using Station API `/species/{id}/image`, which the fleet server
+ * does not expose). Fleet code cannot import them directly or transitively.
+ */
+const STATION_ONLY_FILES = new Set([
+  "lib/species/picture.svelte.ts",
+  "lib/species/picture.test.ts",
+]);
 
 /**
  * Existing `shared -> station` imports (ratchet: may only shrink).
@@ -70,14 +80,13 @@ const SHARED_TO_STATION_EXCEPTIONS: Record<string, { targets: readonly string[];
       targets: [
         "lib/review/ReviewBadge.svelte",
         "lib/review/updates.svelte.ts",
-        "lib/species/name.ts",
         "lib/species/picture.svelte.ts",
       ],
       reason: "station detection list row shared across station views; unreachable from fleet",
     },
     "lib/components/SpeciesPicture.svelte": {
-      targets: ["lib/species/category-icon.ts", "lib/species/picture.svelte.ts"],
-      reason: "station species portrait helper; unreachable from fleet",
+      targets: ["lib/species/picture.svelte.ts"],
+      reason: "station species portrait component; unreachable from fleet",
     },
     "lib/shell/Notifications.svelte": {
       targets: ["lib/overview/alerts.ts"],
@@ -86,6 +95,15 @@ const SHARED_TO_STATION_EXCEPTIONS: Record<string, { targets: readonly string[];
     "lib/shell/selection.svelte.ts": {
       targets: ["lib/timeline/coverage.ts"],
       reason: "station timeline selection state; unreachable from fleet",
+    },
+    "lib/species/all-categories.test.ts": {
+      targets: [
+        "lib/discover/export.ts",
+        "lib/discover/filters.ts",
+        "lib/discover/stats-filter.ts",
+      ],
+      reason:
+        "integration unit test covering shared species metadata with Discover filters; test-only, unreachable from fleet",
     },
   };
 
@@ -139,6 +157,9 @@ function isTestFile(rel: string): boolean {
 
 function classifyPath(srcRel: string): Side | null {
   const normalized = srcRel.replace(/^\/+/, "");
+  if (STATION_ONLY_FILES.has(normalized)) {
+    return "station";
+  }
   for (const side of ["fleet", "station", "shared"] as const) {
     for (const folder of BOUNDARIES[side]) {
       if (normalized === folder || normalized.startsWith(`${folder}/`)) {
@@ -932,6 +953,24 @@ describe("web import boundaries (ADR-0058 §2.3)", () => {
     ).violations;
     expect(seeded.some((msg) => msg.includes("lib/fleet/Page.svelte"))).toBe(true);
     expect(seeded.some((msg) => msg.includes("lib/components/z.ts"))).toBe(true);
+  });
+
+  it("blocks fleet imports of station-only lib/species/picture.svelte.ts", () => {
+    const seeded = findBoundaryViolations(
+      {
+        "lib/fleet/Portrait.svelte":
+          '<script lang="ts">\nimport { speciesPictureUrl } from "#lib/species/picture.svelte.ts";\n</script>',
+        "lib/species/picture.svelte.ts": 'export const speciesPictureUrl = () => "/x";\n',
+      },
+      {},
+    ).violations;
+    expect(
+      seeded.some(
+        (msg) =>
+          msg.includes("lib/fleet/Portrait.svelte") &&
+          msg.includes("lib/species/picture.svelte.ts"),
+      ),
+    ).toBe(true);
   });
 
   it(

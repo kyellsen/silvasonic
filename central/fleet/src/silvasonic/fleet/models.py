@@ -6,7 +6,18 @@ from typing import Any
 
 from silvasonic.core.database.types import UTCDateTime
 from silvasonic.core.ids import uuid7
-from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, Text, Uuid, text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    Text,
+    Uuid,
+    text,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -120,6 +131,31 @@ class DailyCount(Base):
     )
     #: Start of the day in the station's time zone.
     day_start: Mapped[datetime] = mapped_column(UTCDateTime(), primary_key=True)
+    detection_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    species_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    #: Whether per-category counts were reported for this day (distinguishes
+    #: an empty list "nothing heard" from an unreported day).
+    has_categories: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("0"), nullable=False
+    )
+
+
+class DailyCategoryCount(Base):
+    """Detections and distinct classes of one species category on one day."""
+
+    __tablename__ = "daily_category_counts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["station_id", "day_start"],
+            ["daily_counts.station_id", "daily_counts.day_start"],
+            ondelete="CASCADE",
+        ),
+    )
+
+    station_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    day_start: Mapped[datetime] = mapped_column(UTCDateTime(), primary_key=True)
+    category: Mapped[str] = mapped_column(Text, primary_key=True)
+    record_type: Mapped[str] = mapped_column(Text, nullable=False)
     detection_count: Mapped[int] = mapped_column(Integer, nullable=False)
     species_count: Mapped[int] = mapped_column(Integer, nullable=False)
 

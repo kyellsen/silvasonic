@@ -39,12 +39,12 @@ const ICONS: Record<string, Component> = CATEGORY_ICONS;
 
 /** The icon for a species category, or null when the category is unknown. */
 export function categoryIcon(category: string | null | undefined): Component | null {
-  if (!category) return null;
+  if (!category || !Object.hasOwn(ICONS, category)) return null;
   return ICONS[category] ?? null;
 }
 
 /** The icon for an entry of Discover's group switch (`all` or a category). */
 export function groupIcon(group: string): Component {
-  if (group === "all") return ALL_GROUPS_ICON;
+  if (group === "all" || !Object.hasOwn(ICONS, group)) return ALL_GROUPS_ICON;
   return ICONS[group] ?? ALL_GROUPS_ICON;
 }

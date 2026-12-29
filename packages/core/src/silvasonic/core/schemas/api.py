@@ -623,12 +623,25 @@ class CategoryStatsList(BaseModel):
     items: list[CategoryStats]
 
 
+class TimelineCategoryCount(BaseModel):
+    """Detections and classes of one category in a timeline bucket (``TimelineCategoryCount``)."""
+
+    #: Open enum (``SpeciesCategory``).
+    category: str
+    record_type: SpeciesRecordType
+    detection_count: int
+    species_count: int
+
+
 class TimelineBucket(BaseModel):
     """Detections and species in one time bucket (``DetectionTimeline.items[]``)."""
 
     start: AwareDatetime
     detection_count: int
     species_count: int
+    #: Per-category counts in ``SPECIES_CATEGORY_ORDER``; omitted when not
+    #: counted per group, ``[]`` when counted and nothing was heard.
+    categories: Annotated[list[TimelineCategoryCount], Field(fail_fast=True)] | None = omitted()
 
 
 class DetectionTimeline(BaseModel):

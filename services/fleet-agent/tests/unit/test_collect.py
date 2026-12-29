@@ -10,7 +10,14 @@ import httpx
 import pytest
 from silvasonic.api.auth.crypto import generate_api_token
 from silvasonic.api.auth.tokens import _stage_secret_file
-from silvasonic.fleet_agent.collect import Collector, coarse, read_station_token, timeline_start
+from silvasonic.fleet_agent.collect import (
+    Collector,
+    _merge_timelines,
+    _shaped,
+    coarse,
+    read_station_token,
+    timeline_start,
+)
 from structlog.testing import capture_logs
 
 from ..conftest import PATHS, StationApi
@@ -467,6 +474,333 @@ class TestTimeline:
         assert len(failures) == 1
         assert failures[0]["status"] == 422
         assert "Choose with model_id." in failures[0]["detail"]
+
+    async def test_daily_timeline_requests_ask_for_categories_and_keep_them_through_shaped(
+        self, station_api: StationApi
+    ) -> None:
+        """Daily timeline requests send include_categories=true and _shaped preserves groups."""
+        cats = [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 30,
+                "species_count": 5,
+            },
+            {
+                "category": "human",
+                "record_type": "sound_class",
+                "detection_count": 2,
+                "species_count": 1,
+            },
+        ]
+        station_api.documents["detection_timeline"] = {
+            "bucket": "day",
+            "timezone": "UTC",
+            "items": [
+                {
+                    "start": "2027-01-01T00:00:00Z",
+                    "detection_count": 32,
+                    "species_count": 5,
+                    "categories": cats,
+                },
+                {
+                    "start": "2026-12-31T00:00:00Z",
+                    "detection_count": 0,
+                    "species_count": 0,
+                    "categories": [],
+                },
+            ],
+        }
+
+        parts = await _collect(station_api)
+
+        [request] = station_api.asked("detection_timeline")
+        assert request.url.params["bucket"] == "day"
+        assert request.url.params["include_categories"] == "true"
+        assert parts is not None
+        assert parts["detection_timeline"]["items"][0]["categories"] == cats
+        assert parts["detection_timeline"]["items"][1]["categories"] == []
+        # Invalid categories fail _shaped cleanly rather than leaking into a report.
+        malformed = {
+            "bucket": "day",
+            "timezone": "UTC",
+            "items": [
+                {
+                    "start": "2027-01-01T00:00:00Z",
+                    "detection_count": 1,
+                    "species_count": 1,
+                    "categories": [{"category": "bird", "record_type": "bogus"}],
+                }
+            ],
+        }
+        assert _shaped("detection_timeline", malformed) is None
+
+    async def test_mixed_model_fallback_asks_categories_on_daily_only_not_hourly_probes(
+        self, station_api: StationApi
+    ) -> None:
+        """Every daily timeline request asks for categories; hourly model probes do not."""
+        old_id = "birdnet-plus-3-0-10k-bnl-11111111"
+        new_id = "birdnet-global-12k-3-0-1486452f"
+        original_handle = station_api.handle
+
+        def mixed_handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/stats/detections/timeline":
+                station_api.requests.append(request)
+                bucket = request.url.params.get("bucket")
+                analyzer = request.url.params.get("analyzer")
+                model_id = request.url.params.get("model_id")
+                if analyzer == "bats":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "bucket": "day",
+                            "timezone": "UTC",
+                            "items": [
+                                {
+                                    "start": "2027-01-01T00:00:00Z",
+                                    "detection_count": 4,
+                                    "species_count": 2,
+                                    "categories": [
+                                        {
+                                            "category": "bat",
+                                            "record_type": "species",
+                                            "detection_count": 4,
+                                            "species_count": 2,
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    )
+                if model_id is None:
+                    return httpx.Response(
+                        422,
+                        json={
+                            "code": "validation_failed",
+                            "detail": "Mixed models.",
+                            "analyzer": "birdnet",
+                            "model_ids": [old_id, new_id],
+                            "errors": [
+                                {
+                                    "pointer": "model_id",
+                                    "code": "not_supported",
+                                    "detail": "Mixed models.",
+                                }
+                            ],
+                        },
+                    )
+                if bucket == "hour":
+                    start = "2026-12-30T20:00:00Z" if model_id == old_id else "2027-01-01T06:00:00Z"
+                    return httpx.Response(
+                        200,
+                        json={
+                            "bucket": "hour",
+                            "timezone": "UTC",
+                            "items": [{"start": start, "detection_count": 3, "species_count": 1}],
+                        },
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "bucket": "day",
+                        "timezone": "UTC",
+                        "items": [
+                            {
+                                "start": "2027-01-01T00:00:00Z",
+                                "detection_count": 11,
+                                "species_count": 4,
+                                "categories": [
+                                    {
+                                        "category": "bird",
+                                        "record_type": "species",
+                                        "detection_count": 9,
+                                        "species_count": 3,
+                                    },
+                                    {
+                                        "category": "bat",
+                                        "record_type": "species",
+                                        "detection_count": 2,
+                                        "species_count": 1,
+                                    },
+                                ],
+                            }
+                        ],
+                    },
+                )
+            return original_handle(request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(mixed_handle), base_url="http://api:8000"
+        ) as client:
+            parts = await Collector(client).collect(NOW)
+
+        timeline_reqs = station_api.asked("detection_timeline")
+        daily_reqs = [r for r in timeline_reqs if r.url.params.get("bucket") == "day"]
+        hourly_reqs = [r for r in timeline_reqs if r.url.params.get("bucket") == "hour"]
+        assert len(daily_reqs) >= 3
+        assert len(hourly_reqs) == 2
+        assert all(r.url.params.get("include_categories") == "true" for r in daily_reqs)
+        assert all("include_categories" not in r.url.params for r in hourly_reqs)
+        assert parts is not None
+        assert parts["detection_timeline"]["items"] == [
+            {
+                "start": "2027-01-01T00:00:00Z",
+                "detection_count": 15,
+                "species_count": 6,
+                "categories": [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 9,
+                        "species_count": 3,
+                    },
+                    {
+                        "category": "bat",
+                        "record_type": "species",
+                        "detection_count": 6,
+                        "species_count": 3,
+                    },
+                ],
+            }
+        ]
+
+    def test_merge_timelines_merges_categories_and_drops_half_counted_days(self) -> None:
+        """_merge_timelines sums shared groups, keeps disjoint ones, omits if one doc lacks it."""
+        birdnet_doc = {
+            "bucket": "day",
+            "timezone": "UTC",
+            "items": [
+                {
+                    "start": "2026-12-29T00:00:00Z",
+                    "detection_count": 12,
+                    "species_count": 4,
+                    "categories": [
+                        {
+                            "category": "bird",
+                            "record_type": "species",
+                            "detection_count": 10,
+                            "species_count": 3,
+                        },
+                        {
+                            "category": "bat",
+                            "record_type": "species",
+                            "detection_count": 2,
+                            "species_count": 1,
+                        },
+                    ],
+                },
+                {
+                    "start": "2026-12-30T00:00:00Z",
+                    "detection_count": 5,
+                    "species_count": 2,
+                    "categories": [
+                        {
+                            "category": "bird",
+                            "record_type": "species",
+                            "detection_count": 5,
+                            "species_count": 2,
+                        }
+                    ],
+                },
+                {
+                    "start": "2026-12-31T00:00:00Z",
+                    "detection_count": 0,
+                    "species_count": 0,
+                    "categories": [],
+                },
+                {
+                    "start": "2027-01-01T00:00:00Z",
+                    "detection_count": 8,
+                    "species_count": 3,
+                    "categories": [
+                        {
+                            "category": "bird",
+                            "record_type": "species",
+                            "detection_count": 8,
+                            "species_count": 3,
+                        }
+                    ],
+                },
+            ],
+        }
+        bats_doc = {
+            "bucket": "day",
+            "timezone": "UTC",
+            "items": [
+                # Day 1: shares bat with birdnet, adds environment (sound_class)
+                {
+                    "start": "2026-12-29T00:00:00Z",
+                    "detection_count": 7,
+                    "species_count": 2,
+                    "categories": [
+                        {
+                            "category": "bat",
+                            "record_type": "species",
+                            "detection_count": 5,
+                            "species_count": 2,
+                        },
+                        {
+                            "category": "environment",
+                            "record_type": "sound_class",
+                            "detection_count": 2,
+                            "species_count": 1,
+                        },
+                    ],
+                },
+                # Day 2: absent from bats (bats heard nothing that day -> birdnet's categories stay)
+                # Day 3: empty categories list on both -> merged keeps empty list []
+                {
+                    "start": "2026-12-31T00:00:00Z",
+                    "detection_count": 0,
+                    "species_count": 0,
+                    "categories": [],
+                },
+                # Day 4: lacks categories field -> merged day omits categories rather than half
+                {
+                    "start": "2027-01-01T00:00:00Z",
+                    "detection_count": 3,
+                    "species_count": 1,
+                },
+            ],
+        }
+
+        merged = _merge_timelines([birdnet_doc, bats_doc])
+        by_start = {item["start"]: item for item in merged["items"]}
+
+        assert by_start["2026-12-29T00:00:00Z"]["categories"] == [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 10,
+                "species_count": 3,
+            },
+            {
+                "category": "bat",
+                "record_type": "species",
+                "detection_count": 7,
+                "species_count": 3,
+            },
+            {
+                "category": "environment",
+                "record_type": "sound_class",
+                "detection_count": 2,
+                "species_count": 1,
+            },
+        ]
+        assert by_start["2026-12-30T00:00:00Z"]["categories"] == [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 5,
+                "species_count": 2,
+            }
+        ]
+        assert by_start["2026-12-31T00:00:00Z"]["categories"] == []
+        assert "categories" not in by_start["2027-01-01T00:00:00Z"]
+        assert (
+            by_start["2027-01-01T00:00:00Z"]["detection_count"],
+            by_start["2027-01-01T00:00:00Z"]["species_count"],
+        ) == (11, 4)
 
 
 @pytest.mark.unit

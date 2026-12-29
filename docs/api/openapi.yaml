@@ -1133,6 +1133,10 @@ paths:
         - {$ref: '#/components/parameters/MicrophoneFilter'}
         - {$ref: '#/components/parameters/MinConfidence'}
         - {$ref: '#/components/parameters/ModelFilter'}
+        - name: include_categories
+          in: query
+          description: Include per-category counts (`categories`) on each timeline bucket; omitted when `false`
+          schema: {type: boolean, default: false}
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/DetectionTimeline'}}}}
         default: {$ref: '#/components/responses/Problem'}
@@ -2771,6 +2775,16 @@ components:
           type: array
           description: Categories with at least one detection in the window, in the order of `SpeciesCategory`.
           items: {$ref: '#/components/schemas/CategoryStats'}
+    TimelineCategoryCount:
+      type: object
+      required: [category, record_type, detection_count, species_count]
+      properties:
+        category: {$ref: '#/components/schemas/SpeciesCategory'}
+        record_type: {$ref: '#/components/schemas/SpeciesRecordType'}
+        detection_count: {type: integer}
+        species_count:
+          type: integer
+          description: Distinct classes of the category with a detection in the bucket; for a `sound_class` category these are sound classes rather than biological species.
     DetectionTimeline:
       type: object
       required: [bucket, timezone, items]
@@ -2786,6 +2800,13 @@ components:
               start: {$ref: '#/components/schemas/Timestamp'}
               detection_count: {type: integer}
               species_count: {type: integer}
+              categories:
+                type: array
+                description: >-
+                  Per-category counts in the order of `SpeciesCategory`, only categories heard in
+                  the bucket. Absent when not counted per group; an empty list means nothing was
+                  heard.
+                items: {$ref: '#/components/schemas/TimelineCategoryCount'}
     DetectionHeatmap:
       type: object
       required: [timezone, items]

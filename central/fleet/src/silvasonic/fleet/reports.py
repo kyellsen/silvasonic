@@ -6,19 +6,27 @@ of numbers to the history and brings the daily counts up to date.
 """
 
 import math
+import unicodedata
 from datetime import UTC, datetime, time, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from silvasonic.apikit.problems import ApiError
-from silvasonic.core.schemas.api import TimelineBucket
+from silvasonic.core.schemas.api import TimelineBucket, TimelineCategoryCount
 from silvasonic.core.schemas.fleet import TIMELINE_DAYS, StationReport
+from silvasonic.core.schemas.species import SPECIES_CATEGORY_ORDER, record_type_of
 from silvasonic.fleet import models
 from silvasonic.fleet.judgement import report_state
 from silvasonic.fleet.lifecycle import DUPLICATE_FLIP_WINDOW, Lifecycle
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+#: Bounds on station-supplied per-day category items at report intake (R4, D5).
+MAX_CATEGORY_NAME_CHARS = 64
+MAX_CATEGORIES_PER_DAY = 32
+MAX_CATEGORY_COUNT = 1_000_000_000
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf"})
 
 #: Shortest time between two reports of one token.
 MIN_REPORT_INTERVAL = timedelta(seconds=10)
@@ -98,33 +106,117 @@ def _midnight(start: datetime, zone: tzinfo) -> bool:
     return start.astimezone(zone).time() == time(0)
 
 
+def _valid_category_name(name: str) -> str | None:
+    """Return why a category name violates intake bounds, or ``None`` if valid."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return "category_encoding"
+    if not name or len(name) > MAX_CATEGORY_NAME_CHARS or name != name.strip():
+        return "category_name"
+    if any(unicodedata.category(ch) in _HIDDEN_CATEGORIES for ch in name):
+        return "category_name"
+    return None
+
+
+def _sanitize_day_categories(
+    items: list[TimelineCategoryCount],
+) -> tuple[list[TimelineCategoryCount], list[str]]:
+    """Keep bounded, distinct, non-negative category entries for one day; drop offenders.
+
+    The record type of a category this server knows is its own, not the
+    reported one, so no report files human voices among the animals.
+    """
+    kept: list[TimelineCategoryCount] = []
+    seen: set[str] = set()
+    reasons: list[str] = []
+    for entry in items:
+        if (name_err := _valid_category_name(entry.category)) is not None:
+            reasons.append(name_err)
+            continue
+        if (
+            isinstance(entry.detection_count, bool)
+            or isinstance(entry.species_count, bool)
+            or not 0 <= entry.detection_count <= MAX_CATEGORY_COUNT
+            or not 0 <= entry.species_count <= MAX_CATEGORY_COUNT
+        ):
+            reasons.append("category_count")
+            continue
+        if entry.category in seen:
+            reasons.append("duplicate_category")
+            continue
+        if len(kept) >= MAX_CATEGORIES_PER_DAY:
+            reasons.append("too_many_categories")
+            continue
+        seen.add(entry.category)
+        if entry.category in SPECIES_CATEGORY_ORDER:
+            entry = entry.model_copy(update={"record_type": record_type_of(entry.category)})
+        kept.append(entry)
+    return kept, reasons
+
+
 async def _store_daily_counts(
     session: AsyncSession, report: StationReport, *, now: datetime
-) -> None:
-    """Write the kept days of the report's timeline; a day reported again is corrected."""
+) -> list[str]:
+    """Write the kept days of the report's timeline; return dropped category reasons."""
     days = days_to_store(report, now=now)
     if not days:
-        return
-    statement = insert(models.DailyCount).values(
-        [
+        return []
+    daily_rows: list[dict[str, Any]] = []
+    category_rows: list[dict[str, Any]] = []
+    dropped_reasons: list[str] = []
+    for item in days:
+        if item.categories is None:
+            has_categories = False
+        else:
+            kept, reasons = _sanitize_day_categories(item.categories)
+            dropped_reasons.extend(reasons)
+            if item.categories and not kept:
+                # Every entry was hostile/dropped: keep totals without emitting an empty list.
+                has_categories = False
+            else:
+                has_categories = True
+                for entry in kept:
+                    category_rows.append(
+                        {
+                            "station_id": report.station.id,
+                            "day_start": item.start,
+                            "category": entry.category,
+                            "record_type": entry.record_type,
+                            "detection_count": entry.detection_count,
+                            "species_count": entry.species_count,
+                        }
+                    )
+        daily_rows.append(
             {
                 "station_id": report.station.id,
                 "day_start": item.start,
                 "detection_count": item.detection_count,
                 "species_count": item.species_count,
+                "has_categories": has_categories,
             }
-            for item in days
-        ]
-    )
+        )
+
+    statement = insert(models.DailyCount).values(daily_rows)
     await session.execute(
         statement.on_conflict_do_update(
             index_elements=[models.DailyCount.station_id, models.DailyCount.day_start],
             set_={
                 "detection_count": statement.excluded.detection_count,
                 "species_count": statement.excluded.species_count,
+                "has_categories": statement.excluded.has_categories,
             },
         )
     )
+    await session.execute(
+        delete(models.DailyCategoryCount).where(
+            models.DailyCategoryCount.station_id == report.station.id,
+            models.DailyCategoryCount.day_start.in_([item.start for item in days]),
+        )
+    )
+    if category_rows:
+        await session.execute(insert(models.DailyCategoryCount).values(category_rows))
+    return dropped_reasons
 
 
 def too_soon(last_used_at: datetime | None, now: datetime) -> ApiError | None:
@@ -189,6 +281,7 @@ async def accept_report(
     *,
     now: datetime,
     stalled_after: timedelta,
+    dropped_category_reasons: list[str] | None = None,
 ) -> bool:
     """Store one report of the station ``token`` speaks for.
 
@@ -199,6 +292,8 @@ async def accept_report(
         document: The report as received, which is what is kept.
         now: The server's clock at arrival.
         stalled_after: The period after which a microphone counts as stalled.
+        dropped_category_reasons: Optional list extended with one reason per
+            dropped daily category entry when the caller tracks drop rates.
 
     Returns:
         ``False`` if this report was accepted before, in which case nothing
@@ -273,5 +368,7 @@ async def accept_report(
     token.station_id = station_id
     token.last_used_at = now
     session.add(sample_of(report, received_at=now, state=state, clock_offset_s=clock_offset_s))
-    await _store_daily_counts(session, report, now=now)
+    category_drops = await _store_daily_counts(session, report, now=now)
+    if dropped_category_reasons is not None and category_drops:
+        dropped_category_reasons.extend(category_drops)
     return True

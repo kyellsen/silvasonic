@@ -257,6 +257,55 @@ def timeline(
     ]
 
 
+def timeline_with_categories(
+    rows: Sequence[tuple[int, str, str, str, int]], bucket: str, zone: ZoneInfo
+) -> list[v1.TimelineBucket]:
+    """Sum ``(hour_us, category, record_type, species_id, count)`` rows with per-category counts.
+
+    Bucket-level ``species_count`` counts species (``record_type == 'species'``)
+    only, while each category's ``species_count`` counts its distinct classes
+    (including sound classes), matching ``/stats/categories``.
+    """
+    counts: dict[datetime, int] = defaultdict(int)
+    species: dict[datetime, set[str]] = defaultdict(set)
+    cat_counts: dict[datetime, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    cat_species: dict[datetime, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    starts: dict[int, datetime] = {}
+    for hour_us, category, record_type, species_id, count in rows:
+        start = starts.get(hour_us)
+        if start is None:
+            start = starts[hour_us] = bucket_start(local_hour(hour_us, zone), bucket, zone)
+        counts[start] += count
+        if record_type == "species":
+            species[start].add(species_id)
+        cat_counts[start][category] += count
+        cat_species[start][category].add(species_id)
+
+    items: list[v1.TimelineBucket] = []
+    for start in sorted(counts):
+        ordered = sorted(
+            cat_counts[start],
+            key=lambda cat: (_CATEGORY_RANK.get(cat, len(_CATEGORY_RANK)), cat),
+        )
+        items.append(
+            v1.TimelineBucket(
+                start=start,
+                detection_count=counts[start],
+                species_count=len(species[start]),
+                categories=[
+                    v1.TimelineCategoryCount(
+                        category=cat,
+                        record_type=record_type_of(cat),
+                        detection_count=cat_counts[start][cat],
+                        species_count=len(cat_species[start][cat]),
+                    )
+                    for cat in ordered
+                ],
+            )
+        )
+    return items
+
+
 def heatmap(rows: Sequence[tuple[int, int]], zone: ZoneInfo) -> list[v1.HeatmapCell]:
     """Sum ``(hour_us, count)`` rows into local date and hour cells."""
     cells: dict[tuple[date, int], int] = defaultdict(int)
@@ -439,6 +488,7 @@ async def get_detection_timeline(
     microphone_id: ListParam = None,
     min_confidence: MinConfidence = None,
     model_id: ListParam = None,
+    include_categories: Annotated[bool, Query()] = False,
 ) -> v1.DetectionTimeline:
     """Detections and distinct species per hour, day, week or month (local time)."""
     check_range(from_, to)
@@ -456,6 +506,35 @@ async def get_detection_timeline(
         ),
         *floor,
     ]
+    if include_categories:
+        result = await session.execute(
+            select(
+                _hour_us,
+                Species.category,
+                Species.record_type,
+                DetectionRollup.species_id,
+                func.sum(DetectionRollup.detection_count),
+                DetectionRollup.model_id,
+            )
+            .join(Species, Species.id == DetectionRollup.species_id)
+            .where(*conditions)
+            .group_by(
+                _hour_us,
+                Species.category,
+                Species.record_type,
+                DetectionRollup.species_id,
+                DetectionRollup.model_id,
+            )
+        )
+        selected = list(result)
+        await refuse_mixed_models(session, {row[5] for row in selected})
+        cat_rows: list[Any] = [row[:5] for row in selected]
+        return v1.DetectionTimeline(
+            bucket=bucket,
+            timezone=zone.key,
+            items=timeline_with_categories(cat_rows, bucket, zone),
+        )
+
     result = await session.execute(
         select(
             _hour_us,

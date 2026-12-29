@@ -249,8 +249,32 @@ class TestCollectorAgainstRealStationApi:
         assert timeline["timezone"] == "UTC"
         # Only the active model's (new_model) daily counts — never summed with old_model.
         assert timeline["items"] == [
-            {"start": "2026-12-17T00:00:00Z", "detection_count": 1, "species_count": 1},
-            {"start": "2026-12-18T00:00:00Z", "detection_count": 2, "species_count": 2},
+            {
+                "start": "2026-12-17T00:00:00Z",
+                "detection_count": 1,
+                "species_count": 1,
+                "categories": [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    }
+                ],
+            },
+            {
+                "start": "2026-12-18T00:00:00Z",
+                "detection_count": 2,
+                "species_count": 2,
+                "categories": [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 2,
+                        "species_count": 2,
+                    }
+                ],
+            },
         ]
 
     async def test_timeline_selects_most_recently_active_model_on_fallback(
@@ -291,7 +315,19 @@ class TestCollectorAgainstRealStationApi:
         timeline = parts["detection_timeline"]
         assert timeline is not None
         assert timeline["items"] == [
-            {"start": "2026-12-18T00:00:00Z", "detection_count": 2, "species_count": 1},
+            {
+                "start": "2026-12-18T00:00:00Z",
+                "detection_count": 2,
+                "species_count": 1,
+                "categories": [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 2,
+                        "species_count": 1,
+                    }
+                ],
+            },
         ]
 
     async def test_half_hour_timezones_ceil_from_for_hour_alignment_and_log_local_hour_422(
@@ -405,8 +441,38 @@ class TestCollectorAgainstRealStationApi:
         # 12-15 bat-only day is present; 12-16 old BirdNET is excluded;
         # 12-18 combines active BirdNET (1) + bats (1) without summing old BirdNET.
         assert timeline["items"] == [
-            {"start": "2026-12-15T00:00:00Z", "detection_count": 1, "species_count": 1},
-            {"start": "2026-12-18T00:00:00Z", "detection_count": 2, "species_count": 2},
+            {
+                "start": "2026-12-15T00:00:00Z",
+                "detection_count": 1,
+                "species_count": 1,
+                "categories": [
+                    {
+                        "category": "bat",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    }
+                ],
+            },
+            {
+                "start": "2026-12-18T00:00:00Z",
+                "detection_count": 2,
+                "species_count": 2,
+                "categories": [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    },
+                    {
+                        "category": "bat",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    },
+                ],
+            },
         ]
 
     async def test_two_analyzers_both_switching_models_in_window(
@@ -459,8 +525,32 @@ class TestCollectorAgainstRealStationApi:
         timeline = parts["detection_timeline"]
         assert timeline is not None
         assert timeline["items"] == [
-            {"start": "2026-12-17T00:00:00Z", "detection_count": 1, "species_count": 1},
-            {"start": "2026-12-18T00:00:00Z", "detection_count": 1, "species_count": 1},
+            {
+                "start": "2026-12-17T00:00:00Z",
+                "detection_count": 1,
+                "species_count": 1,
+                "categories": [
+                    {
+                        "category": "bat",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    }
+                ],
+            },
+            {
+                "start": "2026-12-18T00:00:00Z",
+                "detection_count": 1,
+                "species_count": 1,
+                "categories": [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    }
+                ],
+            },
         ]
 
     async def test_timeline_breaks_same_hour_tie_using_latest_detection(
@@ -501,5 +591,17 @@ class TestCollectorAgainstRealStationApi:
         timeline = parts["detection_timeline"]
         assert timeline is not None
         assert timeline["items"] == [
-            {"start": "2026-12-18T00:00:00Z", "detection_count": 1, "species_count": 1},
+            {
+                "start": "2026-12-18T00:00:00Z",
+                "detection_count": 1,
+                "species_count": 1,
+                "categories": [
+                    {
+                        "category": "bird",
+                        "record_type": "species",
+                        "detection_count": 1,
+                        "species_count": 1,
+                    }
+                ],
+            },
         ]

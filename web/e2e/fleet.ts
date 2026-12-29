@@ -87,8 +87,31 @@ export const healthy = {
       bucket: "day",
       timezone: recorded.station.timezone ?? "UTC",
       items: [
-        { start: before(24 * 3600), detection_count: 318, species_count: 14 },
-        { start: clock.now, detection_count: 47, species_count: 6 },
+        {
+          start: before(24 * 3600),
+          detection_count: 318,
+          species_count: 14,
+          categories: [
+            { category: "bird", record_type: "species", detection_count: 290, species_count: 11 },
+            { category: "bat", record_type: "species", detection_count: 18, species_count: 3 },
+            {
+              category: "environment",
+              record_type: "sound_class",
+              detection_count: 10,
+              species_count: 2,
+            },
+          ],
+        },
+        {
+          start: clock.now,
+          detection_count: 47,
+          species_count: 6,
+          categories: [
+            { category: "bird", record_type: "species", detection_count: 42, species_count: 5 },
+            { category: "amphibian", record_type: "species", detection_count: 3, species_count: 1 },
+            { category: "human", record_type: "sound_class", detection_count: 2, species_count: 1 },
+          ],
+        },
       ],
     },
     alerts: [],

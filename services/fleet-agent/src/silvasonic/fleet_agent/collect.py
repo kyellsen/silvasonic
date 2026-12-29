@@ -38,6 +38,7 @@ import structlog
 from pydantic import TypeAdapter, ValidationError
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
 from silvasonic.core.schemas.fleet import StationReport
+from silvasonic.core.schemas.species import SPECIES_CATEGORY_ORDER
 
 logger = structlog.get_logger()
 
@@ -64,6 +65,9 @@ MAX_ERROR_DETAIL_CHARS = 300
 
 _MIXED_MODELS_PATTERN = re.compile(r"\bmodels of (\S+) \(([^)]+)\)")
 _SLUG_SEPARATOR = re.compile(r"[^a-z0-9]+")
+_CATEGORY_RANK: dict[str, int] = {
+    category: index for index, category in enumerate(SPECIES_CATEGORY_ORDER)
+}
 
 
 #: The parts of a report the agent reads, each with the shape the contract gives it.
@@ -143,6 +147,8 @@ def _merge_timelines(timelines: list[dict[str, Any]]) -> dict[str, Any]:
     counts: dict[str, int] = {}
     species: dict[str, int] = {}
     order: dict[str, datetime] = {}
+    categories_by_day: dict[str, dict[str, tuple[str, int, int]]] = {}
+    missing_categories: set[str] = set()
     for doc in timelines:
         items = doc.get("items")
         if not isinstance(items, list):
@@ -171,14 +177,59 @@ def _merge_timelines(timelines: list[dict[str, Any]]) -> dict[str, Any]:
             order.setdefault(key, parsed.astimezone(UTC))
             counts[key] = counts.get(key, 0) + det
             species[key] = species.get(key, 0) + sp
-    merged_items = [
-        {
+            raw_cats = item.get("categories")
+            if not isinstance(raw_cats, list):
+                missing_categories.add(key)
+                continue
+            day_cats = categories_by_day.setdefault(key, {})
+            for entry in raw_cats:
+                if not isinstance(entry, dict):
+                    missing_categories.add(key)
+                    break
+                cat = entry.get("category")
+                record_type = entry.get("record_type")
+                cat_det = entry.get("detection_count")
+                cat_sp = entry.get("species_count")
+                if (
+                    not isinstance(cat, str)
+                    or not cat
+                    or record_type not in ("species", "sound_class")
+                    or isinstance(cat_det, bool)
+                    or not isinstance(cat_det, int)
+                    or isinstance(cat_sp, bool)
+                    or not isinstance(cat_sp, int)
+                ):
+                    missing_categories.add(key)
+                    break
+                prev = day_cats.get(cat)
+                if prev is None:
+                    day_cats[cat] = (record_type, cat_det, cat_sp)
+                else:
+                    day_cats[cat] = (prev[0], prev[1] + cat_det, prev[2] + cat_sp)
+
+    merged_items: list[dict[str, Any]] = []
+    for key in sorted(order, key=order.__getitem__):
+        merged_item: dict[str, Any] = {
             "start": key,
             "detection_count": counts[key],
             "species_count": species[key],
         }
-        for key in sorted(order, key=order.__getitem__)
-    ]
+        if key not in missing_categories and key in categories_by_day:
+            day_cats = categories_by_day[key]
+            ordered = sorted(
+                day_cats,
+                key=lambda cat: (_CATEGORY_RANK.get(cat, len(_CATEGORY_RANK)), cat),
+            )
+            merged_item["categories"] = [
+                {
+                    "category": cat,
+                    "record_type": day_cats[cat][0],
+                    "detection_count": day_cats[cat][1],
+                    "species_count": day_cats[cat][2],
+                }
+                for cat in ordered
+            ]
+        merged_items.append(merged_item)
     return {
         "bucket": primary.get("bucket"),
         "timezone": primary.get("timezone"),
@@ -606,7 +657,7 @@ class Collector:
     async def _fetch_timeline(self, start_param: str, analyzers: set[str]) -> Any:
         """Read the daily timeline, falling back per analyzer on mixed-model ``422``."""
         path = "/stats/detections/timeline"
-        params = {"bucket": "day", "from": start_param}
+        params = {"bucket": "day", "from": start_param, "include_categories": "true"}
         try:
             response = await self._send(path, params)
         except httpx.HTTPError:

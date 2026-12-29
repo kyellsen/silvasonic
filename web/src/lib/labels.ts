@@ -13,7 +13,7 @@ type Words = Record<string, () => string>;
 type WordsFor<Value extends string> = Record<Value, () => string>;
 
 function word(words: Words, value: string): string {
-  return words[value]?.() ?? value;
+  return Object.hasOwn(words, value) ? (words[value]?.() ?? value) : value;
 }
 
 const RECORDING: Words = {
@@ -102,7 +102,9 @@ const MODULE_STATE: Words = {
 
 /** What a module is doing; a state the app does not know shows as it is. */
 export function moduleStateLabel(state: string): string {
-  return MODULE_STATE[state]?.() ?? componentStateLabel(state);
+  return Object.hasOwn(MODULE_STATE, state)
+    ? (MODULE_STATE[state]?.() ?? state)
+    : componentStateLabel(state);
 }
 
 const MODULE_CATEGORY: Words = {
@@ -126,7 +128,7 @@ const MODULE_NAME: Words = {
 
 /** A module by name: an analyzer under its maker's name, the others in the app's words. */
 export function moduleLabel(id: string): string {
-  return MODULE_NAME[id]?.() ?? analyzerLabel(id);
+  return Object.hasOwn(MODULE_NAME, id) ? (MODULE_NAME[id]?.() ?? id) : analyzerLabel(id);
 }
 
 const COMPONENT_KIND: Words = {
@@ -201,7 +203,7 @@ const SYNC_TARGETS: Record<string, string> = {
 } satisfies Record<Schemas["SyncTarget"]["type"], string>;
 
 export function syncTargetLabel(type: string): string {
-  return SYNC_TARGETS[type] ?? type;
+  return Object.hasOwn(SYNC_TARGETS, type) ? (SYNC_TARGETS[type] ?? type) : type;
 }
 
 const SPECIES_CATEGORY: Words = {
@@ -318,7 +320,7 @@ export function alertTitle(code: string): string {
 
 /** Whether the app has its own words for an alert code. */
 export function isKnownAlert(code: string): boolean {
-  return code in ALERT;
+  return Object.hasOwn(ALERT, code);
 }
 
 const SYNC_REASON: Words = {
@@ -335,7 +337,9 @@ const SYNC_REASON: Words = {
  * reason the app does not know yet reads as another cause, not as the code.
  */
 export function syncReasonLabel(reason: string): string {
-  return SYNC_REASON[reason]?.() ?? m.sync_reason_other();
+  return Object.hasOwn(SYNC_REASON, reason)
+    ? (SYNC_REASON[reason]?.() ?? m.sync_reason_other())
+    : m.sync_reason_other();
 }
 
 const BUDGET_PHASE: Words = {
@@ -359,7 +363,7 @@ const ANALYZERS: Record<string, string> = {
 } satisfies Record<Schemas["Analyzer"], string>;
 
 export function analyzerLabel(analyzer: string): string {
-  return ANALYZERS[analyzer] ?? analyzer;
+  return Object.hasOwn(ANALYZERS, analyzer) ? (ANALYZERS[analyzer] ?? analyzer) : analyzer;
 }
 
 /** Whether a string is one of the contract's known `Analyzer` values. */

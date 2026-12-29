@@ -315,7 +315,10 @@ paths:
         answered from the daily counts the station reported. Stage 1 keeps
         days only: any `bucket` but `day` is refused with `422` and code
         `not_supported`. The days are those of the station's time zone, named
-        in the answer. A day the station never reported is left out.
+        in the answer. A day the station never reported is left out. When the
+        station reported per-group counts for a day, its bucket carries
+        `categories` in the order of `SpeciesCategory` (an empty list when
+        nothing was heard; absent for days not counted per group).
       x-maturity: core
       x-required-role: viewer
       parameters:
