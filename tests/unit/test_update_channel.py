@@ -2262,6 +2262,56 @@ class TestUpdateTrustAndEndToEnd:
         )
         assert "cms signature verification failed" in capsys.readouterr().err.lower()
 
+    def test_show_with_keyring_displays_expired_signer_channel_with_status_mark(
+        self, tmp_path: Path
+    ) -> None:
+        """Review 2 F3: show --keyring still lists an expired-signer channel with a status mark."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki", signer_days=100)
+        bundle = _build_small_bundle(
+            tmp_path / "b", release="0.14.0+12345678", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime.now(dt.UTC)
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=bundle,
+            channel="stable",
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=now,
+        )
+
+        # At now: status=verified.
+        live_entries = update_channel.show_tree(tree=tree, keyring_path=pki["keyring"], now_utc=now)
+        assert len(live_entries) == 1
+        assert live_entries[0].signature_status == "verified"
+        assert "status=verified" in update_channel._format_show_entry(live_entries[0])
+
+        # At now + 150d (signer expired): still displayed with status=signer_expired + bundle date.
+        later = now + dt.timedelta(days=150)
+        exp_entries = update_channel.show_tree(
+            tree=tree, keyring_path=pki["keyring"], now_utc=later
+        )
+        assert len(exp_entries) == 1
+        assert exp_entries[0].signature_status == "signer_expired"
+        line = update_channel._format_show_entry(exp_entries[0])
+        assert "status=signer_expired" in line
+        assert "bundle_signer_expires=" in line
+
+        # Tampered channel still refused even after signer expiry.
+        stable = tree / "v1" / "rpi5-arm64" / "stable.json"
+        env = json.loads(stable.read_text("utf-8"))
+        env["payload"] = base64.b64encode(_flip_one_byte(base64.b64decode(env["payload"]))).decode(
+            "ascii"
+        )
+        stable.write_text(json.dumps(env), encoding="utf-8")
+        with pytest.raises(update_channel.UpdateChannelError, match="CMS signature"):
+            update_channel.show_tree(tree=tree, keyring_path=pki["keyring"], now_utc=later)
+
     def test_real_sigkill_leaves_verifiable_tree_and_prune_cleans_orphaned_tmp_files(
         self, tmp_path: Path
     ) -> None:
