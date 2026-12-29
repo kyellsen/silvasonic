@@ -1196,3 +1196,319 @@ class TestUpgrade:
             connection.close()
 
         assert await problems_at_head(path, expected_at_head(before, 7)) == []
+
+    async def test_0009_migrates_birdnet_bats_and_human_preserving_every_other_field(
+        self, tmp_path: Path
+    ) -> None:
+        """0009 moves Chiroptera mammals to bat and human species to sound_class, field by field."""
+        assert SCHEMA_VERSION >= 9
+        path = tmp_path / "station_v8_species_categories.db"
+        build(path, 8)
+        assert schema_version(path) == 8
+
+        connection = connect(path)
+        try:
+            connection.execute(
+                """
+                INSERT INTO analysis_models (
+                    id, analyzer, name, version, weights_sha256, license, label_set,
+                    source_url, files, created_at
+                ) VALUES (
+                    'fixture-bats-1-0-12345678', 'bats', 'Fixture Bats', '1.0',
+                    '1234567812345678123456781234567812345678123456781234567812345678',
+                    'MIT', 'bsg-bat-1', 'https://example.invalid/bats', '[]', 1764547200000011
+                )
+                """
+            )
+            connection.executemany(
+                """
+                INSERT INTO species (
+                    id, analyzer, label_set, label, scientific_name, common_names,
+                    descriptions, description_sources, category, record_type, watched,
+                    image_path, image_source, image_author, image_license, image_license_url,
+                    conservation_status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        "myotis-myotis",
+                        "birdnet",
+                        "birdnet-plus-3-0-global-12k",
+                        "Myotis myotis_Greater Mouse-eared Bat",
+                        "Myotis myotis",
+                        '{"en": "Greater Mouse-eared Bat", "de": "Großes Mausohr"}',
+                        '{"en": "A large vesper bat."}',
+                        "{}",
+                        "mammal",
+                        "species",
+                        1,
+                        "species/myotis-myotis.jpg",
+                        "https://example.invalid/myotis",
+                        "Author A",
+                        "CC BY 4.0",
+                        "https://creativecommons.org/licenses/by/4.0/",
+                        "LC",
+                    ),
+                    (
+                        "nyctalus-noctula",
+                        "birdnet",
+                        "birdnet-plus-3-0-global-12k",
+                        "Nyctalus noctula_Common Noctule",
+                        "Nyctalus noctula",
+                        '{"en": "Common Noctule", "de": "Großer Abendsegler"}',
+                        "{}",
+                        "{}",
+                        "mammal",
+                        "species",
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        "vulpes-vulpes",
+                        "birdnet",
+                        "birdnet-plus-3-0-global-12k",
+                        "Vulpes vulpes_Red Fox",
+                        "Vulpes vulpes",
+                        '{"en": "Red Fox", "de": "Rotfuchs"}',
+                        "{}",
+                        "{}",
+                        "mammal",
+                        "species",
+                        1,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        "vombatus-ursinus",
+                        "birdnet",
+                        "birdnet-plus-3-0-global-12k",
+                        "Vombatus ursinus_Bare-nosed Wombat",
+                        "Vombatus ursinus",
+                        '{"en": "Bare-nosed Wombat"}',
+                        "{}",
+                        "{}",
+                        "mammal",
+                        "species",
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        "pipistrellus-pipistrellus",
+                        "bats",
+                        "bsg-bat-1",
+                        "Pipistrellus pipistrellus",
+                        "Pipistrellus pipistrellus",
+                        '{"en": "Common Pipistrelle", "de": "Zwergfledermaus"}',
+                        "{}",
+                        "{}",
+                        "bat",
+                        "species",
+                        1,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        "homo-sapiens",
+                        "birdnet",
+                        "birdnet-plus-3-0-global-12k",
+                        "Homo sapiens_Human",
+                        "Homo sapiens",
+                        '{"en": "Human", "de": "Mensch"}',
+                        "{}",
+                        "{}",
+                        "human",
+                        "species",
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        "siren",
+                        "birdnet",
+                        "birdnet-plus-3-0-global-12k",
+                        "Siren_Siren",
+                        "Siren",
+                        '{"en": "Siren", "de": "Sirene"}',
+                        "{}",
+                        "{}",
+                        "environment",
+                        "sound_class",
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        "legacy-noise",
+                        "birdnet",
+                        "fixture-labels-1",
+                        "Legacy noise_Legacy noise",
+                        "Legacy noise",
+                        '{"en": "Legacy noise"}',
+                        "{}",
+                        "{}",
+                        "other",
+                        "sound_class",
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                ],
+            )
+            connection.executemany(
+                """
+                INSERT INTO detections (
+                    id, started_at, ended_at, recording_id, analyzer, model_id, confidence,
+                    label, species_id, clip_path, details, review_state,
+                    corrected_species_id, review_note, reviewed_at, reviewed_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        "019ad5c0000070008000000000000051",
+                        1764590401000000,
+                        1764590404000000,
+                        "019ad5c0000070008000000000000003",
+                        "birdnet",
+                        "fixture-model-1-0-89abcdef",
+                        0.78,
+                        "Myotis myotis_Greater Mouse-eared Bat",
+                        "myotis-myotis",
+                        "clips/myotis.wav",
+                        '{"min_confidence": 0.5}',
+                        "confirmed",
+                        None,
+                        "Audible social call",
+                        1764600001000000,
+                        "019ad5c0000070008000000000000002",
+                    ),
+                    (
+                        "019ad5c0000070008000000000000052",
+                        1764590404000000,
+                        1764590405000000,
+                        "019ad5c0000070008000000000000003",
+                        "bats",
+                        "fixture-bats-1-0-12345678",
+                        0.91,
+                        "Pipistrellus pipistrellus",
+                        "pipistrellus-pipistrellus",
+                        "clips/pip.wav",
+                        '{"min_confidence": 0.5}',
+                        "unreviewed",
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                    (
+                        "019ad5c0000070008000000000000053",
+                        1764590406000000,
+                        1764590409000000,
+                        "019ad5c0000070008000000000000003",
+                        "birdnet",
+                        "fixture-model-1-0-89abcdef",
+                        0.82,
+                        "Homo sapiens_Human",
+                        "homo-sapiens",
+                        "clips/human.wav",
+                        '{"min_confidence": 0.5}',
+                        "unreviewed",
+                        None,
+                        None,
+                        None,
+                        None,
+                    ),
+                ],
+            )
+            connection.commit()
+            before = table_rows(connection)
+        finally:
+            connection.close()
+
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (8, SCHEMA_VERSION)
+
+        connection = connect(path)
+        try:
+            after = table_rows(connection)
+        finally:
+            connection.close()
+
+        # Every non-species table (including detections and reviews) is untouched byte for byte.
+        for table in before:
+            if table != "species":
+                assert after[table] == before[table], table
+
+        before_species = {row["id"]: row for row in before["species"]}
+        after_species = {row["id"]: row for row in after["species"]}
+        assert set(after_species) == set(before_species)
+
+        for species_id_key, old_row in before_species.items():
+            expected_row = dict(old_row)
+            if species_id_key in {"myotis-myotis", "nyctalus-noctula"}:
+                expected_row["category"] = "bat"
+            elif species_id_key == "homo-sapiens":
+                expected_row["record_type"] = "sound_class"
+            assert after_species[species_id_key] == expected_row, species_id_key
+
+        # Idempotent on second migration run and on direct statement re-application.
+        second = step.run(path, lock_timeout_s=5)
+        assert (second.before, second.after, second.backup) == (
+            SCHEMA_VERSION,
+            SCHEMA_VERSION,
+            None,
+        )
+        migration_0009 = migrations()[8]
+        connection = connect(path)
+        try:
+            for statement in migration_0009.statements:
+                connection.execute(statement)
+            connection.commit()
+            assert table_rows(connection) == after
+        finally:
+            connection.close()
+
+        assert await problems_at_head(path, after) == []
+
+    async def test_0009_runs_on_empty_database(self, tmp_path: Path) -> None:
+        """0009 succeeds cleanly on a brand-new database with an empty species table."""
+        assert SCHEMA_VERSION >= 9
+        path = tmp_path / "station_empty.db"
+        result = step.run(path, lock_timeout_s=5)
+        assert (result.before, result.after) == (0, SCHEMA_VERSION)
+        assert schema_version(path) == SCHEMA_VERSION
+        connection = connect(path)
+        try:
+            assert connection.execute("SELECT COUNT(*) FROM species").fetchone()[0] == 0
+            assert connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        finally:
+            connection.close()
