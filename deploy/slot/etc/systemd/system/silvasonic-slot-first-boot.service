@@ -27,14 +27,18 @@ ExecCondition=/usr/bin/sh -c 'test "$(od -An -tx1 -N4 /proc/device-tree/chosen/b
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=SILVASONIC_SLOT_RECORDING_TIMEOUT_S=120
 Environment=SILVASONIC_SLOT_CONFIRM_TIMEOUT_S=600
+Environment=SILVASONIC_HARDWARE_BENCH_TIMEOUT_S=270
 ExecStart=/usr/local/sbin/silvasonic-slot first-boot
 
-# Resource Limits & QoS (ADR-0020)
-MemoryHigh=128M
-MemoryMax=192M
-CPUQuota=50%
-IOWeight=100
-OOMScoreAdjust=300
+# Resource Limits & QoS (ADR-0020): raised only as far as the hardware bench
+# needs (256 MiB pattern test + Python parent/child overhead) while keeping
+# lowest CPU/I/O weight and expendable OOM priority so the Recorder stays safe.
+MemoryHigh=384M
+MemoryMax=512M
+CPUWeight=1
+CPUQuota=400%
+IOWeight=1
+OOMScoreAdjust=500
 
 StandardOutput=journal
 StandardError=journal

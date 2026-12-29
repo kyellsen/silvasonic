@@ -25,7 +25,13 @@ from .confirm import (
     DEFAULT_RECORDING_TIMEOUT_S,
     build_default_confirmation_environment,
 )
-from .switcher import SlotRefusalError, SlotSwitcher, SwitcherConfig
+from .provisioned import format_hardware_check_status_lines
+from .switcher import (
+    DEFAULT_HARDWARE_BENCH_TIMEOUT_S,
+    SlotRefusalError,
+    SlotSwitcher,
+    SwitcherConfig,
+)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -171,6 +177,9 @@ def _build_default_switcher(args: argparse.Namespace) -> SlotSwitcher:
         confirm_timeout_s=_env_float(
             "SILVASONIC_SLOT_CONFIRM_TIMEOUT_S", DEFAULT_CONFIRM_TIMEOUT_S
         ),
+        hardware_bench_timeout_s=_env_float(
+            "SILVASONIC_HARDWARE_BENCH_TIMEOUT_S", DEFAULT_HARDWARE_BENCH_TIMEOUT_S
+        ),
     )
     env = build_default_confirmation_environment(data_dir=args.data_dir)
     return SlotSwitcher(boot_backend=backend, config=cfg, confirm_env=env)
@@ -185,6 +194,18 @@ def _emit(payload: Any, *, as_json: bool) -> None:
     elif isinstance(payload, dict):
         for k, v in payload.items():
             if k == "provisioned" and "first_boot" in payload:
+                continue
+            if k == "hardware_check":
+                if isinstance(v, dict):
+                    if v.get("valid") is False:
+                        err = " ".join(str(v.get("error") or "unreadable result").split())
+                        print(
+                            f"hardware (fail): hardware_check: {err}; "
+                            "run 'silvasonic-hardware bench' to re-test"
+                        )
+                    else:
+                        for status, line in format_hardware_check_status_lines(v):
+                            print(f"hardware ({status}): {line}")
                 continue
             print(f"{k}: {v}")
     else:

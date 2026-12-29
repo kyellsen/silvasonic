@@ -470,7 +470,7 @@ def build_default_confirmation_environment(
         failed: list[str] = []
         for line in proc.stdout.splitlines():
             parts = line.split()
-            if parts and not parts[0].startswith("silvasonic-slot-"):
+            if parts and not parts[0].startswith(("silvasonic-slot-", "silvasonic-hardware-")):
                 failed.append(parts[0])
         return failed
 

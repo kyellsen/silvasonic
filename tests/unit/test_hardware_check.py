@@ -1047,3 +1047,29 @@ class TestR8ToolsAndUnit:
         )
         assert wants_link.is_symlink()
         assert os.readlink(wants_link) == "../silvasonic-hardware-inventory.service"
+
+    def test_silvasonic_hardware_is_stdlib_only_and_python311_compatible(self) -> None:
+        import ast
+
+        stdlib = sys.stdlib_module_names
+        hw_bin = _SLOT_ROOT / "usr" / "local" / "sbin" / "silvasonic-hardware"
+        py_files = [hw_bin, *sorted((_LIBEXEC / "silvasonic_hardware").glob("*.py"))]
+        assert len(py_files) >= 6
+        for path in py_files:
+            tree = ast.parse(
+                path.read_text(encoding="utf-8"),
+                filename=str(path),
+                feature_version=(3, 11),
+            )
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        assert top in stdlib or top == "silvasonic_hardware", (
+                            f"{path}: non-stdlib import {alias.name!r}"
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    assert top in stdlib or top == "silvasonic_hardware", (
+                        f"{path}: non-stdlib import from {node.module!r}"
+                    )

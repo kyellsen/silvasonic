@@ -1,0 +1,432 @@
+"""Unit tests for hardware bench integration into ``silvasonic-slot`` (D3, D4, D6, R3, R5)."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SLOT_ROOT = _REPO_ROOT / "deploy" / "slot"
+_LIBEXEC = _SLOT_ROOT / "usr" / "local" / "libexec"
+if str(_LIBEXEC) not in sys.path:
+    sys.path.insert(0, str(_LIBEXEC))
+
+from tests.unit.test_slot_first_boot import _make_provisioned_harness  # noqa: E402
+
+pytestmark = pytest.mark.unit
+
+
+def _write_bench_doc(
+    path: Path,
+    *,
+    overall: str = "ok",
+    checks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "schema_version": 1,
+        "checked_at": "2026-12-29T12:00:00Z",
+        "duration_s": 12.5,
+        "overall": overall,
+        "expected": {
+            "ram_gib_min": 4,
+            "fan": True,
+            "medium": "any",
+            "network": ["ethernet"],
+            "power": "supply",
+            "microphone_profile": None,
+            "microphones_expected": 1,
+        },
+        "checks": checks
+        if checks is not None
+        else [
+            {
+                "name": "bootloader",
+                "status": "ok",
+                "summary": "bootloader date 2025-05-08 (>= 2025-03-10)",
+                "remedy": None,
+                "details": {},
+            }
+        ],
+        "inventory": {"schema_version": 1},
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return doc
+
+
+class TestProvisionedMarkHardwareExpected:
+    """D4: optional hardware_expected inside schema_version 1 provisioned.json."""
+
+    def test_mark_roundtrip_with_and_without_hardware_expected(self, tmp_path: Path) -> None:
+        from silvasonic_slot.provisioned import (
+            ProvisionedMark,
+            ProvisionedMarkError,
+            read_provisioned_mark,
+            write_provisioned_mark_durable,
+        )
+
+        # Without hardware_expected: defaults cleanly and keeps schema_version == 1.
+        p1 = tmp_path / "m1.json"
+        m1 = ProvisionedMark(microphones_expected=1, state="pending")
+        write_provisioned_mark_durable(p1, m1)
+        loaded1 = read_provisioned_mark(p1)
+        assert loaded1 is not None
+        assert loaded1.schema_version == 1
+        assert loaded1.hardware_expected is None
+
+        # With hardware_expected: preserved verbatim.
+        hw_exp = {
+            "ram_gib_min": 8,
+            "fan": False,
+            "medium": "nvme",
+            "network": ["ethernet", "wifi"],
+            "power": "poe",
+            "microphone_profile": "ultramic_384_evo",
+        }
+        p2 = tmp_path / "m2.json"
+        m2 = ProvisionedMark(
+            microphones_expected=2,
+            hardware_expected=hw_exp,
+            state="pending",
+        )
+        write_provisioned_mark_durable(p2, m2)
+        loaded2 = read_provisioned_mark(p2)
+        assert loaded2 is not None
+        assert loaded2.schema_version == 1
+        assert loaded2.hardware_expected == hw_exp
+
+        # Invalid non-dict hardware_expected is refused.
+        p3 = tmp_path / "m3.json"
+        p3.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "microphones_expected": 1,
+                    "hardware_expected": "bad",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ProvisionedMarkError):
+            read_provisioned_mark(p3)
+
+
+class TestFirstBootBenchExecution:
+    """R3 & D3: bench child process inside first-boot and activate."""
+
+    def test_bench_fail_blocks_slot_b_and_sets_hardware_check_name(self, tmp_path: Path) -> None:
+        h = _make_provisioned_harness(tmp_path / "fan-fail")
+        hw_exp = {
+            "ram_gib_min": 4,
+            "fan": True,
+            "medium": "any",
+            "network": ["ethernet"],
+            "power": "supply",
+            "microphone_profile": None,
+        }
+        h.write_mark(microphones_expected=1, state="pending", extra={"hardware_expected": hw_exp})
+
+        def _fake_bench(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            _ = timeout_s
+            out_idx = cmd.index("--output") + 1
+            _write_bench_doc(
+                Path(cmd[out_idx]),
+                overall="fail",
+                checks=[
+                    {
+                        "name": "bootloader",
+                        "status": "ok",
+                        "summary": "ok",
+                        "remedy": None,
+                        "details": {},
+                    },
+                    {
+                        "name": "fan",
+                        "status": "fail",
+                        "summary": "no speed measured",
+                        "remedy": "check that its plug sits in the board's fan header",
+                        "details": {},
+                    },
+                ],
+            )
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        sw = h.make_switcher()
+        sw._cfg.hardware_bench_runner = _fake_bench
+        res = sw.first_boot()
+
+        assert res["result"] == "failed"
+        assert res["failed_check"] == "hardware_fan"
+        assert h.boot_backend.tryboot_armed is False
+        assert h.boot_backend.reboot_events == []
+
+        mark_doc = json.loads(h.provisioned_path.read_text(encoding="utf-8"))
+        assert mark_doc["state"] == "failed"
+        assert mark_doc["failed_check"] == "hardware_fan"
+        # hardware_expected must be preserved across failure for subsequent activate!
+        assert mark_doc["hardware_expected"] == hw_exp
+
+    def test_bench_warn_never_blocks_first_boot(self, tmp_path: Path) -> None:
+        h = _make_provisioned_harness(tmp_path / "warn-ok")
+
+        def _warn_bench(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            _ = timeout_s
+            out_idx = cmd.index("--output") + 1
+            _write_bench_doc(
+                Path(cmd[out_idx]),
+                overall="warn",
+                checks=[
+                    {
+                        "name": "power",
+                        "status": "warn",
+                        "summary": "3000 mA negotiated (below 5000 mA)",
+                        "remedy": "use a 5 V / 5 A USB-C PD power supply and cable",
+                        "details": {},
+                    }
+                ],
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        sw = h.make_switcher()
+        sw._cfg.hardware_bench_runner = _warn_bench
+        res = sw.first_boot()
+        assert res["result"] == "trial_armed"
+        assert h.boot_backend.tryboot_armed is True
+
+    def test_bench_not_run_when_check1_fails(self, tmp_path: Path) -> None:
+        h = _make_provisioned_harness(tmp_path / "no-rec", with_recorder=False)
+        called = False
+
+        def _spy_bench(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            nonlocal called
+            called = True
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        sw = h.make_switcher()
+        sw._cfg.hardware_bench_runner = _spy_bench
+        res = sw.first_boot()
+        assert res["result"] == "failed"
+        assert res["failed_check"] == "check1_recorder"
+        assert called is False
+
+    def test_bench_crash_timeout_and_unreadable_result_fail_as_hardware_check(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Real child process crash (exit 2, writes nothing)
+        h_crash = _make_provisioned_harness(tmp_path / "crash")
+        crash_bin = tmp_path / "crash-hw"
+        crash_bin.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(2)\n", encoding="utf-8")
+        crash_bin.chmod(0o755)
+        sw_crash = h_crash.make_switcher()
+        sw_crash._cfg.hardware_bin_path = crash_bin
+        sw_crash._cfg.hardware_bench_runner = None
+        res_crash = sw_crash.first_boot()
+        assert res_crash["result"] == "failed"
+        assert res_crash["failed_check"] == "hardware_check"
+        assert h_crash.boot_backend.tryboot_armed is False
+
+        # 2. Real child process timeout -> terminated -> fails as hardware_check
+        h_to = _make_provisioned_harness(tmp_path / "timeout")
+        hang_bin = tmp_path / "hang-hw"
+        hang_bin.write_text(
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
+            encoding="utf-8",
+        )
+        hang_bin.chmod(0o755)
+        sw_to = h_to.make_switcher()
+        sw_to._cfg.hardware_bin_path = hang_bin
+        sw_to._cfg.hardware_bench_runner = None
+        sw_to._cfg.hardware_bench_timeout_s = 0.2
+        res_to = sw_to.first_boot()
+        assert res_to["result"] == "failed"
+        assert res_to["failed_check"] == "hardware_check"
+        assert "timed out" in res_to["reason"].lower()
+
+        # 3. Child exits 0 but writes corrupt JSON -> fails as hardware_check
+        h_bad = _make_provisioned_harness(tmp_path / "corrupt")
+
+        def _bad_json_bench(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            _ = timeout_s
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_text("{corrupt", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        sw_bad = h_bad.make_switcher()
+        sw_bad._cfg.hardware_bench_runner = _bad_json_bench
+        res_bad = sw_bad.first_boot()
+        assert res_bad["result"] == "failed"
+        assert res_bad["failed_check"] == "hardware_check"
+
+    def test_activate_repeats_bench_check_after_failure(self, tmp_path: Path) -> None:
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_provisioned_harness(tmp_path / "activate-retry")
+        calls = 0
+
+        def _bench_then_pass(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            nonlocal calls
+            _ = timeout_s
+            calls += 1
+            out_idx = cmd.index("--output") + 1
+            if calls <= 2:
+                _write_bench_doc(
+                    Path(cmd[out_idx]),
+                    overall="fail",
+                    checks=[
+                        {
+                            "name": "fan",
+                            "status": "fail",
+                            "summary": "no speed measured",
+                            "remedy": "check that its plug sits in the board's fan header",
+                            "details": {},
+                        }
+                    ],
+                )
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            _write_bench_doc(Path(cmd[out_idx]), overall="ok")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        sw = h.make_switcher()
+        sw._cfg.hardware_bench_runner = _bench_then_pass
+
+        # 1. First boot fails on fan.
+        assert sw.first_boot()["failed_check"] == "hardware_fan"
+        assert calls == 1
+
+        # 2. First activate repeats bench -> still fails -> refuses to arm slot B.
+        with pytest.raises(SlotRefusalError, match="hardware_fan"):
+            sw.activate()
+        assert calls == 2
+        assert h.boot_backend.tryboot_armed is False
+
+        # 3. After fan is fixed, activate repeats bench -> passes -> arms slot B!
+        act = sw.activate()
+        assert calls == 3
+        assert act["target_slot"] == "b"
+        assert h.boot_backend.tryboot_armed is True
+
+
+class TestSlotStatusHardwareReporting:
+    """R5: silvasonic-slot status plain fail/warn lines + --json full result."""
+
+    def test_status_plain_lines_and_json_result(self, tmp_path: Path) -> None:
+        from silvasonic_slot import cli
+
+        h = _make_provisioned_harness(tmp_path / "status-hw")
+        hw_path = h.data_dir / "update" / "hardware-check.json"
+        doc = _write_bench_doc(
+            hw_path,
+            overall="fail",
+            checks=[
+                {"name": "bootloader", "status": "ok", "summary": "ok", "remedy": None},
+                {
+                    "name": "fan",
+                    "status": "fail",
+                    "summary": "no speed measured",
+                    "remedy": "check that its plug sits in the board's fan header",
+                },
+                {
+                    "name": "power",
+                    "status": "warn",
+                    "summary": "3000 mA negotiated (below 5000 mA)",
+                    "remedy": "use a 5 V / 5 A USB-C PD power supply and cable",
+                },
+                {"name": "medium", "status": "skipped", "summary": "less than 2 GiB free"},
+            ],
+        )
+
+        sw = h.make_switcher()
+        # Plain text output
+        buf_plain = io.StringIO()
+        with (
+            mock.patch.object(cli, "_build_default_switcher", return_value=sw),
+            contextlib.redirect_stdout(buf_plain),
+        ):
+            rc = cli.main(["status"])
+        assert rc == 0
+        plain = buf_plain.getvalue()
+        assert "fan: no speed measured; check that its plug sits in the board's fan header" in plain
+        assert "power: 3000 mA negotiated (below 5000 mA)" in plain
+        assert "bootloader" not in plain
+        assert "hardware_check:" not in plain  # no raw dict dump in plain mode
+
+        # JSON output carries the whole hardware-check.json result
+        buf_json = io.StringIO()
+        with (
+            mock.patch.object(cli, "_build_default_switcher", return_value=sw),
+            contextlib.redirect_stdout(buf_json),
+        ):
+            rc_j = cli.main(["--json", "status"])
+        assert rc_j == 0
+        parsed = json.loads(buf_json.getvalue())
+        assert parsed["hardware_check"] == doc
+
+
+class TestUnitsAndConfirmIsolation:
+    """D6 & R3: inventory unit isolation, units.py validation, and first-boot limits."""
+
+    def test_units_validation_handles_optional_inventory_unit(self, tmp_path: Path) -> None:
+        from silvasonic_slot import units
+
+        # Current deploy/slot validates cleanly
+        assert units.validate_slot_root_units(_SLOT_ROOT) == []
+
+        # Pre-hw1 root without inventory unit still validates cleanly
+        pre_hw1 = tmp_path / "pre-hw1"
+        shutil.copytree(_SLOT_ROOT, pre_hw1, symlinks=True)
+        (pre_hw1 / "etc/systemd/system/silvasonic-hardware-inventory.service").unlink()
+        (
+            pre_hw1
+            / "etc/systemd/system/multi-user.target.wants/silvasonic-hardware-inventory.service"
+        ).unlink()
+        assert units.validate_slot_root_units(pre_hw1) == []
+
+        # Seeded fault: inventory unit with FailureAction=reboot is rejected
+        bad_root = tmp_path / "bad-inv"
+        shutil.copytree(_SLOT_ROOT, bad_root, symlinks=True)
+        inv_unit = bad_root / "etc/systemd/system/silvasonic-hardware-inventory.service"
+        inv_unit.write_text(
+            inv_unit.read_text(encoding="utf-8").replace(
+                "[Unit]\n", "[Unit]\nFailureAction=reboot\n", 1
+            ),
+            encoding="utf-8",
+        )
+        issues = units.validate_slot_root_units(bad_root)
+        assert any("silvasonic-hardware-inventory.service" in i for i in issues)
+
+    def test_confirm_failed_release_units_ignores_hardware_inventory(self) -> None:
+        from silvasonic_slot.confirm import build_default_confirmation_environment
+
+        fake_out = (
+            "silvasonic-hardware-inventory.service loaded failed failed Inventory\n"
+            "silvasonic-slot-first-boot.service loaded failed failed FirstBoot\n"
+        )
+        env = build_default_confirmation_environment()
+        with mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, fake_out, ""),
+        ):
+            assert env.failed_release_units() == []
+
+    def test_first_boot_unit_memory_and_qos_limits(self) -> None:
+        unit_path = _SLOT_ROOT / "etc/systemd/system/silvasonic-slot-first-boot.service"
+        text = unit_path.read_text(encoding="utf-8")
+        assert "MemoryHigh=384M" in text
+        assert "MemoryMax=512M" in text
+        assert "CPUWeight=1" in text
+        assert "CPUQuota=400%" in text
+        assert "IOWeight=1" in text
+        assert "OOMScoreAdjust=500" in text
+        assert (
+            stat.S_IMODE((_SLOT_ROOT / "usr/local/sbin/silvasonic-hardware").stat().st_mode) & 0o111
+        )

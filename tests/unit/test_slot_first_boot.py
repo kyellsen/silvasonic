@@ -380,6 +380,35 @@ class _ProvisionedHarness:
             poll_sleep=lambda: None,
         )
 
+        def _default_ok_bench(
+            cmd: list[str], _timeout_s: float
+        ) -> subprocess.CompletedProcess[str]:
+            out_idx = cmd.index("--output") + 1
+            out_p = Path(cmd[out_idx])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "checked_at": "2026-12-29T00:00:00Z",
+                        "duration_s": 0.1,
+                        "overall": "ok",
+                        "checks": [
+                            {
+                                "name": "bootloader",
+                                "status": "ok",
+                                "summary": "ok",
+                                "remedy": None,
+                                "details": {},
+                            }
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
         cfg = SwitcherConfig(
             platform="rpi5-arm64",
             data_dir=self.data_dir,
@@ -396,6 +425,7 @@ class _ProvisionedHarness:
             running_slot_schema_head=lambda: self.schema_head,
             recording_timeout_s=recording_timeout_s,
             confirm_timeout_s=confirm_timeout_s,
+            hardware_bench_runner=_default_ok_bench,
         )
         return SlotSwitcher(
             boot_backend=self.boot_backend,
