@@ -24,6 +24,7 @@ from .io_utils import (
     read_be_uint_opt,
     read_int_opt,
     read_text_opt,
+    sanitize_interface_name,
     utc_now_iso,
     write_json_atomic_0644,
 )
@@ -320,7 +321,7 @@ def _read_network_interfaces(env: HardwareEnvironment) -> list[dict[str, Any]]:
             has_addr = has_global_ip_address(env, entry.name)
             out.append(
                 {
-                    "name": entry.name,
+                    "name": sanitize_interface_name(entry.name),
                     "kind": kind,
                     "link": link,
                     "speed_mbps": speed_mbps,

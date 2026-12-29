@@ -8,6 +8,7 @@ import datetime as dt
 import errno
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -51,6 +52,17 @@ SignalAnalyzer = Callable[[Path], dict[str, Any]]
 _IOPRIO_WHO_PROCESS = 1
 _IOPRIO_CLASS_IDLE = 3
 _IOPRIO_CLASS_SHIFT = 13
+
+# Predictable USB network interface names embedding a 12-hex MAC address (R6, L4).
+_MAC_IFACE_RE = re.compile(r"^(enx|wlx)[0-9a-fA-F]{12}$")
+
+
+def sanitize_interface_name(name: str) -> str:
+    """Redact a MAC address embedded in a predictable USB NIC name (``enx``/``wlx``, R6)."""
+    match = _MAC_IFACE_RE.match(name)
+    if match is not None:
+        return f"{match.group(1)}-redacted"
+    return name
 
 
 def set_idle_io_priority() -> None:

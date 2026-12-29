@@ -240,14 +240,23 @@ class TestL1ToL6Findings:
         from silvasonic_hardware.inventory import collect_inventory
 
         fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
-        # Fast write (0.05 s total for 2 MiB -> 40 MiB/s), slow read (40 s, valid bytes).
-        ticks = iter([0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 10.0, 50.0, 50.0])
+        # 8 monotonic calls during 2-chunk write (0.07 s -> 28.6 MiB/s), then 40 s slow read.
+        ticks = iter([0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 10.0, 50.0, 50.0])
         env = fx.build_env()
         env.monotonic = lambda: next(ticks, 50.0)
         res = check_medium(env, collect_inventory(env), HardwareExpected(medium="sd"))
         assert "corruption" not in res["summary"].lower(), res
         assert "mismatch" not in res["summary"].lower(), res
         assert res["status"] == "ok", res
+
+        # Even when a hung read exceeds the safety cap, it reports timeout, never corruption.
+        ticks_hang = iter([0.0, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 10.0, 100.0, 100.0])
+        env.monotonic = lambda: next(ticks_hang, 100.0)
+        res_hang = check_medium(env, collect_inventory(env), HardwareExpected(medium="sd"))
+        assert res_hang["status"] == "fail", res_hang
+        assert "timed out" in res_hang["summary"].lower(), res_hang
+        assert "corruption" not in res_hang["summary"].lower(), res_hang
+        assert "corruption" not in (res_hang.get("remedy") or "").lower(), res_hang
 
     def test_l3_unreadable_flags_warn_instead_of_ok(self, tmp_path: Path) -> None:
         from silvasonic_hardware.bench import HardwareExpected, check_power, check_thermal

@@ -11,7 +11,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .bench import HardwareExpected, format_hardware_check_lines, run_bench
+from .bench import (
+    HardwareCheckReadError,
+    HardwareExpected,
+    format_hardware_check_lines,
+    read_hardware_check,
+    run_bench,
+)
 from .inventory import run_inventory
 from .io_utils import (
     DEFAULT_BENCH_OUTPUT_PATH,
@@ -23,17 +29,47 @@ EXIT_OK = 0
 EXIT_FAIL = 1
 
 
-def _read_expected_file(path: Path) -> HardwareExpected:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return HardwareExpected()
+def _read_regular_json_object(path: Path) -> dict[str, Any]:
+    st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"refusing symlink or non-regular expected file: {path}")
+        raise ValueError(f"refusing symlink or non-regular file: {path}")
     doc = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict):
-        raise ValueError(f"expected file {path} must contain a JSON object")
-    return HardwareExpected.from_provisioned_doc(doc)
+        raise ValueError(f"expected JSON object in {path}")
+    return doc
+
+
+def _resolve_expected(
+    expected_from: Path | None,
+    *,
+    data_dir: Path,
+    out_path: Path,
+) -> tuple[HardwareExpected, str]:
+    """Resolve bench expectations from provisioned.json, prior hardware-check.json, or defaults."""
+    if expected_from is not None:
+        try:
+            doc = _read_regular_json_object(expected_from)
+        except FileNotFoundError:
+            return HardwareExpected(), "defaults"
+        return HardwareExpected.from_provisioned_doc(doc), expected_from.name
+
+    mark_path = data_dir / "update" / "provisioned.json"
+    try:
+        doc = _read_regular_json_object(mark_path)
+    except FileNotFoundError:
+        pass
+    else:
+        return HardwareExpected.from_provisioned_doc(doc), "provisioned.json"
+
+    # Accepted station without provisioned.json: reuse expectations from prior bench result (M1).
+    try:
+        prior = read_hardware_check(out_path)
+    except HardwareCheckReadError:
+        prior = None
+    if prior is not None and isinstance(prior.get("expected"), dict):
+        return HardwareExpected.from_expected_dict(prior["expected"]), out_path.name
+
+    return HardwareExpected(), "defaults"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -85,6 +121,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _emit_plain_bench(doc: dict[str, Any]) -> None:
+    print(f"expected_source: {doc.get('expected_source', 'defaults')}")
     for item in doc.get("checks", []):
         if not isinstance(item, dict):
             continue
@@ -134,24 +171,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.output is not None
             else (env.data_dir / "update" / "hardware-check.json")
         )
-        expected_path = (
-            args.expected_from
-            if args.expected_from is not None
-            else (env.data_dir / "update" / "provisioned.json")
-        )
         try:
-            expected = _read_expected_file(expected_path)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            print(
-                f"error: cannot read hardware expectations from {expected_path}: {exc}",
-                file=sys.stderr,
+            expected, expected_source = _resolve_expected(
+                args.expected_from,
+                data_dir=env.data_dir,
+                out_path=out_path,
             )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"error: cannot read hardware expectations: {exc}", file=sys.stderr)
             return EXIT_FAIL
         doc = run_bench(
             env,
             expected,
             output_path=out_path,
             install_signal_handlers=True,
+            expected_source=expected_source,
         )
         if args.json:
             print(json.dumps(doc, indent=2, ensure_ascii=False))

@@ -424,6 +424,24 @@ class BoardFixture:
     def build_env(self, *, load_runner: Callable[[float, Any], None] | None = None) -> Any:
         from silvasonic_hardware.io_utils import HardwareEnvironment
 
+        def _default_load(dur: float, _stop: Any) -> None:
+            self.clock.sleep(dur)
+            # Simulate healthy Recorder heartbeats and segment promotion during active load.
+            if self.recorder_run_dir.is_dir():
+                self.now_utc = self.now_utc + dt.timedelta(seconds=dur)
+                for inst_dir in sorted(self.recorder_run_dir.iterdir()):
+                    sp = inst_dir / "status.json"
+                    if not sp.is_file():
+                        continue
+                    doc = json.loads(sp.read_text(encoding="utf-8"))
+                    rec = doc.get("recorder")
+                    if isinstance(rec, dict) and rec.get("state") == "recording":
+                        doc["timestamp"] = self.now_utc.timestamp()
+                        rec["segments_promoted"] = int(rec.get("segments_promoted") or 0) + max(
+                            1, int(dur // 10)
+                        )
+                        sp.write_text(json.dumps(doc), encoding="utf-8")
+
         return HardwareEnvironment(
             dt_root=self.dt_root,
             proc_root=self.proc_root,
@@ -440,7 +458,7 @@ class BoardFixture:
             now_utc=lambda: self.now_utc,
             free_space_bytes=lambda _p: self.free_bytes,
             cpu_count=lambda: self.cpu_count,
-            load_runner=load_runner or (lambda dur, _stop: self.clock.sleep(dur)),
+            load_runner=load_runner or _default_load,
             mem_test_max_mib=2,
             medium_test_mib=2,
             medium_chunk_mib=1,

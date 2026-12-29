@@ -44,6 +44,7 @@ from .io_utils import (
     HardwareEnvironment,
     read_int_opt,
     read_text_opt,
+    sanitize_interface_name,
     set_idle_io_priority,
     set_lowest_cpu_priority,
     utc_now_iso,
@@ -63,8 +64,8 @@ MIN_MEDIUM_WRITE_MIB_S = 10.0
 #: Hard cap on write phase duration so a broken card cannot exceed the 150 s budget (R2).
 MEDIUM_WRITE_MAX_SECONDS = 45.0
 
-#: Hard cap on read-back phase duration (R2).
-MEDIUM_READ_MAX_SECONDS = 30.0
+#: Hard cap on read-back phase duration to guard against a hung device (not corruption, L2).
+MEDIUM_READ_MAX_SECONDS = 75.0
 
 #: Fan speed threshold at max cooling state (rpm, R2).
 MIN_FAN_PEAK_RPM = 2000
@@ -175,19 +176,22 @@ class HardwareExpected:
         }
 
     @classmethod
-    def from_provisioned_doc(cls, doc: dict[str, Any] | None) -> HardwareExpected:
-        """Parse expectations from ``update/provisioned.json``, falling back to R4 defaults."""
-        if not isinstance(doc, dict):
-            return cls()
-        raw_mics = doc.get("microphones_expected", 1)
+    def from_expected_dict(
+        cls,
+        hw: dict[str, Any] | None,
+        *,
+        default_microphones: int = 1,
+    ) -> HardwareExpected:
+        """Parse expectations from an ``expected`` or ``hardware_expected`` dict (M1, D4)."""
+        if not isinstance(hw, dict):
+            return cls(microphones_expected=default_microphones)
+
+        raw_mics = hw.get("microphones_expected", default_microphones)
         mics = (
             raw_mics
             if isinstance(raw_mics, int) and not isinstance(raw_mics, bool) and raw_mics >= 0
-            else 1
+            else default_microphones
         )
-        hw = doc.get("hardware_expected")
-        if not isinstance(hw, dict):
-            return cls(microphones_expected=mics)
 
         raw_ram = hw.get("ram_gib_min", 4)
         ram_gib_min = (
@@ -231,6 +235,22 @@ class HardwareExpected:
             microphone_profile=mic_profile,
             microphones_expected=mics,
         )
+
+    @classmethod
+    def from_provisioned_doc(cls, doc: dict[str, Any] | None) -> HardwareExpected:
+        """Parse expectations from ``update/provisioned.json``, falling back to R4 defaults."""
+        if not isinstance(doc, dict):
+            return cls()
+        raw_mics = doc.get("microphones_expected", 1)
+        mics = (
+            raw_mics
+            if isinstance(raw_mics, int) and not isinstance(raw_mics, bool) and raw_mics >= 0
+            else 1
+        )
+        hw = doc.get("hardware_expected")
+        if not isinstance(hw, dict):
+            return cls(microphones_expected=mics)
+        return cls.from_expected_dict(hw, default_microphones=mics)
 
 
 def _make_check(
@@ -602,6 +622,14 @@ def check_medium(
     chunk_bytes = chunk_mib * 1024 * 1024
 
     set_idle_io_priority()
+    # Sweep any stale .hwcheck-* regular files left behind by a prior power cut or SIGKILL (L6).
+    with contextlib.suppress(OSError):
+        for stale in target_dir.glob(".hwcheck-*"):
+            with contextlib.suppress(OSError):
+                st_stale = os.lstat(stale)
+                if not stat.S_ISLNK(st_stale.st_mode) and stat.S_ISREG(st_stale.st_mode):
+                    stale.unlink(missing_ok=True)
+
     base_chunk = os.urandom(chunk_bytes)
     expected_digests: list[bytes] = []
 
@@ -610,6 +638,10 @@ def check_medium(
     try:
         fd, raw_path = tempfile.mkstemp(prefix=".hwcheck-", dir=str(target_dir))
         temp_path = Path(raw_path)
+        # Unlink immediately while holding the open fd so even SIGKILL leaves no file behind (L6).
+        with contextlib.suppress(OSError):
+            temp_path.unlink(missing_ok=True)
+            temp_path = None
 
         write_start = env.monotonic()
         worst_chunk_s = 0.0
@@ -675,7 +707,8 @@ def check_medium(
 
         os.lseek(fd, 0, os.SEEK_SET)
         read_start = env.monotonic()
-        read_ok = True
+        read_mismatch = False
+        read_timed_out = False
         for idx in range(chunk_count):
             if stop_flag is not None and stop_flag.requested:
                 interrupted = True
@@ -685,18 +718,18 @@ def check_medium(
             while remaining > 0:
                 piece = os.read(fd, remaining)
                 if not piece:
-                    read_ok = False
+                    read_mismatch = True
                     break
                 chunks_read.append(piece)
                 remaining -= len(piece)
-            if not read_ok:
+            if read_mismatch:
                 break
             got = b"".join(chunks_read)
             if hashlib.sha256(got).digest() != expected_digests[idx]:
-                read_ok = False
+                read_mismatch = True
                 break
-            if env.monotonic() - read_start > MEDIUM_READ_MAX_SECONDS:
-                read_ok = False
+            if idx + 1 < chunk_count and env.monotonic() - read_start > MEDIUM_READ_MAX_SECONDS:
+                read_timed_out = True
                 break
         read_elapsed = max(env.monotonic() - read_start, 1e-6)
         read_mib_s = actual_total_mib / read_elapsed
@@ -723,12 +756,26 @@ def check_medium(
             "medium test interrupted during read-back",
             remedy="re-run 'silvasonic-hardware bench' to complete the medium test",
         )
-    if not read_ok:
+    if read_mismatch:
         return _make_check(
             "medium",
             "fail",
             f"read-back verification mismatch after writing {actual_total_mib} MiB on /data",
             remedy="replace the storage medium (data corruption detected)",
+            details={
+                "actual_kind": actual_kind,
+                "write_mib_s": round(write_mib_s, 2),
+                "read_mib_s": round(read_mib_s, 2),
+                "tested_mib": actual_total_mib,
+            },
+        )
+    if read_timed_out:
+        return _make_check(
+            "medium",
+            "fail",
+            f"read-back timed out after {MEDIUM_READ_MAX_SECONDS:.0f} s on /data "
+            f"(no data mismatch seen)",
+            remedy="check the storage medium and cable/slot connection",
             details={
                 "actual_kind": actual_kind,
                 "write_mib_s": round(write_mib_s, 2),
@@ -767,6 +814,10 @@ def check_medium(
 
 def _cpu_burn_worker(duration_s: float) -> None:
     """CPU stress worker running at the lowest CPU and I/O priority (D5)."""
+    # Reset SIGTERM/SIGINT to default so forked workers exit promptly on terminate() (L5).
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(OSError, ValueError):
+            signal.signal(sig, signal.SIG_DFL)
     set_lowest_cpu_priority()
     set_idle_io_priority()
     end = time.monotonic() + duration_s
@@ -910,6 +961,26 @@ def check_thermal(
             },
         )
 
+    if throttled_after is None:
+        temp_desc = (
+            f"{temp_before:.1f} °C before, {peak_temp:.1f} °C peak under "
+            f"{env.load_duration_s:.0f} s full load"
+            if temp_before is not None
+            else f"{peak_temp:.1f} °C peak under {env.load_duration_s:.0f} s full load"
+        )
+        return _make_check(
+            "thermal",
+            "warn",
+            f"{temp_desc}; throttling and undervoltage flags not readable",
+            remedy="verify Pi firmware sysfs get_throttled reporting",
+            details={
+                "temp_before_c": temp_before,
+                "peak_temp_c": peak_temp,
+                "peak_fan_rpm": peak_rpm,
+                "throttled_after": None,
+            },
+        )
+
     return _make_check(
         "thermal",
         "ok",
@@ -949,10 +1020,25 @@ def check_power(inventory: dict[str, Any], expected: HardwareExpected) -> dict[s
             },
         )
 
+    flags_unreadable = uv_now is None and uv_occ is None
+
     if expected.power == "poe":
         cur_text = (
             f"{max_cur} mA negotiated" if isinstance(max_cur, int) else "USB-C current not reported"
         )
+        if flags_unreadable:
+            return _make_check(
+                "power",
+                "warn",
+                f"PoE expected ({cur_text}); undervoltage flags not readable",
+                remedy="verify Pi firmware undervoltage reporting",
+                details={
+                    "expected_power": "poe",
+                    "max_current_ma": max_cur,
+                    "usb_max_current_enable": usb_en,
+                    "throttled_hex": None,
+                },
+            )
         return _make_check(
             "power",
             "ok",
@@ -983,6 +1069,20 @@ def check_power(inventory: dict[str, Any], expected: HardwareExpected) -> dict[s
                 "expected_power": "supply",
                 "max_current_ma": max_cur,
                 "usb_max_current_enable": usb_en,
+            },
+        )
+
+    if flags_unreadable:
+        return _make_check(
+            "power",
+            "warn",
+            f"{max_cur} mA negotiated; undervoltage flags not readable",
+            remedy="verify Pi firmware undervoltage reporting",
+            details={
+                "expected_power": "supply",
+                "max_current_ma": max_cur,
+                "usb_max_current_enable": usb_en,
+                "throttled_hex": None,
             },
         )
 
@@ -1070,6 +1170,7 @@ def check_network(
         )
 
     missing = [k for k in expected_kinds if k not in connected_by_kind]
+    safe_connected = {k: sanitize_interface_name(v) for k, v in sorted(connected_by_kind.items())}
     if missing:
         missing_str = ", ".join(missing)
         remedies: list[str] = []
@@ -1085,18 +1186,19 @@ def check_network(
             remedy="; ".join(remedies) or "check network connectivity",
             details={
                 "expected": list(expected_kinds),
-                "connected": {k: v for k, v in sorted(connected_by_kind.items())},
+                "connected": safe_connected,
                 "missing": missing,
             },
         )
 
     details: dict[str, Any] = {
         "expected": list(expected_kinds),
-        "connected": {k: v for k, v in sorted(connected_by_kind.items())},
+        "connected": safe_connected,
     }
 
     if "ethernet" in connected_by_kind:
         eth_dev = connected_by_kind["ethernet"]
+        eth_label = sanitize_interface_name(eth_dev)
         raw_speed = read_int_opt(env.sys_root / "class" / "net" / eth_dev / "speed")
         speed_mbps = raw_speed if raw_speed is not None and raw_speed > 0 else None
         details["ethernet_speed_mbps"] = speed_mbps
@@ -1104,7 +1206,7 @@ def check_network(
             return _make_check(
                 "network",
                 "fail",
-                f"ethernet ({eth_dev}) link speed {speed_mbps} Mbit/s is below 100 Mbit/s",
+                f"ethernet ({eth_label}) link speed {speed_mbps} Mbit/s is below 100 Mbit/s",
                 remedy="check the Ethernet cable and switch port",
                 details=details,
             )
@@ -1112,7 +1214,7 @@ def check_network(
             return _make_check(
                 "network",
                 "warn",
-                f"ethernet ({eth_dev}) link speed {speed_mbps} Mbit/s is below 1000 Mbit/s",
+                f"ethernet ({eth_label}) link speed {speed_mbps} Mbit/s is below 1000 Mbit/s",
                 remedy="check the Ethernet cable (Cat5e or better) and switch port",
                 details=details,
             )
@@ -1121,7 +1223,7 @@ def check_network(
                 "network",
                 "warn",
                 f"all expected interfaces active ({', '.join(expected_kinds)}); "
-                f"ethernet ({eth_dev}) link speed not readable",
+                f"ethernet ({eth_label}) link speed not readable",
                 remedy="verify the Ethernet link speed on the switch",
                 details=details,
             )
@@ -1264,6 +1366,18 @@ def check_microphone(
             remedy="check that silvasonic-recorder is running and writing segments to /data",
             details={"expected_count": expected.microphones_expected, "segments_checked": 0},
         )
+    if len(segments) < expected.microphones_expected:
+        return _make_check(
+            "microphone",
+            "fail",
+            f"found promoted audio segments for only {len(segments)} of "
+            f"{expected.microphones_expected} expected microphone(s) since this boot",
+            remedy="check that every expected Recorder is running and writing segments to /data",
+            details={
+                "expected_count": expected.microphones_expected,
+                "segments_found": len(segments),
+            },
+        )
 
     clipped_any = False
     analyzed: list[dict[str, Any]] = []
@@ -1359,6 +1473,28 @@ def check_duplicate_medium(
     )
 
 
+def _read_recorder_timing_config(env: HardwareEnvironment, instance_id: str) -> tuple[float, float]:
+    """Read ``(segment_duration_s, heartbeat_interval_s)`` for ``instance_id`` (defaults 10/10)."""
+    cfg_path = env.data_dir / "silvasonic" / "config" / "recorder" / f"{instance_id}.json"
+    seg_s = 10.0
+    hb_s = 10.0
+    try:
+        doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return seg_s, hb_s
+    if not isinstance(doc, dict):
+        return seg_s, hb_s
+    stream = doc.get("stream")
+    if isinstance(stream, dict):
+        raw_seg = stream.get("segment_duration_s")
+        if isinstance(raw_seg, (int, float)) and not isinstance(raw_seg, bool) and raw_seg > 0:
+            seg_s = float(raw_seg)
+    raw_hb = doc.get("heartbeat_interval_s")
+    if isinstance(raw_hb, (int, float)) and not isinstance(raw_hb, bool) and raw_hb > 0:
+        hb_s = float(raw_hb)
+    return seg_s, hb_s
+
+
 def _snapshot_recorders(env: HardwareEnvironment) -> dict[str, dict[str, Any]]:
     """Read current Recorder runtime status files without touching audio hardware."""
     out: dict[str, dict[str, Any]] = {}
@@ -1378,13 +1514,58 @@ def _snapshot_recorders(env: HardwareEnvironment) -> dict[str, dict[str, Any]]:
             rec = doc.get("recorder")
             if not isinstance(rec, dict):
                 continue
+            raw_ts = doc.get("timestamp")
+            ts_val = (
+                float(raw_ts)
+                if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
+                else None
+            )
+            seg_s, hb_s = _read_recorder_timing_config(env, inst_dir.name)
             out[inst_dir.name] = {
                 "state": rec.get("state"),
                 "start_count": int(rec.get("start_count") or 0),
                 "frames_dropped": int(rec.get("frames_dropped") or 0),
                 "segments_promoted": int(rec.get("segments_promoted") or 0),
+                "timestamp": ts_val,
+                "segment_duration_s": seg_s,
+                "heartbeat_interval_s": hb_s,
             }
     return out
+
+
+def _wait_for_fresh_recorder_snapshots(
+    env: HardwareEnvironment,
+    before: dict[str, dict[str, Any]],
+    *,
+    active_end_wall_s: float,
+    stop_flag: StopFlag | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Wait bounded for every active Recorder's ``status.json`` to refresh past bench end (M2)."""
+    active_before = {inst: st for inst, st in before.items() if st.get("state") == "recording"}
+    if not active_before:
+        return _snapshot_recorders(env)
+    max_hb = max(float(st.get("heartbeat_interval_s") or 10.0) for st in active_before.values())
+    wait_s = min(max_hb + 5.0, 20.0)
+    deadline = env.monotonic() + wait_s
+    while True:
+        snap = _snapshot_recorders(env)
+        all_fresh = True
+        for inst in active_before:
+            cur = snap.get(inst)
+            if cur is None or cur.get("state") != "recording":
+                continue
+            cur_ts = cur.get("timestamp")
+            if not isinstance(cur_ts, (int, float)) or float(cur_ts) < active_end_wall_s - 0.5:
+                all_fresh = False
+                break
+        if all_fresh:
+            return snap
+        if stop_flag is not None and stop_flag.requested:
+            return snap
+        remaining = deadline - env.monotonic()
+        if remaining <= 0:
+            return snap
+        env.sleep(min(1.0, remaining))
 
 
 def check_recording_continuity(
@@ -1392,8 +1573,10 @@ def check_recording_continuity(
     after: dict[str, dict[str, Any]],
     *,
     expected: HardwareExpected,
+    elapsed_s: float = 0.0,
+    active_end_wall_s: float | None = None,
 ) -> dict[str, Any]:
-    """Fail if any recording Recorder dropped frames, restarted, or stopped during bench (D5)."""
+    """Fail if any recording Recorder dropped frames, stalled, restarted, or went stale (D5, M2)."""
     active_before = {inst: st for inst, st in before.items() if st.get("state") == "recording"}
     if not active_before:
         if expected.microphones_expected == 0:
@@ -1417,13 +1600,27 @@ def check_recording_continuity(
             continue
         if a.get("state") != "recording":
             issues.append(f"{inst}: left recording state ({a.get('state')!r})")
+        if active_end_wall_s is not None:
+            a_ts = a.get("timestamp")
+            if not isinstance(a_ts, (int, float)) or float(a_ts) < active_end_wall_s - 0.5:
+                issues.append(f"{inst}: status stale after bench (no fresh heartbeat)")
         if int(a["start_count"]) > int(b["start_count"]):
             issues.append(f"{inst}: restarted during bench")
         dropped_delta = int(a["frames_dropped"]) - int(b["frames_dropped"])
         if dropped_delta > 0:
             issues.append(f"{inst}: dropped {dropped_delta} audio frame(s) during bench")
-        if int(a["segments_promoted"]) < int(b["segments_promoted"]):
+        promoted_delta = int(a["segments_promoted"]) - int(b["segments_promoted"])
+        if promoted_delta < 0:
             issues.append(f"{inst}: segments_promoted decreased during bench")
+        else:
+            seg_dur = float(b.get("segment_duration_s") or 10.0)
+            if seg_dur > 0 and elapsed_s >= 2.0 * seg_dur:
+                min_new = max(1, int(elapsed_s // seg_dur) - 1)
+                if promoted_delta < min_new:
+                    issues.append(
+                        f"{inst}: promoted only {promoted_delta} segment(s) during "
+                        f"{elapsed_s:.0f} s bench (expected >= {min_new})"
+                    )
 
     if issues:
         return _make_check(
@@ -1448,6 +1645,7 @@ def run_bench(
     *,
     output_path: Path | None = DEFAULT_BENCH_OUTPUT_PATH,
     install_signal_handlers: bool = False,
+    expected_source: str = "defaults",
 ) -> dict[str, Any]:
     """Run all active R2 + D5 bench checks and write ``hardware-check.json`` (mode ``0644``)."""
     stop = StopFlag()
@@ -1462,6 +1660,7 @@ def run_bench(
     try:
         inventory = collect_inventory(env)
         recorders_before = _snapshot_recorders(env)
+        active_start_m = env.monotonic()
 
         checks: list[dict[str, Any]] = [
             check_bootloader(inventory),
@@ -1475,9 +1674,22 @@ def run_bench(
             check_microphone(env, inventory, expected),
         ]
 
-        recorders_after = _snapshot_recorders(env)
+        active_elapsed_s = max(0.0, env.monotonic() - active_start_m)
+        active_end_wall_s = env.now_utc().timestamp()
+        recorders_after = _wait_for_fresh_recorder_snapshots(
+            env,
+            recorders_before,
+            active_end_wall_s=active_end_wall_s,
+            stop_flag=stop,
+        )
         checks.append(
-            check_recording_continuity(recorders_before, recorders_after, expected=expected)
+            check_recording_continuity(
+                recorders_before,
+                recorders_after,
+                expected=expected,
+                elapsed_s=active_elapsed_s,
+                active_end_wall_s=active_end_wall_s,
+            )
         )
     finally:
         for sig, prev in prev_handlers.items():
@@ -1498,6 +1710,7 @@ def run_bench(
         "checked_at": utc_now_iso(env.now_utc()),
         "duration_s": round(max(0.0, env.monotonic() - start_m), 2),
         "overall": overall,
+        "expected_source": expected_source,
         "expected": expected.to_dict(),
         "checks": checks,
         "inventory": inventory,
