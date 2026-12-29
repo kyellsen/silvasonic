@@ -2151,3 +2151,10 @@ class TestR9RecipeDocsAndWorkflow:
         ).unlink()
         f5 = build_image.check_root_static(no_link, arch="amd64", check_fstab_generator=False)
         assert any("silvasonic-hardware-inventory.service" in f for f in f5), f5
+
+    def test_l5_static_check_knows_every_hardware_module(self) -> None:
+        """L5: _REQUIRED_HARDWARE_LIB_FILES must cover every module in silvasonic_hardware."""
+        hw_dir = _ROOT / "deploy" / "slot" / "usr" / "local" / "libexec" / "silvasonic_hardware"
+        have = {p.name for p in hw_dir.glob("*.py")}
+        known = {Path(p).name for p in build_image._REQUIRED_HARDWARE_LIB_FILES}
+        assert have == known, f"missing from _REQUIRED_HARDWARE_LIB_FILES: {have - known}"

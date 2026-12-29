@@ -490,3 +490,53 @@ class TestUnitsAndConfirmIsolation:
         assert "bootsel" in msg
         assert "mmcblk0" in msg, msg
         assert "nvme0n1" in msg, msg
+
+    def test_l8_slot_bench_systemd_run_wrapper_sets_lowest_weights(self, tmp_path: Path) -> None:
+        """L8: manual activate runs hardware bench under systemd-run with lowest weights."""
+        from silvasonic_slot.switcher import build_hardware_bench_systemd_run_cmd
+
+        cmd = build_hardware_bench_systemd_run_cmd(
+            hardware_bin=Path("/usr/local/sbin/silvasonic-hardware"),
+            data_dir=Path("/data"),
+            expected_from=Path("/data/update/provisioned.json"),
+            output_path=Path("/data/update/hardware-check.json"),
+        )
+        assert cmd[0] == "systemd-run"
+        assert "--wait" in cmd
+        assert "--pipe" in cmd
+        assert "--collect" in cmd
+        assert "--service-type=oneshot" in cmd
+        for prop in (
+            "MemoryHigh=384M",
+            "MemoryMax=512M",
+            "CPUWeight=1",
+            "CPUQuota=400%",
+            "IOWeight=1",
+            "OOMScoreAdjust=500",
+        ):
+            assert prop in cmd, f"missing property {prop!r} in {cmd}"
+        sep = cmd.index("--")
+        inner = cmd[sep + 1 :]
+        assert inner[0] == "/usr/local/sbin/silvasonic-hardware"
+        assert "bench" in inner
+        assert "--no-systemd-run" in inner
+
+        captured: list[list[str]] = []
+
+        def _capture_runner(
+            run_cmd: list[str], _timeout_s: float
+        ) -> subprocess.CompletedProcess[str]:
+            captured.append(run_cmd)
+            out_idx = run_cmd.index("--output")
+            _write_bench_doc(Path(run_cmd[out_idx + 1]), overall="ok")
+            return subprocess.CompletedProcess(run_cmd, 0, "", "")
+
+        h = _make_provisioned_harness(tmp_path / "l8-systemd-run")
+        sw = h.switcher(hardware_bench_runner=_capture_runner)
+        sw._cfg.use_systemd_run_for_bench = True
+        outcome = sw._run_hardware_bench()
+        assert outcome.ok is True, outcome
+        assert len(captured) == 1
+        assert captured[0][0] == "systemd-run"
+        assert "CPUWeight=1" in captured[0]
+        assert "IOWeight=1" in captured[0]
