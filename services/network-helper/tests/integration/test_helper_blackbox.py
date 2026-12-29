@@ -87,11 +87,20 @@ async def _poll_trial_finished(
     *,
     timeout_s: float = 8.0,
 ) -> dict[str, Any]:
-    """Poll ``status`` over the Unix socket until ``last_trial.outcome != 'running'``."""
+    """Poll ``status`` over the Unix socket until ``last_trial.outcome != 'running'``.
+
+    A short trial timeout also caps each D-Bus call of the helper (1 s in most
+    of these tests). On a busy machine a call can miss that, and the helper
+    then says that NetworkManager does not answer: ask again until the
+    deadline. Any other error fails at once.
+    """
     deadline = asyncio.get_running_loop().time() + timeout_s
     while asyncio.get_running_loop().time() < deadline:
         reply = await helper.call_op("status")
-        assert reply["ok"] is True
+        if not reply["ok"] and reply["error"]["code"] == "networkmanager_unavailable":
+            await asyncio.sleep(0.05)
+            continue
+        assert reply["ok"] is True, reply
         trial = reply["result"]["last_trial"]
         if trial is not None and trial["outcome"] != "running":
             return dict(trial)
