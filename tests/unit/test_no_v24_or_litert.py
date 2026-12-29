@@ -20,6 +20,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 #: Forbidden patterns for retired BirdNET V2.4 and LiteRT (case-insensitive).
 _FORBIDDEN = re.compile(
     r"birdnet-2\.4"
+    r"|birdnet-meta-2\.4"
     r"|birdnet_2_4"
     r"|birdnet-v2\.4"
     r"|BIRDNET_V2_4"
@@ -36,7 +37,7 @@ _FORBIDDEN = re.compile(
     r"|\blitert\b"
     r"|\btflite\b"
     r"|tflite_runtime"
-    r"|BirdNET\+? V2\.4"
+    r"|BirdNET\+?\s+V?\s*2\.4"
     r"|\bv2\.4\b"
     r"|\.tflite\b",
     re.IGNORECASE,
@@ -56,6 +57,7 @@ _ALLOWED_FILES: frozenset[str] = frozenset(
         "web/src/lib/inspector/detection-details.test.ts",
         "web/e2e/discover.spec.ts",
         "web/e2e/reported.ts",
+        "web/e2e/station-details.spec.ts",
         "web/e2e/recorded/detections.season.json",
         "web/e2e/recorded/detections.today.json",
         # Frozen OpenAPI baseline and declared pre-v1.0.0 narrowing notes (D8)

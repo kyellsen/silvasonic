@@ -212,7 +212,7 @@ class TestCollectorAgainstRealStationApi:
         pipistrelle = _species("Pipistrellus pipistrellus", "Common Pipistrelle", analyzer="bats")
         await station.add(mic, blackbird, robin, pipistrelle)
 
-        # BirdNET 2.4 ran until 2026-12-17 20:00 UTC; BirdNET+ 3.0 took over at 21:00 UTC.
+        # The earlier model ran until 2026-12-17 20:00 UTC; BirdNET+ 3.0 took over at 21:00 UTC.
         rec_old_day = _recording(mic, datetime(2026, 12, 16, 10, 0, tzinfo=UTC))
         rec_switch_old = _recording(mic, datetime(2026, 12, 17, 20, 0, tzinfo=UTC))
         rec_switch_new = _recording(mic, datetime(2026, 12, 17, 21, 0, tzinfo=UTC))
