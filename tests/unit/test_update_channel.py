@@ -1330,6 +1330,143 @@ class TestUpdateChannelPublisher:
         )
         assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": False}
 
+    def test_same_release_publish_and_promote_preserve_paused(self, tmp_path: Path) -> None:
+        """Review 2 F1: same-release publish/promote keeps paused=True instead of resuming."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        b2 = _build_small_bundle(
+            tmp_path / "b2",
+            release="0.14.1+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            boot_tag=b"BOOT2",
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        def _read_rollout(channel: str) -> dict[str, object]:
+            env = json.loads((tree / "v1" / "rpi5-arm64" / f"{channel}.json").read_text("utf-8"))
+            doc = json.loads(base64.b64decode(env["payload"]).decode("utf-8"))
+            rollout: dict[str, object] = doc["rollout"]
+            return rollout
+
+        # Publish b1 to beta (100%) and stable (50%), then pause stable.
+        for ch, pct in (("beta", 100), ("stable", 50)):
+            assert (
+                update_channel.main(
+                    [
+                        "--tree",
+                        str(tree),
+                        "publish",
+                        "--bundle",
+                        str(b1),
+                        "--channel",
+                        ch,
+                        "--percent",
+                        str(pct),
+                        "--key",
+                        str(pki["key"]),
+                        "--cert",
+                        str(pki["cert"]),
+                        "--keyring",
+                        str(pki["keyring"]),
+                    ]
+                )
+                == 0
+            )
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "pause",
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable") == {"groups": [], "percent": 50, "paused": True}
+
+        # Re-publishing the same release to stable must keep paused=True and percent=50.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable") == {"groups": [], "percent": 50, "paused": True}
+
+        # Repeating promote of the same release onto stable must also keep paused=True.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "promote",
+                    "--from",
+                    "beta",
+                    "--to",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable") == {"groups": [], "percent": 50, "paused": True}
+
+        # Publishing a brand-new release b2 starts fresh (percent=0, paused=False).
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b2),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": False}
+
 
 @pytest.mark.unit
 class TestUpdateTrustAndEndToEnd:
