@@ -126,7 +126,54 @@ _TAXON_GROUP_CATEGORIES: dict[str, SpeciesCategory] = {
     "music": "environment",
 }
 
+#: Genera of the order Chiroptera present in BirdNET+ V3.0's Mammalia classes
+#: (ADR-0046 §6, milestone v0.16.0 Phase 4).  V3.0's label tables name only
+#: the class ``Mammalia``; matching by genus keeps bats apart from other
+#: mammals without ever matching the word "bat" in a name.
+CHIROPTERA_GENERA: frozenset[str] = frozenset(
+    {
+        "Austronomus",
+        "Chalinolobus",
+        "Cnephaeus",
+        "Desmodus",
+        "Eidolon",
+        "Epomophorus",
+        "Epomops",
+        "Eumops",
+        "Gardnerycteris",
+        "Hipposideros",
+        "Hypsignathus",
+        "Mimon",
+        "Myotis",
+        "Neoeptesicus",
+        "Nyctalus",
+        "Peropteryx",
+        "Pteronotus",
+        "Pteropus",
+        "Rhogeessa",
+        "Rhynchonycteris",
+        "Rousettus",
+        "Saccopteryx",
+        "Vespadelus",
+        "Vespertilio",
+    }
+)
+
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def genus_of(scientific_name: str) -> str:
+    """Return the genus (first whitespace-separated token) of ``scientific_name``.
+
+    >>> genus_of("Myotis myotis")
+    'Myotis'
+    >>> genus_of("Engine")
+    'Engine'
+    >>> genus_of("")
+    ''
+    """
+    parts = scientific_name.strip().split(None, 1)
+    return parts[0] if parts else ""
 
 
 def species_id(scientific_name: str) -> str:

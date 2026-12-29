@@ -22,17 +22,18 @@ import numpy as np
 from silvasonic.birdnet.models import BirdnetModel
 from silvasonic.birdnet.species import ModelLabel
 from silvasonic.core.schemas.species import (
+    CHIROPTERA_GENERA,
     SpeciesCategory,
     SpeciesRecordType,
     category_of_taxon_group,
+    genus_of,
+    record_type_of,
 )
 
-#: The taxon groups of V3.0's sound classes: no animal, no species.
-SOUND_CLASS_GROUPS = frozenset({"Anthropogenic", "Geophony", "Music"})
-
 #: V3.0 has a class for human voices, *Homo sapiens*, a species of its
-#: taxonomy.  It is sorted with the human sounds, not counted as an animal:
-#: BirdNET's own description gives its purpose as flagging human voices.
+#: taxonomy.  It is sorted with the human sounds and stored as a sound class,
+#: not counted as an animal: BirdNET's own description gives its purpose as
+#: flagging human voices.
 HUMAN = "Homo sapiens"
 
 _COMMON_NAME = "common_name_"
@@ -83,29 +84,58 @@ def common_names(row: dict[str, str]) -> dict[str, str]:
 
 
 def v30_category(row: dict[str, str]) -> SpeciesCategory:
-    """The category of a V3.0 class: from its taxon group, human voices apart."""
-    if row["scientific_name"] == HUMAN:
+    """The category of a V3.0 class: from its taxon group, with bats and humans set apart.
+
+    Raises:
+        LabelTableError: If ``taxon_group`` is not known to the taxonomy table.
+    """
+    scientific_name = row["scientific_name"]
+    if scientific_name == HUMAN:
         return "human"
-    return category_of_taxon_group(row["taxon_group"]) or "other"
+    taxon_group = row["taxon_group"]
+    category = category_of_taxon_group(taxon_group)
+    if category is None:
+        msg = f"unknown taxon_group {taxon_group!r} for {scientific_name!r}"
+        raise LabelTableError(msg)
+    if category == "mammal" and genus_of(scientific_name) in CHIROPTERA_GENERA:
+        return "bat"
+    return category
 
 
 def v30_record_type(row: dict[str, str]) -> SpeciesRecordType:
-    """Species or sound class: as the row says, or by the 12K build's taxon group."""
+    """Species or sound class: always ``record_type_of(category)``.
+
+    Raises:
+        LabelTableError: If the row states an unknown ``record_type`` or one
+            that contradicts ``record_type_of(category)`` (*Homo sapiens*
+            excepted, which is always ``sound_class``).
+    """
+    category = v30_category(row)
+    expected = record_type_of(category)
     stated = row.get("record_type")
-    if stated in ("species", "sound_class"):
-        return stated
-    if stated:
+    if not stated:
+        return expected
+    if stated not in ("species", "sound_class"):
         msg = f"unknown record_type {stated!r} for {row['scientific_name']!r}"
         raise LabelTableError(msg)
-    return "sound_class" if row["taxon_group"] in SOUND_CLASS_GROUPS else "species"
+    if row["scientific_name"] == HUMAN:
+        return expected
+    if stated != expected:
+        msg = (
+            f"record_type {stated!r} contradicts category {category!r} "
+            f"(expected {expected!r}) for {row['scientific_name']!r}"
+        )
+        raise LabelTableError(msg)
+    return expected
 
 
 def v30_label(row: dict[str, str]) -> ModelLabel:
     """Describe one row of a V3.0 label table."""
+    category = v30_category(row)
     return ModelLabel(
         label=f"{row['scientific_name']}_{row['common_name']}",
         scientific_name=row["scientific_name"],
-        category=v30_category(row),
+        category=category,
         common_names=common_names(row),
         stated_record_type=v30_record_type(row),
     )

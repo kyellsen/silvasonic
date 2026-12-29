@@ -45,8 +45,18 @@ class ModelLabel:
     category: SpeciesCategory
     #: The common name by language tag, as far as the label set gives one.
     common_names: Mapping[str, str] = field(default_factory=dict)
-    #: As the label set states it; ``None`` falls back to :func:`record_type_of`.
+    #: Optional stated record type; must agree with :func:`record_type_of`.
     stated_record_type: SpeciesRecordType | None = None
+
+    def __post_init__(self) -> None:
+        """A class's record type always agrees with its category."""
+        expected = record_type_of(self.category)
+        if self.stated_record_type is not None and self.stated_record_type != expected:
+            msg = (
+                f"stated_record_type {self.stated_record_type!r} contradicts category "
+                f"{self.category!r} (expected {expected!r}) for {self.scientific_name!r}"
+            )
+            raise ValueError(msg)
 
     @property
     def species_id(self) -> str:
@@ -55,8 +65,8 @@ class ModelLabel:
 
     @property
     def record_type(self) -> SpeciesRecordType:
-        """Taxon or sound class: as stated, else from the category."""
-        return self.stated_record_type or record_type_of(self.category)
+        """Taxon or sound class, derived from the category."""
+        return record_type_of(self.category)
 
 
 def split_label(label: str) -> tuple[str, str]:
