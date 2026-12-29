@@ -293,3 +293,32 @@ class TestReview3L4StrictSwitcherValidation:
         assert res["result"] == "failed", (label, res)
         assert res["failed_check"] == "hardware_check", (label, res)
         assert h.boot_backend.tryboot_armed is False
+
+
+class TestReview3L5ControllerProfileMatching:
+    """L5: ALSA-name-only match follows Controller scoring and returns warn with found USB IDs."""
+
+    def test_l5_name_only_match_returns_warn_with_found_usb_ids(self, tmp_path: Path) -> None:
+        from silvasonic_hardware.bench import HardwareExpected, check_microphone
+        from silvasonic_hardware.inventory import collect_inventory
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
+        # Replace the microphone with a new USB product revision (0869:0399) whose ALSA name
+        # still matches ultramic_384_evo's alsa_name_contains ("ultramic").
+        fx.add_usb_mic(
+            1,
+            name="Dodotronic UltraMic 384K EVO at usb-xhci-hcd.0-1, high speed : USB Audio",
+            card_id="UltraMic384K",
+            usb_id="0869:0399",
+            rates="384000",
+            channels=1,
+        )
+        env = fx.build_env()
+        res = check_microphone(
+            env,
+            collect_inventory(env),
+            HardwareExpected(microphones_expected=1, microphone_profile="ultramic_384_evo"),
+        )
+        assert res["status"] == "warn", res
+        assert "0869:0399" in res["summary"], res
+        assert "0869:0399" in str(res["details"].get("found_devices")), res
