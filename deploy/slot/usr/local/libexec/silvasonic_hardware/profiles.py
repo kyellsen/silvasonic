@@ -105,8 +105,13 @@ def load_profile_match_rules(profiles_dir: Path, slug: str) -> ProfileMatchRules
     )
 
 
-def device_matches_profile(device: dict[str, Any], rules: ProfileMatchRules) -> bool:
-    """Return True if a capture audio device from inventory matches ``rules`` (R2)."""
+def score_device_profile(device: dict[str, Any], rules: ProfileMatchRules) -> int:
+    """Score a capture device against ``rules`` matching Controller's ``_score_profile`` (L5).
+
+    Returns:
+        ``100`` for an exact USB Vendor+Product ID match, ``50`` for an ALSA name
+        substring match, or ``0`` otherwise.
+    """
     usb_id = device.get("usb_id")
     dev_vid: str | None = None
     dev_pid: str | None = None
@@ -114,22 +119,24 @@ def device_matches_profile(device: dict[str, Any], rules: ProfileMatchRules) -> 
         parts = usb_id.lower().split(":", 1)
         dev_vid, dev_pid = parts[0].strip(), parts[1].strip()
 
-    names: list[str] = []
-    for key in ("name", "alsa_id"):
-        val = device.get(key)
-        if isinstance(val, str) and val:
-            names.append(val.lower())
+    if (
+        rules.usb_vendor_id
+        and rules.usb_product_id
+        and dev_vid == rules.usb_vendor_id
+        and dev_pid == rules.usb_product_id
+    ):
+        return 100
 
-    def _name_matches(needle: str) -> bool:
-        low = needle.lower()
-        return any(low in n for n in names)
-
-    if rules.usb_vendor_id and rules.usb_product_id:
-        return dev_vid == rules.usb_vendor_id and dev_pid == rules.usb_product_id
-    if rules.usb_vendor_id and rules.alsa_name_contains:
-        return dev_vid == rules.usb_vendor_id and _name_matches(rules.alsa_name_contains)
-    if rules.usb_vendor_id:
-        return dev_vid == rules.usb_vendor_id
     if rules.alsa_name_contains:
-        return _name_matches(rules.alsa_name_contains)
-    return False
+        needle = rules.alsa_name_contains.lower()
+        for key in ("name", "alsa_id"):
+            val = device.get(key)
+            if isinstance(val, str) and needle in val.lower():
+                return 50
+
+    return 0
+
+
+def device_matches_profile(device: dict[str, Any], rules: ProfileMatchRules) -> bool:
+    """Return True if a capture audio device from inventory matches ``rules`` (R2, L5)."""
+    return score_device_profile(device, rules) > 0

@@ -51,7 +51,7 @@ from .io_utils import (
     utc_now_iso,
     write_json_atomic_0644,
 )
-from .profiles import device_matches_profile, load_profile_match_rules
+from .profiles import load_profile_match_rules, score_device_profile
 
 #: Shared hard budget for all non-network active checks combined (seconds, R2, L4).
 ACTIVE_CHECKS_BUDGET_SECONDS = 150.0
@@ -1447,6 +1447,8 @@ def check_microphone(
         )
 
     profile_slug = expected.microphone_profile
+    name_only_match = False
+    found_ids = [str(d.get("usb_id") or d.get("name") or "unknown") for d in devices]
     if profile_slug and profile_slug != "generic_usb":
         rules = load_profile_match_rules(env.profiles_dir, profile_slug)
         if rules is None or not rules.has_criteria():
@@ -1457,19 +1459,21 @@ def check_microphone(
                 remedy="check the batch file's microphone_profile against the release profiles",
                 details={"expected_profile": profile_slug},
             )
-        if not any(device_matches_profile(d, rules) for d in devices):
-            found_ids = [d.get("usb_id") or d.get("name") for d in devices]
+        best_score = max((score_device_profile(d, rules) for d in devices), default=0)
+        if best_score == 0:
             return _make_check(
                 "microphone",
                 "fail",
                 f"no connected microphone matches expected profile {profile_slug!r} "
-                f"(found: {', '.join(str(x) for x in found_ids)})",
+                f"(found: {', '.join(found_ids)})",
                 remedy=f"connect a {profile_slug} microphone or update the batch profile",
                 details={
                     "expected_profile": profile_slug,
                     "found_devices": found_ids,
                 },
             )
+        if best_score < 100:
+            name_only_match = True
 
     segments = _find_promoted_segments_since_boot(env)
     if len(segments) < expected.microphones_expected:
@@ -1559,15 +1563,27 @@ def check_microphone(
         if peak >= CLIP_PEAK_THRESHOLD and clip_ratio >= CLIP_RATIO_THRESHOLD:
             clipped_any = True
 
-    if clipped_any:
+    if name_only_match or clipped_any:
+        warn_parts: list[str] = []
+        remedies: list[str] = []
+        if name_only_match:
+            warn_parts.append(
+                f"matched profile {profile_slug!r} by ALSA name only "
+                f"(found: {', '.join(found_ids)})"
+            )
+            remedies.append("verify the microphone USB IDs against the profile match rules")
+        if clipped_any:
+            warn_parts.append("promoted segment is clipped")
+            remedies.append("check microphone gain, placement, or loud bench noise")
         return _make_check(
             "microphone",
             "warn",
-            f"{len(devices)} capture device(s) verified; promoted segment is clipped",
-            remedy="check microphone gain, placement, or loud bench noise",
+            f"{len(devices)} capture device(s) verified; {'; '.join(warn_parts)}",
+            remedy="; ".join(remedies),
             details={
                 "expected_count": expected.microphones_expected,
                 "expected_profile": profile_slug,
+                "found_devices": found_ids,
                 "segments": analyzed,
             },
         )
