@@ -19,6 +19,7 @@ _LIBEXEC = _SLOT_ROOT / "usr" / "local" / "libexec"
 if str(_LIBEXEC) not in sys.path:
     sys.path.insert(0, str(_LIBEXEC))
 
+from tests.unit.test_hardware_check import _make_pi5_4gb_sd_with_fan  # noqa: E402
 from tests.unit.test_slot_first_boot import _make_provisioned_harness  # noqa: E402
 from tests.unit.test_slot_hardware_integration import _write_bench_doc  # noqa: E402
 
@@ -188,3 +189,50 @@ class TestReview3L2ProductionDefaultsAndWiring:
         out = buf.getvalue()
         assert "hardware_check:" in out
         assert "silvasonic-hardware bench" in out
+
+
+class TestReview3L3PlainDecodeErrors:
+    """L3: corrupt FLAC or decode timeout yields one plain line without traceback or paths."""
+
+    def test_l3_corrupt_segment_and_decode_timeout_give_plain_single_line(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_hardware import bench
+        from silvasonic_hardware.inventory import collect_inventory
+
+        # Case 1: corrupt FLAC file (subprocess exits non-zero with Python traceback).
+        fx_corrupt, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "corrupt")
+        seg = next(fx_corrupt.recorder_data_dir.rglob("*.flac"))
+        seg.write_bytes(b"not-a-valid-flac-stream-at-all")
+        env_corrupt = fx_corrupt.build_env()
+        res_corrupt = bench.check_microphone(
+            env_corrupt, collect_inventory(env_corrupt), bench.HardwareExpected()
+        )
+        assert res_corrupt["status"] == "fail", res_corrupt
+        summary_c = str(res_corrupt["summary"])
+        assert "\n" not in summary_c, summary_c
+        assert "Traceback" not in summary_c, summary_c
+        assert "import " not in summary_c, summary_c
+        assert "/" not in summary_c, summary_c
+
+        # Case 2: subprocess decode timeout (TimeoutExpired carries embedded program text).
+        fx_to, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "timeout")
+        env_to = fx_to.build_env()
+        with mock.patch.object(
+            bench.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(
+                cmd=["/opt/silvasonic/current/venv/bin/python", "-c", "import soundfile"],
+                timeout=30.0,
+            ),
+        ):
+            res_to = bench.check_microphone(
+                env_to, collect_inventory(env_to), bench.HardwareExpected()
+            )
+        assert res_to["status"] == "fail", res_to
+        summary_t = str(res_to["summary"])
+        assert "\n" not in summary_t, summary_t
+        assert "Traceback" not in summary_t, summary_t
+        assert "import " not in summary_t, summary_t
+        assert "/" not in summary_t, summary_t
+        assert "timed out" in summary_t.lower(), summary_t
