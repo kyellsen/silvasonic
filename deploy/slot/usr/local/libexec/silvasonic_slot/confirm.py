@@ -415,20 +415,46 @@ def build_default_confirmation_environment(
         from .boot import ALL_PARTITION_LABELS
 
         by_partlabel = Path("/dev/disk/by-partlabel")
-        # Check for duplicate labels via blkid if available.
+        # Check for duplicate labels via blkid if available, naming both media (L8).
         proc = subprocess.run(
             ["blkid", "-o", "export"], capture_output=True, text=True, check=False
         )
         if proc.returncode == 0:
-            label_counts: dict[str, int] = {}
-            for line in proc.stdout.splitlines():
-                if line.startswith("PARTLABEL="):
-                    lbl = line.split("=", 1)[1].strip()
-                    if lbl in ALL_PARTITION_LABELS:
-                        label_counts[lbl] = label_counts.get(lbl, 0) + 1
-            dups = [k for k, v in label_counts.items() if v > 1]
+            label_devs: dict[str, list[str]] = {}
+            cur_dev: str | None = None
+            cur_lbl: str | None = None
+            for raw_line in [*proc.stdout.splitlines(), ""]:
+                line = raw_line.strip()
+                if not line:
+                    if cur_lbl in ALL_PARTITION_LABELS:
+                        label_devs.setdefault(cur_lbl, []).append(cur_dev or "unknown")
+                    cur_dev = None
+                    cur_lbl = None
+                elif line.startswith("DEVNAME="):
+                    cur_dev = line.split("=", 1)[1].strip()
+                elif line.startswith("PARTLABEL="):
+                    cur_lbl = line.split("=", 1)[1].strip()
+            dups = sorted(k for k, devs in label_devs.items() if len(devs) > 1)
             if dups:
-                return False, f"duplicate partition labels detected: {', '.join(sorted(dups))}"
+                dup_media: set[str] = set()
+                for lbl in dups:
+                    for dev in label_devs[lbl]:
+                        if not dev or dev == "unknown":
+                            continue
+                        pk = subprocess.run(
+                            ["lsblk", "-no", "PKNAME", dev],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        ).stdout.strip()
+                        dup_media.add(pk or dev.removeprefix("/dev/"))
+                if dup_media:
+                    return (
+                        False,
+                        f"duplicate partition labels detected ({', '.join(dups)}) "
+                        f"on {', '.join(sorted(dup_media))}",
+                    )
+                return False, f"duplicate partition labels detected: {', '.join(dups)}"
 
         if not _is_mount(data_dir):
             return False, "data partition not mounted"

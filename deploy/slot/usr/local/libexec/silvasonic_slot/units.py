@@ -42,9 +42,10 @@ REQUIRED_ENABLED_UNITS: dict[str, tuple[str, ...]] = {
 #: Deliberately excluded from :data:`REQUIRED_SLOT_UNITS` so pre-ND5 slots remain armable.
 FIRST_BOOT_UNIT = "silvasonic-slot-first-boot.service"
 
-#: Optional read-only hardware inventory unit validated when present (ADR-0057 hw1).
+#: Optional read-only hardware inventory units validated when present (ADR-0057 hw1).
 #: Deliberately excluded from :data:`REQUIRED_SLOT_UNITS` so pre-hw1 slots remain armable.
 HARDWARE_INVENTORY_UNIT = "silvasonic-hardware-inventory.service"
+HARDWARE_INVENTORY_TIMER = "silvasonic-hardware-inventory.timer"
 
 _UNIT_SEARCH_DIRS: tuple[str, ...] = (
     "etc/systemd/system",
@@ -256,7 +257,7 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
             )
 
     # Optional non-rebooting units (ADR-0057 ND5 & hw1): validated when present in the target root.
-    for opt_unit in (FIRST_BOOT_UNIT, HARDWARE_INVENTORY_UNIT):
+    for opt_unit in (FIRST_BOOT_UNIT, HARDWARE_INVENTORY_UNIT, HARDWARE_INVENTORY_TIMER):
         opt_path, _opt_err = _resolve_unit_path(slot_root, opt_unit)
         if opt_path is None:
             continue

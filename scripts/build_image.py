@@ -401,10 +401,14 @@ _REQUIRED_SLOT_LIB_FILES: tuple[str, ...] = (
 )
 
 #: Hardware inventory/bench units and library files installed from ``deploy/slot`` (hw1 R8).
-REQUIRED_HARDWARE_UNITS: tuple[str, ...] = ("silvasonic-hardware-inventory.service",)
+REQUIRED_HARDWARE_UNITS: tuple[str, ...] = (
+    "silvasonic-hardware-inventory.service",
+    "silvasonic-hardware-inventory.timer",
+)
 
 REQUIRED_HARDWARE_ENABLED_UNITS: dict[str, str] = {
     "silvasonic-hardware-inventory.service": "multi-user.target.wants",
+    "silvasonic-hardware-inventory.timer": "timers.target.wants",
 }
 
 _REQUIRED_HARDWARE_LIB_FILES: tuple[str, ...] = (

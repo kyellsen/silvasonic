@@ -399,12 +399,16 @@ def test_case_hw1_first_boot_hardware_bench_passes_and_seeded_fail_blocks_trial(
     assert status_b["confirmed_slot"] == "b"
     assert status_b["slots"]["b"]["confirmed_once"] is True
 
-    # Inventory status file exists on the booted station with schema_version 1.
+    # Inventory status file exists on the booted station with schema_version 1 and address (M4).
+    vm_ok.exec(["systemctl", "start", "silvasonic-hardware-inventory.service"], check=True)
     inv_doc = json.loads(
         vm_ok.exec(["cat", "/run/silvasonic-hardware/status.json"], check=True).stdout
     )
     assert inv_doc["schema_version"] == 1
     assert inv_doc["bootloader"]["build_date"] is not None
+    assert any(
+        iface.get("has_address") is True for iface in inv_doc.get("network_interfaces", [])
+    ), inv_doc["network_interfaces"]
 
     # Durable bench check persisted on /data/update/hardware-check.json without any fail.
     bench_doc = json.loads(
