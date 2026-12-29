@@ -59,6 +59,7 @@ nav:
       - Fleet Server: services/fleet.md
   - Deployment:
       - Overview: deployment/README.md
+      - Update Server & Root CA: deployment/update_server.md
       - Fleet Server: deployment/fleet_server.md
   - ADRs:
       - "ADR-0001: Use uv": adr/0001-use-uv.md
