@@ -1341,8 +1341,42 @@ def _read_boot_btime(env: HardwareEnvironment) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _find_promoted_segments_since_boot(env: HardwareEnvironment) -> list[Path]:
-    """Return the newest promoted FLAC/WAV segment per Recorder workspace since this boot."""
+def _read_recorder_workspace_name(env: HardwareEnvironment, instance_id: str) -> str:
+    """Resolve ``workspace_name`` from the Recorder config, falling back to ``instance_id``."""
+    candidates = (
+        env.data_dir / "silvasonic" / "config" / "recorder" / f"{instance_id}.json",
+        env.recorder_data_dir.parent / "config" / "recorder" / f"{instance_id}.json",
+    )
+    for cfg_path in candidates:
+        try:
+            doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(doc, dict):
+            ws = doc.get("workspace_name")
+            if isinstance(ws, str) and ws.strip():
+                return ws.strip()
+    return instance_id
+
+
+def _active_recording_workspaces(env: HardwareEnvironment) -> set[str] | None:
+    """Return workspace names of Recorders in ``recording`` state, or ``None`` if none exist."""
+    snaps = _snapshot_recorders(env)
+    if not snaps:
+        return None
+    return {
+        _read_recorder_workspace_name(env, inst)
+        for inst, st in snaps.items()
+        if st.get("state") == "recording"
+    }
+
+
+def _find_promoted_segments_since_boot(
+    env: HardwareEnvironment,
+    *,
+    allowed_workspaces: set[str] | None = None,
+) -> list[Path]:
+    """Return the newest promoted FLAC/WAV segment per active Recorder workspace since boot."""
     rec_root = env.recorder_data_dir
     if not rec_root.is_dir():
         return []
@@ -1351,6 +1385,8 @@ def _find_promoted_segments_since_boot(env: HardwareEnvironment) -> list[Path]:
     with contextlib.suppress(OSError):
         for ws_dir in sorted(rec_root.iterdir()):
             if not ws_dir.is_dir():
+                continue
+            if allowed_workspaces is not None and ws_dir.name not in allowed_workspaces:
                 continue
             raw_dir = ws_dir / "data" / "raw"
             if not raw_dir.is_dir():
@@ -1475,8 +1511,13 @@ def check_microphone(
         if best_score < 100:
             name_only_match = True
 
-    segments = _find_promoted_segments_since_boot(env)
-    if len(segments) < expected.microphones_expected:
+    active_workspaces = _active_recording_workspaces(env)
+    required_segments = max(
+        expected.microphones_expected,
+        len(active_workspaces) if active_workspaces else 0,
+    )
+    segments = _find_promoted_segments_since_boot(env, allowed_workspaces=active_workspaces)
+    if len(segments) < required_segments:
         # On stations without an RTC battery, an NTP clock step during network wait moves
         # /proc/stat btime forward past already-promoted segments' mtime (L3). Wait bounded
         # for one more segment cycle before failing.
@@ -1488,14 +1529,19 @@ def check_microphone(
         wait_deadline = env.monotonic() + min(max_seg_s + 5.0, 20.0)
         if deadline_m is not None:
             wait_deadline = min(wait_deadline, deadline_m)
-        while len(segments) < expected.microphones_expected:
+        while len(segments) < required_segments:
             if stop_flag is not None and stop_flag.requested:
                 break
             remaining = wait_deadline - env.monotonic()
             if remaining <= 0:
                 break
             env.sleep(min(1.0, remaining))
-            segments = _find_promoted_segments_since_boot(env)
+            active_workspaces = _active_recording_workspaces(env)
+            required_segments = max(
+                expected.microphones_expected,
+                len(active_workspaces) if active_workspaces else 0,
+            )
+            segments = _find_promoted_segments_since_boot(env, allowed_workspaces=active_workspaces)
 
     if not segments:
         return _make_check(
@@ -1505,12 +1551,12 @@ def check_microphone(
             remedy="check that silvasonic-recorder is running and writing segments to /data",
             details={"expected_count": expected.microphones_expected, "segments_checked": 0},
         )
-    if len(segments) < expected.microphones_expected:
+    if len(segments) < required_segments:
         return _make_check(
             "microphone",
             "fail",
             f"found promoted audio segments for only {len(segments)} of "
-            f"{expected.microphones_expected} expected microphone(s) since this boot",
+            f"{required_segments} expected recording microphone(s) since this boot",
             remedy="check that every expected Recorder is running and writing segments to /data",
             details={
                 "expected_count": expected.microphones_expected,
@@ -1520,7 +1566,7 @@ def check_microphone(
 
     clipped_any = False
     analyzed: list[dict[str, Any]] = []
-    for seg_path in segments[: expected.microphones_expected]:
+    for seg_path in segments:
         decode_timeout = (
             max(5.0, min(30.0, deadline_m - env.monotonic())) if deadline_m is not None else 30.0
         )
