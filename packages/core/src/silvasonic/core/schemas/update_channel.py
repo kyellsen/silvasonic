@@ -106,6 +106,7 @@ class UpdateChannelRollout(BaseModel):
         description=(
             "Station groups receiving the release immediately (matching STATION_GROUP_PATTERN)"
         ),
+        json_schema_extra={"uniqueItems": True},
     )
     percent: StrictInt = Field(
         ge=0,
