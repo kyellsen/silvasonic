@@ -13,7 +13,7 @@ import { m } from "#lib/paraglide/messages.js";
 import { station } from "#lib/shell/station.svelte.ts";
 import { goto } from "$app/navigation";
 import { page } from "$app/state";
-import type { Group } from "./filters.ts";
+import { analyzerOf, type Group } from "./filters.ts";
 import StatsFilterConfidence from "./StatsFilterConfidence.svelte";
 import {
   microphoneFilterOptions,
@@ -28,11 +28,14 @@ import {
 
 let {
   group = "all",
+  analyzer = undefined,
   settings = null,
   microphones = station.microphones.state,
   class: className = "",
 }: {
   group?: Group;
+  /** Explicit analyzer filter; defaults to `?analyzer=` from the current URL. */
+  analyzer?: Schemas["Analyzer"] | null;
   settings?: Schemas["Settings"] | null;
   /** Defaults to the station store; overrideable in unit rendering tests. */
   microphones?: QueryState<Schemas["MicrophonePage"]>;
@@ -47,8 +50,11 @@ let micOptions = $derived(
 );
 let micValue = $derived(microphoneSelectValue(microphoneChoice));
 
+let effectiveAnalyzer = $derived(
+  analyzer !== undefined ? analyzer : analyzerOf(page.url.searchParams),
+);
 let confidence = $derived(statsConfidenceOf(page.url.searchParams));
-let floor = $derived(statsConfidenceFloor(settings, group));
+let floor = $derived(statsConfidenceFloor(settings, group, effectiveAnalyzer));
 
 function navigate(nextParams: URLSearchParams): void {
   const search = nextParams.toString();

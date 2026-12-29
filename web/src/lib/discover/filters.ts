@@ -314,14 +314,29 @@ function confidenceOf(text: string | null): number | null {
  * The station's floor: the least confidence its analyzers keep today
  * (settings `birdnet` and `bats`, `min_confidence`), where the slider starts.
  * Nothing new is stored below it, but a threshold can be raised, so older
- * detections may lie beneath it. For `bird` and `bat` their own analyzer;
- * for `all` and any other group the lower of the two; without settings, 0.
+ * detections may lie beneath it. When an analyzer is chosen, only that
+ * analyzer's setting counts; otherwise `bird` uses BirdNET's setting and
+ * `bat` (which both BirdNET+ V3.0 and the bat worker report), `all` and every
+ * other group use the lower of the configured analyzers. Without settings, 0.
  * Rounded down to a step, so the slider's steps stay whole.
  */
-export function confidenceFloor(settings: Schemas["Settings"] | null, group: Group): number {
+export function confidenceFloor(
+  settings: Schemas["Settings"] | null,
+  group: Group,
+  analyzer: Schemas["Analyzer"] | null = null,
+): number {
   const birds = settings?.birdnet?.min_confidence;
   const bats = settings?.bats?.min_confidence;
-  const kept = group === "bird" ? [birds] : group === "bat" ? [bats] : [birds, bats];
+  let kept: (number | undefined)[];
+  if (analyzer === "birdnet") {
+    kept = [birds];
+  } else if (analyzer === "bats") {
+    kept = [bats];
+  } else if (group === "bird") {
+    kept = [birds];
+  } else {
+    kept = [birds, bats];
+  }
   const known = kept.filter((value): value is number => typeof value === "number");
   if (known.length === 0) return 0;
   const lowest = Math.min(...known);

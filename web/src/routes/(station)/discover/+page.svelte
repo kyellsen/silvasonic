@@ -110,7 +110,7 @@ let speciesFor = "";
 let canReview = $derived(auth.can("operator") && (!auth.active || auth.session !== null));
 let filters = $derived(parseFilters(page.url.searchParams));
 /** Where the confidence slider starts: the analyzers' least confidence today. */
-let floor = $derived(confidenceFloor(settings.data ?? null, filters.group));
+let floor = $derived(confidenceFloor(settings.data ?? null, filters.group, filters.analyzer));
 /** The least confidence asked for, also one below the floor (an older link). */
 let least = $derived(filters.confidence);
 let categories = $derived(speciesCategories(filters.group, discoverCategories.items));
