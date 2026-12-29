@@ -461,8 +461,8 @@ class TestM3HardwareMutationKillers:
         assert res["status"] == "fail"
         assert "bad" in res["summary"].lower()
 
-    def test_real_sigterm_to_child_process_restores_fan_and_governor(self, tmp_path: Path) -> None:
-        """M3: real SIGTERM delivered via os.kill restores cur_state and thermal policy."""
+    def test_real_sigterm_to_child_process_restores_fan_state(self, tmp_path: Path) -> None:
+        """M3/C1: real SIGTERM delivered via os.kill restores cur_state without touching policy."""
         fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
         cur_state = fx.sys_root / "class" / "thermal" / "cooling_device0" / "cur_state"
         policy = fx.sys_root / "class" / "thermal" / "thermal_zone0" / "policy"
@@ -515,7 +515,7 @@ class TestM3HardwareMutationKillers:
                 assert proc.poll() is None, proc.communicate()
                 time.sleep(0.05)
             assert ready_marker.exists(), "child never entered fan check"
-            assert policy.read_text(encoding="utf-8").strip() == "user_space"
+            assert policy.read_text(encoding="utf-8").strip() == "step_wise"
             assert cur_state.read_text(encoding="utf-8").strip() == "4"
             proc.send_signal(signal.SIGTERM)
             proc.communicate(timeout=10.0)

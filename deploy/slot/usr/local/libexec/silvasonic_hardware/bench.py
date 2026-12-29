@@ -30,7 +30,6 @@ from typing import Any, Literal
 from .inventory import (
     collect_inventory,
     collect_silvasonic_media_labels,
-    find_cpu_thermal_zone,
     find_fan_cooling_device,
     has_global_ip_address,
     read_fan_rpm,
@@ -512,27 +511,10 @@ def check_fan(
             details={"idle_rpm": idle_rpm, "peak_rpm": None},
         )
 
-    zone = find_cpu_thermal_zone(env)
-    policy_path = (zone / "policy") if zone is not None else None
-    avail_policies_path = (zone / "available_policies") if zone is not None else None
-    prev_policy = read_text_opt(policy_path) if policy_path is not None else None
-    avail_policies = (
-        (read_text_opt(avail_policies_path) or "").split() if avail_policies_path else []
-    )
-    switched_policy = False
     peak_rpm = idle_rpm
     interrupted = False
 
     try:
-        if (
-            policy_path is not None
-            and prev_policy is not None
-            and "user_space" in avail_policies
-            and prev_policy != "user_space"
-        ):
-            policy_path.write_text("user_space\n", encoding="utf-8")
-            switched_policy = True
-
         for _ in range(max(1, env.fan_sample_count)):
             if stop_flag is not None and stop_flag.requested:
                 interrupted = True
@@ -558,18 +540,15 @@ def check_fan(
             details={"idle_rpm": idle_rpm, "peak_rpm": peak_rpm},
         )
     finally:
-        # Always restore BOTH cooling state and thermal governor (R2), independently.
+        # Always restore the cooling state (C1: thermal zone policy is never modified).
         with contextlib.suppress(OSError):
             cur_state_path.write_text(f"{prev_state}\n", encoding="utf-8")
-        if switched_policy and policy_path is not None and prev_policy is not None:
-            with contextlib.suppress(OSError):
-                policy_path.write_text(f"{prev_policy}\n", encoding="utf-8")
 
     if interrupted:
         return _make_check(
             "fan",
             "fail",
-            "fan test interrupted by termination signal (state and governor restored)",
+            "fan test interrupted by termination signal (fan state restored)",
             remedy="re-run 'silvasonic-hardware bench' to complete the fan check",
             details={"idle_rpm": idle_rpm, "peak_rpm": peak_rpm},
         )

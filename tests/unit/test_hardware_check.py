@@ -728,9 +728,7 @@ class TestR2BenchChecks:
         assert res_skip["status"] == "skipped"
         assert res_skip["summary"]
 
-    def test_fan_restores_state_and_governor_on_normal_exception_and_sigterm(
-        self, tmp_path: Path
-    ) -> None:
+    def test_fan_restores_state_on_normal_exception_and_sigterm(self, tmp_path: Path) -> None:
         from silvasonic_hardware.bench import HardwareExpected, StopFlag, check_fan
 
         # 1. Normal completion
@@ -743,14 +741,14 @@ class TestR2BenchChecks:
         assert cur_state.read_text(encoding="utf-8").strip() == "1"
         assert tz_policy.read_text(encoding="utf-8").strip() == "step_wise"
 
-        # 2. Exception during sleep -> both cur_state and policy restored
+        # 2. Exception during sleep -> cur_state restored, thermal policy untouched
         fx2, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "exc")
         tz_policy2 = fx2.sys_root / "class" / "thermal" / "thermal_zone0" / "policy"
         cur_state2 = fx2.sys_root / "class" / "thermal" / "cooling_device0" / "cur_state"
         env2 = fx2.build_env()
 
         def _boom(_s: float) -> None:
-            assert tz_policy2.read_text(encoding="utf-8").strip() == "user_space"
+            assert tz_policy2.read_text(encoding="utf-8").strip() == "step_wise"
             assert cur_state2.read_text(encoding="utf-8").strip() == "4"
             raise RuntimeError("injected fan sleep failure")
 
@@ -760,7 +758,7 @@ class TestR2BenchChecks:
         assert cur_state2.read_text(encoding="utf-8").strip() == "1"
         assert tz_policy2.read_text(encoding="utf-8").strip() == "step_wise"
 
-        # 3. SIGTERM stop flag during loop -> restores both without raising
+        # 3. SIGTERM stop flag during loop -> restores cur_state without raising
         fx3, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "sig")
         tz_policy3 = fx3.sys_root / "class" / "thermal" / "thermal_zone0" / "policy"
         cur_state3 = fx3.sys_root / "class" / "thermal" / "cooling_device0" / "cur_state"
@@ -768,7 +766,7 @@ class TestR2BenchChecks:
         stop = StopFlag()
 
         def _trigger_sig(_s: float) -> None:
-            assert tz_policy3.read_text(encoding="utf-8").strip() == "user_space"
+            assert tz_policy3.read_text(encoding="utf-8").strip() == "step_wise"
             assert cur_state3.read_text(encoding="utf-8").strip() == "4"
             stop.handle_signal(signal.SIGTERM, None)
 
