@@ -24,6 +24,7 @@ import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -33,6 +34,7 @@ from silvasonic.core.database import migrate as migration_runner
 from silvasonic.core.database.schema import SCHEMA_VERSION, migrate, migrations
 from silvasonic.core.database.session import create_station_engine
 from silvasonic.test_utils.schema import connect
+from sqlalchemy import event
 
 from ._factories import StaticStatus
 
@@ -640,5 +642,54 @@ class TestApiAfterMigration0009:
                     "vespertilio-murinus",
                     "nyctalus-leisleri",
                 }
+        finally:
+            await reader.dispose()
+
+    async def test_species_request_reads_detections_at_most_twice(self, tmp_path: Path) -> None:
+        """One ``/species`` or ``/species/{id}`` request reads ``detections`` in at most 2 queries.
+
+        ``first_ever_detected_at`` and the species' ``analyzers`` list must be
+        computed in a single per-page pass over ``ix_detections_species_id``
+        instead of running a third query over the same detections.
+        """
+        db_path = tmp_path / "silvasonic.db"
+        _seed_v8_database(db_path, include_bats_worker=True)
+        result = migration_runner.run(db_path, lock_timeout_s=5)
+        assert (result.before, result.after) == (8, SCHEMA_VERSION)
+
+        workspace = tmp_path / "workspace"
+        for name in ("recorder", "birdnet", "bats"):
+            (workspace / name).mkdir(parents=True, exist_ok=True)
+
+        reader = create_station_engine(db_path, read_only=True)
+        statements: list[str] = []
+
+        def record(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            statements.append(statement)
+
+        event.listen(reader.sync_engine, "before_cursor_execute", record)
+        settings = ApiSettings(
+            API_STORAGE_PATH=tmp_path,
+            API_RECORDINGS_PATH=workspace / "recorder",
+            API_ANALYZER_WORKSPACES_PATH=workspace,
+            API_ANALYSIS_REFRESH_S=0,
+        )
+        app = create_app(settings, engine=reader, status_source=StaticStatus(beats=[]))
+        transport = httpx.ASGITransport(app=app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://station") as client:
+                for path, params in [
+                    ("/api/v1/species", {}),
+                    ("/api/v1/species", {"analyzer": "birdnet"}),
+                    ("/api/v1/species/myotis-myotis", {}),
+                ]:
+                    statements.clear()
+                    resp = await client.get(path, params=params)
+                    assert resp.status_code == 200, resp.text
+                    detection_reads = [s for s in statements if "FROM detections" in s]
+                    assert len(detection_reads) <= 2, (
+                        f"{path} {params} read detections {len(detection_reads)} times: "
+                        f"{detection_reads}"
+                    )
         finally:
             await reader.dispose()
