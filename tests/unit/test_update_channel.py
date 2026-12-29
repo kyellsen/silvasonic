@@ -810,11 +810,25 @@ class TestUpdateChannelPublisher:
         # Advance 200 days: signer A is expired, signer B is valid (> 180 days left).
         later = now + dt.timedelta(days=200)
 
+        # Without explicit opt-in, expired prior signer is refused.
+        with pytest.raises(update_channel.UpdateChannelError, match="--allow-expired-previous"):
+            update_channel.update_channel_state(
+                tree=tree,
+                platform="rpi5-arm64",
+                channel="stable",
+                paused=True,
+                key_path=key_b,
+                cert_path=cert_b,
+                keyring_path=keyring,
+                now_utc=later,
+            )
+
         paused, warnings = update_channel.update_channel_state(
             tree=tree,
             platform="rpi5-arm64",
             channel="stable",
             paused=True,
+            allow_expired_previous=True,
             key_path=key_b,
             cert_path=cert_b,
             keyring_path=keyring,
@@ -866,6 +880,7 @@ class TestUpdateChannelPublisher:
             bundle_path=bundle_b,
             channel="beta",
             percent=100,
+            allow_expired_previous=True,
             key_path=key_b,
             cert_path=cert_b,
             keyring_path=keyring,
@@ -892,7 +907,7 @@ class TestUpdateChannelPublisher:
         verified = update_channel.verify_tree(tree=tree, keyring_path=keyring, now_utc=later)
         assert len(verified) == 2
 
-        # Security control: a tampered existing channel file is STILL refused.
+        # Security control: a tampered existing channel file is STILL refused even with opt-in.
         stable_path = tree / "v1" / "rpi5-arm64" / "stable.json"
         env = json.loads(stable_path.read_text("utf-8"))
         tampered_payload = _flip_one_byte(base64.b64decode(env["payload"]))
@@ -910,6 +925,7 @@ class TestUpdateChannelPublisher:
                 tree=tree,
                 platform="rpi5-arm64",
                 channel="stable",
+                allow_expired_previous=True,
                 key_path=key_b,
                 cert_path=cert_b,
                 keyring_path=keyring,

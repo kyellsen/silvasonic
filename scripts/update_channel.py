@@ -1037,15 +1037,17 @@ def _verify_existing_channel_for_update(
     expected_platform: str,
     expected_channel: str,
     now_utc: dt.datetime,
+    allow_expired_previous: bool = False,
     work_parent: Path | None = None,
-) -> VerifiedChannel:
+) -> tuple[VerifiedChannel, list[str]]:
     """Verify an existing channel file before advancing its ``sequence``.
 
-    Checks the detached CMS signature against ``keyring_path`` at the channel's
-    own ``published_at`` timestamp (requiring ``published_at <= now_utc``) so
-    that an expired previous signing certificate never traps the operator out of
-    ``pause``, ``wave``, ``refresh``, ``publish``, or ``promote`` once a fresh
-    signer has been issued (ADR-0044 §6 D6, runbook §4.5).
+    Verifies strictly at ``now_utc`` by default so a key whose certificate has
+    ended cannot silently author channel state.  Only when the ``now_utc`` check
+    fails specifically with ``certificate has expired`` AND the operator passes
+    ``allow_expired_previous=True`` (``--allow-expired-previous``) does this
+    fall back to verifying at the file's own ``published_at`` (``<= now_utc``)
+    and emit a warning listing the carried-over release, bundle, and rollout.
     """
     payload_bytes, sig_bytes = _decode_envelope(raw_bytes)
     try:
@@ -1056,6 +1058,32 @@ def _verify_existing_channel_for_update(
         ) from exc
     if not isinstance(doc, dict):
         raise UpdateChannelError("existing channel payload must be a JSON object")
+
+    try:
+        _verify_cms_bytes(
+            payload_bytes,
+            sig_bytes,
+            keyring_path=keyring_path,
+            now_utc=now_utc,
+            work_parent=work_parent,
+        )
+        parsed = _validate_channel_payload(
+            doc,
+            expected_platform=expected_platform,
+            expected_channel=expected_channel,
+            now_utc=now_utc,
+        )
+        return parsed, []
+    except UpdateChannelError as exc:
+        if "certificate has expired" not in str(exc).lower():
+            raise
+        if not allow_expired_previous:
+            raise UpdateChannelError(
+                f"existing channel {expected_platform}/{expected_channel} was signed by an "
+                "expired certificate; inspect it with 'show --keyring' and re-run with "
+                f"--allow-expired-previous to adopt its state ({exc})"
+            ) from exc
+
     published_at = _parse_rfc3339_utc(doc.get("published_at"))
     if published_at is None:
         raise UpdateChannelError("existing channel payload has invalid published_at")
@@ -1071,12 +1099,19 @@ def _verify_existing_channel_for_update(
         now_utc=published_at,
         work_parent=work_parent,
     )
-    return _validate_channel_payload(
+    parsed = _validate_channel_payload(
         doc,
         expected_platform=expected_platform,
         expected_channel=expected_channel,
         now_utc=now_utc,
     )
+    groups_str = ",".join(parsed.rollout.groups) if parsed.rollout.groups else "-"
+    adopted_warning = (
+        f"warning: adopting {parsed.platform}/{parsed.channel} from expired prior signer "
+        f"(seq={parsed.sequence} release={parsed.release} bundle={parsed.bundle.path} "
+        f"groups=[{groups_str}] percent={parsed.rollout.percent} paused={parsed.rollout.paused})"
+    )
+    return parsed, [adopted_warning]
 
 
 def _validate_channel_name(channel: str) -> str:
@@ -1258,6 +1293,7 @@ def publish_bundle(
     percent: int | None = None,
     paused: bool | None = None,
     allow_downgrade: bool = False,
+    allow_expired_previous: bool = False,
     force: bool = False,
     min_sequence: int = 1,
     days: int = DEFAULT_VALIDITY_DAYS,
@@ -1295,14 +1331,16 @@ def publish_bundle(
 
         existing: VerifiedChannel | None = None
         if channel_path.exists():
-            existing = _verify_existing_channel_for_update(
+            existing, adopt_warnings = _verify_existing_channel_for_update(
                 channel_path.read_bytes(),
                 keyring_path=keyring_path,
                 expected_platform=verified_bundle.platform,
                 expected_channel=channel,
                 now_utc=now,
+                allow_expired_previous=allow_expired_previous,
                 work_parent=tree,
             )
+            warnings.extend(adopt_warnings)
             if (
                 not allow_downgrade
                 and compare_semver(verified_bundle.release, existing.release) < 0
@@ -1406,6 +1444,7 @@ def update_channel_state(
     percent: int | None = None,
     paused: bool | None = None,
     force: bool = False,
+    allow_expired_previous: bool = False,
     days: int = DEFAULT_VALIDITY_DAYS,
     key_path: Path,
     cert_path: Path,
@@ -1428,14 +1467,16 @@ def update_channel_state(
         if not channel_path.is_file():
             raise UpdateChannelError(f"channel not found: {channel_path}")
 
-        existing = _verify_existing_channel_for_update(
+        existing, adopt_warnings = _verify_existing_channel_for_update(
             channel_path.read_bytes(),
             keyring_path=keyring_path,
             expected_platform=platform,
             expected_channel=channel,
             now_utc=now,
+            allow_expired_previous=allow_expired_previous,
             work_parent=tree,
         )
+        warnings.extend(adopt_warnings)
 
         # Ensure the referenced bundle is still intact before re-signing.
         bundle_file = _resolve_bundle_path(platform_dir, existing.bundle.path)
@@ -1522,6 +1563,7 @@ def promote_channel(
     percent: int | None = None,
     paused: bool | None = None,
     allow_downgrade: bool = False,
+    allow_expired_previous: bool = False,
     force: bool = False,
     min_sequence: int = 1,
     days: int = DEFAULT_VALIDITY_DAYS,
@@ -1556,14 +1598,16 @@ def promote_channel(
         if not src_path.is_file():
             raise UpdateChannelError(f"source channel not found: {src_path}")
 
-        src = _verify_existing_channel_for_update(
+        src, src_warnings = _verify_existing_channel_for_update(
             src_path.read_bytes(),
             keyring_path=keyring_path,
             expected_platform=platform,
             expected_channel=src_channel,
             now_utc=now,
+            allow_expired_previous=allow_expired_previous,
             work_parent=tree,
         )
+        warnings.extend(src_warnings)
         bundle_file = _resolve_bundle_path(platform_dir, src.bundle.path)
         verified_bundle = verify_slot_bundle(
             bundle_file, keyring_path=keyring_path, now_utc=now, work_parent=tree
@@ -1581,14 +1625,16 @@ def promote_channel(
 
         dst_existing: VerifiedChannel | None = None
         if dst_path.exists():
-            dst_existing = _verify_existing_channel_for_update(
+            dst_existing, dst_warnings = _verify_existing_channel_for_update(
                 dst_path.read_bytes(),
                 keyring_path=keyring_path,
                 expected_platform=platform,
                 expected_channel=dst_channel,
                 now_utc=now,
+                allow_expired_previous=allow_expired_previous,
                 work_parent=tree,
             )
+            warnings.extend(dst_warnings)
             if not allow_downgrade and compare_semver(src.release, dst_existing.release) < 0:
                 raise UpdateChannelError(
                     f"refusing downgrade on {platform}/{dst_channel}: "
@@ -1878,6 +1924,14 @@ def _add_signing_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_VALIDITY_DAYS,
         help=f"Channel validity in days (default: {DEFAULT_VALIDITY_DAYS})",
     )
+    parser.add_argument(
+        "--allow-expired-previous",
+        action="store_true",
+        help=(
+            "Explicitly allow adopting a channel whose prior signing certificate expired "
+            "(verifies the prior file at its published_at and prints carried-over state)"
+        ),
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2098,6 +2152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 percent=args.percent,
                 paused=args.paused,
                 allow_downgrade=args.allow_downgrade,
+                allow_expired_previous=args.allow_expired_previous,
                 force=args.force,
                 min_sequence=args.min_sequence,
                 days=args.days,
@@ -2118,6 +2173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 clear_groups=args.clear_groups,
                 percent=args.percent,
                 force=args.force,
+                allow_expired_previous=args.allow_expired_previous,
                 days=args.days,
                 key_path=args.key,
                 cert_path=args.cert,
@@ -2138,6 +2194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 platform=args.platform,
                 channel=args.channel,
                 paused=paused_val,
+                allow_expired_previous=args.allow_expired_previous,
                 days=args.days,
                 key_path=args.key,
                 cert_path=args.cert,
@@ -2148,6 +2205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verb = {"pause": "paused", "resume": "resumed", "refresh": "refreshed"}[args.command]
             print(
                 f"{verb} {ch.platform}/{ch.channel} seq={ch.sequence} "
+                f"release={ch.release} percent={ch.rollout.percent} "
                 f"expires={_format_rfc3339(ch.expires_at)}"
             )
         elif args.command == "promote":
@@ -2160,6 +2218,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 percent=args.percent,
                 paused=args.paused,
                 allow_downgrade=args.allow_downgrade,
+                allow_expired_previous=args.allow_expired_previous,
                 force=args.force,
                 min_sequence=args.min_sequence,
                 days=args.days,
