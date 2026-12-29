@@ -912,6 +912,151 @@ class TestUpdateChannelPublisher:
                 now_utc=later,
             )
 
+    def test_publish_and_promote_min_sequence_and_fresh_channel_notice(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Finding 2: fresh channel emits sequence=1 notice and supports --min-sequence."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        # 1. Fresh channel without --min-sequence starts at 1 and warns on stderr.
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "beta",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        err = capsys.readouterr().err.lower()
+        assert "sequence=1" in err and "--min-sequence" in err
+
+        # 2. Fresh channel with --min-sequence 42 starts at 42.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "nightly",
+                    "--min-sequence",
+                    "42",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        nightly_env = json.loads((tree / "v1" / "rpi5-arm64" / "nightly.json").read_text("utf-8"))
+        nightly_doc = json.loads(base64.b64decode(nightly_env["payload"]).decode("utf-8"))
+        assert nightly_doc["sequence"] == 42
+
+        # 3. Republishing with a lower --min-sequence 10 still advances to 43.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "nightly",
+                    "--min-sequence",
+                    "10",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        nightly_env2 = json.loads((tree / "v1" / "rpi5-arm64" / "nightly.json").read_text("utf-8"))
+        nightly_doc2 = json.loads(base64.b64decode(nightly_env2["payload"]).decode("utf-8"))
+        assert nightly_doc2["sequence"] == 43
+
+        # 4. Promoting onto a fresh channel with --min-sequence 100 starts at 100.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "promote",
+                    "--from",
+                    "beta",
+                    "--to",
+                    "stable",
+                    "--min-sequence",
+                    "100",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        stable_env = json.loads((tree / "v1" / "rpi5-arm64" / "stable.json").read_text("utf-8"))
+        stable_doc = json.loads(base64.b64decode(stable_env["payload"]).decode("utf-8"))
+        assert stable_doc["sequence"] == 100
+
+        # 5. --min-sequence 0 is refused.
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "beta",
+                    "--min-sequence",
+                    "0",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+        assert "min_sequence" in capsys.readouterr().err.lower()
+
 
 @pytest.mark.unit
 class TestUpdateTrustAndEndToEnd:
