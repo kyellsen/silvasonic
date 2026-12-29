@@ -434,6 +434,25 @@ def _extract_signer_not_after_from_cms(sig_bytes: bytes) -> dt.datetime:
     return fallback_end
 
 
+def _extract_bundle_signer_not_after(bundle_path: Path) -> dt.datetime | None:
+    """Extract the embedded leaf signing cert ``notAfter`` from a slot bundle's CMS member."""
+    try:
+        with tarfile.open(bundle_path, "r:") as tf:
+            cms_member = tf.getmember("manifest.json.cms")
+            fh = tf.extractfile(cms_member)
+            if fh is None:
+                return None
+            sig_bytes = fh.read(_MAX_SIGNATURE_BYTES + 1)
+    except (OSError, tarfile.TarError, KeyError):
+        return None
+    if not sig_bytes or len(sig_bytes) > _MAX_SIGNATURE_BYTES:
+        return None
+    try:
+        return _extract_signer_not_after_from_cms(sig_bytes)
+    except UpdateChannelError:
+        return None
+
+
 def _sign_cms_bytes(
     payload_bytes: bytes,
     *,
@@ -977,6 +996,55 @@ def verify_channel_envelope(
     return parsed
 
 
+def _verify_existing_channel_for_update(
+    raw_bytes: bytes,
+    *,
+    keyring_path: Path,
+    expected_platform: str,
+    expected_channel: str,
+    now_utc: dt.datetime,
+    work_parent: Path | None = None,
+) -> VerifiedChannel:
+    """Verify an existing channel file before advancing its ``sequence``.
+
+    Checks the detached CMS signature against ``keyring_path`` at the channel's
+    own ``published_at`` timestamp (requiring ``published_at <= now_utc``) so
+    that an expired previous signing certificate never traps the operator out of
+    ``pause``, ``wave``, ``refresh``, ``publish``, or ``promote`` once a fresh
+    signer has been issued (ADR-0044 §6 D6, runbook §4.5).
+    """
+    payload_bytes, sig_bytes = _decode_envelope(raw_bytes)
+    try:
+        doc = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UpdateChannelError(
+            f"existing channel payload is not valid UTF-8 JSON: {exc}"
+        ) from exc
+    if not isinstance(doc, dict):
+        raise UpdateChannelError("existing channel payload must be a JSON object")
+    published_at = _parse_rfc3339_utc(doc.get("published_at"))
+    if published_at is None:
+        raise UpdateChannelError("existing channel payload has invalid published_at")
+    if published_at > now_utc + dt.timedelta(seconds=60):
+        raise UpdateChannelError(
+            f"existing channel published_at {_format_rfc3339(published_at)} is in the future"
+        )
+
+    _verify_cms_bytes(
+        payload_bytes,
+        sig_bytes,
+        keyring_path=keyring_path,
+        now_utc=published_at,
+        work_parent=work_parent,
+    )
+    return _validate_channel_payload(
+        doc,
+        expected_platform=expected_platform,
+        expected_channel=expected_channel,
+        now_utc=now_utc,
+    )
+
+
 def _validate_channel_name(channel: str) -> str:
     if _CHANNEL_RE.fullmatch(channel) is None:
         raise UpdateChannelError(
@@ -1152,13 +1220,12 @@ def publish_bundle(
 
         next_sequence = 1
         if channel_path.exists():
-            existing = verify_channel_envelope(
+            existing = _verify_existing_channel_for_update(
                 channel_path.read_bytes(),
                 keyring_path=keyring_path,
                 expected_platform=verified_bundle.platform,
                 expected_channel=channel,
                 now_utc=now,
-                allow_expired=True,
                 work_parent=tree,
             )
             if (
@@ -1270,13 +1337,12 @@ def update_channel_state(
         if not channel_path.is_file():
             raise UpdateChannelError(f"channel not found: {channel_path}")
 
-        existing = verify_channel_envelope(
+        existing = _verify_existing_channel_for_update(
             channel_path.read_bytes(),
             keyring_path=keyring_path,
             expected_platform=platform,
             expected_channel=channel,
             now_utc=now,
-            allow_expired=True,
             work_parent=tree,
         )
 
@@ -1285,6 +1351,21 @@ def update_channel_state(
         actual_size, actual_sha = _hash_regular_file(bundle_file)
         if actual_size != existing.bundle.size_bytes or actual_sha != existing.bundle.sha256:
             raise UpdateChannelError(f"referenced bundle {bundle_file} does not match channel")
+
+        bundle_signer_end = _extract_bundle_signer_not_after(bundle_file)
+        if bundle_signer_end is not None:
+            if now >= bundle_signer_end:
+                warnings.append(
+                    f"warning: referenced bundle signing certificate expired at "
+                    f"{_format_rfc3339(bundle_signer_end)}; rebuild or re-sign bundle "
+                    "before stations pull"
+                )
+            elif bundle_signer_end - now < dt.timedelta(days=CERT_WARN_DAYS):
+                remaining = (bundle_signer_end - now).days
+                warnings.append(
+                    f"warning: referenced bundle signing certificate expires in {remaining} days "
+                    f"({_format_rfc3339(bundle_signer_end)})"
+                )
 
         if clear_groups:
             new_groups: tuple[str, ...] = ()
@@ -1379,13 +1460,12 @@ def promote_channel(
         if not src_path.is_file():
             raise UpdateChannelError(f"source channel not found: {src_path}")
 
-        src = verify_channel_envelope(
+        src = _verify_existing_channel_for_update(
             src_path.read_bytes(),
             keyring_path=keyring_path,
             expected_platform=platform,
             expected_channel=src_channel,
             now_utc=now,
-            allow_expired=True,
             work_parent=tree,
         )
         bundle_file = _resolve_bundle_path(platform_dir, src.bundle.path)
@@ -1405,13 +1485,12 @@ def promote_channel(
 
         next_sequence = 1
         if dst_path.exists():
-            dst_existing = verify_channel_envelope(
+            dst_existing = _verify_existing_channel_for_update(
                 dst_path.read_bytes(),
                 keyring_path=keyring_path,
                 expected_platform=platform,
                 expected_channel=dst_channel,
                 now_utc=now,
-                allow_expired=True,
                 work_parent=tree,
             )
             if not allow_downgrade and compare_semver(src.release, dst_existing.release) < 0:
