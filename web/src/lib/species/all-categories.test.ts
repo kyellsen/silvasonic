@@ -25,12 +25,7 @@ import {
   timelineQuery,
 } from "#lib/discover/stats-filter.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import {
-  ANIMAL_CATEGORIES,
-  CONTRACT_CATEGORIES,
-  speciesCategoryLabel,
-  speciesGroupLabel,
-} from "#lib/labels.ts";
+import { CONTRACT_CATEGORIES, speciesCategoryLabel, speciesGroupLabel } from "#lib/labels.ts";
 import { ALL_GROUPS_ICON, categoryIcon, groupIcon } from "./category-icon.ts";
 import { speciesDisplayName } from "./name.ts";
 
@@ -74,7 +69,25 @@ const FIXTURE_BNL = JSON.parse(
 
 const OTHER_MAMMALS_12K = new Set(FIXTURE_12K.reviewed_non_bat_mammal_genera);
 const SOUND_GROUPS = new Set(["Anthropogenic", "Geophony", "Music"]);
-const ANIMAL_SET = new Set<string>(ANIMAL_CATEGORIES);
+
+/**
+ * Expected group-switch side for every contract category, stated as literals
+ * rather than derived from `ANIMAL_CATEGORIES` so dropping a category from
+ * `ANIMAL_CATEGORIES` fails this test directly.
+ */
+const EXPECTED_SIDE: Record<Schemas["SpeciesCategory"], "species" | "sound_class"> = {
+  bird: "species",
+  bat: "species",
+  mammal: "species",
+  amphibian: "species",
+  reptile: "species",
+  fish: "species",
+  insect: "species",
+  arachnid: "species",
+  human: "sound_class",
+  environment: "sound_class",
+  other: "sound_class",
+};
 
 function pickFromFixture(
   predicate: (row: NonBirdFixtureRow) => boolean,
@@ -196,13 +209,15 @@ describe("all eleven contract categories across both interface languages (R5)", 
 
     const allCategoryStats: Schemas["CategoryStats"][] = CONTRACT_CATEGORIES.map((category) => ({
       category,
-      record_type: ANIMAL_SET.has(category) ? "species" : "sound_class",
+      record_type: EXPECTED_SIDE[category],
       detection_count: 5,
       species_count: 1,
       validation: category === "bird" ? "benchmarked" : "unvalidated",
     }));
 
     const switchEntries = groupSwitchEntries(allCategoryStats, "all");
+    // Fallback mode derives species vs sound-class sides directly from ANIMAL_CATEGORIES.
+    const fallbackEntries = groupSwitchEntries([], "all", { fallback: true });
     const icons = new Set<unknown>();
     const previous = i18n.locale;
 
@@ -226,14 +241,18 @@ describe("all eleven contract categories across both interface languages (R5)", 
           expect(singular).not.toBe(category);
           expect(plural).not.toBe(category);
 
-          const isAnimal = ANIMAL_SET.has(category);
+          const isAnimal = EXPECTED_SIDE[category] === "species";
+          // Check both without and with /stats/categories so ANIMAL_CATEGORIES is exercised directly.
+          expect(isSoundClassCategory(category)).toBe(!isAnimal);
           expect(isSoundClassCategory(category, allCategoryStats)).toBe(!isAnimal);
-          if (isAnimal) {
-            expect(switchEntries.species.some((e) => e.group === category)).toBe(true);
-            expect(switchEntries.soundClasses.some((e) => e.group === category)).toBe(false);
-          } else {
-            expect(switchEntries.soundClasses.some((e) => e.group === category)).toBe(true);
-            expect(switchEntries.species.some((e) => e.group === category)).toBe(false);
+          for (const entries of [switchEntries, fallbackEntries]) {
+            if (isAnimal) {
+              expect(entries.species.some((e) => e.group === category)).toBe(true);
+              expect(entries.soundClasses.some((e) => e.group === category)).toBe(false);
+            } else {
+              expect(entries.soundClasses.some((e) => e.group === category)).toBe(true);
+              expect(entries.species.some((e) => e.group === category)).toBe(false);
+            }
           }
 
           const commonName = locale === "de" ? sample.common_name_de : sample.common_name;

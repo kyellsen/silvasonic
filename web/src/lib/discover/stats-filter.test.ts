@@ -503,6 +503,46 @@ describe("StatsFilterBar and StatsFilterConfidence rendering (R1, R2, R4)", () =
       expect(classes.split(/\s+/)).toContain("min-w-0");
     }
   });
+
+  it("sets the rendered slider floor from the analyzer prop or URL parameter for group='bat' (D5)", () => {
+    // SETTINGS has birdnet 0.65 (floor 0.6) and bats 0.5 (floor 0.5).
+    const birdnetHtml = render(StatsFilterBar, {
+      props: {
+        group: "bat",
+        analyzer: "birdnet",
+        settings: SETTINGS,
+        microphones: okMics([MIC_A]),
+      },
+    }).body;
+    expect(birdnetHtml).toContain('min="0.6"');
+
+    const batsHtml = render(StatsFilterBar, {
+      props: {
+        group: "bat",
+        analyzer: "bats",
+        settings: SETTINGS,
+        microphones: okMics([MIC_A]),
+      },
+    }).body;
+    expect(batsHtml).toContain('min="0.5"');
+
+    // Without an explicit prop, StatsFilterBar reads ?analyzer= from the page URL.
+    mockPage.url = new URL(
+      "http://localhost/discover/statistics?range=season&group=bat&analyzer=birdnet",
+    );
+    const fromUrlHtml = render(StatsFilterBar, {
+      props: { group: "bat", settings: SETTINGS, microphones: okMics([MIC_A]) },
+    }).body;
+    expect(fromUrlHtml).toContain('min="0.6"');
+
+    // BirdNET-only station (no bats section) still gets BirdNET's floor for group="bat".
+    mockPage.url = new URL("http://localhost/discover/statistics?range=season&group=bat");
+    const birdnetOnly = { birdnet: { min_confidence: 0.35 } } as unknown as Schemas["Settings"];
+    const birdnetOnlyHtml = render(StatsFilterBar, {
+      props: { group: "bat", settings: birdnetOnly, microphones: okMics([MIC_A]) },
+    }).body;
+    expect(birdnetOnlyHtml).toContain('min="0.3"');
+  });
 });
 
 describe("sf_ i18n keys", () => {

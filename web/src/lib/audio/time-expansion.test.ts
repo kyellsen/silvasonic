@@ -663,12 +663,20 @@ describe("time expansion rate threshold and window calculation", () => {
     expect(presetsFor(48_000).map((preset) => preset.id)).toEqual(["full"]);
 
     const birdnetBat = {
+      id: "019ad5c0-0000-7000-8000-000000000201",
+      species_id: "myotis-myotis",
+      scientific_name: "Myotis myotis",
+      common_name: "Greater Mouse-eared Bat",
       analyzer: "birdnet",
       offset_s: 5,
       started_at: "2026-12-05T17:38:49Z",
       ended_at: "2026-12-05T17:38:52Z",
     } as Parameters<typeof recordingFocusSeconds>[1][number];
     const batsWorkerDet = {
+      id: "019ad5c0-0000-7000-8000-000000000202",
+      species_id: "pipistrellus-pipistrellus",
+      scientific_name: "Pipistrellus pipistrellus",
+      common_name: "Common Pipistrelle",
       analyzer: "bats",
       offset_s: 30,
       started_at: "2026-12-05T17:39:14Z",
