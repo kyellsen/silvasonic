@@ -11,7 +11,7 @@ import { formatDay } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { groupDisplayName, groupIcon } from "#lib/species/groups.ts";
-import { dayGroupsOf, type TimelineItem } from "./categories.ts";
+import { dayGroupsOf, formatClassCount, type TimelineItem } from "./categories.ts";
 
 let {
   items,
@@ -140,9 +140,7 @@ function panelIdFor(start: string): string {
                         <span class="num shrink-0 text-muted-foreground">
                           {m.fleet_timeline_detections({
                             count: formatNumber(entry.detectionCount, i18n.locale),
-                          })} · {m.fc_groups_classes({
-                            count: formatNumber(entry.speciesCount, i18n.locale),
-                          })}
+                          })} · {formatClassCount(entry.speciesCount, i18n.locale)}
                         </span>
                       </li>
                     {/each}

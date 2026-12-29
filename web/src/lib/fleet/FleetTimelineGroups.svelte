@@ -43,10 +43,25 @@ let badgeClass = $derived(
       {m.fc_groups_title()}
     </h3>
 
-    {#if summary.coverage.kind === "partial"}
+    {#if summary.coverage.kind === "since"}
       <p class="mt-1 text-xs text-muted-foreground" data-testid="fleet-groups-since">
         {m.fc_groups_since({
           date: formatDay(new Date(summary.coverage.sinceStart), i18n.locale, zone),
+        })}
+      </p>
+    {:else if summary.coverage.kind === "until"}
+      <p class="mt-1 text-xs text-muted-foreground" data-testid="fleet-groups-until">
+        {m.fc_groups_until({
+          date: formatDay(new Date(summary.coverage.untilStart), i18n.locale, zone),
+          counted: formatNumber(summary.coverage.countedDays, i18n.locale),
+          total: formatNumber(summary.coverage.totalDays, i18n.locale),
+        })}
+      </p>
+    {:else if summary.coverage.kind === "gaps"}
+      <p class="mt-1 text-xs text-muted-foreground" data-testid="fleet-groups-gaps">
+        {m.fc_groups_gaps({
+          counted: formatNumber(summary.coverage.countedDays, i18n.locale),
+          total: formatNumber(summary.coverage.totalDays, i18n.locale),
         })}
       </p>
     {/if}

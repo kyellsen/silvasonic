@@ -289,9 +289,15 @@ test("R5: station page shows groups heard with animals apart from sound classes,
   await expect(firstPanel).toContainText("1 species");
   await expect(firstPanel).toContainText("Environmental sounds");
   await expect(firstPanel).toContainText("2 detections");
-  await expect(firstPanel).toContainText("1 classes");
+  await expect(firstPanel).toContainText("1 class");
+  await expect(firstPanel).not.toContainText("1 classes");
 
-  // Space closes it again.
+  // Second day has 2 environmental sound classes (plural).
+  await toggles.nth(1).click();
+  await expect(days).toContainText("2 classes");
+
+  // Space closes the first day again.
+  await toggles.first().focus();
   await page.keyboard.press("Space");
   await expect(toggles.first()).toHaveAttribute("aria-expanded", "false");
   await expect(firstPanel).toHaveCount(0);
@@ -329,6 +335,58 @@ test("R5: mixed days say from when groups count and unknown open-enum categories
   // Two days with categories have toggles; the older day without categories stays plain.
   await expect(page.getByTestId("fleet-day-toggle")).toHaveCount(2);
 
+  // Downgraded station ([with, without, without]): must not falsely claim "from <date>".
+  await page.unrouteAll();
+  await mountWithTimeline(page, {
+    bucket: "day",
+    timezone: "UTC",
+    items: [
+      {
+        start: dayIso(2),
+        detection_count: 10,
+        species_count: 3,
+        categories: [
+          { category: "bird", record_type: "species", detection_count: 10, species_count: 3 },
+        ],
+      },
+      { start: dayIso(1), detection_count: 500, species_count: 18 },
+      { start: dayIso(0), detection_count: 600, species_count: 20 },
+    ],
+  });
+  await page.reload();
+  await expect(page.getByTestId("fleet-groups-since")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-groups-until")).toContainText("Groups counted only up to");
+  await expect(page.getByTestId("fleet-groups-until")).toContainText("1 of 3 days");
+
+  // Gapped station ([with, without, with]): states how many days are counted.
+  await page.unrouteAll();
+  await mountWithTimeline(page, {
+    bucket: "day",
+    timezone: "UTC",
+    items: [
+      {
+        start: dayIso(2),
+        detection_count: 10,
+        species_count: 3,
+        categories: [
+          { category: "bird", record_type: "species", detection_count: 10, species_count: 3 },
+        ],
+      },
+      { start: dayIso(1), detection_count: 500, species_count: 18 },
+      {
+        start: dayIso(0),
+        detection_count: 20,
+        species_count: 4,
+        categories: [
+          { category: "bird", record_type: "species", detection_count: 20, species_count: 4 },
+        ],
+      },
+    ],
+  });
+  await page.reload();
+  await expect(page.getByTestId("fleet-groups-since")).toHaveCount(0);
+  await expect(page.getByTestId("fleet-groups-gaps")).toHaveText("Groups counted for 2 of 3 days.");
+
   await page.unrouteAll();
   await mountWithTimeline(page, TIMELINE_UNKNOWN_CATEGORY);
   await page.reload();
@@ -358,7 +416,10 @@ test.describe("in German", () => {
 
     await page.getByTestId("fleet-day-toggle").first().click();
     await expect(page.getByTestId("fleet-timeline-days")).toContainText("5 Arten");
-    await expect(page.getByTestId("fleet-timeline-days")).toContainText("1 Klassen");
+    await expect(page.getByTestId("fleet-timeline-days")).toContainText("1 Klasse");
+    await expect(page.getByTestId("fleet-timeline-days")).not.toContainText("1 Klassen");
+    await page.getByTestId("fleet-day-toggle").nth(1).click();
+    await expect(page.getByTestId("fleet-timeline-days")).toContainText("2 Klassen");
 
     await page.unrouteAll();
     await mountWithTimeline(page, TIMELINE_MIXED);
