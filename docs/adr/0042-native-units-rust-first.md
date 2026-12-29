@@ -4,7 +4,7 @@
 > **Supersedes (for stations):** [ADR-0004](0004-use-podman.md), [ADR-0006](0006-bind-mounts-over-volumes.md), [ADR-0013](0013-tier2-container-management.md), [ADR-0014](0014-dual-deployment-strategy.md), [ADR-0019](0019-unified-service-infrastructure.md), [ADR-0024](0024-ffmpeg-audio-engine.md), [ADR-0029](0029-system-worker-orchestration.md)
 > **Amends:** [ADR-0007](0007-rootless-os-compliance.md), [ADR-0011](0011-audio-recording-strategy.md), [ADR-0020](0020-resource-limits-qos.md), [ADR-0022](0022-live-log-streaming.md), [ADR-0044](0044-rollout-and-updates.md), [ADR-0045](0045-rust-signal-kernels.md)
 > **Carries forward:** [ADR-0041](0041-service-status-and-logs-without-redis.md), [ADR-0047](0047-fleet-stage-1-status-reports.md), [ADR-0048](0048-network-setup-wifi.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md)
-> **Carries forward into:** [ADR-0058](0058-central-applications.md) (what runs centrally stays in containers), [ADR-0059](0059-station-services-to-rust.md) (station services move to Rust one at a time; amends §2.1)
+> **Carries forward into:** [ADR-0058](0058-central-applications.md) (what runs centrally stays in containers), [ADR-0059](0059-station-services-to-rust.md) (station services move to Rust one at a time; amends §2.1), [ADR-0060](0060-several-models-on-one-recording.md) (proposed: which analysis models fit the memory sum of §2.6, and one entry per analyzer)
 
 ## 1. Context & Problem
 
@@ -259,6 +259,7 @@ All units run as systemd **system units**. Unit files themselves are authored in
 | [ADR-0048](0048-network-setup-wifi.md) | **Carried forward** | Network helper runs as a minimal root native systemd system unit behind `/run/silvasonic-network-helper/network-helper.sock` (`root:silvasonic`, `0660`, `SO_PEERCRED`, A-3); Rust rewrite post-MVP strictly for security (B-12). |
 | [ADR-0058](0058-central-applications.md) | **Extended by** | Everything central runs in containers and lives in an area of its own; nothing on a station runs in one. |
 | [ADR-0059](0059-station-services-to-rust.md) | **Amended by** | Network helper, fleet agent, Controller and Processor move to Rust one at a time, each after its interface is a contract and its tests run from outside. |
+| [ADR-0060](0060-several-models-on-one-recording.md) | **Related (proposed)** | Several analysis models on one recording: a further model is admitted against the memory sum of §2.6 and §2.10, and an analyzer's unit and limits come from one entry of data. Nothing of this ADR changes until ADR-0060 is accepted. |
 
 ---
 

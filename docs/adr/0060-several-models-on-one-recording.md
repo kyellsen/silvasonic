@@ -1,0 +1,214 @@
+# ADR-0060: Several Models on One Recording — Every Call Counted Once
+
+> **Status:** Proposed • **Date:** 2026-12-29 • a design; nothing of it is built, and accepting it is the owner's
+> **Designs what** [ADR-0046](0046-permissive-analysis-models.md) §6 left open • **Builds on:** [ADR-0018](0018-worker-pull-orchestration.md) (one state per recording and analyzer), [ADR-0037](0037-sqlite-station-database.md) (hourly rollups), [ADR-0039](0039-schema-migrations.md)
+> **Related:** [ADR-0020](0020-resource-limits-qos.md), [ADR-0032](0032-api-first-station-contract.md), [ADR-0042](0042-native-units-rust-first.md) (§2.6, the memory sum), [ADR-0055](0055-agent-native-access-mcp.md), [ADR-0059](0059-station-services-to-rust.md)
+
+## 1. Context & Problem
+
+**AS-IS (2026-12-29, `main` at `96ca6d12`; every line below was read in the code).** The owner decided on 2026-12-28 that one recording may be analysed by BirdNET+ V3.0 and beside it by special models for single groups, and that detections are never merged or overwritten ([ADR-0046 §6](0046-permissive-analysis-models.md#6-amendment-2026-12-28-v24-goes-several-models-may-read-one-recording)). The base exists: `recordings.analysis_state` holds one entry per analyzer, and every detection and every rollup row names its model. Four things are missing.
+
+*   **Two analyzers that hear the same species are added up.** `detection_rollups` is keyed by hour, microphone, species, model, clock state and confidence band (`RollupKey` in `core/database/rollups.py`), and every statistic sums over the models (`services/api/src/silvasonic/api/routes/stats.py`). The species list reads `detections` and does the same (`window_stats` in `routes/species.py`). The fleet agent adds the `species_count` of each analyzer's timeline (`_merge_timelines` in `fleet_agent/collect.py`).
+*   **Two models of one analyzer in a range are refused.** `refuse_mixed_models` (`routes/stats.py`) answers `422` on all five detection statistics until `model_id` chooses. A station changes its build by `auto`, by an update or by a new version, so every long range is refused. The fleet agent works around it by asking for the model that reported last (`_resolve_active_model`), which leaves the days of the earlier model out of its eight-day timeline.
+*   **A renamed species is two species.** `species.id` is the slug of the scientific name (`species_id` in `core/schemas/species.py`), so V2.4's `corvus-monedula` and V3.0's `coloeus-monedula` are two rows and two series (ADR-0046 §5).
+*   **An analyzer is named in many places** (§2.5).
+
+**The class lists, compared** (`services/birdnet/tests/fixtures/label_tables/*.json` with `CHIROPTERA_GENERA`, against `LABELS` in `services/bats/src/silvasonic/bats/model.py`): V3.0 names 36 bats in the 12K build and 21 in BNL; BSG-BAT names 21. **One species is in both by name, *Vespertilio murinus*.** One more is a candidate for the same species under two names: `Cnephaeus nilssonii` ("Northern Serotine") in V3.0 and `Eptesicus nilssonii` ("Northern bat") in BSG-BAT. The other 34 bats of the 12K build (19 of BNL) are unknown to the bat worker, *Myotis dasycneme* among them, which ADR-0046 §1 lists as a German species BSG-BAT lacks. The two read different streams of one recording row: BirdNET the processed stream at 48 kHz (`recording.processed_path or recording.raw_path`, `birdnet/service.py`), the bat worker the raw stream at 384 kHz only (`_ANALYSABLE`, `bats/service.py`).
+
+**Three facts of the write path shape the decision.**
+
+*   **One result per recording and analyzer.** `claim_next` claims only a recording without the analyzer's entry or with a claim past its lease, `finish` writes only under that claim, and `release_exhausted` reopens only entries that failed with `attempts_exhausted`, which stored no detection (`core/database/pull.py`). No code analyses a recording twice with one analyzer, and the measuring scripts (`scripts/measure_birdnet_models.py`, `scripts/birdnet_model_probe.py`) open no database. `refuse_mixed_models` therefore guards against a sum the write path cannot produce: two models of one analyzer in an hour analysed different recordings.
+*   **A `done` entry does not name its model** (`AnalysisState` in `core/schemas/analysis.py`: `model` is set on `attempts_exhausted` only). An hour without detections leaves no trace of who analysed it.
+*   **A recording is 10 s long by default** (`StreamConfig.segment_duration_s`), so `recordings` grows by 8,640 rows a day and 3,153,600 a year for each microphone.
+
+## 2. Decision
+
+**TO-BE. We chose:** each species has one leading model per hour and microphone, decided at reading time from facts the station stores as it analyses; the rule is two views in the schema that every reader uses; a range across a change of model is answered and names its models; a renamed species is joined by a reviewed table at reading time; and an analyzer is one entry of data.
+
+### 2.1 Which detections count
+
+The chief's proposal was: each species group has one leading analyzer on a station, the special model where it is switched on, else BirdNET. Worked through the cases below it holds in its core and fails in two words, "group" and "switched on". The rule that passes all of them:
+
+> **A model leads where it can answer:** for a species it can name, in a group its analyzer is entered for, in an hour of a microphone whose audio it has finished. Where several lead, the one of the highest rank counts. Where none leads, the general model counts, which is BirdNET.
+
+Lists, counts, exports and the fleet report take the leading model's detections. Every other detection stays stored as it was written, can be chosen (§2.3), and shows on the leading one as agreement or contradiction (§2.7).
+
+| Case | What the rule gives |
+| --- | --- |
+| The special model is switched on or off in the middle of a range | Leading follows what was analysed, not the switch: the hours the special model finished are its own, the others BirdNET's. The answer names both with their hours (§2.3) |
+| It was on but had a backlog, was held or crashed for hours | It has no result for those hours, so it does not lead them, and BirdNET's detections count. The answer shows the hours as not analysed by it, never as "nothing heard". When the worker catches up (`claim_next` takes the oldest recording still on disk), those hours become its own; audio deleted before that stays BirdNET's. `failed` and `skipped` are no result |
+| A species only BirdNET knows, in a group the special model leads | BirdNET leads that species. Group-wide leading would remove 34 of the 36 bats of the 12K build from every list the moment the bat worker is switched on: species absent because a model cannot name them. The group's total is the sum over its species, each from its own leading model |
+| A person confirmed a detection of the non-leading model | It counts wherever detections are read (species list and page, detection lists, export): a person's word outranks a rank. The hourly statistics stay what the models reported, as they already count a detection rejected later (module text of `routes/stats.py`); see §5, question 2 |
+| A bat call audible at 48 kHz | Both models name *Vespertilio murinus*. At the ultrasonic microphone the bat worker leads it in the hours it analysed; BirdNET's detection at the same time shows as agreement. Alone, it does not count, is listed under BirdNET and can be confirmed. At a 48 kHz microphone the bat worker never has a result, so BirdNET leads there. Known limit: the bat worker's trigger listens from 15 kHz up (`BatsSettings.trigger_min_frequency_hz`), so it can miss an audible call of a species it leads |
+| A second bird model later, both covering birds | The entry of each analyzer carries a rank, unique within a group (§2.5). The special model leads the species it names, BirdNET the rest of its 9,788 birds. Where the two name one call differently and the special model cannot name BirdNET's species, the call counts under both names: accepted, and countable (detections of the general model that overlap one of a leading model in the same recording and group) |
+
+**Granularity and its limit.** Leading is decided per hour and microphone, because the statistics are hourly and outlive the detections. A special model that finished a part of an hour's recordings leads the whole hour; BirdNET's detections of its species in the rest of that hour do not count. With a backlog this heals when the hour is finished; where recordings of an hour failed for good, the loss is bounded by that hour and the stored figures show it (`recordings` of both models in §2.2).
+
+**Agreement and contradiction** are computed for display only: the detections of other analyzers in the same recording that overlap in time. Same species: agreement. Another species of the same group: contradiction. Nothing is merged, and no count depends on it.
+
+### 2.2 Where the rule lives
+
+**Computed at reading time, from stored facts.** Three small tables hold what happened; two views hold the rule.
+
+| Object | Holds | Written by |
+| --- | --- | --- |
+| `analysis_coverage (hour_started_at, microphone_id, model_id, recordings, estimated)` | How many recordings of that hour and microphone the model finished as `done`. A recording counts in every hour it lies in | `finish` (`core/database/pull.py`), in the transaction that stores the result and the rollups; rows older than the table by a migration, `estimated = 1` as in `switches`: the model is the one of the recording's detections, and without any the model of that analyzer the station had registered last before the entry's `finished_at` (`analysis_models.created_at`) |
+| `analysis_models.lead_rank` and `led_species (model_id, species_id)` | The rank of the model's analyzer and the species it leads: the classes of its label set in the groups of its entry. `0` and no rows for the general model | `register_analysis_model`, once per model; a row is never changed by an analyzer (as today), a correction is a migration |
+| `species_synonyms` | §2.4 | a migration |
+| View `counted_rollups` | The rows of `detection_rollups` whose model leads, with the species under its current name | — |
+| View `counted_detections` | The same for `detections`: leading, or `review_state = 'confirmed'` | — |
+
+A row counts unless a model of another analyzer with a higher `lead_rank` has a row in `analysis_coverage` for the same hour and microphone and leads the row's species. That is one `NOT EXISTS` over three primary keys. The views are SQL in a migration, the one definition of the schema that Python and Rust share ([ADR-0059](0059-station-services-to-rust.md) §2.2); the cases of §2.1 become case files both languages run. Python reaches them through one module, `silvasonic.core.database.leading`, and a gate test in the manner of `tests/unit/test_gate_table_writers.py` lists who may read `detection_rollups` or count `detections` without it.
+
+| Reader | Today | Then |
+| --- | --- | --- |
+| The five detection statistics (`routes/stats.py`) | `detection_rollups` | `counted_rollups`; with `analyzer` or `model_id`, the chosen model's own rows |
+| Species list and page (`window_stats`, `first_ever` in `routes/species.py`) | `detections` | `counted_detections` |
+| Detection lists and export (`statement` in `routes/detections.py`, `api/export.py`) | `detections` | `counted_detections`; with `analyzer`, the chosen one's |
+| A recording's `detection_count` (`routes/recordings.py`) | `detections` | `counted_detections`; `analysis` keeps each analyzer's own count |
+| Fleet agent (`fleet_agent/collect.py`) and fleet server | the Station API | the same call, now the leading counts; the `422` fallback and `_merge_timelines` go, since agent and Station API are one release |
+| MCP ([ADR-0055](0055-agent-native-access-mcp.md)) | not built | a projection of the Station API, so it has no query of its own |
+| Alerts (`api/alerts.py`) | none reads a detection | one that does reads `counted_detections` |
+| The archive rule `release_silent` (`core/archive.py`) | the bat worker's own entry in `analysis_state` | unchanged: it asks what that worker found, not what counts |
+
+**Why not stored.** A stored "leading" flag on a detection or a rollup row has to be rewritten by another analyzer whenever a special model finishes a recording later than BirdNET did. That is a write across analyzers, and it fails for audio whose detections retention has already deleted (`detection_max_age_days`), which is exactly the case of a special model switched on later.
+
+**Why not from the switch history or from `recordings`.** `switches` says what was meant to run, not what ran. Reading the coverage from `recordings.analysis_state` costs a scan of 3,153,600 rows per microphone and year for each question.
+
+**The cost, measured on a generated database** (x86_64 laptop, SQLite of Python 3.14, warm cache, median of five; the generator is not committed, and these are its parameters): one year of two microphones, 785,375 rollup rows, 19,366 coverage rows, a bat worker on one microphone for seven months of nights with ten nights held, a change of bird build in May.
+
+| Question | Rows read | Without the rule | With the rule |
+| --- | --- | --- | --- |
+| Timeline, one year, by hour and species | 785,375 rollup rows, each with one probe of `analysis_coverage` | 429 ms | 672 ms |
+| Summary, one year | the same | 134 ms | 346 ms |
+| Categories, one year | the same | 451 ms | 657 ms |
+| Timeline, one week | 7,761 | 4.1 ms | 9.2 ms |
+| Species list, 30 days | 487,304 detections | 199 ms | 419 ms |
+| Backfill of `analysis_coverage`, once | 3,153,600 recordings, one analyzer | — | 1.3 s |
+
+**Not known:** the same on a Raspberry Pi 5 with an SD card, and the rollup rows a real station writes in a year. To measure: `SELECT count(*) FROM detection_rollups` and `FROM recordings` on the station, then the same statements against a copy of its database with the views created in it; the package that builds the rule records both (§2.8).
+
+**The same answer next year.** Who led an hour follows from `analysis_coverage`, `lead_rank` and `led_species`, all stored when the analysis happened and independent of what is switched on today. The answer for a past hour changes in two events only, both on record: more of that hour's audio is analysed (the coverage row grows), or a migration corrects a rank or a name.
+
+### 2.3 A range across a change of model
+
+**It is answered.** Per recording and analyzer, the model that holds the recording's result counts (§1). Per hour, every model with a row in `analysis_coverage` counts; in the hour of a change that is two, for different recordings, and their sum is right. `refuse_mixed_models` and its `422` go.
+
+**Audio analysed twice.** It does not exist today (§1), and two rules keep it so. *A reanalysis* replaces the recording's result in one transaction: the earlier detections of that recording and analyzer are marked superseded and taken out of the rollups and the coverage by their own count, the new ones enter. Where retention has already deleted the earlier detections their counts cannot be taken out, so such a recording is not reanalysed into the counting tables. *A comparison of builds* writes files of its own and never the station's `detections`. Neither is built now. The first package proves the starting point with one query, which must return 0: `SELECT count(*) FROM (SELECT 1 FROM detections GROUP BY recording_id, analyzer HAVING count(DISTINCT model_id) > 1)`.
+
+**The contract (`docs/api/openapi.yaml`), every change additive:**
+
+| Where | Change |
+| --- | --- |
+| `StatsSummary`, `CategoryStatsList`, `DetectionTimeline`, `DetectionHeatmap`, `DetectionConfidence` | new, optional `models`: for each model whose detections the figures count `{model_id, analyzer, name, version, detection_count, first_counted_at, last_counted_at}`; with §2.2 also `analysed`, the runs of hours `{from, to}` the model finished in the window. A change of model is where one model's runs end and another's begin; a held night is a gap |
+| `ModelFilter` (`model_id`), `AnalyzerFilter` (`analyzer`) | same parameters; the text changes: naming a model or an analyzer is the choice of its own results, without the leading rule. `422 not_supported` on `model_id` is no longer sent |
+| `Detection` | new, optional `model_id`, `counted` (boolean) and `others`: the overlapping detections of other analyzers `{detection_id, analyzer, model_id, species_id, scientific_name, common_name, confidence}` |
+| `AnalysisState` (in `Recording.analysis`) | new, optional `model_id` on `done`; the existing `model` keeps its meaning |
+| `Species` | new, optional `also_known_as`: earlier scientific names (§2.4) |
+
+**An old fleet server** reads the timeline with `DetectionTimeline` (`core/schemas/api.py`), which does not forbid unknown fields, keeps the days of the timeline (`central/fleet/src/silvasonic/fleet/reports.py`) and so stores the leading counts without a change; the protocol version stays. **The fleet agent** ships in the release of its Station API (`deploy/native/stage2/systemd/`), so no old agent meets a new API for longer than an update; one that does never gets the `422` its fallback waits for. **An old web app** ignores the new fields, never shows its `422` notice (`GroupsFallbackNotice.svelte`) and shows the leading counts without marks.
+
+### 2.4 Names across versions
+
+*   **Kept where:** `species_synonyms (species_id, same_as, source, reviewed_on)`, filled by migrations from one reviewed file in `packages/core`. A row says that the slug `species_id` is the species `same_as`, and names the taxonomy that says so.
+*   **Applied when:** at reading, in the two views of §2.2, which give every row the current species. Writing does not change: a worker stores the slug of the name its model reported. Nothing is migrated into other rows, so a wrong pair is undone by deleting one row.
+*   **Untouched:** `detections.label`, `detections.species_id`, `detections.model_id`, the rollup's `species_id` and the old `species` row. The current name is the one of the newest label set; the old one is shown as "also known as".
+*   **From which source:** candidates are generated, never applied unseen: classes of two label sets with the same English name and another scientific name, and classes with the same epithet in another genus of the same group. The second rule finds `Cnephaeus`/`Eptesicus nilssonii`, which the first misses. A person checks each against a named taxonomy and enters the pair. The rule of ADR-0046 §5, the slug match, stays for names that did not change.
+*   **How many are concerned:** not known. ADR-0046 §5 names seven among the species heard in Germany. V2.4's label list left the repository with V2.4 (`a6ed2d2b`), and the fixtures hold V3.0's non-birds only. To count: on a station, the pairs of `species` rows with equal `category`, different `id` and the same English name (`json_extract(common_names, '$.en')`) or epithet; for the whole tables, the generator above run over V2.4's label file, from its published model files, and V3.0's 12K table.
+
+### 2.5 A new analyzer is one entry
+
+**The entry** is one JSON file per analyzer, `config/analyzers/<id>.json`, shipped in the release beside `config/defaults.yml` and described by `AnalyzerEntry` in `packages/core/src/silvasonic/core/schemas/` with a contract in `contracts/analyzer/`. It is data: Python and Rust read the same file ([ADR-0059](0059-station-services-to-rust.md) §2.1). It holds:
+
+`id` (module, unit `silvasonic-<id>.service`, workspace, settings section and log name follow from it, [ADR-0010](0010-naming-conventions.md)) · `names` by language · `enabled_by_default` · `unit`: `memory_high`/`memory_max` per memory class, CPU and IO weight, quota, `oom_score_adjust`, nice · `settings`: the section's schema with defaults, limits and units · `leads`: groups and rank, empty for the general model · `reads`: stream and sample rate · `needs_location` · `activity_key` · `models`: each build with name, version, label set, label table, licence, peak and limit of memory, and its files (name, SHA-256, size, URL, archive member).
+
+| Place that names an analyzer today | Becomes |
+| --- | --- |
+| `ANALYZER_MODULES` (`core/schemas/analysis.py`), used by the Janitor, both `clips.py`, `api/modules.py`, `routes/station.py`, `routes/recordings.py`, the fleet agent | the ids of the entries |
+| `HealthComponent.BIRDNET`/`.BATS` (`core/schemas/status.py`), its copies in `contracts/service-status/schema.json` and `crates/silvasonic-recorder/src/contracts.rs` | no value per analyzer: a new one reports as `service`, which the skeleton already falls back to (`_health_component` in `packages/analysis`); the two values stay |
+| `SETTINGS_SECTIONS`, `BirdnetSettings`, `BatsSettings`, `BirdnetModelKey` (`core/schemas/settings.py`, `bats.py`); `SERVED_SECTIONS` (`routes/settings.py`); `config/defaults.yml` | the entry's `settings` |
+| `birdnet_models.py` (`BY_QUALITY`), `birdnet/models.py` (`PINNED`), `bats/model.py` (`MODEL_*`), `scripts/model_assets.py` | the entry's `models` |
+| `DEFAULT_WORKER_MODULES` (`controller/seeder.py`), `WORKER_MODULES` (`worker_markers.py`), `SYSTEM_WORKERS` (`worker_registry.py`), the limits in `controller/birdnet_model.py` | read from the entries |
+| `CATEGORIES` (`api/modules.py`), the unit map in `api/logs_journald.py`, `LOCATION_ANALYZERS` (`api/station_status.py`), `ACTIVITY_KEYS` (`routes/recordings.py`) | read from the entries |
+| `BAT_ANALYZER` (`core/archive.py`) with the upload gate (`processor/upload_worker.py`, `modules/work_poller.py`); `BIRDNET_DIR`, `BATS_DIR` and `for_analyzers([...])` in the Processor | the analyzer with an `activity_key`; the workspace from the id |
+| The enums `Analyzer`, `ModuleId` and `SettingsSectionName` in `docs/api/openapi.yaml` | generated from the entries; `Module` gains `names` |
+| Web: `ANALYZERS` in `lib/labels.ts` (which still says "BatDetect"), `WRITABLE_SECTIONS` and `SECTION_FIELDS` (`lib/settings/section-form.ts`), `SERVICES` (`station/LogsCard.svelte`), the `settings_field_*` messages, the thresholds per analyzer in `discover/filters.ts` | names and form fields from the Station API at runtime |
+| `silvasonic-birdnet.service`, `silvasonic-bats.service`, `silvasonic-memory-class.service`, `silvasonic.target`, `silvasonic-database-migrate.service`, the paths in the Processor's and the fleet agent's units, `tmpfiles/silvasonic.conf` | rendered at release build from one unit template and the entries; a unit keeps its name |
+| `_MEMORY_CLASS_WORKERS` (`deploy/native/install.py`), `_IDLE_WORKERS` and the limit tables (`accept_station.py`), the sum in `tests/unit/test_native_units.py` | read from the entries |
+| `MANAGED_SERVICES` (`scripts/build.py`), `build_venv.py`, `build_release.py`, `workspace_dirs.txt`, `compose.yml`, `pyproject.toml` | the build lists from the entries; `compose.yml` and the workspace members stay by hand until the container lane ends |
+
+**What stays code of its own:** the worker: loading its model, its signal path and inference, its `details` and what it adds to `analysis_state` (`BatsAnalysisState`), its self-test, and its measuring scripts. A new worker starts from the skeleton the bat worker uses (`AnalysisWorker` in `packages/analysis`); BirdNET keeps its own loop (`BirdNETService`). A label table stays a file of the model; the entry names it. Migrations that name a section are history and stay.
+
+### 2.6 What may run together
+
+*   **Memory is admitted by arithmetic.** A 4 GB station has a cap of 2720 MiB and ships exactly that (`_FOUR_GB_BUDGET_CAP_MIB` in `tests/unit/test_native_units.py`, [ADR-0042 §2.10](0042-native-units-rust-first.md)): BirdNET 768 MiB with BNL, bats 512 MiB. **A third model does not fit beside both; it can take the place of one.** Above 4 GB the limits are 1152 and 640 MiB (`silvasonic-memory-class.service`); no cap is written down for that class, and the package that builds this sets one by ADR-0020's rule (board memory less the reserve).
+*   **How a station decides.** The Controller adds the `memory_max` of everything the station runs and of the analyzers switched on, in the order they were switched on (`switched_on`), against the cap of its memory class. The first that does not fit gets no marker file, so its unit never starts. The station switches nothing off by itself.
+*   **What it tells its person.** The module answers `available: false` and `state: unavailable` with a `message` (all three exist in `Module`): what the model needs, what is free, and which model to switch off to make room. The settings page says it before the switch is flipped.
+*   **Order of shedding.** The Recorder stays at `OOMScoreAdjust=-999` and the infrastructure at 300. The general model stays at 500; a special model gets 600, so it goes first. Today both workers have 500, and at equal values the kernel takes the process that holds more memory, which is BirdNET. The rule of §2.1 makes the other order the cheap one: hours a special model missed fall back to BirdNET and return to it when it catches up.
+*   **Time.** The Recorder has the processor first (`CPUWeight=1000` against 50, `Nice=-10`), and each worker has one core at most (`CPUQuota=100%`). A worker that gets too little falls behind, which loses nothing and shows as waiting recordings (`Module.activity.pending_count`) and as hours not yet analysed (§2.3). A model is entered for a station size with a measured figure, seconds of one Pi 5 core per hour of its stream beside a running Recorder; the analyzers switched on must together stay under two of the four cores. **Not known:** that figure for any build; `Module.activity.average_duration_ms` times 360 recordings an hour gives it on a station.
+*   **The Recorder is not touched.** No unit, limit or file of it changes, and it has no database access. The one new write is one more row in the transaction `finish` already opens.
+
+### 2.7 What a person sees
+
+A number is always one count of calls. The marks beside it are additions a person may ignore; none has to be understood to read the number, and there is no second mode.
+
+```
+Bats tonight                                    12 calls · 3 species
+21:14  Parti-coloured bat    91 %  ▶   heard twice, both agree
+21:16  Daubenton's bat       84 %  ▶   heard twice, the other says Pond bat
+22:40  Common noctule        77 %  ▶
+       ┌ Heard by ─────────────────────────────────────────────────┐
+       │ Bat model (BSG-BAT 0.21)   Daubenton's bat   84 %  counts │
+       │ BirdNET (V3.0)             Pond bat          31 %         │
+       │ [ Show what BirdNET heard ]      [ Confirm ]  [ Reject ]  │
+       └───────────────────────────────────────────────────────────┘
+```
+
+*   **Both report it:** one row, one count, the words "heard twice, both agree".
+*   **They disagree:** one row, the leading model's species, and what the other says. Opened, both are listed with the review buttons.
+*   **The choice of another model** is one switch in that panel and in the filter of a list. The page then says whose detections it shows until the choice is taken back.
+
+```
+Birds per week                    │ a newer bird model listens since 24 May
+▂▃▅▆▇▇▆▅▆▇█▇▆▅▅▆▇▇▇█▇▆│▆▇▇█▇▆▅▆▇▇█▇▆▅▄▃▃▂▂▁    ░░ = not listened to yet
+Jan      Mar      May      Jul      Sep      Nov
+```
+
+*   **A station that changed its model in May:** the series runs through, with one line at the change and the sentence "Counts before and after this day were made by different models." Hours a model has not analysed are hatched, never drawn as zero.
+
+### 2.8 The way there
+
+Six packages, in this order; the fourth and fifth can swap.
+
+| Package | Builds | Files | Migration | Done when |
+| --- | --- | --- | --- | --- |
+| **mm2** A range across a change of model | `refuse_mixed_models` goes; `models` in the five answers; `Detection.model_id` | `routes/stats.py`, `routes/detections.py`, `core/schemas/api.py`, `docs/api/openapi.yaml`, `fleet_agent/collect.py` (the `422` fallback and `_merge_timelines` go) | none | A database with rollups of two models of one analyzer answers `200` on all five statistics over the whole range, the sum equals the two per-model sums, `models` names both; the query of §2.3 returns 0 on the fixture and is named for the first station |
+| **mm3** Who analysed which hour | `analysis_coverage`, written by `finish`; `model_id` in a `done` entry | `core/database/pull.py`, `core/schemas/analysis.py`, `packages/analysis/.../worker.py`, `birdnet/service.py`, `routes/recordings.py`, `test_gate_table_writers.py` | `0010`: the table and its backfill (`estimated = 1`) | A rolled-back `finish` leaves no row; `failed` and `skipped` write none; the backfill equals a recount from `recordings` on the migrated fixture; its duration on a Pi 5 is recorded |
+| **mm4** The leading rule | `lead_rank`, `led_species`, the two views, `leading.py`; every reader of §2.2; `counted`, `others`, `analysed` | `core/database/`, `routes/stats.py`, `species.py`, `detections.py`, `recordings.py`, `api/export.py`, `docs/api/openapi.yaml`, case files | `0011`: column, table, views, the bat model's rows | Each case of §2.1 is a case file and green; without a ranked model `counted_rollups` equals `detection_rollups` row for row; the gate test on readers is green; the timings of §2.2 are taken on a Pi 5 |
+| **mm5** Names across versions | `species_synonyms`, the candidate generator, `also_known_as` | `core/database/`, one reviewed file in `packages/core`, `scripts/`, `routes/species.py` | `0012`: the table, its first rows, the views | A database with `corvus-monedula` and `coloeus-monedula` shows one species with one series; `detections` is byte for byte the same before and after; deleting the row splits them again |
+| **mm6** One entry per analyzer | `config/analyzers/*.json`, `AnalyzerEntry`, the readers of §2.5, admission by memory, `OOMScoreAdjust=600` for special models | the places of §2.5 | none | A third entry in a test makes the Controller seed its module, the API serve its section and its logs and the budget test count it, with no other file changed; a 4 GB station refuses it with the message of §2.6 |
+| **mm7** What a person sees | the marks, the choice, the line at a change, the hatching | `web/src`, its messages | none | Browser tests show the four views of §2.7 |
+
+## 3. Options Considered
+
+*   **One leading analyzer per group, by the switch:** Rejected in these two words (§2.1): it hides every species the special model cannot name and reads a backlog as silence.
+*   **Leading stored on the detection or the rollup row:** Rejected (§2.2).
+*   **Leading per recording:** Rejected. The statistics are hourly and outlive the detections; a second, finer rule for lists would give two answers to one question.
+*   **Keep the `422` and let every client choose a model:** Rejected. Each client then builds its own rule, as the fleet agent did.
+*   **Merge two detections of one call into one row:** Rejected by the owner's decision (ADR-0046 §6), and it would need a judgement no model made.
+*   **Rewrite renamed species by a migration:** Rejected. It rewrites keys of `detection_rollups` and cannot be undone when a pair proves wrong.
+*   **An entry per analyzer in Python only:** Rejected. The Controller moves to Rust ([ADR-0059](0059-station-services-to-rust.md) §2.4) and reads the same list.
+
+## 4. Consequences
+
+*   **Positive:** a long-term view is answered across every change of model and shows the change. A second analyzer changes no count it does not lead. A model switched on later, a held worker and a renamed species each have one defined result. A new analyzer is one file and its worker.
+*   **Negative:** every statistic costs about one and a half to two and a half times what it costs today (§2.2, x86_64). Leading is exact to the hour, not to the recording. A group total can count one call under two names where the general model names a species the special one cannot. Until the entry is built, the rule knows one special analyzer by a migration.
+*   **On acceptance:** the glossary gains "leading model"; `services/database/README.md` gains the tables and views; [ADR-0046](0046-permissive-analysis-models.md) §5's "a synonym table is a later decision" is answered by §2.4.
+
+## 5. Open Questions for the Owner
+
+| Question | Recommended | Alternative |
+| --- | --- | --- |
+| 1. Does a species only BirdNET can name count inside a group a special model leads? | Yes, as §2.1 decides: otherwise switching on the bat worker removes 34 bats from every list, *Myotis dasycneme* among them | No: the group belongs to the special model, and BirdNET's other species of it are shown only when BirdNET is chosen |
+| 2. Does a person's confirmation or rejection change the hourly statistics? | Not with this ADR: they stay what the models reported, and the species list already leaves rejected detections out. A package of its own if wanted, because it changes what every chart of today means | Yes, with mm4: rollups by review state, rebuilt from the detections that still exist |
+| 3. Which worker goes first when memory runs out? | The special model (`OOMScoreAdjust=600`): its hours fall back to BirdNET | Leave both at 500: the kernel takes the larger, which is BirdNET |
