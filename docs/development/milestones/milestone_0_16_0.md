@@ -90,10 +90,10 @@ The removal of V2.4 and the measurement of the builds are tasks of [v0.15.0](mil
 
 ### Tasks
 
-- [ ] On a station that runs V3.0, its animal groups, sound classes and human voices arrive in the places Phase 1 built
-- [ ] A test walks through all classes of every V3.0 build a station may run: each has a category, a record type that agrees with it, a name to show and a place in the interface; a class or a taxon group a later build adds fails the test instead of ending up under `other`
-- [ ] Bats are bats: the species of the order Chiroptera get the category `bat`, from a list by order, not `mammal`; rows a station already has are corrected by a migration
-- [ ] A stored class's record type agrees with its category: today V3.0 stores *Homo sapiens* as a species under the category `human`, and an animal of a taxon group without a category as a species under `other`, while both categories count as sound classes. Classes of `human` are stored as sound classes, and such an animal gets a category that counts as a species group
+- [x] On a station that runs V3.0, its animal groups, sound classes and human voices arrive in the places Phase 1 built (`services/api/tests/integration/test_birdnet_v3_categories.py`, `web/src/lib/species/all-categories.test.ts`, `web/src/lib/discover/filters.ts`)
+- [x] A test walks through all classes of every V3.0 build a station may run: each has a category, a record type that agrees with it, a name to show and a place in the interface; a class or a taxon group a later build adds fails the test instead of ending up under `other` (`services/birdnet/tests/unit/test_v3_label_tables.py`, `services/birdnet/tests/fixtures/label_tables/`, `services/birdnet/src/silvasonic/birdnet/labels.py`)
+- [x] Bats are bats: the species of the order Chiroptera get the category `bat`, from a list by order, not `mammal`; rows a station already has are corrected by a migration (`CHIROPTERA_GENERA` in `packages/core/src/silvasonic/core/schemas/species.py`, `packages/core/src/silvasonic/core/database/migrations/0009_species_bat_and_human.sql`, `packages/core/tests/integration/test_schema_upgrade.py`)
+- [x] A stored class's record type agrees with its category: today V3.0 stores *Homo sapiens* as a species under the category `human`, and an animal of a taxon group without a category as a species under `other`, while both categories count as sound classes. Classes of `human` are stored as sound classes, and such an animal gets a category that counts as a species group (`services/birdnet/src/silvasonic/birdnet/labels.py`, `services/birdnet/src/silvasonic/birdnet/species.py`, `packages/core/src/silvasonic/core/database/migrations/0009_species_bat_and_human.sql`)
 
 ---
 
