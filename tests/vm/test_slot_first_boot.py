@@ -49,6 +49,17 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PERSISTENCE_TSV = _REPO_ROOT / "deploy" / "image" / "persistence.tsv"
 _RECORDER_UNIT_PATH = "/etc/systemd/system/silvasonic-recorder@.service"
 
+#: Hardware expectations matched to the VM rig's real means (no fan, no Pi PD supply, 2 GiB RAM,
+#: Ethernet, and the rig's virtual ``ultramic_384_evo`` USB microphone; hw1 R10).
+_VM_DEFAULT_HARDWARE_EXPECTED: dict[str, Any] = {
+    "ram_gib_min": 1,
+    "fan": False,
+    "medium": "any",
+    "network": ["ethernet"],
+    "power": "poe",
+    "microphone_profile": "ultramic_384_evo",
+}
+
 
 def mask_recorder_unit_on_disk(disk_path: Path, partition: str) -> bytes:
     """Save ``silvasonic-recorder@.service`` from ``partition`` and mask it to ``/dev/null``."""
@@ -102,6 +113,13 @@ def _render_first_boot_vm_dropin(
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+def _render_hardware_inventory_vm_dropin(*, arch: str) -> bytes | None:
+    """Render ``90-vm.conf`` for ``silvasonic-hardware-inventory.service`` on non-arm64 VMs."""
+    if arch == "arm64":
+        return None
+    return b"[Service]\nEnvironment=SILVASONIC_HARDWARE_DT_ROOT=/run/silvasonic-dt\n"
+
+
 def _build_provisioned_vm_disk(
     slot_rehearsal: PreparedSlotRehearsal,
     work_dir: Path,
@@ -109,6 +127,7 @@ def _build_provisioned_vm_disk(
     disk_name: str,
     with_mark: bool = True,
     microphones_expected: int = 1,
+    hardware_expected: dict[str, Any] | None = None,
     recording_timeout_s: int | None = None,
     confirm_timeout_s: int | None = None,
     mask_recorder_on_slot_a: bool = False,
@@ -148,22 +167,33 @@ def _build_provisioned_vm_disk(
         failure_action=first_boot_failure_action,
     )
     dropin_path = "/etc/systemd/system/silvasonic-slot-first-boot.service.d/90-vm.conf"
+    inv_dropin_bytes = _render_hardware_inventory_vm_dropin(arch=slot_rehearsal.arch)
+    inv_dropin_path = "/etc/systemd/system/silvasonic-hardware-inventory.service.d/90-vm.conf"
     for root_part in ("root-a", "root-b"):
+        extra_files: dict[str, bytes] = {dropin_path: dropin_bytes}
+        if inv_dropin_bytes is not None:
+            extra_files[inv_dropin_path] = inv_dropin_bytes
         inject_root_files(
             disk,
             root_part,
-            files={dropin_path: dropin_bytes},
+            files=extra_files,
         )
     if mask_recorder_on_slot_a:
         mask_recorder_unit_on_disk(disk, "root-a")
 
     if with_mark:
+        eff_hw_expected = (
+            dict(hardware_expected)
+            if hardware_expected is not None
+            else dict(_VM_DEFAULT_HARDWARE_EXPECTED)
+        )
         mark_payload = (
             json.dumps(
                 {
                     "schema_version": 1,
                     "microphones_expected": microphones_expected,
                     "state": "pending",
+                    "hardware_expected": eff_hw_expected,
                 },
                 indent=2,
             )
@@ -336,3 +366,108 @@ def test_case_n9_masked_recorder_fails_without_reboot_loop_and_seeded_fault(
     rec_f1 = vm_fault.wait_for_exit(timeout=180.0)
     assert rec_f1.exit_kind == "guest_reset", rec_f1
     vm_fault.close()
+
+
+@pytest.mark.timeout(600)
+def test_case_hw1_first_boot_hardware_bench_passes_and_seeded_fail_blocks_trial(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case HW1 (ADR-0057 §2.6, hw1 R10): bench passes on VM means; seeded fail blocks trial."""
+    # 1. Positive path: bench runs with VM-matched hardware_expected, passes, arms slot B, commits.
+    disk_ok = _build_provisioned_vm_disk(
+        slot_rehearsal,
+        tmp_path / "hw1-pass",
+        disk_name="hw1-pass",
+        with_mark=True,
+        microphones_expected=1,
+        hardware_expected=_VM_DEFAULT_HARDWARE_EXPECTED,
+    )
+    vm_ok = open_rehearsal_vm(disk_ok, case_name="case-hw1-pass")
+    plan_a = vm_ok.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+
+    # Slot A passes Check 1 + Check 2 + hardware bench and reboots into slot B trial.
+    rec_a = vm_ok.wait_for_exit(timeout=300.0)
+    assert rec_a.exit_kind == "guest_reset", rec_a
+
+    plan_b = vm_ok.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_b.partition_index, plan_b.tryboot) == (4, True)
+
+    status_b = vm_ok.wait_for_trial_confirmation(timeout=180.0)
+    assert status_b["confirmed_slot"] == "b"
+    assert status_b["slots"]["b"]["confirmed_once"] is True
+
+    # Inventory status file exists on the booted station with schema_version 1.
+    inv_doc = json.loads(
+        vm_ok.exec(["cat", "/run/silvasonic-hardware/status.json"], check=True).stdout
+    )
+    assert inv_doc["schema_version"] == 1
+    assert inv_doc["bootloader"]["build_date"] is not None
+
+    # Durable bench check persisted on /data/update/hardware-check.json without any fail.
+    bench_doc = json.loads(
+        vm_ok.exec(["cat", "/data/update/hardware-check.json"], check=True).stdout
+    )
+    assert bench_doc["schema_version"] == 1
+    assert bench_doc["overall"] in ("ok", "warn")
+    checks_by_name = {c["name"]: c for c in bench_doc["checks"]}
+    assert checks_by_name["bootloader"]["status"] == "ok"
+    assert checks_by_name["fan"]["status"] == "skipped"
+    assert checks_by_name["microphone"]["status"] == "ok"
+    assert checks_by_name["duplicate_medium"]["status"] == "ok"
+    assert checks_by_name["recording"]["status"] == "ok"
+    vm_ok.shutdown(timeout=60.0)
+    assert read_ext4_file_optional(disk_ok, "data", "/update/provisioned.json") is None
+    assert read_ext4_file_optional(disk_ok, "data", "/update/hardware-check.json") is not None
+
+    # 2. Seeded fail: expect a PWM fan on the VM (which has none) -> blocks slot B, no reboot.
+    seeded_fail_expected = dict(_VM_DEFAULT_HARDWARE_EXPECTED, fan=True)
+    disk_fail = _build_provisioned_vm_disk(
+        slot_rehearsal,
+        tmp_path / "hw1-seeded-fail",
+        disk_name="hw1-seeded-fail",
+        with_mark=True,
+        microphones_expected=1,
+        hardware_expected=seeded_fail_expected,
+    )
+    vm_fail = open_rehearsal_vm(disk_fail, case_name="case-hw1-seeded-fail")
+    plan_fa = vm_fail.start(boot_timeout=180.0, wait_systemd=False)
+    assert (plan_fa.partition_index, plan_fa.tryboot) == (3, False)
+
+    deadline = time.monotonic() + 300.0
+    unit_state = ""
+    while time.monotonic() < deadline:
+        proc = vm_fail.exec(
+            ["systemctl", "show", "silvasonic-slot-first-boot.service", "--property=ActiveState"],
+            check=False,
+        )
+        unit_state = proc.stdout.strip()
+        if unit_state == "ActiveState=failed":
+            break
+        time.sleep(2.0)
+    assert unit_state == "ActiveState=failed", unit_state
+
+    mark_fail = json.loads(
+        vm_fail.exec(["cat", "/data/update/provisioned.json"], check=True).stdout
+    )
+    assert mark_fail["state"] == "failed"
+    assert mark_fail["failed_check"] == "hardware_fan"
+
+    bench_fail = json.loads(
+        vm_fail.exec(["cat", "/data/update/hardware-check.json"], check=True).stdout
+    )
+    assert bench_fail["overall"] == "fail"
+    fail_by_name = {c["name"]: c for c in bench_fail["checks"]}
+    assert fail_by_name["fan"]["status"] == "fail"
+
+    st_fail = vm_fail.slot_status()
+    assert st_fail["booted_slot"] == "a"
+    assert st_fail["autoboot_default_slot"] == "a"
+    assert st_fail["slots"]["b"]["confirmed_once"] is False
+    assert st_fail["hardware_check"]["overall"] == "fail"
+
+    plain_fail = vm_fail.slot_cmd("status", json_output=False, check=True).stdout
+    assert "fan:" in plain_fail and "fan header" in plain_fail
+    vm_fail.shutdown(timeout=60.0)

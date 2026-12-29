@@ -895,12 +895,17 @@ def _newc_entry(name: str, mode: int, data: bytes, *, ino: int) -> bytes:
     return head_plus_name + pad_name + data + pad_data
 
 
+#: Default VM stand-in Pi 5 bootloader build timestamp (2025-05-08T00:00:00Z, >= 2025-03-10).
+DEFAULT_VM_BOOTLOADER_BUILD_TIMESTAMP: int = 1_746_662_400
+
+
 def build_dt_initramfs_overlay(
     *,
     partition: int,
     tryboot: bool,
     include_dt_files: bool = True,
     watch_watchdog: bool = True,
+    bootloader_build_timestamp: int | None = DEFAULT_VM_BOOTLOADER_BUILD_TIMESTAMP,
 ) -> bytes:
     """Build a 4-byte-aligned uncompressed ``newc`` CPIO archive for R3 DT files and M1 watcher.
 
@@ -919,6 +924,11 @@ def build_dt_initramfs_overlay(
     """
     part_bytes = encode_dt_u32(partition)
     try_bytes = encode_dt_u32(1 if tryboot else 0)
+    ts_bytes = (
+        encode_dt_u32(bootloader_build_timestamp)
+        if bootloader_build_timestamp is not None
+        else None
+    )
     target_dir = str(VM_BOOTLOADER_DT_DIR)
 
     hook_lines = ["#!/bin/sh"]
@@ -931,6 +941,13 @@ def build_dt_initramfs_overlay(
                 (f"chmod 0444 {target_dir}/partition {target_dir}/tryboot 2>/dev/null || true"),
             ]
         )
+        if ts_bytes is not None:
+            hook_lines.extend(
+                [
+                    f"cat /.silvasonic-dt/build-timestamp > {target_dir}/build-timestamp",
+                    f"chmod 0444 {target_dir}/build-timestamp 2>/dev/null || true",
+                ]
+            )
     if watch_watchdog:
         hook_lines.extend(
             [
@@ -1033,6 +1050,9 @@ def build_dt_initramfs_overlay(
         ino += 1
         parts.append(_newc_entry(".silvasonic-dt/tryboot", 0o100444, try_bytes, ino=ino))
         ino += 1
+        if ts_bytes is not None:
+            parts.append(_newc_entry(".silvasonic-dt/build-timestamp", 0o100444, ts_bytes, ino=ino))
+            ino += 1
     if watch_watchdog:
         parts.append(
             _newc_entry(".silvasonic-dt/watchdog-watch.sh", 0o100644, watchdog_watch_sh, ino=ino)
