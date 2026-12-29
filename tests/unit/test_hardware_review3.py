@@ -551,3 +551,43 @@ class TestReview3M1VcgencmdFallback:
         assert 1 <= len(call_times) <= 4, call_times
         for prev_t, next_t in itertools.pairwise(call_times):
             assert next_t - prev_t >= 1.0, call_times
+
+
+class TestReview3E1ExplicitExpectedFromErrors:
+    """E1: explicit --expected-from with missing/unreadable file errors before running checks."""
+
+    def test_e1_missing_expected_from_errors_without_running_bench(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from silvasonic_hardware import cli as hw_cli
+
+        missing = tmp_path / "does-not-exist.json"
+        with mock.patch.object(hw_cli, "run_bench") as spy_bench:
+            rc = hw_cli.main(
+                [
+                    "--data-dir",
+                    str(tmp_path),
+                    "bench",
+                    "--no-systemd-run",
+                    "--expected-from",
+                    str(missing),
+                ]
+            )
+        assert rc == hw_cli.EXIT_FAIL
+        assert spy_bench.call_count == 0
+        captured = capsys.readouterr()
+        assert "cannot read hardware expectations" in captured.err.lower()
+
+        # Meanwhile, an existing mark without hardware_expected still resolves to R4 defaults.
+        mark = tmp_path / "provisioned.json"
+        mark.write_text(
+            json.dumps({"schema_version": 1, "microphones_expected": 2, "state": "pending"}),
+            encoding="utf-8",
+        )
+        exp, src = hw_cli._resolve_expected(
+            mark, data_dir=tmp_path, out_path=tmp_path / "hardware-check.json"
+        )
+        assert src == "provisioned.json"
+        assert exp.ram_gib_min == 4
+        assert exp.fan is True
+        assert exp.microphones_expected == 2
