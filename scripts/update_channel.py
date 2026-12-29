@@ -170,6 +170,7 @@ class ChannelShowEntry:
     paused: bool
     expires_at: dt.datetime
     signer_not_after: dt.datetime
+    bundle_signer_not_after: dt.datetime | None = None
 
 
 def _require_openssl() -> str:
@@ -763,6 +764,39 @@ def verify_slot_bundle(
 
     boot_size, boot_sha = _check_img_spec("boot")
     root_size, root_sha = _check_img_spec("root")
+
+    raw_models = doc.get("models", [])
+    if not isinstance(raw_models, list):
+        raise UpdateChannelError("bundle manifest.models must be a list")
+    seen_model_ids: set[str] = set()
+    seen_model_paths: set[str] = set()
+    for idx, entry in enumerate(raw_models):
+        if not isinstance(entry, dict):
+            raise UpdateChannelError(f"bundle manifest.models[{idx}] must be an object")
+        mid = entry.get("id")
+        mpath = entry.get("path")
+        msha = entry.get("sha256")
+        msize = entry.get("size_bytes")
+        if not isinstance(mid, str) or not (1 <= len(mid) <= 128):
+            raise UpdateChannelError(f"bundle manifest.models[{idx}].id invalid")
+        if (
+            not isinstance(mpath, str)
+            or not (1 <= len(mpath) <= 512)
+            or _REL_PATH_RE.fullmatch(mpath) is None
+        ):
+            raise UpdateChannelError(f"bundle manifest.models[{idx}].path invalid")
+        if not isinstance(msha, str) or _SHA256_RE.fullmatch(msha) is None:
+            raise UpdateChannelError(f"bundle manifest.models[{idx}].sha256 invalid")
+        if msize is not None and (
+            isinstance(msize, bool) or not isinstance(msize, int) or msize < 1
+        ):
+            raise UpdateChannelError(f"bundle manifest.models[{idx}].size_bytes invalid")
+        if mid in seen_model_ids:
+            raise UpdateChannelError(f"duplicate model id in bundle manifest.models: {mid!r}")
+        if mpath in seen_model_paths:
+            raise UpdateChannelError(f"duplicate model path in bundle manifest.models: {mpath!r}")
+        seen_model_ids.add(mid)
+        seen_model_paths.add(mpath)
 
     # Stream-decompress and hash both partition images completely.
     with tarfile.open(bundle_path, "r:") as tf:
@@ -1662,21 +1696,22 @@ def verify_tree(
                 allow_expired=False,
             )
             bundle_file = _resolve_bundle_path(platform_dir, parsed.bundle.path)
+            disk_size, disk_sha = _hash_regular_file(bundle_file)
+            if disk_size != parsed.bundle.size_bytes:
+                raise UpdateChannelError(
+                    f"bundle size mismatch for {plat_name}/{ch_name}: "
+                    f"disk={disk_size}, channel={parsed.bundle.size_bytes}"
+                )
+            if disk_sha != parsed.bundle.sha256:
+                raise UpdateChannelError(
+                    f"bundle SHA-256 mismatch for {plat_name}/{ch_name}: "
+                    f"disk={disk_sha}, channel={parsed.bundle.sha256}"
+                )
             if bundle_file not in verified_bundles:
                 verified_bundles[bundle_file] = verify_slot_bundle(
                     bundle_file, keyring_path=keyring_path, now_utc=now
                 )
             vb = verified_bundles[bundle_file]
-            if vb.size_bytes != parsed.bundle.size_bytes:
-                raise UpdateChannelError(
-                    f"bundle size mismatch for {plat_name}/{ch_name}: "
-                    f"disk={vb.size_bytes}, channel={parsed.bundle.size_bytes}"
-                )
-            if vb.sha256 != parsed.bundle.sha256:
-                raise UpdateChannelError(
-                    f"bundle SHA-256 mismatch for {plat_name}/{ch_name}: "
-                    f"disk={vb.sha256}, channel={parsed.bundle.sha256}"
-                )
             if vb.platform != parsed.platform:
                 raise UpdateChannelError(
                     f"bundle platform {vb.platform!r} != channel platform {parsed.platform!r}"
@@ -1694,8 +1729,17 @@ def verify_tree(
     return verified_channels
 
 
-def show_tree(*, tree: Path, platform: str | None = None) -> list[ChannelShowEntry]:
-    """Read channels in ``tree`` and return summary entries including signing certificate end."""
+def show_tree(
+    *,
+    tree: Path,
+    platform: str | None = None,
+    keyring_path: Path | None = None,
+) -> list[ChannelShowEntry]:
+    """Read channels in ``tree`` and return summary entries including signing certificate ends.
+
+    When ``keyring_path`` is provided, every channel signature is verified against
+    the keyring before its metadata is displayed.
+    """
     if not tree.is_dir():
         raise UpdateChannelError(f"tree directory does not exist: {tree}")
 
@@ -1704,18 +1748,36 @@ def show_tree(*, tree: Path, platform: str | None = None) -> list[ChannelShowEnt
     for platform_dir in _iter_platform_dirs(tree, platform):
         plat_name = platform_dir.name
         for ch_path in _iter_channel_files(platform_dir):
-            payload_bytes, sig_bytes = _decode_envelope(ch_path.read_bytes())
-            try:
-                doc = json.loads(payload_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise UpdateChannelError(f"invalid payload JSON in {ch_path}: {exc}") from exc
-            parsed = _validate_channel_payload(
-                doc,
-                expected_platform=plat_name,
-                expected_channel=ch_path.stem,
-                now_utc=now,
-            )
+            raw_bytes = ch_path.read_bytes()
+            payload_bytes, sig_bytes = _decode_envelope(raw_bytes)
+            if keyring_path is not None:
+                parsed = verify_channel_envelope(
+                    raw_bytes,
+                    keyring_path=keyring_path,
+                    expected_platform=plat_name,
+                    expected_channel=ch_path.stem,
+                    now_utc=now,
+                    allow_expired=True,
+                )
+            else:
+                try:
+                    doc = json.loads(payload_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise UpdateChannelError(f"invalid payload JSON in {ch_path}: {exc}") from exc
+                parsed = _validate_channel_payload(
+                    doc,
+                    expected_platform=plat_name,
+                    expected_channel=ch_path.stem,
+                    now_utc=now,
+                )
             signer_end = _extract_signer_not_after_from_cms(sig_bytes)
+            bundle_signer_end: dt.datetime | None = None
+            try:
+                bundle_file = _resolve_bundle_path(platform_dir, parsed.bundle.path)
+            except UpdateChannelError:
+                bundle_file = None
+            if bundle_file is not None:
+                bundle_signer_end = _extract_bundle_signer_not_after(bundle_file)
             entries.append(
                 ChannelShowEntry(
                     platform=parsed.platform,
@@ -1727,9 +1789,14 @@ def show_tree(*, tree: Path, platform: str | None = None) -> list[ChannelShowEnt
                     paused=parsed.rollout.paused,
                     expires_at=parsed.expires_at,
                     signer_not_after=signer_end,
+                    bundle_signer_not_after=bundle_signer_end,
                 )
             )
     return entries
+
+
+def _is_orphaned_staging_tmp(path: Path) -> bool:
+    return path.is_file() and path.name.startswith(".") and ".tmp." in path.name
 
 
 def prune_tree(
@@ -1738,7 +1805,7 @@ def prune_tree(
     platform: str | None = None,
     yes: bool = False,
 ) -> list[Path]:
-    """Find (and when ``yes=True``, delete) bundle files not referenced by any channel."""
+    """Find (and when ``yes=True``, delete) unreferenced bundles and orphaned ``.tmp.*`` files."""
     if not tree.is_dir():
         raise UpdateChannelError(f"tree directory does not exist: {tree}")
 
@@ -1746,9 +1813,6 @@ def prune_tree(
     with _tree_lock(tree):
         unreferenced: list[Path] = []
         for platform_dir in _iter_platform_dirs(tree, platform):
-            bundles_dir = platform_dir / "bundles"
-            if not bundles_dir.is_dir():
-                continue
             referenced: set[Path] = set()
             for ch_path in _iter_channel_files(platform_dir):
                 payload_bytes, _ = _decode_envelope(ch_path.read_bytes())
@@ -1766,16 +1830,29 @@ def prune_tree(
                 )
                 referenced.add((platform_dir / parsed.bundle.path).resolve())
 
+            for candidate in sorted(platform_dir.iterdir()):
+                if _is_orphaned_staging_tmp(candidate):
+                    unreferenced.append(candidate)
+
+            bundles_dir = platform_dir / "bundles"
+            if not bundles_dir.is_dir():
+                continue
             for candidate in sorted(bundles_dir.iterdir()):
+                if _is_orphaned_staging_tmp(candidate):
+                    unreferenced.append(candidate)
+                    continue
                 if candidate.name.startswith(".") or not candidate.is_file():
                     continue
                 if candidate.resolve() not in referenced:
                     unreferenced.append(candidate)
 
         if yes:
+            touched_dirs: set[Path] = set()
             for path in unreferenced:
                 path.unlink()
-                _fsync_dir(path.parent)
+                touched_dirs.add(path.parent)
+            for parent in sorted(touched_dirs):
+                _fsync_dir(parent)
         return unreferenced
 
 
@@ -1946,6 +2023,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Display channels, release, sequence, wave, expiry, and signing certificate end.",
     )
     p_show.add_argument("--platform", default=None, help="Limit listing to one platform")
+    p_show.add_argument(
+        "--keyring",
+        type=Path,
+        default=None,
+        help="Optional PEM trust keyring to verify channel signatures before displaying",
+    )
 
     p_prune = sub.add_parser(
         "prune",
@@ -1968,12 +2051,18 @@ def _print_warnings(warnings: Sequence[str]) -> None:
 def _format_show_entry(entry: ChannelShowEntry) -> str:
     groups_str = ",".join(entry.groups) if entry.groups else "-"
     state = "paused" if entry.paused else "active"
+    bundle_end = (
+        _format_rfc3339(entry.bundle_signer_not_after)
+        if entry.bundle_signer_not_after is not None
+        else "missing"
+    )
     return (
         f"{entry.platform}/{entry.channel}  "
         f"release={entry.release}  seq={entry.sequence}  "
         f"wave=groups:[{groups_str}],percent:{entry.percent},{state}  "
         f"expires={_format_rfc3339(entry.expires_at)}  "
-        f"signer_expires={_format_rfc3339(entry.signer_not_after)}"
+        f"signer_expires={_format_rfc3339(entry.signer_not_after)}  "
+        f"bundle_signer_expires={bundle_end}"
     )
 
 
@@ -2076,7 +2165,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             channels = verify_tree(tree=tree, keyring_path=args.keyring, platform=args.platform)
             print(f"verified {len(channels)} channel(s)")
         elif args.command == "show":
-            entries = show_tree(tree=tree, platform=args.platform)
+            entries = show_tree(tree=tree, platform=args.platform, keyring_path=args.keyring)
+            if args.keyring is None:
+                print(
+                    "note: showing unverified channel metadata "
+                    "(pass --keyring to verify signatures)",
+                    file=sys.stderr,
+                )
             for entry in entries:
                 print(_format_show_entry(entry))
         elif args.command == "prune":
