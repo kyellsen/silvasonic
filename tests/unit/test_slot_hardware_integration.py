@@ -532,7 +532,8 @@ class TestUnitsAndConfirmIsolation:
             return subprocess.CompletedProcess(run_cmd, 0, "", "")
 
         h = _make_provisioned_harness(tmp_path / "l8-systemd-run")
-        sw = h.switcher(hardware_bench_runner=_capture_runner)
+        sw = h.make_switcher()
+        sw._cfg.hardware_bench_runner = _capture_runner
         sw._cfg.use_systemd_run_for_bench = True
         outcome = sw._run_hardware_bench()
         assert outcome.ok is True, outcome

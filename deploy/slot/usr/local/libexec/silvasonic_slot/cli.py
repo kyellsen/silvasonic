@@ -150,6 +150,15 @@ def _default_systemd_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
+def _in_first_boot_unit() -> bool:
+    """Return True when running inside ``silvasonic-slot-first-boot.service`` (already limited)."""
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "silvasonic-slot-first-boot.service" in cgroup
+
+
 def _build_default_switcher(args: argparse.Namespace) -> SlotSwitcher:
     backend = Pi5FirmwareBootBackend(
         device_tree_root=Path(
@@ -165,12 +174,19 @@ def _build_default_switcher(args: argparse.Namespace) -> SlotSwitcher:
     use_systemd_run = shutil.which("systemd-run") is not None and (
         os.environ.get("SILVASONIC_SLOT_NO_SYSTEMD_RUN", "") != "1"
     )
+    use_systemd_run_for_bench = (
+        use_systemd_run
+        and os.geteuid() == 0
+        and Path("/run/systemd/system").is_dir()
+        and not _in_first_boot_unit()
+    )
     cfg = SwitcherConfig(
         platform=args.platform,
         data_dir=args.data_dir,
         run_dir=Path(os.environ.get("SILVASONIC_SLOT_RUN_DIR", "/run/silvasonic-slot")),
         keyring_path=args.keyring,
         systemd_io_runner=_default_systemd_runner if use_systemd_run else None,
+        use_systemd_run_for_bench=use_systemd_run_for_bench,
         recording_timeout_s=_env_float(
             "SILVASONIC_SLOT_RECORDING_TIMEOUT_S", DEFAULT_RECORDING_TIMEOUT_S
         ),

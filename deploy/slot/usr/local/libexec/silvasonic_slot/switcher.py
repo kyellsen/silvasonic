@@ -197,6 +197,7 @@ class SwitcherConfig:
     hardware_bin_path: Path = Path("/usr/local/sbin/silvasonic-hardware")
     hardware_bench_timeout_s: float = DEFAULT_HARDWARE_BENCH_TIMEOUT_S
     hardware_bench_runner: HardwareBenchRunner | None = None
+    use_systemd_run_for_bench: bool = False
     running_slot_metadata: Callable[[], tuple[str | None, str | None]] | None = None
     running_slot_schema_head: Callable[[], int | None] | None = None
     notice_sink: Callable[[str], None] | None = None
@@ -420,6 +421,49 @@ def build_slot_write_systemd_run_cmd(
         str(expected_size),
         "--sha256",
         expected_sha256,
+    ]
+
+
+def build_hardware_bench_systemd_run_cmd(
+    *,
+    hardware_bin: Path,
+    data_dir: Path,
+    expected_from: Path,
+    output_path: Path,
+) -> list[str]:
+    """Build a transient ``systemd-run`` command running the hardware bench at lowest weights."""
+    unit_name = f"silvasonic-hardware-bench-{os.getpid()}-{secrets.token_hex(3)}.service"
+    return [
+        "systemd-run",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--quiet",
+        "--service-type=oneshot",
+        f"--unit={unit_name}",
+        "--description=Silvasonic hardware bench check",
+        "-p",
+        "MemoryHigh=384M",
+        "-p",
+        "MemoryMax=512M",
+        "-p",
+        "CPUWeight=1",
+        "-p",
+        "CPUQuota=400%",
+        "-p",
+        "IOWeight=1",
+        "-p",
+        "OOMScoreAdjust=500",
+        "--",
+        str(hardware_bin),
+        "--data-dir",
+        os.path.abspath(data_dir),
+        "bench",
+        "--no-systemd-run",
+        "--expected-from",
+        os.path.abspath(expected_from),
+        "--output",
+        os.path.abspath(output_path),
     ]
 
 
@@ -846,16 +890,25 @@ class SlotSwitcher:
             if not out_path.is_symlink():
                 out_path.unlink(missing_ok=True)
 
-        cmd = [
-            str(self._cfg.hardware_bin_path),
-            "--data-dir",
-            str(self._cfg.data_dir),
-            "bench",
-            "--expected-from",
-            str(self._cfg.provisioned_path),
-            "--output",
-            str(out_path),
-        ]
+        if self._cfg.use_systemd_run_for_bench:
+            cmd = build_hardware_bench_systemd_run_cmd(
+                hardware_bin=self._cfg.hardware_bin_path,
+                data_dir=self._cfg.data_dir,
+                expected_from=self._cfg.provisioned_path,
+                output_path=out_path,
+            )
+        else:
+            cmd = [
+                str(self._cfg.hardware_bin_path),
+                "--data-dir",
+                str(self._cfg.data_dir),
+                "bench",
+                "--no-systemd-run",
+                "--expected-from",
+                str(self._cfg.provisioned_path),
+                "--output",
+                str(out_path),
+            ]
         timeout_s = max(0.05, float(self._cfg.hardware_bench_timeout_s))
         runner = (
             self._cfg.hardware_bench_runner

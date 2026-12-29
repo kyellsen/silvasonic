@@ -413,6 +413,8 @@ REQUIRED_HARDWARE_ENABLED_UNITS: dict[str, str] = {
 
 _REQUIRED_HARDWARE_LIB_FILES: tuple[str, ...] = (
     "usr/local/libexec/silvasonic_hardware/__init__.py",
+    "usr/local/libexec/silvasonic_hardware/io_utils.py",
+    "usr/local/libexec/silvasonic_hardware/profiles.py",
     "usr/local/libexec/silvasonic_hardware/cli.py",
     "usr/local/libexec/silvasonic_hardware/inventory.py",
     "usr/local/libexec/silvasonic_hardware/bench.py",
