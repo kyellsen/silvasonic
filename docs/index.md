@@ -105,6 +105,7 @@
 - [ADR-0057: Provisioning New Stations — from a Blank Medium to a Station in the Fleet](adr/0057-provisioning-new-stations.md)
 - [ADR-0058: Central Applications — in Containers, in an Area of Their Own](adr/0058-central-applications.md) *(accepted; extends ADR-0042)*
 - [ADR-0059: Station Services Move to Rust, One at a Time](adr/0059-station-services-to-rust.md) *(accepted; amends ADR-0042)*
+- [ADR-0060: Several Models on One Recording — Every Call Counted Once](adr/0060-several-models-on-one-recording.md) *(proposed)*
 
 ## Development
 
