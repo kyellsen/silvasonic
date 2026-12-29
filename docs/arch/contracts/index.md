@@ -31,6 +31,7 @@ contracts/<name>/schema.json                     (Checked-in Draft 2020-12 JSON 
 | `migration-journal` | `<data_root>/database/migration-journal.json` | Database Migrate ↔ Database Recover | **AS-IS** | [Migration Journal](migration_journal.md) |
 | `slot-bundle` | `manifest.json` inside `<release>-<platform>.slot.tar` | Slot Bundle Builder → `silvasonic-slot` | **AS-IS** | [Slot Bundle](slot_bundle.md) |
 | `network-helper` | Unix socket (`/run/silvasonic-network-helper/network-helper.sock`) & `last_trial.json` | Station API ↔ Network Helper | **AS-IS** | [Network Helper](network_helper.md) |
+| `update-channel` | Signed JSON envelope at `v1/<platform>/<channel>.json` | Update Publisher → Station Pull Client | **AS-IS** | [Update Channel](update_channel.md) |
 
 Versioning, tolerant-reading rules, and the procedure for changing a contract are maintained in [`contracts/README.md`](https://github.com/kyellsen/silvasonic/blob/main/contracts/README.md).
 

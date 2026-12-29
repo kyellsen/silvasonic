@@ -150,6 +150,7 @@ class TestBuildSlotBundle:
         Draft202012Validator(schema, format_checker=FormatChecker()).validate(manifest)
 
         assert manifest["contract_version"] == 1
+        assert manifest["kind"] == "silvasonic-slot-bundle"
         assert manifest["release"] == "0.14.0+12345678"
         assert manifest["platform"] == "rpi5-arm64"
         assert manifest["schema_head"] == 9

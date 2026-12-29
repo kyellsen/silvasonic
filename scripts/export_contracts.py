@@ -28,6 +28,7 @@ from silvasonic.core.schemas.release import ReleaseManifest
 from silvasonic.core.schemas.segment_journal import SegmentJournalEntry
 from silvasonic.core.schemas.slot_bundle import SlotBundleManifest
 from silvasonic.core.schemas.status import HeartbeatPayload
+from silvasonic.core.schemas.update_channel import UpdateChannelPayload
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONTRACTS_DIR = PROJECT_ROOT / "contracts"
@@ -89,7 +90,7 @@ CONTRACTS: tuple[ContractSpec, ...] = (
     ),
     ContractSpec(
         name="slot-bundle",
-        version="1.0.0",
+        version="1.1.0",
         model=SlotBundleManifest,
         prose_doc="docs/arch/contracts/slot_bundle.md",
     ),
@@ -98,6 +99,12 @@ CONTRACTS: tuple[ContractSpec, ...] = (
         version="1.0.0",
         model=NetworkHelperContract,
         prose_doc="docs/arch/contracts/network_helper.md",
+    ),
+    ContractSpec(
+        name="update-channel",
+        version="1.0.0",
+        model=UpdateChannelPayload,
+        prose_doc="docs/arch/contracts/update_channel.md",
     ),
 )
 

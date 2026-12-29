@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (
     AwareDatetime,
@@ -27,6 +27,9 @@ from .release import RELATIVE_PATH_PATTERN, SEMVER_PATTERN
 
 #: Highest ``contract_version`` major version supported by this reader/writer.
 SLOT_BUNDLE_CONTRACT_VERSION = 1
+
+#: Optional ``kind`` value inside a ``slot-bundle`` manifest (added in 1.1.0, ADR-0044 §6 D3).
+SLOT_BUNDLE_KIND: Literal["silvasonic-slot-bundle"] = "silvasonic-slot-bundle"
 
 #: Default target hardware platform for Raspberry Pi 5 stations (ADR-0044 §5.4).
 DEFAULT_SLOT_PLATFORM = "rpi5-arm64"
@@ -102,6 +105,14 @@ class SlotBundleManifest(BaseModel):
         description=(
             "Major version of the slot-bundle contract (absent means 1). "
             "Readers refuse only a higher major version."
+        ),
+    )
+    kind: Literal["silvasonic-slot-bundle"] | None = Field(
+        default=None,
+        description=(
+            "Optional document type discriminator ('silvasonic-slot-bundle'). "
+            "Added in slot-bundle 1.1.0 so bundles and update channels sharing one CA "
+            "cannot be substituted for one another; bundles without it remain valid."
         ),
     )
     release: StrictStr = Field(

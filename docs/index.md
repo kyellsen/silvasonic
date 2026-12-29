@@ -20,7 +20,7 @@
 - [Lifecycle Configuration](arch/lifecycle-configuration.md)
 - [Frontend Feature Specs](arch/frontend_features.md) · [Frontend Design System](arch/frontend_design_system.md) · [Web Interface Shell](arch/web_interface_shell.md)
 - [Station API contract](api/index.md) *(draft)* · [Fleet API contract](api/index.md#fleet-api) *(proposed)*
-- [Cross-Language Data Contracts](arch/contracts/index.md): [Recorder Config](arch/contracts/recorder_config.md) · [Service Status](arch/contracts/service_status.md) · [Segment Journal](arch/contracts/segment_journal.md) · [Release Manifest](arch/contracts/release_manifest.md) · [Fleet Report](arch/contracts/fleet_report.md)
+- [Cross-Language Data Contracts](arch/contracts/index.md): [Recorder Config](arch/contracts/recorder_config.md) · [Service Status](arch/contracts/service_status.md) · [Segment Journal](arch/contracts/segment_journal.md) · [Release Manifest](arch/contracts/release_manifest.md) · [Fleet Report](arch/contracts/fleet_report.md) · [Slot Bundle](arch/contracts/slot_bundle.md) · [Update Channel](arch/contracts/update_channel.md)
 
 ## Services
 
@@ -44,6 +44,7 @@
 - [Deployment Guide](deployment/README.md)
 - [Station A/B Conversion Runbook (Steps 0 to 5)](deployment/ab-conversion-runbook.md) *(partial)*
 - [Provisioning New Stations](deployment/provisioning.md) *(partial)*
+- [Update Server & Offline Root CA Runbook](deployment/update_server.md) *(partial)*
 - [Fleet Server Deployment](deployment/fleet_server.md) *(TO-BE)*
 
 ## ADRs
@@ -91,7 +92,7 @@
 - [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(carried forward by ADR-0042)*
 - [ADR-0042: Native systemd Units and Rust-First Station Architecture](adr/0042-native-units-rust-first.md) *(accepted)*
 - [ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15](adr/0043-python-3-14.md)
-- [ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates](adr/0044-rollout-and-updates.md) *(deferred post-MVP; amended by ADR-0042)*
+- [ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates](adr/0044-rollout-and-updates.md) *(amended by ADR-0042, 2026-12-22 & 2026-12-29)*
 - [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md) *(amended by ADR-0042)*
 - [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
 - [ADR-0047: Fleet Stage 1 — Stations Report Their Status](adr/0047-fleet-stage-1-status-reports.md) *(accepted)*

@@ -1,6 +1,6 @@
 # ADR-0057: Provisioning New Stations — from a Blank Medium to a Station in the Fleet
 
-> **Status:** Accepted • **Date:** 2026-12-24 • questions 1, 3, 4 and 5 of §5 decided as recommended; question 2 stays with the owner
+> **Status:** Accepted • **Date:** 2026-12-24 • questions 1, 3, 4 and 5 of §5 decided as recommended; question 2 decided 2026-12-29 ([ADR-0044 §6](0044-rollout-and-updates.md#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca))
 > **Amends:** [ADR-0044](0044-rollout-and-updates.md) §5.1 (flashing a fresh medium no longer waits), [ADR-0047](0047-fleet-stage-1-status-reports.md) §2.3 (a token for a station that has not reported), [ADR-0056](0056-station-state-layout-for-ab-updates.md) §6.1 (what a fresh station needs beyond P4)
 > **Related:** [ADR-0033](0033-unified-naming-and-global-identifiers.md), [ADR-0048](0048-network-setup-wifi.md), [ADR-0049](0049-reference-hardware-media-and-platforms.md), [ADR-0050](0050-fleet-platform-identity-and-tenancy.md)
 
@@ -258,9 +258,9 @@ Updating is not designed here. What a medium carries from its first day, so that
 
 No unit reads `update.env` today. It is an operator setting and survives every slot switch ([ADR-0056 §2.1](0056-station-state-layout-for-ab-updates.md)).
 
-**The order of the packages that follow,** by ADR-0044 §2.4: (1) the offline root CA and a keyring that holds it, delivered in a bundle signed with today's key; (2) the update server: signed manifests per channel and platform; (3) the pull client: a timer that fetches, verifies and hands the file to `silvasonic-slot install`; (4) the modes, the reboot window and the rule against downgrades; (5) waves by `rollout_percent` and group; (6) the rollout in the Console; RAUC is decided again with (2).
+**The order of the packages that follow,** amended 2026-12-29 ([ADR-0044 §6](0044-rollout-and-updates.md#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca)): (1) signed update channels (`update-channel` `1.0.0`, static HTTPS tree, deterministic wave rule), the publisher CLI, and the offline root CA (`pathlen:1`), with the root CA keyring delivered in a bundle signed with today's key (D9); (2) the pull client on the station: a timer that fetches and verifies the channel envelope, checks `sequence`, `expires_at`, and `rollout`, downloads the bundle, and hands it to `silvasonic-slot install`; (3) the modes (`auto` / `notify` / `manual`), the reboot window, and network anti-downgrade enforcement; (4) rollout visibility in the Console. The project's own switcher and slot bundle stay permanently; RAUC and `.raucb` are not used (D8).
 
-**One limit, stated plainly.** A device delivered before (3) has no client. It takes its first update by `silvasonic-slot install` over SSH, which is a command and not a visit, and that update brings the client. A device nobody can reach over SSH must not be delivered before (3). §5, question 2.
+**One limit, stated plainly.** A device delivered before (2) has no client. It takes its first update by `silvasonic-slot install` over SSH, which is a command and not a visit, and that update brings the client. A device nobody can reach over SSH must not be delivered before (2). §5, question 2.
 
 ### 2.9 Security
 
@@ -315,7 +315,7 @@ The times of §2.1 are replaced by what this test measures.
 * **A ready-made image with a first-boot wizard:** Rejected. Every device then needs a person with a browser at its first boot, a hundred times. The wizard is an endpoint that anybody in reach can use before the owner does. The file system would be grown, and identity generated, on the device.
 * **Raspberry Pi Imager with cloud-init:** Rejected. It writes one image with one partition scheme and cannot fill two slots and a `data` partition. cloud-init is not in the image ([ADR-0044 §5.3](0044-rollout-and-updates.md)), and the stock path is what this ADR retires.
 * **Network boot:** Rejected. It needs a boot server in each device's network, and the bootloader's order has no network entry (ADR-0044 §5, AS-IS). It still needs a writer, running on the device.
-* **Mender, balena, or RAUC with hawkBit as a platform:** Rejected. Each brings its own server, its own device identity and its own enrolment, a second mechanism beside the switcher and the fleet server. RAUC as the installer is decided again with the update server (ADR-0044 §5.4).
+* **Mender, balena, or RAUC with hawkBit as a platform:** Rejected. Each brings its own server, its own device identity and its own enrolment, a second mechanism beside the switcher and the fleet server. RAUC is not used (ADR-0044 §6, D8).
 * **A claim code:** Rejected for this stage. It needs a public endpoint that anybody can call and a person per device. It is the flow for strangers, and its place is after ADR-0050.
 * **A separate medium image with its own build:** Rejected (D1). A second artifact is a second thing to sign, to test and to keep in step with the bundle.
 * **One master card, copied, with identity made at the first boot:** Rejected. It is the clone this ADR forbids. Identity made on the device is not known to the server before the boot.
@@ -340,13 +340,14 @@ The times of §2.1 are replaced by what this test measures.
 
 ## 5. Questions for the Owner
 
-**Decided 2026-12-24:** 1, 3, 4 and 5 as recommended. Question 2 is asked again before the first device goes to somebody else or out of reach of SSH; until then no device does.
+**Decided 2026-12-24:** 1, 3, 4 and 5 as recommended. **Decided 2026-12-29:** question 2 decided as option (a) — see [ADR-0044 §6](0044-rollout-and-updates.md#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca).
 
 1. **Both slots and a trial at the bench.**
     * *Options:* (a) as §2.6: about five minutes and one more reboot per device. (b) One plain boot, and the first trial happens with the first update in the field.
     * *Recommended: (a).* *Cost:* about two minutes more per write and three more at the bench. Under (b) a bootloader that cannot run a trial shows at the first update, on a device that is already away.
 2. **The root CA, and devices beyond reach.**
     * *Options:* (a) the offline root CA of ADR-0044 §2.4 is made, and the pull client is in the image, before a device goes where SSH does not reach it; January's devices stay within reach. (b) Devices go out with today's certificate and without a client.
+    * **Decided 2026-12-29 ([ADR-0044 §6](0044-rollout-and-updates.md#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca)):** option (a) — the offline root CA and pull updates are pulled forward before the next device is set up.
     * *Recommended: (a).* *Cost:* two packages before the first device for a third party. Under (b) such a device needs a visit for its first update, and after 2028-12-23 for every update.
 3. **A microphone at the bench.**
     * *Options:* (a) every device is benched with a microphone, its own or the bench's. (b) A device may be delivered with `microphones_expected = 0`.
