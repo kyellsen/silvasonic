@@ -2,7 +2,7 @@
 
 > **Target:** v0.16.0 — Every class a model reports is shown as what it is: an animal of its group, a sound that is no species, or a human voice
 >
-> **Status:** 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is built except for the fleet's Console. Since 2026-12-28 Phases 1, 4 and 8 are a condition of v1.0.0 (owner). Where Phases 6 and 7 stand to v1.0.0 is open, see [Open: Kyell decides](#open-kyell-decides))
+> **Status:** 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is complete. Since 2026-12-28 Phases 1, 4 and 8 are a condition of v1.0.0 (owner). Where Phases 6 and 7 stand to v1.0.0 is open, see [Open: Kyell decides](#open-kyell-decides))
 >
 > **References:** [ADR-0045](../../adr/0045-rust-signal-kernels.md), [ADR-0046](../../adr/0046-permissive-analysis-models.md), [ADR-0053](../../adr/0053-environmental-data-model-and-sources.md) (*Proposed*), [Milestone v0.15.0](milestone_0_15_0.md), [Prior-art survey](../research/prior_art_2026_11.md), [ROADMAP.md](https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md)
 >
@@ -15,7 +15,7 @@
 **AS-IS (2026-12-10; the points on the interface, V3.0 and several models on 2026-12-28):**
 
 *   **The data model and the Station API carry every group.** A Species has one of eleven categories and is a species or a sound class (`silvasonic.core.schemas.species`); `category` filters detections, species and statistics.
-*   **The interface offers every group the station has heard,** each with its own sign, and keeps sound classes and human voices apart from the animals (since v0.9.3). The fleet's Console does not show the groups.
+*   **The interface offers every group the station has heard,** each with its own sign, and keeps sound classes and human voices apart from the animals (since v0.9.3); the fleet's Console shows the same groups per station from its reported daily timeline.
 *   **BirdNET+ V3.0 reports more than birds:** insects, amphibians and mammals, sound classes such as engines, sirens and gunshots, and human voices. A search on 2026-12-10 found a published accuracy for its birds only.
 *   **A second model hears insects above BirdNET's range.** BirdNET hears up to 16 kHz. [EuroInsectNet](https://huggingface.co/HearTheSpecies/InsectNet) covers 80 European grasshoppers, crickets and cicadas from audio at 96 kHz, so up to 48 kHz; its card reports a macro F1 of 0.67 on the authors' test set (read on 2026-12-10). Its licence is CC BY-NC-SA 4.0 and it comes as PyTorch weights only. Nothing of it has run here.
 *   **What V3.0 can name** (its 12K label list): 9,788 birds, 802 insects, 649 amphibians, 419 mammals (some thirty of them bats), 35 fish, 15 reptiles, one arachnid, and 16 sound classes. German names are missing for 667 of the insects and 403 of the amphibians.
@@ -52,7 +52,7 @@
 - [x] A sign of its own for each group (`b7b4500c`, `web/src/lib/species/category-icon.ts`: a new category without a sign fails type-checking)
 - [x] A class without a common name in the language of the interface shows its scientific name (`web/src/lib/species/name.test.ts`)
 - [x] The figures of a group without a published accuracy carry the mark "unvalidated" in Discover, on the species page and in the statistics, and in every row of the export (`UnvalidatedNotice.svelte`, `services/api/src/silvasonic/api/export.py`)
-- [ ] The fleet's Console shows the same groups
+- [x] The fleet's Console shows the same groups (`GET /stats/detections/timeline?include_categories=true`, `central/fleet/src/silvasonic/fleet/migrations/0006_daily_category_counts.sql`, `web/src/lib/fleet/FleetTimelineGroups.svelte`, `web/src/lib/fleet/FleetTimelineDays.svelte`, `web/src/lib/fleet/categories.test.ts`, `web/e2e/fleet-groups.spec.ts`)
 
 ---
 
