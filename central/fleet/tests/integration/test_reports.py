@@ -275,6 +275,239 @@ class TestDailyCounts:
 
         assert await _count(sessions, models.DailyCount) == 0
 
+    async def test_daily_categories_store_correct_vanish_downgrade_and_cascade(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """R4/D4/D5: store, correct, vanish, downgrade to no categories, open enum, delete."""
+        first = build_report(example, clock())
+        station_id = first["station"]["id"]
+        day0, day1 = first["detection_timeline"]["items"]
+        day0["categories"] = [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 300,
+                "species_count": 15,
+            },
+            {
+                "category": "dragon",
+                "record_type": "species",
+                "detection_count": 12,
+                "species_count": 2,
+            },
+            {
+                "category": "human",
+                "record_type": "sound_class",
+                "detection_count": 4,
+                "species_count": 1,
+            },
+        ]
+        day1["detection_count"] = 0
+        day1["species_count"] = 0
+        day1["categories"] = []
+
+        resp1 = await client.post(REPORTS, json=first, headers=bearer(secret))
+        assert resp1.status_code == 204
+
+        tl1 = await client.get(
+            f"{PREFIX}/stations/{station_id}/stats/detections/timeline",
+            params={"bucket": "day"},
+        )
+        assert tl1.status_code == 200
+        items1 = tl1.json()["items"]
+        assert items1[0]["categories"] == [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 300,
+                "species_count": 15,
+            },
+            {
+                "category": "human",
+                "record_type": "sound_class",
+                "detection_count": 4,
+                "species_count": 1,
+            },
+            {
+                "category": "dragon",
+                "record_type": "species",
+                "detection_count": 12,
+                "species_count": 2,
+            },
+        ]
+        # Empty list means "nothing heard", never conflated with absent.
+        assert items1[1]["categories"] == []
+
+        # Re-report day0 with bird corrected and human vanished; day1 now lacks categories (D4).
+        clock.advance(seconds=60)
+        second = build_report(example, clock())
+        second["detection_timeline"]["items"][0]["categories"] = [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 350,
+                "species_count": 17,
+            }
+        ]
+        second["detection_timeline"]["items"][1].pop("categories", None)
+        resp2 = await client.post(REPORTS, json=second, headers=bearer(secret))
+        assert resp2.status_code == 204
+
+        tl2 = await client.get(
+            f"{PREFIX}/stations/{station_id}/stats/detections/timeline",
+            params={"bucket": "day"},
+        )
+        items2 = tl2.json()["items"]
+        assert items2[0]["categories"] == [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 350,
+                "species_count": 17,
+            }
+        ]
+        assert "categories" not in items2[1]
+
+        # Re-report day0 WITHOUT categories (downgraded station, D4): clears stale rows.
+        clock.advance(seconds=60)
+        third = build_report(example, clock())
+        third["detection_timeline"]["items"][0]["detection_count"] = 500
+        third["detection_timeline"]["items"][0]["species_count"] = 22
+        third["detection_timeline"]["items"][0].pop("categories", None)
+        third["detection_timeline"]["items"][1]["categories"] = [
+            {
+                "category": "bat",
+                "record_type": "species",
+                "detection_count": 7,
+                "species_count": 2,
+            }
+        ]
+        resp3 = await client.post(REPORTS, json=third, headers=bearer(secret))
+        assert resp3.status_code == 204
+
+        tl3 = await client.get(
+            f"{PREFIX}/stations/{station_id}/stats/detections/timeline",
+            params={"bucket": "day"},
+        )
+        items3 = tl3.json()["items"]
+        assert items3[0]["detection_count"] == 500
+        assert "categories" not in items3[0]
+        assert items3[1]["categories"] == [
+            {
+                "category": "bat",
+                "record_type": "species",
+                "detection_count": 7,
+                "species_count": 2,
+            }
+        ]
+
+        # Deleting the station deletes its daily_category_counts too (D4).
+        del_resp = await client.delete(f"{PREFIX}/stations/{station_id}")
+        assert del_resp.status_code == 204
+        assert await _count(sessions, models.DailyCount) == 0
+        assert await _count(sessions, models.DailyCategoryCount) == 0
+
+    async def test_hostile_daily_categories_harm_neither_totals_nor_report(
+        self,
+        client: httpx.AsyncClient,
+        sessions: Sessions,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """R4: duplicate, negative, huge, long-named, or too-many categories do not harm intake."""
+        report = build_report(example, clock())
+        station_id = report["station"]["id"]
+        day0, day1 = report["detection_timeline"]["items"]
+        day0["detection_count"] = 412
+        day0["species_count"] = 19
+        day0["categories"] = [
+            # Valid entry
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 300,
+                "species_count": 15,
+            },
+            # Duplicate category in the same day
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 999,
+                "species_count": 99,
+            },
+            # Negative detection_count
+            {
+                "category": "bat",
+                "record_type": "species",
+                "detection_count": -5,
+                "species_count": 1,
+            },
+            # Negative species_count
+            {
+                "category": "mammal",
+                "record_type": "species",
+                "detection_count": 3,
+                "species_count": -1,
+            },
+            # Huge int64 count
+            {
+                "category": "amphibian",
+                "record_type": "species",
+                "detection_count": 2**62,
+                "species_count": 2,
+            },
+            # Very long category name
+            {
+                "category": "x" * 200,
+                "record_type": "species",
+                "detection_count": 4,
+                "species_count": 1,
+            },
+        ]
+        # Very many categories on day1 (100 distinct valid open-enum categories)
+        day1["detection_count"] = 37
+        day1["species_count"] = 6
+        day1["categories"] = [
+            {
+                "category": f"cat_{i:03d}",
+                "record_type": "species",
+                "detection_count": 1,
+                "species_count": 1,
+            }
+            for i in range(100)
+        ]
+
+        resp = await client.post(REPORTS, json=report, headers=bearer(secret))
+        assert resp.status_code == 204
+
+        # Station, sample, and daily totals are completely intact.
+        assert await _count(sessions, models.Station) == 1
+        assert await _count(sessions, models.Sample) == 1
+        tl = await client.get(
+            f"{PREFIX}/stations/{station_id}/stats/detections/timeline",
+            params={"bucket": "day"},
+        )
+        assert tl.status_code == 200
+        items = tl.json()["items"]
+        assert (items[0]["detection_count"], items[0]["species_count"]) == (412, 19)
+        assert items[0]["categories"] == [
+            {
+                "category": "bird",
+                "record_type": "species",
+                "detection_count": 300,
+                "species_count": 15,
+            }
+        ]
+        assert (items[1]["detection_count"], items[1]["species_count"]) == (37, 6)
+        assert len(items[1]["categories"]) <= 32
+        assert len(items[1]["categories"]) > 0
+
 
 @pytest.mark.integration
 class TestRefusingReports:

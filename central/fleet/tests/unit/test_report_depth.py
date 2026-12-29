@@ -79,3 +79,59 @@ class TestNestedDeeperThan:
     def test_a_string_that_does_not_end_runs_to_the_end_of_the_body(self, tail: bytes) -> None:
         """Not JSON, and refused by the parser next; nothing in it counts as nesting."""
         assert not nested_deeper_than(b"[" + tail, 1)
+
+    def test_largest_report_with_all_categories_and_two_mics_fits_limits(self) -> None:
+        """R3: TIMELINE_DAYS days x all 11 categories + 2 microphones stays far below bounds."""
+        from datetime import UTC, datetime, timedelta
+        from pathlib import Path
+
+        from silvasonic.core.schemas.fleet import TIMELINE_DAYS
+        from silvasonic.core.schemas.species import SPECIES_CATEGORY_ORDER, record_type_of
+        from silvasonic.fleet.routes.reports import parse_report
+
+        fixture = (
+            Path(__file__).resolve().parents[4]
+            / "contracts"
+            / "fleet-report"
+            / "examples"
+            / "valid_full_two_mics.json"
+        )
+        document = json.loads(fixture.read_text(encoding="utf-8"))
+        assert len(document["microphones"]) == 2
+        assert len(SPECIES_CATEGORY_ORDER) == 11
+
+        base_day = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+        document["detection_timeline"] = {
+            "bucket": "day",
+            "timezone": "UTC",
+            "items": [
+                {
+                    "start": (base_day - timedelta(days=offset)).isoformat().replace("+00:00", "Z"),
+                    "detection_count": 1100,
+                    "species_count": 48,
+                    "categories": [
+                        {
+                            "category": category,
+                            "record_type": record_type_of(category),
+                            "detection_count": 100,
+                            "species_count": 6,
+                        }
+                        for category in SPECIES_CATEGORY_ORDER
+                    ],
+                }
+                for offset in range(TIMELINE_DAYS - 1, -1, -1)
+            ],
+        }
+        body = json.dumps(document, separators=(",", ":")).encode("utf-8")
+
+        # Clearly below MAX_REPORT_BYTES (256 KiB) and MAX_REPORT_DEPTH (64).
+        assert len(body) < MAX_REPORT_BYTES // 8
+        assert not nested_deeper_than(body, MAX_REPORT_DEPTH)
+        assert not nested_deeper_than(body, 10)
+        parsed, _ = parse_report(body)
+        assert parsed.detection_timeline is not None
+        assert len(parsed.detection_timeline.items) == TIMELINE_DAYS
+        assert all(
+            item.categories is not None and len(item.categories) == 11
+            for item in parsed.detection_timeline.items
+        )

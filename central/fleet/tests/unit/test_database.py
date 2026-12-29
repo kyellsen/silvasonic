@@ -706,3 +706,80 @@ class TestStationLifecycleMigration:
             assert _version(conn) == len(shipped)
             assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
             _assert_v4_preserved_v3_rows(conn, seeded)
+
+
+@pytest.mark.unit
+class TestDailyCategoryCountsMigration:
+    """Migration 0006 adds daily_counts.has_categories and daily_category_counts (R4, D4)."""
+
+    def test_upgrade_from_v5_with_rows_preserves_data_and_adds_category_table(
+        self, tmp_path: Path
+    ) -> None:
+        """A v5 database with existing daily_counts upgrades cleanly to v6."""
+        path = tmp_path / "fleet.db"
+        shipped = migrations()
+        assert len(shipped) >= 6
+
+        station_id = uuid.UUID("0193a000-0000-7000-8000-000000000001")
+        t0_us = 1_798_785_002_000_000
+
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            ensure_schema(conn, shipped[:5])
+            assert _version(conn) == 5
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO stations "
+                "(id, name, first_report_at, last_report_at, last_sent_at, "
+                "clock_offset_s, report_state, report, lifecycle) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    station_id.hex,
+                    "Meadow North",
+                    t0_us,
+                    t0_us,
+                    t0_us,
+                    0.1,
+                    "ok",
+                    '{"station":{}}',
+                    "reporting",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO daily_counts VALUES (?, ?, ?, ?)",
+                (station_id.hex, t0_us, 42, 7),
+            )
+
+            ensure_schema(conn, shipped)
+            assert _version(conn) == len(shipped)
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert "daily_category_counts" in _tables(conn)
+
+            row = conn.execute(
+                "SELECT station_id, day_start, detection_count, species_count, has_categories "
+                "FROM daily_counts"
+            ).fetchone()
+            assert row == (station_id.hex, t0_us, 42, 7, 0)
+
+            # Insert a category row and confirm station deletion cascades through daily_counts.
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(
+                "INSERT INTO daily_category_counts VALUES (?, ?, ?, ?, ?, ?)",
+                (station_id.hex, t0_us, "bird", "species", 42, 7),
+            )
+            conn.execute("DELETE FROM stations WHERE id = ?", (station_id.hex,))
+            assert conn.execute("SELECT count(*) FROM daily_counts").fetchone()[0] == 0
+            assert conn.execute("SELECT count(*) FROM daily_category_counts").fetchone()[0] == 0
+
+    def test_empty_database_builds_v6_strict_with_category_table(self, tmp_path: Path) -> None:
+        """An empty database built through the real runner gets v6 and strict tables."""
+        path = tmp_path / "fleet-empty.db"
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            ensure_schema(conn)
+            assert _version(conn) >= 6
+            assert "daily_category_counts" in _tables(conn)
+            strict_rows = dict(
+                conn.execute(
+                    "SELECT name, strict FROM pragma_table_list WHERE schema = 'main'"
+                ).fetchall()
+            )
+            assert strict_rows["daily_category_counts"] == 1
