@@ -1,8 +1,13 @@
 """Every class of every pinned BirdNET+ V3.0 build arrives in its category (R1, R2, R7).
 
 Committed fixtures under ``tests/fixtures/label_tables/`` hold every non-bird
-class of each pinned label table along with its SHA-256, bird class count,
-origin/licence line and reviewed list of non-bat Mammalia genera.
+class of each pinned label table along with its SHA-256, pinned bird (``Aves``)
+class count, origin/licence line and reviewed list of non-bat Mammalia genera.
+Without the real model CSVs, this test walks every non-bird row of each build's
+fixture and validates the ``Aves`` path on a representative bird row combined
+with the pinned ``bird_count``; when the real label CSVs exist in the BirdNET
+model directory, :meth:`TestV3LabelTableFixtures.test_fixture_matches_real_label_file_when_present`
+compares every row (birds and non-birds) against the fixtures.
 
 *   Every build in :data:`silvasonic.birdnet.models.MODELS` must have a fixture
     matching its pinned label SHA-256.
@@ -12,8 +17,6 @@ origin/licence line and reviewed list of non-bat Mammalia genera.
 *   Every Mammalia genus (except *Homo sapiens*) must be either in
     :data:`CHIROPTERA_GENERA` or in the fixture's reviewed list of other
     mammals, so a new bat cannot slip in as ``mammal``.
-*   Where the real label CSVs exist in the configured BirdNET model directory,
-    the real files are compared row by row against the fixtures.
 """
 
 from __future__ import annotations
@@ -122,13 +125,21 @@ def _display_name(common_names: dict[str, str], scientific_name: str, lang: str)
     return common_names.get(lang) or common_names.get("en") or scientific_name
 
 
-def _interface_categories() -> tuple[dict[str, str], dict[str, str], str]:
+def _interface_categories() -> tuple[dict[str, str], dict[str, str], frozenset[str]]:
     en = json.loads((REPO_ROOT / "web" / "messages" / "en.json").read_text(encoding="utf-8"))
     de = json.loads((REPO_ROOT / "web" / "messages" / "de.json").read_text(encoding="utf-8"))
     icons_src = (REPO_ROOT / "web" / "src" / "lib" / "species" / "category-icon.ts").read_text(
         encoding="utf-8"
     )
-    return en, de, icons_src
+    match = re.search(
+        r"export\s+const\s+CATEGORY_ICONS\s*=\s*\{(?P<body>[^}]*)\}",
+        icons_src,
+        flags=re.DOTALL,
+    )
+    assert match is not None, "CATEGORY_ICONS block not found in category-icon.ts"
+    body_no_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", match.group("body"), flags=re.DOTALL)
+    icon_keys = frozenset(re.findall(r"(?m)^\s*([a-z_]+)\s*:", body_no_comments))
+    return en, de, icon_keys
 
 
 @pytest.mark.unit
@@ -232,14 +243,14 @@ class TestV3LabelTableFixtures:
         assert dict(counts) == EXPECTED_COUNTS[model_key]
         assert sum(counts.values()) == total_classes
 
-        en_messages, de_messages, icons_src = _interface_categories()
+        en_messages, de_messages, icon_keys = _interface_categories()
         for category in counts:
             assert validation_of(category) in CATEGORY_VALIDATIONS
             assert f"species_category_{category}" in en_messages
             assert f"species_category_{category}" in de_messages
             assert f"discover_group_{category}" in en_messages
             assert f"discover_group_{category}" in de_messages
-            assert f"{category}:" in icons_src
+            assert category in icon_keys
 
     @pytest.mark.parametrize(("model_key", "model"), list(MODELS.items()))
     def test_fixture_matches_real_label_file_when_present(
