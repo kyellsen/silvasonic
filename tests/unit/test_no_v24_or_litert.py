@@ -65,9 +65,6 @@ _ALLOWED_FILES: frozenset[str] = frozenset(
         # Dated history entries (v0.9.2 / v0.15.0 roadmap rows, ADR-0043 link title)
         "ROADMAP.md",
         "docs/index.md",
-        # Pending relock: uv lock --offline requires hatchling in the offline cache (bn1 R7).
-        # Remove from this allow-list once uv.lock is relocked.
-        "uv.lock",
         # This guard itself
         "tests/unit/test_no_v24_or_litert.py",
     }
@@ -184,6 +181,21 @@ def test_no_v24_or_litert_outside_allowlist() -> None:
     assert violations == [], "Disallowed BirdNET V2.4 / LiteRT references found:\n" + "\n".join(
         violations[:50]
     )
+
+
+@pytest.mark.unit
+def test_every_allowlisted_file_still_contains_a_forbidden_reference() -> None:
+    """Every entry in ``_ALLOWED_FILES`` must still contain a forbidden match (no stale entries)."""
+    stale: list[str] = []
+    for rel in sorted(_ALLOWED_FILES):
+        path = _ROOT / rel
+        if not path.is_file():
+            stale.append(f"{rel} (missing)")
+            continue
+        text = path.read_text(encoding="utf-8")
+        if not any(_FORBIDDEN.search(line) for line in text.splitlines()):
+            stale.append(f"{rel} (no forbidden reference)")
+    assert stale == [], "Stale entries in _ALLOWED_FILES (remove them):\n" + "\n".join(stale)
 
 
 @pytest.mark.unit
