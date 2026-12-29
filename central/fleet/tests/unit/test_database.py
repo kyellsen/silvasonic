@@ -74,6 +74,7 @@ class TestEnsureSchema:
             "station_tokens",
             "report_samples",
             "daily_counts",
+            "daily_category_counts",
             "alerts",
         }
 
@@ -86,7 +87,10 @@ class TestEnsureSchema:
 
     def test_a_current_database_is_left_alone(self, connection: sqlite3.Connection) -> None:
         ensure_schema(connection)
-        connection.execute("INSERT INTO daily_counts VALUES ('a', 1, 2, 3)")
+        connection.execute(
+            "INSERT INTO daily_counts (station_id, day_start, detection_count, species_count) "
+            "VALUES ('a', 1, 2, 3)"
+        )
         ensure_schema(connection)
         assert connection.execute("SELECT count(*) FROM daily_counts").fetchone()[0] == 1
 
@@ -557,7 +561,9 @@ def _assert_v4_preserved_v3_rows(conn: sqlite3.Connection, seeded: dict[str, Any
     samples = conn.execute("SELECT * FROM report_samples").fetchall()
     assert samples == [seeded["sample_row"]]
 
-    daily = conn.execute("SELECT * FROM daily_counts").fetchall()
+    daily = conn.execute(
+        "SELECT station_id, day_start, detection_count, species_count FROM daily_counts"
+    ).fetchall()
     assert daily == [seeded["daily_row"]]
 
     alerts = conn.execute("SELECT * FROM alerts").fetchall()
@@ -749,6 +755,7 @@ class TestDailyCategoryCountsMigration:
                 (station_id.hex, t0_us, 42, 7),
             )
 
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
             ensure_schema(conn, shipped)
             assert _version(conn) == len(shipped)
             assert conn.execute("PRAGMA foreign_key_check").fetchall() == []

@@ -11,6 +11,8 @@ a field the Station API gains reaches the Console without a new server.
 """
 
 import uuid
+from collections import defaultdict
+from datetime import datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request, Response
@@ -38,6 +40,7 @@ from silvasonic.core.schemas.fleet import (
     StationRegister,
     StationReport,
 )
+from silvasonic.core.schemas.species import SPECIES_CATEGORY_ORDER, SpeciesRecordType
 from silvasonic.fleet import models
 from silvasonic.fleet.deps import ListeningSince, Now, Session, Settings, WriteSession
 from silvasonic.fleet.judgement import (
@@ -68,6 +71,16 @@ router = APIRouter(tags=["Stations"])
 
 #: The one bucket of the timeline the server can answer: it keeps daily counts.
 DAY = "day"
+
+_CATEGORY_RANK: dict[str, int] = {
+    category: index for index, category in enumerate(SPECIES_CATEGORY_ORDER)
+}
+
+
+def _record_type_of_stored(value: str) -> SpeciesRecordType:
+    """Narrow a stored ``daily_category_counts.record_type`` string to the contract literal."""
+    return "sound_class" if value == "sound_class" else "species"
+
 
 _NAME = collate(models.Station.name, "NOCASE")
 
@@ -426,7 +439,19 @@ async def get_detection_timeline(
         statement = statement.where(models.DailyCount.day_start >= from_)
     if to is not None:
         statement = statement.where(models.DailyCount.day_start < to)
-    days = (await session.execute(statement)).scalars()
+    days = list((await session.execute(statement)).scalars())
+    categories_by_day: dict[datetime, list[models.DailyCategoryCount]] = defaultdict(list)
+    if any(day.has_categories for day in days):
+        cat_statement = select(models.DailyCategoryCount).where(
+            models.DailyCategoryCount.station_id == station_id
+        )
+        if from_ is not None:
+            cat_statement = cat_statement.where(models.DailyCategoryCount.day_start >= from_)
+        if to is not None:
+            cat_statement = cat_statement.where(models.DailyCategoryCount.day_start < to)
+        for row in (await session.execute(cat_statement)).scalars():
+            categories_by_day[row.day_start].append(row)
+
     return v1.DetectionTimeline(
         bucket=DAY,
         timezone=timezone_of(station.report),
@@ -435,6 +460,25 @@ async def get_detection_timeline(
                 start=day.day_start,
                 detection_count=day.detection_count,
                 species_count=day.species_count,
+                categories=(
+                    [
+                        v1.TimelineCategoryCount(
+                            category=entry.category,
+                            record_type=_record_type_of_stored(entry.record_type),
+                            detection_count=entry.detection_count,
+                            species_count=entry.species_count,
+                        )
+                        for entry in sorted(
+                            categories_by_day.get(day.day_start, ()),
+                            key=lambda item: (
+                                _CATEGORY_RANK.get(item.category, len(_CATEGORY_RANK)),
+                                item.category,
+                            ),
+                        )
+                    ]
+                    if day.has_categories
+                    else None
+                ),
             )
             for day in days
         ],

@@ -70,6 +70,7 @@ TABLE_WRITERS: dict[str, frozenset[str]] = {
     # api.auth.throttle records sliding-window failures and clears setup buckets;
     # api.auth.retention prunes stale throttle buckets (24 h) and enforces the row cap.
     "auth_throttle": frozenset({"api.auth.retention", "api.auth.throttle"}),
+    "daily_category_counts": frozenset({"fleet.reports"}),
     "daily_counts": frozenset({"fleet.reports"}),
     # core.database.rollups adds counts on analysis;
     # processor.indexer: time correction of segments recorded with an unsynced clock (rc5).
