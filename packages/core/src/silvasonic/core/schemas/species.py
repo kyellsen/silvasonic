@@ -45,9 +45,10 @@ NON_SPECIES_CATEGORIES: frozenset[str] = frozenset({"human", "environment", "oth
 
 #: Whether a class is a taxon (``species``) or a sound that is none
 #: (``sound_class``: an engine, a human voice, a gunshot).  A sound class is
-#: not counted as a species.  BirdNET+ V3.0 states it per class
-#: (``record_type`` in its label file); for a label set that does not,
-#: :func:`record_type_of` derives it from the category.
+#: not counted as a species.  :func:`record_type_of` decides the record type
+#: from the category; where a label set states one (such as BirdNET+ V3.0
+#: BNL), the worker checks it against :func:`record_type_of` (*Homo sapiens*
+#: excepted, which is always ``sound_class``).
 SpeciesRecordType = Literal["species", "sound_class"]
 
 #: Open enum: how well detections of a category are backed by accuracy evidence
@@ -126,7 +127,54 @@ _TAXON_GROUP_CATEGORIES: dict[str, SpeciesCategory] = {
     "music": "environment",
 }
 
+#: Genera of the order Chiroptera present in BirdNET+ V3.0's Mammalia classes
+#: (ADR-0046 §6, milestone v0.16.0 Phase 4).  V3.0's label tables name only
+#: the class ``Mammalia``; matching by genus keeps bats apart from other
+#: mammals without ever matching the word "bat" in a name.
+CHIROPTERA_GENERA: frozenset[str] = frozenset(
+    {
+        "Austronomus",
+        "Chalinolobus",
+        "Cnephaeus",
+        "Desmodus",
+        "Eidolon",
+        "Epomophorus",
+        "Epomops",
+        "Eumops",
+        "Gardnerycteris",
+        "Hipposideros",
+        "Hypsignathus",
+        "Mimon",
+        "Myotis",
+        "Neoeptesicus",
+        "Nyctalus",
+        "Peropteryx",
+        "Pteronotus",
+        "Pteropus",
+        "Rhogeessa",
+        "Rhynchonycteris",
+        "Rousettus",
+        "Saccopteryx",
+        "Vespadelus",
+        "Vespertilio",
+    }
+)
+
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
+
+def genus_of(scientific_name: str) -> str:
+    """Return the genus (first whitespace-separated token) of ``scientific_name``.
+
+    >>> genus_of("Myotis myotis")
+    'Myotis'
+    >>> genus_of("Engine")
+    'Engine'
+    >>> genus_of("")
+    ''
+    """
+    parts = scientific_name.strip().split(None, 1)
+    return parts[0] if parts else ""
 
 
 def species_id(scientific_name: str) -> str:
@@ -144,10 +192,12 @@ def is_species(category: str) -> bool:
 
 
 def record_type_of(category: str) -> SpeciesRecordType:
-    """The record type of a class whose label set states none, from its category.
+    """The canonical record type of a class from its category.
 
     >>> record_type_of("bird")
     'species'
+    >>> record_type_of("human")
+    'sound_class'
     >>> record_type_of("environment")
     'sound_class'
     """

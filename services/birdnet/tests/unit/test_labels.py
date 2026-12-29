@@ -77,7 +77,7 @@ class TestV30Classes:
         ]
         assert [label.record_type for label in table.labels] == [
             "species",
-            "species",
+            "sound_class",
             "species",
             "sound_class",
             "sound_class",
@@ -134,10 +134,58 @@ class TestV30Classes:
 class TestV30Rows:
     """One row at a time."""
 
-    def test_the_stated_record_type_wins_over_the_taxon_group(self) -> None:
-        """The BNL table's own word counts, also where the group says otherwise."""
-        row = {"scientific_name": "X", "taxon_group": "Anthropogenic", "record_type": "species"}
-        assert v30_record_type(row) == "species"
+    def test_contradicting_stated_record_type_is_refused(self) -> None:
+        """A stated record_type that contradicts the category's record_type is refused (D2)."""
+        sound_as_species = {
+            "scientific_name": "Gun",
+            "taxon_group": "Anthropogenic",
+            "record_type": "species",
+        }
+        with pytest.raises(LabelTableError, match="contradicts"):
+            v30_record_type(sound_as_species)
+
+        animal_as_sound = {
+            "scientific_name": "Acheta domesticus",
+            "taxon_group": "Insecta",
+            "record_type": "sound_class",
+        }
+        with pytest.raises(LabelTableError, match="contradicts"):
+            v30_record_type(animal_as_sound)
+
+    def test_human_is_sound_class_even_when_table_states_species(self) -> None:
+        """*Homo sapiens* is always a sound class, whether record_type is absent or 'species'."""
+        assert (
+            v30_record_type({"scientific_name": "Homo sapiens", "taxon_group": "Mammalia"})
+            == "sound_class"
+        )
+        assert (
+            v30_record_type(
+                {
+                    "scientific_name": "Homo sapiens",
+                    "taxon_group": "Mammalia",
+                    "record_type": "species",
+                }
+            )
+            == "sound_class"
+        )
+        assert (
+            v30_record_type(
+                {
+                    "scientific_name": "Homo sapiens",
+                    "taxon_group": "Mammalia",
+                    "record_type": "sound_class",
+                }
+            )
+            == "sound_class"
+        )
+        with pytest.raises(LabelTableError, match="unknown record_type"):
+            v30_record_type(
+                {
+                    "scientific_name": "Homo sapiens",
+                    "taxon_group": "Mammalia",
+                    "record_type": "noise",
+                }
+            )
 
     @pytest.mark.parametrize(
         ("group", "expected"),
@@ -151,9 +199,53 @@ class TestV30Rows:
         """Every other group is a species."""
         assert v30_record_type({"scientific_name": "X", "taxon_group": "Insecta"}) == "species"
 
-    def test_an_unknown_group_is_other(self) -> None:
-        """A taxon group this code does not know is filed under ``other``."""
-        assert v30_category({"scientific_name": "X", "taxon_group": "Fungi"}) == "other"
+    def test_an_unknown_group_is_refused(self) -> None:
+        """A taxon group this code does not know raises LabelTableError naming the group (D3)."""
+        with pytest.raises(LabelTableError, match="Fungi"):
+            v30_category({"scientific_name": "Amanita muscaria", "taxon_group": "Fungi"})
+
+    def test_mammalia_bat_genus_is_bat_never_by_word_bat(self) -> None:
+        """Chiroptera genera in Mammalia become 'bat'; 'bat' in a name never decides (D1)."""
+        assert (
+            v30_category(
+                {
+                    "scientific_name": "Myotis myotis",
+                    "common_name": "Greater Mouse-eared Bat",
+                    "taxon_group": "Mammalia",
+                }
+            )
+            == "bat"
+        )
+        assert (
+            v30_category(
+                {
+                    "scientific_name": "Pteropus poliocephalus",
+                    "common_name": "Grey-headed Flying Fox",
+                    "taxon_group": "Mammalia",
+                }
+            )
+            == "bat"
+        )
+        assert (
+            v30_category(
+                {
+                    "scientific_name": "Vombatus ursinus",
+                    "common_name": "Bare-nosed Wombat",
+                    "taxon_group": "Mammalia",
+                }
+            )
+            == "mammal"
+        )
+        assert (
+            v30_category(
+                {
+                    "scientific_name": "Falco rufigularis",
+                    "common_name": "Bat Falcon",
+                    "taxon_group": "Aves",
+                }
+            )
+            == "bird"
+        )
 
     def test_human_is_human_whatever_the_group(self) -> None:
         """*Homo sapiens* is a mammal in the table, and a human voice in the app."""

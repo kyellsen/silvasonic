@@ -61,11 +61,15 @@ export function statsConfidenceOf(params: Params): number | null {
 
 /**
  * Where the statistics confidence slider starts: the station's analyzer floor
- * for `group` rounded down to a whole tenth (capped at 0.9), or 0 without
- * settings.
+ * for `group` and `analyzer` rounded down to a whole tenth (capped at 0.9),
+ * or 0 without settings.
  */
-export function statsConfidenceFloor(settings: Schemas["Settings"] | null, group: Group): number {
-  const lowest = confidenceFloor(settings, group);
+export function statsConfidenceFloor(
+  settings: Schemas["Settings"] | null,
+  group: Group,
+  analyzer: Schemas["Analyzer"] | null = null,
+): number {
+  const lowest = confidenceFloor(settings, group, analyzer);
   const steps = Math.floor(lowest * TENTHS + 1e-9);
   return Math.min(Math.max(steps, 0) / TENTHS, STATS_CONFIDENCE_MAX);
 }

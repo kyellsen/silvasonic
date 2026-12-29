@@ -264,7 +264,11 @@ function when(time: string | null | undefined): string | null {
 
     <GroupsFallbackNotice />
     <AnalyzerFilter class="mb-4" />
-    <StatsFilterBar group={speciesGroupOf(data.category)} settings={settings.data} />
+    <StatsFilterBar
+      group={speciesGroupOf(data.category)}
+      analyzer={chosenAnalyzer}
+      settings={settings.data}
+    />
     <UnvalidatedNotice show={unvalidated} />
 
     <div class="grid gap-3.5 lg:grid-cols-2">

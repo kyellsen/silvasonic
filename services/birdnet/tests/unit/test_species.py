@@ -66,16 +66,22 @@ class TestSpeciesRow:
         )
         assert species_row(engine, LABEL_SET)["record_type"] == "sound_class"
 
-    def test_stated_record_type_wins_over_the_category(self) -> None:
-        """A label set that says what a class is (V3.0 ``record_type``) is taken at its word."""
-        call = ModelLabel(
-            label="Strix aluco_Tawny Owl (call)",
-            scientific_name="Strix aluco",
-            category="other",
-            stated_record_type="species",
-        )
-
-        assert species_row(call, LABEL_SET)["record_type"] == "species"
+    def test_contradicting_stated_record_type_is_refused(self) -> None:
+        """A class's record_type always equals record_type_of(category) (D2)."""
+        with pytest.raises(ValueError, match="contradicts"):
+            ModelLabel(
+                label="Strix aluco_Tawny Owl (call)",
+                scientific_name="Strix aluco",
+                category="other",
+                stated_record_type="species",
+            )
+        with pytest.raises(ValueError, match="contradicts"):
+            ModelLabel(
+                label="Homo sapiens_Human",
+                scientific_name="Homo sapiens",
+                category="human",
+                stated_record_type="species",
+            )
 
     def test_row_takes_every_language_and_the_group_of_the_class(self) -> None:
         """A label set with a taxonomy of its own fills the row from it."""
