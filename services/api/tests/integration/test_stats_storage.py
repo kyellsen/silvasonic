@@ -471,6 +471,18 @@ class TestTimeline:
                 )
         assert summed == expected_totals
 
+        # On a single day both counts, detections and classes, agree with /stats/categories.
+        for bucket in body["items"]:
+            start = datetime.fromisoformat(bucket["start"])
+            same_day = await _get(
+                client,
+                CATEGORIES,
+                **{"from": bucket["start"], "to": (start + timedelta(days=1)).isoformat()},
+            )
+            assert bucket["categories"] == [
+                {key: item[key] for key in bucket["categories"][0]} for item in same_day["items"]
+            ]
+
     async def test_include_categories_applies_filters_and_refuses_mixed_models(
         self, client: httpx.AsyncClient, station: Station
     ) -> None:
