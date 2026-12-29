@@ -56,6 +56,13 @@ RECORDERS_ON_A_DEFAULT_STATION: Final = 2
 #: ``deploy/native/systemd/silvasonic-recorder@.service``; ADR-0020, Decision 8).
 #: A unit test (``tests/unit/test_compose_limits.py``) pins this constant to the unit file.
 RECORDER_MEMORY_LIMIT_MIB: Final = 256
+#: Host RAM threshold in ``deploy/native/stage2/systemd/silvasonic-memory-class.service``
+#: (``ConditionMemory=>4096M``).  Pinned by ``tests/unit/test_birdnet_native_budget_agreement.py``.
+NATIVE_MEMORY_CLASS_THRESHOLD_MIB: Final = 4096
+#: Base ``MemoryMax=`` in ``deploy/native/stage2/systemd/silvasonic-birdnet.service`` (<= 4 GB).
+NATIVE_BIRDNET_SMALL_LIMIT_MIB: Final = 512
+#: Large-RAM ``MemoryMax=`` applied by ``silvasonic-memory-class.service`` (> 4 GB).
+NATIVE_BIRDNET_LARGE_LIMIT_MIB: Final = 1152
 
 # What SILVASONIC_BIRDNET_MEMORY_LIMIT accepts: whole MiB or GiB, from 256m
 # to four times the largest estimate.
@@ -113,13 +120,12 @@ class BirdnetChoice:
     setting: str
     model: RunnableModelKey
     memory_limit: str
-    #: What ``auto`` had to fit in; None for a model named in the setting.
+    #: What the station budget left for BirdNET in MiB.
     budget_mib: int | None = None
     #: Whether the limit is the station's override.
     overridden: bool = False
-    #: ``False`` when ``auto`` found no build whose limit fits ``budget_mib``;
-    #: ``model`` and ``memory_limit`` still carry the smallest build's numbers,
-    #: never zero.
+    #: ``False`` when no build's limit fits ``budget_mib``; ``model`` and
+    #: ``memory_limit`` still carry non-zero build numbers, never zero.
     fits: bool = True
     #: Fault message when ``fits`` is ``False``; ``None`` otherwise.
     fault: str | None = None
@@ -134,6 +140,15 @@ def birdnet_budget_mib(host_mib: int, recorder_limit_mib: int, other_workers_mib
     """What the default station's limits leave for the BirdNET worker on this host."""
     recorders = RECORDERS_ON_A_DEFAULT_STATION * recorder_limit_mib
     return host_mib - HOST_RESERVE_MIB - TIER1_LIMITS_MIB - recorders - other_workers_mib
+
+
+def native_unit_memory_limit_mib(host_mib: int) -> int:
+    """The ``MemoryMax`` (MiB) systemd enforces on ``silvasonic-birdnet.service``."""
+    return (
+        NATIVE_BIRDNET_LARGE_LIMIT_MIB
+        if host_mib > NATIVE_MEMORY_CLASS_THRESHOLD_MIB
+        else NATIVE_BIRDNET_SMALL_LIMIT_MIB
+    )
 
 
 def report_choice_health(choice: BirdnetChoice, health: HealthMonitor | None) -> None:
@@ -171,19 +186,10 @@ def choose(
     """Resolve the ``model`` setting to a build and the limit that goes with it.
 
     A value that is neither a build nor ``auto`` (a setting a later release
-    dropped) runs as ``auto``.  When ``auto`` finds no build whose limit fits
-    the budget, it logs an error, marks ``fits=False``, updates ``health`` if
-    given, and returns the smallest build's numbers, never zero.
+    dropped) runs as ``auto``.  Where no build's limit fits the budget (for
+    ``auto`` or a named build), it logs an error, marks ``fits=False``, updates
+    ``health`` if given, and still returns non-zero build numbers, never zero.
     """
-    if runnable(setting):
-        choice = BirdnetChoice(
-            setting,
-            setting,
-            override or memory_of(setting).memory_limit,
-            overridden=override is not None,
-        )
-        report_choice_health(choice, health)
-        return choice
     budget = (
         mib(override)
         if override is not None
@@ -191,6 +197,40 @@ def choose(
     )
     fitted = best_fitting(budget)
     smallest = memory_of(SMALLEST)
+    if runnable(setting):
+        limit = override or memory_of(setting).memory_limit
+        if fitted is None:
+            fault = (
+                f"no BirdNET model fits {budget} MiB budget "
+                f"({smallest.key} needs {smallest.limit_mib} MiB)"
+            )
+            if log_fault:
+                log.error(
+                    "birdnet.no_model_fits",
+                    budget_mib=budget,
+                    needed_mib=smallest.limit_mib,
+                    smallest_model=smallest.key,
+                    memory_limit=limit,
+                )
+            choice = BirdnetChoice(
+                setting,
+                setting,
+                limit,
+                budget_mib=budget,
+                overridden=override is not None,
+                fits=False,
+                fault=fault,
+            )
+        else:
+            choice = BirdnetChoice(
+                setting,
+                setting,
+                limit,
+                budget_mib=budget,
+                overridden=override is not None,
+            )
+        report_choice_health(choice, health)
+        return choice
     if fitted is None:
         model: RunnableModelKey = smallest.key
         limit = override or smallest.memory_limit

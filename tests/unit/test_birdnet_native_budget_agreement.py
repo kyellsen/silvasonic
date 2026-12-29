@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from silvasonic.birdnet.service import BirdNETService
+from silvasonic.controller import birdnet_model
 from silvasonic.controller.native_reconciler import NativeReconciliationLoop
 from silvasonic.controller.recorder_config import RecorderConfigStore
 from silvasonic.controller.worker_markers import WorkerMarkerStore, WorkerModuleStates
@@ -133,3 +134,14 @@ def test_controller_and_worker_agree_on_native_station_auto_fit(
         f"controller_fits={controller_fits} (fault={loop._last_birdnet_fault!r}) "
         f"!= worker_has_candidate={worker_has_candidate} (candidates={candidates!r})"
     )
+
+
+@pytest.mark.unit
+def test_controller_native_unit_constants_match_systemd_units() -> None:
+    """Controller's native unit memory constants stay pinned to the shipped systemd units."""
+    threshold_mib, small_mib, large_mib = _unit_birdnet_limits()
+    assert threshold_mib == birdnet_model.NATIVE_MEMORY_CLASS_THRESHOLD_MIB
+    assert small_mib == birdnet_model.NATIVE_BIRDNET_SMALL_LIMIT_MIB
+    assert large_mib == birdnet_model.NATIVE_BIRDNET_LARGE_LIMIT_MIB
+    assert birdnet_model.native_unit_memory_limit_mib(4030) == small_mib
+    assert birdnet_model.native_unit_memory_limit_mib(8062) == large_mib

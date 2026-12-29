@@ -1007,25 +1007,28 @@ class NativeReconciliationLoop(ReconciliationCore):
                 )
             self._last_birdnet_fault = None
             return
+        host_mib = birdnet_model.host_memory_mib()
         other_workers_mib = 512 if "bats" in module_states.enabled else 0
         override = birdnet_model.BirdnetEnvConfig().BIRDNET_MEMORY_LIMIT
+        effective_limit = override or f"{birdnet_model.native_unit_memory_limit_mib(host_mib)}m"
         choice = birdnet_model.choose(
             setting,
-            host_mib=birdnet_model.host_memory_mib(),
+            host_mib=host_mib,
             recorder_limit_mib=birdnet_model.RECORDER_MEMORY_LIMIT_MIB,
             other_workers_mib=other_workers_mib,
-            override=override,
+            override=effective_limit,
             health=None,
             log_fault=False,
         )
         previous_fault = self._last_birdnet_fault
         if choice.fault != previous_fault:
             if not choice.fits:
+                smallest = birdnet_model.memory_of(birdnet_model.SMALLEST)
                 log.error(
                     "birdnet.no_model_fits",
                     budget_mib=choice.budget_mib,
-                    needed_mib=birdnet_model.memory_of(choice.model).limit_mib,
-                    smallest_model=choice.model,
+                    needed_mib=smallest.limit_mib,
+                    smallest_model=smallest.key,
                     memory_limit=choice.memory_limit,
                 )
             self._last_birdnet_fault = choice.fault

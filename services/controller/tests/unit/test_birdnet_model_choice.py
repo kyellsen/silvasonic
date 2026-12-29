@@ -139,9 +139,9 @@ class TestANamedModel:
 
     @pytest.mark.parametrize("model", [TWELVE_K, FP16, BNL])
     def test_its_own_limit(self, model: RunnableModelKey) -> None:
-        choice = choose(model, host_mib=PI_4GB, recorder_limit_mib=RECORDER, other_workers_mib=512)
+        choice = choose(model, host_mib=PI_8GB, recorder_limit_mib=RECORDER, other_workers_mib=512)
         assert (choice.model, choice.memory_limit) == (model, memory_of(model).memory_limit)
-        assert choice.budget_mib is None
+        assert choice.budget_mib == birdnet_budget_mib(PI_8GB, RECORDER, 512)
         assert choice.fits
 
     def test_the_override_replaces_the_limit(self) -> None:
