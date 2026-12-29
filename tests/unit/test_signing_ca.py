@@ -224,9 +224,16 @@ class TestSigningCaCliAndHierarchy:
         import pty
         import select
         import sys
+        import termios
 
         root_dir = tmp_path / "encrypted-root"
         master_fd, slave_fd = pty.openpty()
+        # Disable PTY echo upfront so a busy machine cannot echo our write before
+        # openssl's own termios call toggles ECHO off; any passphrase in `captured`
+        # would then come from signing_ca.py or openssl itself.
+        attrs = termios.tcgetattr(slave_fd)
+        attrs[3] &= ~termios.ECHO
+        termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
         script_path = Path(__file__).resolve().parents[2] / "scripts" / "signing_ca.py"
 
         # Detach from parent's controlling terminal and attach slave_fd as /dev/tty
