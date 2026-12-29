@@ -1219,7 +1219,7 @@ def _resolve_publish_rollout(
     new_release: str,
     groups: Sequence[str] | None,
     percent: int | None,
-    paused: bool,
+    paused: bool | None,
     force: bool,
 ) -> ChannelRollout:
     """Compute rollout for ``publish``/``promote`` without silently dropping an active wave."""
@@ -1230,9 +1230,11 @@ def _resolve_publish_rollout(
             tuple(_normalize_groups(groups)) if groups is not None else existing.rollout.groups
         )
         eff_percent = existing.rollout.percent if percent is None else percent
+        eff_paused = existing.rollout.paused if paused is None else paused
     else:
         eff_groups = tuple(_normalize_groups(groups))
         eff_percent = 0 if percent is None else percent
+        eff_paused = False if paused is None else paused
 
     if isinstance(eff_percent, bool) or not (0 <= eff_percent <= 100):
         raise UpdateChannelError(f"percent must be between 0 and 100, got {eff_percent!r}")
@@ -1244,7 +1246,7 @@ def _resolve_publish_rollout(
                 f"to {eff_percent} for release {new_release} without --force "
                 "(stations that already installed keep it)"
             )
-    return ChannelRollout(groups=eff_groups, percent=eff_percent, paused=paused)
+    return ChannelRollout(groups=eff_groups, percent=eff_percent, paused=eff_paused)
 
 
 def publish_bundle(
@@ -1254,7 +1256,7 @@ def publish_bundle(
     channel: str,
     groups: Sequence[str] | None = None,
     percent: int | None = None,
-    paused: bool = False,
+    paused: bool | None = None,
     allow_downgrade: bool = False,
     force: bool = False,
     min_sequence: int = 1,
@@ -1518,7 +1520,7 @@ def promote_channel(
     dst_channel: str,
     groups: Sequence[str] | None = None,
     percent: int | None = None,
-    paused: bool = False,
+    paused: bool | None = None,
     allow_downgrade: bool = False,
     force: bool = False,
     min_sequence: int = 1,
@@ -1917,7 +1919,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Percentage (0-100) of other stations (default: 0, or kept on same-release republish)",
     )
-    p_pub.add_argument("--paused", action="store_true", help="Publish with rollout paused")
+    p_pub.add_argument(
+        "--paused",
+        action="store_true",
+        default=None,
+        help="Publish with rollout paused (kept automatically on same-release republish)",
+    )
     p_pub.add_argument(
         "--allow-downgrade",
         action="store_true",
@@ -1990,7 +1997,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Percentage (0-100) of other stations (default: 0, or kept on same-release promote)",
     )
-    p_prom.add_argument("--paused", action="store_true", help="Promote with rollout paused")
+    p_prom.add_argument(
+        "--paused",
+        action="store_true",
+        default=None,
+        help="Promote with rollout paused (kept automatically on same-release promote)",
+    )
     p_prom.add_argument(
         "--allow-downgrade",
         action="store_true",
