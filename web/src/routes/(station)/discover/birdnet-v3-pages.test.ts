@@ -21,6 +21,7 @@ vi.mock("$app/state", () => ({
 }));
 
 vi.mock("$app/navigation", () => ({
+  beforeNavigate: vi.fn(),
   goto: vi.fn(),
 }));
 
@@ -309,7 +310,7 @@ describe("Discover, Statistics, Species page and DetectionDetails rendering (R5,
     expect(html).toContain("Play clip");
     expect(html).toContain("BirdNET 3.0");
     // A 48 kHz BirdNET bat clip must not render the ultrasonic time-expansion player.
-    expect(html).not.toContain('data-testid="time-expansion-player"');
+    expect(html).not.toContain('data-testid="time-expansion"');
   });
 
   it("renders Mensch and Sirene (never English labels) in German Discover lists (R7)", () => {

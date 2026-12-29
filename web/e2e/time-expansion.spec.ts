@@ -377,6 +377,41 @@ test("detection inspector offers 10x time expansion only above 96 kHz, enforces 
   expect(errors).toEqual([]);
 });
 
+test("a bat BirdNET heard at 48 kHz plays as a normal clip and follows BirdNET's confidence floor", async ({
+  page,
+}, testInfo) => {
+  const phone = onPhone(testInfo.project.name);
+  const birdnetBat: Schemas["Detection"] = {
+    ...BIRD_DET,
+    id: "01a2474d-2dff-7f46-9f1c-a94fdfad9904",
+    species_id: "myotis-myotis",
+    scientific_name: "Myotis myotis",
+    common_name: "Greater Mouse-eared Bat",
+    clip_url: "/api/v1/detections/01a2474d-2dff-7f46-9f1c-a94fdfad9904/clip",
+  };
+  await playBack(page, { "/detections": { items: [birdnetBat], next_cursor: null } });
+  let clipRequests = 0;
+  await page.route(`**/api/v1/detections/${birdnetBat.id}/clip`, async (route) => {
+    await fulfillVirtualWav(route, 3, 48_000);
+    clipRequests += 1;
+  });
+
+  // The group holds both analyzers' bats: the lower floor, until one analyzer is chosen.
+  const slider = page.getByTestId("filter-confidence");
+  await page.goto("/discover?range=season&group=bat");
+  await expect(slider).toHaveAttribute("min", String(recorded.settings.bats?.min_confidence));
+  await page.goto("/discover?range=season&group=bat&analyzer=birdnet");
+  await expect(slider).toHaveAttribute("min", String(recorded.settings.birdnet?.min_confidence));
+
+  await page.getByTestId("discover-detections").getByRole("button").first().click();
+  const details = inspector(page, phone).getByTestId("detection-details");
+  await expect(details).toContainText("Greater Mouse-eared Bat");
+  await expect(details.getByRole("button", { name: "Play clip" })).toBeVisible();
+  // The sample rate decides, and it is known only once the clip's header was read.
+  await expect.poll(() => clipRequests).toBeGreaterThan(0);
+  await expect(details.getByTestId("time-expansion")).toHaveCount(0);
+});
+
 test("recording inspector plays a 10 s Range window around the detection on long > 96 kHz recordings and hides below 96 kHz", async ({
   page,
 }, testInfo) => {
