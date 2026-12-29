@@ -1057,6 +1057,275 @@ class TestUpdateChannelPublisher:
         )
         assert "min_sequence" in capsys.readouterr().err.lower()
 
+    def test_publish_and_promote_same_release_guard_wave_lowering(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Finding 4: re-publishing or promoting same release preserves wave and guards lowering."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        b2 = _build_small_bundle(
+            tmp_path / "b2",
+            release="0.14.1+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            boot_tag=b"BOOT2",
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        def _read_rollout(channel: str) -> dict[str, object]:
+            env = json.loads((tree / "v1" / "rpi5-arm64" / f"{channel}.json").read_text("utf-8"))
+            doc = json.loads(base64.b64decode(env["payload"]).decode("utf-8"))
+            rollout: dict[str, object] = doc["rollout"]
+            return rollout
+
+        # Publish b1 to stable at percent=50, groups=["canary"].
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--group",
+                    "canary",
+                    "--percent",
+                    "50",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+
+        # Re-publish same release without --percent/--group: preserves wave.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable") == {"groups": ["canary"], "percent": 50, "paused": False}
+
+        # Re-publish same release with explicit lower --percent 10 without --force: refused.
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--percent",
+                    "10",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+        assert "--force" in capsys.readouterr().err
+
+        # Same with --force: allowed.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--percent",
+                    "10",
+                    "--force",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable")["percent"] == 10
+
+        # Promote same release from beta onto stable (currently at percent=50 after wave).
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "beta",
+                    "--percent",
+                    "100",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "wave",
+                    "--channel",
+                    "stable",
+                    "--percent",
+                    "50",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+
+        # Promote same release without --percent preserves existing wave (50, ["canary"]).
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "promote",
+                    "--from",
+                    "beta",
+                    "--to",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable") == {"groups": ["canary"], "percent": 50, "paused": False}
+
+        # Promote same release with lower --percent 10 without --force: refused.
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "promote",
+                    "--from",
+                    "beta",
+                    "--to",
+                    "stable",
+                    "--percent",
+                    "10",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+        assert "--force" in capsys.readouterr().err
+
+        # Promote same release with --percent 10 --force: allowed.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "promote",
+                    "--from",
+                    "beta",
+                    "--to",
+                    "stable",
+                    "--percent",
+                    "10",
+                    "--force",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable")["percent"] == 10
+
+        # Publishing a brand-new release b2 without --percent starts safely at 0, groups=[].
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b2),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": False}
+
 
 @pytest.mark.unit
 class TestUpdateTrustAndEndToEnd:
