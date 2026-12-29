@@ -1,6 +1,6 @@
 # ADR-0046: Analysis Models — Permissive by Default, BirdNET+ V3.0 for Birds and BSG-BAT for Bats
 
-> **Status:** Accepted • **Date:** 2026-12-02 (accepted by Kyell on 2026-12-02; amended 2026-12-07 and 2026-12-28, §5 and §6) • **Amends:** [ADR-0027](0027-birdnet-inference-engine.md) (model and library)
+> **Status:** Accepted • **Date:** 2026-12-02 (accepted by Kyell on 2026-12-02; amended 2026-12-07 and 2026-12-28, §5 and §6; the rule §6 left open is designed in [ADR-0060](0060-several-models-on-one-recording.md), proposed) • **Amends:** [ADR-0027](0027-birdnet-inference-engine.md) (model and library)
 
 ## 1. Context & Problem
 
@@ -96,5 +96,6 @@ Kyell, 2026-12-28 (translated): BirdNET 2.4 goes out; where the full V3.0 is too
 *   **A station that has `birdnet-2.4` stored** gets `auto` by a migration. Detections made with V2.4 stay as they are, with their model on record.
 *   **Several models may analyse one recording.** The base exists: each analyzer has its own state per recording ([ADR-0018](0018-worker-pull-orchestration.md)) and every detection names its model (§2). A model's detections are never merged with another's or overwritten by them.
 *   **What is missing is the rule for one species heard by two models.** Today the station's statistics add up the detections of two analyzers and refuse a time range that holds two models of one analyzer. V3.0 names some thirty species of bats, so the case arises as soon as the bat worker runs beside it. The rule is designed and built in [milestone v0.16.0](../development/milestones/milestone_0_16_0.md) before v1.0.0; further special models follow after it.
+    *   **Link added 2026-12-29:** the design is [ADR-0060](0060-several-models-on-one-recording.md) (proposed). It also proposes the synonym table that §5 left for later (its §2.4).
 
 **Not measured:** the smaller builds on the Pi. No precision is published for BNL (§5), so a station that falls back to it is expected to be worse than one with the full model, by an unknown amount.

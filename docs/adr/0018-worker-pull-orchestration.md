@@ -6,6 +6,8 @@
 
 > **NOTE ([ADR-0037](0037-sqlite-station-database.md)):** The station database is SQLite, which has no row locks. The pattern stays; the candidate is found in a read snapshot without the write lock, and the claim becomes one short `UPDATE … RETURNING` transaction that marks the recording as running with a lease, by its id and under the same condition, so no lock is held while the worker looks or analyses. The SQL below shows the PostgreSQL original.
 
+> **NOTE ([ADR-0060](0060-several-models-on-one-recording.md), proposed 2026-12-29):** Several analyzers may finish the same recording, each with its own entry in `analysis_state`. ADR-0060 designs which of their detections count, and proposes that a worker also records, with its result, the hour, microphone and model it analysed. The pull pattern of this ADR stays as it is.
+
 ## 1. Context & Problem
 
 Analysis workers (BirdNET, BatDetect) need to process recordings produced by the Recorder and indexed by the Processor. The question is: **who decides what a worker should process next?**
