@@ -126,6 +126,8 @@ class FleetServer:
         self.report_attempts: dict[uuid.UUID, float] = {}
         #: Per-station drop counts and hourly log rate-limit for bounded alert intake.
         self.alert_drops = AlertDropTracker()
+        #: Per-station drop counts and hourly log rate-limit for bounded daily category intake.
+        self.category_drops = AlertDropTracker(event_name="fleet.daily_categories_dropped")
         self.notifier = notifier or notifier_from(self.settings.NOTIFY_URLS)
         self._owned = [candidate is None for candidate in (engine, reader)]
         self._engine = engine or create_fleet_engine(self.settings.DB_PATH)
@@ -213,6 +215,7 @@ def _application(
     app.state.uploads = server.uploads
     app.state.report_attempts = server.report_attempts
     app.state.alert_drops = server.alert_drops
+    app.state.category_drops = server.category_drops
     app.state.monotonic = server.monotonic
     app.state.public = public
     if guarded:

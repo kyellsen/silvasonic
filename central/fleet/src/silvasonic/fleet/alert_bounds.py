@@ -132,15 +132,16 @@ def filter_report_alerts(
 
 
 class AlertDropTracker:
-    """Counts dropped alert items per station and logs at most once an hour per station."""
+    """Counts dropped intake items per station and logs at most once an hour per station."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, event_name: str = "fleet.station_alerts_dropped") -> None:
         """Start with empty per-station drop counters."""
+        self._event_name = event_name
         self._counts: dict[uuid.UUID, int] = {}
         self._last_logged_at: dict[uuid.UUID, float] = {}
 
     def count(self, station_id: uuid.UUID) -> int:
-        """Total alert items dropped for ``station_id`` since the server started."""
+        """Total items dropped for ``station_id`` since the server started."""
         return self._counts.get(station_id, 0)
 
     def record(
@@ -156,7 +157,7 @@ class AlertDropTracker:
             return False
         self._last_logged_at[station_id] = monotonic_now
         logger.warning(
-            "fleet.station_alerts_dropped",
+            self._event_name,
             station_id=str(station_id),
             dropped=len(reasons),
             total_dropped=total,

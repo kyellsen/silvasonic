@@ -406,6 +406,7 @@ async def delete_station(
         raise not_found("station", station_id)
     await session.commit()
     request.app.state.alert_drops.forget(station_id)
+    request.app.state.category_drops.forget(station_id)
     return Response(status_code=204)
 
 

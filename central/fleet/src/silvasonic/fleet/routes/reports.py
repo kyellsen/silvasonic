@@ -399,12 +399,19 @@ async def _submit(
         report, document = parse_report(body)
         ctx.station_id = report.station.id
         document, dropped_reasons = filter_report_alerts(report, document)
+        category_dropped_reasons: list[str] = []
         # The same token under the lock: it may have been revoked in between.
         token = await session.get(models.Token, token_id)
         if token is None:
             raise unauthenticated()
         accepted = await accept_report(
-            session, token, report, document, now=now, stalled_after=settings.stalled_after
+            session,
+            token,
+            report,
+            document,
+            now=now,
+            stalled_after=settings.stalled_after,
+            dropped_category_reasons=category_dropped_reasons,
         )
         await session.commit()
     finally:
@@ -421,6 +428,10 @@ async def _submit(
         if dropped_reasons:
             request.app.state.alert_drops.record(
                 report.station.id, dropped_reasons, monotonic_now=started
+            )
+        if category_dropped_reasons:
+            request.app.state.category_drops.record(
+                report.station.id, category_dropped_reasons, monotonic_now=started
             )
         # The report may end a silence or a stall: judge now, not in half a minute.
         request.app.state.watch.wake()

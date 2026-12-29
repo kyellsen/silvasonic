@@ -11,7 +11,6 @@ from datetime import UTC, datetime, time, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import structlog
 from silvasonic.apikit.problems import ApiError
 from silvasonic.core.schemas.api import TimelineBucket, TimelineCategoryCount
 from silvasonic.core.schemas.fleet import TIMELINE_DAYS, StationReport
@@ -21,8 +20,6 @@ from silvasonic.fleet.lifecycle import DUPLICATE_FLIP_WINDOW, Lifecycle
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-
-logger = structlog.get_logger()
 
 #: Bounds on station-supplied per-day category items at report intake (R4, D5).
 MAX_CATEGORY_NAME_CHARS = 64
@@ -153,11 +150,11 @@ def _sanitize_day_categories(
 
 async def _store_daily_counts(
     session: AsyncSession, report: StationReport, *, now: datetime
-) -> None:
-    """Write the kept days of the report's timeline; a day reported again is corrected."""
+) -> list[str]:
+    """Write the kept days of the report's timeline; return dropped category reasons."""
     days = days_to_store(report, now=now)
     if not days:
-        return
+        return []
     daily_rows: list[dict[str, Any]] = []
     category_rows: list[dict[str, Any]] = []
     dropped_reasons: list[str] = []
@@ -192,13 +189,6 @@ async def _store_daily_counts(
                 "has_categories": has_categories,
             }
         )
-    if dropped_reasons:
-        logger.warning(
-            "fleet.daily_categories_dropped",
-            station_id=str(report.station.id),
-            dropped=len(dropped_reasons),
-            reasons=sorted(set(dropped_reasons)),
-        )
 
     statement = insert(models.DailyCount).values(daily_rows)
     await session.execute(
@@ -219,6 +209,7 @@ async def _store_daily_counts(
     )
     if category_rows:
         await session.execute(insert(models.DailyCategoryCount).values(category_rows))
+    return dropped_reasons
 
 
 def too_soon(last_used_at: datetime | None, now: datetime) -> ApiError | None:
@@ -283,6 +274,7 @@ async def accept_report(
     *,
     now: datetime,
     stalled_after: timedelta,
+    dropped_category_reasons: list[str] | None = None,
 ) -> bool:
     """Store one report of the station ``token`` speaks for.
 
@@ -293,6 +285,8 @@ async def accept_report(
         document: The report as received, which is what is kept.
         now: The server's clock at arrival.
         stalled_after: The period after which a microphone counts as stalled.
+        dropped_category_reasons: Optional list extended with one reason per
+            dropped daily category entry when the caller tracks drop rates.
 
     Returns:
         ``False`` if this report was accepted before, in which case nothing
@@ -367,5 +361,7 @@ async def accept_report(
     token.station_id = station_id
     token.last_used_at = now
     session.add(sample_of(report, received_at=now, state=state, clock_offset_s=clock_offset_s))
-    await _store_daily_counts(session, report, now=now)
+    category_drops = await _store_daily_counts(session, report, now=now)
+    if dropped_category_reasons is not None and category_drops:
+        dropped_category_reasons.extend(category_drops)
     return True
