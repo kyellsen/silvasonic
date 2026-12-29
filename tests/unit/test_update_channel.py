@@ -2565,6 +2565,60 @@ class TestUpdateTrustAndEndToEnd:
             == 0
         )
 
+    def test_prune_cleans_orphaned_signing_and_verify_temp_dirs(self, tmp_path: Path) -> None:
+        """Review 2 Finding 6: prune removes orphaned .uc-sign-* and .uc-verify-* work dirs."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+
+        orphan_sign = tree / ".uc-sign-deadbeef"
+        orphan_sign.mkdir()
+        (orphan_sign / "payload.bin").write_bytes(b"orphaned sign payload")
+        orphan_verify = tree / ".uc-verify-cafebabe"
+        orphan_verify.mkdir()
+        (orphan_verify / "payload.cms").write_bytes(b"orphaned verify sig")
+
+        # Dry run reports both work dirs without removing them.
+        dry = update_channel.prune_tree(tree=tree, yes=False)
+        assert orphan_sign in dry
+        assert orphan_verify in dry
+        assert orphan_sign.exists() and orphan_verify.exists()
+
+        # prune --yes removes both directories recursively while keeping live tree and lock intact.
+        assert update_channel.main(["--tree", str(tree), "prune", "--yes"]) == 0
+        assert not orphan_sign.exists()
+        assert not orphan_verify.exists()
+        assert (tree / ".update-channel.lock").exists()
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            == 0
+        )
+
     def test_verify_slot_bundle_validates_models_like_station_reader(self, tmp_path: Path) -> None:
         """Finding 7: verify_slot_bundle rejects malformed or duplicate models entries."""
         import update_channel
