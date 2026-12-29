@@ -751,6 +751,167 @@ class TestUpdateChannelPublisher:
                 now_utc=future,
             )
 
+    def test_expired_previous_signer_allows_recovery_with_new_signer(self, tmp_path: Path) -> None:
+        """Finding 1: an expired prior signer does not block recovery with a fresh signer."""
+        import signing_ca
+        import update_channel
+
+        root_dir = tmp_path / "root"
+        signer_a_dir = tmp_path / "signer-a"
+        signer_b_dir = tmp_path / "signer-b"
+        keyring = tmp_path / "keyring.pem"
+        signing_ca._create_root_for_tests(root_dir, days=7300)
+        signing_ca.issue_signer(root_dir, signer_a_dir, days=100, cn="Signer A")
+        signing_ca.issue_signer(root_dir, signer_b_dir, days=900, cn="Signer B")
+        signing_ca.update_keyring([root_dir / "root.cert.pem"], keyring)
+
+        key_a, cert_a = signer_a_dir / "signer.key.pem", signer_a_dir / "signer.cert.pem"
+        key_b, cert_b = signer_b_dir / "signer.key.pem", signer_b_dir / "signer.cert.pem"
+
+        bundle_a = _build_small_bundle(
+            tmp_path / "ba", release="0.14.0+aaaaaaaa", key=key_a, cert=cert_a
+        )
+        bundle_b = _build_small_bundle(
+            tmp_path / "bb",
+            release="0.14.1+bbbbbbbb",
+            key=key_b,
+            cert=cert_b,
+            boot_tag=b"BOOTB",
+        )
+
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime.now(dt.UTC)
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=bundle_a,
+            channel="beta",
+            percent=10,
+            key_path=key_a,
+            cert_path=cert_a,
+            keyring_path=keyring,
+            now_utc=now,
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=bundle_a,
+            channel="stable",
+            percent=10,
+            key_path=key_a,
+            cert_path=cert_a,
+            keyring_path=keyring,
+            now_utc=now,
+        )
+
+        # Advance 200 days: signer A is expired, signer B is valid (> 180 days left).
+        later = now + dt.timedelta(days=200)
+
+        paused, warnings = update_channel.update_channel_state(
+            tree=tree,
+            platform="rpi5-arm64",
+            channel="stable",
+            paused=True,
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=later,
+        )
+        assert paused.sequence == 2
+        assert paused.rollout.paused is True
+        assert any("bundle" in w.lower() and "expired" in w.lower() for w in warnings)
+
+        resumed, _ = update_channel.update_channel_state(
+            tree=tree,
+            platform="rpi5-arm64",
+            channel="stable",
+            paused=False,
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=later,
+        )
+        assert resumed.sequence == 3
+        assert resumed.rollout.paused is False
+
+        waved, _ = update_channel.update_channel_state(
+            tree=tree,
+            platform="rpi5-arm64",
+            channel="stable",
+            percent=25,
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=later,
+        )
+        assert waved.sequence == 4
+        assert waved.rollout.percent == 25
+
+        refreshed, _ = update_channel.update_channel_state(
+            tree=tree,
+            platform="rpi5-arm64",
+            channel="stable",
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=later,
+        )
+        assert refreshed.sequence == 5
+
+        pub_b, _ = update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=bundle_b,
+            channel="beta",
+            percent=100,
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=later,
+        )
+        assert pub_b.sequence == 2
+        assert pub_b.release == "0.14.1+bbbbbbbb"
+
+        promoted, _ = update_channel.promote_channel(
+            tree=tree,
+            platform="rpi5-arm64",
+            src_channel="beta",
+            dst_channel="stable",
+            percent=10,
+            key_path=key_b,
+            cert_path=cert_b,
+            keyring_path=keyring,
+            now_utc=later,
+        )
+        assert promoted.sequence == 6
+        assert promoted.release == "0.14.1+bbbbbbbb"
+
+        # Whole tree now verifies cleanly at `later`.
+        verified = update_channel.verify_tree(tree=tree, keyring_path=keyring, now_utc=later)
+        assert len(verified) == 2
+
+        # Security control: a tampered existing channel file is STILL refused.
+        stable_path = tree / "v1" / "rpi5-arm64" / "stable.json"
+        env = json.loads(stable_path.read_text("utf-8"))
+        tampered_payload = _flip_one_byte(base64.b64decode(env["payload"]))
+        stable_path.write_text(
+            json.dumps(
+                {
+                    "payload": base64.b64encode(tampered_payload).decode("ascii"),
+                    "signature": env["signature"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(update_channel.UpdateChannelError, match="CMS signature"):
+            update_channel.update_channel_state(
+                tree=tree,
+                platform="rpi5-arm64",
+                channel="stable",
+                key_path=key_b,
+                cert_path=cert_b,
+                keyring_path=keyring,
+                now_utc=later,
+            )
+
 
 @pytest.mark.unit
 class TestUpdateTrustAndEndToEnd:
