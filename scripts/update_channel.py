@@ -1791,6 +1791,10 @@ def verify_tree(
                 )
             verified_channels.append(parsed)
 
+    if not verified_channels:
+        scope = f" for platform {platform!r}" if platform is not None else ""
+        raise UpdateChannelError(f"no channels found to verify in {tree}{scope}")
+
     return verified_channels
 
 
