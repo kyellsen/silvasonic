@@ -3,11 +3,15 @@
 import asyncio
 from collections.abc import AsyncGenerator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import pytest
+from silvasonic.birdnet.labels import LabelTable
 from silvasonic.birdnet.service import BirdNETService
+from silvasonic.birdnet.species import ModelLabel
 from silvasonic.core.database.check import check_database_connection
 from silvasonic.core.database.models.detections import Detection
 from silvasonic.core.database.models.profiles import MicrophoneProfile
@@ -87,8 +91,19 @@ async def seeded_db(station_db: Path) -> AsyncGenerator[None]:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> None:
+async def test_worker_pull_concurrency(
+    station_db: Path, seeded_db: None, model_runtime: SimpleNamespace
+) -> None:
     """Test that multiple workers can pull recordings simultaneously without lock collisions."""
+    blackbird = ModelLabel(
+        label="Turdus merula_Common Blackbird",
+        scientific_name="Turdus merula",
+        category="bird",
+        common_names={"en": "Common Blackbird"},
+    )
+    model_runtime.read_label_table.return_value = LabelTable(
+        labels=(blackbird,), geo_index=np.array([0], dtype=np.int64)
+    )
     # Create two service instances with mocked Redis config
     with patch.dict(
         "os.environ", {"SILVASONIC_INSTANCE_ID": "w1", "SILVASONIC_WORKSPACE_DIR": "/tmp"}
@@ -139,7 +154,7 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
                     model_id=self.model_id,
                     started_at=recording.started_at,
                     ended_at=recording.started_at + timedelta(seconds=3),
-                    label="Turdus merula_Eurasian Blackbird",
+                    label="Turdus merula_Common Blackbird",
                     species_id="turdus-merula",
                     confidence=0.99,
                     details=details.model_dump(),
@@ -189,7 +204,7 @@ async def test_worker_pull_concurrency(station_db: Path, seeded_db: None) -> Non
         # The first detection of a label registered its species
         species = (await session.execute(select(Species))).scalars().all()
         assert [(s.id, s.label, s.category) for s in species] == [
-            ("turdus-merula", "Turdus merula_Eurasian Blackbird", "bird")
+            ("turdus-merula", "Turdus merula_Common Blackbird", "bird")
         ]
 
 

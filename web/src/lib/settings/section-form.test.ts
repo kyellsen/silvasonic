@@ -49,7 +49,7 @@ const BIRDNET = {
   sensitivity: 1.0,
   overlap_s: 0,
   clip_padding_s: 3,
-  model: "birdnet-2.4",
+  model: "auto",
   thread_count: 1,
   processing_order: "oldest_first",
 };
@@ -273,10 +273,9 @@ describe("section-form", () => {
     expect(deletionConfirmKind(makeProblem(422, "would_delete_recordings"))).toBeNull();
   });
 
-  it("accepts and exposes all five BirdNET contract models with labels", () => {
+  it("accepts and exposes all four BirdNET contract models with labels", () => {
     const expectedModels = [
       "auto",
-      "birdnet-2.4",
       "birdnet-plus-3.0-10k-bnl",
       "birdnet-plus-3.0-12k",
       "birdnet-plus-3.0-12k-fp16",

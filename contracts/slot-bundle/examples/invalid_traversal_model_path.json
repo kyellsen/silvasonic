@@ -15,7 +15,7 @@
   "models": [
     {
       "id": "bad-model",
-      "path": "../escape/model.tflite",
+      "path": "../escape/model.onnx",
       "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
     }
   ]

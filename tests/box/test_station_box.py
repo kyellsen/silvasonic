@@ -198,7 +198,7 @@ def test_case_a_fresh_install_units_acceptance_and_recorder_honesty(
         check=True,
     )
     station_box.exec(
-        ["test", "-f", "/var/lib/silvasonic/models/birdnet/box-standin-member.tflite"],
+        ["test", "-f", "/var/lib/silvasonic/models/birdnet/box-standin-member.onnx"],
         check=True,
     )
 

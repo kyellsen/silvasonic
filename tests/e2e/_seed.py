@@ -29,9 +29,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 import yaml
-from silvasonic.birdnet.models import BIRDNET_V2_4
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K
 from silvasonic.birdnet.service import write_clip
-from silvasonic.birdnet.species import ensure_species, label_species_id, v24_label
+from silvasonic.birdnet.species import ModelLabel, ensure_species, label_species_id
 from silvasonic.controller.device_scanner import DeviceInfo
 from silvasonic.controller.microphone_repository import upsert_microphone
 from silvasonic.controller.seeder import ConfigSeeder, ProfileBootstrapper
@@ -138,8 +138,14 @@ async def seed(database_dir: Path, workspace: Path) -> SeededStation:
             (recording_id, started_at), (missing_id, _) = rows[kept], rows[gone]
             await session.rollback()
 
-            model_id = await register_analysis_model(session, BIRDNET_V2_4.acoustic.info)
-            await ensure_species(session, [v24_label(LABEL)], BIRDNET_V2_4.acoustic.label_set)
+            model_id = await register_analysis_model(session, BIRDNET_PLUS_V3_0_12K.acoustic.info)
+            blackbird = ModelLabel(
+                label=LABEL,
+                scientific_name="Turdus merula",
+                category="bird",
+                common_names={"en": "Eurasian Blackbird"},
+            )
+            await ensure_species(session, [blackbird], BIRDNET_PLUS_V3_0_12K.acoustic.label_set)
             await session.commit()
 
             settings = BirdnetSettings()

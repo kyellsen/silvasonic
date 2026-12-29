@@ -76,7 +76,7 @@ Every configuration field is classified into exactly one of three categories:
 | `processing_order` | Snapshot | SQL `ORDER BY` direction |
 | `station.latitude` | Snapshot + Recompute | Triggers `_get_allowed_species_mask()` |
 | `station.longitude` | Snapshot + Recompute | Triggers `_get_allowed_species_mask()` |
-| `thread_count` | Operational Immutable | TFLite Interpreter C++ allocation |
+| `thread_count` | Operational Immutable | ONNX Runtime session thread pool allocation |
 
 ### Processor Field Matrix (`settings` section: `storage`)
 

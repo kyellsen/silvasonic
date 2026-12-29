@@ -3333,17 +3333,17 @@ class TestStage2ModelStaging:
         (cache_dir / "BirdNET_Labels_de.txt").write_bytes(label_bytes)
 
         # 3. Wheel (.whl) archive with two members verified via exact path.
-        v24_weights = b"TFLITE-V24-WEIGHTS" * 32
-        v24_labels = b"Turdus merula_Eurasian Blackbird\n"
+        pkg_weights = b"ONNX-PKG-WEIGHTS" * 32
+        pkg_labels = b"Turdus merula_Common Blackbird\n"
         whl_path, whl_sha = _make_zip_file(
-            cache_dir / "birdnetlib-0.18.1-py3-none-any.whl",
+            cache_dir / "birdnet_pkg-1.0.0-py3-none-any.whl",
             {
-                "birdnetlib/models/analyzer/V24_Model.tflite": v24_weights,
-                "birdnetlib/models/analyzer/V24_Labels.txt": v24_labels,
+                "birdnet_pkg/models/analyzer/Model_FP16.onnx": pkg_weights,
+                "birdnet_pkg/models/analyzer/Labels.csv": pkg_labels,
             },
         )
         _ = whl_path
-        whl_url = "https://example.invalid/wheels/birdnetlib-0.18.1-py3-none-any.whl"
+        whl_url = "https://example.invalid/wheels/birdnet_pkg-1.0.0-py3-none-any.whl"
 
         # 4. Zenodo-style .zip archive with a decoy file sharing the same basename.
         geo_bytes = b"GEO-ONNX-EXACT-MEMBER" * 16
@@ -3376,26 +3376,26 @@ class TestStage2ModelStaging:
                 "license": "MIT",
             },
             {
-                "id": "birdnet-v24-weights",
-                "path": "birdnet/V24_Model.tflite",
+                "id": "birdnet-pkg-weights",
+                "path": "birdnet/Model_FP16.onnx",
                 "source_url": whl_url,
-                "size_bytes": len(v24_weights),
-                "sha256": hashlib.sha256(v24_weights).hexdigest(),
+                "size_bytes": len(pkg_weights),
+                "sha256": hashlib.sha256(pkg_weights).hexdigest(),
                 "license": "MIT",
                 "archive_url": whl_url,
                 "archive_sha256": whl_sha,
-                "archive_member": "birdnetlib/models/analyzer/V24_Model.tflite",
+                "archive_member": "birdnet_pkg/models/analyzer/Model_FP16.onnx",
             },
             {
-                "id": "birdnet-v24-labels",
-                "path": "birdnet/V24_Labels.txt",
+                "id": "birdnet-pkg-labels",
+                "path": "birdnet/Labels.csv",
                 "source_url": whl_url,
                 "size_bytes": None,
-                "sha256": hashlib.sha256(v24_labels).hexdigest(),
+                "sha256": hashlib.sha256(pkg_labels).hexdigest(),
                 "license": "MIT",
                 "archive_url": whl_url,
                 "archive_sha256": whl_sha,
-                "archive_member": "birdnetlib/models/analyzer/V24_Labels.txt",
+                "archive_member": "birdnet_pkg/models/analyzer/Labels.csv",
             },
             {
                 "id": "birdnet-v3-geo",
@@ -3425,8 +3425,8 @@ class TestStage2ModelStaging:
         expected_map = {
             "birdnet/BirdNET_V3.onnx": onnx_bytes,
             "birdnet/BirdNET_Labels_de.txt": label_bytes,
-            "birdnet/V24_Model.tflite": v24_weights,
-            "birdnet/V24_Labels.txt": v24_labels,
+            "birdnet/Model_FP16.onnx": pkg_weights,
+            "birdnet/Labels.csv": pkg_labels,
             "birdnet/Geo.onnx": geo_bytes,
         }
         for rel, expected in expected_map.items():
@@ -3454,20 +3454,20 @@ class TestStage2ModelStaging:
         member_bytes = b"MODEL-DATA"
         _, whl_sha = _make_zip_file(
             cache_dir / "pkg.whl",
-            {"wrong/prefix/Model.tflite": member_bytes},
+            {"wrong/prefix/Model.onnx": member_bytes},
         )
         whl_url = "https://example.invalid/wheels/pkg.whl"
         models = [
             {
                 "id": "m1",
-                "path": "birdnet/Model.tflite",
+                "path": "birdnet/Model.onnx",
                 "source_url": whl_url,
                 "size_bytes": len(member_bytes),
                 "sha256": hashlib.sha256(member_bytes).hexdigest(),
                 "license": "MIT",
                 "archive_url": whl_url,
                 "archive_sha256": whl_sha,
-                "archive_member": "expected/prefix/Model.tflite",
+                "archive_member": "expected/prefix/Model.onnx",
             }
         ]
         tb, _ = _build_stage2_tarball(tmp_path, stage=2, models=models)
@@ -3482,14 +3482,14 @@ class TestStage2ModelStaging:
         assert "member" in out["error"].lower()
         assert not (root / "opt" / "silvasonic" / "current").exists()
         assert _tree_digest(root / "etc") == etc_before
-        assert not (data_dir / "models" / "birdnet" / "Model.tflite").exists()
+        assert not (data_dir / "models" / "birdnet" / "Model.onnx").exists()
 
     @pytest.mark.parametrize(
         ("bad_path", "bad_member"),
         [
-            ("birdnet/ok.tflite", "../escape.tflite"),
-            ("birdnet/ok.tflite", "/abs/path.tflite"),
-            ("birdnet/ok.tflite", "a/../../escape.tflite"),
+            ("birdnet/ok.onnx", "../escape.onnx"),
+            ("birdnet/ok.onnx", "/abs/path.onnx"),
+            ("birdnet/ok.onnx", "a/../../escape.onnx"),
             ("../escape.onnx", None),
             ("/etc/evil.onnx", None),
         ],
@@ -3994,7 +3994,7 @@ class TestStage2ModelStaging:
         archive_url = "https://example.invalid/files/birdnet.zip"
         member_bytes = b"VERIFIED-ARCHIVE-MODEL-H1"
         arc_path, arc_sha = _make_zip_file(
-            tmp_path / "src" / "birdnet.zip", {"pkg/model.tflite": member_bytes}
+            tmp_path / "src" / "birdnet.zip", {"pkg/model.onnx": member_bytes}
         )
         arc_bytes = arc_path.read_bytes()
 
@@ -4005,14 +4005,14 @@ class TestStage2ModelStaging:
 
         asset = {
             "id": "birdnet-h1",
-            "path": "birdnet/model.tflite",
+            "path": "birdnet/model.onnx",
             "source_url": archive_url,
             "sha256": hashlib.sha256(member_bytes).hexdigest(),
-            "license": "CC-BY-NC-SA-4.0",
+            "license": "Apache-2.0",
             "size_bytes": len(member_bytes),
             "archive_url": archive_url,
             "archive_sha256": arc_sha,
-            "archive_member": "pkg/model.tflite",
+            "archive_member": "pkg/model.onnx",
         }
 
         # Subcase A: Under root (geteuid() == 0), staging dir is NEVER chowned to station user,
@@ -4068,7 +4068,7 @@ class TestStage2ModelStaging:
             assert (flags & required_flags) == required_flags, oct(flags)
             assert mode == 0o600, oct(mode)
             assert dir_fd is not None
-        assert (data_a / "models" / "birdnet" / "model.tflite").read_bytes() == member_bytes
+        assert (data_a / "models" / "birdnet" / "model.onnx").read_bytes() == member_bytes
         assert not list((data_a / "models").glob(".staging-archives-*"))
 
         # Subcase B: Station user swaps .staging-archives-* for a symlink right after mkdir.
@@ -4192,7 +4192,7 @@ class TestStage2ModelStaging:
         member_bytes = b"OFFLINE-ZIP-MEMBER" * 16
         whl_path, whl_sha = _make_zip_file(
             cache_dir / "pkg-1.0.whl",
-            {"pkg/model.tflite": member_bytes},
+            {"pkg/model.onnx": member_bytes},
         )
         _ = whl_path
         whl_url = "https://example.invalid/wheels/pkg-1.0.whl"
@@ -4207,14 +4207,14 @@ class TestStage2ModelStaging:
             },
             {
                 "id": "archive-model",
-                "path": "birdnet/model.tflite",
+                "path": "birdnet/model.onnx",
                 "source_url": whl_url,
                 "size_bytes": len(member_bytes),
                 "sha256": hashlib.sha256(member_bytes).hexdigest(),
                 "license": "MIT",
                 "archive_url": whl_url,
                 "archive_sha256": whl_sha,
-                "archive_member": "pkg/model.tflite",
+                "archive_member": "pkg/model.onnx",
             },
         ]
         tb, rel_id = _build_stage2_tarball(tmp_path, stage=2, models=models)
@@ -4304,7 +4304,7 @@ class TestStage2ModelStaging:
         assert out_ok["models"]["fetched"] == 2
         assert out_ok["models"]["offline"] is True
         assert (data_dir / "models" / "birdnet" / "direct.onnx").read_bytes() == direct_bytes
-        assert (data_dir / "models" / "birdnet" / "model.tflite").read_bytes() == member_bytes
+        assert (data_dir / "models" / "birdnet" / "model.onnx").read_bytes() == member_bytes
 
 
 def _create_station_sqlite_db(

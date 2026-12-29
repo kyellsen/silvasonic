@@ -422,7 +422,7 @@ def create_standin_models_cache(cache_dir: Path) -> tuple[list[dict[str, Any]], 
 
     whl_name = "box-standin-models-1.0.whl"
     whl_path = cache_dir / whl_name
-    member_name = "pkg/box-standin-member.tflite"
+    member_name = "pkg/box-standin-member.onnx"
     with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zinfo = zipfile.ZipInfo(member_name, date_time=(2026, 12, 21, 0, 0, 0))
         zf.writestr(zinfo, member_bytes)
@@ -440,7 +440,7 @@ def create_standin_models_cache(cache_dir: Path) -> tuple[list[dict[str, Any]], 
         },
         {
             "id": "box-standin-archive",
-            "path": "birdnet/box-standin-member.tflite",
+            "path": "birdnet/box-standin-member.onnx",
             "source_url": whl_url,
             "size_bytes": len(member_bytes),
             "sha256": hashlib.sha256(member_bytes).hexdigest(),

@@ -1253,8 +1253,8 @@ class TestSchemaBoundaryInvariants:
     def test_model_asset_source_url_accepts_standard_https_url(self) -> None:
         asset = ModelAsset(
             id="model-test",
-            path="birdnet/v2.4/model.onnx",
-            source_url="https://example.invalid/models/v2.4/model.onnx?rev=1#sha",
+            path="birdnet/v3.0/model.onnx",
+            source_url="https://example.invalid/models/v3.0/model.onnx?rev=1#sha",
             size_bytes=128,
             sha256="a" * 64,
             license="MIT",
@@ -1312,19 +1312,19 @@ class TestReleaseManifestV11ModelAsset:
             **base,
             "models": [
                 {
-                    "id": "birdnet-v24-label-de",
-                    "path": "birdnet/BirdNET_GLOBAL_6K_V2.4_Labels_de.txt",
-                    "source_url": "https://example.invalid/labels/V2.4/Labels_de.txt",
+                    "id": "birdnet-v3-license",
+                    "path": "birdnet/MODEL_LICENSE.txt",
+                    "source_url": "https://example.invalid/models/MODEL_LICENSE.txt",
                     "sha256": "1" * 64,
-                    "license": "CC-BY-NC-SA-4.0",
+                    "license": "Apache-2.0",
                 },
                 {
-                    "id": "birdnet-v24-label-fr",
-                    "path": "birdnet/BirdNET_GLOBAL_6K_V2.4_Labels_fr.txt",
-                    "source_url": "https://example.invalid/labels/V2.4/Labels_fr.txt",
+                    "id": "birdnet-v3-labels",
+                    "path": "birdnet/BirdNET+_V3.0_Global_12K_Labels.csv",
+                    "source_url": "https://example.invalid/models/Labels.csv",
                     "size_bytes": None,
                     "sha256": "2" * 64,
-                    "license": "CC-BY-NC-SA-4.0",
+                    "license": "Apache-2.0",
                 },
                 {
                     "id": "birdnet-v3-geomodel",
@@ -2039,8 +2039,8 @@ class TestSlotBundleContract:
             },
             "models": [
                 {
-                    "id": "birdnet-v2.4",
-                    "path": "birdnet/v2.4/model.tflite",
+                    "id": "birdnet-v3.0-10k-bnl-fp16",
+                    "path": "birdnet/BirdNET+_V3.0_Global_10K_FP16_BNL.onnx",
                     "sha256": "c" * 64,
                     "size_bytes": 12345678,
                 }

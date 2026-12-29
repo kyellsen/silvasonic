@@ -273,7 +273,6 @@ class TestBuildVenvVerification:
             "silvasonic.core.database.migrate",
             "silvasonic.core.database.recover",
             "onnxruntime",
-            "ai_edge_litert",
             "numpy",
             "soundfile",
             "soxr",
@@ -382,34 +381,6 @@ class TestBuildVenvVerification:
             bundled_sonames=set(),
         )
         assert any("libunexpected_host.so.9" in err for err in errors)
-
-        # Optional ai_edge_litert vendor NPU plugins allow vendor SDK DT_NEEDED,
-        # but still enforce the GLIBC <= 2.41 ceiling.
-        vendor_rel = (
-            "venv/lib/python3.14/site-packages/ai_edge_litert/vendors/qualcomm/"
-            "compiler/libLiteRtCompilerPlugin_Qualcomm.so"
-        )
-        vendor_d = " 0x0000000000000001 (NEEDED) Shared library: [libQnnHtp.so]\n"
-        assert (
-            build_venv.check_elf_abi_outputs(
-                rel_path=vendor_rel,
-                so_path=release_dir / vendor_rel,
-                release_dir=release_dir,
-                readelf_d=vendor_d,
-                readelf_v="  0x0010:   Name: GLIBC_2.14  Flags: none  Version: 2\n",
-                bundled_sonames=set(),
-            )
-            == []
-        )
-        vendor_glibc_err = build_venv.check_elf_abi_outputs(
-            rel_path=vendor_rel,
-            so_path=release_dir / vendor_rel,
-            release_dir=release_dir,
-            readelf_d=vendor_d,
-            readelf_v="  0x0010:   Name: GLIBC_2.42  Flags: none  Version: 2\n",
-            bundled_sonames=set(),
-        )
-        assert any("GLIBC_2.42" in err for err in vendor_glibc_err)
 
     def test_verify_tree_abi_walks_venv_and_python_elfs(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

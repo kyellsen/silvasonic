@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import pytest
 from silvasonic.birdnet import service as birdnet_service
-from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K, BIRDNET_V2_4
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, BIRDNET_PLUS_V3_0_12K
 from silvasonic.birdnet.service import BirdNETService, memory_max_mib
 from silvasonic.birdnet.settings import BirdnetEnvSettings
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
@@ -159,7 +159,7 @@ class TestCgroupV2MemoryMaxReader:
     @pytest.mark.parametrize(
         ("unit_limit_mib", "expected_model"),
         [
-            (512, BIRDNET_V2_4.key),
+            (768, BIRDNET_PLUS_V3_0_10K_BNL.key),
             (1088, BIRDNET_PLUS_V3_0_12K.key),
         ],
     )
@@ -263,7 +263,7 @@ class TestBirdnetNativePaths:
         assert svc.recordings_dir == tmp_path / "recorder"
         assert svc.clips_dir == tmp_path / "birdnet" / "clips"
 
-        await svc._activate_model(BIRDNET_V2_4.key)
+        await svc._activate_model(BIRDNET_PLUS_V3_0_12K.key)
         assert model_runtime.load_engine.call_args.args[1] == expected_dir
         assert model_runtime.read_label_table.call_args.args[1] == expected_dir
 

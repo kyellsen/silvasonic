@@ -52,28 +52,6 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CHUNK_BYTES = 1024 * 1024
 _DEFAULT_TIMEOUT_S = 120.0
 
-#: PIN-5: birdnetlib==0.18.1 wheel carrying BirdNET V2.4 weights and English labels.
-PIN5_WHEEL_URL = (
-    "https://files.pythonhosted.org/packages/6a/0e/"
-    "40f2109f86702e4da61eaf13d06a0af9ad38f8a614216d7f027ee0845c34/"
-    "birdnetlib-0.18.1-py3-none-any.whl"
-)
-PIN5_WHEEL_SHA256 = "d2283e5f747ee181b90c41b88a247ee5570152b1ad0298242bda820871d33c49"
-PIN5_WHEEL_MEMBERS: dict[str, tuple[str, str]] = {
-    "BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite": (
-        "birdnet-v2.4-weights",
-        "birdnetlib/models/analyzer/BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite",
-    ),
-    "BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite": (
-        "birdnet-v2.4-meta",
-        "birdnetlib/models/analyzer/BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite",
-    ),
-    "BirdNET_GLOBAL_6K_V2.4_Labels.txt": (
-        "birdnet-v2.4-labels-en",
-        "birdnetlib/models/analyzer/BirdNET_GLOBAL_6K_V2.4_Labels.txt",
-    ),
-}
-
 #: BirdNET+ V3.0 direct Zenodo asset IDs (hashes and sizes read from repo pins).
 _V3_DIRECT_IDS: dict[str, str] = {
     "BirdNET+_V3.0_Global_12K_FP32.onnx": "birdnet-v3.0-12k-fp32",
@@ -113,10 +91,6 @@ PIN6_ARCHIVE_MEMBERS: dict[str, tuple[str, str, str]] = {
 
 #: Attribution and licence notices copied beside fetched model files.
 NOTICE_FILES: dict[str, tuple[str, str]] = {
-    "birdnet": (
-        "services/birdnet/notices/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt",
-        "birdnet/BirdNET_GLOBAL_6K_V2.4_NOTICE.txt",
-    ),
     "bats": (
         "services/bats/models/ATTRIBUTION.md",
         "bats/ATTRIBUTION.md",
@@ -275,14 +249,6 @@ def _extract_zenodo_record(source_url: str) -> str:
     return match.group(1)
 
 
-def _language_id_suffix(filename: str) -> str:
-    prefix = "BirdNET_GLOBAL_6K_V2.4_Labels_"
-    if not (filename.startswith(prefix) and filename.endswith(".txt")):
-        raise ModelAssetError(f"unexpected V2.4 common-name filename: {filename!r}")
-    raw = filename[len(prefix) : -len(".txt")]
-    return raw.lower().replace("_", "-")
-
-
 def build_catalog(repo_root: Path = PROJECT_ROOT) -> list[Any]:
     """Build the validated ``list[ModelAsset]`` directly from single-source repo pins."""
     from silvasonic.bats import model as bats_model
@@ -292,58 +258,11 @@ def build_catalog(repo_root: Path = PROJECT_ROOT) -> list[Any]:
     birdnet_pkg_dir = repo_root / "services" / "birdnet" / "src" / "silvasonic" / "birdnet"
     assets: list[ModelAsset] = []
 
-    # 1. BirdNET V2.4 core files (PIN-5 wheel).
-    v24_files: dict[str, Any] = {}
-    for pinned in birdnet_models.BIRDNET_V2_4.models:
-        for pinned_file in pinned.files:
-            v24_files.setdefault(pinned_file.name, pinned_file)
-    if set(v24_files) != set(PIN5_WHEEL_MEMBERS):
-        raise ModelAssetError(
-            f"BirdNET V2.4 pinned files {sorted(v24_files)} differ from PIN-5 members "
-            f"{sorted(PIN5_WHEEL_MEMBERS)}"
-        )
-    for filename, (asset_id, member_path) in PIN5_WHEEL_MEMBERS.items():
-        pf = v24_files[filename]
-        assets.append(
-            ModelAsset(
-                id=asset_id,
-                path=f"birdnet/{filename}",
-                source_url=PIN5_WHEEL_URL,
-                size_bytes=pf.size_bytes,
-                sha256=pf.sha256,
-                license=birdnet_models.BIRDNET_V2_4.acoustic.license,
-                archive_url=PIN5_WHEEL_URL,
-                archive_sha256=PIN5_WHEEL_SHA256,
-                archive_member=member_path,
-            )
-        )
-
-    # 2. BirdNET V2.4 37-language common-name label files (SHA-256 only -> size_bytes=None).
-    v24_commit = birdnet_models.V24_COMMON_NAMES_COMMIT
-    v24_common = _read_sha256_file(birdnet_pkg_dir / "v24_common_names.sha256")
-    for filename, digest in v24_common:
-        url = (
-            f"https://raw.githubusercontent.com/birdnet-team/BirdNET-Analyzer/"
-            f"{v24_commit}/birdnet_analyzer/labels/V2.4/{filename}"
-        )
-        assets.append(
-            ModelAsset(
-                id=f"birdnet-v2.4-labels-{_language_id_suffix(filename)}",
-                path=f"birdnet/{filename}",
-                source_url=url,
-                size_bytes=None,
-                sha256=digest,
-                license=birdnet_models.BIRDNET_V2_4.acoustic.license,
-            )
-        )
-
-    # 3. BirdNET+ V3.0 standalone direct downloads and archive-extracted files (PIN-6).
+    # 1. BirdNET+ V3.0 standalone direct downloads and archive-extracted files (PIN-6).
     v3_record = _extract_zenodo_record(birdnet_models.BIRDNET_PLUS_V3_0_12K.acoustic.source_url)
     v3_license = birdnet_models.BIRDNET_PLUS_V3_0_12K.acoustic.license
     v3_pinned: dict[str, Any] = {}
     for model in birdnet_models.PINNED.values():
-        if model.runtime != "onnx":
-            continue
         for pinned in model.models:
             for pinned_file in pinned.files:
                 v3_pinned.setdefault(pinned_file.name, pinned_file)
@@ -408,7 +327,7 @@ def build_catalog(repo_root: Path = PROJECT_ROOT) -> list[Any]:
             )
         )
 
-    # 4. BSG-BAT v0.21 (direct HTTPS download).
+    # 2. BSG-BAT v0.21 (direct HTTPS download).
     assets.append(
         ModelAsset(
             id="bats-bsg-bat-0.21-weights",

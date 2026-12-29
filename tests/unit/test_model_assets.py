@@ -5,9 +5,9 @@ Verifies:
   and ``fetch`` run without third-party dependencies on a station.
 - ``export-manifest`` produces valid ``ModelAsset`` entries validated against
   ``contracts/release-manifest/schema.json`` and matching every pin in
-  ``silvasonic.birdnet.models``, ``v24_common_names.sha256``,
-  ``v3_downloads.sha256``, ``v3_unpacked.sha256``, and ``silvasonic.bats.model``
-  with zero duplicated file hashes and verbatim PIN-5 / PIN-6 archive pins.
+  ``silvasonic.birdnet.models``, ``v3_downloads.sha256``,
+  ``v3_unpacked.sha256``, and ``silvasonic.bats.model`` with zero duplicated
+  file hashes and verbatim PIN-6 archive pins.
 - ``verify`` catches missing files, wrong byte size (when pinned), bit-flipped
   content (both with and without ``size_bytes``), and unsafe paths.
 - ``fetch --cache-dir`` atomically populates direct files, ``size_bytes=None``
@@ -42,24 +42,6 @@ import model_assets  # noqa: E402
 
 _SCHEMA_PATH = _ROOT / "contracts" / "release-manifest" / "schema.json"
 _BIRDNET_DIR = _ROOT / "services" / "birdnet" / "src" / "silvasonic" / "birdnet"
-
-_PIN5_URL = (
-    "https://files.pythonhosted.org/packages/6a/0e/"
-    "40f2109f86702e4da61eaf13d06a0af9ad38f8a614216d7f027ee0845c34/"
-    "birdnetlib-0.18.1-py3-none-any.whl"
-)
-_PIN5_SHA256 = "d2283e5f747ee181b90c41b88a247ee5570152b1ad0298242bda820871d33c49"
-_PIN5_MEMBERS: dict[str, str] = {
-    "BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite": (
-        "birdnetlib/models/analyzer/BirdNET_GLOBAL_6K_V2.4_Model_FP32.tflite"
-    ),
-    "BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite": (
-        "birdnetlib/models/analyzer/BirdNET_GLOBAL_6K_V2.4_MData_Model_V2_FP16.tflite"
-    ),
-    "BirdNET_GLOBAL_6K_V2.4_Labels.txt": (
-        "birdnetlib/models/analyzer/BirdNET_GLOBAL_6K_V2.4_Labels.txt"
-    ),
-}
 
 _PIN6_ARCHIVES: dict[str, str] = {
     "BirdNET+_Geomodel_V3.0.5_Global_14K.zip": (
@@ -168,7 +150,7 @@ class TestModelAssetsCatalog:
         assert exit_code == 0
         exported = json.loads(out_file.read_text(encoding="utf-8"))
         assert isinstance(exported, list)
-        assert len(exported) == 50
+        assert len(exported) == 10
 
         manifest_doc = {
             "contract_version": 1,
@@ -204,46 +186,16 @@ class TestModelAssetsCatalog:
                 assert item.source_url == item.archive_url
                 assert item.archive_member is not None
 
-    def test_catalog_matches_every_repo_pin_and_pin5_pin6_with_zero_drift(self) -> None:
+    def test_catalog_matches_every_repo_pin_and_pin6_with_zero_drift(self) -> None:
         exported = model_assets.export_manifest_dicts(_ROOT)
         by_path = {entry["path"]: entry for entry in exported}
 
-        # 1. BirdNET V2.4 core files (PIN-5 wheel).
-        v24_pinned = {
-            f.name: f for pinned in birdnet_models.BIRDNET_V2_4.models for f in pinned.files
-        }
-        assert set(v24_pinned) == set(_PIN5_MEMBERS)
-        for name, pinned_file in v24_pinned.items():
-            asset = by_path[f"birdnet/{name}"]
-            assert asset["sha256"] == pinned_file.sha256
-            assert asset["size_bytes"] == pinned_file.size_bytes
-            assert asset["license"] == "CC-BY-NC-SA-4.0"
-            assert asset["source_url"] == _PIN5_URL
-            assert asset["archive_url"] == _PIN5_URL
-            assert asset["archive_sha256"] == _PIN5_SHA256
-            assert asset["archive_member"] == _PIN5_MEMBERS[name]
-
-        # 2. BirdNET V2.4 37-language labels (size_bytes omitted / None).
-        v24_common = _read_sha256_file(_BIRDNET_DIR / "v24_common_names.sha256")
-        assert len(v24_common) == 37
-        for name, digest in v24_common.items():
-            asset = by_path[f"birdnet/{name}"]
-            assert asset["sha256"] == digest
-            assert asset.get("size_bytes") is None
-            assert asset["license"] == "CC-BY-NC-SA-4.0"
-            assert asset.get("archive_url") is None
-            assert asset["source_url"] == (
-                "https://raw.githubusercontent.com/birdnet-team/BirdNET-Analyzer/"
-                f"{birdnet_models.V24_COMMON_NAMES_COMMIT}/birdnet_analyzer/labels/V2.4/{name}"
-            )
-
-        # 3. BirdNET+ V3.0 standalone downloads + archive-extracted files (PIN-6).
+        # 1. BirdNET+ V3.0 standalone downloads + archive-extracted files (PIN-6).
         v3_downloads = _read_sha256_file(_BIRDNET_DIR / "v3_downloads.sha256")
         v3_unpacked = _read_sha256_file(_BIRDNET_DIR / "v3_unpacked.sha256")
         v3_pinned = {
             f.name: f
             for model in birdnet_models.PINNED.values()
-            if model.runtime == "onnx"
             for pinned in model.models
             for f in pinned.files
         }
@@ -276,7 +228,7 @@ class TestModelAssetsCatalog:
             assert asset["archive_sha256"] == _PIN6_ARCHIVES[zip_name]
             assert asset["archive_member"] == member_path
 
-        # 4. BSG-BAT v0.21.
+        # 2. BSG-BAT v0.21.
         bat_asset = by_path[f"bats/{bats_model.MODEL_FILE}"]
         assert bat_asset["sha256"] == bats_model.MODEL_SHA256
         assert bat_asset["size_bytes"] == bats_model.MODEL_SIZE_BYTES
@@ -286,9 +238,7 @@ class TestModelAssetsCatalog:
 
         # Exact coverage: zero missing, zero extra.
         expected_paths = (
-            {f"birdnet/{n}" for n in v24_pinned}
-            | {f"birdnet/{n}" for n in v24_common}
-            | {f"birdnet/{n}" for n in direct_v3}
+            {f"birdnet/{n}" for n in direct_v3}
             | {f"birdnet/{n}" for n in v3_unpacked}
             | {f"bats/{bats_model.MODEL_FILE}"}
         )
@@ -298,7 +248,6 @@ class TestModelAssetsCatalog:
         source = (_SCRIPTS / "model_assets.py").read_text(encoding="utf-8")
         repo_hashes = {
             bats_model.MODEL_SHA256,
-            *_read_sha256_file(_BIRDNET_DIR / "v24_common_names.sha256").values(),
             *_read_sha256_file(_BIRDNET_DIR / "v3_downloads.sha256").values(),
             *_read_sha256_file(_BIRDNET_DIR / "v3_unpacked.sha256").values(),
             *(
@@ -312,6 +261,38 @@ class TestModelAssetsCatalog:
         assert duplicated == [], (
             f"model_assets.py must read hashes from single sources, found duplicates: {duplicated}"
         )
+
+    def test_contract_examples_match_pinned_digests_and_sizes(self) -> None:
+        """Every valid contract example naming a pinned model file matches its real pin."""
+        pinned_by_name = {
+            f.name: f
+            for model in birdnet_models.PINNED.values()
+            for pinned in model.models
+            for f in pinned.files
+        }
+        mismatches: list[str] = []
+        example_dirs = (
+            _ROOT / "contracts" / "release-manifest" / "examples",
+            _ROOT / "contracts" / "slot-bundle" / "examples",
+        )
+        for directory in example_dirs:
+            for path in sorted(directory.glob("valid_*.json")):
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                rel = path.relative_to(_ROOT).as_posix()
+                for entry in doc.get("models", []):
+                    name = Path(entry["path"]).name
+                    pin = pinned_by_name.get(name)
+                    if pin is None:
+                        continue
+                    sha = entry.get("sha256")
+                    if isinstance(sha, str) and len(set(sha)) > 1 and sha != pin.sha256:
+                        mismatches.append(f"{rel} ({name}): sha256 {sha} != pin {pin.sha256}")
+                    size = entry.get("size_bytes")
+                    if size is not None and size != pin.size_bytes:
+                        mismatches.append(
+                            f"{rel} ({name}): size_bytes {size} != pin {pin.size_bytes}"
+                        )
+        assert mismatches == [], "Contract example pin mismatches:\n" + "\n".join(mismatches)
 
 
 @pytest.mark.unit
@@ -503,7 +484,6 @@ class TestModelAssetsFetch:
         assert (models_dir / "bats" / "bat.onnx").read_bytes() == direct_bytes
         assert (models_dir / "birdnet" / "labels_de.txt").read_bytes() == label_bytes
         assert (models_dir / "birdnet" / "model.onnx").read_bytes() == member_bytes
-        assert (models_dir / "birdnet" / "BirdNET_GLOBAL_6K_V2.4_NOTICE.txt").is_file()
         assert (models_dir / "bats" / "ATTRIBUTION.md").is_file()
         assert (
             model_assets.main(

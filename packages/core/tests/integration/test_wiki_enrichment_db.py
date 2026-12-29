@@ -69,7 +69,7 @@ class TestMultiAnalyzerEnrichmentOnRealSqlite:
                     Species(
                         id="turdus-merula",
                         analyzer="birdnet",
-                        label_set="birdnet-v2.4",
+                        label_set="birdnet-plus-3-0-global-12k",
                         label="Turdus merula_Eurasian Blackbird",
                         scientific_name="Turdus merula",
                         common_names={"en": "Eurasian Blackbird", "de": "Amsel"},
@@ -140,7 +140,7 @@ class TestMultiAnalyzerEnrichmentOnRealSqlite:
                         Species(
                             id="turdus-merula",
                             analyzer="birdnet",
-                            label_set="birdnet-v2.4",
+                            label_set="birdnet-plus-3-0-global-12k",
                             label="Turdus merula_Eurasian Blackbird",
                             scientific_name="Turdus merula",
                             common_names={"en": "Eurasian Blackbird"},
@@ -150,7 +150,7 @@ class TestMultiAnalyzerEnrichmentOnRealSqlite:
                         Species(
                             id="erithacus-rubecula",
                             analyzer="birdnet",
-                            label_set="birdnet-v2.4",
+                            label_set="birdnet-plus-3-0-global-12k",
                             label="Erithacus rubecula_European Robin",
                             scientific_name="Erithacus rubecula",
                             common_names={"en": "European Robin"},
@@ -232,7 +232,7 @@ class TestMultiAnalyzerEnrichmentOnRealSqlite:
                     Species(
                         id="turdus-merula",
                         analyzer="birdnet",
-                        label_set="birdnet-v2.4",
+                        label_set="birdnet-plus-3-0-global-12k",
                         label="Turdus merula_Eurasian Blackbird",
                         scientific_name="Turdus merula",
                         common_names={"en": "Eurasian Blackbird"},

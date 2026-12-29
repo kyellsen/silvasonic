@@ -1,19 +1,18 @@
-"""The runtimes that run a model's files: LiteRT for V2.4, ONNX Runtime for V3.0.
+"""ONNX Runtime inference for BirdNET+ V3.0 acoustic and range models.
 
-The worker sees two things of a model: an :class:`AcousticEngine`, which
-turns one window of audio into a score per class, and a :class:`RangeModel`,
-which says how plausible each species is at a place and week.  What differs
-between the runtimes stays here: V2.4 returns logits, V3.0 probabilities with
-the sigmoid in its graph; V2.4 hears 48 kHz, V3.0 32 kHz.
+:class:`OnnxEngine` turns one 32 kHz audio window into a score per class, and
+:class:`OnnxRangeModel` reports how plausible each species is at a place and
+week.  V3.0's graph ends in the sigmoid, so :func:`rescale_probabilities`
+applies the ``sensitivity`` setting as a slope on the logit.
 
 The Recorder delivers 48 kHz (ADR-0011) and is not touched for a model that
-needs another rate: the worker resamples (:func:`resample`).
+hears 32 kHz: the worker resamples (:func:`resample`).
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import numpy as np
 import soxr
@@ -54,46 +53,6 @@ def resample(audio: np.ndarray, from_hz: int, to_hz: int) -> np.ndarray:
     return soxr.resample(audio, from_hz, to_hz, quality="HQ").astype(np.float32, copy=False)
 
 
-class AcousticEngine(Protocol):
-    """One acoustic model, ready to score windows."""
-
-    #: The rate of the audio it takes.
-    sample_rate_hz: int
-    #: The length of one window at that rate.
-    window_samples: int
-
-    def scores(self, window: np.ndarray, sensitivity: float) -> np.ndarray:
-        """A score from 0 to 1 per class for one window of ``window_samples``."""
-        ...
-
-
-class RangeModel(Protocol):
-    """A model of which species occur where and when."""
-
-    def probabilities(self, latitude: float, longitude: float, week: int) -> np.ndarray:
-        """One value per class of the range model, for a place and a BirdNET week (1 to 48)."""
-        ...
-
-
-class LiteRtEngine:
-    """A LiteRT interpreter whose output is logits (BirdNET V2.4)."""
-
-    def __init__(self, interpreter: Any, sample_rate_hz: int, window_samples: int) -> None:
-        """Wrap an interpreter whose tensors are allocated."""
-        self.interpreter = interpreter
-        self.sample_rate_hz = sample_rate_hz
-        self.window_samples = window_samples
-        self._input = interpreter.get_input_details()[0]["index"]
-        self._output = interpreter.get_output_details()[0]["index"]
-
-    def scores(self, window: np.ndarray, sensitivity: float) -> np.ndarray:
-        """Run the window and apply the sensitivity to the logits."""
-        self.interpreter.set_tensor(self._input, window.reshape(1, self.window_samples))
-        self.interpreter.invoke()
-        logits = self.interpreter.get_tensor(self._output)[0]
-        return flat_sigmoid(logits, adjusted_sensitivity(sensitivity))
-
-
 class OnnxEngine:
     """An ONNX Runtime session whose output is probabilities (BirdNET+ V3.0)."""
 
@@ -109,24 +68,6 @@ class OnnxEngine:
         batch = window.reshape(1, self.window_samples).astype(np.float32, copy=False)
         probabilities = self.session.run(["predictions"], {self._input: batch})[0][0]
         return rescale_probabilities(probabilities, adjusted_sensitivity(sensitivity))
-
-
-class LiteRtRangeModel:
-    """BirdNET V2.4's meta model."""
-
-    def __init__(self, interpreter: Any) -> None:
-        """Wrap an interpreter whose tensors are allocated."""
-        self.interpreter = interpreter
-        self._input = interpreter.get_input_details()[0]["index"]
-        self._output = interpreter.get_output_details()[0]["index"]
-
-    def probabilities(self, latitude: float, longitude: float, week: int) -> np.ndarray:
-        """Run the place and week."""
-        self.interpreter.set_tensor(
-            self._input, np.array([[latitude, longitude, week]], dtype=np.float32)
-        )
-        self.interpreter.invoke()
-        return self.interpreter.get_tensor(self._output)[0]
 
 
 class OnnxRangeModel:
@@ -166,26 +107,14 @@ def _onnx_session(path: Path, threads: int) -> Any:
     return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
 
-def _litert_interpreter(path: Path, threads: int) -> Any:
-    from ai_edge_litert.interpreter import Interpreter
-
-    interpreter = Interpreter(model_path=str(path), num_threads=threads)
-    interpreter.allocate_tensors()
-    return interpreter
-
-
-def load_engine(model: BirdnetModel, model_dir: Path, threads: int) -> AcousticEngine:
+def load_engine(model: BirdnetModel, model_dir: Path, threads: int) -> OnnxEngine:
     """Load the acoustic model of ``model`` from its pinned weights in ``model_dir``."""
     path = model_dir / model.acoustic.weights.name
     window = int(model.window_s * model.sample_rate_hz)
-    if model.runtime == "onnx":
-        return OnnxEngine(_onnx_session(path, threads), model.sample_rate_hz, window)
-    return LiteRtEngine(_litert_interpreter(path, threads), model.sample_rate_hz, window)
+    return OnnxEngine(_onnx_session(path, threads), model.sample_rate_hz, window)
 
 
-def load_range_model(model: BirdnetModel, model_dir: Path) -> RangeModel:
+def load_range_model(model: BirdnetModel, model_dir: Path) -> OnnxRangeModel:
     """Load the range model of ``model``, on one thread: it runs once per week and place."""
     path = model_dir / model.geo.weights.name
-    if model.runtime == "onnx":
-        return OnnxRangeModel(_onnx_session(path, 1))
-    return LiteRtRangeModel(_litert_interpreter(path, 1))
+    return OnnxRangeModel(_onnx_session(path, 1))

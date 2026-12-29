@@ -86,8 +86,8 @@ class TestBuildSlotBundle:
         models_file = tmp_path / "models.json"
         models_payload: list[dict[str, Any]] = [
             {
-                "id": "birdnet-v2.4",
-                "path": "birdnet/v2.4/model.tflite",
+                "id": "birdnet-v3.0-10k-bnl-fp16",
+                "path": "birdnet/model.onnx",
                 "sha256": hashlib.sha256(b"fake-model").hexdigest(),
                 "size_bytes": 10,
             }
@@ -203,8 +203,8 @@ class TestBuildSlotBundle:
 
         key_path, cert_path = _generate_temp_signing_pair(tmp_path)
         wanted = {
-            "id": "birdnet-v2.4",
-            "path": "birdnet/v2.4/model.tflite",
+            "id": "birdnet-v3.0-10k-bnl-fp16",
+            "path": "birdnet/model.onnx",
             "sha256": hashlib.sha256(b"fake-model").hexdigest(),
             "size_bytes": 10,
         }

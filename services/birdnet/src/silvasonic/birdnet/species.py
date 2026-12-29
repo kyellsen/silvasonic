@@ -8,24 +8,18 @@ model with a class of that scientific name.  The row names the label set it
 was made from.
 
 Its ``category`` is the taxon group of the class and comes from the label
-set's taxonomy, never from the shape of the label.  BirdNET V2.4 publishes no
-taxonomy: its classes are birds, except those listed in
-``taxonomy/birdnet_2_4.csv``.
+set's taxonomy, never from the shape of the label.
 """
 
 from __future__ import annotations
 
-import csv
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import cache
-from importlib import resources
 from typing import Any
 
 from silvasonic.core.database.models.species import Species
 from silvasonic.core.database.session import get_read_session, get_session
 from silvasonic.core.schemas.species import (
-    SPECIES_CATEGORIES,
     SpeciesCategory,
     SpeciesRecordType,
     record_type_of,
@@ -51,7 +45,7 @@ class ModelLabel:
     category: SpeciesCategory
     #: The common name by language tag, as far as the label set gives one.
     common_names: Mapping[str, str] = field(default_factory=dict)
-    #: As the label set states it; ``None`` where it states none (V2.4).
+    #: As the label set states it; ``None`` falls back to :func:`record_type_of`.
     stated_record_type: SpeciesRecordType | None = None
 
     @property
@@ -74,31 +68,6 @@ def split_label(label: str) -> tuple[str, str]:
 def label_species_id(label: str) -> str:
     """The ``species.id`` a BirdNET label stands for."""
     return species_id(split_label(label)[0])
-
-
-@cache
-def v24_non_birds() -> Mapping[str, SpeciesCategory]:
-    """The classes of BirdNET V2.4 that are not birds, by scientific name."""
-    table: dict[str, SpeciesCategory] = {}
-    source = resources.files("silvasonic.birdnet") / "taxonomy" / "birdnet_2_4.csv"
-    for row in csv.DictReader(source.read_text(encoding="utf-8").splitlines()):
-        category = row["category"]
-        if category not in SPECIES_CATEGORIES:
-            msg = f"taxonomy/birdnet_2_4.csv: unknown category {category!r}"
-            raise ValueError(msg)
-        table[row["scientific_name"]] = category  # ty: ignore[invalid-assignment]
-    return table
-
-
-def v24_label(label: str) -> ModelLabel:
-    """Describe a class of BirdNET V2.4 from its label and the taxonomy table."""
-    scientific, common = split_label(label)
-    return ModelLabel(
-        label=label,
-        scientific_name=scientific,
-        category=v24_non_birds().get(scientific, "bird"),
-        common_names={"en": common} if common else {},
-    )
 
 
 def species_row(model_label: ModelLabel, label_set: str) -> dict[str, Any]:
@@ -132,9 +101,9 @@ async def common_names_to_add(
     """The names each BirdNET row of a class lacks, by row id; rows that lack none are left out.
 
     A row is matched by its ``species_id``, the slug of the scientific name,
-    whatever label set made it: a station's rows from V2.4 gain V3.0's
-    languages when V3.0 loads.  Where two classes of the label set share a
-    scientific name, the first one's names count.
+    whatever label set made it: historical species rows from older label sets
+    gain V3.0's languages when V3.0 loads.  Where two classes of the label set
+    share a scientific name, the first one's names count.
 
     Only reads: run it in a :func:`get_read_session`, which takes no write lock.
     """

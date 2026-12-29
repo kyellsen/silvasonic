@@ -46,7 +46,6 @@ _FORBIDDEN_MODULES = (
     "soundfile",
     "soxr",
     "onnxruntime",
-    "ai_edge_litert",
     "torch",
 )
 #: Warm-cache idle RSS requirement (Ruling E-1): ~86 MiB measured when reading
@@ -519,6 +518,7 @@ class TestBirdNETMarkerLifecycle:
     ) -> None:
         """Removing marker while held on init failure returns BirdNET to healthy idle."""
         svc, marker_file = _make_marker_service(tmp_path, monkeypatch, marker_required=True)
+        svc.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         model_runtime.load_engine.side_effect = [RuntimeError("weights missing"), MagicMock()]
 
         with (
@@ -627,7 +627,6 @@ FORBIDDEN = (
     "soundfile",
     "soxr",
     "onnxruntime",
-    "ai_edge_litert",
     "torch",
     "httpx",
 )
@@ -658,11 +657,20 @@ async def _main():
     finished = asyncio.Event()
     recorded_detections = []
 
+    from silvasonic.birdnet.species import ModelLabel
+
     class _FakeTable:
-        labels = ("Turdus merula_Eurasian Blackbird",)
+        labels = (
+            ModelLabel(
+                label="Turdus merula_Eurasian Blackbird",
+                scientific_name="Turdus merula",
+                category="bird",
+                common_names={"en": "Eurasian Blackbird"},
+            ),
+        )
         names = ["Turdus merula_Eurasian Blackbird"]
         def by_name(self):
-            return {}
+            return {label.label: label for label in self.labels}
 
     class _FakeEngine:
         sample_rate_hz = 48_000

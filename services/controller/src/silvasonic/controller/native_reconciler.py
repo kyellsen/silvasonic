@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 import structlog
 from pydantic import ValidationError
+from silvasonic.controller import birdnet_model
 from silvasonic.controller.device_scanner import DeviceScanError, DeviceScanner
 from silvasonic.controller.microphone_repository import (
     mark_microphone_disconnected,
@@ -47,11 +48,12 @@ from silvasonic.controller.worker_markers import (
     evaluate_worker_module_states,
 )
 from silvasonic.core.database.models.profiles import MicrophoneProfile as MicProfileDB
-from silvasonic.core.database.models.system import Microphone
+from silvasonic.core.database.models.system import Microphone, SettingsSection
 from silvasonic.core.database.session import get_session as get_session
 from silvasonic.core.paths import recorder_config_dir as default_recorder_config_dir
 from silvasonic.core.paths import recorder_dir as default_recorder_dir
 from silvasonic.core.runtime_status import Freshness, RuntimeSettings, read_status_files
+from silvasonic.core.schemas.birdnet_models import AUTO
 from silvasonic.core.schemas.recorder import RecorderConfig
 from silvasonic.core.schemas.status import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -811,6 +813,7 @@ class NativeReconciliationLoop(ReconciliationCore):
         self._last_desired_recorders: list[str] = []
         self._last_enabled_workers: list[str] = []
         self._missing_worker_modules: frozenset[str] = frozenset()
+        self._last_birdnet_fault: str | None = None
 
     @property
     def last_desired_recorders(self) -> list[str]:
@@ -857,6 +860,7 @@ class NativeReconciliationLoop(ReconciliationCore):
         desired_recorders: list[RecorderConfig] = []
         module_states: WorkerModuleStates | None = None
         modules_error: str | None = None
+        birdnet_setting: str = AUTO
         async with get_session() as session:
             try:
                 desired_recorders = await self._evaluator.evaluate(session)
@@ -876,6 +880,18 @@ class NativeReconciliationLoop(ReconciliationCore):
                 modules_error = str(exc)[:200]
                 log.exception("reconciler.worker_evaluator_failed")
 
+            if module_states is not None and "birdnet" in module_states.enabled:
+                try:
+                    row = await session.get(SettingsSection, "birdnet")
+                    if (
+                        isinstance(row, SettingsSection)
+                        and isinstance(row.value, dict)
+                        and isinstance(row.value.get("model"), str)
+                    ):
+                        birdnet_setting = row.value["model"]
+                except Exception:
+                    log.debug("reconciler.birdnet_setting_read_skipped")
+
         self._last_desired_recorders = sorted(cfg.instance_id for cfg in desired_recorders)
 
         # Step 3: Atomically sync native Recorder config files + observe Recorder status.
@@ -894,6 +910,7 @@ class NativeReconciliationLoop(ReconciliationCore):
 
             self._last_enabled_workers = sorted(module_states.enabled)
             await self._sync_worker_markers(module_states)
+            self._check_birdnet_model_budget(module_states, birdnet_setting)
         elif self._health is not None:
             self._health.update_status(
                 HealthComponent.WORKER_MARKERS,
@@ -976,3 +993,47 @@ class NativeReconciliationLoop(ReconciliationCore):
                 required=False,
                 state=ComponentHealthState.RUNNING,
             )
+
+    def _check_birdnet_model_budget(self, module_states: WorkerModuleStates, setting: str) -> None:
+        """Check whether a BirdNET build fits this host's native unit limit and report faults."""
+        if "birdnet" not in module_states.enabled:
+            if self._last_birdnet_fault is not None and self._health is not None:
+                self._health.update_status(
+                    HealthComponent.BIRDNET,
+                    True,
+                    "disabled",
+                    required=False,
+                    state=ComponentHealthState.IDLE,
+                )
+            self._last_birdnet_fault = None
+            return
+        limit_mib = birdnet_model.native_unit_memory_limit_mib(birdnet_model.host_memory_mib())
+        choice = birdnet_model.choose(setting, limit_mib=limit_mib)
+        previous_fault = self._last_birdnet_fault
+        if choice.fault != previous_fault:
+            if not choice.fits:
+                log.error(
+                    "birdnet.no_model_fits",
+                    budget_mib=choice.limit_mib,
+                    needed_mib=choice.needed_mib,
+                    smallest_model=choice.model,
+                    memory_limit=choice.memory_limit,
+                )
+            self._last_birdnet_fault = choice.fault
+        if self._health is not None and (not choice.fits or previous_fault is not None):
+            if not choice.fits:
+                self._health.update_status(
+                    HealthComponent.BIRDNET,
+                    False,
+                    choice.fault or f"{choice.model} does not fit limit",
+                    required=False,
+                    state=ComponentHealthState.FAILED,
+                )
+            else:
+                self._health.update_status(
+                    HealthComponent.BIRDNET,
+                    True,
+                    f"{choice.model} ({choice.memory_limit})",
+                    required=False,
+                    state=ComponentHealthState.RUNNING,
+                )

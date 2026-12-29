@@ -1500,6 +1500,18 @@ fn finding4_removing_config_releases_workspace_lock_for_another_microphone() {
         "Mic A must stay alive in standby (no_config) after config removal"
     );
 
+    // Standby is announced after a grace window of 250 ms even while a slow disk still syncs;
+    // the lock follows once that work is done. systemd restarts Mic B until then, so wait for it.
+    let handoff_ws = data_root.join("recorder/handoff-ws");
+    let released = Instant::now() + Duration::from_secs(30);
+    while silvasonic_recorder::locks::WorkspaceLock::acquire(&handoff_ws).is_err() {
+        assert!(
+            Instant::now() < released,
+            "Mic A must release the workspace lock while it stays in standby"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
     let mut proc_b = ChildGuard::new(
         Command::new(bin_path())
             .args([

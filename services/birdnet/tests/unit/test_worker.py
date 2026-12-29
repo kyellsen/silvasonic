@@ -11,9 +11,12 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import numpy as np
 import pytest
-from silvasonic.birdnet.models import ModelFileError
+from silvasonic.birdnet.labels import LabelTable
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_10K_BNL, ModelFileError
 from silvasonic.birdnet.service import BirdNETService
+from silvasonic.birdnet.species import ModelLabel
 from silvasonic.core.database.analysis_models import AnalysisModelConflictError
 from silvasonic.core.database.pull import MAX_ATTEMPTS, ClaimLostError
 from silvasonic.core.schemas.analysis import REASON_ATTEMPTS_EXHAUSTED
@@ -70,9 +73,9 @@ class TestBirdNETServiceUnit:
         return would end the container, and the Controller would create it
         again within seconds.
         """
-        mock_service.birdnet_config = BirdnetSettings()
+        mock_service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         mock_service.station_config = MagicMock()
-        model_files.side_effect = ModelFileError("model.tflite has SHA-256 00, pinned is 55")
+        model_files.side_effect = ModelFileError("model.onnx has SHA-256 00, pinned is 55")
         stop_soon(mock_service)
 
         with patch.object(mock_service, "_claim_next_recording", new=AsyncMock()) as claim:
@@ -95,7 +98,7 @@ class TestBirdNETServiceUnit:
         stop_soon: Callable[[BirdNETService], None],
     ) -> None:
         """A database that describes the model differently gets no results from it."""
-        mock_service.birdnet_config = BirdnetSettings()
+        mock_service.birdnet_config = BirdnetSettings(model="birdnet-plus-3.0-10k-bnl")
         mock_service.station_config = MagicMock()
         model_registration.side_effect = AnalysisModelConflictError("different license")
         stop_soon(mock_service)
@@ -105,7 +108,7 @@ class TestBirdNETServiceUnit:
 
         assert mock_service._shutdown_event.is_set(), "run() returned before it was stopped"
 
-        model_registration.assert_awaited_once_with(mock_service.model)
+        model_registration.assert_awaited_once_with(BIRDNET_PLUS_V3_0_10K_BNL)
         claim.assert_not_awaited()
         assert mock_service.health._components["birdnet"]["healthy"] is False
 
@@ -509,9 +512,23 @@ class TestLostClaim:
         return svc
 
     async def test_the_result_is_dropped_and_the_next_claim_follows(
-        self, service: BirdNETService, loop_wait: Callable[..., AsyncMock]
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """Not counted, no error, nothing handed on, no wait for the database."""
+        model_runtime.read_label_table.return_value = LabelTable(
+            labels=(
+                ModelLabel(
+                    label="Turdus merula_Eurasian Blackbird",
+                    scientific_name="Turdus merula",
+                    category="bird",
+                    common_names={"en": "Eurasian Blackbird"},
+                ),
+            ),
+            geo_index=np.array([0], dtype=np.int64),
+        )
         detection = SimpleNamespace(label="Turdus merula_Eurasian Blackbird")
         claim = AsyncMock(side_effect=budgeted([_claimed(1), None]))
         finish = AsyncMock(side_effect=ClaimLostError("birdnet", uuid.UUID(int=1)))
@@ -609,9 +626,23 @@ class TestDatabaseErrorsDuringAnAnalysis:
         self._assert_soft_fail(service, wait)
 
     async def test_registering_the_species_fails(
-        self, service: BirdNETService, loop_wait: Callable[..., AsyncMock]
+        self,
+        service: BirdNETService,
+        model_runtime: SimpleNamespace,
+        loop_wait: Callable[..., AsyncMock],
     ) -> None:
         """Nothing is stored: the claim stays ``running`` for the next attempt."""
+        model_runtime.read_label_table.return_value = LabelTable(
+            labels=(
+                ModelLabel(
+                    label="Turdus merula_Eurasian Blackbird",
+                    scientific_name="Turdus merula",
+                    category="bird",
+                    common_names={"en": "Eurasian Blackbird"},
+                ),
+            ),
+            geo_index=np.array([0], dtype=np.int64),
+        )
         detection = MagicMock(label="Turdus merula_Eurasian Blackbird")
         finish = AsyncMock()
         wait = await self._run(

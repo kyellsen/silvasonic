@@ -38,7 +38,7 @@ class TestProgress:
             patch("silvasonic.core.database.pull.get_read_session", new=_session(stuck)),
             pytest.raises(RuntimeError, match="no progress"),
         ):
-            await release_exhausted("birdnet", "b", legacy_model="a")
+            await release_exhausted("birdnet", "b")
 
     async def test_a_boundary_that_is_no_time_raises(self) -> None:
         """A faked session's MagicMock is no step's end either."""
@@ -46,4 +46,4 @@ class TestProgress:
             patch("silvasonic.core.database.pull.get_read_session", new=_session(MagicMock())),
             pytest.raises(RuntimeError, match="no progress"),
         ):
-            await release_exhausted("birdnet", "b", legacy_model="a")
+            await release_exhausted("birdnet", "b")

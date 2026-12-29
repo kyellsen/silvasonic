@@ -1,7 +1,7 @@
 # ADR-0027: BirdNET Inference Engine
 
 ## Status
-Accepted, amended by [ADR-0046](0046-permissive-analysis-models.md) (2026-12-02): the model becomes BirdNET+ V3.0, run through the `birdnet` package on ONNX Runtime. The reasons below (no TensorFlow, a small image) stay the yardstick.
+Accepted, amended by [ADR-0046](0046-permissive-analysis-models.md) (2026-12-02 and 2026-12-28): BirdNET V2.4 and `ai-edge-litert` are removed; BirdNET+ V3.0 on ONNX Runtime is the only bird model, run natively without CLI wrappers or TensorFlow. The reasons below (no TensorFlow, a small image) stay the yardstick.
 
 ## Context
 Milestone 0.8.0 requires an on-device avian species classification worker for the Raspberry Pi 5. We evaluated two approaches:
@@ -98,9 +98,9 @@ We considered running the spike in actual Podman containers on the RPi 5 to get 
 - **Negative:** Must manually update `.tflite` model file + labels for BirdNET model upgrades (no `pip upgrade`).
 
 ## References
-- [Spike v3 Script](https://github.com/kyellsen/silvasonic/blob/main/scripts/spikes/birdnet/spike_v3.py)
-- [Micro Benchmark](https://github.com/kyellsen/silvasonic/blob/main/scripts/spikes/birdnet/micro_bench.py)
-- [Head-to-Head Benchmark](https://github.com/kyellsen/silvasonic/blob/main/scripts/spikes/birdnet/head2head.py)
+- [Spike v3 Script](https://github.com/kyellsen/silvasonic/blob/571a15cb9f133ed92b3d3487b30880766e85b56d/scripts/spikes/birdnet/spike_v3.py)
+- [Micro Benchmark](https://github.com/kyellsen/silvasonic/blob/571a15cb9f133ed92b3d3487b30880766e85b56d/scripts/spikes/birdnet/micro_bench.py)
+- [Head-to-Head Benchmark](https://github.com/kyellsen/silvasonic/blob/571a15cb9f133ed92b3d3487b30880766e85b56d/scripts/spikes/birdnet/head2head.py)
 - [Milestone v0.8.0 Phase 1](../development/milestones/milestone_0_8_0.md)
 - [ADR-0019: Unified Service Infrastructure](0019-unified-service-infrastructure.md)
 - [ADR-0020: Resource Limits & QoS](0020-resource-limits-qos.md)

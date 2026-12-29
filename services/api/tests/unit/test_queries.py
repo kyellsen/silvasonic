@@ -83,14 +83,14 @@ class TestRecordingQueries:
         finished = "2026-11-10T06:30:00Z"
         given_up = {"state": "failed", "reason": "attempts_exhausted", "finished_at": finished}
         stored = {
-            "birdnet": given_up | {"model": "birdnet-2.4"},
+            "birdnet": given_up | {"model": "birdnet-plus-3.0-12k"},
             "bats": given_up,  # written before the analyzer named its model
         }
         result = recordings.analysis_of(stored, {"birdnet", "bats"}, deleted=False)
-        assert (result["birdnet"].model, result["bats"].model) == ("birdnet-2.4", None)
-        error = {"birdnet": given_up | {"reason": "error", "model": "birdnet-2.4"}}
+        assert (result["birdnet"].model, result["bats"].model) == ("birdnet-plus-3.0-12k", None)
+        error = {"birdnet": given_up | {"reason": "error", "model": "birdnet-plus-3.0-12k"}}
         assert recordings.analysis_of(error, {"birdnet"}, False)["birdnet"].model is None
-        done = {"state": "done", "finished_at": finished, "model": "birdnet-2.4"}
+        done = {"state": "done", "finished_at": finished, "model": "birdnet-plus-3.0-12k"}
         assert (
             recordings.analysis_of({"birdnet": done}, {"birdnet"}, False)["birdnet"].model is None
         )

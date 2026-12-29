@@ -260,7 +260,6 @@ BirdnetModelKey = Literal[
     "birdnet-plus-3.0-12k",
     "birdnet-plus-3.0-12k-fp16",
     "birdnet-plus-3.0-10k-bnl",
-    "birdnet-2.4",
 ]
 
 
@@ -270,9 +269,9 @@ class BirdnetSettings(BaseModel):
     Lifecycle toggle (``enabled``) is in ``modules`` (ADR-0029).
     """
 
-    #: Which model analyses.  A change recreates the worker with the limit
-    #: that model needs; ``auto`` chooses by the station's memory.
-    model: BirdnetModelKey = "birdnet-2.4"
+    #: Which model analyses.  ``auto`` takes the best BirdNET+ V3.0 build the
+    #: station's memory holds.
+    model: BirdnetModelKey = "auto"
     #: At least 0.01 (BirdNET's own floor): 0 accepts every analysis window.
     min_confidence: float = Field(0.65, ge=0.01, le=1.0)
     #: Audio kept before and after a detection's window in its clip; at most

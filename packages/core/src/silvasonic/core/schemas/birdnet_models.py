@@ -1,17 +1,17 @@
-"""Which BirdNET model a station runs, and in how much memory (ADR-0020, ADR-0046).
+"""Which BirdNET+ V3.0 build a station runs, and in how much memory (ADR-0020, ADR-0046).
 
-The Controller decides and the worker follows: the Controller gives the
-worker its memory limit when it creates the container, so it also chooses
-the model that has to fit in it, and passes the choice on in
-:data:`MODEL_VARIABLE`.  The worker checks it against its own limit once
-more and steps down the chain (:func:`fallback_chain`) where a model does
-not fit or does not load.
+Systemd sets the worker's cgroup memory limit per device RAM class
+(``silvasonic-birdnet.service`` / ``silvasonic-memory-class.service``).  The
+worker reads the database ``model`` setting and evaluates it against its own
+cgroup ``memory.max`` (``auto`` picks by ``limit_mib``; a named build steps
+down :func:`fallback_chain` by ``peak_mib`` and holds if even ``BNL`` does not
+fit or load).  The Controller applies the same rule against the shipped unit
+memory class.
 
-Every model has two numbers here: the peak it needs to run at all, and the
+Every build has two numbers here: the peak it needs to run at all, and the
 limit its worker gets, 1.5 times the peak (ADR-0020's margin), rounded up to
-64 MiB.  Only V2.4's are measured on the Pi; the others are **estimates**
-from x86_64 until the measurement on the Pi replaces them
-(``scripts/measure_birdnet_models.py``).
+64 MiB.  All three are **estimates** from x86_64 until the measurement on the
+Pi replaces them (``scripts/measure_birdnet_models.py``).
 """
 
 from __future__ import annotations
@@ -19,19 +19,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final, Literal, TypeIs, get_args
 
-#: A model the worker can run, by the key its files are pinned under
-#: (``silvasonic.birdnet.models``).
+#: A BirdNET+ V3.0 build the worker can run, by the key its files are pinned
+#: under (``silvasonic.birdnet.models``).
 RunnableModelKey = Literal[
     "birdnet-plus-3.0-12k",
     "birdnet-plus-3.0-12k-fp16",
     "birdnet-plus-3.0-10k-bnl",
-    "birdnet-2.4",
 ]
 
 #: The value of the ``model`` setting that lets the station choose by its memory.
 AUTO: Final = "auto"
 
-#: The variable that tells the worker the model the Controller chose.
+#: Optional environment variable pinning the build for the worker (no native
+#: unit sets it; unset lets the database ``model`` setting decide).
 MODEL_VARIABLE: Final = "SILVASONIC_BIRDNET_MODEL"
 
 MIB: Final = 1024 * 1024
@@ -39,12 +39,12 @@ MIB: Final = 1024 * 1024
 
 @dataclass(frozen=True)
 class ModelMemory:
-    """The memory one model needs, and the limit its worker gets."""
+    """The memory one build needs, and the limit its worker gets."""
 
     key: RunnableModelKey
-    #: Below this the model does not run; the worker steps down instead.
+    #: Below this the build does not run; the worker steps down instead.
     peak_mib: int
-    #: The worker's memory limit with this model: 1.5 times the peak.
+    #: The worker's memory limit with this build: 1.5 times the peak.
     limit_mib: int
     #: False while the numbers are estimates, not a measurement on the Pi.
     measured: bool
@@ -53,15 +53,15 @@ class ModelMemory:
 
     @property
     def memory_limit(self) -> str:
-        """The limit as Podman takes it."""
+        """The limit in MiB string form (e.g. ``1088m``)."""
         return f"{self.limit_mib}m"
 
 
-#: Every model, best first: the order ``auto`` tries and the order of the
-#: chain a model falls back along.  Quality first (Kyell, 2026-12-07): the
+#: Every build, best first: the order ``auto`` tries and the order of the
+#: chain a build falls back along.  Quality first (Kyell, 2026-12-07): the
 #: full 12K model is the one the authors' WABAD figure is for; FP16 differs
 #: from it by at most 0.005; BNL is pruned to one of three heads and differs
-#: by up to about 0.14, without a published figure; V2.4 is the old model.
+#: by up to about 0.14, without a published figure.
 BY_QUALITY: Final[tuple[ModelMemory, ...]] = (
     ModelMemory(
         "birdnet-plus-3.0-12k",
@@ -88,44 +88,31 @@ BY_QUALITY: Final[tuple[ModelMemory, ...]] = (
         measured=False,
         basis="estimate: 479 MB in the worker on x86_64 (2026-12-05)",
     ),
-    ModelMemory(
-        "birdnet-2.4",
-        peak_mib=180,
-        limit_mib=512,
-        measured=True,
-        basis="measured: at most 180 MiB private on the Pi 5 (2026-12-05); the limit predates it",
-    ),
 )
 
-#: The models ``auto`` chooses from, best first.  V2.4 is not among them:
-#: it is the floor while it is in the image (:data:`FLOOR`), not a choice.
-AUTO_CHOICES: Final[tuple[RunnableModelKey, ...]] = tuple(
-    memory.key for memory in BY_QUALITY if memory.key != "birdnet-2.4"
-)
-
-#: The last model of every chain, and what ``auto`` runs where nothing better fits.
-FLOOR: Final[RunnableModelKey] = "birdnet-2.4"
+#: The smallest build and the end of every fallback chain.
+SMALLEST: Final[RunnableModelKey] = BY_QUALITY[-1].key
 
 _BY_KEY: Final = {memory.key: memory for memory in BY_QUALITY}
 
 
 def runnable(value: str) -> TypeIs[RunnableModelKey]:
-    """Whether ``value`` names a model, not ``auto``."""
+    """Whether ``value`` names a build, not ``auto``."""
     return value in get_args(RunnableModelKey)
 
 
 def memory_of(key: RunnableModelKey) -> ModelMemory:
-    """The numbers of one model."""
+    """The numbers of one build."""
     return _BY_KEY[key]
 
 
 def fallback_chain(wanted: str) -> tuple[RunnableModelKey, ...]:
-    """``wanted`` and every smaller model after it, in the order to try them.
+    """``wanted`` and every smaller build after it, in the order to try them.
 
-    ``auto`` is every model, best first.
+    ``auto`` is every build, best first.
 
     Raises:
-        ValueError: For a value that is neither a model nor ``auto``.
+        ValueError: For a value that is neither a build nor ``auto``.
     """
     keys: tuple[RunnableModelKey, ...] = tuple(memory.key for memory in BY_QUALITY)
     if wanted == AUTO:
@@ -135,9 +122,9 @@ def fallback_chain(wanted: str) -> tuple[RunnableModelKey, ...]:
     return keys[keys.index(wanted) :]
 
 
-def best_fitting(budget_mib: int) -> RunnableModelKey:
-    """The best model of :data:`AUTO_CHOICES` whose limit fits ``budget_mib``; else the floor."""
-    for key in AUTO_CHOICES:
-        if memory_of(key).limit_mib <= budget_mib:
-            return key
-    return FLOOR
+def best_fitting(budget_mib: int) -> RunnableModelKey | None:
+    """The best build of :data:`BY_QUALITY` whose limit fits ``budget_mib``, or ``None``."""
+    for memory in BY_QUALITY:
+        if memory.limit_mib <= budget_mib:
+            return memory.key
+    return None

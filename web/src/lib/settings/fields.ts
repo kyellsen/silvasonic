@@ -68,7 +68,6 @@ export type ProcessingOrder = Schemas["BirdnetSettings"]["processing_order"];
 /** Exhaustive labels for every `BirdnetSettings.model` in the OpenAPI contract. */
 export const BIRDNET_MODEL_LABELS: Record<BirdnetModel, () => string> = {
   auto: () => m.settings_model_auto(),
-  "birdnet-2.4": () => m.settings_model_birdnet_2_4(),
   "birdnet-plus-3.0-10k-bnl": () => m.settings_model_birdnet_plus_3_0_10k_bnl(),
   "birdnet-plus-3.0-12k": () => m.settings_model_birdnet_plus_3_0_12k(),
   "birdnet-plus-3.0-12k-fp16": () => m.settings_model_birdnet_plus_3_0_12k_fp16(),

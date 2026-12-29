@@ -79,6 +79,8 @@ The load after the start lasted about 25 minutes and ended by itself while the C
 
 Limited to 2 GB of RAM (`mem=2G` on the kernel command line), the same stack ran for five minutes beside a process holding 240 MiB, the size third parties report for one checkpoint of the bat model: 720 MiB stayed available, 76 MiB went to compressed swap, the kernel killed nothing, and all 29 segments of each stream were written. A run of hours, the real bat model and BirdNET+ V3.0 are not measured.
 
+*(Note 2026-12-29, [ADR-0046 §6](adr/0046-permissive-analysis-models.md), [ADR-0020 §2.1](adr/0020-resource-limits-qos.md): BirdNET+ V3.0 is now the only bird model, with `auto` as default; on a native 4 GB Pi 5, `silvasonic-birdnet.service` ships `MemoryHigh=640M` / `MemoryMax=768M` so `auto` runs BNL (estimated from x86_64; measurement on a 4 GB board remains open), and the native 4 GB steady-state cap is 2720 MiB. The 2026-12-05 figures above predate the retirement of the earlier bird model.)*
+
 The device takes its installation over USB from a laptop's USB-C port with HAT, SSD and fan attached. One of two attempts stopped while the Pi loaded its boot files and went through after reconnecting.
 
 The bench runs on the USB-C supply or on PoE, never on both at once.

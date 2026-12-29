@@ -44,8 +44,8 @@ ExecStart=/opt/silvasonic/current/venv/bin/python -m silvasonic.birdnet
 
 # Resource Limits & QoS (ADR-0020, ADR-0042 §2.10, ADR-0056 §2.7; 4 GB Pi 5 default,
 # raised at boot on > 4096 MiB hosts by silvasonic-memory-class.service).
-MemoryHigh=448M
-MemoryMax=512M
+MemoryHigh=640M
+MemoryMax=768M
 CPUWeight=50
 CPUQuota=100%
 IOWeight=50
@@ -69,7 +69,7 @@ RestrictNamespaces=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 DevicePolicy=closed
-# MemoryDenyWriteExecute=no is required for ONNX Runtime / LiteRT JIT code generation.
+# MemoryDenyWriteExecute=no is required for ONNX Runtime JIT code generation.
 MemoryDenyWriteExecute=no
 PrivateNetwork=yes
 IPAddressDeny=any

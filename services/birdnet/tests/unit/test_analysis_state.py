@@ -3,12 +3,15 @@
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
+from silvasonic.birdnet.labels import LabelTable
 from silvasonic.birdnet.service import BirdNETService
+from silvasonic.birdnet.species import ModelLabel
 
 
 @pytest.fixture
@@ -108,8 +111,25 @@ class TestAnalysisState:
     """done, failed and skipped carry a reason code and a count, never error text."""
 
     async def test_done_counts_detections_and_registers_species(
-        self, service: BirdNETService
+        self, service: BirdNETService, model_runtime: SimpleNamespace
     ) -> None:
+        model_runtime.read_label_table.return_value = LabelTable(
+            labels=(
+                ModelLabel(
+                    label="Turdus merula_Eurasian Blackbird",
+                    scientific_name="Turdus merula",
+                    category="bird",
+                    common_names={"en": "Eurasian Blackbird"},
+                ),
+                ModelLabel(
+                    label="Erithacus rubecula_European Robin",
+                    scientific_name="Erithacus rubecula",
+                    category="bird",
+                    common_names={"en": "European Robin"},
+                ),
+            ),
+            geo_index=np.array([0, 1], dtype=np.int64),
+        )
         recording = _recording()
         det_a = MagicMock(label="Turdus merula_Eurasian Blackbird")
         det_b = MagicMock(label="Erithacus rubecula_European Robin")

@@ -10,8 +10,8 @@ The tolerance covers the difference between machines: the FP16 BNL build
 runs in another precision on the Pi's arm64 than on x86_64.
 
 The models' files are looked up in ``SILVASONIC_BIRDNET_MODEL_DIR``; where
-V2.4's are missing, they are copied out of the built image.  A model whose
-files are not there is skipped, so the test runs wherever the files are.
+missing, they are copied out of the built image.  A model whose files are not
+there is skipped, so the test runs wherever the files are.
 """
 
 from __future__ import annotations
@@ -26,11 +26,10 @@ from unittest.mock import patch
 import pytest
 from silvasonic.birdnet.engine import load_engine
 from silvasonic.birdnet.labels import read_label_table
-from silvasonic.birdnet.models import BIRDNET_V2_4, PINNED, BirdnetModel, verify_files
+from silvasonic.birdnet.models import BIRDNET_PLUS_V3_0_12K, PINNED, BirdnetModel, verify_files
 from silvasonic.birdnet.service import BirdNETService, birdnet_week
 from silvasonic.core.database.models.recordings import Recording
 from silvasonic.core.schemas.settings import BirdnetSettings, StationSettings
-from structlog.testing import capture_logs
 
 # Default image name as built by podman-compose / just build
 _BIRDNET_IMAGE = "localhost/silvasonic_birdnet:latest"
@@ -40,20 +39,12 @@ ROBIN = "XC521936 - European Robin - Erithacus rubecula.wav"
 BLACKBIRD = "XC589788 - Common Blackbird - Turdus merula.wav"
 SPARROW = "XC808026 - House Sparrow - Passer domesticus.wav"
 
-#: V2.4's German label file, one of the 37 the image fetches beside the model.
-GERMAN_NAMES = "BirdNET_GLOBAL_6K_V2.4_Labels_de.txt"
-
 #: How far a score may lie from the golden one.
 SCORE_TOLERANCE = 0.05
 
 #: Per model and recording: the species with the highest score, and that score.
 #: Recorded on x86_64 at sensitivity 1, overlap 0, in Hamburg on 1 May.
 GOLDEN: dict[str, dict[str, tuple[str, float]]] = {
-    "birdnet-2.4": {
-        ROBIN: ("Erithacus rubecula", 0.87),
-        BLACKBIRD: ("Turdus merula", 0.65),
-        SPARROW: ("Passer domesticus", 0.93),
-    },
     "birdnet-plus-3.0-12k": {
         ROBIN: ("Erithacus rubecula", 0.89),
         BLACKBIRD: ("Turdus merula", 0.84),
@@ -75,7 +66,7 @@ GOLDEN: dict[str, dict[str, tuple[str, float]]] = {
 
 @pytest.fixture(scope="session")
 def birdnet_model_dir() -> Path:
-    """The directory with the models' files, V2.4's copied out of the image if missing.
+    """The directory with the models' files, copied out of the image if missing.
 
     On CI the models only exist inside the previously built container image.
     This fixture copies them to a host-local directory via ``podman cp`` so
@@ -85,9 +76,8 @@ def birdnet_model_dir() -> Path:
         os.environ.get("SILVASONIC_BIRDNET_MODEL_DIR", "/tmp/birdnet_models"),
     )
     sentinels = [
-        model_dir / PINNED["birdnet-2.4"].acoustic.weights.name,
-        # An extract of an image from before V2.4 had its common names
-        model_dir / GERMAN_NAMES,
+        model_dir / BIRDNET_PLUS_V3_0_12K.acoustic.weights.name,
+        model_dir / BIRDNET_PLUS_V3_0_12K.acoustic.labels.name,
     ]
 
     if all(sentinel.exists() for sentinel in sentinels):
@@ -222,33 +212,19 @@ def test_every_pinned_model_has_golden_recordings() -> None:
 
 
 @pytest.mark.system
-def test_v24_names_in_every_language_of_the_image(birdnet_model_dir: Path) -> None:
-    """The image's label files give V2.4 its common names: every file fits the model.
-
-    A sample of German names, and one of the other languages, as the
-    published files give them.
-    """
-    with capture_logs() as logs:
-        table = read_label_table(BIRDNET_V2_4, birdnet_model_dir)
-
-    problems = [
-        e
-        for e in logs
-        if e["event"] in ("birdnet.common_names_missing", "birdnet.common_names_skipped")
-    ]
-    assert problems == []
+def test_v3_label_csv_gives_common_names(birdnet_model_dir: Path) -> None:
+    """V3.0's label CSV carries English and German common names for its species."""
+    table = read_label_table(BIRDNET_PLUS_V3_0_12K, birdnet_model_dir)
     names = {label.scientific_name: label.common_names for label in table.labels}
     assert {species: names[species]["de"] for species in GERMAN} == GERMAN
-    assert names["Turdus merula"]["en"] == "Eurasian Blackbird"
-    assert names["Turdus merula"]["pt-PT"] == "Melro"
-    assert names["Erithacus rubecula"]["fr"] == "Rougegorge familier"
+    assert names["Turdus merula"]["en"] == "Common Blackbird"
     assert sum("de" in by_tag for by_tag in names.values()) > 6000
 
 
-#: Scientific name and German name, as BirdNET-Analyzer v2.4.0 publishes them.
+#: Scientific name and German name in BirdNET+ V3.0's label CSV.
 GERMAN = {
     "Turdus merula": "Amsel",
     "Erithacus rubecula": "Rotkehlchen",
     "Strix aluco": "Waldkauz",
-    "Corvus monedula": "Dohle",
+    "Coloeus monedula": "Dohle",
 }

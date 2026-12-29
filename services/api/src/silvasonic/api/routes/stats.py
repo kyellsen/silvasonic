@@ -25,8 +25,8 @@ review's correction.  A species count counts species (``record_type``
 counts its distinct classes; the detection counts include both.
 
 Every rollup row names the model that produced it (ADR-0046), and the counts
-of two models are not added up unasked: two models of one analyzer (BirdNET
-V2.4 beside V3.0, compared on the same recordings) would count the same call
+of two models are not added up unasked: two models of one analyzer (for
+example two builds compared on the same recordings) would count the same call
 twice.  Where the rows of a request come from more than one model of an
 analyzer, it is refused with ``422`` and ``model_id`` chooses.  ``analyzer``
 selects by the model's analyzer, not by the species row's, which belongs to

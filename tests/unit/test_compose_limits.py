@@ -18,7 +18,6 @@ from typing import Any
 
 import pytest
 import yaml
-from silvasonic.controller import birdnet_model
 from silvasonic.controller.worker_registry import SYSTEM_WORKERS
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -104,7 +103,6 @@ class TestTemplatesSayWhatTheControllerRuns:
     def test_native_recorder_unit_holds_protected_limits(self) -> None:
         """The Recorder is a native systemd unit, never a compose service, with strict QoS."""
         assert "recorder" not in _services()
-        assert _mib(_unit_directive("MemoryMax")) == birdnet_model.RECORDER_MEMORY_LIMIT_MIB
         assert _mib(_unit_directive("MemoryMax")) == 256
         assert int(_unit_directive("OOMScoreAdjust")) == -999
         assert int(_unit_directive("CPUWeight")) == 1000
@@ -164,23 +162,6 @@ class TestTheStationsProfiles:
 
         assert named, f"no profile found in {expression!r}"
         assert named == _STATION_PROFILES
-
-
-@pytest.mark.unit
-class TestTheBirdnetRuleUsesTheseNumbers:
-    """``auto`` chooses BirdNET's model from the same budget (``controller.birdnet_model``)."""
-
-    def test_reserve_recorders_and_tier1(self) -> None:
-        tier1 = sum(
-            _mib(service["mem_limit"])
-            for name, service in _services().items()
-            if _on_a_station(service) and not _managed(service) and name not in _ONE_SHOTS
-        )
-
-        assert tier1 == birdnet_model.TIER1_LIMITS_MIB
-        assert birdnet_model.HOST_RESERVE_MIB == 4030 - _DEFAULT_STATION_BUDGET_MIB
-        assert birdnet_model.RECORDERS_ON_A_DEFAULT_STATION == _RECORDERS_ON_A_DEFAULT_STATION
-        assert _mib(_unit_directive("MemoryMax")) == birdnet_model.RECORDER_MEMORY_LIMIT_MIB
 
 
 @pytest.mark.unit

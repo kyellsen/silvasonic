@@ -84,8 +84,11 @@ class TestStateFor:
 
     def test_giving_up_names_the_model(self) -> None:
         """Another model may try the recording again (``pull.release_exhausted``)."""
-        assert state_for(Fault.ATTEMPTS_EXHAUSTED, model="birdnet-v2.4").model == "birdnet-v2.4"
+        assert (
+            state_for(Fault.ATTEMPTS_EXHAUSTED, model="birdnet-plus-3.0-12k").model
+            == "birdnet-plus-3.0-12k"
+        )
 
     @pytest.mark.parametrize("fault", [f for f in Fault if f is not Fault.ATTEMPTS_EXHAUSTED])
     def test_only_giving_up_names_the_model(self, fault: Fault) -> None:
-        assert state_for(fault, model="birdnet-v2.4").model is None
+        assert state_for(fault, model="birdnet-plus-3.0-12k").model is None

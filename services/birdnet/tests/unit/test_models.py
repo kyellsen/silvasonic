@@ -10,7 +10,6 @@ from silvasonic.birdnet.models import (
     BIRDNET_PLUS_V3_0_10K_BNL,
     BIRDNET_PLUS_V3_0_12K,
     BIRDNET_PLUS_V3_0_12K_FP16,
-    BIRDNET_V2_4,
     MODELS,
     PINNED,
     BirdnetModel,
@@ -29,7 +28,7 @@ from silvasonic.core.schemas.settings import BirdnetModelKey
 
 WEIGHTS = b"weights of the acoustic model"
 GEO_WEIGHTS = b"weights of the range model"
-LABELS = b"Turdus merula_Eurasian Blackbird\n"
+LABELS = b"ix,scientific_name,common_name,taxon_group\n0,Turdus merula,Common Blackbird,Aves\n"
 
 
 def _pin(role: str, name: str, content: bytes) -> PinnedFile:
@@ -44,26 +43,23 @@ def _pin(role: str, name: str, content: bytes) -> PinnedFile:
 @pytest.fixture
 def model() -> BirdnetModel:
     """A model whose three files are the byte strings above."""
-    labels = _pin("labels", "labels.txt", LABELS)
+    labels = _pin("labels", "labels.csv", LABELS)
     acoustic = PinnedModel(
         name="Test",
         version="1.0",
         license="CC0-1.0",
         label_set="test-1",
         source_url="https://example.org/model",
-        weights=_pin("weights", "model.bin", WEIGHTS),
+        weights=_pin("weights", "model.onnx", WEIGHTS),
         labels=labels,
     )
-    geo = replace(acoustic, name="Test Range", weights=_pin("weights", "geo.bin", GEO_WEIGHTS))
+    geo = replace(acoustic, name="Test Range", weights=_pin("weights", "geo.onnx", GEO_WEIGHTS))
     return BirdnetModel(
         key="test",
         acoustic=acoustic,
         geo=geo,
-        runtime="litert",
-        labels_format="lines",
-        geo_index="same_order",
-        sigmoid_in_graph=False,
-        sample_rate_hz=48_000,
+        geo_index="geo_ix",
+        sample_rate_hz=32_000,
         window_s=3.0,
     )
 
@@ -71,9 +67,9 @@ def model() -> BirdnetModel:
 @pytest.fixture
 def model_dir(tmp_path: Path) -> Path:
     """A directory holding exactly the pinned files."""
-    (tmp_path / "model.bin").write_bytes(WEIGHTS)
-    (tmp_path / "geo.bin").write_bytes(GEO_WEIGHTS)
-    (tmp_path / "labels.txt").write_bytes(LABELS)
+    (tmp_path / "model.onnx").write_bytes(WEIGHTS)
+    (tmp_path / "geo.onnx").write_bytes(GEO_WEIGHTS)
+    (tmp_path / "labels.csv").write_bytes(LABELS)
     return tmp_path
 
 
@@ -84,7 +80,7 @@ class TestVerifyFiles:
     def test_pinned_files_pass(self, model: BirdnetModel, model_dir: Path) -> None:
         verify_files(model, model_dir)
 
-    @pytest.mark.parametrize("name", ["model.bin", "geo.bin", "labels.txt"])
+    @pytest.mark.parametrize("name", ["model.onnx", "geo.onnx", "labels.csv"])
     def test_missing_file(self, model: BirdnetModel, model_dir: Path, name: str) -> None:
         (model_dir / name).unlink()
 
@@ -92,12 +88,12 @@ class TestVerifyFiles:
             verify_files(model, model_dir)
 
     def test_other_size(self, model: BirdnetModel, model_dir: Path) -> None:
-        (model_dir / "model.bin").write_bytes(WEIGHTS + b"!")
+        (model_dir / "model.onnx").write_bytes(WEIGHTS + b"!")
 
         with pytest.raises(ModelFileError, match="bytes"):
             verify_files(model, model_dir)
 
-    @pytest.mark.parametrize("name", ["model.bin", "geo.bin", "labels.txt"])
+    @pytest.mark.parametrize("name", ["model.onnx", "geo.onnx", "labels.csv"])
     def test_same_size_other_content(self, model: BirdnetModel, model_dir: Path, name: str) -> None:
         """One flipped byte is another file, whatever its name and size say."""
         path = model_dir / name
@@ -109,8 +105,8 @@ class TestVerifyFiles:
             verify_files(model, model_dir)
 
     def test_a_directory_is_not_the_file(self, model: BirdnetModel, model_dir: Path) -> None:
-        (model_dir / "geo.bin").unlink()
-        (model_dir / "geo.bin").mkdir()
+        (model_dir / "geo.onnx").unlink()
+        (model_dir / "geo.onnx").mkdir()
 
         with pytest.raises(ModelFileError, match="missing"):
             verify_files(model, model_dir)
@@ -118,24 +114,19 @@ class TestVerifyFiles:
 
 @pytest.mark.unit
 class TestCatalogue:
-    """What the pinned models say about themselves."""
+    """What the pinned V3.0 models say about themselves."""
 
     def test_ids_name_model_and_weights(self) -> None:
-        assert BIRDNET_V2_4.acoustic.id == "birdnet-2-4-55f3e405"
-        assert BIRDNET_V2_4.geo.id == "birdnet-meta-model-2-4-2-1226f23f"
-
-    def test_v24_is_recorded_under_its_licence(self) -> None:
-        """The licence is the reason V2.4 is not the default (ADR-0046)."""
-        for pinned in BIRDNET_V2_4.models:
-            assert pinned.info.license == "CC-BY-NC-SA-4.0"
-            assert pinned.info.analyzer == "birdnet"
+        assert BIRDNET_PLUS_V3_0_12K.acoustic.id == "birdnet-global-12k-3-0-1486452f"
+        assert BIRDNET_PLUS_V3_0_12K.geo.id == "birdnet-geomodel-global-14k-3-0-5-d10a2e31"
 
     def test_info_lists_every_file_weights_first(self) -> None:
-        info = BIRDNET_V2_4.acoustic.info
+        info = BIRDNET_PLUS_V3_0_12K.acoustic.info
 
-        assert [file.role for file in info.files] == ["weights", "labels"]
+        assert [file.role for file in info.files] == ["weights", "labels", "license"]
         assert info.files[0].sha256 == info.weights_sha256
-        assert info.files[1].name == "BirdNET_GLOBAL_6K_V2.4_Labels.txt"
+        assert info.files[1].name == "BirdNET+_V3.0_Global_12K_Labels.csv"
+        assert info.files[2].name == "MODEL_LICENSE.txt"
 
     def test_every_model_is_selectable_by_its_key(self) -> None:
         assert MODELS, "the catalogue is empty"
@@ -165,9 +156,8 @@ class TestCatalogue:
     @pytest.mark.parametrize(
         "entry", [BIRDNET_PLUS_V3_0_12K, BIRDNET_PLUS_V3_0_12K_FP16, BIRDNET_PLUS_V3_0_10K_BNL]
     )
-    def test_v30_runs_on_onnx_at_32_khz_under_apache(self, entry: BirdnetModel) -> None:
-        """Every V3.0 build: probabilities out of the graph, 3 s at 32 kHz, licence pinned."""
-        assert (entry.runtime, entry.labels_format, entry.sigmoid_in_graph) == ("onnx", "csv", True)
+    def test_v30_runs_at_32_khz_under_apache(self, entry: BirdnetModel) -> None:
+        """Every V3.0 build: 3 s at 32 kHz, Apache-2.0 licence pinned."""
         assert (entry.sample_rate_hz, entry.window_s) == (32_000, 3.0)
         for pinned in entry.models:
             assert pinned.info.license == "Apache-2.0"

@@ -583,5 +583,5 @@ jobs:
               "$VENV_PYTHON" /work/scripts/model_assets.py export-manifest \
                 --repo-root /work \
                 --output /tmp/models-manifest.json
-              python3 -c "import json; m = json.load(open(\"/tmp/models-manifest.json\")); assert len(m) == 50, len(m); print(f\"Exported {len(m)} pinned model assets\")"
+              python3 -c "import json; m = json.load(open(\"/tmp/models-manifest.json\")); dirs = sorted({a[\"path\"].split(\"/\")[0] for a in m}); assert dirs == [\"bats\", \"birdnet\"], dirs; print(f\"Exported {len(m)} pinned model assets\")"
             '

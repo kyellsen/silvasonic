@@ -26,7 +26,6 @@ from silvasonic.birdnet.labels import (
 from silvasonic.birdnet.models import (
     BIRDNET_PLUS_V3_0_10K_BNL,
     BIRDNET_PLUS_V3_0_12K,
-    BIRDNET_V2_4,
     BirdnetModel,
 )
 from silvasonic.birdnet.species import ModelLabel
@@ -167,26 +166,6 @@ class TestV30Rows:
             "en": "Gun",
             "de": "Feuerwaffe",
         }
-
-
-@pytest.mark.unit
-class TestV24Classes:
-    """V2.4 writes one label per line, and its range model follows the same order."""
-
-    def test_lines_and_same_order(self, tmp_path: Path) -> None:
-        """Blank lines are no classes; class i is value i of the range model."""
-        name = BIRDNET_V2_4.acoustic.labels.name
-        (tmp_path / name).write_text(
-            "Turdus merula_Eurasian Blackbird\n\nErithacus rubecula_European Robin\n",
-            encoding="utf-8",
-        )
-        table = read_label_table(BIRDNET_V2_4, tmp_path)
-        assert table.names == [
-            "Turdus merula_Eurasian Blackbird",
-            "Erithacus rubecula_European Robin",
-        ]
-        assert table.geo_index.tolist() == [0, 1]
-        assert table.labels[0].common_names == {"en": "Eurasian Blackbird"}
 
 
 @pytest.mark.unit

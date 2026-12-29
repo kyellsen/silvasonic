@@ -168,7 +168,7 @@ class TestProcessorSpeciesEnrichment:
                     Species(
                         id="turdus-merula",
                         analyzer="birdnet",
-                        label_set="birdnet-v2.4",
+                        label_set="birdnet-plus-3-0-global-12k",
                         label="Turdus merula_Eurasian Blackbird",
                         scientific_name="Turdus merula",
                         common_names={"en": "Eurasian Blackbird", "de": "Amsel"},
@@ -362,7 +362,7 @@ class TestProcessorSpeciesEnrichment:
                 Species(
                     id="turdus-merula",
                     analyzer="birdnet",
-                    label_set="birdnet-v2.4",
+                    label_set="birdnet-plus-3-0-global-12k",
                     label="Turdus merula_Eurasian Blackbird",
                     scientific_name="Turdus merula",
                     common_names={"en": "Eurasian Blackbird"},

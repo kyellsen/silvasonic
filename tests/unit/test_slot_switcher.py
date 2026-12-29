@@ -702,7 +702,7 @@ class TestStep1RefusalsAndSignatures:
         h = _make_harness(tmp_path / "p4")
         model_ref = {
             "id": "birdnet",
-            "path": "birdnet/model.tflite",
+            "path": "birdnet/model.onnx",
             "sha256": hashlib.sha256(b"expected-model").hexdigest(),
             "size_bytes": len(b"expected-model"),
         }
@@ -713,7 +713,7 @@ class TestStep1RefusalsAndSignatures:
         assert exc.value.code == "model_missing"
         assert _snapshot_station(h) == before
 
-        model_file = h.models_dir / "birdnet" / "model.tflite"
+        model_file = h.models_dir / "birdnet" / "model.onnx"
         model_file.parent.mkdir(parents=True, exist_ok=True)
         model_file.write_bytes(b"corrupted-model")
         with pytest.raises(SlotRefusalError, match="model") as exc:
@@ -1053,7 +1053,7 @@ class TestFullUpdateRollbackAndKillHook:
 
         h = _make_harness(tmp_path)
         model_data = b"VALID-MODEL-BYTES"
-        model_path = h.models_dir / "birdnet" / "model.tflite"
+        model_path = h.models_dir / "birdnet" / "model.onnx"
         model_path.parent.mkdir(parents=True, exist_ok=True)
         model_path.write_bytes(model_data)
         bundle = h.build_bundle(
@@ -1062,7 +1062,7 @@ class TestFullUpdateRollbackAndKillHook:
             models=[
                 {
                     "id": "birdnet",
-                    "path": "birdnet/model.tflite",
+                    "path": "birdnet/model.onnx",
                     "sha256": hashlib.sha256(model_data).hexdigest(),
                     "size_bytes": len(model_data),
                 }

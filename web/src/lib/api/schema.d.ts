@@ -2346,7 +2346,7 @@ export interface components {
             activity?: boolean | null;
             /**
              * @description The model that gave up on the recording, as the analyzer's `model` setting names it; set only on `failed` with reason `attempts_exhausted`, since another model tries the recording again. `null` otherwise, and for an entry recorded before the analyzer named its model
-             * @example birdnet-2.4
+             * @example birdnet-plus-3.0-12k
              */
             model?: string | null;
         };
@@ -2412,7 +2412,7 @@ export interface components {
             clock_synced?: boolean;
             /** Format: uri-reference */
             clip_url?: string | null;
-            /** @example v2.4 */
+            /** @example 3.0 */
             model_version?: string | null;
             /** @description Analyzer-specific parameters the result was produced with */
             details?: {
@@ -2867,11 +2867,11 @@ export interface components {
              */
             clip_padding_s: number;
             /**
-             * @description Which model analyses, or auto: the best model the station's memory holds; a change recreates the worker with the limit that model needs
-             * @default birdnet-2.4
+             * @description Which BirdNET+ V3.0 build analyses, or auto: the best build the station's memory holds
+             * @default auto
              * @enum {string}
              */
-            model: "auto" | "birdnet-plus-3.0-12k" | "birdnet-plus-3.0-12k-fp16" | "birdnet-plus-3.0-10k-bnl" | "birdnet-2.4";
+            model: "auto" | "birdnet-plus-3.0-12k" | "birdnet-plus-3.0-12k-fp16" | "birdnet-plus-3.0-10k-bnl";
             /**
              * @description Inference threads of the model, read when a model loads; at most the reference station's four cores
              * @default 1

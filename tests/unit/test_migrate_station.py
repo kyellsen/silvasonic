@@ -65,9 +65,9 @@ _TEST_ENCRYPTION_KEY = base64.urlsafe_b64encode(b"0123456789abcdef0123456789abcd
 _TEST_GATEWAY_HASH = "$2a$14$syntheticBcryptHashMarkerValue01234567890123456789012"
 _TEST_CLOUD_PASS = "synthetic-cloud-secret-marker-999"
 _TEST_FLEET_TOKEN = "sft_syntheticFleetTokenMarker0123456789"
-_TEST_MODEL_BYTES = b"synthetic-tflite-model-weights-v1\n"
+_TEST_MODEL_BYTES = b"synthetic-onnx-model-weights-v1\n"
 _TEST_MODEL_SHA256 = hashlib.sha256(_TEST_MODEL_BYTES).hexdigest()
-_TEST_MODEL_REL = "birdnet/model.tflite"
+_TEST_MODEL_REL = "birdnet/model.onnx"
 
 _LEFTOVER_JOURNALD_REL = "etc/systemd/journald.conf.d/60-silvasonic-persistent.conf"
 _LEFTOVER_NETHELPER_DROPIN_REL = (
@@ -266,7 +266,7 @@ def _default_test_model_manifest() -> list[dict[str, Any]]:
         {
             "id": "birdnet-synth-v1",
             "path": _TEST_MODEL_REL,
-            "source_url": "https://models.example.invalid/birdnet/model.tflite",
+            "source_url": "https://models.example.invalid/birdnet/model.onnx",
             "sha256": _TEST_MODEL_SHA256,
             "size_bytes": len(_TEST_MODEL_BYTES),
             "license": "MIT",
@@ -7653,7 +7653,7 @@ class TestMigratePreStopModelFetch:
         member_bytes = b"PRE-STOP-ARCHIVE-MEMBER-" * 24
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("pkg/weights.tflite", member_bytes)
+            zf.writestr("pkg/weights.onnx", member_bytes)
         archive_bytes = zip_buf.getvalue()
 
         direct_url = "https://example.invalid/models/direct.onnx"
@@ -7669,14 +7669,14 @@ class TestMigratePreStopModelFetch:
             },
             {
                 "id": "archive-v1",
-                "path": "birdnet/weights.tflite",
+                "path": "birdnet/weights.onnx",
                 "source_url": archive_url,
                 "size_bytes": len(member_bytes),
                 "sha256": hashlib.sha256(member_bytes).hexdigest(),
                 "license": "MIT",
                 "archive_url": archive_url,
                 "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
-                "archive_member": "pkg/weights.tflite",
+                "archive_member": "pkg/weights.onnx",
             },
         ]
         fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
@@ -7758,7 +7758,7 @@ class TestMigratePreStopModelFetch:
 
             models_root = fx.root / "var" / "lib" / "silvasonic" / "models"
             assert (models_root / "birdnet" / "direct.onnx").read_bytes() == direct_bytes
-            assert (models_root / "birdnet" / "weights.tflite").read_bytes() == member_bytes
+            assert (models_root / "birdnet" / "weights.onnx").read_bytes() == member_bytes
         finally:
             fx.close()
 
@@ -7937,20 +7937,20 @@ class TestMigratePreStopModelFetch:
         member_bytes = b"ARCHIVE-MEMBER-PAYLOAD-" * 24
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("pkg/model.tflite", member_bytes)
+            zf.writestr("pkg/model.onnx", member_bytes)
         archive_bytes = zip_buf.getvalue()
         archive_url = "https://example.invalid/wheels/model-1.0.whl"
         models = [
             {
                 "id": "archive-only-v1",
-                "path": "birdnet/model.tflite",
+                "path": "birdnet/model.onnx",
                 "source_url": archive_url,
                 "size_bytes": len(member_bytes),
                 "sha256": hashlib.sha256(member_bytes).hexdigest(),
                 "license": "MIT",
                 "archive_url": archive_url,
                 "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
-                "archive_member": "pkg/model.tflite",
+                "archive_member": "pkg/model.onnx",
             }
         ]
         fx = _setup_stage1_station(tmp_path, include_model_in_data=False)
@@ -7968,7 +7968,7 @@ class TestMigratePreStopModelFetch:
             # Operator pre-filled the extracted member file rather than the .whl archive.
             cache_dir = tmp_path / "extracted-only-cache"
             (cache_dir / "birdnet").mkdir(parents=True)
-            (cache_dir / "birdnet" / "model.tflite").write_bytes(member_bytes)
+            (cache_dir / "birdnet" / "model.onnx").write_bytes(member_bytes)
 
             c_chk, o_chk, _ = fx.run_migrate(_check_argv(fx, "--models-cache", str(cache_dir)))
             assert c_chk == 0, o_chk
@@ -7997,7 +7997,7 @@ class TestMigratePreStopModelFetch:
             assert out["ok"] is True
             assert (cache_dir / "model-1.0.whl").is_file()
             assert (
-                fx.root / "var" / "lib" / "silvasonic" / "models" / "birdnet" / "model.tflite"
+                fx.root / "var" / "lib" / "silvasonic" / "models" / "birdnet" / "model.onnx"
             ).read_bytes() == member_bytes
         finally:
             fx.close()
@@ -8303,14 +8303,14 @@ class TestMigratePreStopModelFetch:
         models = [
             {
                 "id": "archive-bounded-v1",
-                "path": "birdnet/bounded.tflite",
+                "path": "birdnet/bounded.onnx",
                 "source_url": archive_url,
                 "size_bytes": len(member_bytes),
                 "sha256": hashlib.sha256(member_bytes).hexdigest(),
                 "license": "MIT",
                 "archive_url": archive_url,
                 "archive_sha256": "b" * 64,
-                "archive_member": "pkg/bounded.tflite",
+                "archive_member": "pkg/bounded.onnx",
             }
         ]
         fx = _setup_stage1_station(tmp_path, include_model_in_data=False)

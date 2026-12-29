@@ -358,7 +358,7 @@ test("repair mode lets the user revert an enum to Keep stored value or clear a n
     sensitivity: 1,
     overlap_s: 0,
     clip_padding_s: 1,
-    model: "birdnet-2.4",
+    model: "auto",
     thread_count: 2,
     processing_order: "newest_first",
   };
