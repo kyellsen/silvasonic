@@ -206,7 +206,10 @@ export interface paths {
          *     answered from the daily counts the station reported. Stage 1 keeps
          *     days only: any `bucket` but `day` is refused with `422` and code
          *     `not_supported`. The days are those of the station's time zone, named
-         *     in the answer. A day the station never reported is left out.
+         *     in the answer. A day the station never reported is left out. When the
+         *     station reported per-group counts for a day, its bucket carries
+         *     `categories` in the order of `SpeciesCategory` (an empty list when
+         *     nothing was heard; absent for days not counted per group).
          */
         get: operations["getFleetDetectionTimeline"];
         put?: never;
@@ -826,6 +829,23 @@ export interface components {
              */
             held_for_archive_bytes: number;
         };
+        /**
+         * @description Open enum. `human` and `environment` are sound classes an analyzer reports that are not species, such as speech or engines.
+         * @enum {string}
+         */
+        SpeciesCategory: "bird" | "bat" | "mammal" | "amphibian" | "reptile" | "fish" | "insect" | "arachnid" | "human" | "environment" | "other";
+        /**
+         * @description Whether classes of a category are biological taxa (`species`) or non-species sounds (`sound_class`), such as engines or human voices.
+         * @enum {string}
+         */
+        SpeciesRecordType: "species" | "sound_class";
+        TimelineCategoryCount: {
+            category: components["schemas"]["SpeciesCategory"];
+            record_type: components["schemas"]["SpeciesRecordType"];
+            detection_count: number;
+            /** @description Distinct classes of the category with a detection in the bucket; for a `sound_class` category these are sound classes rather than biological species. */
+            species_count: number;
+        };
         DetectionTimeline: {
             bucket: string;
             timezone: string;
@@ -833,6 +853,8 @@ export interface components {
                 start: components["schemas"]["Timestamp"];
                 detection_count: number;
                 species_count: number;
+                /** @description Per-category counts in the order of `SpeciesCategory`, only categories heard in the bucket. Absent when not counted per group; an empty list means nothing was heard. */
+                categories?: components["schemas"]["TimelineCategoryCount"][];
             }[];
         };
         /** @enum {string} */

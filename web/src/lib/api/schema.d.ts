@@ -2506,6 +2506,13 @@ export interface components {
             /** @description Categories with at least one detection in the window, in the order of `SpeciesCategory`. */
             items: components["schemas"]["CategoryStats"][];
         };
+        TimelineCategoryCount: {
+            category: components["schemas"]["SpeciesCategory"];
+            record_type: components["schemas"]["SpeciesRecordType"];
+            detection_count: number;
+            /** @description Distinct classes of the category with a detection in the bucket; for a `sound_class` category these are sound classes rather than biological species. */
+            species_count: number;
+        };
         DetectionTimeline: {
             bucket: string;
             timezone: string;
@@ -2513,6 +2520,8 @@ export interface components {
                 start: components["schemas"]["Timestamp"];
                 detection_count: number;
                 species_count: number;
+                /** @description Per-category counts in the order of `SpeciesCategory`, only categories heard in the bucket. Absent when not counted per group; an empty list means nothing was heard. */
+                categories?: components["schemas"]["TimelineCategoryCount"][];
             }[];
         };
         DetectionHeatmap: {
@@ -5093,6 +5102,8 @@ export interface operations {
                 min_confidence?: components["parameters"]["MinConfidence"];
                 /** @description The analysis model that counted (`AnalysisModel.id`). Counts of two models of one analyzer are not added up; where they would be, the request is `422 not_supported` until this chooses */
                 model_id?: components["parameters"]["ModelFilter"];
+                /** @description Include per-category counts (`categories`) on each timeline bucket; omitted when `false` */
+                include_categories?: boolean;
             };
             header?: never;
             path?: never;
