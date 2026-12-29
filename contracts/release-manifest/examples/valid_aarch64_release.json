@@ -62,7 +62,7 @@
       "id": "birdnet-v3.0-12k-fp32",
       "path": "birdnet/BirdNET+_V3.0_Global_12K_FP32.onnx",
       "source_url": "https://zenodo.org/api/records/24362980/files/BirdNET+_V3.0_Global_12K_FP32.onnx/content",
-      "size_bytes": 345175452,
+      "size_bytes": 345363389,
       "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
       "license": "Apache-2.0"
     }
