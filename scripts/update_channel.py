@@ -1179,15 +1179,50 @@ def _bundle_filename(release: str, platform: str, sha256: str) -> str:
     return f"silvasonic-{release}-{platform}-{sha256[:12]}.slot.tar"
 
 
+def _resolve_publish_rollout(
+    *,
+    existing: VerifiedChannel | None,
+    new_release: str,
+    groups: Sequence[str] | None,
+    percent: int | None,
+    paused: bool,
+    force: bool,
+) -> ChannelRollout:
+    """Compute rollout for ``publish``/``promote`` without silently dropping an active wave."""
+    same_release = existing is not None and existing.release == new_release
+    if same_release:
+        assert existing is not None
+        eff_groups = (
+            tuple(_normalize_groups(groups)) if groups is not None else existing.rollout.groups
+        )
+        eff_percent = existing.rollout.percent if percent is None else percent
+    else:
+        eff_groups = tuple(_normalize_groups(groups))
+        eff_percent = 0 if percent is None else percent
+
+    if isinstance(eff_percent, bool) or not (0 <= eff_percent <= 100):
+        raise UpdateChannelError(f"percent must be between 0 and 100, got {eff_percent!r}")
+    if same_release:
+        assert existing is not None
+        if eff_percent < existing.rollout.percent and not force:
+            raise UpdateChannelError(
+                f"refusing to lower rollout percent from {existing.rollout.percent} "
+                f"to {eff_percent} for release {new_release} without --force "
+                "(stations that already installed keep it)"
+            )
+    return ChannelRollout(groups=eff_groups, percent=eff_percent, paused=paused)
+
+
 def publish_bundle(
     *,
     tree: Path,
     bundle_path: Path,
     channel: str,
-    groups: Sequence[str] = (),
-    percent: int = 0,
+    groups: Sequence[str] | None = None,
+    percent: int | None = None,
     paused: bool = False,
     allow_downgrade: bool = False,
+    force: bool = False,
     min_sequence: int = 1,
     days: int = DEFAULT_VALIDITY_DAYS,
     notes: dict[str, str] | None = None,
@@ -1200,8 +1235,9 @@ def publish_bundle(
 ) -> tuple[VerifiedChannel, list[str]]:
     """Verify ``bundle_path``, copy it into ``tree`` before updating ``channel``, and sign."""
     _validate_channel_name(channel)
-    norm_groups = _normalize_groups(groups)
-    if isinstance(percent, bool) or not (0 <= percent <= 100):
+    if groups is not None:
+        _normalize_groups(groups)
+    if percent is not None and (isinstance(percent, bool) or not (0 <= percent <= 100)):
         raise UpdateChannelError(f"percent must be between 0 and 100, got {percent!r}")
     if isinstance(min_sequence, bool) or min_sequence < 1:
         raise UpdateChannelError(f"min_sequence must be >= 1, got {min_sequence!r}")
@@ -1221,6 +1257,7 @@ def publish_bundle(
         platform_dir = tree / "v1" / verified_bundle.platform
         channel_path = platform_dir / f"{channel}.json"
 
+        existing: VerifiedChannel | None = None
         if channel_path.exists():
             existing = _verify_existing_channel_for_update(
                 channel_path.read_bytes(),
@@ -1248,6 +1285,15 @@ def publish_bundle(
                     "first or pass --min-sequence)"
                 )
 
+        rollout = _resolve_publish_rollout(
+            existing=existing,
+            new_release=verified_bundle.release,
+            groups=groups,
+            percent=percent,
+            paused=paused,
+            force=force,
+        )
+
         bundle_name = _bundle_filename(
             verified_bundle.release,
             verified_bundle.platform,
@@ -1274,7 +1320,6 @@ def publish_bundle(
             size_bytes=verified_bundle.size_bytes,
             sha256=verified_bundle.sha256,
         )
-        rollout = ChannelRollout(groups=tuple(norm_groups), percent=percent, paused=paused)
         expires_at = now + dt.timedelta(days=days)
         envelope_bytes = _build_signed_envelope(
             platform=verified_bundle.platform,
@@ -1437,10 +1482,11 @@ def promote_channel(
     platform: str,
     src_channel: str,
     dst_channel: str,
-    groups: Sequence[str] = (),
-    percent: int = 0,
+    groups: Sequence[str] | None = None,
+    percent: int | None = None,
     paused: bool = False,
     allow_downgrade: bool = False,
+    force: bool = False,
     min_sequence: int = 1,
     days: int = DEFAULT_VALIDITY_DAYS,
     key_path: Path,
@@ -1455,8 +1501,9 @@ def promote_channel(
     _validate_channel_name(dst_channel)
     if src_channel == dst_channel:
         raise UpdateChannelError("source and destination channels must differ")
-    norm_groups = _normalize_groups(groups)
-    if isinstance(percent, bool) or not (0 <= percent <= 100):
+    if groups is not None:
+        _normalize_groups(groups)
+    if percent is not None and (isinstance(percent, bool) or not (0 <= percent <= 100)):
         raise UpdateChannelError(f"percent must be between 0 and 100, got {percent!r}")
     if isinstance(min_sequence, bool) or min_sequence < 1:
         raise UpdateChannelError(f"min_sequence must be >= 1, got {min_sequence!r}")
@@ -1496,6 +1543,7 @@ def promote_channel(
                 f"source channel {src_channel} does not match bundle {bundle_file}"
             )
 
+        dst_existing: VerifiedChannel | None = None
         if dst_path.exists():
             dst_existing = _verify_existing_channel_for_update(
                 dst_path.read_bytes(),
@@ -1520,7 +1568,14 @@ def promote_channel(
                     "pass --min-sequence)"
                 )
 
-        rollout = ChannelRollout(groups=tuple(norm_groups), percent=percent, paused=paused)
+        rollout = _resolve_publish_rollout(
+            existing=dst_existing,
+            new_release=src.release,
+            groups=groups,
+            percent=percent,
+            paused=paused,
+            force=force,
+        )
         expires_at = now + dt.timedelta(days=days)
         envelope_bytes = _build_signed_envelope(
             platform=platform,
@@ -1774,16 +1829,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--bundle", type=Path, required=True, help="Signed .slot.tar bundle file")
     p_pub.add_argument("--channel", required=True, help="Target channel name (e.g. beta, stable)")
     p_pub.add_argument(
-        "--group", action="append", default=[], help="Station group receiving the wave immediately"
+        "--group",
+        action="append",
+        default=None,
+        help="Station group receiving the wave immediately",
     )
     p_pub.add_argument(
-        "--percent", type=int, default=0, help="Percentage (0-100) of other stations (default: 0)"
+        "--percent",
+        type=int,
+        default=None,
+        help="Percentage (0-100) of other stations (default: 0, or kept on same-release republish)",
     )
     p_pub.add_argument("--paused", action="store_true", help="Publish with rollout paused")
     p_pub.add_argument(
         "--allow-downgrade",
         action="store_true",
         help="Allow publishing a SemVer release lower than the channel's current release",
+    )
+    p_pub.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow lowering rollout percent when re-publishing the same release",
     )
     p_pub.add_argument(
         "--min-sequence",
@@ -1836,16 +1902,27 @@ def _build_parser() -> argparse.ArgumentParser:
         "--platform", default=DEFAULT_PLATFORM, help=f"Platform (default: {DEFAULT_PLATFORM})"
     )
     p_prom.add_argument(
-        "--group", action="append", default=[], help="Station group receiving the wave immediately"
+        "--group",
+        action="append",
+        default=None,
+        help="Station group receiving the wave immediately",
     )
     p_prom.add_argument(
-        "--percent", type=int, default=0, help="Percentage (0-100) of other stations (default: 0)"
+        "--percent",
+        type=int,
+        default=None,
+        help="Percentage (0-100) of other stations (default: 0, or kept on same-release promote)",
     )
     p_prom.add_argument("--paused", action="store_true", help="Promote with rollout paused")
     p_prom.add_argument(
         "--allow-downgrade",
         action="store_true",
         help="Allow promoting a release lower than the destination channel's current release",
+    )
+    p_prom.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow lowering rollout percent when promoting the same release",
     )
     p_prom.add_argument(
         "--min-sequence",
@@ -1920,6 +1997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 percent=args.percent,
                 paused=args.paused,
                 allow_downgrade=args.allow_downgrade,
+                force=args.force,
                 min_sequence=args.min_sequence,
                 days=args.days,
                 notes=notes,
@@ -1981,6 +2059,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 percent=args.percent,
                 paused=args.paused,
                 allow_downgrade=args.allow_downgrade,
+                force=args.force,
                 min_sequence=args.min_sequence,
                 days=args.days,
                 key_path=args.key,
