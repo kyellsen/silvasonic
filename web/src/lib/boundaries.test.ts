@@ -37,7 +37,6 @@ const BOUNDARIES = {
     "lib/overview",
     "lib/review",
     "lib/settings",
-    "lib/species",
     "lib/spectrogram",
     "lib/station",
     "lib/timeline",
@@ -53,6 +52,7 @@ const BOUNDARIES = {
     "lib/paraglide",
     "lib/range",
     "lib/shell",
+    "lib/species",
     "lib/theme",
   ],
 } as const;
@@ -67,17 +67,8 @@ type TypedClientToken = "fetch" | "/api/v1" | "API_BASE";
 const SHARED_TO_STATION_EXCEPTIONS: Record<string, { targets: readonly string[]; reason: string }> =
   {
     "lib/components/DetectionRow.svelte": {
-      targets: [
-        "lib/review/ReviewBadge.svelte",
-        "lib/review/updates.svelte.ts",
-        "lib/species/name.ts",
-        "lib/species/picture.svelte.ts",
-      ],
+      targets: ["lib/review/ReviewBadge.svelte", "lib/review/updates.svelte.ts"],
       reason: "station detection list row shared across station views; unreachable from fleet",
-    },
-    "lib/components/SpeciesPicture.svelte": {
-      targets: ["lib/species/category-icon.ts", "lib/species/picture.svelte.ts"],
-      reason: "station species portrait helper; unreachable from fleet",
     },
     "lib/shell/Notifications.svelte": {
       targets: ["lib/overview/alerts.ts"],
@@ -86,6 +77,15 @@ const SHARED_TO_STATION_EXCEPTIONS: Record<string, { targets: readonly string[];
     "lib/shell/selection.svelte.ts": {
       targets: ["lib/timeline/coverage.ts"],
       reason: "station timeline selection state; unreachable from fleet",
+    },
+    "lib/species/all-categories.test.ts": {
+      targets: [
+        "lib/discover/export.ts",
+        "lib/discover/filters.ts",
+        "lib/discover/stats-filter.ts",
+      ],
+      reason:
+        "integration unit test covering shared species metadata with Discover filters; test-only, unreachable from fleet",
     },
   };
 
