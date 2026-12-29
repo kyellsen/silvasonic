@@ -1188,6 +1188,7 @@ def publish_bundle(
     percent: int = 0,
     paused: bool = False,
     allow_downgrade: bool = False,
+    min_sequence: int = 1,
     days: int = DEFAULT_VALIDITY_DAYS,
     notes: dict[str, str] | None = None,
     key_path: Path,
@@ -1202,6 +1203,8 @@ def publish_bundle(
     norm_groups = _normalize_groups(groups)
     if isinstance(percent, bool) or not (0 <= percent <= 100):
         raise UpdateChannelError(f"percent must be between 0 and 100, got {percent!r}")
+    if isinstance(min_sequence, bool) or min_sequence < 1:
+        raise UpdateChannelError(f"min_sequence must be >= 1, got {min_sequence!r}")
     if days < 1:
         raise UpdateChannelError(f"validity days must be >= 1, got {days}")
 
@@ -1218,7 +1221,6 @@ def publish_bundle(
         platform_dir = tree / "v1" / verified_bundle.platform
         channel_path = platform_dir / f"{channel}.json"
 
-        next_sequence = 1
         if channel_path.exists():
             existing = _verify_existing_channel_for_update(
                 channel_path.read_bytes(),
@@ -1236,7 +1238,15 @@ def publish_bundle(
                     f"refusing downgrade on {verified_bundle.platform}/{channel}: "
                     f"{verified_bundle.release} < {existing.release} (pass --allow-downgrade)"
                 )
-            next_sequence = existing.sequence + 1
+            next_sequence = max(existing.sequence + 1, min_sequence)
+        else:
+            next_sequence = min_sequence
+            if min_sequence == 1:
+                warnings.append(
+                    f"note: creating new channel {verified_bundle.platform}/{channel} at "
+                    "sequence=1 (if this channel was published before, sync the served tree "
+                    "first or pass --min-sequence)"
+                )
 
         bundle_name = _bundle_filename(
             verified_bundle.release,
@@ -1431,6 +1441,7 @@ def promote_channel(
     percent: int = 0,
     paused: bool = False,
     allow_downgrade: bool = False,
+    min_sequence: int = 1,
     days: int = DEFAULT_VALIDITY_DAYS,
     key_path: Path,
     cert_path: Path,
@@ -1447,6 +1458,8 @@ def promote_channel(
     norm_groups = _normalize_groups(groups)
     if isinstance(percent, bool) or not (0 <= percent <= 100):
         raise UpdateChannelError(f"percent must be between 0 and 100, got {percent!r}")
+    if isinstance(min_sequence, bool) or min_sequence < 1:
+        raise UpdateChannelError(f"min_sequence must be >= 1, got {min_sequence!r}")
     if days < 1:
         raise UpdateChannelError(f"validity days must be >= 1, got {days}")
 
@@ -1483,7 +1496,6 @@ def promote_channel(
                 f"source channel {src_channel} does not match bundle {bundle_file}"
             )
 
-        next_sequence = 1
         if dst_path.exists():
             dst_existing = _verify_existing_channel_for_update(
                 dst_path.read_bytes(),
@@ -1498,7 +1510,15 @@ def promote_channel(
                     f"refusing downgrade on {platform}/{dst_channel}: "
                     f"{src.release} < {dst_existing.release} (pass --allow-downgrade)"
                 )
-            next_sequence = dst_existing.sequence + 1
+            next_sequence = max(dst_existing.sequence + 1, min_sequence)
+        else:
+            next_sequence = min_sequence
+            if min_sequence == 1:
+                warnings.append(
+                    f"note: creating new channel {platform}/{dst_channel} at sequence=1 "
+                    "(if this channel was published before, sync the served tree first or "
+                    "pass --min-sequence)"
+                )
 
         rollout = ChannelRollout(groups=tuple(norm_groups), percent=percent, paused=paused)
         expires_at = now + dt.timedelta(days=days)
@@ -1766,6 +1786,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Allow publishing a SemVer release lower than the channel's current release",
     )
     p_pub.add_argument(
+        "--min-sequence",
+        type=int,
+        default=1,
+        help="Minimum sequence number to publish (use when recovering onto a fresh tree)",
+    )
+    p_pub.add_argument(
         "--notes-json", type=Path, default=None, help="Optional JSON file of localized notes"
     )
     _add_signing_args(p_pub)
@@ -1820,6 +1846,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--allow-downgrade",
         action="store_true",
         help="Allow promoting a release lower than the destination channel's current release",
+    )
+    p_prom.add_argument(
+        "--min-sequence",
+        type=int,
+        default=1,
+        help="Minimum sequence number to publish (use when recovering onto a fresh tree)",
     )
     _add_signing_args(p_prom)
 
@@ -1888,6 +1920,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 percent=args.percent,
                 paused=args.paused,
                 allow_downgrade=args.allow_downgrade,
+                min_sequence=args.min_sequence,
                 days=args.days,
                 notes=notes,
                 key_path=args.key,
@@ -1948,6 +1981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 percent=args.percent,
                 paused=args.paused,
                 allow_downgrade=args.allow_downgrade,
+                min_sequence=args.min_sequence,
                 days=args.days,
                 key_path=args.key,
                 cert_path=args.cert,
