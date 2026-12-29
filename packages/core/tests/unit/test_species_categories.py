@@ -4,11 +4,13 @@ from typing import get_args
 
 import pytest
 from silvasonic.core.schemas.species import (
+    CHIROPTERA_GENERA,
     NON_SPECIES_CATEGORIES,
     SPECIES_CATEGORIES,
     CategoryValidation,
     SpeciesCategory,
     category_of_taxon_group,
+    genus_of,
     is_species,
     validation_of,
 )
@@ -49,6 +51,57 @@ class TestCategoryOfTaxonGroup:
         """Bats are kept apart from the other mammals (ADR-0046)."""
         assert category_of_taxon_group("Chiroptera") != category_of_taxon_group("Mammalia")
         assert "bat" in SPECIES_CATEGORIES
+
+
+@pytest.mark.unit
+class TestChiropteraGenera:
+    """Chiroptera genera kept once beside the other taxonomy code (D1)."""
+
+    def test_exact_v3_chiroptera_genera(self) -> None:
+        assert (
+            frozenset(
+                {
+                    "Austronomus",
+                    "Chalinolobus",
+                    "Cnephaeus",
+                    "Desmodus",
+                    "Eidolon",
+                    "Epomophorus",
+                    "Epomops",
+                    "Eumops",
+                    "Gardnerycteris",
+                    "Hipposideros",
+                    "Hypsignathus",
+                    "Mimon",
+                    "Myotis",
+                    "Neoeptesicus",
+                    "Nyctalus",
+                    "Peropteryx",
+                    "Pteronotus",
+                    "Pteropus",
+                    "Rhogeessa",
+                    "Rhynchonycteris",
+                    "Rousettus",
+                    "Saccopteryx",
+                    "Vespadelus",
+                    "Vespertilio",
+                }
+            )
+            == CHIROPTERA_GENERA
+        )
+
+    def test_genus_of_extracts_first_token(self) -> None:
+        assert genus_of("Myotis myotis") == "Myotis"
+        assert genus_of("  Nyctalus noctula  ") == "Nyctalus"
+        assert genus_of("Vombatus ursinus") == "Vombatus"
+        assert genus_of("Engine") == "Engine"
+        assert genus_of("") == ""
+
+    def test_non_bat_mammals_and_partial_prefixes_are_not_in_chiroptera(self) -> None:
+        assert "Vombatus" not in CHIROPTERA_GENERA
+        assert "Homo" not in CHIROPTERA_GENERA
+        assert "Vulpes" not in CHIROPTERA_GENERA
+        assert "Myotismock" not in CHIROPTERA_GENERA
 
 
 @pytest.mark.unit

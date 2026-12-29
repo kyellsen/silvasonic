@@ -18,10 +18,10 @@ from typing import Any
 
 import pytest
 from silvasonic.api import coverage, environment
-from silvasonic.api.routes import microphones, station, storage, sync
+from silvasonic.api.routes import microphones, species, station, storage, sync
 from silvasonic.core.archive import archived_bytes
 from silvasonic.core.database.schema import migrate
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 RECORDINGS_INDEX = "ix_recordings_microphone_id_started_at"
@@ -288,3 +288,52 @@ class TestEnvironmentReads:
         assert "SEARCH environment_observations USING PRIMARY KEY (series_id=?)" in plan
         assert scans_no_big_table(plan)
         assert sorts_nothing(plan)
+
+
+@pytest.mark.unit
+class TestSpeciesReads:
+    """``GET /species`` keeps its time-range and species-id indexes when ``analyzer=`` is set."""
+
+    @pytest.mark.parametrize("analyzer", ["birdnet", "bats"])
+    async def test_window_stats_with_analyzer_seeks_started_at(
+        self, planner: Planner, analyzer: str
+    ) -> None:
+        """A time-bounded ``window_stats`` with ``analyzer=`` seeks ``ix_detections_started_at``."""
+        start = datetime(2026, 12, 5, 12, tzinfo=UTC)
+        stmt = select(species.window_stats(start, NOW, None, [analyzer]))
+        (plan,) = await planner.plans(lambda session: session.execute(stmt))
+        assert "SEARCH detections USING INDEX ix_detections_started_at" in plan
+        assert "ix_detections_analyzer" not in plan
+
+    @pytest.mark.parametrize(
+        "species_ids",
+        [["turdus-merula"], ["turdus-merula", "vespertilio-murinus"]],
+    )
+    async def test_first_ever_with_analyzer_seeks_species_id(
+        self, planner: Planner, species_ids: list[str]
+    ) -> None:
+        """``first_ever`` for the page's species seeks ``ix_detections_species_id``."""
+        stmt = species.first_ever(species_ids, None, ["birdnet"])
+        (plan,) = await planner.plans(lambda session: session.execute(stmt))
+        assert "SEARCH detections USING INDEX ix_detections_species_id" in plan
+        assert "ix_detections_analyzer" not in plan
+
+    async def test_list_species_undetected_with_analyzer_never_walks_analyzer_index(
+        self, planner: Planner
+    ) -> None:
+        """``detected=false&analyzer=`` keeps the time-range and species-id indexes."""
+        start = datetime(2026, 12, 5, 12, tzinfo=UTC)
+        plans = await planner.plans(
+            lambda session: species.list_species(
+                session,
+                detected=False,
+                analyzer=["birdnet"],
+                from_=start,
+                to=NOW,
+            )
+        )
+        assert plans
+        combined = "\n".join(plans)
+        assert "SEARCH detections USING INDEX ix_detections_started_at" in combined
+        assert "SEARCH detections USING INDEX ix_detections_species_id" in combined
+        assert "ix_detections_analyzer" not in combined

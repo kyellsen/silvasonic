@@ -465,11 +465,25 @@ describe("the least confidence", () => {
     expect(withFilters(params, { ...NO_FILTERS, confidence: null }).toString()).toBe("range=7d");
   });
 
-  it("starts at the analyzers' least confidence of the group, rounded down to a step", () => {
+  it("starts at the analyzers' least confidence of the group and chosen analyzer (D5)", () => {
     const settings = { birdnet: { min_confidence: 0.65 }, bats: { min_confidence: 0.5 } };
     const station = settings as Parameters<typeof confidenceFloor>[0];
     expect(confidenceFloor(station, "bird")).toBe(0.65);
+    // Both BirdNET+ V3.0 and the bat worker report `bat`, so `bat` takes the lower of the two.
     expect(confidenceFloor(station, "bat")).toBe(0.5);
+    expect(confidenceFloor(station, "bat", "birdnet")).toBe(0.65);
+    expect(confidenceFloor(station, "bat", "bats")).toBe(0.5);
+    expect(confidenceFloor(station, "all", "birdnet")).toBe(0.65);
+    expect(confidenceFloor(station, "all", "bats")).toBe(0.5);
+    // When BirdNET's floor is lower than the bat worker's, a BirdNET bat must not be hidden
+    // behind the bat worker's higher threshold.
+    const lowBirdnet = {
+      birdnet: { min_confidence: 0.25 },
+      bats: { min_confidence: 0.5 },
+    } as Parameters<typeof confidenceFloor>[0];
+    expect(confidenceFloor(lowBirdnet, "bat")).toBe(0.25);
+    expect(confidenceFloor(lowBirdnet, "bat", "birdnet")).toBe(0.25);
+    expect(confidenceFloor(lowBirdnet, "bat", "bats")).toBe(0.5);
     // All groups and other categories: the lower one, so nothing stored is out of reach.
     expect(confidenceFloor(station, "all")).toBe(0.5);
     expect(confidenceFloor(station, "amphibian")).toBe(0.5);
@@ -477,10 +491,13 @@ describe("the least confidence", () => {
     expect(confidenceFloor(odd, "bird")).toBe(0.6);
   });
 
-  it("starts at 0 without settings or without the group's analyzer", () => {
+  it("starts at 0 without settings or without the chosen analyzer", () => {
     expect(confidenceFloor(null, "all")).toBe(0);
     const birds = { birdnet: { min_confidence: 0.65 } } as Parameters<typeof confidenceFloor>[0];
-    expect(confidenceFloor(birds, "bat")).toBe(0);
+    // BirdNET-only station still detects bats, so `bat` uses BirdNET's floor unless `bats` is chosen.
+    expect(confidenceFloor(birds, "bat")).toBe(0.65);
+    expect(confidenceFloor(birds, "bat", "birdnet")).toBe(0.65);
+    expect(confidenceFloor(birds, "bat", "bats")).toBe(0);
     expect(confidenceFloor(birds, "all")).toBe(0.65);
   });
 

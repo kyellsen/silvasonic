@@ -6,6 +6,7 @@ database is tested in ``tests/integration/test_schema_migrations.py``.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from silvasonic.core.database.schema import (
     migrations,
     split_statements,
 )
+from silvasonic.core.schemas.species import CHIROPTERA_GENERA
 
 # SHA-256 of every migration file that was released.  A released file is
 # never edited: a change is a new file with the next number, and a new line
@@ -33,6 +35,7 @@ RELEASED_SHA256 = {
     6: "e9efb5407dd2b3807d087c2b0a8dab174cd84bd8a61b9d75d9b3bd5e9754ee01",
     7: "971386a7d3506e541ba87604315983ddaf022d02423a5919a46117434e923671",
     8: "552b7759834e4ce4c8f5b253f2cd3e6999304fb96dba05f2d503af74899f8cef",
+    9: "c79d5fd242d97ec9685c14c336ba448dadffa653110612bf4acd8ece932b9cbe",
 }
 
 
@@ -271,6 +274,17 @@ class TestShippedMigrations:
             f"{migration.filename} was edited. A released migration is never changed: "
             "write a new file with the next number."
         )
+
+    def test_migration_0009_bat_genera_match_taxonomy(self) -> None:
+        """Migration 0009's SQL genus list matches ``CHIROPTERA_GENERA`` verbatim."""
+        shipped = migrations()
+        assert len(shipped) >= 9
+        migration_0009 = shipped[8]
+        bat_update = migration_0009.statements[0]
+        match = re.search(r"IN\s*\(([^)]+)\)", bat_update, flags=re.IGNORECASE | re.DOTALL)
+        assert match is not None, bat_update
+        sql_genera = frozenset(re.findall(r"'([^']+)'", match.group(1)))
+        assert sql_genera == CHIROPTERA_GENERA
 
 
 @pytest.mark.unit

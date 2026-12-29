@@ -294,7 +294,7 @@ const SUB = "text-sm text-muted-foreground";
 
 <AnalyzerFilter class="mb-4" />
 
-<StatsFilterBar {group} settings={settings.data} />
+<StatsFilterBar {group} analyzer={chosenAnalyzer} settings={settings.data} />
 
 <UnvalidatedNotice show={unvalidated} />
 
