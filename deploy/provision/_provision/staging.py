@@ -365,6 +365,18 @@ def _format_yaml_float(value: float) -> str:
     return rendered
 
 
+def build_hardware_expected_dict(station: StationSpec) -> dict[str, Any]:
+    """Build the ``hardware_expected`` object written into ``update/provisioned.json`` (R4)."""
+    return {
+        "ram_gib_min": station.hardware.ram_gib_min,
+        "fan": station.hardware.fan,
+        "medium": station.hardware.medium,
+        "network": list(station.hardware.network),
+        "power": station.hardware.power,
+        "microphone_profile": station.microphone_profile,
+    }
+
+
 def _render_station_seed_yml(station: StationSpec) -> bytes:
     """Render ``identity/station-seed.yml`` without ``language`` (ADR-0057 §2.3, §2.5)."""
 
@@ -771,6 +783,7 @@ def stage_station(
         if include_provisioned_mark:
             mark = provisioned.ProvisionedMark(
                 microphones_expected=station.microphones_expected,
+                hardware_expected=build_hardware_expected_dict(station),
                 state="pending",
                 provisioned_at=now_iso,
                 updated_at=now_iso,
