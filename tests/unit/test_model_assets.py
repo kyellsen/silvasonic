@@ -262,6 +262,38 @@ class TestModelAssetsCatalog:
             f"model_assets.py must read hashes from single sources, found duplicates: {duplicated}"
         )
 
+    def test_contract_examples_match_pinned_digests_and_sizes(self) -> None:
+        """Every valid contract example naming a pinned model file matches its real pin."""
+        pinned_by_name = {
+            f.name: f
+            for model in birdnet_models.PINNED.values()
+            for pinned in model.models
+            for f in pinned.files
+        }
+        mismatches: list[str] = []
+        example_dirs = (
+            _ROOT / "contracts" / "release-manifest" / "examples",
+            _ROOT / "contracts" / "slot-bundle" / "examples",
+        )
+        for directory in example_dirs:
+            for path in sorted(directory.glob("valid_*.json")):
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                rel = path.relative_to(_ROOT).as_posix()
+                for entry in doc.get("models", []):
+                    name = Path(entry["path"]).name
+                    pin = pinned_by_name.get(name)
+                    if pin is None:
+                        continue
+                    sha = entry.get("sha256")
+                    if isinstance(sha, str) and len(set(sha)) > 1 and sha != pin.sha256:
+                        mismatches.append(f"{rel} ({name}): sha256 {sha} != pin {pin.sha256}")
+                    size = entry.get("size_bytes")
+                    if size is not None and size != pin.size_bytes:
+                        mismatches.append(
+                            f"{rel} ({name}): size_bytes {size} != pin {pin.size_bytes}"
+                        )
+        assert mismatches == [], "Contract example pin mismatches:\n" + "\n".join(mismatches)
+
 
 @pytest.mark.unit
 class TestModelAssetsVerify:
