@@ -24,27 +24,26 @@ from measure_birdnet_models import (
     probe_command,
     recorder_cgroups,
 )
+from silvasonic.controller import birdnet_model
 from silvasonic.core.schemas.birdnet_models import BY_QUALITY
 
 
 @pytest.mark.unit
-class TestAutoChoiceEvaluation:
-    """The evaluation script orders models best-first and fits them to its board budgets."""
+class TestTheSameRuleAsTheController:
+    """The evaluation says what ``auto`` would do; it must match the Controller's native rule."""
 
     def test_models_best_first(self) -> None:
         assert list(MODELS) == [m.key for m in BY_QUALITY]
 
-    @pytest.mark.parametrize(
-        ("board", "bats", "expected"),
-        [
-            ("Pi 5, 4 GB", False, "birdnet-plus-3.0-12k"),
-            ("Pi 5, 4 GB", True, None),
-            ("Pi 5, 8 GB", False, "birdnet-plus-3.0-12k"),
-            ("Pi 5, 8 GB", True, "birdnet-plus-3.0-12k"),
-        ],
-    )
-    def test_with_todays_limits(self, board: str, bats: bool, expected: str | None) -> None:
+    @pytest.mark.parametrize("board", sorted(BOARDS))
+    @pytest.mark.parametrize("bats", [False, True])
+    def test_with_todays_limits_it_chooses_what_the_controller_chooses(
+        self, board: str, bats: bool
+    ) -> None:
         limits: dict[str, int] = {m.key: m.limit_mib for m in BY_QUALITY}
+        unit_limit = birdnet_model.native_unit_memory_limit_mib(BOARDS[board])
+        controller = birdnet_model.choose("auto", limit_mib=unit_limit)
+        expected = controller.model if controller.fits else None
         assert auto_choice(limits, BOARDS[board], bats=bats) == expected
 
 
@@ -148,7 +147,8 @@ class TestEvaluate:
             in report
         )
         assert "- Pi 5, 8 GB, bat worker on: birdnet-plus-3.0-12k" in report
-        assert "- Pi 5, 4 GB, bat worker on: none (hold)" in report
+        assert "- Pi 5, 4 GB, bat worker off: birdnet-plus-3.0-10k-bnl" in report
+        assert "- Pi 5, 4 GB, bat worker on: birdnet-plus-3.0-10k-bnl" in report
         assert (
             "only birdnet-plus-3.0-10k-bnl ['Parus major'], only 12K ['Nannus troglodytes']"
             in report
