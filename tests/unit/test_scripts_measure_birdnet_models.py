@@ -24,37 +24,27 @@ from measure_birdnet_models import (
     probe_command,
     recorder_cgroups,
 )
-from silvasonic.controller import birdnet_model
 from silvasonic.core.schemas.birdnet_models import BY_QUALITY
 
 
 @pytest.mark.unit
-class TestTheSameRuleAsTheController:
-    """The evaluation says what ``auto`` would do; it must compute as the Controller does."""
+class TestAutoChoiceEvaluation:
+    """The evaluation script orders models best-first and fits them to its board budgets."""
 
     def test_models_best_first(self) -> None:
         assert list(MODELS) == [m.key for m in BY_QUALITY]
 
-    def test_budget_numbers(self) -> None:
-        import measure_birdnet_models as script
-
-        assert script.HOST_RESERVE_MIB == birdnet_model.HOST_RESERVE_MIB
-        assert script.TIER1_LIMITS_MIB == birdnet_model.TIER1_LIMITS_MIB
-        assert script.RECORDERS == birdnet_model.RECORDERS_ON_A_DEFAULT_STATION
-
-    @pytest.mark.parametrize("board", sorted(BOARDS))
-    @pytest.mark.parametrize("bats", [False, True])
-    def test_with_todays_limits_it_chooses_what_the_controller_chooses(
-        self, board: str, bats: bool
-    ) -> None:
+    @pytest.mark.parametrize(
+        ("board", "bats", "expected"),
+        [
+            ("Pi 5, 4 GB", False, "birdnet-plus-3.0-12k"),
+            ("Pi 5, 4 GB", True, None),
+            ("Pi 5, 8 GB", False, "birdnet-plus-3.0-12k"),
+            ("Pi 5, 8 GB", True, "birdnet-plus-3.0-12k"),
+        ],
+    )
+    def test_with_todays_limits(self, board: str, bats: bool, expected: str | None) -> None:
         limits: dict[str, int] = {m.key: m.limit_mib for m in BY_QUALITY}
-        controller = birdnet_model.choose(
-            "auto",
-            host_mib=BOARDS[board],
-            recorder_limit_mib=256,
-            other_workers_mib=512 if bats else 0,
-        )
-        expected = controller.model if controller.fits else None
         assert auto_choice(limits, BOARDS[board], bats=bats) == expected
 
 

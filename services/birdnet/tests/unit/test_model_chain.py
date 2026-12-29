@@ -238,10 +238,10 @@ class TestTheChain:
             ("auto", 1152, TWELVE_K, None),  # 8 GB Pi 5 native unit
             ("auto", 1088, TWELVE_K, None),
             ("auto", 800, BNL, None),
-            ("auto", 768, BNL, None),
+            ("auto", 768, BNL, None),  # 4 GB Pi 5 native unit default
             # Too small for BNL's limit (768 MiB): stated hold
             ("auto", 767, None, 768),
-            ("auto", 512, None, 768),  # 4 GB Pi 5 native unit default
+            ("auto", 512, None, 768),  # restrictive drop-in below BNL's limit
             ("auto", 400, None, 768),
             # Explicit build name checked against peak_mib:
             (TWELVE_K, 1088, TWELVE_K, None),

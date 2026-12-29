@@ -995,7 +995,7 @@ class NativeReconciliationLoop(ReconciliationCore):
             )
 
     def _check_birdnet_model_budget(self, module_states: WorkerModuleStates, setting: str) -> None:
-        """Check whether a BirdNET build fits this host's budget and report faults."""
+        """Check whether a BirdNET build fits this host's native unit limit and report faults."""
         if "birdnet" not in module_states.enabled:
             if self._last_birdnet_fault is not None and self._health is not None:
                 self._health.update_status(
@@ -1007,30 +1007,33 @@ class NativeReconciliationLoop(ReconciliationCore):
                 )
             self._last_birdnet_fault = None
             return
-        host_mib = birdnet_model.host_memory_mib()
-        other_workers_mib = 512 if "bats" in module_states.enabled else 0
-        override = birdnet_model.BirdnetEnvConfig().BIRDNET_MEMORY_LIMIT
-        effective_limit = override or f"{birdnet_model.native_unit_memory_limit_mib(host_mib)}m"
-        choice = birdnet_model.choose(
-            setting,
-            host_mib=host_mib,
-            recorder_limit_mib=birdnet_model.RECORDER_MEMORY_LIMIT_MIB,
-            other_workers_mib=other_workers_mib,
-            override=effective_limit,
-            health=None,
-            log_fault=False,
-        )
+        limit_mib = birdnet_model.native_unit_memory_limit_mib(birdnet_model.host_memory_mib())
+        choice = birdnet_model.choose(setting, limit_mib=limit_mib)
         previous_fault = self._last_birdnet_fault
         if choice.fault != previous_fault:
             if not choice.fits:
-                smallest = birdnet_model.memory_of(birdnet_model.SMALLEST)
                 log.error(
                     "birdnet.no_model_fits",
-                    budget_mib=choice.budget_mib,
-                    needed_mib=smallest.limit_mib,
-                    smallest_model=smallest.key,
+                    budget_mib=choice.limit_mib,
+                    needed_mib=choice.needed_mib,
+                    smallest_model=choice.model,
                     memory_limit=choice.memory_limit,
                 )
             self._last_birdnet_fault = choice.fault
-        if not choice.fits or previous_fault is not None:
-            birdnet_model.report_choice_health(choice, self._health)
+        if self._health is not None and (not choice.fits or previous_fault is not None):
+            if not choice.fits:
+                self._health.update_status(
+                    HealthComponent.BIRDNET,
+                    False,
+                    choice.fault or f"{choice.model} does not fit limit",
+                    required=False,
+                    state=ComponentHealthState.FAILED,
+                )
+            else:
+                self._health.update_status(
+                    HealthComponent.BIRDNET,
+                    True,
+                    f"{choice.model} ({choice.memory_limit})",
+                    required=False,
+                    state=ComponentHealthState.RUNNING,
+                )

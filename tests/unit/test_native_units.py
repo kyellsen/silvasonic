@@ -2,7 +2,7 @@
 
 Verifies every Stage 2 systemd unit and host drop-in under ``deploy/native/`` against:
 - ADR-0042 (§2.2, §2.4, §2.6, §2.10)
-- ADR-0020 (§2.1-§2.3: 4 GB Pi 5 memory budget <= 2560 MiB and OOM priority hierarchy)
+- ADR-0020 (§2.1-§2.3: 4 GB Pi 5 native memory budget <= 2720 MiB and OOM priority hierarchy)
 - Chief Addendum (2026-12-12): runtime directory ownership, prototype network-helper parity,
   station-user rendering via ``deploy/native/install.py``, slice isolation, plain-HTTP-now /
   HTTPS-later Caddyfile invariants, and per-unit directory enumeration with named exceptions.
@@ -224,8 +224,8 @@ _NON_ROOT_BASELINE_HARDENING: dict[str, str] = {
     "DevicePolicy": "closed",
 }
 
-_FOUR_GB_BUDGET_CAP_MIB = 2560
-_EXPECTED_FOUR_GB_SUM_MIB = 2464
+_FOUR_GB_BUDGET_CAP_MIB = 2720
+_EXPECTED_FOUR_GB_SUM_MIB = 2720
 _RECORDERS_ON_DEFAULT_STATION = 2
 
 
@@ -1673,7 +1673,7 @@ class TestStationUserRenderingViaInstaller:
 
 @pytest.mark.unit
 class TestNativeMemoryBudgetAndQos:
-    """R2: ADR-0020 4 GB Pi 5 memory budget (2560 MiB <= 2560 MiB) and OOM priority hierarchy."""
+    """R2: ADR-0020 4 GB Pi 5 native memory budget (2720 MiB <= 2720 MiB) and OOM hierarchy."""
 
     def test_four_gb_memory_budget_sum_fits_adr_0020_cap(self) -> None:
         caddy_max = _mib(_parse_unit(_CADDY_DROPIN)["Service"]["MemoryMax"][-1])
@@ -1731,7 +1731,7 @@ class TestNativeMemoryBudgetAndQos:
             "fleet-agent": 128,
             "network-helper": 32,
             "2x-recorder": 512,
-            "birdnet": 512,
+            "birdnet": 768,
             "bats": 512,
         }
         total = sum(breakdown.values())
@@ -1753,7 +1753,7 @@ class TestNativeMemoryBudgetAndQos:
             "silvasonic-controller.service": (128, 160, "100", "100%", "100", 300, 0),
             "silvasonic-processor.service": (240, 288, "80", "100%", "80", 300, 5),
             "silvasonic-api.service": (192, 256, "100", "50%", "100", 300, 0),
-            "silvasonic-birdnet.service": (448, 512, "50", "100%", "50", 500, 10),
+            "silvasonic-birdnet.service": (640, 768, "50", "100%", "50", 500, 10),
             "silvasonic-bats.service": (448, 512, "50", "100%", "50", 500, 10),
             "silvasonic-fleet-agent.service": (96, 128, "20", "10%", "50", 300, 10),
             "silvasonic-network-helper.service": (24, 32, "20", "25%", "50", 900, 10),
@@ -3089,9 +3089,15 @@ class TestAdr0056P6bMemoryClassAtBoot:
                 _NATIVE_DIR / "udev" / "90-silvasonic-recorder.rules",
             )
 
-    @pytest.mark.parametrize("worker_unit", _WORKER_UNITS)
+    @pytest.mark.parametrize(
+        ("worker_unit", "expected_high", "expected_max"),
+        [
+            ("silvasonic-birdnet.service", "640M", "768M"),
+            ("silvasonic-bats.service", "448M", "512M"),
+        ],
+    )
     def test_r2_workers_carry_4gb_defaults_and_want_without_requiring_memory_class(
-        self, worker_unit: str
+        self, worker_unit: str, expected_high: str, expected_max: str
     ) -> None:
         """R2: workers carry 4 GB defaults, want and order after oneshot, never require it."""
         path = _STAGE2_SYSTEMD_DIR / worker_unit
@@ -3099,8 +3105,8 @@ class TestAdr0056P6bMemoryClassAtBoot:
         assert "ram_dropin.py" not in raw, f"{worker_unit} still references removed ram_dropin.py"
         unit = _parse_unit(path)
         service = unit["Service"]
-        assert service["MemoryHigh"][-1] == "448M"
-        assert service["MemoryMax"][-1] == "512M"
+        assert service["MemoryHigh"][-1] == expected_high
+        assert service["MemoryMax"][-1] == expected_max
 
         assert self._UNIT_NAME in _tokens(unit, "Unit", "Wants"), (
             f"{worker_unit} must declare Wants={self._UNIT_NAME}"

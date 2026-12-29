@@ -104,7 +104,7 @@ _MIB = 1024 * 1024
 _MEMORY_CLASS_UNIT = "silvasonic-memory-class.service"
 _MEMORY_CLASS_THRESHOLD_BYTES = 4096 * _MIB
 _STANDARD_WORKER_LIMITS_BYTES: dict[str, tuple[int, int]] = {
-    "silvasonic-birdnet.service": (448 * _MIB, 512 * _MIB),
+    "silvasonic-birdnet.service": (640 * _MIB, 768 * _MIB),
     "silvasonic-bats.service": (448 * _MIB, 512 * _MIB),
 }
 _HIGH_WORKER_LIMITS_BYTES: dict[str, tuple[int, int]] = {

@@ -707,15 +707,55 @@ class TestNativeReconciliationLoop:
 @pytest.mark.unit
 @pytest.mark.asyncio
 class TestNativeBirdnetModelBudget:
-    """Controller runtime fault reporting for BirdNET model budget (M2, M3, D4)."""
+    """Controller runtime fault reporting for BirdNET model budget (A2, A5, M3, L1, L5)."""
 
-    async def test_fault_is_damped_across_cycles_clears_on_8gb_and_idles_when_disabled(
+    async def test_4gb_and_8gb_native_stations_fit_under_auto_without_fault(
+        self, tmp_path: Path
+    ) -> None:
+        """Both 4 GB (768M -> BNL) and 8 GB (1152M -> 12K) fit under ``auto`` with zero errors."""
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+
+        health = HealthMonitor()
+        loop = NativeReconciliationLoop(
+            hardware_evaluator=_StaticRecorders([]),
+            recorder_config_store=RecorderConfigStore(
+                tmp_path / "config" / "recorder", recorder_dir=tmp_path / "recorder"
+            ),
+            worker_marker_store=WorkerMarkerStore(tmp_path / "config" / "modules"),
+            runtime_path=runtime,
+            interval=1.0,
+        )
+        loop.set_health(health)
+
+        session = _session_with_modules(["birdnet", "bats"], birdnet_model_setting="auto")
+        host_mib = 4030
+
+        with (
+            patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
+            patch(
+                "silvasonic.controller.birdnet_model.host_memory_mib",
+                side_effect=lambda: host_mib,
+            ),
+            capture_logs() as logs,
+        ):
+            mock_get_session.return_value.__aenter__ = AsyncMock(return_value=session)
+            mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
+
+            await loop._run_cycle_once()
+            assert loop._last_birdnet_fault is None
+
+            host_mib = 8062
+            await loop._run_cycle_once()
+            assert loop._last_birdnet_fault is None
+
+            assert [e for e in logs if e["event"] == "birdnet.no_model_fits"] == []
+
+    async def test_fault_is_damped_across_cycles_clears_on_recovery_and_idles_when_disabled(
         self,
         tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """4 GB native unit (512M) faults once across cycles, clears on 8 GB, idles if disabled."""
-        monkeypatch.delenv("SILVASONIC_BIRDNET_MEMORY_LIMIT", raising=False)
+        """A limit below BNL's requirement faults once across cycles, clears, and idles off."""
         runtime = tmp_path / "runtime"
         runtime.mkdir()
 
@@ -734,21 +774,22 @@ class TestNativeBirdnetModelBudget:
         enabled_session = _session_with_modules(["birdnet"], birdnet_model_setting="auto")
         disabled_session = _session_with_modules([], birdnet_model_setting="auto")
 
-        host_mib = 4030
+        unit_limit_mib = 512
         active_session = enabled_session
 
         with (
             patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
+            patch("silvasonic.controller.birdnet_model.host_memory_mib", return_value=4030),
             patch(
-                "silvasonic.controller.birdnet_model.host_memory_mib",
-                side_effect=lambda: host_mib,
+                "silvasonic.controller.birdnet_model.native_unit_memory_limit_mib",
+                side_effect=lambda _host: unit_limit_mib,
             ),
             capture_logs() as logs,
         ):
             mock_get_session.return_value.__aenter__ = AsyncMock(side_effect=lambda: active_session)
             mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
 
-            # Two cycles on 4 GB native host -> one error logged (damped), health failed.
+            # Two cycles at 512 MiB (< 768 MiB BNL limit) -> one error logged, health failed.
             await loop._run_cycle_once()
             await loop._run_cycle_once()
 
@@ -765,19 +806,19 @@ class TestNativeBirdnetModelBudget:
             assert "512 MiB" in comp["details"]
             assert "768 MiB" in comp["details"]
 
-            # Next cycle on 8 GB native host (1152M) -> fault clears to running.
-            host_mib = 8062
+            # Limit raised to 768 MiB (4 GB shipped default) -> fault clears to BNL running.
+            unit_limit_mib = 768
             await loop._run_cycle_once()
 
             comp = health.get_status()["components"]["birdnet"]
             assert comp["healthy"] is True
             assert comp["required"] is False
             assert comp["state"] == "running"
-            assert "birdnet-plus-3.0-12k" in comp["details"]
+            assert "birdnet-plus-3.0-10k-bnl" in comp["details"]
             assert len([e for e in logs if e["event"] == "birdnet.no_model_fits"]) == 1
 
-            # Fault returns on 4 GB, then disabling birdnet transitions health to idle.
-            host_mib = 4030
+            # Fault returns, then disabling birdnet transitions health to idle.
+            unit_limit_mib = 512
             await loop._run_cycle_once()
             assert health.get_status()["components"]["birdnet"]["healthy"] is False
             assert len([e for e in logs if e["event"] == "birdnet.no_model_fits"]) == 2
@@ -791,12 +832,13 @@ class TestNativeBirdnetModelBudget:
             assert comp["state"] == "idle"
             assert comp["details"] == "disabled"
 
-    async def test_reads_named_model_from_settings_and_honours_memory_override(
+    async def test_named_build_faults_only_below_bnl_peak_and_ignores_removed_env_var(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """SettingsSection('birdnet') and SILVASONIC_BIRDNET_MEMORY_LIMIT reach the budget check."""
+        """L1: named 12K runs at 512 MiB (BNL peak 479), faults at 400 MiB, ignores env var."""
+        monkeypatch.setenv("SILVASONIC_BIRDNET_MEMORY_LIMIT", "1152m")
         runtime = tmp_path / "runtime"
         runtime.mkdir()
 
@@ -813,24 +855,27 @@ class TestNativeBirdnetModelBudget:
         loop.set_health(health)
 
         session = _session_with_modules(["birdnet"], birdnet_model_setting="birdnet-plus-3.0-12k")
+        unit_limit_mib = 512
         with (
             patch("silvasonic.controller.native_reconciler.get_session") as mock_get_session,
             patch("silvasonic.controller.birdnet_model.host_memory_mib", return_value=4030),
+            patch(
+                "silvasonic.controller.birdnet_model.native_unit_memory_limit_mib",
+                side_effect=lambda _host: unit_limit_mib,
+            ),
         ):
             mock_get_session.return_value.__aenter__ = AsyncMock(return_value=session)
             mock_get_session.return_value.__aexit__ = AsyncMock(return_value=False)
 
-            # Without override on 4 GB native (512M): even a named build reports fault (L2).
-            monkeypatch.delenv("SILVASONIC_BIRDNET_MEMORY_LIMIT", raising=False)
+            # At 512 MiB, worker steps down to BNL (peak 479 <= 512) -> no fault.
+            await loop._run_cycle_once()
+            assert loop._last_birdnet_fault is None
+
+            # At 400 MiB (< 479 peak), worker would hold -> fault even though env var says 1152m.
+            unit_limit_mib = 400
             await loop._run_cycle_once()
             comp = health.get_status()["components"]["birdnet"]
             assert comp["healthy"] is False
             assert comp["state"] == "failed"
-
-            # Explicit override raising memory to 1152m clears the fault.
-            monkeypatch.setenv("SILVASONIC_BIRDNET_MEMORY_LIMIT", "1152m")
-            await loop._run_cycle_once()
-            comp = health.get_status()["components"]["birdnet"]
-            assert comp["healthy"] is True
-            assert comp["state"] == "running"
-            assert "birdnet-plus-3.0-12k" in comp["details"]
+            assert "400 MiB" in comp["details"]
+            assert "479 MiB" in comp["details"]

@@ -684,8 +684,8 @@ class _FakeStage2Station:
                     "NRestarts": 0,
                     "User": self.user,
                     "MemoryCurrent": worker_rss_mib * _MIB,
-                    "MemoryHigh": 448 * _MIB,
-                    "MemoryMax": 512 * _MIB,
+                    "MemoryHigh": 640 * _MIB,
+                    "MemoryMax": 768 * _MIB,
                 },
                 "silvasonic-bats.service": {
                     "active": True,
@@ -3305,12 +3305,12 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
     def test_r7_4gb_host_accepts_4gb_limits_and_fails_wrong_class_without_dropin_file(
         self, tmp_path: Path
     ) -> None:
-        """R7: real 4 GB Pi 5 passes with 448M/512M (no drop-in file) and fails on 8 GB limits."""
+        """R7: real 4 GB Pi 5 passes with 640M/768M BirdNET & 448M/512M Bats, fails on 8 GB."""
         st = _FakeStage2Station(tmp_path, include_recorder=False)
         try:
             self._set_host_mem(st, 4_126_720)
             self._set_worker_limits(
-                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(448 * _MIB, 512 * _MIB)
+                st, birdnet=(640 * _MIB, 768 * _MIB), bats=(448 * _MIB, 512 * _MIB)
             )
             # Confirm no 20-silvasonic-ram.conf file exists anywhere in /etc.
             assert not list((st.root / "etc").rglob("20-silvasonic-ram.conf"))
@@ -3329,7 +3329,7 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
 
             # Wrong Bats class (8 GB limits on 4 GB host) -> fails resources only.
             self._set_worker_limits(
-                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
+                st, birdnet=(640 * _MIB, 768 * _MIB), bats=(512 * _MIB, 640 * _MIB)
             )
             bad_t = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             _assert_only_check_failed(bad_t, "resources")
@@ -3352,7 +3352,7 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
 
             # BirdNET stuck on 4 GB class -> fails resources only.
             self._set_worker_limits(
-                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
+                st, birdnet=(640 * _MIB, 768 * _MIB), bats=(512 * _MIB, 640 * _MIB)
             )
             _assert_only_check_failed(
                 st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
@@ -3368,7 +3368,7 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
 
             # BirdNET right MemoryHigh but wrong MemoryMax -> fails resources only.
             self._set_worker_limits(
-                st, birdnet=(1024 * _MIB, 512 * _MIB), bats=(512 * _MIB, 640 * _MIB)
+                st, birdnet=(1024 * _MIB, 768 * _MIB), bats=(512 * _MIB, 640 * _MIB)
             )
             _assert_only_check_failed(
                 st.run_cli(st.default_argv(extra=["--skip-recorder"])), "resources"
@@ -3393,7 +3393,7 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
             # 16 GB host capped at exact 4 GiB via cgroup v2 memory.max -> standard class.
             self._set_host_mem(st, 16 * 1024 * 1024, cgroup_max=str(4 * 1024 * 1024 * 1024))
             self._set_worker_limits(
-                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(448 * _MIB, 512 * _MIB)
+                st, birdnet=(640 * _MIB, 768 * _MIB), bats=(448 * _MIB, 512 * _MIB)
             )
             ok_res = st.run_cli(st.default_argv(extra=["--skip-recorder"]))
             assert ok_res.returncode == 0, ok_res.stdout
@@ -3439,7 +3439,7 @@ class TestAdr0056P6bWorkerMemoryClassAcceptance:
 
             self._set_host_mem(st, 4_126_720)
             self._set_worker_limits(
-                st, birdnet=(448 * _MIB, 512 * _MIB), bats=(448 * _MIB, 512 * _MIB)
+                st, birdnet=(640 * _MIB, 768 * _MIB), bats=(448 * _MIB, 512 * _MIB)
             )
             st.systemctl_state["units"]["silvasonic-memory-class.service"] = {
                 "active": False,
