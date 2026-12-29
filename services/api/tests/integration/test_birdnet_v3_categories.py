@@ -21,7 +21,7 @@ from __future__ import annotations
 import csv
 import io
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -287,7 +287,7 @@ def _seed_v8_database(db_path: Path, *, include_bats_worker: bool = True) -> Non
 @asynccontextmanager
 async def _api_on_migrated_db(
     tmp_path: Path, *, include_bats_worker: bool = True
-) -> AsyncIterator[httpx.AsyncClient]:
+) -> AsyncGenerator[httpx.AsyncClient]:
     db_path = tmp_path / "silvasonic.db"
     _seed_v8_database(db_path, include_bats_worker=include_bats_worker)
     result = migration_runner.run(db_path, lock_timeout_s=5)
