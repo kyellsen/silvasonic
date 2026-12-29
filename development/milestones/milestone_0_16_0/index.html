@@ -5401,7 +5401,7 @@
 <h1 id="milestone-v0160-animal-groups-and-sound-classes">Milestone v0.16.0 — Animal Groups and Sound Classes<a class="headerlink" href="#milestone-v0160-animal-groups-and-sound-classes" title="Permanent link">&para;</a></h1>
 <blockquote>
 <p><strong>Target:</strong> v0.16.0 — Every class a model reports is shown as what it is: an animal of its group, a sound that is no species, or a human voice</p>
-<p><strong>Status:</strong> 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is built except for the fleet's Console. Since 2026-12-28 Phases 1, 4 and 8 are a condition of v1.0.0 (owner). Where Phases 6 and 7 stand to v1.0.0 is open, see <a href="#open-kyell-decides">Open: Kyell decides</a>)</p>
+<p><strong>Status:</strong> 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is complete. Since 2026-12-28 Phases 1, 4 and 8 are a condition of v1.0.0 (owner). Where Phases 6 and 7 stand to v1.0.0 is open, see <a href="#open-kyell-decides">Open: Kyell decides</a>)</p>
 <p><strong>References:</strong> <a href="../../../adr/0045-rust-signal-kernels/">ADR-0045</a>, <a href="../../../adr/0046-permissive-analysis-models/">ADR-0046</a>, <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> (<em>Proposed</em>), <a href="../milestone_0_15_0/">Milestone v0.15.0</a>, <a href="../../research/prior_art_2026_11/">Prior-art survey</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <a href="../../../user_stories/dashboard/">Dashboard</a> (sound classes are kept apart from the species)</p>
 </blockquote>
@@ -5410,7 +5410,7 @@
 <p><strong>AS-IS (2026-12-10; the points on the interface, V3.0 and several models on 2026-12-28):</strong></p>
 <ul>
 <li><strong>The data model and the Station API carry every group.</strong> A Species has one of eleven categories and is a species or a sound class (<code>silvasonic.core.schemas.species</code>); <code>category</code> filters detections, species and statistics.</li>
-<li><strong>The interface offers every group the station has heard,</strong> each with its own sign, and keeps sound classes and human voices apart from the animals (since v0.9.3). The fleet's Console does not show the groups.</li>
+<li><strong>The interface offers every group the station has heard,</strong> each with its own sign, and keeps sound classes and human voices apart from the animals (since v0.9.3); the fleet's Console shows the same groups per station from its reported daily timeline.</li>
 <li><strong>BirdNET+ V3.0 reports more than birds:</strong> insects, amphibians and mammals, sound classes such as engines, sirens and gunshots, and human voices. A search on 2026-12-10 found a published accuracy for its birds only.</li>
 <li><strong>A second model hears insects above BirdNET's range.</strong> BirdNET hears up to 16 kHz. <a href="https://huggingface.co/HearTheSpecies/InsectNet">EuroInsectNet</a> covers 80 European grasshoppers, crickets and cicadas from audio at 96 kHz, so up to 48 kHz; its card reports a macro F1 of 0.67 on the authors' test set (read on 2026-12-10). Its licence is CC BY-NC-SA 4.0 and it comes as PyTorch weights only. Nothing of it has run here.</li>
 <li><strong>What V3.0 can name</strong> (its 12K label list): 9,788 birds, 802 insects, 649 amphibians, 419 mammals (some thirty of them bats), 35 fish, 15 reptiles, one arachnid, and 16 sound classes. German names are missing for 667 of the insects and 403 of the amphibians.</li>
@@ -5483,7 +5483,7 @@
 <li>[x] A sign of its own for each group (<code>b7b4500c</code>, <code>web/src/lib/species/category-icon.ts</code>: a new category without a sign fails type-checking)</li>
 <li>[x] A class without a common name in the language of the interface shows its scientific name (<code>web/src/lib/species/name.test.ts</code>)</li>
 <li>[x] The figures of a group without a published accuracy carry the mark "unvalidated" in Discover, on the species page and in the statistics, and in every row of the export (<code>UnvalidatedNotice.svelte</code>, <code>services/api/src/silvasonic/api/export.py</code>)</li>
-<li>[ ] The fleet's Console shows the same groups</li>
+<li>[x] The fleet's Console shows the same groups (<code>GET /stats/detections/timeline?include_categories=true</code>, <code>central/fleet/src/silvasonic/fleet/migrations/0006_daily_category_counts.sql</code>, <code>web/src/lib/fleet/FleetTimelineGroups.svelte</code>, <code>web/src/lib/fleet/FleetTimelineDays.svelte</code>, <code>web/src/lib/fleet/categories.test.ts</code>, <code>web/e2e/fleet-groups.spec.ts</code>)</li>
 </ul>
 <hr />
 <h2 id="phase-2-the-capture-facts-a-level-needs">Phase 2: The Capture Facts a Level Needs<a class="headerlink" href="#phase-2-the-capture-facts-a-level-needs" title="Permanent link">&para;</a></h2>
