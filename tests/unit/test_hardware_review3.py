@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -322,3 +324,54 @@ class TestReview3L5ControllerProfileMatching:
         assert res["status"] == "warn", res
         assert "0869:0399" in res["summary"], res
         assert "0869:0399" in str(res["details"].get("found_devices")), res
+
+
+class TestReview3L6ActiveRecordingWorkspaces:
+    """L6: judge all workspaces of recording Recorders; a leftover workspace cannot hide silence."""
+
+    def test_l6_silent_active_recorder_beside_older_live_workspace_fails(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_hardware.bench import HardwareExpected, check_microphone
+        from silvasonic_hardware.inventory import collect_inventory
+
+        # Case 1: microphone swapped without reboot; alphabetically earlier leftover workspace
+        # has sound while the recording Recorder's workspace is silent.
+        fx1, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "swapped")
+        for d in list(fx1.recorder_run_dir.iterdir()):
+            shutil.rmtree(d)
+        for d in list(fx1.recorder_data_dir.iterdir()):
+            shutil.rmtree(d)
+        fx1.set_recorder_status("0869-0389-OLD0000000000001", state="standby")
+        fx1.write_segment("a-old-workspace", kind="sine")
+
+        active_id = "0869-0389-NEW0000000000002"
+        fx1.set_recorder_status(active_id, state="recording")
+        cfg_dir = fx1.data_dir / "silvasonic" / "config" / "recorder"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / f"{active_id}.json").write_text(
+            json.dumps({"workspace_name": "z-new-workspace", "stream": {"segment_duration_s": 10}}),
+            encoding="utf-8",
+        )
+        fx1.write_segment("z-new-workspace", kind="constant")
+
+        env1 = fx1.build_env()
+        res1 = check_microphone(env1, collect_inventory(env1), HardwareExpected())
+        assert res1["status"] == "fail", res1
+
+        # Case 2: two recording workspaces, the alphabetically second is silent -> must fail.
+        fx2, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "two-active")
+        for d in list(fx2.recorder_run_dir.iterdir()):
+            shutil.rmtree(d)
+        for d in list(fx2.recorder_data_dir.iterdir()):
+            shutil.rmtree(d)
+        fx2.set_recorder_status("a-live-mic", state="recording")
+        fx2.set_recorder_status("z-silent-mic", state="recording")
+        fx2.write_segment("a-live-mic", kind="sine")
+        fx2.write_segment("z-silent-mic", kind="constant")
+
+        env2 = fx2.build_env()
+        res2 = check_microphone(
+            env2, collect_inventory(env2), HardwareExpected(microphones_expected=1)
+        )
+        assert res2["status"] == "fail", res2
