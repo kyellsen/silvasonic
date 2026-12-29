@@ -171,6 +171,7 @@ class ChannelShowEntry:
     expires_at: dt.datetime
     signer_not_after: dt.datetime
     bundle_signer_not_after: dt.datetime | None = None
+    signature_status: str = "unverified"
 
 
 def _require_openssl() -> str:
@@ -1782,16 +1783,18 @@ def show_tree(
     tree: Path,
     platform: str | None = None,
     keyring_path: Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> list[ChannelShowEntry]:
     """Read channels in ``tree`` and return summary entries including signing certificate ends.
 
     When ``keyring_path`` is provided, every channel signature is verified against
-    the keyring before its metadata is displayed.
+    the keyring before its metadata is displayed; a channel whose prior signer
+    expired is verified at its ``published_at`` and marked ``signer_expired``.
     """
     if not tree.is_dir():
         raise UpdateChannelError(f"tree directory does not exist: {tree}")
 
-    now = dt.datetime.now(dt.UTC)
+    now = now_utc.astimezone(dt.UTC) if now_utc is not None else dt.datetime.now(dt.UTC)
     entries: list[ChannelShowEntry] = []
     for platform_dir in _iter_platform_dirs(tree, platform):
         plat_name = platform_dir.name
@@ -1799,14 +1802,28 @@ def show_tree(
             raw_bytes = ch_path.read_bytes()
             payload_bytes, sig_bytes = _decode_envelope(raw_bytes)
             if keyring_path is not None:
-                parsed = verify_channel_envelope(
-                    raw_bytes,
-                    keyring_path=keyring_path,
-                    expected_platform=plat_name,
-                    expected_channel=ch_path.stem,
-                    now_utc=now,
-                    allow_expired=True,
-                )
+                try:
+                    parsed = verify_channel_envelope(
+                        raw_bytes,
+                        keyring_path=keyring_path,
+                        expected_platform=plat_name,
+                        expected_channel=ch_path.stem,
+                        now_utc=now,
+                        allow_expired=True,
+                    )
+                    sig_status = "verified"
+                except UpdateChannelError as exc:
+                    if "certificate has expired" not in str(exc).lower():
+                        raise
+                    parsed, _ = _verify_existing_channel_for_update(
+                        raw_bytes,
+                        keyring_path=keyring_path,
+                        expected_platform=plat_name,
+                        expected_channel=ch_path.stem,
+                        now_utc=now,
+                        allow_expired_previous=True,
+                    )
+                    sig_status = "signer_expired"
             else:
                 try:
                     doc = json.loads(payload_bytes.decode("utf-8"))
@@ -1818,6 +1835,7 @@ def show_tree(
                     expected_channel=ch_path.stem,
                     now_utc=now,
                 )
+                sig_status = "unverified"
             signer_end = _extract_signer_not_after_from_cms(sig_bytes)
             bundle_signer_end: dt.datetime | None = None
             try:
@@ -1838,6 +1856,7 @@ def show_tree(
                     expires_at=parsed.expires_at,
                     signer_not_after=signer_end,
                     bundle_signer_not_after=bundle_signer_end,
+                    signature_status=sig_status,
                 )
             )
     return entries
@@ -2128,7 +2147,8 @@ def _format_show_entry(entry: ChannelShowEntry) -> str:
         f"wave=groups:[{groups_str}],percent:{entry.percent},{state}  "
         f"expires={_format_rfc3339(entry.expires_at)}  "
         f"signer_expires={_format_rfc3339(entry.signer_not_after)}  "
-        f"bundle_signer_expires={bundle_end}"
+        f"bundle_signer_expires={bundle_end}  "
+        f"status={entry.signature_status}"
     )
 
 
