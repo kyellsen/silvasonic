@@ -99,7 +99,7 @@ class TestReleaseExhausted:
         )
         before = await _states(ids)
 
-        released = await release_exhausted("birdnet", BNL, legacy_model="")
+        released = await release_exhausted("birdnet", BNL)
 
         after = await _states(ids)
         assert released == 3
@@ -116,7 +116,7 @@ class TestReleaseExhausted:
         steps: list[None] = []
 
         released = await release_exhausted(
-            "birdnet", BNL, legacy_model="", chunk_rows=3, each_chunk=lambda: steps.append(None)
+            "birdnet", BNL, chunk_rows=3, each_chunk=lambda: steps.append(None)
         )
 
         after = await _states(ids)
@@ -134,7 +134,7 @@ class TestReleaseExhausted:
                 row.started_at = START
             await session.commit()
 
-        released = await release_exhausted("birdnet", BNL, legacy_model="", chunk_rows=3)
+        released = await release_exhausted("birdnet", BNL, chunk_rows=3)
 
         assert released == 4
 
@@ -162,7 +162,7 @@ class TestReleaseExhausted:
         writer.execute("BEGIN IMMEDIATE")
         try:
             released = await asyncio.wait_for(
-                release_exhausted("birdnet", BNL, legacy_model="", chunk_rows=2), timeout=3
+                release_exhausted("birdnet", BNL, chunk_rows=2), timeout=3
             )
         finally:
             writer.execute("ROLLBACK")
@@ -199,7 +199,7 @@ class TestReleaseExhausted:
 
         event.listen(_engine(), "after_cursor_execute", claim_after_the_read)
         try:
-            released = await release_exhausted("birdnet", BNL, legacy_model="")
+            released = await release_exhausted("birdnet", BNL)
         finally:
             event.remove(_engine(), "after_cursor_execute", claim_after_the_read)
 

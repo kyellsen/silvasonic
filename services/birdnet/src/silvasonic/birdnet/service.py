@@ -800,7 +800,6 @@ class BirdNETService(SilvaService):
             released = await release_exhausted(
                 ANALYZER_KEY,
                 self.model.key,
-                legacy_model="",
                 each_chunk=self.health.touch,
             )
         except Exception as exc:

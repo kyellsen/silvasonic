@@ -239,18 +239,17 @@ async def release_exhausted(
     analyzer: str,
     model: str,
     *,
-    legacy_model: str,
     chunk_rows: int = RELEASE_CHUNK_ROWS,
     each_chunk: Callable[[], None] | None = None,
 ) -> int:
     """Let another model try the recordings the analyzer gave up with an earlier one.
 
     Removes the analyzer's own ``failed`` entries with
-    ``REASON_ATTEMPTS_EXHAUSTED`` whose ``model`` is not *model*, so that
-    those recordings wait for analysis again and *model* gets
+    ``REASON_ATTEMPTS_EXHAUSTED`` whose ``model`` is absent or not *model*, so
+    that those recordings wait for analysis again and *model* gets
     ``MAX_ATTEMPTS`` of its own. Entries given up by *model* itself stay:
     a restart without a change of model releases nothing. An entry from
-    before the model was recorded counts as given up by *legacy_model*.
+    before the model was recorded counts as another model's.
     No other analyzer's entry and no other reason is touched.
 
     The recordings on disk are walked in ``started_at`` order through the
@@ -264,17 +263,17 @@ async def release_exhausted(
     Args:
         analyzer: Key of the analyzer in ``analysis_state``.
         model: The model the analyzer runs now.
-        legacy_model: The model an entry without ``model`` was given up by.
         chunk_rows: Recordings walked per step.
         each_chunk: Called after each step, to touch a watchdog for example.
 
     Returns:
         How many recordings were released.
     """
+    model_field = _field(analyzer, "model")
     given_up_by_another = and_(
         _field(analyzer, "state") == "failed",
         _field(analyzer, "reason") == REASON_ATTEMPTS_EXHAUSTED,
-        func.coalesce(_field(analyzer, "model"), legacy_model) != model,
+        or_(model_field.is_(None), model_field != model),
     )
     released = 0
     after: datetime | None = None
