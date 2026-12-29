@@ -131,6 +131,25 @@ class TestUpdateChannelContractModel:
         with pytest.raises(ValidationError):
             UpdateChannelPayload.model_validate(raw)
 
+    def test_rollout_groups_rejects_duplicates_in_model_and_exported_schema(self) -> None:
+        """Review 2 Finding 6: duplicate rollout.groups rejected by both Pydantic and schema."""
+        from silvasonic.core.schemas.update_channel import UpdateChannelPayload
+
+        dup = _valid_channel_payload()
+        dup["rollout"]["groups"] = ["canary", "canary"]
+        with pytest.raises(ValidationError):
+            UpdateChannelPayload.model_validate(dup)
+
+        schema = json.loads(
+            (CONTRACTS_DIR / "update-channel" / "schema.json").read_text(encoding="utf-8")
+        )
+        assert (
+            schema["$defs"]["UpdateChannelRollout"]["properties"]["groups"].get("uniqueItems")
+            is True
+        )
+        validator = Draft202012Validator(schema, format_checker=FormatChecker())
+        assert list(validator.iter_errors(dup)) != []
+
     def test_kind_rejects_slot_bundle_kind_and_missing_kind(self) -> None:
         from silvasonic.core.schemas.update_channel import UpdateChannelPayload
 
