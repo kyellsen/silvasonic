@@ -51,6 +51,9 @@ UPDATE_CHANNEL_NOTE_LANG_PATTERN = r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$"
 #: Default validity window of a published channel in days (D4).
 DEFAULT_CHANNEL_VALIDITY_DAYS = 180
 
+#: Highest ``sequence``: the largest integer every JSON reader holds exactly (2**53 - 1).
+MAX_CHANNEL_SEQUENCE = 9_007_199_254_740_991
+
 #: Maximum length of a single localized release note string.
 MAX_CHANNEL_NOTE_LENGTH = 500
 
@@ -152,6 +155,7 @@ class UpdateChannelPayload(BaseModel):
     )
     sequence: StrictInt = Field(
         ge=1,
+        le=MAX_CHANNEL_SEQUENCE,
         description="Strictly rising publication counter per channel (anti-replay, D4)",
     )
     published_at: AwareDatetime = Field(

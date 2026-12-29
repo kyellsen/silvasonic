@@ -28,7 +28,7 @@ Top-level signed payload (`UpdateChannelPayload`):
 *   **`kind`** (required string, const `"silvasonic-update-channel"`): Document type discriminator (D3). Prevents a signed `slot-bundle` manifest (which verifies against the same CA with `-purpose any`) from being accepted as a channel payload.
 *   **`platform`** (required string matching `^[a-z0-9]+(?:[-_][a-z0-9]+)+$`): Hardware platform identifier (e.g. `"rpi5-arm64"`). Readers MUST check that it matches the requested platform directory.
 *   **`channel`** (required string matching `^[a-z0-9-]{1,40}$`): Channel name (e.g. `"beta"`, `"stable"`). Readers MUST check that it matches the requested channel file so one channel cannot be substituted for another.
-*   **`sequence`** (required integer `>= 1`): Strictly increasing publication counter per channel (D4). Readers persist the highest accepted `sequence` per channel and refuse any lower value (anti-replay).
+*   **`sequence`** (required integer from `1` to `9007199254740991`, the largest every JSON reader holds exactly): Strictly increasing publication counter per channel (D4). Readers persist the highest accepted `sequence` per channel and refuse any lower value (anti-replay).
 *   **`published_at`** (required UTC RFC 3339 timestamp): Publication timestamp of this channel revision.
 *   **`expires_at`** (required UTC RFC 3339 timestamp): Expiry timestamp strictly after `published_at` (default 180 days from publication, D4). An expired channel means "no update" on a station and is reported, never an error that disrupts recording.
 *   **`release`** (required SemVer 2.0.0 string): Release identifier of the offered slot bundle (e.g. `"0.14.0+a1b2c3d4"`).
@@ -63,7 +63,7 @@ The wave rule (ADR-0044 §6 D5) is defined as one pure function in `silvasonic.c
     ```
     where `release` is the exact `release` string from the payload (including any `+build` suffix). The station is in the wave if and only if `bucket < rollout.percent`.
 
-Because admission uses `< rollout.percent` on a fixed bucket per `(station_id, release)`, raising `percent` from `10` to `50` admits a strict superset of the stations admitted at `10`.
+Because admission uses `< rollout.percent` on a fixed bucket per `(station_id, release)`, every station admitted at `10` stays admitted when `percent` rises to `50`. In a small fleet the two sets can be the same.
 
 Cross-language test vectors (including releases with `+` build suffixes and boundary cases for `percent = 0, 1, 99, 100`, `groups`, and `paused`) live in [`contracts/update-channel/examples/rollout_vectors.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/update-channel/examples/rollout_vectors.json). Every stdlib and Rust reader MUST pass these vectors verbatim.
 

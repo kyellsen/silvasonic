@@ -115,6 +115,15 @@ class TestUpdateChannelContractModel:
         with pytest.raises(ValidationError):
             UpdateChannelPayload.model_validate(raw)
 
+    def test_sequence_stays_within_what_every_json_reader_holds_exactly(self) -> None:
+        from silvasonic.core.schemas.update_channel import UpdateChannelPayload
+
+        top = _valid_channel_payload(sequence=2**53 - 1)
+        assert UpdateChannelPayload.model_validate(top).sequence == 2**53 - 1
+        for bad in (0, 2**53):
+            with pytest.raises(ValidationError):
+                UpdateChannelPayload.model_validate(_valid_channel_payload(sequence=bad))
+
     @pytest.mark.parametrize("bad_channel", ["", "Stable", "beta_1", "a" * 41, "../beta"])
     def test_channel_name_enforces_pattern(self, bad_channel: str) -> None:
         from silvasonic.core.schemas.update_channel import UpdateChannelPayload

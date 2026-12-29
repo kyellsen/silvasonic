@@ -56,6 +56,9 @@ DEFAULT_PLATFORM = "rpi5-arm64"
 #: Default channel validity window in days (D4).
 DEFAULT_VALIDITY_DAYS = 180
 
+#: Highest channel ``sequence`` (contract ``update-channel``, 2**53 - 1).
+MAX_SEQUENCE = 9_007_199_254_740_991
+
 #: Remaining signing-certificate days threshold below which a warning is emitted (R3).
 CERT_WARN_DAYS = 180
 
@@ -904,7 +907,11 @@ def _validate_channel_payload(
         )
 
     sequence = doc.get("sequence")
-    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+    if (
+        isinstance(sequence, bool)
+        or not isinstance(sequence, int)
+        or not (1 <= sequence <= MAX_SEQUENCE)
+    ):
         raise UpdateChannelError(f"invalid sequence: {sequence!r}")
 
     published_at = _parse_rfc3339_utc(doc.get("published_at"))
@@ -1312,8 +1319,10 @@ def publish_bundle(
         _normalize_groups(groups)
     if percent is not None and (isinstance(percent, bool) or not (0 <= percent <= 100)):
         raise UpdateChannelError(f"percent must be between 0 and 100, got {percent!r}")
-    if isinstance(min_sequence, bool) or min_sequence < 1:
-        raise UpdateChannelError(f"min_sequence must be >= 1, got {min_sequence!r}")
+    if isinstance(min_sequence, bool) or not (1 <= min_sequence <= MAX_SEQUENCE):
+        raise UpdateChannelError(
+            f"min_sequence must be between 1 and {MAX_SEQUENCE}, got {min_sequence!r}"
+        )
     if days < 1:
         raise UpdateChannelError(f"validity days must be >= 1, got {days}")
 
@@ -1457,8 +1466,10 @@ def update_channel_state(
     """Publish next ``sequence`` for ``wave``, ``pause``, ``resume``, or ``refresh``."""
     _validate_platform_name(platform)
     _validate_channel_name(channel)
-    if isinstance(min_sequence, bool) or min_sequence < 1:
-        raise UpdateChannelError(f"min_sequence must be >= 1, got {min_sequence!r}")
+    if isinstance(min_sequence, bool) or not (1 <= min_sequence <= MAX_SEQUENCE):
+        raise UpdateChannelError(
+            f"min_sequence must be between 1 and {MAX_SEQUENCE}, got {min_sequence!r}"
+        )
     if days < 1:
         raise UpdateChannelError(f"validity days must be >= 1, got {days}")
 
@@ -1600,8 +1611,10 @@ def promote_channel(
         _normalize_groups(groups)
     if percent is not None and (isinstance(percent, bool) or not (0 <= percent <= 100)):
         raise UpdateChannelError(f"percent must be between 0 and 100, got {percent!r}")
-    if isinstance(min_sequence, bool) or min_sequence < 1:
-        raise UpdateChannelError(f"min_sequence must be >= 1, got {min_sequence!r}")
+    if isinstance(min_sequence, bool) or not (1 <= min_sequence <= MAX_SEQUENCE):
+        raise UpdateChannelError(
+            f"min_sequence must be between 1 and {MAX_SEQUENCE}, got {min_sequence!r}"
+        )
     if days < 1:
         raise UpdateChannelError(f"validity days must be >= 1, got {days}")
 

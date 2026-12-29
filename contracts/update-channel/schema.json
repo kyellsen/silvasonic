@@ -103,6 +103,7 @@
     },
     "sequence": {
       "description": "Strictly rising publication counter per channel (anti-replay, D4)",
+      "maximum": 9007199254740991,
       "minimum": 1,
       "title": "Sequence",
       "type": "integer"
