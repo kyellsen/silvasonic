@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -410,3 +411,143 @@ class TestReview3C1NoThermalPolicySwitch:
         assert all(p == "step_wise" for p in seen_policies), seen_policies
         assert cur_path.read_text(encoding="utf-8").strip() == "1"
         assert policy_path.read_text(encoding="utf-8").strip() == "step_wise"
+
+
+class TestReview3M1VcgencmdFallback:
+    """M1: sysfs get_throttled first, else vcgencmd get_throttled with strict parse and <=1/s."""
+
+    def test_m1_vcgencmd_fallback_ok_for_inventory_thermal_and_power(self, tmp_path: Path) -> None:
+        from silvasonic_hardware.bench import HardwareExpected, check_power, check_thermal
+        from silvasonic_hardware.inventory import collect_inventory
+        from silvasonic_hardware.io_utils import EXTERNAL_TOOL_PACKAGES
+
+        assert EXTERNAL_TOOL_PACKAGES.get("vcgencmd") == "raspi-utils-core"
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
+        shutil.rmtree(fx.sys_root / "bus")
+        fx.cmd_responses[("vcgencmd", "get_throttled")] = subprocess.CompletedProcess(
+            ["vcgencmd", "get_throttled"], 0, "throttled=0x0\n", ""
+        )
+        env = fx.build_env()
+        inv = collect_inventory(env)
+        assert inv["throttling"]["raw_hex"] == "0x0", inv["throttling"]
+        assert inv["throttling"]["undervoltage_now"] is False
+        assert inv["throttling"]["undervoltage_occurred"] is False
+
+        res_th = check_thermal(env)
+        assert res_th["status"] == "ok", res_th
+        res_pw = check_power(inv, HardwareExpected())
+        assert res_pw["status"] == "ok", res_pw
+
+    @pytest.mark.parametrize("sample_hex", ["0x1", "0x50005"])
+    def test_m1_vcgencmd_transient_flag_during_load_fails_thermal_and_power(
+        self, tmp_path: Path, sample_hex: str
+    ) -> None:
+        from silvasonic_hardware import bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / sample_hex)
+        shutil.rmtree(fx.sys_root / "bus")
+        ticks = [0]
+        cur_output = ["throttled=0x0\n"]
+
+        def _handler(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd == ["vcgencmd", "get_throttled"]:
+                return subprocess.CompletedProcess(cmd, 0, cur_output[0], "")
+            return subprocess.CompletedProcess(cmd, 1, "", "unmocked")
+
+        fx.cmd_handler = _handler
+        env = fx.build_env()
+        env.load_runner = None
+        env.cpu_count = lambda: 1
+        env.load_duration_s = 6.0
+
+        def _tick_sleep(secs: float) -> None:
+            ticks[0] += 1
+            # First 4 ticks belong to check_fan; raise flag on tick 6 inside check_thermal.
+            cur_output[0] = f"throttled={sample_hex}\n" if ticks[0] == 6 else "throttled=0x0\n"
+            fx.clock.sleep(secs)
+
+        env.sleep = _tick_sleep
+        fake_proc_cls = mock.MagicMock()
+        fake_proc_cls.return_value.is_alive.return_value = False
+        with mock.patch.object(bench.multiprocessing, "Process", fake_proc_cls):
+            doc = bench.run_bench(
+                env,
+                bench.HardwareExpected(network=(), microphones_expected=0),
+                output_path=None,
+            )
+
+        by_name = {c["name"]: c for c in doc["checks"]}
+        assert by_name["thermal"]["status"] == "fail", by_name["thermal"]
+        assert by_name["power"]["status"] == "fail", by_name["power"]
+
+    @pytest.mark.parametrize(
+        ("label", "proc"),
+        [
+            (
+                "missing-tool",
+                subprocess.CompletedProcess(["vcgencmd", "get_throttled"], 127, "", "not found"),
+            ),
+            (
+                "timeout",
+                subprocess.CompletedProcess(["vcgencmd", "get_throttled"], 127, "", "timed out"),
+            ),
+            (
+                "garbage-word",
+                subprocess.CompletedProcess(
+                    ["vcgencmd", "get_throttled"], 0, "throttled=bogus\n", ""
+                ),
+            ),
+            (
+                "bare-hex",
+                subprocess.CompletedProcess(["vcgencmd", "get_throttled"], 0, "0x0\n", ""),
+            ),
+            (
+                "trailing-text",
+                subprocess.CompletedProcess(
+                    ["vcgencmd", "get_throttled"], 0, "throttled=0x0 extra\n", ""
+                ),
+            ),
+            ("empty", subprocess.CompletedProcess(["vcgencmd", "get_throttled"], 0, "", "")),
+        ],
+    )
+    def test_m1_vcgencmd_missing_timeout_or_garbage_warns(
+        self, tmp_path: Path, label: str, proc: subprocess.CompletedProcess[str]
+    ) -> None:
+        from silvasonic_hardware.bench import HardwareExpected, check_power, check_thermal
+        from silvasonic_hardware.inventory import collect_inventory
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / label)
+        shutil.rmtree(fx.sys_root / "bus")
+        fx.cmd_responses[("vcgencmd", "get_throttled")] = proc
+        env = fx.build_env()
+        inv = collect_inventory(env)
+        assert inv["throttling"]["raw_hex"] is None
+        assert check_thermal(env)["status"] == "warn"
+        assert check_power(inv, HardwareExpected())["status"] == "warn"
+
+    def test_m1_vcgencmd_rate_limited_to_at_most_one_subprocess_per_second(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_hardware.inventory import read_throttled_raw
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
+        shutil.rmtree(fx.sys_root / "bus")
+        call_times: list[float] = []
+
+        def _handler(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd == ["vcgencmd", "get_throttled"]:
+                call_times.append(fx.clock.now)
+                return subprocess.CompletedProcess(cmd, 0, "throttled=0x0\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        fx.cmd_handler = _handler
+        env = fx.build_env()
+        for _ in range(8):
+            assert read_throttled_raw(env) == 0
+            fx.clock.now += 0.5
+
+        # Across 8 calls spanning 4.0 s at 0.5 s intervals, at most 1 call per 1.0 s.
+        assert 1 <= len(call_times) <= 4, call_times
+        for prev_t, next_t in itertools.pairwise(call_times):
+            assert next_t - prev_t >= 1.0, call_times
