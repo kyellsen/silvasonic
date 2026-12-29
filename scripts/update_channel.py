@@ -1446,6 +1446,7 @@ def update_channel_state(
     paused: bool | None = None,
     force: bool = False,
     allow_expired_previous: bool = False,
+    min_sequence: int = 1,
     days: int = DEFAULT_VALIDITY_DAYS,
     key_path: Path,
     cert_path: Path,
@@ -1456,6 +1457,8 @@ def update_channel_state(
     """Publish next ``sequence`` for ``wave``, ``pause``, ``resume``, or ``refresh``."""
     _validate_platform_name(platform)
     _validate_channel_name(channel)
+    if isinstance(min_sequence, bool) or min_sequence < 1:
+        raise UpdateChannelError(f"min_sequence must be >= 1, got {min_sequence!r}")
     if days < 1:
         raise UpdateChannelError(f"validity days must be >= 1, got {days}")
 
@@ -1480,25 +1483,38 @@ def update_channel_state(
         warnings.extend(adopt_warnings)
 
         # Ensure the referenced bundle is still intact before re-signing.
-        bundle_file = _resolve_bundle_path(platform_dir, existing.bundle.path)
-        actual_size, actual_sha = _hash_regular_file(bundle_file)
-        if actual_size != existing.bundle.size_bytes or actual_sha != existing.bundle.sha256:
-            raise UpdateChannelError(f"referenced bundle {bundle_file} does not match channel")
+        # Emergency `pause` is allowed without a local copy of the multi-GB bundle.
+        bundle_file: Path | None
+        try:
+            bundle_file = _resolve_bundle_path(platform_dir, existing.bundle.path)
+        except UpdateChannelError:
+            if paused is not True:
+                raise
+            bundle_file = None
+            warnings.append(
+                f"note: referenced bundle {existing.bundle.path} not present locally; "
+                "pausing channel without local bundle check"
+            )
 
-        bundle_signer_end = _extract_bundle_signer_not_after(bundle_file)
-        if bundle_signer_end is not None:
-            if now >= bundle_signer_end:
-                warnings.append(
-                    f"warning: referenced bundle signing certificate expired at "
-                    f"{_format_rfc3339(bundle_signer_end)}; rebuild or re-sign bundle "
-                    "before stations pull"
-                )
-            elif bundle_signer_end - now < dt.timedelta(days=CERT_WARN_DAYS):
-                remaining = (bundle_signer_end - now).days
-                warnings.append(
-                    f"warning: referenced bundle signing certificate expires in {remaining} days "
-                    f"({_format_rfc3339(bundle_signer_end)})"
-                )
+        if bundle_file is not None:
+            actual_size, actual_sha = _hash_regular_file(bundle_file)
+            if actual_size != existing.bundle.size_bytes or actual_sha != existing.bundle.sha256:
+                raise UpdateChannelError(f"referenced bundle {bundle_file} does not match channel")
+
+            bundle_signer_end = _extract_bundle_signer_not_after(bundle_file)
+            if bundle_signer_end is not None:
+                if now >= bundle_signer_end:
+                    warnings.append(
+                        f"warning: referenced bundle signing certificate expired at "
+                        f"{_format_rfc3339(bundle_signer_end)}; rebuild or re-sign bundle "
+                        "before stations pull"
+                    )
+                elif bundle_signer_end - now < dt.timedelta(days=CERT_WARN_DAYS):
+                    remaining = (bundle_signer_end - now).days
+                    warnings.append(
+                        f"warning: referenced bundle signing certificate expires in "
+                        f"{remaining} days ({_format_rfc3339(bundle_signer_end)})"
+                    )
 
         if clear_groups:
             new_groups: tuple[str, ...] = ()
@@ -1526,7 +1542,7 @@ def update_channel_state(
         envelope_bytes = _build_signed_envelope(
             platform=platform,
             channel=channel,
-            sequence=existing.sequence + 1,
+            sequence=max(existing.sequence + 1, min_sequence),
             published_at=now,
             expires_at=expires_at,
             release=existing.release,
@@ -1951,6 +1967,12 @@ def _add_signing_args(parser: argparse.ArgumentParser) -> None:
             "(verifies the prior file at its published_at and prints carried-over state)"
         ),
     )
+    parser.add_argument(
+        "--min-sequence",
+        type=int,
+        default=1,
+        help="Minimum sequence number to publish (use when recovering onto a fresh tree)",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2007,12 +2029,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Allow lowering rollout percent when re-publishing the same release",
-    )
-    p_pub.add_argument(
-        "--min-sequence",
-        type=int,
-        default=1,
-        help="Minimum sequence number to publish (use when recovering onto a fresh tree)",
     )
     p_pub.add_argument(
         "--notes-json", type=Path, default=None, help="Optional JSON file of localized notes"
@@ -2085,12 +2101,6 @@ def _build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Allow lowering rollout percent when promoting the same release",
-    )
-    p_prom.add_argument(
-        "--min-sequence",
-        type=int,
-        default=1,
-        help="Minimum sequence number to publish (use when recovering onto a fresh tree)",
     )
     _add_signing_args(p_prom)
 
@@ -2194,6 +2204,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 percent=args.percent,
                 force=args.force,
                 allow_expired_previous=args.allow_expired_previous,
+                min_sequence=args.min_sequence,
                 days=args.days,
                 key_path=args.key,
                 cert_path=args.cert,
@@ -2215,6 +2226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 channel=args.channel,
                 paused=paused_val,
                 allow_expired_previous=args.allow_expired_previous,
+                min_sequence=args.min_sequence,
                 days=args.days,
                 key_path=args.key,
                 cert_path=args.cert,
