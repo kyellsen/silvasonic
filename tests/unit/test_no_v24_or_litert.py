@@ -34,7 +34,10 @@ _FORBIDDEN = re.compile(
     r"|LiteRtEngine"
     r"|LiteRtRangeModel"
     r"|\blitert\b"
-    r"|BirdNET V2\.4"
+    r"|\btflite\b"
+    r"|tflite_runtime"
+    r"|BirdNET\+? V2\.4"
+    r"|\bv2\.4\b"
     r"|\.tflite\b",
     re.IGNORECASE,
 )
