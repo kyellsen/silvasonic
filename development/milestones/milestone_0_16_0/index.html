@@ -3276,6 +3276,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../adr/0060-several-models-on-one-recording/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0060: Several Models on One Recording
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5402,7 +5430,7 @@
 <blockquote>
 <p><strong>Target:</strong> v0.16.0 — Every class a model reports is shown as what it is: an animal of its group, a sound that is no species, or a human voice</p>
 <p><strong>Status:</strong> 🔨 In Progress (planned on 2026-12-10; it comes before v1.0.0. Phase 1 is complete. Since 2026-12-28 Phases 1, 4 and 8 are a condition of v1.0.0 (owner). Where Phases 6 and 7 stand to v1.0.0 is open, see <a href="#open-kyell-decides">Open: Kyell decides</a>)</p>
-<p><strong>References:</strong> <a href="../../../adr/0045-rust-signal-kernels/">ADR-0045</a>, <a href="../../../adr/0046-permissive-analysis-models/">ADR-0046</a>, <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> (<em>Proposed</em>), <a href="../milestone_0_15_0/">Milestone v0.15.0</a>, <a href="../../research/prior_art_2026_11/">Prior-art survey</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
+<p><strong>References:</strong> <a href="../../../adr/0045-rust-signal-kernels/">ADR-0045</a>, <a href="../../../adr/0046-permissive-analysis-models/">ADR-0046</a>, <a href="../../../adr/0053-environmental-data-model-and-sources/">ADR-0053</a> (<em>Proposed</em>), <a href="../../../adr/0060-several-models-on-one-recording/">ADR-0060</a> (<em>Proposed</em>), <a href="../milestone_0_15_0/">Milestone v0.15.0</a>, <a href="../../research/prior_art_2026_11/">Prior-art survey</a>, <a href="https://github.com/kyellsen/silvasonic/blob/main/ROADMAP.md">ROADMAP.md</a></p>
 <p><strong>User Stories:</strong> <a href="../../../user_stories/dashboard/">Dashboard</a> (sound classes are kept apart from the species)</p>
 </blockquote>
 <hr />
@@ -5416,7 +5444,7 @@
 <li><strong>What V3.0 can name</strong> (its 12K label list): 9,788 birds, 802 insects, 649 amphibians, 419 mammals (some thirty of them bats), 35 fish, 15 reptiles, one arachnid, and 16 sound classes. German names are missing for 667 of the insects and 403 of the amphibians.</li>
 <li><strong>V3.0 is the only bird model on <code>main</code></strong> (2026-12-29, <a href="../milestone_0_15_0/">v0.15.0</a>); the first station has run it since 2026-12-17.</li>
 <li><strong>V3.0's bats and human voices are filed in their own groups</strong> (Phase 4, 2026-12-29): Mammalia genera of the order Chiroptera (<code>CHIROPTERA_GENERA</code>) map to <code>bat</code>, <em>Homo sapiens</em> is stored as <code>sound_class</code> under <code>human</code>, unknown taxon groups raise <code>LabelTableError</code>, and migration <code>0009</code> corrects rows a station already holds.</li>
-<li><strong>Two models on one recording are not thought through in the figures:</strong> the statistics add up two analyzers and refuse a time range with two models of one analyzer (<code>refuse_mixed_models</code> in <code>services/api/src/silvasonic/api/routes/stats.py</code>). A range that reaches back before the change from V2.4 to V3.0 is therefore refused.</li>
+<li><strong>Two models on one recording are not thought through in the figures:</strong> the statistics add up two analyzers and refuse a time range with two models of one analyzer (<code>refuse_mixed_models</code> in <code>services/api/src/silvasonic/api/routes/stats.py</code>). A range that reaches back before the change from V2.4 to V3.0 is therefore refused. <a href="../../../adr/0060-several-models-on-one-recording/">ADR-0060</a> (<em>Proposed</em>, 2026-12-29) designs the rule; nothing of it is built.</li>
 <li><strong>No rule says what a station does with audio in which a person speaks.</strong></li>
 <li><strong>A recording does not say with which gain its samples were written,</strong> and a microphone has no calibration on record. A sound level computed later from the archive needs both.</li>
 </ul>
@@ -5467,8 +5495,8 @@
 </tr>
 <tr>
 <td>8 Several models on one recording</td>
-<td>a design, then nothing</td>
-<td>the design now; built before the bat worker is switched on beside V3.0</td>
+<td>the design (<a href="../../../adr/0060-several-models-on-one-recording/">ADR-0060</a>, <em>Proposed</em>) accepted, then nothing</td>
+<td>the first package now; built before the bat worker is switched on beside V3.0</td>
 </tr>
 </tbody>
 </table>
@@ -5550,11 +5578,16 @@
 <p>Decided on 2026-12-28 (<a href="../../../adr/0046-permissive-analysis-models/#6-amendment-2026-12-28-v24-goes-several-models-may-read-one-recording">ADR-0046 §6</a>). The base exists: a worker of its own per analyzer, a state per recording and analyzer, and the model on every detection.</p>
 <h3 id="tasks_7">Tasks<a class="headerlink" href="#tasks_7" title="Permanent link">&para;</a></h3>
 <ul>
-<li>[ ] A design, as an amendment to ADR-0018 or ADR-0046: what counts when two models report the same species at the same time. Proposed: each species group has one leading analyzer on a station, the special model where one is switched on, otherwise BirdNET; lists and counts take the leading one, the other's detections stay stored, can be chosen, and show as agreement or contradiction</li>
-<li>[ ] The station's statistics follow that rule instead of adding two analyzers up, and a time range across a change of model is answered, with the change visible, instead of refused</li>
-<li>[ ] The details of a recording and of a detection name the models that analysed it, and what each found</li>
-<li>[ ] A new analyzer is an entry in one place (its unit and limits, its settings, its groups), not a change in the Controller, the API and the interface each</li>
-<li>[ ] What each further model costs beside a running Recorder is part of its admission (<a href="../../../adr/0020-resource-limits-qos/">ADR-0020</a>): a station with 4 GB takes only the models that fit</li>
+<li>[ ] The design is accepted: <a href="../../../adr/0060-several-models-on-one-recording/">ADR-0060</a> (<em>Proposed</em> on 2026-12-29; accepting it is the owner's, with its three open questions). It decides what counts when two models report the same species at the same time: a model leads the species it can name in the hours it has analysed, lists and counts take the leading one, the other's detections stay stored, can be chosen, and show as agreement or contradiction</li>
+</ul>
+<p>The packages of <a href="../../../adr/0060-several-models-on-one-recording/#28-the-way-there">ADR-0060 §2.8</a>, in their order; each row there names its files, its migration and its test of success:</p>
+<ul>
+<li>[ ] <strong>mm2:</strong> a time range across a change of model is answered instead of refused, and the answer names the models that counted</li>
+<li>[ ] <strong>mm3:</strong> the station records which model analysed which hour of which microphone; the details of a recording name the model that analysed it</li>
+<li>[ ] <strong>mm4:</strong> the station's statistics, lists and exports follow the leading rule instead of adding two analyzers up; a detection names its model, whether it counts, and what the other models found at the same time</li>
+<li>[ ] <strong>mm5:</strong> a species renamed between versions of a model stays one species, by a reviewed table of names applied at reading</li>
+<li>[ ] <strong>mm6:</strong> a new analyzer is an entry in one place (its unit and limits, its settings, its groups, its models), not a change in the Controller, the API and the interface each; what each further model costs beside a running Recorder is part of its admission (<a href="../../../adr/0020-resource-limits-qos/">ADR-0020</a>): a station with 4 GB takes only the models that fit, and says which do not</li>
+<li>[ ] <strong>mm7:</strong> the interface shows agreement and contradiction, the choice of another model, the change of a model in a chart, and hours a model has not analysed yet</li>
 </ul>
 <p>Further special models, for example for birds, come after v1.0.0 (roadmap, v1.3.0).</p>
 <hr />

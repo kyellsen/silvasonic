@@ -3391,6 +3391,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0060-several-models-on-one-recording/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0060: Several Models on One Recording
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5018,7 +5046,7 @@
 
 <h1 id="adr-0046-analysis-models-permissive-by-default-birdnet-v30-for-birds-and-bsg-bat-for-bats">ADR-0046: Analysis Models — Permissive by Default, BirdNET+ V3.0 for Birds and BSG-BAT for Bats<a class="headerlink" href="#adr-0046-analysis-models-permissive-by-default-birdnet-v30-for-birds-and-bsg-bat-for-bats" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-02 (accepted by Kyell on 2026-12-02; amended 2026-12-07 and 2026-12-28, §5 and §6) • <strong>Amends:</strong> <a href="../0027-birdnet-inference-engine/">ADR-0027</a> (model and library)</p>
+<p><strong>Status:</strong> Accepted • <strong>Date:</strong> 2026-12-02 (accepted by Kyell on 2026-12-02; amended 2026-12-07 and 2026-12-28, §5 and §6; the rule §6 left open is designed in <a href="../0060-several-models-on-one-recording/">ADR-0060</a>, proposed) • <strong>Amends:</strong> <a href="../0027-birdnet-inference-engine/">ADR-0027</a> (model and library)</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p>The station's only analysis model is BirdNET V2.4, run through LiteRT (<a href="../0027-birdnet-inference-engine/">ADR-0027</a>). Its licence, CC BY-NC-SA 4.0, is one reason Silvasonic itself is non-commercial (<code>LICENCE</code>), and milestone v1.0.0 carries the open question of how a sold station could ship a model at all. Bats were planned for v1.3.0, after the MVP, with BatDetect2 on PyTorch (<a href="../../services/batdetect/">BatDetect service spec</a>), whose licence is CC BY-NC 4.0.</p>
@@ -5152,7 +5180,10 @@
 <li><strong>The default is <code>auto</code>:</strong> the best V3.0 build the station's memory holds. The full 12K model comes first, BNL is the smallest. Where BNL does not fit or does not load, the worker holds and says so (<code>hold_unhealthy</code>); recording is not affected. The FP16 build stays only if the measurement on the Pi shows that it needs less memory than FP32, which it does not on x86_64.</li>
 <li><strong>A station that has <code>birdnet-2.4</code> stored</strong> gets <code>auto</code> by a migration. Detections made with V2.4 stay as they are, with their model on record.</li>
 <li><strong>Several models may analyse one recording.</strong> The base exists: each analyzer has its own state per recording (<a href="../0018-worker-pull-orchestration/">ADR-0018</a>) and every detection names its model (§2). A model's detections are never merged with another's or overwritten by them.</li>
-<li><strong>What is missing is the rule for one species heard by two models.</strong> Today the station's statistics add up the detections of two analyzers and refuse a time range that holds two models of one analyzer. V3.0 names some thirty species of bats, so the case arises as soon as the bat worker runs beside it. The rule is designed and built in <a href="../../development/milestones/milestone_0_16_0/">milestone v0.16.0</a> before v1.0.0; further special models follow after it.</li>
+<li><strong>What is missing is the rule for one species heard by two models.</strong> Today the station's statistics add up the detections of two analyzers and refuse a time range that holds two models of one analyzer. V3.0 names some thirty species of bats, so the case arises as soon as the bat worker runs beside it. The rule is designed and built in <a href="../../development/milestones/milestone_0_16_0/">milestone v0.16.0</a> before v1.0.0; further special models follow after it.<ul>
+<li><strong>Link added 2026-12-29:</strong> the design is <a href="../0060-several-models-on-one-recording/">ADR-0060</a> (proposed). It also proposes the synonym table that §5 left for later (its §2.4).</li>
+</ul>
+</li>
 </ul>
 <p><strong>Not measured:</strong> the smaller builds on the Pi. No precision is published for BNL (§5), so a station that falls back to it is expected to be worse than one with the full model, by an unknown amount.</p>
 

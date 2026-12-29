@@ -3552,6 +3552,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../0060-several-models-on-one-recording/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    ADR-0060: Several Models on One Recording
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -5344,7 +5372,7 @@
 <strong>Supersedes (for stations):</strong> <a href="../0004-use-podman/">ADR-0004</a>, <a href="../0006-bind-mounts-over-volumes/">ADR-0006</a>, <a href="../0013-tier2-container-management/">ADR-0013</a>, <a href="../0014-dual-deployment-strategy/">ADR-0014</a>, <a href="../0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../0024-ffmpeg-audio-engine/">ADR-0024</a>, <a href="../0029-system-worker-orchestration/">ADR-0029</a>
 <strong>Amends:</strong> <a href="../0007-rootless-os-compliance/">ADR-0007</a>, <a href="../0011-audio-recording-strategy/">ADR-0011</a>, <a href="../0020-resource-limits-qos/">ADR-0020</a>, <a href="../0022-live-log-streaming/">ADR-0022</a>, <a href="../0044-rollout-and-updates/">ADR-0044</a>, <a href="../0045-rust-signal-kernels/">ADR-0045</a>
 <strong>Carries forward:</strong> <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a>, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../0048-network-setup-wifi/">ADR-0048</a>, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a>
-<strong>Carries forward into:</strong> <a href="../0058-central-applications/">ADR-0058</a> (what runs centrally stays in containers), <a href="../0059-station-services-to-rust/">ADR-0059</a> (station services move to Rust one at a time; amends §2.1)</p>
+<strong>Carries forward into:</strong> <a href="../0058-central-applications/">ADR-0058</a> (what runs centrally stays in containers), <a href="../0059-station-services-to-rust/">ADR-0059</a> (station services move to Rust one at a time; amends §2.1), <a href="../0060-several-models-on-one-recording/">ADR-0060</a> (proposed: which analysis models fit the memory sum of §2.6, and one entry per analyzer)</p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
 <p><strong>AS-IS (pre-ADR-0042 baseline, 2026-12-10; Stage 1 native Recorder cut-over landed with <a href="../0051-rust-recorder-and-flac-first-storage/">ADR-0051</a>):</strong> A Silvasonic station ran on a Raspberry Pi 5 (Debian 13, <code>aarch64</code>) as a stack of rootless Podman containers managed by <code>podman-compose</code> (under a systemd user unit) and a privileged Python Controller speaking to the host Podman socket (<a href="../0004-use-podman/">ADR-0004</a>, <a href="../0013-tier2-container-management/">ADR-0013</a>). Redis carries status heartbeats, live log streaming, and an unused reconcile nudge (<a href="../0019-unified-service-infrastructure/">ADR-0019</a>, <a href="../0022-live-log-streaming/">ADR-0022</a>), while status files (originally under <code>$XDG_RUNTIME_DIR/silvasonic</code> in <a href="../0041-service-status-and-logs-without-redis/">ADR-0041</a> stage 1, now defaulting to <code>/run/silvasonic</code> to match the native Recorder unit) were introduced beside Redis for the Station API. Only the network helper already ran as a native systemd system unit (<a href="../0048-network-setup-wifi/">ADR-0048</a>).</p>
@@ -5904,6 +5932,11 @@
 <td><a href="../0059-station-services-to-rust/">ADR-0059</a></td>
 <td><strong>Amended by</strong></td>
 <td>Network helper, fleet agent, Controller and Processor move to Rust one at a time, each after its interface is a contract and its tests run from outside.</td>
+</tr>
+<tr>
+<td><a href="../0060-several-models-on-one-recording/">ADR-0060</a></td>
+<td><strong>Related (proposed)</strong></td>
+<td>Several analysis models on one recording: a further model is admitted against the memory sum of §2.6 and §2.10, and an analyzer's unit and limits come from one entry of data. Nothing of this ADR changes until ADR-0060 is accepted.</td>
 </tr>
 </tbody>
 </table>
