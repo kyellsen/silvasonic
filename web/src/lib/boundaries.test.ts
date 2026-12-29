@@ -61,14 +61,32 @@ type Side = keyof typeof BOUNDARIES;
 type TypedClientToken = "fetch" | "/api/v1" | "API_BASE";
 
 /**
+ * Station-only files that live inside a shared folder (e.g. station species
+ * portrait URLs using Station API `/species/{id}/image`, which the fleet server
+ * does not expose). Fleet code cannot import them directly or transitively.
+ */
+const STATION_ONLY_FILES = new Set([
+  "lib/species/picture.svelte.ts",
+  "lib/species/picture.test.ts",
+]);
+
+/**
  * Existing `shared -> station` imports (ratchet: may only shrink).
  * Fleet code reaches none of these files (enforced transitively below).
  */
 const SHARED_TO_STATION_EXCEPTIONS: Record<string, { targets: readonly string[]; reason: string }> =
   {
     "lib/components/DetectionRow.svelte": {
-      targets: ["lib/review/ReviewBadge.svelte", "lib/review/updates.svelte.ts"],
+      targets: [
+        "lib/review/ReviewBadge.svelte",
+        "lib/review/updates.svelte.ts",
+        "lib/species/picture.svelte.ts",
+      ],
       reason: "station detection list row shared across station views; unreachable from fleet",
+    },
+    "lib/components/SpeciesPicture.svelte": {
+      targets: ["lib/species/picture.svelte.ts"],
+      reason: "station species portrait component; unreachable from fleet",
     },
     "lib/shell/Notifications.svelte": {
       targets: ["lib/overview/alerts.ts"],
@@ -139,6 +157,9 @@ function isTestFile(rel: string): boolean {
 
 function classifyPath(srcRel: string): Side | null {
   const normalized = srcRel.replace(/^\/+/, "");
+  if (STATION_ONLY_FILES.has(normalized)) {
+    return "station";
+  }
   for (const side of ["fleet", "station", "shared"] as const) {
     for (const folder of BOUNDARIES[side]) {
       if (normalized === folder || normalized.startsWith(`${folder}/`)) {
