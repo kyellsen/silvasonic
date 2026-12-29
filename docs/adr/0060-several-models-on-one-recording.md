@@ -75,7 +75,7 @@ A row counts unless a model of another analyzer with a higher `lead_rank` has a 
 
 **Why not from the switch history or from `recordings`.** `switches` says what was meant to run, not what ran. Reading the coverage from `recordings.analysis_state` costs a scan of 3,153,600 rows per microphone and year for each question.
 
-**The cost, measured on a generated database** (x86_64 laptop, SQLite of Python 3.14, warm cache, median of five; the generator is not committed, and these are its parameters): one year of two microphones, 785,375 rollup rows, 19,366 coverage rows, a bat worker on one microphone for seven months of nights with ten nights held, a change of bird build in May.
+**The cost, measured on a generated database** (x86_64 laptop, SQLite 3.53 of Python 3.14, warm cache, median of five; the generator is not committed, and these are its parameters): one year of two microphones, 785,375 rollup rows, 19,366 coverage rows, a bat worker on one microphone for seven months of nights with ten nights held, a change of bird build in May.
 
 | Question | Rows read | Without the rule | With the rule |
 | --- | --- | --- | --- |
@@ -111,7 +111,7 @@ A row counts unless a model of another analyzer with a higher `lead_rank` has a 
 ### 2.4 Names across versions
 
 *   **Kept where:** `species_synonyms (species_id, same_as, source, reviewed_on)`, filled by migrations from one reviewed file in `packages/core`. A row says that the slug `species_id` is the species `same_as`, and names the taxonomy that says so.
-*   **Applied when:** at reading, in the two views of §2.2, which give every row the current species. Writing does not change: a worker stores the slug of the name its model reported. Nothing is migrated into other rows, so a wrong pair is undone by deleting one row.
+*   **Applied when:** at reading, in the two views of §2.2, which give every row the current species. Writing does not change: a worker stores the slug of the name its model reported. Nothing is migrated into other rows, so a wrong pair is undone by deleting one row. `led_species` is compared under the current name too, so a special model still leads a species it knows by an older name.
 *   **Untouched:** `detections.label`, `detections.species_id`, `detections.model_id`, the rollup's `species_id` and the old `species` row. The current name is the one of the newest label set; the old one is shown as "also known as".
 *   **From which source:** candidates are generated, never applied unseen: classes of two label sets with the same English name and another scientific name, and classes with the same epithet in another genus of the same group. The second rule finds `Cnephaeus`/`Eptesicus nilssonii`, which the first misses. A person checks each against a named taxonomy and enters the pair. The rule of ADR-0046 §5, the slug match, stays for names that did not change.
 *   **How many are concerned:** not known. ADR-0046 §5 names seven among the species heard in Germany. V2.4's label list left the repository with V2.4 (`a6ed2d2b`), and the fixtures hold V3.0's non-birds only. To count: on a station, the pairs of `species` rows with equal `category`, different `id` and the same English name (`json_extract(common_names, '$.en')`) or epithet; for the whole tables, the generator above run over V2.4's label file, from its published model files, and V3.0's 12K table.
@@ -121,6 +121,8 @@ A row counts unless a model of another analyzer with a higher `lead_rank` has a 
 **The entry** is one JSON file per analyzer, `config/analyzers/<id>.json`, shipped in the release beside `config/defaults.yml` and described by `AnalyzerEntry` in `packages/core/src/silvasonic/core/schemas/` with a contract in `contracts/analyzer/`. It is data: Python and Rust read the same file ([ADR-0059](0059-station-services-to-rust.md) §2.1). It holds:
 
 `id` (module, unit `silvasonic-<id>.service`, workspace, settings section and log name follow from it, [ADR-0010](0010-naming-conventions.md)) · `names` by language · `enabled_by_default` · `unit`: `memory_high`/`memory_max` per memory class, CPU and IO weight, quota, `oom_score_adjust`, nice · `settings`: the section's schema with defaults, limits and units · `leads`: groups and rank, empty for the general model · `reads`: stream and sample rate · `needs_location` · `activity_key` · `models`: each build with name, version, label set, label table, licence, peak and limit of memory, and its files (name, SHA-256, size, URL, archive member).
+
+**Who reads it:** the Controller, the Station API, the Processor, the fleet agent, the release build, the installer's acceptance and the budget test, each in place of a list of its own (below). The web reads none of it directly: it gets names and form fields from the Station API.
 
 | Place that names an analyzer today | Becomes |
 | --- | --- |
@@ -202,7 +204,7 @@ Six packages, in this order; the fourth and fifth can swap.
 ## 4. Consequences
 
 *   **Positive:** a long-term view is answered across every change of model and shows the change. A second analyzer changes no count it does not lead. A model switched on later, a held worker and a renamed species each have one defined result. A new analyzer is one file and its worker.
-*   **Negative:** every statistic costs about one and a half to two and a half times what it costs today (§2.2, x86_64). Leading is exact to the hour, not to the recording. A group total can count one call under two names where the general model names a species the special one cannot. Until the entry is built, the rule knows one special analyzer by a migration.
+*   **Negative:** every statistic costs between 1.5 and 2.6 times what it costs today (§2.2, on x86_64). Leading is exact to the hour, not to the recording. A group total can count one call under two names where the general model names a species the special one cannot. Until the entry is built, the rule knows one special analyzer by a migration.
 *   **On acceptance:** the glossary gains "leading model"; `services/database/README.md` gains the tables and views; [ADR-0046](0046-permissive-analysis-models.md) §5's "a synonym table is a later decision" is answered by §2.4.
 
 ## 5. Open Questions for the Owner
