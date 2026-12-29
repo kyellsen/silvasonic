@@ -327,6 +327,7 @@ class TestUpdateChannelPublisher:
         )
 
         # 2. Wave: raise percent -> seq 2; lowering percent refused without --force.
+        capsys.readouterr()
         rc_low = update_channel.main(
             [
                 "--tree",
@@ -345,6 +346,7 @@ class TestUpdateChannelPublisher:
             ]
         )
         assert rc_low != 0
+        assert "--force" in capsys.readouterr().err
 
         rc_raise = update_channel.main(
             [
@@ -477,6 +479,7 @@ class TestUpdateChannelPublisher:
             )
             == 0
         )
+        capsys.readouterr()
         assert (
             update_channel.main(
                 [
@@ -499,6 +502,7 @@ class TestUpdateChannelPublisher:
             )
             != 0
         )
+        assert "downgrade" in capsys.readouterr().err.lower()
         # With --allow-downgrade it succeeds (seq 8), then publish b2 again (seq 9) and promote.
         assert (
             update_channel.main(
@@ -1389,7 +1393,7 @@ class TestUpdateTrustAndEndToEnd:
         assert parsed.platform == "rpi5-arm64"
 
     def test_controls_foreign_root_expired_missing_root_flipped_bytes_and_sig_swap(
-        self, tmp_path: Path
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         import update_channel
         from silvasonic_slot import bundle as slot_bundle
@@ -1406,10 +1410,12 @@ class TestUpdateTrustAndEndToEnd:
         )
 
         # 1. Signer of another root refused by station reader and publisher.
-        with pytest.raises(slot_bundle.BundleVerificationError):
+        with pytest.raises(slot_bundle.BundleVerificationError) as exc_foreign:
             slot_bundle.verify_and_read_bundle(bundle_b, keyring_path=pki_a["keyring"])
+        assert exc_foreign.value.code == "certificate_untrusted"
         tree = tmp_path / "tree"
         tree.mkdir()
+        capsys.readouterr()
         assert (
             update_channel.main(
                 [
@@ -1430,6 +1436,7 @@ class TestUpdateTrustAndEndToEnd:
             )
             != 0
         )
+        assert "cms signature verification failed" in capsys.readouterr().err.lower()
 
         # Publish valid bundle_a under pki_a.
         assert (
@@ -1463,17 +1470,21 @@ class TestUpdateTrustAndEndToEnd:
         original_bundle_bytes = published_bundle.read_bytes()
 
         # 2. Keyring without the root refuses both bundle and channel.
-        with pytest.raises(slot_bundle.BundleVerificationError):
+        with pytest.raises(slot_bundle.BundleVerificationError) as exc_noroot:
             slot_bundle.verify_and_read_bundle(published_bundle, keyring_path=u_cert)
+        assert exc_noroot.value.code == "certificate_untrusted"
+        capsys.readouterr()
         assert update_channel.main(["--tree", str(tree), "verify", "--keyring", str(u_cert)]) != 0
+        assert "cms signature verification failed" in capsys.readouterr().err.lower()
 
         # 3. Expired signer refused (checked past signer expiry).
         past_expiry = dt.datetime.now(dt.UTC) + dt.timedelta(days=800)
-        with pytest.raises(slot_bundle.BundleVerificationError):
+        with pytest.raises(slot_bundle.BundleVerificationError) as exc_exp:
             slot_bundle.verify_and_read_bundle(
                 published_bundle, keyring_path=pki_a["keyring"], now_utc=past_expiry
             )
-        with pytest.raises(update_channel.UpdateChannelError):
+        assert exc_exp.value.code == "certificate_expired"
+        with pytest.raises(update_channel.UpdateChannelError, match="expired"):
             update_channel.verify_channel_envelope(
                 original_channel_bytes,
                 keyring_path=pki_a["keyring"],
@@ -1488,10 +1499,12 @@ class TestUpdateTrustAndEndToEnd:
             "signature": env["signature"],
         }
         channel_path.write_text(json.dumps(bad_payload_env), encoding="utf-8")
+        capsys.readouterr()
         assert (
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki_a["keyring"])])
             != 0
         )
+        assert "cms signature verification failed" in capsys.readouterr().err.lower()
 
         # 5. One flipped byte in signature -> refused.
         bad_sig_env = {
@@ -1499,10 +1512,12 @@ class TestUpdateTrustAndEndToEnd:
             "signature": base64.b64encode(_flip_one_byte(sig_bytes)).decode("ascii"),
         }
         channel_path.write_text(json.dumps(bad_sig_env), encoding="utf-8")
+        capsys.readouterr()
         assert (
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki_a["keyring"])])
             != 0
         )
+        assert "cms signature verification failed" in capsys.readouterr().err.lower()
 
         # 6. Bundle manifest's signature put into a channel envelope -> refused
         #    (both paired with channel payload and paired with bundle manifest bytes).
@@ -1518,28 +1533,36 @@ class TestUpdateTrustAndEndToEnd:
             "signature": base64.b64encode(bundle_cms_bytes).decode("ascii"),
         }
         channel_path.write_text(json.dumps(swapped_sig_env), encoding="utf-8")
+        capsys.readouterr()
         assert (
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki_a["keyring"])])
             != 0
         )
+        assert "cms signature verification failed" in capsys.readouterr().err.lower()
 
         bundle_as_channel_env = {
             "payload": base64.b64encode(bundle_manifest_bytes).decode("ascii"),
             "signature": base64.b64encode(bundle_cms_bytes).decode("ascii"),
         }
         channel_path.write_text(json.dumps(bundle_as_channel_env), encoding="utf-8")
+        capsys.readouterr()
         assert (
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki_a["keyring"])])
             != 0
         )
+        assert "kind" in capsys.readouterr().err.lower()
 
-        # Restore channel, flip one byte in published bundle -> refused.
+        # Restore channel, flip one byte in trailing tar padding -> whole-file SHA-256 mismatch.
         channel_path.write_bytes(original_channel_bytes)
-        published_bundle.write_bytes(_flip_one_byte(original_bundle_bytes, idx=2048))
+        published_bundle.write_bytes(
+            _flip_one_byte(original_bundle_bytes, idx=len(original_bundle_bytes) - 1)
+        )
+        capsys.readouterr()
         assert (
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki_a["keyring"])])
             != 0
         )
+        assert "bundle sha-256 mismatch" in capsys.readouterr().err.lower()
 
         # Restore bundle -> verify passes again.
         published_bundle.write_bytes(original_bundle_bytes)
@@ -1707,7 +1730,7 @@ class TestUpdateTrustAndEndToEnd:
         )
 
     def test_intermediate_ca_chain_verifies_with_chain_and_fails_without_it(
-        self, tmp_path: Path
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """D6 & R5: root (pathlen:1) -> intermediate -> signer works with --chain, fails without."""
         import update_channel
@@ -1772,6 +1795,7 @@ class TestUpdateTrustAndEndToEnd:
         # Publisher without --chain is refused because self-verify against root keyring fails.
         tree_bad = tmp_path / "tree-bad"
         tree_bad.mkdir()
+        capsys.readouterr()
         assert (
             update_channel.main(
                 [
@@ -1792,10 +1816,11 @@ class TestUpdateTrustAndEndToEnd:
             )
             != 0
         )
+        assert "cms signature verification failed" in capsys.readouterr().err.lower()
         assert not (tree_bad / "v1" / "rpi5-arm64" / "stable.json").exists()
 
     def test_cross_channel_substitution_corrupt_image_and_expired_channel(
-        self, tmp_path: Path
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         """D3/D4/R3: channel/platform mismatch, corrupt bundle image, and expiry checks."""
         import update_channel
@@ -1820,6 +1845,7 @@ class TestUpdateTrustAndEndToEnd:
 
         tree = tmp_path / "tree"
         tree.mkdir()
+        capsys.readouterr()
         assert (
             update_channel.main(
                 [
@@ -1840,6 +1866,8 @@ class TestUpdateTrustAndEndToEnd:
             )
             != 0
         )
+        err_corrupt = capsys.readouterr().err.lower()
+        assert "root.img.zst" in err_corrupt
         assert not (tree / "v1" / "rpi5-arm64" / "beta.json").exists()
 
         # 2. Publish valid bundle to beta; copying beta.json to stable.json is refused by verify.
@@ -1868,10 +1896,12 @@ class TestUpdateTrustAndEndToEnd:
         beta_file = tree / "v1" / "rpi5-arm64" / "beta.json"
         spoofed_stable = tree / "v1" / "rpi5-arm64" / "stable.json"
         spoofed_stable.write_bytes(beta_file.read_bytes())
+        capsys.readouterr()
         assert (
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
             != 0
         )
+        assert "does not match expected 'stable'" in capsys.readouterr().err
         spoofed_stable.unlink()
 
         # 3. Expired channel: verify_channel_envelope reports expired=True; verify_tree refuses.
@@ -1908,3 +1938,223 @@ class TestUpdateTrustAndEndToEnd:
             )
             == 1
         )
+
+    def test_show_bundle_signer_and_keyring_check_and_unverified_notice(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Finding 7: show displays bundle_signer_expires, notes unverified, verifies --keyring."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        bundle = _build_small_bundle(
+            tmp_path / "b", release="0.14.0+12345678", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(bundle),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+
+        # Without --keyring: prints bundle_signer_expires AND unverified notice on stderr.
+        capsys.readouterr()
+        assert update_channel.main(["--tree", str(tree), "show"]) == 0
+        captured = capsys.readouterr()
+        assert "signer_expires=" in captured.out
+        assert "bundle_signer_expires=" in captured.out
+        assert "unverified" in captured.err.lower()
+
+        # With --keyring: verifies cleanly and emits no unverified notice.
+        assert (
+            update_channel.main(["--tree", str(tree), "show", "--keyring", str(pki["keyring"])])
+            == 0
+        )
+        captured_v = capsys.readouterr()
+        assert "bundle_signer_expires=" in captured_v.out
+        assert "unverified" not in captured_v.err.lower()
+
+        # Hand-edited channel refused by show --keyring.
+        stable = tree / "v1" / "rpi5-arm64" / "stable.json"
+        env = json.loads(stable.read_text("utf-8"))
+        doc = json.loads(base64.b64decode(env["payload"]).decode("utf-8"))
+        doc["release"] = "9.9.9"
+        env["payload"] = base64.b64encode(json.dumps(doc).encode("utf-8")).decode("ascii")
+        stable.write_text(json.dumps(env), encoding="utf-8")
+
+        capsys.readouterr()
+        assert (
+            update_channel.main(["--tree", str(tree), "show", "--keyring", str(pki["keyring"])])
+            != 0
+        )
+        assert "cms signature verification failed" in capsys.readouterr().err.lower()
+
+    def test_real_sigkill_leaves_verifiable_tree_and_prune_cleans_orphaned_tmp_files(
+        self, tmp_path: Path
+    ) -> None:
+        """Findings 5 & 7: real SIGKILL leaves .tmp files; verify accepts, prune --yes deletes."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        b2 = _build_small_bundle(
+            tmp_path / "b2",
+            release="0.14.1+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            boot_tag=b"BOOT2",
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b1,
+            channel="stable",
+            percent=10,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+        )
+
+        # Spawn a real subprocess that SIGKILLs itself right after writing each .tmp file.
+        for hook_step in ("after_bundle_tmp_write", "after_channel_tmp_write"):
+            code = (
+                "import os, signal, sys; from pathlib import Path; "
+                f"sys.path.insert(0, {str(ROOT / 'scripts')!r}); "
+                "import update_channel; "
+                f"target = {hook_step!r}; "
+                "update_channel.publish_bundle("
+                f"tree=Path({str(tree)!r}), bundle_path=Path({str(b2)!r}), "
+                "channel='stable', percent=10, "
+                f"key_path=Path({str(pki['key'])!r}), cert_path=Path({str(pki['cert'])!r}), "
+                f"keyring_path=Path({str(pki['keyring'])!r}), "
+                "_step_hook=lambda s: os.kill(os.getpid(), signal.SIGKILL) "
+                "if s == target else None)"
+            )
+            proc = subprocess.run([sys.executable, "-c", code], capture_output=True, check=False)
+            assert proc.returncode != 0
+
+        # Real .tmp.* files remain on disk after SIGKILL; verify still accepts the tree.
+        platform_dir = tree / "v1" / "rpi5-arm64"
+        tmp_files = list(platform_dir.glob(".*.tmp.*")) + list(
+            (platform_dir / "bundles").glob(".*.tmp.*")
+        )
+        assert len(tmp_files) >= 2
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            == 0
+        )
+
+        # Dry-run prune lists them without deleting; prune --yes deletes all orphaned .tmp.* files.
+        dry = update_channel.prune_tree(tree=tree, yes=False)
+        assert all(p in dry for p in tmp_files)
+        assert all(p.exists() for p in tmp_files)
+
+        removed = update_channel.prune_tree(tree=tree, yes=True)
+        assert all(p in removed for p in tmp_files)
+        assert not any(p.exists() for p in tmp_files)
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            == 0
+        )
+
+    def test_verify_slot_bundle_validates_models_like_station_reader(self, tmp_path: Path) -> None:
+        """Finding 7: verify_slot_bundle rejects malformed or duplicate models entries."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        base_bundle = _build_small_bundle(
+            tmp_path / "b", release="0.14.0+12345678", key=pki["key"], cert=pki["cert"]
+        )
+        with tarfile.open(base_bundle, "r:") as tf:
+            mf_fh = tf.extractfile("manifest.json")
+            boot_fh = tf.extractfile("boot.img.zst")
+            root_fh = tf.extractfile("root.img.zst")
+            assert mf_fh is not None and boot_fh is not None and root_fh is not None
+            base_manifest = json.loads(mf_fh.read().decode("utf-8"))
+            boot_zst = boot_fh.read()
+            root_zst = root_fh.read()
+
+        bad_models_cases: list[tuple[str, object]] = [
+            ("not_a_list", "nope"),
+            (
+                "traversal_path",
+                [{"id": "m1", "path": "../escape.onnx", "sha256": "a" * 64}],
+            ),
+            (
+                "duplicate_id",
+                [
+                    {"id": "dup", "path": "a/m1.onnx", "sha256": "a" * 64},
+                    {"id": "dup", "path": "a/m2.onnx", "sha256": "b" * 64},
+                ],
+            ),
+            (
+                "bad_sha",
+                [{"id": "m1", "path": "a/m1.onnx", "sha256": "not-a-sha"}],
+            ),
+        ]
+        for label, bad_models in bad_models_cases:
+            doc = {**base_manifest, "models": bad_models}
+            mf_bytes = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+            sig_bytes = update_channel._sign_cms_bytes(
+                mf_bytes, key_path=pki["key"], cert_path=pki["cert"]
+            )
+            bad_tar = tmp_path / f"bad-models-{label}.slot.tar"
+            with tarfile.open(bad_tar, "w:") as dst:
+                for name, raw in (
+                    ("manifest.json", mf_bytes),
+                    ("manifest.json.cms", sig_bytes),
+                    ("boot.img.zst", boot_zst),
+                    ("root.img.zst", root_zst),
+                ):
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(raw)
+                    dst.addfile(info, io.BytesIO(raw))
+
+            with pytest.raises(update_channel.UpdateChannelError, match="models"):
+                update_channel.verify_slot_bundle(bad_tar, keyring_path=pki["keyring"])
+
+    def test_stdlib_channel_validator_agrees_with_contract_examples_and_major_version(
+        self,
+    ) -> None:
+        """Finding 5: stdlib reader matches all contract examples and refuses contract_version 2."""
+        import update_channel
+
+        examples_dir = ROOT / "contracts" / "update-channel" / "examples"
+        valids = sorted(examples_dir.glob("valid_*.json"))
+        invalids = sorted(examples_dir.glob("invalid_*.json"))
+        assert len(valids) >= 4 and len(invalids) >= 5
+
+        now = dt.datetime(2027, 1, 1, tzinfo=dt.UTC)
+        for path in valids:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            parsed = update_channel._validate_channel_payload(doc, now_utc=now)
+            assert parsed.release == doc["release"], path.name
+
+        for path in invalids:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            with pytest.raises(update_channel.UpdateChannelError):
+                update_channel._validate_channel_payload(doc, now_utc=now)
+
+        # Higher major version is refused cleanly.
+        v2 = json.loads((examples_dir / "valid_stable_channel.json").read_text(encoding="utf-8"))
+        v2["contract_version"] = 2
+        with pytest.raises(update_channel.UpdateChannelError, match="unsupported"):
+            update_channel._validate_channel_payload(v2, now_utc=now)
