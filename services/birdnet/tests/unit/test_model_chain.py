@@ -153,6 +153,49 @@ class TestTheChain:
         self,
         tmp_path: Path,
         model_runtime: SimpleNamespace,
+        memory_max: Callable[[str], None],
+        stop_soon: Callable[[BirdNETService], None],
+    ) -> None:
+        memory_max(str(1152 * 1024 * 1024))
+        model_runtime.load_engine.side_effect = RuntimeError("BNL weights unreadable")
+        service = _service(tmp_path, BNL)
+        stop_soon(service)
+
+        await service.run()
+
+        assert _loaded(model_runtime) == [BNL]
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert "BNL weights unreadable" in birdnet["details"]
+        assert "1152 MiB" in birdnet["details"]
+        assert f"{memory_of(BNL).peak_mib} MiB" in birdnet["details"]
+
+    async def test_holds_with_memory_figures_when_auto_chain_fails_to_load(
+        self,
+        tmp_path: Path,
+        model_runtime: SimpleNamespace,
+        memory_max: Callable[[str], None],
+        stop_soon: Callable[[BirdNETService], None],
+    ) -> None:
+        memory_max(str(1152 * 1024 * 1024))
+        model_runtime.load_engine.side_effect = RuntimeError("weights missing")
+        service = _service(tmp_path)
+        service.birdnet_config = BirdnetSettings(model="auto")
+        stop_soon(service)
+
+        await service.run()
+
+        assert _loaded(model_runtime) == [TWELVE_K, FP16, BNL]
+        birdnet = service.health.get_status()["components"]["birdnet"]
+        assert birdnet["healthy"] is False
+        assert "weights missing" in birdnet["details"]
+        assert "1152 MiB" in birdnet["details"]
+        assert f"{memory_of(BNL).limit_mib} MiB" in birdnet["details"]
+
+    async def test_holds_with_memory_figures_without_cgroup_limit_when_bnl_fails(
+        self,
+        tmp_path: Path,
+        model_runtime: SimpleNamespace,
         stop_soon: Callable[[BirdNETService], None],
     ) -> None:
         model_runtime.load_engine.side_effect = RuntimeError("BNL weights unreadable")
@@ -165,6 +208,8 @@ class TestTheChain:
         birdnet = service.health.get_status()["components"]["birdnet"]
         assert birdnet["healthy"] is False
         assert "BNL weights unreadable" in birdnet["details"]
+        assert "unbounded" in birdnet["details"]
+        assert f"{memory_of(BNL).peak_mib} MiB" in birdnet["details"]
 
     async def test_a_model_above_the_limit_is_not_loaded_at_all(
         self, tmp_path: Path, model_runtime: SimpleNamespace, memory_max: Callable[[str], None]
