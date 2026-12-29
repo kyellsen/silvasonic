@@ -91,7 +91,7 @@
 - [ADR-0041: Service Status and Logs without Redis](adr/0041-service-status-and-logs-without-redis.md) *(carried forward by ADR-0042)*
 - [ADR-0042: Native systemd Units and Rust-First Station Architecture](adr/0042-native-units-rust-first.md) *(accepted)*
 - [ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15](adr/0043-python-3-14.md)
-- [ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates](adr/0044-rollout-and-updates.md) *(deferred post-MVP; amended by ADR-0042)*
+- [ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates](adr/0044-rollout-and-updates.md) *(amended 2026-12-22 & 2026-12-29)*
 - [ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes](adr/0045-rust-signal-kernels.md) *(amended by ADR-0042)*
 - [ADR-0046: Analysis Models — Permissive by Default](adr/0046-permissive-analysis-models.md)
 - [ADR-0047: Fleet Stage 1 — Stations Report Their Status](adr/0047-fleet-stage-1-status-reports.md) *(accepted)*
