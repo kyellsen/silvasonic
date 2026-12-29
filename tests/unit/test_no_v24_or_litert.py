@@ -38,7 +38,8 @@ _FORBIDDEN = re.compile(
     r"|\btflite\b"
     r"|tflite_runtime"
     r"|BirdNET\+?\s+V?\s*2\.4"
-    r"|\bv2\.4\b"
+    r"|(?<![a-z0-9])v2[._-]4(?![a-z0-9])"
+    r"|birdnet-2-4"
     r"|\.tflite\b",
     re.IGNORECASE,
 )
@@ -168,6 +169,9 @@ def find_violations() -> list[str]:
         "BirdNET V 2.4",
         "birdnet-meta-2.4",
         "V2.4 512m",
+        "BirdNET_V2.4",
+        "V2_4",
+        "birdnet-2-4",
         "birdnet-2.4",
         "ai-edge-litert",
         "birdnetlib",

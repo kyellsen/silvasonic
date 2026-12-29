@@ -28,9 +28,10 @@ SYSTEM_WORKERS: list[BackgroundWorker] = [
     BackgroundWorker(
         name="birdnet",
         image="localhost/silvasonic_birdnet:latest",
-        # 4 GB Pi 5 unit default kept aligned with compose.yml (ADR-0020).
-        # The BirdNET model choice and per-build limits live in
-        # birdnet_model.py and silvasonic.core.schemas.birdnet_models.
+        # The container template of compose.yml, not the native unit, which
+        # ships its own limit (ADR-0020).  The model choice and the limits per
+        # build live in birdnet_model.py and
+        # silvasonic.core.schemas.birdnet_models.
         memory_limit="512m",
         cpu_limit=1.0,  # One inference thread (BirdnetSettings.thread_count)
         oom_score_adj=500,  # Expendable analysis worker (ADR-0020)
