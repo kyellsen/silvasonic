@@ -2426,6 +2426,67 @@ class TestUpdateTrustAndEndToEnd:
         )
         assert "missing" in capsys.readouterr().err.lower()
 
+    def test_verify_refuses_empty_tree_and_unknown_platform(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Review 2 F5: verify exits non-zero when no channel was checked (empty tree or typo)."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        empty_tree = tmp_path / "empty-tree"
+        empty_tree.mkdir()
+
+        # Empty tree without v1/ must fail.
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                ["--tree", str(empty_tree), "verify", "--keyring", str(pki["keyring"])]
+            )
+            != 0
+        )
+        assert "no channels" in capsys.readouterr().err.lower()
+
+        # Populated tree queried with a misspelled --platform must fail.
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(empty_tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(empty_tree),
+                    "verify",
+                    "--platform",
+                    "rpi5-arm46",
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+        assert "no channels" in capsys.readouterr().err.lower()
+
     def test_real_sigkill_leaves_verifiable_tree_and_prune_cleans_orphaned_tmp_files(
         self, tmp_path: Path
     ) -> None:
