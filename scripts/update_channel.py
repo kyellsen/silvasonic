@@ -1886,19 +1886,31 @@ def _is_orphaned_staging_tmp(path: Path) -> bool:
     return path.is_file() and path.name.startswith(".") and ".tmp." in path.name
 
 
+def _is_orphaned_work_dir(path: Path) -> bool:
+    return (
+        path.is_dir()
+        and not path.is_symlink()
+        and (path.name.startswith(".uc-sign-") or path.name.startswith(".uc-verify-"))
+    )
+
+
 def prune_tree(
     *,
     tree: Path,
     platform: str | None = None,
     yes: bool = False,
 ) -> list[Path]:
-    """Find (and when ``yes=True``, delete) unreferenced bundles and orphaned ``.tmp.*`` files."""
+    """Find (and when ``yes=True``, delete) unreferenced bundles and orphaned temp artefacts."""
     if not tree.is_dir():
         raise UpdateChannelError(f"tree directory does not exist: {tree}")
 
     now = dt.datetime.now(dt.UTC)
     with _tree_lock(tree):
         unreferenced: list[Path] = []
+        for candidate in sorted(tree.iterdir()):
+            if _is_orphaned_work_dir(candidate):
+                unreferenced.append(candidate)
+
         for platform_dir in _iter_platform_dirs(tree, platform):
             referenced: set[Path] = set()
             for ch_path in _iter_channel_files(platform_dir):
@@ -1936,7 +1948,10 @@ def prune_tree(
         if yes:
             touched_dirs: set[Path] = set()
             for path in unreferenced:
-                path.unlink()
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
                 touched_dirs.add(path.parent)
             for parent in sorted(touched_dirs):
                 _fsync_dir(parent)
