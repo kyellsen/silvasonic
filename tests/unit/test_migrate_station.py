@@ -2197,7 +2197,7 @@ class TestMigrateCheck:
 
             # --allow-model-download remains accepted for backwards compatibility.
             code2, out2, _ = fx.run_migrate(_check_argv(fx, "--allow-model-download"))
-            assert code2 == 0, out2
+            assert code2 == 0, json.dumps(out2, indent=1)
             assert len(out2["missing_models"]) == 1
             assert _tree_digest(fx.root) == before
 
@@ -5190,7 +5190,7 @@ class TestMigrateRollbackRoundTrip:
             )
 
             code2, out2, _ = fx.run_migrate(_rollback_argv(fx))
-            assert code2 == 0, out2
+            assert code2 == 0, json.dumps(out2, indent=1)
             assert out2["recording"] is True, out2
             assert (
                 fx.old_data_dir
@@ -7828,7 +7828,7 @@ class TestMigratePreStopModelFetch:
                 _forward_argv(fx, "--models-cache", str(cache_dir)),
                 monkeypatch,
             )
-            assert code2 == 0, out2
+            assert code2 == 0, json.dumps(out2, indent=1)
             assert out2["ok"] is True
             assert len(attempts) == 2
             assert not part_file.exists()
