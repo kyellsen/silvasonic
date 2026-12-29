@@ -248,4 +248,64 @@ describe("fleet timeline categories (R5, D5, D6)", () => {
       ],
     });
   });
+
+  it("sorts Object.prototype property names after known categories in alphabetical order", () => {
+    const items: Bucket[] = [
+      {
+        start: "2026-12-05T00:00:00Z",
+        detection_count: 35,
+        species_count: 6,
+        categories: [
+          {
+            category: "valueOf" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 2,
+            species_count: 1,
+          },
+          {
+            category: "constructor" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 3,
+            species_count: 1,
+          },
+          {
+            category: "bird",
+            record_type: "species",
+            detection_count: 20,
+            species_count: 4,
+          },
+          {
+            category: "__proto__" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 4,
+            species_count: 1,
+          },
+          {
+            category: "toString" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 5,
+            species_count: 1,
+          },
+          {
+            category: "hasOwnProperty" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 1,
+            species_count: 1,
+          },
+        ],
+      },
+    ];
+    const expectedOrder = [
+      "bird",
+      "__proto__",
+      "constructor",
+      "hasOwnProperty",
+      "toString",
+      "valueOf",
+    ];
+    const summary = summarizeTimelineCategories(items);
+    expect(summary.animals.map((entry) => entry.category)).toEqual(expectedOrder);
+    const day = dayGroupsOf(items[0]?.categories);
+    expect(day?.animals.map((entry) => entry.category)).toEqual(expectedOrder);
+  });
 });

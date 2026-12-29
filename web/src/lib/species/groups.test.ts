@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import { CONTRACT_CATEGORIES } from "#lib/labels.ts";
-import { ALL_GROUPS_ICON, groupIcon } from "./category-icon.ts";
+import { ALL_GROUPS_ICON, categoryIcon, groupIcon } from "./category-icon.ts";
 import {
   CATEGORY_VALIDATION,
   categoryValidationOf,
@@ -27,6 +27,16 @@ describe("shared species group metadata (R5, D5)", () => {
     expect(groupDisplayName("dragon")).toBe("dragon");
     expect(categoryValidationOf("dragon")).toBe("unvalidated");
     expect(isCategoryUnvalidated("dragon")).toBe(true);
+  });
+
+  it("treats Object.prototype property names as ordinary unknown categories", () => {
+    for (const name of ["constructor", "valueOf", "__proto__", "hasOwnProperty", "toString"]) {
+      expect(categoryIcon(name)).toBeNull();
+      expect(groupIcon(name)).toBe(ALL_GROUPS_ICON);
+      expect(groupDisplayName(name)).toBe(name);
+      expect(categoryValidationOf(name)).toBe("unvalidated");
+      expect(isCategoryUnvalidated(name)).toBe(true);
+    }
   });
 
   it("returns localized plural names in English and German", () => {
