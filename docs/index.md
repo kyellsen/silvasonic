@@ -20,7 +20,7 @@
 - [Lifecycle Configuration](arch/lifecycle-configuration.md)
 - [Frontend Feature Specs](arch/frontend_features.md) · [Frontend Design System](arch/frontend_design_system.md) · [Web Interface Shell](arch/web_interface_shell.md)
 - [Station API contract](api/index.md) *(draft)* · [Fleet API contract](api/index.md#fleet-api) *(proposed)*
-- [Cross-Language Data Contracts](arch/contracts/index.md): [Recorder Config](arch/contracts/recorder_config.md) · [Service Status](arch/contracts/service_status.md) · [Segment Journal](arch/contracts/segment_journal.md) · [Release Manifest](arch/contracts/release_manifest.md) · [Fleet Report](arch/contracts/fleet_report.md)
+- [Cross-Language Data Contracts](arch/contracts/index.md): [Recorder Config](arch/contracts/recorder_config.md) · [Service Status](arch/contracts/service_status.md) · [Segment Journal](arch/contracts/segment_journal.md) · [Release Manifest](arch/contracts/release_manifest.md) · [Fleet Report](arch/contracts/fleet_report.md) · [Slot Bundle](arch/contracts/slot_bundle.md) · [Update Channel](arch/contracts/update_channel.md)
 
 ## Services
 

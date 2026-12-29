@@ -88,6 +88,7 @@ KNOWN_VECTOR_FILES: frozenset[tuple[str, str]] = frozenset(
         ("recorder-config", "device_identity_vectors.json"),
         ("segment-journal", "segment_name_vectors.json"),
         ("network-helper", "wire_vectors.json"),
+        ("update-channel", "rollout_vectors.json"),
     }
 )
 
@@ -101,6 +102,7 @@ CONTRACT_VERSION_FIELDS: dict[str, str] = {
     "migration-journal": "contract_version",
     "slot-bundle": "contract_version",
     "network-helper": "v",
+    "update-channel": "contract_version",
 }
 
 #: Only subschemas allowed to set ``additionalProperties: false`` (B-2 closed unions
@@ -1983,24 +1985,24 @@ class TestMigrationJournalContract:
 
 @pytest.mark.unit
 class TestSlotBundleContract:
-    """slot-bundle v1.0.0 contract (ADR-0044 §5.4, AB2 R1)."""
+    """slot-bundle v1.1.0 contract (ADR-0044 §5.4, §6 D3)."""
 
     def test_slot_bundle_is_registered_and_documented(self) -> None:
         names = {spec.name for spec in export_contracts.CONTRACTS}
         assert "slot-bundle" in names
 
         schema = _load_json(CONTRACTS_DIR / "slot-bundle" / "schema.json")
-        assert schema["x-contract-version"] == "1.0.0"
+        assert schema["x-contract-version"] == "1.1.0"
         assert schema["$id"].endswith("/slot-bundle/v1.schema.json")
 
         contracts_readme = (CONTRACTS_DIR / "README.md").read_text(encoding="utf-8")
         bundle_row = next(line for line in contracts_readme.splitlines() if "`slot-bundle`" in line)
-        assert "`1.0.0`" in bundle_row
+        assert "`1.1.0`" in bundle_row
 
         prose_spec = (ROOT / "docs" / "arch" / "contracts" / "slot_bundle.md").read_text(
             encoding="utf-8"
         )
-        assert "**Version:** `1.0.0`" in prose_spec
+        assert "**Version:** `1.1.0`" in prose_spec
 
         contracts_index = (ROOT / "docs" / "arch" / "contracts" / "index.md").read_text(
             encoding="utf-8"

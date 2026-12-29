@@ -36,6 +36,7 @@ nav:
           - Migration Journal: arch/contracts/migration_journal.md
           - Slot Bundle: arch/contracts/slot_bundle.md
           - Network Helper: arch/contracts/network_helper.md
+          - Update Channel: arch/contracts/update_channel.md
   - Services:
       - Controller Service: services/controller.md
       - Database Service: services/database.md

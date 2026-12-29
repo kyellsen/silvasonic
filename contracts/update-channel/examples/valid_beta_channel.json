@@ -1,0 +1,21 @@
+{
+  "contract_version": 1,
+  "kind": "silvasonic-update-channel",
+  "platform": "rpi5-arm64",
+  "channel": "beta",
+  "sequence": 1,
+  "published_at": "2026-12-29T10:00:00Z",
+  "expires_at": "2027-06-27T10:00:00Z",
+  "release": "0.15.0-rc.1+deadbeef",
+  "schema_head": 10,
+  "bundle": {
+    "path": "bundles/silvasonic-0.15.0-rc.1+deadbeef-rpi5-arm64-0123456789ab.slot.tar",
+    "size_bytes": 1600000000,
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "rollout": {
+    "groups": [],
+    "percent": 100,
+    "paused": false
+  }
+}
