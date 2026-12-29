@@ -40,6 +40,7 @@ BENCH_SYSTEMD_PROPERTIES: tuple[str, ...] = (
     "CPUQuota=400%",
     "IOWeight=1",
     "OOMScoreAdjust=500",
+    "TimeoutStartSec=270",
 )
 
 

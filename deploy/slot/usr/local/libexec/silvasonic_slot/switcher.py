@@ -454,6 +454,8 @@ def build_hardware_bench_systemd_run_cmd(
         "IOWeight=1",
         "-p",
         "OOMScoreAdjust=500",
+        "-p",
+        "TimeoutStartSec=270",
         "--",
         str(hardware_bin),
         "--data-dir",
