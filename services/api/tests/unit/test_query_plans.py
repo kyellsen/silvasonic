@@ -327,7 +327,7 @@ class TestSpeciesReads:
             lambda session: species.list_species(
                 session,
                 detected=False,
-                analyzer="birdnet",
+                analyzer=["birdnet"],
                 from_=start,
                 to=NOW,
             )

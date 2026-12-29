@@ -5,10 +5,12 @@ table, because they need what the hourly rollups do not keep: exact times,
 confidence and the review.  Rejected detections do not count (contract).
 Once detection retention has deleted old detections, the statistics cover
 only those that remain; see the service README.  The first detection ever
-(``first_ever_detected_at``) is asked for the species of the returned page
-only, so a request never groups the whole table.
+(``first_ever_detected_at``) and the species' ``analyzers`` list are asked
+together in one query for the species of the returned page only, so a request
+never groups the whole table.
 """
 
+import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import PurePath
@@ -53,6 +55,9 @@ from sqlalchemy import (
     Select,
     String,
     Subquery,
+    and_,
+    case,
+    distinct,
     func,
     literal,
     or_,
@@ -80,7 +85,14 @@ _STARTED_US = type_coerce(Detection.started_at, Integer())
 def _counted(
     min_confidence: float | None, analyzers: Sequence[str] = ()
 ) -> list[ColumnElement[bool]]:
-    """The detections that count: with a species, not rejected, confident enough, by analyzer."""
+    """The detections that count: with a species, not rejected, confident enough, by analyzer.
+
+    The station never runs ``ANALYZE``, so SQLite would otherwise prefer an
+    equality on ``ix_detections_analyzer`` to a range on
+    ``ix_detections_started_at`` or a walk of ``ix_detections_species_id``.
+    ``likely()`` keeps the planner on the time-range or species index, as
+    :mod:`silvasonic.api.routes.detections` does.
+    """
     conditions: list[ColumnElement[bool]] = [
         Detection.species_id.is_not(None),
         Detection.review_state != "rejected",
@@ -88,7 +100,7 @@ def _counted(
     if min_confidence is not None:
         conditions.append(Detection.confidence >= min_confidence)
     if analyzers:
-        conditions.append(Detection.analyzer.in_(analyzers))
+        conditions.append(func.likely(Detection.analyzer.in_(analyzers)))
     return conditions
 
 
@@ -122,61 +134,58 @@ def first_ever(
     species_ids: Sequence[str],
     min_confidence: float | None,
     analyzers: Sequence[str] = (),
-) -> Select[str | None, int]:
-    """Per species of ``species_ids``: the first detection ever (epoch µs), whatever the window.
+) -> Select[str | None, int | None, str]:
+    """Per species of ``species_ids``: filtered first detection ever and all analyzers.
 
-    Asked after the page is known, for its species only: this reads their
+    Asked once after the page is known, for its species only: this reads their
     detections through ``ix_detections_species_id`` instead of grouping the
-    whole ``detections`` table on every request.
+    whole ``detections`` table on every request or scanning the page's species
+    a second time.  Confidence and analyzer filters stay inside the ``min``
+    aggregate so ``analyzers`` still lists every analyzer with non-rejected
+    detections of each species over all history.
     """
+    match: list[ColumnElement[bool]] = []
+    if min_confidence is not None:
+        match.append(Detection.confidence >= min_confidence)
+    if analyzers:
+        match.append(Detection.analyzer.in_(analyzers))
+    first_us = func.min(case((and_(*match), _STARTED_US))) if match else func.min(_STARTED_US)
     return (
-        select(Detection.species_id, func.min(_STARTED_US))
-        .where(Detection.species_id.in_(species_ids), *_counted(min_confidence, analyzers))
-        .group_by(Detection.species_id)
-    )
-
-
-async def first_detections(
-    session: AsyncSession,
-    species_ids: Sequence[str],
-    min_confidence: float | None,
-    analyzers: Sequence[str] = (),
-) -> dict[str, int]:
-    """``first_ever`` as a lookup by species id; a species without detections is absent."""
-    if not species_ids:
-        return {}
-    rows = await session.execute(first_ever(species_ids, min_confidence, analyzers))
-    return {
-        species_id: int(first_us)
-        for species_id, first_us in rows
-        if species_id is not None  # never: the filter names the species
-    }
-
-
-async def analyzers_of_species(
-    session: AsyncSession, species_ids: Sequence[str]
-) -> dict[str, list[str]]:
-    """Distinct analyzers with non-rejected detections per species, sorted.
-
-    Asked after the page is known, for its species only (through
-    ``ix_detections_species_id``), as :func:`first_detections` does.
-    """
-    if not species_ids:
-        return {}
-    rows = await session.execute(
-        select(Detection.species_id, Detection.analyzer)
+        select(
+            Detection.species_id,
+            first_us.label("first_us"),
+            func.json_group_array(distinct(Detection.analyzer)).label("analyzers_json"),
+        )
         .where(
             Detection.species_id.in_(species_ids),
             Detection.review_state != "rejected",
         )
-        .distinct()
-        .order_by(Detection.species_id, Detection.analyzer)
+        .group_by(Detection.species_id)
     )
-    found: dict[str, list[str]] = {}
-    for species_id, analyzer in rows:
-        if species_id is not None:
-            found.setdefault(species_id, []).append(analyzer)
-    return found
+
+
+async def species_history(
+    session: AsyncSession,
+    species_ids: Sequence[str],
+    min_confidence: float | None,
+    analyzers: Sequence[str] = (),
+) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """``first_ever`` as lookups of first detection ever and sorted non-rejected analyzers."""
+    if not species_ids:
+        return {}, {}
+    rows = await session.execute(first_ever(species_ids, min_confidence, analyzers))
+    first: dict[str, int] = {}
+    heard: dict[str, list[str]] = {}
+    for species_id, first_us, analyzers_json in rows:
+        if species_id is None:
+            continue  # never: the filter names the species
+        if first_us is not None:
+            first[species_id] = int(first_us)
+        parsed = json.loads(analyzers_json) if isinstance(analyzers_json, str) else []
+        names = sorted(name for name in parsed if isinstance(name, str))
+        if names:
+            heard[species_id] = names
+    return first, heard
 
 
 def name_expression(languages: Sequence[str]) -> ColumnElement[str]:
@@ -325,7 +334,7 @@ async def list_species(
             .where(
                 Detection.species_id == Species.id,
                 Detection.review_state != "rejected",
-                Detection.analyzer.in_(analyzers),
+                func.likely(Detection.analyzer.in_(analyzers)),
             )
             .exists()
         )
@@ -354,8 +363,7 @@ async def list_species(
         item_of=lambda row: row,
     )
     page_ids = [row.Species.id for row in rows]
-    first = await first_detections(session, page_ids, min_confidence, analyzers)
-    heard = await analyzers_of_species(session, page_ids)
+    first, heard = await species_history(session, page_ids, min_confidence, analyzers)
     items = [
         species_of(row, languages, first.get(row.Species.id), heard.get(row.Species.id))
         for row in rows
@@ -375,8 +383,7 @@ async def get_species(
     row = (await session.execute(query)).first()
     if row is None:
         raise not_found("species", species_id)
-    first = await first_detections(session, [species_id], None)
-    heard = await analyzers_of_species(session, [species_id])
+    first, heard = await species_history(session, [species_id], None)
     return species_of(
         row,
         parse_accept_language(accept_language),
