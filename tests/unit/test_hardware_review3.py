@@ -1,0 +1,190 @@
+"""Tests for hw1 review_3 fix round (L2-L6, C1, M1, E1)."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SLOT_ROOT = _REPO_ROOT / "deploy" / "slot"
+_LIBEXEC = _SLOT_ROOT / "usr" / "local" / "libexec"
+if str(_LIBEXEC) not in sys.path:
+    sys.path.insert(0, str(_LIBEXEC))
+
+from tests.unit.test_slot_first_boot import _make_provisioned_harness  # noqa: E402
+from tests.unit.test_slot_hardware_integration import _write_bench_doc  # noqa: E402
+
+pytestmark = pytest.mark.unit
+
+
+class TestReview3L2ProductionDefaultsAndWiring:
+    """L2: pin production HardwareEnvironment defaults, root CLI wrapping, and stale-file crash."""
+
+    def test_l2_hardware_environment_production_defaults(self, tmp_path: Path) -> None:
+        from silvasonic_hardware.bench import (
+            HardwareExpected,
+            check_bootloader,
+            check_recording_continuity,
+            compute_memory_test_mib,
+        )
+        from silvasonic_hardware.io_utils import HardwareEnvironment
+
+        env = HardwareEnvironment()
+        assert env.load_duration_s == 30.0
+        assert env.network_timeout_s == 90.0
+        assert env.medium_test_mib == 256
+        assert env.medium_chunk_mib == 4
+        assert env.mem_test_max_mib == 256
+        assert env.fan_sample_count == 8
+        assert env.fan_sample_interval_s == 0.5
+        assert env.recorder_run_dir == Path("/run/silvasonic")
+        assert env.recorder_data_dir == Path("/var/lib/silvasonic/recorder")
+        assert env.profiles_dir == Path("/opt/silvasonic/current/share/config/profiles")
+        assert env.release_python == Path("/opt/silvasonic/current/venv/bin/python")
+
+        # 40 % available memory share (never 90 %), bounded by mem_test_max_mib (256 MiB).
+        env_no_cg = HardwareEnvironment(proc_root=tmp_path / "p", sys_root=tmp_path / "s")
+        assert compute_memory_test_mib(env_no_cg, available_mib=400) == 160
+        assert compute_memory_test_mib(env_no_cg, available_mib=1000) == 256
+
+        # Exact bootloader threshold 2025-03-10 passes (strictly `<` fails, not `<=`).
+        res_bl = check_bootloader({"bootloader": {"build_date": "2025-03-10"}})
+        assert res_bl["status"] == "ok", res_bl
+
+        # A Recorder that leaves state 'recording' during the bench fails continuity.
+        before = {
+            "0869-0389-24F3190361B2C4D5": {
+                "state": "recording",
+                "start_count": 1,
+                "frames_dropped": 0,
+                "segments_promoted": 3,
+                "timestamp": 1000.0,
+                "segment_duration_s": 10.0,
+            }
+        }
+        after = {
+            "0869-0389-24F3190361B2C4D5": {
+                "state": "standby",
+                "start_count": 1,
+                "frames_dropped": 0,
+                "segments_promoted": 6,
+                "timestamp": 1040.0,
+                "segment_duration_s": 10.0,
+            }
+        }
+        res_rec = check_recording_continuity(
+            before, after, expected=HardwareExpected(microphones_expected=1)
+        )
+        assert res_rec["status"] == "fail", res_rec
+        assert "left recording state" in res_rec["summary"]
+
+    def test_l2_hardware_cli_manual_root_run_wraps_with_systemd_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from silvasonic_hardware import cli as hw_cli
+
+        hw_bin = _SLOT_ROOT / "usr" / "local" / "sbin" / "silvasonic-hardware"
+        monkeypatch.delenv("SILVASONIC_HARDWARE_NO_SYSTEMD_RUN", raising=False)
+        monkeypatch.setattr(sys, "argv", [str(hw_bin), "bench"])
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_subproc_run(
+            cmd: list[str], *, check: bool = False
+        ) -> subprocess.CompletedProcess[str]:
+            _ = check
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        orig_is_dir = Path.is_dir
+
+        def _fake_is_dir(self: Path) -> bool:
+            if self == Path("/run/systemd/system"):
+                return True
+            return orig_is_dir(self)
+
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(hw_cli.shutil, "which", return_value="/usr/bin/systemd-run"),
+            mock.patch.object(hw_cli, "_in_confined_bench_unit", return_value=False),
+            mock.patch.object(Path, "is_dir", _fake_is_dir),
+            mock.patch.object(hw_cli.subprocess, "run", side_effect=_fake_subproc_run),
+        ):
+            rc = hw_cli.main(["--data-dir", str(tmp_path), "bench"])
+
+        assert rc == 0
+        assert len(seen_cmds) == 1
+        cmd = seen_cmds[0]
+        assert cmd[0] == "systemd-run"
+        assert "CPUWeight=1" in cmd
+        assert "IOWeight=1" in cmd
+        assert "TimeoutStartSec=270" in cmd
+        assert "--no-systemd-run" in cmd
+
+    def test_l2_slot_cli_manual_root_run_enables_systemd_run_for_bench(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from silvasonic_slot import cli as slot_cli
+
+        monkeypatch.delenv("SILVASONIC_SLOT_NO_SYSTEMD_RUN", raising=False)
+        args = argparse.Namespace(
+            platform="rpi5-arm64",
+            data_dir=tmp_path / "data",
+            keyring=tmp_path / "keyring.pem",
+        )
+
+        orig_is_dir = Path.is_dir
+
+        def _fake_is_dir(self: Path) -> bool:
+            if self == Path("/run/systemd/system"):
+                return True
+            return orig_is_dir(self)
+
+        with (
+            mock.patch.object(os, "geteuid", return_value=0),
+            mock.patch.object(slot_cli.shutil, "which", return_value="/usr/bin/systemd-run"),
+            mock.patch.object(slot_cli, "_in_first_boot_unit", return_value=False),
+            mock.patch.object(Path, "is_dir", _fake_is_dir),
+        ):
+            sw = slot_cli._build_default_switcher(args)
+
+        assert sw._cfg.use_systemd_run_for_bench is True
+
+    def test_l2_bench_crash_removes_stale_passing_file_and_status_handles_corrupt_file(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot.cli import _emit
+
+        h = _make_provisioned_harness(tmp_path / "stale-crash")
+        stale_path = h.data_dir / "update" / "hardware-check.json"
+        _write_bench_doc(stale_path, overall="ok")
+        assert stale_path.is_file()
+
+        def _crashing_runner(cmd: list[str], _timeout_s: float) -> subprocess.CompletedProcess[str]:
+            # Crash without writing a new file; the stale passing file MUST be gone.
+            return subprocess.CompletedProcess(cmd, 2, "", "boom")
+
+        sw = h.make_switcher()
+        sw._cfg.hardware_bench_runner = _crashing_runner
+        res = sw.first_boot()
+        assert res["result"] == "failed", res
+        assert res["failed_check"] == "hardware_check"
+        assert not stale_path.exists()
+
+        # Corrupt hardware-check.json produces a clear plain-language status line.
+        stale_path.write_text("{not-valid-json", encoding="utf-8")
+        st = sw.status()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            _emit(st, as_json=False)
+        out = buf.getvalue()
+        assert "hardware_check:" in out
+        assert "silvasonic-hardware bench" in out
