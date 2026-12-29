@@ -54,14 +54,14 @@ export interface TimelineGroupsSummary {
   soundClasses: GroupTotal[];
 }
 
-const CATEGORY_RANK: Record<string, number> = Object.fromEntries(
+const CATEGORY_RANK = new Map<string, number>(
   CONTRACT_CATEGORIES.map((category, index) => [category, index]),
 );
 const UNKNOWN_RANK = CONTRACT_CATEGORIES.length;
 
 function compareCategories(a: string, b: string): number {
-  const rankA = CATEGORY_RANK[a] ?? UNKNOWN_RANK;
-  const rankB = CATEGORY_RANK[b] ?? UNKNOWN_RANK;
+  const rankA = CATEGORY_RANK.get(a) ?? UNKNOWN_RANK;
+  const rankB = CATEGORY_RANK.get(b) ?? UNKNOWN_RANK;
   if (rankA !== rankB) return rankA - rankB;
   return a < b ? -1 : a > b ? 1 : 0;
 }

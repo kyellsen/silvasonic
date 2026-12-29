@@ -396,6 +396,62 @@ test("R5: mixed days say from when groups count and unknown open-enum categories
   await expect(unknownRow).toContainText("8 detections");
   await expect(unknownRow.locator("svg")).toHaveCount(1);
   await expect(unknownRow.getByTestId("group-unvalidated")).toHaveText("Unvalidated");
+
+  // Unknown categories named like Object.prototype members render without error.
+  await page.unrouteAll();
+  await mountWithTimeline(page, {
+    bucket: "day",
+    timezone: "UTC",
+    items: [
+      {
+        start: dayIso(0),
+        detection_count: 15,
+        species_count: 5,
+        categories: [
+          {
+            category: "constructor" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 3,
+            species_count: 1,
+          },
+          {
+            category: "valueOf" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 4,
+            species_count: 1,
+          },
+          {
+            category: "hasOwnProperty" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 2,
+            species_count: 1,
+          },
+          {
+            category: "toString" as FleetSchemas["SpeciesCategory"],
+            record_type: "species",
+            detection_count: 1,
+            species_count: 1,
+          },
+          {
+            category: "bird",
+            record_type: "species",
+            detection_count: 5,
+            species_count: 1,
+          },
+        ],
+      },
+    ],
+  });
+  await page.reload();
+  const protoAnimals = page.getByTestId("fleet-groups-animals");
+  await expect(protoAnimals.locator("li")).toHaveCount(5);
+  for (const name of ["constructor", "hasOwnProperty", "toString", "valueOf"]) {
+    const row = protoAnimals.locator(`[data-group="${name}"]`);
+    await expect(row).toBeVisible();
+    await expect(row).toContainText(name);
+    await expect(row.locator("svg")).toHaveCount(1);
+    await expect(row.getByTestId("group-unvalidated")).toHaveText("Unvalidated");
+  }
 });
 
 test.describe("in German", () => {

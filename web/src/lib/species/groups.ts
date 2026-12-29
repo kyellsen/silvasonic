@@ -30,7 +30,9 @@ const VALIDATIONS: Record<string, Schemas["CategoryValidation"]> = CATEGORY_VALI
 
 /** Validation level of `category`, defaulting to `"unvalidated"` for unknown open-enum values. */
 export function categoryValidationOf(category: string): Schemas["CategoryValidation"] {
-  return VALIDATIONS[category] ?? "unvalidated";
+  return Object.hasOwn(VALIDATIONS, category)
+    ? (VALIDATIONS[category] ?? "unvalidated")
+    : "unvalidated";
 }
 
 /** Whether `category` carries the "unvalidated" mark in the Station app. */
