@@ -40,6 +40,7 @@ EXTERNAL_TOOL_PACKAGES: dict[str, str] = {
     "ip": "iproute2",
     "nmcli": "network-manager",
     "timedatectl": "systemd",
+    "systemd-run": "systemd",
     "blkid": "util-linux",
     "findmnt": "util-linux",
 }
@@ -56,6 +57,9 @@ _IOPRIO_CLASS_SHIFT = 13
 # Predictable USB network interface names embedding a 12-hex MAC address (R6, L4).
 _MAC_IFACE_RE = re.compile(r"^(enx|wlx)[0-9a-fA-F]{12}$")
 
+# Recorder instance IDs embed USB serial numbers: <vendor>-<product>-<serial> (R6, M1).
+_RECORDER_VID_PID_SERIAL_RE = re.compile(r"^([0-9a-fA-F]{4}-[0-9a-fA-F]{4})-(.+)$")
+
 
 def sanitize_interface_name(name: str) -> str:
     """Redact a MAC address embedded in a predictable USB NIC name (``enx``/``wlx``, R6)."""
@@ -63,6 +67,23 @@ def sanitize_interface_name(name: str) -> str:
     if match is not None:
         return f"{match.group(1)}-redacted"
     return name
+
+
+def sanitize_recorder_instance_id(instance_id: str, *, index: int = 1) -> str:
+    """Redact a USB serial embedded in a Recorder instance ID (R6, M1).
+
+    ``silvasonic-recorder`` names instances ``<vendor>-<product>-<serial>``.
+    Keep vendor/product and at most the last four characters (matching
+    ``serial_last4``); fall back to a neutral ``recorder-<index>`` label so no
+    full serial number is ever written to ``hardware-check.json`` or status lines.
+    """
+    match = _RECORDER_VID_PID_SERIAL_RE.match(instance_id)
+    if match is not None:
+        vid_pid, suffix = match.group(1), match.group(2)
+        if len(suffix) > 4:
+            return f"{vid_pid}-...{suffix[-4:]}"
+        return f"{vid_pid}-redacted"
+    return f"recorder-{index}"
 
 
 def set_idle_io_priority() -> None:

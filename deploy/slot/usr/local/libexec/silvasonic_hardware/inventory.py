@@ -193,39 +193,51 @@ def _read_boot_medium(env: HardwareEnvironment) -> dict[str, Any]:
     }
 
 
-def _read_nvme_devices(env: HardwareEnvironment) -> list[dict[str, Any]]:
+def _read_nvme_devices(env: HardwareEnvironment) -> list[dict[str, Any]] | None:
     sys_block = env.sys_root / "block"
     if not sys_block.is_dir():
-        return []
+        return None
     devices: list[dict[str, Any]] = []
-    with contextlib.suppress(OSError):
-        for entry in sorted(sys_block.glob("nvme*n*")):
-            if not entry.is_dir():
-                continue
-            link_speed = read_text_opt(
-                entry / "device" / "device" / "current_link_speed"
-            ) or read_text_opt(entry / "device" / "current_link_speed")
-            devices.append(
-                {
-                    "device": entry.name,
-                    "model": _read_disk_model(entry),
-                    "size_bytes": _read_disk_size_bytes(entry),
-                    "link_speed": link_speed,
-                }
-            )
+    try:
+        entries = sorted(sys_block.glob("nvme*n*"))
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        link_speed = read_text_opt(
+            entry / "device" / "device" / "current_link_speed"
+        ) or read_text_opt(entry / "device" / "current_link_speed")
+        devices.append(
+            {
+                "device": entry.name,
+                "model": _read_disk_model(entry),
+                "size_bytes": _read_disk_size_bytes(entry),
+                "link_speed": link_speed,
+            }
+        )
     return devices
 
 
-def collect_silvasonic_media_labels(env: HardwareEnvironment) -> dict[str, list[str]]:
-    """Map every whole disk carrying Silvasonic GPT partition labels to its sorted labels."""
+def _collect_silvasonic_media_labels_opt(
+    env: HardwareEnvironment,
+) -> dict[str, list[str]] | None:
+    """Map whole disks to Silvasonic GPT labels, or ``None`` if neither sysfs nor blkid worked."""
     sys_block = env.sys_root / "block"
     by_disk: dict[str, set[str]] = {}
+    readable = False
     if sys_block.is_dir():
-        with contextlib.suppress(OSError):
-            for disk_dir in sorted(sys_block.iterdir()):
-                if not disk_dir.is_dir():
-                    continue
-                disk_name = disk_dir.name
+        try:
+            disk_dirs = sorted(sys_block.iterdir())
+        except OSError:
+            disk_dirs = []
+        else:
+            readable = True
+        for disk_dir in disk_dirs:
+            if not disk_dir.is_dir():
+                continue
+            disk_name = disk_dir.name
+            with contextlib.suppress(OSError):
                 for child in sorted(disk_dir.iterdir()):
                     uevent = read_text_opt(child / "uevent")
                     if uevent is None:
@@ -238,6 +250,8 @@ def collect_silvasonic_media_labels(env: HardwareEnvironment) -> dict[str, list[
     if not by_disk:
         # Fallback to blkid -o export (util-linux) when sysfs PARTNAME is unavailable.
         proc = env.cmd_runner(["blkid", "-o", "export"])
+        if proc.returncode == 0:
+            readable = True
         if proc.returncode == 0 and proc.stdout:
             cur_dev: str | None = None
             cur_label: str | None = None
@@ -254,7 +268,14 @@ def collect_silvasonic_media_labels(env: HardwareEnvironment) -> dict[str, list[
                     cur_dev = line.split("=", 1)[1].strip()
                 elif line.startswith("PARTLABEL="):
                     cur_label = line.split("=", 1)[1].strip()
+    if not readable:
+        return None
     return {disk: sorted(labels) for disk, labels in sorted(by_disk.items())}
+
+
+def collect_silvasonic_media_labels(env: HardwareEnvironment) -> dict[str, list[str]]:
+    """Map every whole disk carrying Silvasonic GPT partition labels to its sorted labels."""
+    return _collect_silvasonic_media_labels_opt(env) or {}
 
 
 def has_global_ip_address(env: HardwareEnvironment, iface: str) -> bool | None:
@@ -289,45 +310,48 @@ def has_global_ip_address(env: HardwareEnvironment, iface: str) -> bool | None:
     return False
 
 
-def _read_network_interfaces(env: HardwareEnvironment) -> list[dict[str, Any]]:
+def _read_network_interfaces(env: HardwareEnvironment) -> list[dict[str, Any]] | None:
     net_dir = env.sys_root / "class" / "net"
     if not net_dir.is_dir():
-        return []
+        return None
+    try:
+        entries = sorted(net_dir.iterdir())
+    except OSError:
+        return None
     out: list[dict[str, Any]] = []
-    with contextlib.suppress(OSError):
-        for entry in sorted(net_dir.iterdir()):
-            if not (entry / "device").exists():
-                continue
-            kind = (
-                "wifi"
-                if ((entry / "wireless").exists() or (entry / "phy80211").exists())
-                else "ethernet"
-            )
-            carrier = read_text_opt(entry / "carrier")
-            operstate = read_text_opt(entry / "operstate")
-            link: bool | None
-            if carrier == "1":
-                link = True
-            elif carrier == "0":
-                link = False
-            elif operstate == "up":
-                link = True
-            elif operstate == "down":
-                link = False
-            else:
-                link = None
-            raw_speed = read_int_opt(entry / "speed")
-            speed_mbps = raw_speed if raw_speed is not None and raw_speed > 0 else None
-            has_addr = has_global_ip_address(env, entry.name)
-            out.append(
-                {
-                    "name": sanitize_interface_name(entry.name),
-                    "kind": kind,
-                    "link": link,
-                    "speed_mbps": speed_mbps,
-                    "has_address": has_addr,
-                }
-            )
+    for entry in entries:
+        if not (entry / "device").exists():
+            continue
+        kind = (
+            "wifi"
+            if ((entry / "wireless").exists() or (entry / "phy80211").exists())
+            else "ethernet"
+        )
+        carrier = read_text_opt(entry / "carrier")
+        operstate = read_text_opt(entry / "operstate")
+        link: bool | None
+        if carrier == "1":
+            link = True
+        elif carrier == "0":
+            link = False
+        elif operstate == "up":
+            link = True
+        elif operstate == "down":
+            link = False
+        else:
+            link = None
+        raw_speed = read_int_opt(entry / "speed")
+        speed_mbps = raw_speed if raw_speed is not None and raw_speed > 0 else None
+        has_addr = has_global_ip_address(env, entry.name)
+        out.append(
+            {
+                "name": sanitize_interface_name(entry.name),
+                "kind": kind,
+                "link": link,
+                "speed_mbps": speed_mbps,
+                "has_address": has_addr,
+            }
+        )
     return out
 
 
@@ -461,56 +485,59 @@ def _read_throttling(env: HardwareEnvironment) -> dict[str, Any]:
     }
 
 
-def _read_audio_devices(env: HardwareEnvironment) -> list[dict[str, Any]]:
+def _read_audio_devices(env: HardwareEnvironment) -> list[dict[str, Any]] | None:
     asound_root = env.proc_root / "asound"
     if not asound_root.is_dir():
-        return []
+        return None
+    try:
+        card_dirs = sorted(asound_root.glob("card*"))
+    except OSError:
+        return None
     devices: list[dict[str, Any]] = []
-    with contextlib.suppress(OSError):
-        for card_dir in sorted(asound_root.glob("card*")):
-            m = _CARD_NUM_RE.match(card_dir.name)
-            if m is None or not card_dir.is_dir():
-                continue
-            stream_text = read_text_opt(card_dir / "stream0")
-            if stream_text is None:
-                continue
-            _, sep, capture_section = stream_text.partition("Capture:")
-            if not sep or not capture_section.strip():
-                continue
-            # Stop capture section at Playback: if Playback appears after Capture.
-            capture_only = capture_section.partition("Playback:")[0]
-            first_line = stream_text.splitlines()[0].strip()
-            clean_name = first_line.split(" at usb-", 1)[0].strip() or first_line
-            alsa_id = read_text_opt(card_dir / "id")
-            usb_id_raw = read_text_opt(card_dir / "usbid")
-            usb_id = usb_id_raw.lower() if usb_id_raw else None
+    for card_dir in card_dirs:
+        m = _CARD_NUM_RE.match(card_dir.name)
+        if m is None or not card_dir.is_dir():
+            continue
+        stream_text = read_text_opt(card_dir / "stream0")
+        if stream_text is None:
+            continue
+        _, sep, capture_section = stream_text.partition("Capture:")
+        if not sep or not capture_section.strip():
+            continue
+        # Stop capture section at Playback: if Playback appears after Capture.
+        capture_only = capture_section.partition("Playback:")[0]
+        first_line = stream_text.splitlines()[0].strip()
+        clean_name = first_line.split(" at usb-", 1)[0].strip() or first_line
+        alsa_id = read_text_opt(card_dir / "id")
+        usb_id_raw = read_text_opt(card_dir / "usbid")
+        usb_id = usb_id_raw.lower() if usb_id_raw else None
 
-            rates: set[int] = set()
-            channels: set[int] = set()
-            for line in capture_only.splitlines():
-                stripped = line.strip()
-                if stripped.startswith("Rates:"):
-                    for num in _RATES_NUM_RE.findall(stripped.removeprefix("Rates:")):
-                        val = int(num)
-                        if val > 0:
-                            rates.add(val)
-                elif stripped.startswith("Channels:"):
-                    m_ch = _RATES_NUM_RE.search(stripped.removeprefix("Channels:"))
-                    if m_ch:
-                        ch_val = int(m_ch.group(0))
-                        if ch_val > 0:
-                            channels.add(ch_val)
+        rates: set[int] = set()
+        channels: set[int] = set()
+        for line in capture_only.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Rates:"):
+                for num in _RATES_NUM_RE.findall(stripped.removeprefix("Rates:")):
+                    val = int(num)
+                    if val > 0:
+                        rates.add(val)
+            elif stripped.startswith("Channels:"):
+                m_ch = _RATES_NUM_RE.search(stripped.removeprefix("Channels:"))
+                if m_ch:
+                    ch_val = int(m_ch.group(0))
+                    if ch_val > 0:
+                        channels.add(ch_val)
 
-            dev: dict[str, Any] = {
-                "card": int(m.group(1)),
-                "name": clean_name,
-                "usb_id": usb_id,
-                "rates": sorted(rates),
-                "channels": sorted(channels),
-            }
-            if alsa_id is not None:
-                dev["alsa_id"] = alsa_id
-            devices.append(dev)
+        dev: dict[str, Any] = {
+            "card": int(m.group(1)),
+            "name": clean_name,
+            "usb_id": usb_id,
+            "rates": sorted(rates),
+            "channels": sorted(channels),
+        }
+        if alsa_id is not None:
+            dev["alsa_id"] = alsa_id
+        devices.append(dev)
     devices.sort(key=lambda d: int(d["card"]))
     return devices
 
@@ -531,11 +558,17 @@ def collect_inventory(env: HardwareEnvironment) -> dict[str, Any]:
     """Collect the complete read-only R1 hardware inventory without ever raising."""
     total_mib, _avail_mib = read_meminfo_mib(env)
     boot_medium = _read_boot_medium(env)
-    all_media = collect_silvasonic_media_labels(env)
+    all_media = _collect_silvasonic_media_labels_opt(env)
     boot_dev = boot_medium.get("device")
-    other_media = [
-        {"device": disk, "labels": labels} for disk, labels in all_media.items() if disk != boot_dev
-    ]
+    other_media: list[dict[str, Any]] | None = (
+        None
+        if all_media is None
+        else [
+            {"device": disk, "labels": labels}
+            for disk, labels in all_media.items()
+            if disk != boot_dev
+        ]
+    )
     return {
         "schema_version": HARDWARE_SCHEMA_VERSION,
         "collected_at": utc_now_iso(env.now_utc()),

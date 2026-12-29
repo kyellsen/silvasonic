@@ -32,6 +32,10 @@ if str(_LIBEXEC) not in sys.path:
 pytestmark = pytest.mark.unit
 
 
+DEFAULT_TEST_USB_SERIAL = "24F3190361B2C4D5"
+DEFAULT_TEST_INSTANCE_ID = f"0869-0389-{DEFAULT_TEST_USB_SERIAL}"
+
+
 class FakeClock:
     """Deterministic monotonic clock and sleep stub (zero wall-clock waits)."""
 
@@ -331,7 +335,7 @@ class BoardFixture:
 
     def set_recorder_status(
         self,
-        instance_id: str = "mic0",
+        instance_id: str = DEFAULT_TEST_INSTANCE_ID,
         *,
         state: str = "recording",
         start_count: int = 1,
@@ -357,7 +361,7 @@ class BoardFixture:
 
     def write_segment(
         self,
-        workspace: str = "mic0",
+        workspace: str = DEFAULT_TEST_INSTANCE_ID,
         *,
         filename: str = "20261229T115950Z_11223344_00000001.flac",
         kind: str = "sine",
@@ -492,8 +496,8 @@ def _make_pi5_4gb_sd_with_fan(tmp_path: Path) -> tuple[BoardFixture, Path]:
         rates="384000",
         channels=1,
     )
-    fx.set_recorder_status("mic0", segments_promoted=3, frames_dropped=0)
-    fx.write_segment("mic0", kind="sine")
+    fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, segments_promoted=3, frames_dropped=0)
+    fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="sine")
 
     # Simulate fan spinning up when cur_state reaches max_state
     def _on_sleep(_secs: float) -> None:
@@ -607,7 +611,10 @@ class TestR1Inventory:
         assert doc["fan"] == {"present": None, "rpm": None}
         assert doc["thermal"] == {"temperature_c": None}
         assert doc["throttling"]["raw_hex"] is None
-        assert doc["audio_devices"] == []
+        assert doc["nvme_devices"] is None
+        assert doc["network_interfaces"] is None
+        assert doc["audio_devices"] is None
+        assert doc["other_silvasonic_media"] is None
 
     def test_inventory_refuses_symlink_output(self, tmp_path: Path) -> None:
         from silvasonic_hardware.io_utils import write_json_atomic_0644
@@ -663,6 +670,7 @@ class TestR2BenchChecks:
         assert stat.S_IMODE(out_path.stat().st_mode) == 0o644
         raw = out_path.read_text(encoding="utf-8")
         assert "10000000abcd9876" not in raw
+        assert DEFAULT_TEST_USB_SERIAL not in raw
         assert "198.51.100.42" not in raw
         # No temp file left on /data
         assert not list((fx.data_dir / "update").glob(".hwcheck-*"))
@@ -930,7 +938,7 @@ class TestR2BenchChecks:
         fx_flat, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "flat-mic")
         for f in (fx_flat.recorder_data_dir).rglob("*.flac"):
             f.unlink()
-        fx_flat.write_segment("mic0", kind="constant")
+        fx_flat.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="constant")
         env_flat = fx_flat.build_env()
         res_flat = check_microphone(
             env_flat,
@@ -944,7 +952,7 @@ class TestR2BenchChecks:
         fx_clip, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "clip-mic")
         for f in (fx_clip.recorder_data_dir).rglob("*.flac"):
             f.unlink()
-        fx_clip.write_segment("mic0", kind="clipped")
+        fx_clip.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="clipped")
         env_clip = fx_clip.build_env()
         res_clip = check_microphone(
             env_clip,
@@ -983,7 +991,9 @@ class TestR2BenchChecks:
 
         def _drop_frame_during_load(dur: float, _stop: Any) -> None:
             fx.clock.sleep(dur)
-            fx.set_recorder_status("mic0", segments_promoted=3, frames_dropped=128)
+            fx.set_recorder_status(
+                DEFAULT_TEST_INSTANCE_ID, segments_promoted=3, frames_dropped=128
+            )
 
         env = fx.build_env(load_runner=_drop_frame_during_load)
         res = run_bench(
@@ -1027,6 +1037,8 @@ class TestR8ToolsAndUnit:
     """R8 & D6: every external tool is in deploy/image/packages.txt; inventory unit is safe."""
 
     def test_all_probed_tools_are_in_packages_txt(self) -> None:
+        import ast
+
         from silvasonic_hardware.io_utils import EXTERNAL_TOOL_PACKAGES
 
         pkgs_text = (_REPO_ROOT / "deploy" / "image" / "packages.txt").read_text(encoding="utf-8")
@@ -1039,6 +1051,36 @@ class TestR8ToolsAndUnit:
             assert deb_pkg in pkgs, (
                 f"tool {tool!r} requires package {deb_pkg!r} not in packages.txt"
             )
+
+        # AST-scan every literal command invocation across silvasonic_hardware/*.py so an
+        # unlisted external binary cannot slip past EXTERNAL_TOOL_PACKAGES (L5).
+        discovered: set[str] = set()
+        for py_path in sorted((_LIBEXEC / "silvasonic_hardware").glob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn = node.func
+                    fn_name = (
+                        fn.attr
+                        if isinstance(fn, ast.Attribute)
+                        else (fn.id if isinstance(fn, ast.Name) else "")
+                    )
+                    if fn_name in ("cmd_runner", "run", "Popen") and node.args:
+                        arg0 = node.args[0]
+                        if (
+                            isinstance(arg0, ast.List)
+                            and arg0.elts
+                            and isinstance(arg0.elts[0], ast.Constant)
+                            and isinstance(arg0.elts[0].value, str)
+                        ):
+                            discovered.add(arg0.elts[0].value)
+                    elif fn_name == "which" and node.args:
+                        arg0 = node.args[0]
+                        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                            discovered.add(arg0.value)
+        assert discovered, "AST scan found no external command invocations"
+        unlisted = discovered - set(EXTERNAL_TOOL_PACKAGES.keys())
+        assert not unlisted, f"unlisted external tools invoked in silvasonic_hardware: {unlisted}"
 
     def test_inventory_unit_never_blocks_recorder_or_reboots(self) -> None:
         unit_path = (

@@ -81,7 +81,7 @@ class TestReview2M1MicrophoneSerialPrivacy:
         lines = format_hardware_check_lines(doc)
         assert lines
         assert _TEST_USB_SERIAL not in out.read_text(encoding="utf-8")
-        assert _TEST_USB_SERIAL not in "\n".join(lines)
+        assert _TEST_USB_SERIAL not in "\n".join(f"{k}: {v}" for k, v in lines)
 
 
 class TestReview2M2TransientThrottlingFlags:
@@ -125,8 +125,9 @@ class TestReview2M2TransientThrottlingFlags:
 
         def _tick_sleep(secs: float) -> None:
             ticks[0] += 1
-            # Raise undervoltage on tick 2, then clear before load ends.
-            fx.set_throttled(0x50005 if ticks[0] == 2 else 0x0)
+            # First 4 ticks belong to check_fan; raise undervoltage during check_thermal
+            # (tick 6), then clear back to 0 before the load finishes.
+            fx.set_throttled(0x50005 if ticks[0] == 6 else 0x0)
             fx.clock.sleep(secs)
 
         env.sleep = _tick_sleep
@@ -415,7 +416,6 @@ class TestReview2L1ToL4AndL6L8L9:
             if sleeps[0] == 3:
                 # Recorder promotes a fresh segment stamped after the NTP step.
                 fx.write_segment(
-                    "mic0",
                     filename="20261230T120000Z_11223344_00000002.flac",
                     kind="sine",
                     mtime=float(new_btime + 10),
@@ -444,12 +444,14 @@ class TestReview2L1ToL4AndL6L8L9:
 
         def _slow_write(fd: int, data: Any) -> int:
             res = orig_write(fd, data)
-            fx.clock.now += 5.0
+            if len(data) >= 1024 * 1024:
+                fx.clock.now += 5.0
             return res
 
         def _slow_read(fd: int, n: int) -> bytes:
             data = orig_read(fd, n)
-            fx.clock.now += 25.0
+            if n >= 1024 * 1024:
+                fx.clock.now += 25.0
             return data
 
         out = fx.data_dir / "update" / "hardware-check.json"

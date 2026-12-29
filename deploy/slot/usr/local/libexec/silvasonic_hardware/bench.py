@@ -45,12 +45,16 @@ from .io_utils import (
     read_int_opt,
     read_text_opt,
     sanitize_interface_name,
+    sanitize_recorder_instance_id,
     set_idle_io_priority,
     set_lowest_cpu_priority,
     utc_now_iso,
     write_json_atomic_0644,
 )
 from .profiles import device_matches_profile, load_profile_match_rules
+
+#: Shared hard budget for all non-network active checks combined (seconds, R2, L4).
+ACTIVE_CHECKS_BUDGET_SECONDS = 150.0
 
 #: Minimum Pi 5 bootloader date supporting partition-filtered config.txt (ADR-0044 §5.2).
 MIN_BOOTLOADER_DATE = "2025-03-10"
@@ -76,6 +80,12 @@ MAX_THERMAL_TEMP_C = 80.0
 #: Minimum acceptable negotiated supply current when ``power = "supply"`` (mA, R2).
 MIN_SUPPLY_CURRENT_MA = 5000
 
+#: Audio sample peak amplitude threshold counted as clipped (full scale = 1.0, L9).
+CLIP_PEAK_THRESHOLD = 0.999
+
+#: Minimum fraction of clipped samples (>= 0.1 %) required to trigger a clip warning (L9).
+CLIP_RATIO_THRESHOLD = 0.001
+
 #: Tolerance for comparing Linux MemTotal against nominal board RAM GiB (R4).
 RAM_USABLE_RATIO = 0.85
 
@@ -96,21 +106,23 @@ _SIGNAL_ANALYZE_SCRIPT = (
     "import json, sys, numpy as np, soundfile as sf\n"
     "path = sys.argv[1]\n"
     "total = 0\n"
-    "first_val = None\n"
-    "all_identical = True\n"
+    "first_vals = None\n"
+    "ch_identical = None\n"
     "clipped = 0\n"
     "peak = 0.0\n"
     "sum_sq = 0.0\n"
     "with sf.SoundFile(path, 'r') as f:\n"
     "    sr = int(f.samplerate)\n"
     "    ch = int(f.channels)\n"
+    "    ch_identical = np.ones(ch, dtype=bool)\n"
     "    for block in f.blocks(blocksize=65536, dtype='float32', always_2d=True):\n"
     "        if block.size == 0:\n"
     "            continue\n"
-    "        if first_val is None:\n"
-    "            first_val = float(block.flat[0])\n"
-    "        if all_identical and not bool(np.all(block == first_val)):\n"
-    "            all_identical = False\n"
+    "        if first_vals is None:\n"
+    "            first_vals = block[0].copy()\n"
+    "        for c in range(ch):\n"
+    "            if ch_identical[c] and not bool(np.all(block[:, c] == first_vals[c])):\n"
+    "                ch_identical[c] = False\n"
     "        abs_b = np.abs(block)\n"
     "        b_peak = float(abs_b.max())\n"
     "        if b_peak > peak:\n"
@@ -120,11 +132,19 @@ _SIGNAL_ANALYZE_SCRIPT = (
     "        total += int(block.size)\n"
     "rms = (sum_sq / total) ** 0.5 if total > 0 else 0.0\n"
     "clip_ratio = (clipped / total) if total > 0 else 0.0\n"
+    "stuck = [int(i) for i in range(len(ch_identical)) if bool(ch_identical[i])] "
+    "if ch_identical is not None else []\n"
+    "all_identical = bool(\n"
+    "    total == 0 or (ch_identical is not None and bool(np.all(ch_identical)))\n"
+    ")\n"
+    "any_channel_identical = bool(total == 0 or len(stuck) > 0)\n"
     "print(json.dumps({\n"
     "    'sample_rate': sr,\n"
     "    'channels': ch,\n"
     "    'samples': total,\n"
-    "    'all_identical': bool(total == 0 or all_identical),\n"
+    "    'all_identical': all_identical,\n"
+    "    'any_channel_identical': any_channel_identical,\n"
+    "    'stuck_channels': stuck,\n"
     "    'peak': peak,\n"
     "    'rms': rms,\n"
     "    'clipped_samples': clipped,\n"
@@ -448,6 +468,7 @@ def check_fan(
     expected: HardwareExpected,
     *,
     stop_flag: StopFlag | None = None,
+    observed_throttled_out: list[int] | None = None,
 ) -> dict[str, Any]:
     """Drive pwm-fan to max_state, confirm speed rises > 2000 rpm, always restore state (R2)."""
     if not expected.fan:
@@ -524,6 +545,10 @@ def check_fan(
             cur_rpm = read_fan_rpm(env)
             if cur_rpm is not None and cur_rpm > peak_rpm:
                 peak_rpm = cur_rpm
+            if observed_throttled_out is not None:
+                cur_thr = read_throttled_raw(env)
+                if cur_thr is not None:
+                    observed_throttled_out.append(cur_thr)
     except OSError as exc:
         return _make_check(
             "fan",
@@ -577,6 +602,7 @@ def check_medium(
     expected: HardwareExpected,
     *,
     stop_flag: StopFlag | None = None,
+    deadline_m: float | None = None,
 ) -> dict[str, Any]:
     """Verify boot medium kind and 256 MiB write/fdatasync/readback test on ``/data`` (R2)."""
     boot_med = inventory.get("boot_medium") or {}
@@ -644,6 +670,9 @@ def check_medium(
             temp_path = None
 
         write_start = env.monotonic()
+        write_deadline = write_start + MEDIUM_WRITE_MAX_SECONDS
+        if deadline_m is not None:
+            write_deadline = min(write_deadline, deadline_m)
         worst_chunk_s = 0.0
         bytes_written = 0
         timed_out_write = False
@@ -670,7 +699,7 @@ def check_medium(
             if c_elapsed > worst_chunk_s:
                 worst_chunk_s = c_elapsed
             bytes_written += chunk_bytes
-            if env.monotonic() - write_start > MEDIUM_WRITE_MAX_SECONDS:
+            if env.monotonic() > write_deadline:
                 timed_out_write = True
                 break
 
@@ -707,6 +736,9 @@ def check_medium(
 
         os.lseek(fd, 0, os.SEEK_SET)
         read_start = env.monotonic()
+        read_deadline = read_start + MEDIUM_READ_MAX_SECONDS
+        if deadline_m is not None:
+            read_deadline = min(read_deadline, deadline_m)
         read_mismatch = False
         read_timed_out = False
         for idx in range(chunk_count):
@@ -728,7 +760,7 @@ def check_medium(
             if hashlib.sha256(got).digest() != expected_digests[idx]:
                 read_mismatch = True
                 break
-            if idx + 1 < chunk_count and env.monotonic() - read_start > MEDIUM_READ_MAX_SECONDS:
+            if idx + 1 < chunk_count and env.monotonic() >= read_deadline:
                 read_timed_out = True
                 break
         read_elapsed = max(env.monotonic() - read_start, 1e-6)
@@ -814,8 +846,8 @@ def check_medium(
 
 def _cpu_burn_worker(duration_s: float) -> None:
     """CPU stress worker running at the lowest CPU and I/O priority (D5)."""
-    # Reset SIGTERM/SIGINT to default so forked workers exit promptly on terminate() (L5).
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    # Reset SIGTERM/SIGINT/SIGHUP to default so forked workers exit promptly on terminate() (L5).
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         with contextlib.suppress(OSError, ValueError):
             signal.signal(sig, signal.SIG_DFL)
     set_lowest_cpu_priority()
@@ -831,6 +863,7 @@ def _run_default_cpu_load(
     stop_flag: StopFlag | None,
     on_tick: list[float],
     fan_peaks: list[int],
+    throttled_samples: list[int] | None = None,
 ) -> bool:
     """Spawn one lowest-priority burn worker per CPU core for ``duration_s`` seconds."""
     n_workers = max(1, env.cpu_count())
@@ -853,6 +886,10 @@ def _run_default_cpu_load(
             cur_rpm = read_fan_rpm(env)
             if cur_rpm is not None:
                 fan_peaks.append(cur_rpm)
+            if throttled_samples is not None:
+                cur_thr = read_throttled_raw(env)
+                if cur_thr is not None:
+                    throttled_samples.append(cur_thr)
             remaining = end - env.monotonic()
             if remaining > 0:
                 env.sleep(min(1.0, remaining))
@@ -875,23 +912,46 @@ def check_thermal(
     env: HardwareEnvironment,
     *,
     stop_flag: StopFlag | None = None,
+    deadline_m: float | None = None,
+    observed_throttled_out: list[int] | None = None,
 ) -> dict[str, Any]:
     """Run 30 s full CPU load at lowest weight; fail at >= 80 °C or new throttle/UV flags (R2)."""
     temp_before = read_temperature_c(env)
     throttled_before = read_throttled_raw(env)
     temps: list[float] = [temp_before] if temp_before is not None else []
     fan_peaks: list[int] = []
+    throttled_samples: list[int] = []
     rpm_before = read_fan_rpm(env)
     if rpm_before is not None:
         fan_peaks.append(rpm_before)
 
+    effective_dur = env.load_duration_s
+    if deadline_m is not None:
+        budget_left = deadline_m - env.monotonic()
+        if budget_left <= 0.0:
+            return _make_check(
+                "thermal",
+                "fail",
+                "active bench budget exhausted before thermal load test",
+                remedy="fix the preceding slow check and re-run 'silvasonic-hardware bench'",
+                details={"temp_before_c": temp_before, "peak_temp_c": temp_before},
+            )
+        effective_dur = min(effective_dur, budget_left)
+
     interrupted = False
     if env.load_runner is not None:
-        env.load_runner(env.load_duration_s, stop_flag)
+        env.load_runner(effective_dur, stop_flag)
         if stop_flag is not None and stop_flag.requested:
             interrupted = True
     else:
-        interrupted = _run_default_cpu_load(env, env.load_duration_s, stop_flag, temps, fan_peaks)
+        interrupted = _run_default_cpu_load(
+            env,
+            effective_dur,
+            stop_flag,
+            temps,
+            fan_peaks,
+            throttled_samples,
+        )
 
     temp_after = read_temperature_c(env)
     if temp_after is not None:
@@ -900,6 +960,19 @@ def check_thermal(
     if rpm_after is not None:
         fan_peaks.append(rpm_after)
     throttled_after = read_throttled_raw(env)
+    if throttled_after is not None:
+        throttled_samples.append(throttled_after)
+
+    if observed_throttled_out is not None:
+        if throttled_before is not None:
+            observed_throttled_out.append(throttled_before)
+        observed_throttled_out.extend(throttled_samples)
+
+    throttled_union: int | None = None
+    if throttled_samples:
+        throttled_union = 0
+        for sample in throttled_samples:
+            throttled_union |= sample
 
     peak_temp = max(temps) if temps else None
     peak_rpm = max(fan_peaks) if fan_peaks else None
@@ -913,17 +986,18 @@ def check_thermal(
             details={"temp_before_c": temp_before, "peak_temp_c": peak_temp},
         )
 
-    # Check for any NEW undervoltage/throttling flag or currently active flag during load.
+    # Check for any NEW or active undervoltage/throttling flag seen at any sample during load (M2).
     new_flags = 0
-    if throttled_after is not None:
+    if throttled_union is not None:
         before_val = throttled_before if throttled_before is not None else 0
-        new_flags = (throttled_after & ~before_val) | (throttled_after & 0xF)
+        new_flags = (throttled_union & ~before_val) | (throttled_union & 0xF)
 
     if new_flags != 0:
+        assert throttled_union is not None
         return _make_check(
             "thermal",
             "fail",
-            f"new undervoltage or throttling flags during load (0x{throttled_after:x})",
+            f"new undervoltage or throttling flags during load (0x{throttled_union:x})",
             remedy="check the power supply, heatsink, and fan cooling",
             details={
                 "temp_before_c": temp_before,
@@ -935,6 +1009,7 @@ def check_thermal(
                 "throttled_after": (
                     f"0x{throttled_after:x}" if throttled_after is not None else None
                 ),
+                "throttled_union": f"0x{throttled_union:x}",
                 "new_flags": f"0x{new_flags:x}",
             },
         )
@@ -952,7 +1027,7 @@ def check_thermal(
             "thermal",
             "fail",
             f"peak temperature {peak_temp:.1f} °C reached >= {MAX_THERMAL_TEMP_C:.0f} °C "
-            f"under {env.load_duration_s:.0f} s full load",
+            f"under {effective_dur:.0f} s full load",
             remedy="check the heatsink mounting, thermal pad, and fan airflow",
             details={
                 "temp_before_c": temp_before,
@@ -961,12 +1036,12 @@ def check_thermal(
             },
         )
 
-    if throttled_after is None:
+    if throttled_union is None:
         temp_desc = (
             f"{temp_before:.1f} °C before, {peak_temp:.1f} °C peak under "
-            f"{env.load_duration_s:.0f} s full load"
+            f"{effective_dur:.0f} s full load"
             if temp_before is not None
-            else f"{peak_temp:.1f} °C peak under {env.load_duration_s:.0f} s full load"
+            else f"{peak_temp:.1f} °C peak under {effective_dur:.0f} s full load"
         )
         return _make_check(
             "thermal",
@@ -985,9 +1060,9 @@ def check_thermal(
         "thermal",
         "ok",
         f"{temp_before:.1f} °C before, {peak_temp:.1f} °C peak under "
-        f"{env.load_duration_s:.0f} s full load"
+        f"{effective_dur:.0f} s full load"
         if temp_before is not None
-        else f"{peak_temp:.1f} °C peak under {env.load_duration_s:.0f} s full load",
+        else f"{peak_temp:.1f} °C peak under {effective_dur:.0f} s full load",
         details={
             "temp_before_c": temp_before,
             "peak_temp_c": peak_temp,
@@ -996,12 +1071,24 @@ def check_thermal(
     )
 
 
-def check_power(inventory: dict[str, Any], expected: HardwareExpected) -> dict[str, Any]:
+def check_power(
+    inventory: dict[str, Any],
+    expected: HardwareExpected,
+    *,
+    observed_throttled_raw: int | None = None,
+) -> dict[str, Any]:
     """Fail on undervoltage; warn on < 5 A for ``supply``, ok with value for ``poe`` (R2)."""
     thr = inventory.get("throttling") or {}
     uv_now = thr.get("undervoltage_now")
     uv_occ = thr.get("undervoltage_occurred")
     raw_hex = thr.get("raw_hex")
+    if isinstance(observed_throttled_raw, int):
+        if observed_throttled_raw & 0x1:
+            uv_now = True
+        if observed_throttled_raw & 0x10000:
+            uv_occ = True
+        if (uv_now is True or uv_occ is True) and raw_hex in (None, "0x0"):
+            raw_hex = f"0x{observed_throttled_raw:x}"
     pwr = inventory.get("power") or {}
     max_cur = pwr.get("max_current_ma")
     usb_en = pwr.get("usb_max_current_enable")
@@ -1148,8 +1235,11 @@ def check_network(
                 if has_global_ip_address(env, dev) is True:
                     connected_by_kind.setdefault(kind, dev)
             elif state == "disconnected" and dev not in connect_attempted:
-                connect_attempted.add(dev)
-                env.cmd_runner(["nmcli", "-w", "10", "dev", "connect", dev])
+                rem_connect = deadline - env.monotonic()
+                if rem_connect > 0:
+                    connect_attempted.add(dev)
+                    wait_cap = max(1, min(10, int(rem_connect)))
+                    env.cmd_runner(["nmcli", "-w", str(wait_cap), "dev", "connect", dev])
 
         if all(k in connected_by_kind for k in expected_kinds):
             break
@@ -1283,7 +1373,12 @@ def _find_promoted_segments_since_boot(env: HardwareEnvironment) -> list[Path]:
     return [pair[1] for _ws, pair in sorted(newest_by_ws.items())]
 
 
-def _analyze_segment_subprocess(env: HardwareEnvironment, segment_path: Path) -> dict[str, Any]:
+def _analyze_segment_subprocess(
+    env: HardwareEnvironment,
+    segment_path: Path,
+    *,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
     if env.signal_analyzer is not None:
         return env.signal_analyzer(segment_path)
     cmd = [
@@ -1294,7 +1389,13 @@ def _analyze_segment_subprocess(env: HardwareEnvironment, segment_path: Path) ->
         _SIGNAL_ANALYZE_SCRIPT,
         str(segment_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30.0)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=max(5.0, min(30.0, timeout_s)),
+    )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         raise RuntimeError(f"signal decode failed: {detail}")
@@ -1308,6 +1409,9 @@ def check_microphone(
     env: HardwareEnvironment,
     inventory: dict[str, Any],
     expected: HardwareExpected,
+    *,
+    stop_flag: StopFlag | None = None,
+    deadline_m: float | None = None,
 ) -> dict[str, Any]:
     """Verify capture count, profile USB match, and promoted segment audio signal (R2, D5)."""
     if expected.microphones_expected == 0:
@@ -1358,6 +1462,27 @@ def check_microphone(
             )
 
     segments = _find_promoted_segments_since_boot(env)
+    if len(segments) < expected.microphones_expected:
+        # On stations without an RTC battery, an NTP clock step during network wait moves
+        # /proc/stat btime forward past already-promoted segments' mtime (L3). Wait bounded
+        # for one more segment cycle before failing.
+        rec_snaps = _snapshot_recorders(env)
+        max_seg_s = max(
+            (float(st.get("segment_duration_s") or 10.0) for st in rec_snaps.values()),
+            default=10.0,
+        )
+        wait_deadline = env.monotonic() + min(max_seg_s + 5.0, 20.0)
+        if deadline_m is not None:
+            wait_deadline = min(wait_deadline, deadline_m)
+        while len(segments) < expected.microphones_expected:
+            if stop_flag is not None and stop_flag.requested:
+                break
+            remaining = wait_deadline - env.monotonic()
+            if remaining <= 0:
+                break
+            env.sleep(min(1.0, remaining))
+            segments = _find_promoted_segments_since_boot(env)
+
     if not segments:
         return _make_check(
             "microphone",
@@ -1382,8 +1507,11 @@ def check_microphone(
     clipped_any = False
     analyzed: list[dict[str, Any]] = []
     for seg_path in segments[: expected.microphones_expected]:
+        decode_timeout = (
+            max(5.0, min(30.0, deadline_m - env.monotonic())) if deadline_m is not None else 30.0
+        )
         try:
-            metrics = _analyze_segment_subprocess(env, seg_path)
+            metrics = _analyze_segment_subprocess(env, seg_path, timeout_s=decode_timeout)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             return _make_check(
                 "microphone",
@@ -1403,18 +1531,22 @@ def check_microphone(
                 "clip_ratio": round(float(metrics.get("clip_ratio", 0.0)), 6),
             }
         )
-        if metrics.get("all_identical") is True or int(metrics.get("samples", 0)) == 0:
+        if (
+            metrics.get("all_identical") is True
+            or metrics.get("any_channel_identical") is True
+            or int(metrics.get("samples", 0)) == 0
+        ):
             return _make_check(
                 "microphone",
                 "fail",
                 f"promoted segment {seg_path.name} contains identical samples "
-                "(silent or stuck ADC)",
+                "(silent or stuck ADC channel)",
                 remedy="check the microphone capsule, cable, and mute switch",
                 details={"segments": analyzed},
             )
         peak = float(metrics.get("peak", 0.0))
         clip_ratio = float(metrics.get("clip_ratio", 0.0))
-        if peak >= 0.999 and clip_ratio >= 0.001:
+        if peak >= CLIP_PEAK_THRESHOLD and clip_ratio >= CLIP_RATIO_THRESHOLD:
             clipped_any = True
 
     if clipped_any:
@@ -1539,6 +1671,7 @@ def _wait_for_fresh_recorder_snapshots(
     *,
     active_end_wall_s: float,
     stop_flag: StopFlag | None = None,
+    deadline_m: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Wait bounded for every active Recorder's ``status.json`` to refresh past bench end (M2)."""
     active_before = {inst: st for inst, st in before.items() if st.get("state") == "recording"}
@@ -1547,6 +1680,8 @@ def _wait_for_fresh_recorder_snapshots(
     max_hb = max(float(st.get("heartbeat_interval_s") or 10.0) for st in active_before.values())
     wait_s = min(max_hb + 5.0, 20.0)
     deadline = env.monotonic() + wait_s
+    if deadline_m is not None:
+        deadline = min(deadline, deadline_m)
     while True:
         snap = _snapshot_recorders(env)
         all_fresh = True
@@ -1593,32 +1728,35 @@ def check_recording_continuity(
         )
 
     issues: list[str] = []
-    for inst, b in sorted(active_before.items()):
+    checked_labels: list[str] = []
+    for idx, (inst, b) in enumerate(sorted(active_before.items()), start=1):
+        label = sanitize_recorder_instance_id(inst, index=idx)
+        checked_labels.append(label)
         a = after.get(inst)
         if a is None:
-            issues.append(f"{inst}: status disappeared during bench")
+            issues.append(f"{label}: status disappeared during bench")
             continue
         if a.get("state") != "recording":
-            issues.append(f"{inst}: left recording state ({a.get('state')!r})")
+            issues.append(f"{label}: left recording state ({a.get('state')!r})")
         if active_end_wall_s is not None:
             a_ts = a.get("timestamp")
             if not isinstance(a_ts, (int, float)) or float(a_ts) < active_end_wall_s - 0.5:
-                issues.append(f"{inst}: status stale after bench (no fresh heartbeat)")
+                issues.append(f"{label}: status stale after bench (no fresh heartbeat)")
         if int(a["start_count"]) > int(b["start_count"]):
-            issues.append(f"{inst}: restarted during bench")
+            issues.append(f"{label}: restarted during bench")
         dropped_delta = int(a["frames_dropped"]) - int(b["frames_dropped"])
         if dropped_delta > 0:
-            issues.append(f"{inst}: dropped {dropped_delta} audio frame(s) during bench")
+            issues.append(f"{label}: dropped {dropped_delta} audio frame(s) during bench")
         promoted_delta = int(a["segments_promoted"]) - int(b["segments_promoted"])
         if promoted_delta < 0:
-            issues.append(f"{inst}: segments_promoted decreased during bench")
+            issues.append(f"{label}: segments_promoted decreased during bench")
         else:
             seg_dur = float(b.get("segment_duration_s") or 10.0)
             if seg_dur > 0 and elapsed_s >= 2.0 * seg_dur:
                 min_new = max(1, int(elapsed_s // seg_dur) - 1)
                 if promoted_delta < min_new:
                     issues.append(
-                        f"{inst}: promoted only {promoted_delta} segment(s) during "
+                        f"{label}: promoted only {promoted_delta} segment(s) during "
                         f"{elapsed_s:.0f} s bench (expected >= {min_new})"
                     )
 
@@ -1635,7 +1773,7 @@ def check_recording_continuity(
         "recording",
         "ok",
         f"{len(active_before)} Recorder(s) ran without lost frames or interruption during bench",
-        details={"recorders_checked": sorted(active_before.keys())},
+        details={"recorders_checked": checked_labels},
     )
 
 
@@ -1651,28 +1789,100 @@ def run_bench(
     stop = StopFlag()
     prev_handlers: dict[signal.Signals, Any] = {}
     if install_signal_handlers:
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             with contextlib.suppress(OSError, ValueError):
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, stop.handle_signal)
 
     start_m = env.monotonic()
+    active_used_s = 0.0
+
+    def _active_deadline() -> float:
+        return env.monotonic() + max(0.0, ACTIVE_CHECKS_BUDGET_SECONDS - active_used_s)
+
+    def _sample_throttled(acc: list[int]) -> None:
+        raw = read_throttled_raw(env)
+        if raw is not None:
+            acc.append(raw)
+
     try:
         inventory = collect_inventory(env)
         recorders_before = _snapshot_recorders(env)
+        observed_throttled: list[int] = []
+        _sample_throttled(observed_throttled)
         active_start_m = env.monotonic()
 
         checks: list[dict[str, Any]] = [
             check_bootloader(inventory),
             check_duplicate_medium(env, inventory),
-            check_memory(env, inventory, expected, stop_flag=stop),
-            check_fan(env, expected, stop_flag=stop),
-            check_medium(env, inventory, expected, stop_flag=stop),
-            check_thermal(env, stop_flag=stop),
-            check_power(collect_inventory(env), expected),
-            check_network(env, expected, stop_flag=stop),
-            check_microphone(env, inventory, expected),
         ]
+
+        t0 = env.monotonic()
+        checks.append(check_memory(env, inventory, expected, stop_flag=stop))
+        active_used_s += max(0.0, env.monotonic() - t0)
+
+        t0 = env.monotonic()
+        checks.append(
+            check_fan(
+                env,
+                expected,
+                stop_flag=stop,
+                observed_throttled_out=observed_throttled,
+            )
+        )
+        active_used_s += max(0.0, env.monotonic() - t0)
+
+        t0 = env.monotonic()
+        checks.append(
+            check_medium(
+                env,
+                inventory,
+                expected,
+                stop_flag=stop,
+                deadline_m=_active_deadline(),
+            )
+        )
+        active_used_s += max(0.0, env.monotonic() - t0)
+        _sample_throttled(observed_throttled)
+
+        t0 = env.monotonic()
+        checks.append(
+            check_thermal(
+                env,
+                stop_flag=stop,
+                deadline_m=_active_deadline(),
+                observed_throttled_out=observed_throttled,
+            )
+        )
+        active_used_s += max(0.0, env.monotonic() - t0)
+
+        observed_union: int | None = None
+        if observed_throttled:
+            observed_union = 0
+            for val in observed_throttled:
+                observed_union |= val
+        checks.append(
+            check_power(
+                collect_inventory(env),
+                expected,
+                observed_throttled_raw=observed_union,
+            )
+        )
+
+        # Network wait has its own separate 90 s budget (R2), outside the 150 s active budget.
+        checks.append(check_network(env, expected, stop_flag=stop))
+
+        t0 = env.monotonic()
+        checks.append(
+            check_microphone(
+                env,
+                inventory,
+                expected,
+                stop_flag=stop,
+                deadline_m=_active_deadline(),
+            )
+        )
+        active_used_s += max(0.0, env.monotonic() - t0)
 
         active_elapsed_s = max(0.0, env.monotonic() - active_start_m)
         active_end_wall_s = env.now_utc().timestamp()
@@ -1681,6 +1891,7 @@ def run_bench(
             recorders_before,
             active_end_wall_s=active_end_wall_s,
             stop_flag=stop,
+            deadline_m=_active_deadline(),
         )
         checks.append(
             check_recording_continuity(

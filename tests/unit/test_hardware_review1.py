@@ -118,7 +118,7 @@ class TestM2RecordingContinuityAndFreshHeartbeat:
             fx.clock.sleep(dur)
             # Heartbeat stays fresh, but segments_promoted is frozen at 3 across 30 s!
             fx.now_utc = dt.datetime.fromtimestamp(start_wall + 40.0, tz=dt.UTC)
-            fx.set_recorder_status("mic0", segments_promoted=3, frames_dropped=0)
+            fx.set_recorder_status(segments_promoted=3, frames_dropped=0)
 
         env = fx.build_env(load_runner=_advance_clock_only)
         res = run_bench(
@@ -158,7 +158,7 @@ class TestM2RecordingContinuityAndFreshHeartbeat:
                 orig_on_sleep(secs)
             if load_done_mono and fx.clock.now >= load_done_mono[0] + 3.0:
                 fx.now_utc = dt.datetime.fromtimestamp(base_wall + 39.0, tz=dt.UTC)
-                fx.set_recorder_status("mic0", segments_promoted=6, frames_dropped=64)
+                fx.set_recorder_status(segments_promoted=6, frames_dropped=64)
 
         fx.clock.on_sleep = _sleep_and_flush_heartbeat
         env = fx.build_env(load_runner=_load_without_immediate_flush)
@@ -321,25 +321,38 @@ class TestL1ToL6Findings:
         prev = signal.getsignal(signal.SIGTERM)
         # Install parent's non-raising StopFlag handler (as run_bench does).
         signal.signal(signal.SIGTERM, stop.handle_signal)
+        spawned: list[Any] = []
         try:
             # Force fork context (Debian 13 Python 3.13 default) so workers inherit handlers.
             fork_ctx = multiprocessing.get_context("fork")
+
+            def _tracking_process(*args: Any, **kwargs: Any) -> Any:
+                proc = fork_ctx.Process(*args, **kwargs)
+                spawned.append(proc)
+                return proc
 
             def _trigger_after_short_delay(secs: float) -> None:
                 time.sleep(min(secs, 0.2))
                 stop.requested = True
 
             env.sleep = _trigger_after_short_delay
-            t0 = time.monotonic()
-            with mock.patch("silvasonic_hardware.bench.multiprocessing.Process", fork_ctx.Process):
+            with mock.patch(
+                "silvasonic_hardware.bench.multiprocessing.Process",
+                side_effect=_tracking_process,
+            ):
                 interrupted = _run_default_cpu_load(env, 15.0, stop, [], [])
-            elapsed = time.monotonic() - t0
         finally:
             signal.signal(signal.SIGTERM, prev)
 
         assert interrupted is True
-        # Without SIG_DFL reset, 2 workers x 5 s join = >10 s; with fix, < 2 s.
-        assert elapsed < 3.0, f"workers ignored SIGTERM and took {elapsed:.1f} s to stop"
+        assert len(spawned) == 2
+        # Without SIG_DFL reset, workers ignore SIGTERM and get killed with SIGKILL (-9).
+        # Checking exitcode == -SIGTERM proves clean SIGTERM exit with zero wall-clock checks (L7).
+        for proc in spawned:
+            assert not proc.is_alive()
+            assert proc.exitcode == -int(signal.SIGTERM), (
+                f"worker did not exit on SIGTERM (exitcode={proc.exitcode})"
+            )
 
     def test_l6_medium_sweeps_leftovers_and_unlinks_immediately(self, tmp_path: Path) -> None:
         from silvasonic_hardware.bench import HardwareExpected, check_medium
@@ -578,7 +591,7 @@ class TestM3HardwareMutationKillers:
         for p in fx.recorder_data_dir.rglob("*.flac"):
             p.unlink()
         # Write a segment dated 100 s BEFORE btime -> must be ignored.
-        fx.write_segment("mic0", kind="sine", mtime=float(fx.btime - 100))
+        fx.write_segment(kind="sine", mtime=float(fx.btime - 100))
         env = fx.build_env()
         res = check_microphone(
             env,

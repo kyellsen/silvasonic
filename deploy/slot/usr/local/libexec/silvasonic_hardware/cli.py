@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import secrets
+import shutil
 import stat
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -27,6 +31,87 @@ from .io_utils import (
 
 EXIT_OK = 0
 EXIT_FAIL = 1
+
+#: Cgroup v2 limits matching ``silvasonic-slot-first-boot.service`` for manual runs (D5, L8).
+BENCH_SYSTEMD_PROPERTIES: tuple[str, ...] = (
+    "MemoryHigh=384M",
+    "MemoryMax=512M",
+    "CPUWeight=1",
+    "CPUQuota=400%",
+    "IOWeight=1",
+    "OOMScoreAdjust=500",
+)
+
+
+def build_bench_systemd_run_cmd(
+    *,
+    hardware_bin: Path,
+    data_dir: Path | None = None,
+    run_dir: Path | None = None,
+    output: Path | None = None,
+    expected_from: Path | None = None,
+    as_json: bool = False,
+) -> list[str]:
+    """Build a transient ``systemd-run`` command running ``bench`` at lowest cgroup weights."""
+    unit_name = f"silvasonic-hardware-bench-{os.getpid()}-{secrets.token_hex(3)}.service"
+    cmd: list[str] = [
+        "systemd-run",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--quiet",
+        "--service-type=oneshot",
+        f"--unit={unit_name}",
+        "--description=Silvasonic hardware bench check",
+    ]
+    for prop in BENCH_SYSTEMD_PROPERTIES:
+        cmd.extend(["-p", prop])
+    cmd.extend(["--", str(hardware_bin)])
+    if as_json:
+        cmd.append("--json")
+    if data_dir is not None:
+        cmd.extend(["--data-dir", os.path.abspath(data_dir)])
+    if run_dir is not None:
+        cmd.extend(["--run-dir", os.path.abspath(run_dir)])
+    cmd.extend(["bench", "--no-systemd-run"])
+    if output is not None:
+        cmd.extend(["--output", os.path.abspath(output)])
+    if expected_from is not None:
+        cmd.extend(["--expected-from", os.path.abspath(expected_from)])
+    return cmd
+
+
+def _in_confined_bench_unit() -> bool:
+    """Return True if already running inside first-boot or a transient bench service."""
+    with contextlib.suppress(OSError):
+        cgroup_text = Path("/proc/self/cgroup").read_text(encoding="utf-8", errors="replace")
+        if (
+            "silvasonic-slot-first-boot.service" in cgroup_text
+            or "silvasonic-hardware-bench-" in cgroup_text
+        ):
+            return True
+    return False
+
+
+def _should_wrap_bench_with_systemd_run(no_systemd_run: bool) -> Path | None:
+    """Return executable path to wrap with ``systemd-run`` for manual bench runs, else None."""
+    if no_systemd_run or os.environ.get("SILVASONIC_HARDWARE_NO_SYSTEMD_RUN", "") == "1":
+        return None
+    if os.geteuid() != 0:
+        return None
+    if not Path("/run/systemd/system").is_dir():
+        return None
+    if shutil.which("systemd-run") is None:
+        return None
+    if _in_confined_bench_unit():
+        return None
+    cand = Path(sys.argv[0]) if sys.argv else Path("/usr/local/sbin/silvasonic-hardware")
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return cand.resolve()
+    default_bin = Path("/usr/local/sbin/silvasonic-hardware")
+    if default_bin.is_file() and os.access(default_bin, os.X_OK):
+        return default_bin
+    return None
 
 
 def _read_regular_json_object(path: Path) -> dict[str, Any]:
@@ -117,6 +202,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional provisioned.json path supplying hardware_expected and microphones_expected.",
     )
+    p_bench.add_argument(
+        "--no-systemd-run",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     return parser
 
 
@@ -166,6 +256,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_OK
 
     if args.command == "bench":
+        hw_bin = _should_wrap_bench_with_systemd_run(bool(args.no_systemd_run))
+        if hw_bin is not None:
+            wrapped = build_bench_systemd_run_cmd(
+                hardware_bin=hw_bin,
+                data_dir=args.data_dir,
+                run_dir=args.run_dir,
+                output=args.output,
+                expected_from=args.expected_from,
+                as_json=bool(args.json),
+            )
+            proc = subprocess.run(wrapped, check=False)
+            return int(proc.returncode)
+
         out_path = (
             args.output
             if args.output is not None
