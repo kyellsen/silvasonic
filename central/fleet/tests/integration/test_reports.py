@@ -508,6 +508,46 @@ class TestDailyCounts:
         assert len(items[1]["categories"]) <= 32
         assert len(items[1]["categories"]) > 0
 
+    async def test_known_category_gets_its_own_record_type_not_the_reported_one(
+        self,
+        client: httpx.AsyncClient,
+        clock: FakeClock,
+        secret: str,
+        example: dict[str, Any],
+    ) -> None:
+        """A report cannot file human voices among the animals; an unknown group keeps its type."""
+        report = build_report(example, clock())
+        day = report["detection_timeline"]["items"][0]
+        day["categories"] = [
+            {
+                "category": category,
+                "record_type": record_type,
+                "detection_count": 2,
+                "species_count": 1,
+            }
+            for category, record_type in (
+                ("bird", "sound_class"),
+                ("human", "species"),
+                ("a_later_group", "sound_class"),
+            )
+        ]
+
+        assert (await client.post(REPORTS, json=report, headers=bearer(secret))).status_code == 204
+
+        timeline = await client.get(
+            f"{PREFIX}/stations/{report['station']['id']}/stats/detections/timeline",
+            params={"bucket": "day"},
+        )
+        stored = {
+            entry["category"]: entry["record_type"]
+            for entry in timeline.json()["items"][0]["categories"]
+        }
+        assert stored == {
+            "bird": "species",
+            "human": "sound_class",
+            "a_later_group": "sound_class",
+        }
+
     async def test_dropped_daily_categories_log_at_most_once_per_hour_per_station(
         self,
         app: FastAPI,

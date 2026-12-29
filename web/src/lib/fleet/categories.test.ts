@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { dayGroupsOf, formatClassCount, summarizeTimelineCategories } from "./categories.ts";
+import {
+  dayGroupsOf,
+  formatClassCount,
+  formatDetectionCount,
+  formatSpeciesCount,
+  summarizeTimelineCategories,
+} from "./categories.ts";
 
 type Bucket = FleetSchemas["DetectionTimeline"]["items"][number];
 
@@ -154,6 +160,25 @@ describe("fleet timeline categories (R5, D5, D6)", () => {
       countedDays: 2,
       totalDays: 3,
     });
+  });
+
+  it("formats one detection and one species in the singular", () => {
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(formatDetectionCount(1, "en")).toBe("1 detection");
+      expect(formatDetectionCount(1200, "en")).toBe("1,200 detections");
+      expect(formatSpeciesCount(1, "en")).toBe("1 species");
+      expect(formatSpeciesCount(0, "en")).toBe("0 species");
+
+      i18n.locale = "de";
+      expect(formatDetectionCount(1, "de")).toBe("1 Erkennung");
+      expect(formatDetectionCount(1200, "de")).toBe("1.200 Erkennungen");
+      expect(formatSpeciesCount(1, "de")).toBe("1 Art");
+      expect(formatSpeciesCount(0, "de")).toBe("0 Arten");
+    } finally {
+      i18n.locale = previous;
+    }
   });
 
   it("formats singular and plural sound-class counts in English and German", () => {
