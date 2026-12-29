@@ -226,5 +226,5 @@ GERMAN = {
     "Turdus merula": "Amsel",
     "Erithacus rubecula": "Rotkehlchen",
     "Strix aluco": "Waldkauz",
-    "Corvus monedula": "Dohle",
+    "Coloeus monedula": "Dohle",
 }
