@@ -1564,6 +1564,29 @@ def parse_and_validate_batch(
                     )
                 )
 
+            wifi_present = "wifi" in raw_station or (
+                isinstance(raw_doc.get("defaults"), dict) and "wifi" in raw_doc["defaults"]
+            )
+            explicit_hw_net = merged_hw.get("network")
+            if (
+                isinstance(explicit_hw_net, tuple)
+                and "wifi" in explicit_hw_net
+                and wifi_ref is None
+                and not wifi_present
+            ):
+                net_line = line_map.get(
+                    f"{prefix}.hardware.network",
+                    line_map.get("defaults.hardware.network", st_line),
+                )
+                issues.append(
+                    ValidationIssue(
+                        net_line,
+                        f"{prefix}.hardware.network",
+                        "missing_required",
+                        "hardware.network expects 'wifi' but no wifi profile is configured",
+                    )
+                )
+
             gw_login: str | None = merged.get("gateway_login")
             gw_present = "gateway_login" in raw_station or (
                 isinstance(raw_doc.get("defaults"), dict) and "gateway_login" in raw_doc["defaults"]

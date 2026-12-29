@@ -206,6 +206,8 @@ bundle = "__BUNDLE__"
 
 [defaults]
 gateway_login = "bench-gw"
+wifi = "bench-wifi"
+wifi_country = "DE"
 microphone_profile = "ultramic_384_evo"
 microphones_expected = 2
 
