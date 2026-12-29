@@ -430,3 +430,63 @@ class TestUnitsAndConfirmIsolation:
         assert (
             stat.S_IMODE((_SLOT_ROOT / "usr/local/sbin/silvasonic-hardware").stat().st_mode) & 0o111
         )
+
+    def test_m4_inventory_unit_waits_for_network_and_has_refresh_timer(self) -> None:
+        """M4: inventory orders after NetworkManager/timesyncd and refreshes via a timer."""
+        svc_path = _SLOT_ROOT / "etc/systemd/system/silvasonic-hardware-inventory.service"
+        svc_active = "\n".join(
+            ln
+            for ln in svc_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        )
+        assert "NetworkManager.service" in svc_active
+        assert "RemainAfterExit=yes" not in svc_active
+        assert "silvasonic-recorder@" not in svc_active
+        assert "FailureAction" not in svc_active
+
+        timer_path = _SLOT_ROOT / "etc/systemd/system/silvasonic-hardware-inventory.timer"
+        assert timer_path.is_file(), "missing silvasonic-hardware-inventory.timer"
+        timer_text = timer_path.read_text(encoding="utf-8")
+        assert "OnBootSec=" in timer_text
+        assert "Unit=silvasonic-hardware-inventory.service" in timer_text
+
+        wants_link = (
+            _SLOT_ROOT
+            / "etc/systemd/system/timers.target.wants/silvasonic-hardware-inventory.timer"
+        )
+        assert wants_link.is_symlink()
+
+    def test_l8_confirm_topology_names_both_media_on_duplicate_labels(self) -> None:
+        """L8: _check_topology names both disks when Silvasonic partition labels collide."""
+        from silvasonic_slot.confirm import build_default_confirmation_environment
+
+        blkid_out = (
+            "DEVNAME=/dev/mmcblk0p1\n"
+            "PARTLABEL=bootsel\n\n"
+            "DEVNAME=/dev/mmcblk0p2\n"
+            "PARTLABEL=data\n\n"
+            "DEVNAME=/dev/nvme0n1p1\n"
+            "PARTLABEL=bootsel\n\n"
+            "DEVNAME=/dev/nvme0n1p2\n"
+            "PARTLABEL=data\n\n"
+        )
+
+        def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["blkid", "-o"]:
+                return subprocess.CompletedProcess(cmd, 0, blkid_out, "")
+            if cmd[:3] == ["lsblk", "-no", "PKNAME"]:
+                dev = cmd[3]
+                if "mmcblk0" in dev:
+                    return subprocess.CompletedProcess(cmd, 0, "mmcblk0\n", "")
+                if "nvme0n1" in dev:
+                    return subprocess.CompletedProcess(cmd, 0, "nvme0n1\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        env = build_default_confirmation_environment()
+        with mock.patch("subprocess.run", side_effect=_fake_run):
+            ok, msg = env.check_topology()
+
+        assert ok is False
+        assert "bootsel" in msg
+        assert "mmcblk0" in msg, msg
+        assert "nvme0n1" in msg, msg
