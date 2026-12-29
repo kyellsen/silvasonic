@@ -1381,6 +1381,7 @@ def _analyze_segment_subprocess(
 ) -> dict[str, Any]:
     if env.signal_analyzer is not None:
         return env.signal_analyzer(segment_path)
+    eff_timeout = max(5.0, min(30.0, timeout_s))
     cmd = [
         str(env.release_python),
         "-I",
@@ -1389,17 +1390,26 @@ def _analyze_segment_subprocess(
         _SIGNAL_ANALYZE_SCRIPT,
         str(segment_path),
     ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=max(5.0, min(30.0, timeout_s)),
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=eff_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"signal decode timed out after {eff_timeout:.0f} s") from exc
+    except OSError as exc:
+        raise RuntimeError(f"signal decoder unavailable ({type(exc).__name__})") from exc
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        raise RuntimeError(f"signal decode failed: {detail}")
-    parsed = json.loads(proc.stdout)
+        raise RuntimeError(
+            f"corrupt or unreadable audio segment (decoder exited {proc.returncode})"
+        )
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("signal decoder returned invalid JSON") from exc
     if not isinstance(parsed, dict):
         raise RuntimeError("signal decoder returned non-object JSON")
     return parsed
