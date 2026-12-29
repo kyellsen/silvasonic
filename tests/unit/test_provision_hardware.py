@@ -167,6 +167,31 @@ extra_station_key = "nope"
         assert by_field["stations[0].hardware.extra_station_key"].line == 21
         assert by_field["stations[0].hardware.extra_station_key"].code == "unknown_key"
 
+    def test_l7_wifi_in_hardware_network_without_wifi_profile_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """L7: expecting 'wifi' in hardware.network without configuring wifi is refused."""
+        bp = _write_batch(
+            tmp_path,
+            """[batch]
+id = "hw-wifi-missing"
+bundle = "__BUNDLE__"
+
+[defaults]
+gateway_login = "bench-gw"
+
+[[stations]]
+name = "Wifi Expected No Creds"
+[stations.hardware]
+network = ["wifi"]
+""",
+        )
+        spec, issues = batch.parse_and_validate_batch(bp)
+        assert spec is None
+        assert any(i.field == "stations[0].hardware.network" and i.line == 11 for i in issues), (
+            issues
+        )
+
 
 class TestStagingAndConfirmationSummary:
     """R4 & D4: staged provisioned.json carries hardware_expected; prompt names them."""
@@ -282,3 +307,75 @@ name = "Meadow One"
         assert bench_exp.power == "poe"
         assert bench_exp.microphone_profile == "rode_nt_usb"
         assert bench_exp.microphones_expected == 1
+
+    def test_m3_stage_station_writes_hardware_expected_into_provisioned_mark(
+        self, tmp_path: Path
+    ) -> None:
+        """M3: real stage_station writes hardware_expected into staged provisioned.json."""
+        from _provision import secrets as prov_secrets
+        from _provision import staging
+
+        from tests.unit.test_provision_staging import TEST_BCRYPT_HASH, _build_prepared
+
+        built, prepared = _build_prepared(tmp_path)
+        bp = tmp_path / "batch_stage.toml"
+        bp.write_text(
+            f"""
+[batch]
+id = "hw-stage-real"
+bundle = "{built.bundle_path}"
+bundle_sha256 = "{built.bundle_sha256}"
+
+[defaults]
+gateway_login = "bench-gw"
+wifi = "bench-wifi"
+wifi_country = "DE"
+microphone_profile = "ultramic_384_evo"
+microphones_expected = 2
+
+[defaults.hardware]
+ram_gib_min = 8
+fan = false
+medium = "nvme"
+power = "poe"
+
+[[stations]]
+name = "Stage Real One"
+""",
+            encoding="utf-8",
+        )
+        spec, issues = batch.parse_and_validate_batch(
+            bp, known_profiles={"generic_usb", "ultramic_384_evo"}, max_microphones=5
+        )
+        assert issues == [] and spec is not None
+        gw_secret = prov_secrets.GatewayLoginSecret(
+            user="stationadmin", password_hash=TEST_BCRYPT_HASH
+        )
+        wifi_secret = prov_secrets.WifiSecret(ssid="BenchNet", psk="TestWifiPassphrase123")
+
+        with staging.stage_station(
+            spec,
+            spec.stations[0],
+            prepared=prepared,
+            gateway_login=gw_secret,
+            wifi=wifi_secret,
+        ) as staged:
+            mark_path = staged.data_dir / "update" / "provisioned.json"
+            parsed = read_provisioned_mark(mark_path)
+            assert parsed is not None
+            assert parsed.hardware_expected == {
+                "ram_gib_min": 8,
+                "fan": False,
+                "medium": "nvme",
+                "network": ["ethernet", "wifi"],
+                "power": "poe",
+                "microphone_profile": "ultramic_384_evo",
+            }
+            exp = HardwareExpected.from_provisioned_doc(parsed.to_dict())
+            assert exp.ram_gib_min == 8
+            assert exp.fan is False
+            assert exp.medium == "nvme"
+            assert exp.network == ("ethernet", "wifi")
+            assert exp.power == "poe"
+            assert exp.microphone_profile == "ultramic_384_evo"
+            assert exp.microphones_expected == 2
