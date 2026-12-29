@@ -578,6 +578,22 @@ class TestTheModelsOwnClasses:
         assert gun.record_type == "sound_class"
         assert gun.category == "environment"
 
+    async def test_unknown_label_raises_instead_of_falling_back(
+        self, service: BirdNETService
+    ) -> None:
+        """A label absent from the loaded V3.0 table is a mismatch, not filed as 'other'."""
+        service.label_table = read_label_table(BIRDNET_PLUS_V3_0_12K, LABEL_FIXTURES)
+
+        with pytest.raises(KeyError):
+            service._model_labels(["Unknown species_Unknown"])
+
+    async def test_model_labels_requires_loaded_label_table(self, service: BirdNETService) -> None:
+        """Calling _model_labels before a label table is loaded raises instead of guessing."""
+        service.label_table = None
+
+        with pytest.raises(RuntimeError):
+            service._model_labels(["Turdus merula_Common Blackbird"])
+
     async def test_the_range_model_is_released_once_the_mask_is_built(
         self, service: BirdNETService
     ) -> None:
