@@ -103,6 +103,11 @@ microphones_expected = 1
 gateway_login = "vm-gw"
 ssh_keys = ["{slot_rehearsal.ssh_public_key}"]
 
+[defaults.hardware]
+ram_gib_min = 1
+fan = false
+power = "poe"
+
 [[stations]]
 name = "VM Bench One"
 host = "{slot_rehearsal.hostname}"
