@@ -39,6 +39,9 @@ from typing import Any
 #: Slot-bundle contract major version emitted in ``manifest.json``.
 CONTRACT_VERSION = 1
 
+#: Document type discriminator emitted in ``manifest.json`` (slot-bundle 1.1.0, ADR-0044 §6 D3).
+MANIFEST_KIND = "silvasonic-slot-bundle"
+
 #: Default target platform identifier (ADR-0044 §5.4).
 DEFAULT_PLATFORM = "rpi5-arm64"
 
@@ -309,6 +312,7 @@ def build_slot_bundle(
 
     manifest: dict[str, Any] = {
         "contract_version": CONTRACT_VERSION,
+        "kind": MANIFEST_KIND,
         "release": release,
         "platform": platform,
         "built_at": built_at_iso,
@@ -391,7 +395,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--cert", type=Path, required=True, help="Path to PEM signing X.509 certificate"
     )
     parser.add_argument(
+        "--chain",
         "--certfile",
+        dest="certfile",
         type=Path,
         default=None,
         help="Optional PEM intermediate certificate chain to embed in the CMS signature",

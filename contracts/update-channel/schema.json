@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://silvasonic.de/contracts/update-channel/v1.schema.json",
+  "x-contract-name": "update-channel",
+  "x-contract-version": "1.0.0",
+  "x-source-model": "silvasonic.core.schemas.update_channel.UpdateChannelPayload",
+  "x-spec-doc": "docs/arch/contracts/update_channel.md",
+  "$defs": {
+    "UpdateChannelBundle": {
+      "description": "Reference to the signed slot bundle served relative to ``v1/<platform>/``.",
+      "properties": {
+        "path": {
+          "description": "Relative POSIX path below v1/<platform>/ (no leading slash, no '..' or '.', no URI scheme), e.g. 'bundles/silvasonic-0.14.0-rpi5-arm64-abcdef012345.slot.tar'",
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+)(?:/(?:[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*|\\.\\.[A-Za-z0-9._+@-]+))*$",
+          "title": "Path",
+          "type": "string"
+        },
+        "size_bytes": {
+          "description": "Exact byte size of the referenced slot bundle file",
+          "minimum": 1,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "sha256": {
+          "description": "SHA-256 hex digest of the whole slot bundle file (64 lowercase hex digits)",
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "size_bytes",
+        "sha256"
+      ],
+      "title": "UpdateChannelBundle",
+      "type": "object"
+    },
+    "UpdateChannelRollout": {
+      "description": "Staged rollout wave parameters evaluated locally by each station (D5).",
+      "properties": {
+        "groups": {
+          "description": "Station groups receiving the release immediately (matching STATION_GROUP_PATTERN)",
+          "items": {
+            "pattern": "^[a-z0-9-]{1,40}$",
+            "type": "string"
+          },
+          "title": "Groups",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "percent": {
+          "description": "Percentage (0 to 100) of all other stations admitted into the wave",
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Percent",
+          "type": "integer"
+        },
+        "paused": {
+          "default": false,
+          "description": "When true, stops every station (including listed groups) from taking the wave",
+          "title": "Paused",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "percent"
+      ],
+      "title": "UpdateChannelRollout",
+      "type": "object"
+    }
+  },
+  "description": "Signed payload inside ``v1/<platform>/<channel>.json`` (ADR-0044 §6).",
+  "properties": {
+    "contract_version": {
+      "default": 1,
+      "description": "Major version of the update-channel contract (absent means 1). Readers refuse only a higher major version.",
+      "minimum": 1,
+      "title": "Contract Version",
+      "type": "integer"
+    },
+    "kind": {
+      "const": "silvasonic-update-channel",
+      "description": "Document type discriminator ('silvasonic-update-channel')",
+      "title": "Kind",
+      "type": "string"
+    },
+    "platform": {
+      "description": "Target hardware platform identifier (e.g. 'rpi5-arm64')",
+      "maxLength": 64,
+      "minLength": 3,
+      "pattern": "^[a-z0-9]+(?:[-_][a-z0-9]+)+$",
+      "title": "Platform",
+      "type": "string"
+    },
+    "channel": {
+      "description": "Channel name matching ^[a-z0-9-]{1,40}$ (e.g. 'beta', 'stable')",
+      "pattern": "^[a-z0-9-]{1,40}$",
+      "title": "Channel",
+      "type": "string"
+    },
+    "sequence": {
+      "description": "Strictly rising publication counter per channel (anti-replay, D4)",
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Sequence",
+      "type": "integer"
+    },
+    "published_at": {
+      "description": "UTC RFC 3339 publication timestamp of this channel revision",
+      "format": "date-time",
+      "title": "Published At",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "UTC RFC 3339 expiry timestamp strictly after published_at (D4)",
+      "format": "date-time",
+      "title": "Expires At",
+      "type": "string"
+    },
+    "release": {
+      "description": "Semantic version of the release offered by this channel",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+      "title": "Release",
+      "type": "string"
+    },
+    "schema_head": {
+      "description": "SQLite PRAGMA user_version schema head of the offered release",
+      "minimum": 1,
+      "title": "Schema Head",
+      "type": "integer"
+    },
+    "bundle": {
+      "$ref": "#/$defs/UpdateChannelBundle",
+      "description": "Relative path, size, and SHA-256 of the signed slot bundle file"
+    },
+    "rollout": {
+      "$ref": "#/$defs/UpdateChannelRollout",
+      "description": "Wave parameters (groups, percent, paused) evaluated locally by stations"
+    },
+    "notes": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "propertyNames": {
+            "pattern": "^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$",
+            "type": "string"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional short release notes keyed by language code (e.g. {'en': '...'})",
+      "title": "Notes"
+    }
+  },
+  "required": [
+    "kind",
+    "platform",
+    "channel",
+    "sequence",
+    "published_at",
+    "expires_at",
+    "release",
+    "schema_head",
+    "bundle",
+    "rollout"
+  ],
+  "title": "UpdateChannelPayload",
+  "type": "object"
+}

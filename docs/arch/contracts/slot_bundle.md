@@ -1,6 +1,6 @@
 # Contract: `slot-bundle`
 
-> **Status:** Normative (**AS-IS**) · **Version:** `1.0.0`
+> **Status:** Normative (**AS-IS**) · **Version:** `1.1.0`
 > **Source Model:** `silvasonic.core.schemas.slot_bundle.SlotBundleManifest`
 > **JSON Schema:** [`contracts/slot-bundle/schema.json`](https://github.com/kyellsen/silvasonic/blob/main/contracts/slot-bundle/schema.json)
 > **Authority:** [ADR-0044](../../adr/0044-rollout-and-updates.md) (§5.4), [ADR-0042](../../adr/0042-native-units-rust-first.md) (B-2)
@@ -23,6 +23,7 @@ Putting `manifest.json` and `manifest.json.cms` uncompressed at the start of the
 Top-level object (`SlotBundleManifest`):
 
 *   **`contract_version`** (optional integer `>= 1`, default `1`): Major version of the contract. Readers refuse only `contract_version > 1`.
+*   **`kind`** (optional string, const `"silvasonic-slot-bundle"`, added in `1.1.0`, ADR-0044 §6 D3): Document type discriminator emitted by `scripts/build_slot_bundle.py` so bundles and `update-channel` payloads verified against the same CA cannot be substituted for one another. Existing stations ignore unknown fields, and bundles built before `1.1.0` without `kind` stay valid.
 *   **`release`** (SemVer 2.0.0 string, required): Release identifier of the Silvasonic stack in the slot image (e.g. `"0.14.0+a1b2c3d4"`).
 *   **`platform`** (string matching `^[a-z0-9]+(?:[-_][a-z0-9]+)+$`, required): Hardware platform identifier (default `"rpi5-arm64"`).
 *   **`built_at`** (UTC RFC 3339 timestamp, required): Build timestamp of the slot bundle.

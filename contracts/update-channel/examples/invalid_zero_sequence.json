@@ -1,0 +1,21 @@
+{
+  "contract_version": 1,
+  "kind": "silvasonic-update-channel",
+  "platform": "rpi5-arm64",
+  "channel": "stable",
+  "sequence": 0,
+  "published_at": "2026-12-29T12:00:00Z",
+  "expires_at": "2027-06-27T12:00:00Z",
+  "release": "0.14.0+a1b2c3d4",
+  "schema_head": 9,
+  "bundle": {
+    "path": "bundles/silvasonic-0.14.0+a1b2c3d4-rpi5-arm64-abcdef012345.slot.tar",
+    "size_bytes": 1610612736,
+    "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+  },
+  "rollout": {
+    "groups": [],
+    "percent": 10,
+    "paused": false
+  }
+}

@@ -1,0 +1,146 @@
+{
+  "description": "Fixed cross-language test vectors for ADR-0044 §6 D5 rollout bucket and wave rules.",
+  "formula": "uint64_be(SHA-256(UTF-8(station_id + '\\n' + release))[0:8]) % 100",
+  "bucket_vectors": [
+    {
+      "name": "bucket_zero_plain_release",
+      "station_id": "01960000-0000-7000-8000-000000000001",
+      "release": "0.14.0",
+      "expected_bucket": 0
+    },
+    {
+      "name": "high_bucket_plain_release",
+      "station_id": "01960000-0000-7000-8000-000000000002",
+      "release": "0.14.0",
+      "expected_bucket": 84
+    },
+    {
+      "name": "release_with_plus_build_suffix",
+      "station_id": "01960000-0000-7000-8000-000000000003",
+      "release": "0.14.0+a1b2c3d4",
+      "expected_bucket": 9
+    },
+    {
+      "name": "bucket_99_with_build_suffix",
+      "station_id": "01960000-0000-7000-8000-000000000044",
+      "release": "0.14.0+a1b2c3d4",
+      "expected_bucket": 99
+    },
+    {
+      "name": "same_station_without_build_suffix",
+      "station_id": "550e8400-e29b-41d4-a716-446655440000",
+      "release": "1.0.0",
+      "expected_bucket": 0
+    },
+    {
+      "name": "same_station_with_build_suffix_changes_bucket",
+      "station_id": "550e8400-e29b-41d4-a716-446655440000",
+      "release": "1.0.0+20261229",
+      "expected_bucket": 17
+    },
+    {
+      "name": "prerelease_and_build_suffix",
+      "station_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "release": "0.15.0-rc.1+deadbeef",
+      "expected_bucket": 13
+    },
+    {
+      "name": "nil_uuid",
+      "station_id": "00000000-0000-0000-0000-000000000000",
+      "release": "0.0.1",
+      "expected_bucket": 54
+    },
+    {
+      "name": "max_uuid_with_dotted_build_suffix",
+      "station_id": "ffffffff-ffff-ffff-ffff-ffffffffffff",
+      "release": "2.3.4+build.99",
+      "expected_bucket": 12
+    }
+  ],
+  "wave_vectors": [
+    {
+      "name": "percent_zero_excludes_bucket_zero",
+      "station_id": "01960000-0000-7000-8000-000000000001",
+      "release": "0.14.0",
+      "station_group": "default",
+      "groups": [],
+      "percent": 0,
+      "paused": false,
+      "expected_in_wave": false
+    },
+    {
+      "name": "percent_one_includes_bucket_zero",
+      "station_id": "01960000-0000-7000-8000-000000000001",
+      "release": "0.14.0",
+      "station_group": "default",
+      "groups": [],
+      "percent": 1,
+      "paused": false,
+      "expected_in_wave": true
+    },
+    {
+      "name": "strict_less_than_at_bucket_boundary_excluded",
+      "station_id": "01960000-0000-7000-8000-000000000003",
+      "release": "0.14.0+a1b2c3d4",
+      "station_group": "default",
+      "groups": [],
+      "percent": 9,
+      "paused": false,
+      "expected_in_wave": false
+    },
+    {
+      "name": "strict_less_than_above_bucket_boundary_included",
+      "station_id": "01960000-0000-7000-8000-000000000003",
+      "release": "0.14.0+a1b2c3d4",
+      "station_group": "default",
+      "groups": [],
+      "percent": 10,
+      "paused": false,
+      "expected_in_wave": true
+    },
+    {
+      "name": "percent_99_excludes_bucket_99",
+      "station_id": "01960000-0000-7000-8000-000000000044",
+      "release": "0.14.0+a1b2c3d4",
+      "station_group": "default",
+      "groups": [],
+      "percent": 99,
+      "paused": false,
+      "expected_in_wave": false
+    },
+    {
+      "name": "percent_100_includes_bucket_99",
+      "station_id": "01960000-0000-7000-8000-000000000044",
+      "release": "0.14.0+a1b2c3d4",
+      "station_group": "default",
+      "groups": [],
+      "percent": 100,
+      "paused": false,
+      "expected_in_wave": true
+    },
+    {
+      "name": "group_membership_overrides_zero_percent",
+      "station_id": "01960000-0000-7000-8000-000000000044",
+      "release": "0.14.0+a1b2c3d4",
+      "station_group": "canary",
+      "groups": [
+        "canary"
+      ],
+      "percent": 0,
+      "paused": false,
+      "expected_in_wave": true
+    },
+    {
+      "name": "paused_blocks_listed_group_and_100_percent",
+      "station_id": "01960000-0000-7000-8000-000000000001",
+      "release": "0.14.0",
+      "station_group": "canary",
+      "groups": [
+        "canary"
+      ],
+      "percent": 100,
+      "paused": true,
+      "expected_in_wave": false
+    }
+  ]
+}
