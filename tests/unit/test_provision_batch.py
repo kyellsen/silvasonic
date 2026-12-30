@@ -1118,3 +1118,36 @@ timezone = "No/SuchZone"
         assert any(i.field == "stations[0].update_window" and i.line == 10 for i in issues_bad), (
             issues_bad
         )
+
+        # 6. L5: a 20-minute window leaves zero entry margin (20 min remaining rule) -> refused;
+        #    [defaults] and [[stations]] overrides of update_mode and update_window work.
+        f_narrow = _write_batch(
+            tmp_path / "narrow.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle_file}"\n'
+            'update_window = "11:00-11:20"\n\n'
+            '[[stations]]\nname = "Alpha"\ngateway_login = "gw"\n',
+        )
+        spec_narrow, issues_narrow = batch.parse_and_validate_batch(f_narrow)
+        assert spec_narrow is None
+        assert any(i.field == "batch.update_window" and i.line == 4 for i in issues_narrow), (
+            issues_narrow
+        )
+
+        f_override = _write_batch(
+            tmp_path / "override.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle_file}"\n'
+            'fleet_url = "https://fleet.example.invalid"\n\n'
+            "[defaults]\n"
+            'update_mode = "notify"\n'
+            'update_window = "10:00-12:00"\n\n'
+            '[[stations]]\nname = "Alpha"\ngateway_login = "gw"\n\n'
+            '[[stations]]\nname = "Beta"\ngateway_login = "gw"\n'
+            'update_mode = "manual"\n'
+            'update_window = "23:00-01:00"\n',
+        )
+        spec_ov, issues_ov = batch.parse_and_validate_batch(f_override)
+        assert issues_ov == [] and spec_ov is not None
+        assert spec_ov.stations[0].update_mode == "notify"
+        assert spec_ov.stations[0].update_window == "10:00-12:00"
+        assert spec_ov.stations[1].update_mode == "manual"
+        assert spec_ov.stations[1].update_window == "23:00-01:00"

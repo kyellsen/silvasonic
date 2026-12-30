@@ -2390,3 +2390,181 @@ class TestEndToEndPullUpdateAndControls:
             encoding="utf-8",
         )
         _both_catch(r8, "Requires")
+
+    def test_l1_l6_l7_l8_l9_apply_staging_gap_log_cursor_backoff_and_fetch_diag_safety(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """L1/L6/L7/L8/L9: staging cleanup, >8h gap, >500 log cursor, non-loop, fetch-state."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        t0 = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=t0,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path, pki=pki, base_url=srv.base_url, window="11:00-14:00", timezone="UTC"
+            )
+            h = st["harness"]
+            sw = h.make_switcher()
+            clock: dict[str, Any] = {"now": t0}
+
+            # L1: seed a leftover stale staged bundle + temp file in /data/update/staging.
+            staging_dir = h.data_dir / "update" / "staging"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            stale_tar = staging_dir / ("a" * 64 + ".slot.tar")
+            stale_tmp = staging_dir / ".partial.tmp.999"
+            stale_tar.write_bytes(b"LEFTOVER-STAGED")
+            stale_tmp.write_bytes(b"LEFTOVER-TMP")
+
+            # L9: symlinked fetch-state.json and bogus non-RFC3339 timestamps MUST be ignored!
+            secret_target = tmp_path / "secret.json"
+            secret_target.write_text(
+                json.dumps({"last_check": "NOT-A-DATE", "last_success": "BOGUS"}),
+                encoding="utf-8",
+            )
+            (st["spool_dir"] / "fetch-state.json").symlink_to(secret_target)
+
+            a_env = upd_apply.ApplyEnvironment(
+                switcher=sw,
+                data_dir=h.data_dir,
+                spool_dir=st["spool_dir"],
+                run_dir=st["upd_run_dir"],
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                keyring_path=h.keyring_path,
+                now_utc=lambda: clock["now"],
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+            doc_l1_l9 = upd_apply.run_apply(a_env)
+            assert not stale_tar.exists(), "stale staged bundle not cleaned (L1)"
+            assert not stale_tmp.exists(), "stale staging temp file not cleaned (L1)"
+            assert doc_l1_l9["last_check"] != "NOT-A-DATE"
+            assert doc_l1_l9["last_success"] is None
+            (st["spool_dir"] / "fetch-state.json").unlink()
+
+            # L9: regular fetch-state.json with bogus timestamp also rejected.
+            (st["spool_dir"] / "fetch-state.json").write_text(
+                json.dumps({"last_check": "not-rfc3339", "last_success": "2027-99-99"}),
+                encoding="utf-8",
+            )
+            doc_bad_ts = upd_apply.run_apply(a_env)
+            assert doc_bad_ts["last_check"] != "not-rfc3339"
+            assert doc_bad_ts["last_success"] is None
+            (st["spool_dir"] / "fetch-state.json").unlink()
+
+            # L6: two non-recording samples 24 h apart with >8 h gap in between MUST NOT
+            #     count as "24 h without interruption"!
+            h.set_recorder("mic0", release="0.13.0+11111111", state="error", active=True)
+            cs_gap = upd_state.ClientState()
+            rec1, _, elig1 = upd_apply.update_recording_timers(
+                cs_gap, sw, now_utc=t0, clock_synced=True
+            )
+            assert rec1 is False and elig1 is False
+            rec2, _, elig2 = upd_apply.update_recording_timers(
+                cs_gap, sw, now_utc=t0 + dt.timedelta(hours=24), clock_synced=True
+            )
+            assert rec2 is False and elig2 is False, (
+                "24h jump with no intermediate ticks should NOT satisfy uninterrupted 24h (L6)"
+            )
+            # With regular 6 h ticks across 24 h, repair IS eligible!
+            for hrs in (30, 36, 42, 48):
+                _r, _, elig_step = upd_apply.update_recording_timers(
+                    cs_gap, sw, now_utc=t0 + dt.timedelta(hours=hrs), clock_synced=True
+                )
+            assert elig_step is True
+            h.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=True)
+
+            # L7: >550 log entries must NEVER re-ingest old cleared failures or reset timers.
+            log_path = h.data_dir / "update" / "update-log.jsonl"
+            log_lines = [
+                json.dumps(
+                    {
+                        "timestamp": "2027-01-01T00:00:00Z",
+                        "result": "trial_fallback",
+                        "to_slot": "b",
+                        "to_release": "0.13.5+old00001",
+                        "trial_id": "t-old-1",
+                        "reason": "old_fail",
+                    }
+                )
+            ]
+            for idx in range(550):
+                log_lines.append(
+                    json.dumps(
+                        {
+                            "timestamp": f"2027-01-02T{idx // 60:02d}:{idx % 60:02d}:00Z",
+                            "result": "install_only",
+                            "to_slot": "b",
+                            "to_release": "0.13.5+noop",
+                            "trial_id": f"noop-{idx}",
+                        }
+                    )
+                )
+            log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            cs_l7 = upd_state.ClientState()
+            upd_apply.sync_audit_log_failures(cs_l7, sw)
+            assert "0.13.5+old00001" in cs_l7.failed_releases
+            # Simulate operator `retry` clearing the old failure; next sync MUST NOT re-add it!
+            cs_l7.failed_releases.clear()
+            upd_apply.sync_audit_log_failures(cs_l7, sw)
+            assert "0.13.5+old00001" not in cs_l7.failed_releases, (
+                "old failure >500 lines back was re-ingested (L7)"
+            )
+
+            # L8: deterministic install failure for (release, sha256) does NOT re-stage every tick.
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            assert upd_fetch.run_fetch(f_env).bundle_ready is True
+
+            # Force a deterministic install_failed via a tiny root-b partition.
+            orig_root_b = h.partitions["root-b"].read_bytes()
+            h.partitions["root-b"].write_bytes(b"\x00" * 1024)
+            stage_calls = 0
+            orig_stage = upd_apply.stage_verified_file_from_spool
+
+            def _count_stage(*a: Any, **kw: Any) -> None:
+                nonlocal stage_calls
+                stage_calls += 1
+                orig_stage(*a, **kw)
+
+            monkeypatch.setattr(upd_apply, "stage_verified_file_from_spool", _count_stage)
+            try:
+                d_fail1 = upd_apply.run_apply(a_env)
+                assert d_fail1["reason"] == "install_failed"
+                assert stage_calls == 1
+                # Second tick with identical bundle MUST NOT re-stage it!
+                d_fail2 = upd_apply.run_apply(a_env)
+                assert d_fail2["phase"] == "failed" and d_fail2["reason"] == "install_failed"
+                assert stage_calls == 1, "Apply re-staged the same failing bundle on next tick (L8)"
+            finally:
+                h.partitions["root-b"].write_bytes(orig_root_b)
