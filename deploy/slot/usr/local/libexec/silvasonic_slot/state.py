@@ -234,7 +234,6 @@ class PendingFinalize:
     bundle_name: str | None
     bundle_sha256: str | None
     timestamp: str
-    repair: bool = False
     log_written: bool = False
     pruned: bool = False
     reason_note: str | None = None
