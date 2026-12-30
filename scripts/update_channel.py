@@ -1264,8 +1264,9 @@ def _resolve_publish_rollout(
     percent: int | None,
     paused: bool | None,
     force: bool,
-) -> ChannelRollout:
-    """Compute rollout for ``publish``/``promote`` without silently dropping an active wave."""
+) -> tuple[ChannelRollout, list[str]]:
+    """Compute rollout for ``publish``/``promote`` without silently dropping wave or pause."""
+    warnings: list[str] = []
     same_release = existing is not None and existing.release == new_release
     if same_release:
         assert existing is not None
@@ -1273,10 +1274,17 @@ def _resolve_publish_rollout(
             tuple(_normalize_groups(groups)) if groups is not None else existing.rollout.groups
         )
         eff_percent = existing.rollout.percent if percent is None else percent
-        eff_paused = existing.rollout.paused if paused is None else paused
     else:
         eff_groups = tuple(_normalize_groups(groups))
         eff_percent = 0 if percent is None else percent
+
+    if existing is not None and existing.rollout.paused:
+        eff_paused = True
+        warnings.append(
+            f"note: channel {existing.platform}/{existing.channel} is paused and remains paused "
+            f"(only 'resume' lifts a pause)"
+        )
+    else:
         eff_paused = False if paused is None else paused
 
     if isinstance(eff_percent, bool) or not (0 <= eff_percent <= 100):
@@ -1289,7 +1297,7 @@ def _resolve_publish_rollout(
                 f"to {eff_percent} for release {new_release} without --force "
                 "(stations that already installed keep it)"
             )
-    return ChannelRollout(groups=eff_groups, percent=eff_percent, paused=eff_paused)
+    return ChannelRollout(groups=eff_groups, percent=eff_percent, paused=eff_paused), warnings
 
 
 def publish_bundle(
@@ -1369,7 +1377,7 @@ def publish_bundle(
                     "first or pass --min-sequence)"
                 )
 
-        rollout = _resolve_publish_rollout(
+        rollout, rollout_warnings = _resolve_publish_rollout(
             existing=existing,
             new_release=verified_bundle.release,
             groups=groups,
@@ -1377,6 +1385,7 @@ def publish_bundle(
             paused=paused,
             force=force,
         )
+        warnings.extend(rollout_warnings)
 
         bundle_name = _bundle_filename(
             verified_bundle.release,
@@ -1680,7 +1689,7 @@ def promote_channel(
                     "pass --min-sequence)"
                 )
 
-        rollout = _resolve_publish_rollout(
+        rollout, rollout_warnings = _resolve_publish_rollout(
             existing=dst_existing,
             new_release=src.release,
             groups=groups,
@@ -1688,6 +1697,7 @@ def promote_channel(
             paused=paused,
             force=force,
         )
+        warnings.extend(rollout_warnings)
         expires_at = now + dt.timedelta(days=days)
         envelope_bytes = _build_signed_envelope(
             platform=platform,

@@ -1460,7 +1460,8 @@ class TestUpdateChannelPublisher:
         )
         assert _read_rollout("stable") == {"groups": [], "percent": 50, "paused": True}
 
-        # Publishing a brand-new release b2 starts fresh (percent=0, paused=False).
+        # Publishing a brand-new release b2 onto a paused channel starts with fresh
+        # groups/percent (0) but keeps the emergency-brake pause until `resume` (up2 R15a).
         assert (
             update_channel.main(
                 [
@@ -1481,7 +1482,7 @@ class TestUpdateChannelPublisher:
             )
             == 0
         )
-        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": False}
+        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": True}
 
     def test_expired_key_cannot_forge_previous_state_without_explicit_flag(
         self, tmp_path: Path
@@ -2702,3 +2703,174 @@ class TestUpdateTrustAndEndToEnd:
         v2["contract_version"] = 2
         with pytest.raises(update_channel.UpdateChannelError, match="unsupported"):
             update_channel._validate_channel_payload(v2, now_utc=now)
+
+    def test_publish_and_promote_new_release_onto_paused_channel_keeps_pause(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R15(a): publishing or promoting another release onto a paused channel keeps pause."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        b2 = _build_small_bundle(
+            tmp_path / "b2",
+            release="0.14.1+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            boot_tag=b"BOOT2",
+        )
+        b3 = _build_small_bundle(
+            tmp_path / "b3",
+            release="0.14.2+33333333",
+            key=pki["key"],
+            cert=pki["cert"],
+            boot_tag=b"BOOT3",
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        def _read_rollout(channel: str) -> dict[str, object]:
+            env = json.loads((tree / "v1" / "rpi5-arm64" / f"{channel}.json").read_text("utf-8"))
+            doc = json.loads(base64.b64decode(env["payload"]).decode("utf-8"))
+            rollout: dict[str, object] = doc["rollout"]
+            return rollout
+
+        # Publish b1 to stable, pause stable.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--percent",
+                    "50",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "pause",
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable")["paused"] is True
+
+        # Publishing another release b2 onto paused stable keeps pause and says so on stderr.
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b2),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        err_pub = capsys.readouterr().err.lower()
+        assert "paused" in err_pub and "resume" in err_pub
+        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": True}
+
+        # Publish b3 onto unpaused beta, then promote b3 onto paused stable: keeps pause + stderr.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b3),
+                    "--channel",
+                    "beta",
+                    "--percent",
+                    "100",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "promote",
+                    "--from",
+                    "beta",
+                    "--to",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        err_prom = capsys.readouterr().err.lower()
+        assert "paused" in err_prom and "resume" in err_prom
+        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": True}
+
+        # Only `resume` lifts the pause.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "resume",
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable")["paused"] is False
