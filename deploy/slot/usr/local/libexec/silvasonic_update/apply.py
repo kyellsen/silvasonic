@@ -1,0 +1,1081 @@
+"""Privileged no-network Apply half of ``silvasonic-update`` (D1, D3, R2, R5, R6, R6a, R6b, R7, R9).
+
+Runs as ``root`` with ``PrivateNetwork=yes``. Trusts nothing Fetch wrote:
+re-verifies the raw signed channel envelope, bundle, and models from the spool
+(rejecting symlinks, hard links, and tampered files via ``O_NOFOLLOW`` and
+``st_nlink == 1`` into a root-owned ``0700`` staging area), maintains
+``/data/update/client-state.json`` durably, writes
+``/run/silvasonic-update/status.json`` (``0644``, atomic), and calls
+``silvasonic-slot install`` / ``activate`` exclusively (D3).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import errno
+import hashlib
+import json
+import os
+import secrets
+import stat
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from silvasonic_slot.autoboot import other_slot
+from silvasonic_slot.bundle import (
+    BundleVerificationError,
+    ModelSpec,
+    hash_file_sha256,
+    parse_rfc3339_utc,
+    verify_and_read_bundle,
+)
+from silvasonic_slot.provisioned import provisioned_mark_exists
+from silvasonic_slot.state import read_state, utc_now_iso
+from silvasonic_slot.switcher import SlotRefusalError, SlotSwitcher, _default_is_clock_synced
+
+from .config import (
+    DEFAULT_STATION_ID_PATH,
+    DEFAULT_UPDATE_ENV_PATH,
+    MIN_WINDOW_REMAINING_MINUTES,
+    UpdateConfig,
+    evaluate_window,
+    load_update_config,
+)
+from .judge import (
+    MAX_CHANNEL_ENVELOPE_BYTES,
+    StatusPhase,
+    judge_channel,
+)
+from .state import (
+    ClientState,
+    FailedReleaseRecord,
+    build_status_document,
+    format_utc,
+    read_client_state,
+    sequence_key,
+    write_client_state_durable,
+    write_fetch_hint,
+    write_status_file,
+)
+
+#: Uninterrupted non-recording duration required before ``--repair`` (24 h, R6a).
+REPAIR_UNMET_DURATION = dt.timedelta(hours=24)
+
+#: Uninterrupted healthy recording duration on old release to clear R6b failure (24 h, R6b).
+REPAIR_CLEAR_HEALTHY_DURATION = dt.timedelta(hours=24)
+
+#: Fixed numeric UID/GID of ``silvasonic`` owning ``/data/silvasonic/models`` (ADR-0044 §5.3).
+SILVASONIC_MODEL_UID = 450
+SILVASONIC_MODEL_GID = 450
+
+_COPY_CHUNK_BYTES = 256 * 1024
+
+
+class ApplySpoolError(RuntimeError):
+    """Structured refusal raised when a spooled file fails security or integrity checks."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        """Store machine-readable refusal reason and diagnostic message."""
+        super().__init__(message)
+        self.reason = reason
+
+
+@dataclass
+class ApplyEnvironment:
+    """Injectable environment for :func:`run_apply` and :func:`run_retry`."""
+
+    switcher: SlotSwitcher
+    data_dir: Path = Path("/data")
+    spool_dir: Path = Path("/data/update-spool")
+    run_dir: Path = Path("/run/silvasonic-update")
+    update_env_path: Path = DEFAULT_UPDATE_ENV_PATH
+    station_id_path: Path = DEFAULT_STATION_ID_PATH
+    keyring_path: Path = Path("/usr/share/silvasonic/slot-keyring.pem")
+    platform: str = "rpi5-arm64"
+    now_utc: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC)
+    is_clock_synced: Callable[[], bool] = _default_is_clock_synced
+    model_owner_uid: int | None = SILVASONIC_MODEL_UID
+    model_owner_gid: int | None = SILVASONIC_MODEL_GID
+
+    @property
+    def client_state_path(self) -> Path:
+        """Authoritative persistent update-client state under root-owned ``/data/update/``."""
+        return self.data_dir / "update" / "client-state.json"
+
+    @property
+    def staging_dir(self) -> Path:
+        """Root-owned ``0700`` staging area where Apply copies and verifies spooled bundles."""
+        return self.data_dir / "update" / "staging"
+
+    @property
+    def models_dir(self) -> Path:
+        """Station models directory read by the switcher and analysis workers."""
+        return self.data_dir / "silvasonic" / "models"
+
+    @property
+    def status_path(self) -> Path:
+        """Runtime status file ``/run/silvasonic-update/status.json`` (R9)."""
+        return self.run_dir / "status.json"
+
+
+def _log_entry_key(entry: dict[str, Any]) -> str:
+    return "|".join(
+        str(entry.get(k) or "")
+        for k in ("timestamp", "result", "to_slot", "to_release", "trial_id")
+    )
+
+
+def sync_audit_log_failures(state: ClientState, switcher: SlotSwitcher) -> bool:
+    """Ingest new trial failures/confirmations from ``update-log.jsonl`` into ``state`` (R7, R6b).
+
+    Returns True if ``state`` was modified.
+    """
+    entries = switcher.log()
+    seen = set(state.processed_log_keys)
+    changed = False
+
+    # Pre-index confirm_failed entries by trial_id (and by release) so trial_fallback knows
+    # whether a --repair trial failed ONLY because no Recorder recorded (R6b).
+    no_rec_confirm_by_trial: dict[str, bool] = {}
+    other_confirm_by_trial: dict[str, bool] = {}
+    for entry in entries:
+        if entry.get("result") != "confirm_failed":
+            continue
+        tid = entry.get("trial_id")
+        if not isinstance(tid, str) or not tid:
+            continue
+        if (
+            entry.get("repair") is True
+            and entry.get("failed_check") == "check1_no_recorder_recording"
+        ):
+            no_rec_confirm_by_trial[tid] = True
+        else:
+            other_confirm_by_trial[tid] = True
+
+    for entry in entries:
+        key = _log_entry_key(entry)
+        if key in seen:
+            continue
+        seen.add(key)
+        state.processed_log_keys.append(key)
+        changed = True
+
+        result = entry.get("result")
+        to_release = entry.get("to_release")
+        if not isinstance(to_release, str) or not to_release:
+            continue
+        trial_id = entry.get("trial_id") if isinstance(entry.get("trial_id"), str) else None
+        is_repair = bool(entry.get("repair", False))
+        reason = str(entry.get("reason") or result or "trial_failed")
+        ts = str(entry.get("timestamp") or "")
+
+        if result == "confirmed":
+            if to_release in state.failed_releases:
+                del state.failed_releases[to_release]
+            state.recording_unmet_since = None
+            continue
+
+        if result in (
+            "confirm_failed",
+            "trial_fallback",
+            "trial_never_started",
+            "deadline_timeout",
+        ):
+            is_repair_no_rec_only = False
+            if result == "confirm_failed":
+                is_repair_no_rec_only = (
+                    is_repair and entry.get("failed_check") == "check1_no_recorder_recording"
+                )
+            elif result == "trial_fallback" and is_repair and trial_id is not None:
+                is_repair_no_rec_only = no_rec_confirm_by_trial.get(
+                    trial_id, False
+                ) and not other_confirm_by_trial.get(trial_id, False)
+            existing = state.failed_releases.get(to_release)
+            # If we already saw confirm_failed for this exact trial_id, preserve its specific
+            # repair_no_recorder_only verdict and reason when trial_fallback arrives next.
+            if (
+                existing is not None
+                and trial_id is not None
+                and existing.trial_id == trial_id
+                and result == "trial_fallback"
+            ):
+                if existing.repair_no_recorder_only and not is_repair_no_rec_only:
+                    existing.repair_no_recorder_only = False
+                continue
+
+            state.failed_releases[to_release] = FailedReleaseRecord(
+                release=to_release,
+                reason=reason,
+                failed_at=ts,
+                result=str(result),
+                trial_id=trial_id,
+                repair=is_repair,
+                repair_no_recorder_only=is_repair_no_rec_only,
+            )
+
+    return changed
+
+
+def update_recording_timers(
+    state: ClientState,
+    switcher: SlotSwitcher,
+    *,
+    now_utc: dt.datetime,
+    clock_synced: bool,
+) -> tuple[bool, str, bool]:
+    """Advance R6a/R6b 24 h recording timers via the switcher's own check.
+
+    Returns ``(recording_ok, recording_reason, repair_eligible)``.
+    An unsynchronized clock NEVER advances or triggers either 24 h duration (R6a).
+    """
+    rec_ok, rec_reason = switcher.check_recording_health()
+    now_iso = utc_now_iso(now_utc)
+
+    if rec_ok:
+        state.recording_unmet_since = None
+        if clock_synced:
+            if state.recording_met_since is None:
+                state.recording_met_since = now_iso
+            else:
+                since = parse_rfc3339_utc(state.recording_met_since)
+                if since is None or now_utc < since:
+                    state.recording_met_since = now_iso
+                elif now_utc - since >= REPAIR_CLEAR_HEALTHY_DURATION:
+                    # R6b: remove ONLY failures from --repair runs that failed solely
+                    # because no Recorder recorded; every other failure stays.
+                    to_remove = [
+                        rel
+                        for rel, rec in state.failed_releases.items()
+                        if rec.repair_no_recorder_only
+                    ]
+                    for rel in to_remove:
+                        del state.failed_releases[rel]
+        return True, rec_reason, False
+
+    # Recording check is unmet.
+    state.recording_met_since = None
+    repair_eligible = False
+    if clock_synced:
+        if state.recording_unmet_since is None:
+            state.recording_unmet_since = now_iso
+        else:
+            since = parse_rfc3339_utc(state.recording_unmet_since)
+            if since is None or now_utc < since:
+                state.recording_unmet_since = now_iso
+            elif now_utc - since >= REPAIR_UNMET_DURATION:
+                repair_eligible = True
+    return False, rec_reason, repair_eligible
+
+
+def _read_spool_regular_bytes(path: Path, *, max_bytes: int) -> bytes:
+    """Open a spooled file with ``O_NOFOLLOW``, require ``st_nlink == 1``, and bound size."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise ApplySpoolError("spool_missing", f"spooled file missing: {path}") from exc
+        raise ApplySpoolError("spool_invalid", f"cannot safely open {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ApplySpoolError("spool_invalid", f"spooled file is not regular: {path}")
+        if st.st_nlink != 1:
+            raise ApplySpoolError(
+                "spool_invalid", f"refusing hard-linked spooled file (nlink={st.st_nlink}): {path}"
+            )
+        if st.st_size > max_bytes:
+            raise ApplySpoolError(
+                "envelope_too_large", f"spooled file {path} exceeds {max_bytes} bytes"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ApplySpoolError(
+                "envelope_too_large", f"spooled file {path} grew beyond {max_bytes} bytes"
+            )
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def stage_verified_file_from_spool(
+    spool_path: Path,
+    dst_path: Path,
+    *,
+    expected_size: int | None,
+    expected_sha256: str,
+    mode: int,
+    owner_uid: int | None = None,
+    owner_gid: int | None = None,
+    mismatch_reason: str = "bundle_hash_mismatch",
+) -> None:
+    """Copy ``spool_path`` into ``dst_path`` safely (no symlinks/hard links) and verify SHA-256."""
+    try:
+        in_fd = os.open(spool_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise ApplySpoolError("spool_missing", f"spooled file missing: {spool_path}") from exc
+        raise ApplySpoolError(
+            "spool_invalid", f"cannot safely open spooled file {spool_path}: {exc}"
+        ) from exc
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst_path.with_name(f".{dst_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    replaced = False
+    try:
+        st = os.fstat(in_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ApplySpoolError("spool_invalid", f"spooled file is not regular: {spool_path}")
+        if st.st_nlink != 1:
+            raise ApplySpoolError(
+                "spool_invalid",
+                f"refusing hard-linked spooled file (nlink={st.st_nlink}): {spool_path}",
+            )
+        if expected_size is not None and st.st_size != expected_size:
+            raise ApplySpoolError(
+                "bundle_size_mismatch",
+                f"spooled file size {st.st_size} != signed {expected_size}",
+            )
+
+        out_fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            mode,
+        )
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with os.fdopen(in_fd, "rb") as in_fh, os.fdopen(out_fd, "wb") as out_fh:
+                in_fd = -1
+                out_fd = -1
+                while True:
+                    chunk = in_fh.read(_COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if expected_size is not None and total > expected_size:
+                        raise ApplySpoolError(
+                            "bundle_size_mismatch",
+                            f"spooled file grew past signed size {expected_size}",
+                        )
+                    digest.update(chunk)
+                    out_fh.write(chunk)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+                os.fchmod(out_fh.fileno(), mode)
+                if owner_uid is not None and owner_gid is not None and os.geteuid() == 0:
+                    os.fchown(out_fh.fileno(), owner_uid, owner_gid)
+        finally:
+            if out_fd >= 0:
+                os.close(out_fd)
+
+        if expected_size is not None and total != expected_size:
+            raise ApplySpoolError(
+                "bundle_size_mismatch",
+                f"copied {total} bytes != signed {expected_size}",
+            )
+        actual_sha = digest.hexdigest()
+        if actual_sha != expected_sha256:
+            raise ApplySpoolError(
+                mismatch_reason,
+                f"SHA-256 mismatch staging {spool_path.name}: got {actual_sha}, "
+                f"expected {expected_sha256}",
+            )
+        os.replace(tmp_path, dst_path)
+        replaced = True
+        dir_fd = os.open(dst_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if in_fd >= 0:
+            os.close(in_fd)
+        if not replaced:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+
+def install_spooled_models(
+    models: tuple[ModelSpec, ...],
+    *,
+    spool_dir: Path,
+    models_dir: Path,
+    owner_uid: int | None,
+    owner_gid: int | None,
+) -> int:
+    """Verify and place missing bundle models into ``models_dir`` (R5).
+
+    Never overwrites an existing file with another hash (raises
+    ``model_path_conflict``), never removes models, and sets provisioning
+    ownership/modes (``silvasonic:silvasonic``, dirs ``0755``, files ``0644``).
+    """
+    if not models:
+        return 0
+    models_dir.mkdir(parents=True, exist_ok=True)
+    if owner_uid is not None and owner_gid is not None and os.geteuid() == 0:
+        with contextlib.suppress(OSError):
+            os.chown(models_dir, owner_uid, owner_gid)
+        os.chmod(models_dir, 0o755)
+
+    models_root = models_dir.resolve()
+    installed = 0
+
+    for model in models:
+        target_resolved = (models_dir / model.path).resolve()
+        if not target_resolved.is_relative_to(models_root):
+            raise ApplySpoolError("spool_invalid", f"model path escapes models_dir: {model.path!r}")
+        target = models_dir / model.path
+
+        # Check existing destination FIRST: never overwrite a file with another hash (R5).
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ApplySpoolError(
+                    "model_path_conflict",
+                    f"existing model target is not a regular file: {target}",
+                )
+            existing_sha = hash_file_sha256(target)
+            if existing_sha != model.sha256:
+                raise ApplySpoolError(
+                    "model_path_conflict",
+                    f"refusing to overwrite existing model {model.path!r} with different SHA-256 "
+                    f"(existing={existing_sha}, wanted={model.sha256})",
+                )
+            if model.size_bytes is not None and st.st_size != model.size_bytes:
+                raise ApplySpoolError(
+                    "model_path_conflict",
+                    f"existing model {model.path!r} size {st.st_size} != expected "
+                    f"{model.size_bytes}",
+                )
+            continue
+
+        # Ensure intermediate directories exist with provisioning owner/mode (0755).
+        rel_parts = Path(model.path).parts[:-1]
+        cur = models_dir
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ApplySpoolError("model_path_conflict", f"refusing symlink dir {cur}")
+            if not cur.exists():
+                cur.mkdir(mode=0o755)
+                os.chmod(cur, 0o755)
+                if owner_uid is not None and owner_gid is not None and os.geteuid() == 0:
+                    os.chown(cur, owner_uid, owner_gid)
+
+        spool_model = spool_dir / "models" / model.sha256
+        stage_verified_file_from_spool(
+            spool_model,
+            target,
+            expected_size=model.size_bytes,
+            expected_sha256=model.sha256,
+            mode=0o644,
+            owner_uid=owner_uid,
+            owner_gid=owner_gid,
+            mismatch_reason="model_hash_mismatch",
+        )
+        installed += 1
+
+    return installed
+
+
+def _read_fetch_diagnostics(spool_dir: Path) -> dict[str, Any]:
+    """Read non-authoritative fetch status for diagnostic display ONLY (never for trust)."""
+    p = spool_dir / "fetch-state.json"
+    try:
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return {}
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+
+def _finalize_and_write_status(
+    env: ApplyEnvironment,
+    cfg: UpdateConfig,
+    state: ClientState,
+    *,
+    running_release: str | None,
+    offered_release: str | None,
+    phase: StatusPhase,
+    reason: str,
+    percent: int | None,
+    next_window: str | None,
+    repair: bool = False,
+) -> dict[str, Any]:
+    state.offered_release = offered_release
+    state.phase = phase
+    state.reason = reason
+    state.percent = percent
+    state.repair = repair
+    write_client_state_durable(env.client_state_path, state)
+    write_fetch_hint(env.spool_dir, state)
+    status_doc = build_status_document(
+        mode=cfg.mode,
+        channel=cfg.channel,
+        group=cfg.group,
+        running_release=running_release,
+        offered_release=offered_release,
+        phase=phase,
+        reason=reason,
+        percent=percent,
+        last_check=state.last_check,
+        last_success=state.last_success,
+        next_window=next_window,
+        repair=repair,
+    )
+    write_status_file(env.status_path, status_doc)
+    return status_doc
+
+
+def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str, Any]:
+    """Execute the privileged no-network Apply half (D1, D3, R2, R5, R6, R6a, R6b, R7, R9)."""
+    now = env.now_utc().astimezone(dt.UTC)
+    now_iso = utc_now_iso(now)
+    clock_synced = env.is_clock_synced()
+
+    cfg = load_update_config(
+        update_env_path=env.update_env_path,
+        station_id_path=env.station_id_path,
+        platform=env.platform,
+    )
+    state = read_client_state(env.client_state_path)
+
+    # Read non-authoritative fetch diagnostic timestamps (never trusted for decisions).
+    fetch_diag = _read_fetch_diagnostics(env.spool_dir)
+    if isinstance(fetch_diag.get("last_check"), str):
+        state.last_check = fetch_diag["last_check"]
+    elif state.last_check is None:
+        state.last_check = now_iso
+    if isinstance(fetch_diag.get("last_success"), str):
+        state.last_success = fetch_diag["last_success"]
+
+    # Always inspect switcher status & update-log.jsonl first (R7, R6b).
+    slot_status = env.switcher.status()
+    booted_slot = slot_status.get("booted_slot")
+    raw_slots = slot_status.get("slots")
+    slots_map: dict[str, Any] = raw_slots if isinstance(raw_slots, dict) else {}
+    running_rec = slots_map.get(booted_slot) if isinstance(booted_slot, str) else None
+    running_release: str | None = (
+        running_rec.get("release")
+        if isinstance(running_rec, dict) and isinstance(running_rec.get("release"), str)
+        else None
+    )
+    if running_release is None:
+        meta_rel, _ = env.switcher._running_metadata()
+        running_release = meta_rel
+
+    sync_audit_log_failures(state, env.switcher)
+    rec_ok, _rec_reason, repair_eligible = update_recording_timers(
+        state, env.switcher, now_utc=now, clock_synced=clock_synced
+    )
+
+    win_eval = evaluate_window(
+        cfg.window_raw,
+        cfg.timezone_raw,
+        now,
+        min_remaining_minutes=MIN_WINDOW_REMAINING_MINUTES,
+    )
+    next_win_iso = format_utc(win_eval.next_window_utc)
+
+    if cfg.mode == "manual":
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=None,
+            phase="disabled",
+            reason="mode_manual",
+            percent=None,
+            next_window=next_win_iso,
+        )
+
+    # R6 slot guards: first-boot mark, pending trial, or unconfirmed running slot.
+    if provisioned_mark_exists(env.data_dir / "update" / "provisioned.json"):
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=state.offered_release,
+            phase="idle",
+            reason="first_boot_pending",
+            percent=None,
+            next_window=next_win_iso,
+        )
+
+    is_trial = bool(slot_status.get("is_trial", False))
+    ab_default = slot_status.get("autoboot_default_slot")
+    confirmed_slot = slot_status.get("confirmed_slot")
+    pending_trial = slot_status.get("pending_trial")
+    if is_trial and ab_default != booted_slot:
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=state.offered_release,
+            phase="trial",
+            reason="slot_unconfirmed",
+            percent=None,
+            next_window=next_win_iso,
+        )
+    if pending_trial is not None:
+        trial_repair = bool(isinstance(pending_trial, dict) and pending_trial.get("repair"))
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=state.offered_release,
+            phase="trial",
+            reason="repair_armed" if trial_repair else "trial_pending",
+            percent=None,
+            next_window=next_win_iso,
+            repair=trial_repair,
+        )
+    if confirmed_slot != booted_slot or ab_default != booted_slot:
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=state.offered_release,
+            phase="idle",
+            reason="slot_unconfirmed",
+            percent=None,
+            next_window=next_win_iso,
+        )
+
+    if not clock_synced:
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=state.offered_release,
+            phase="idle",
+            reason="clock_unsynchronized",
+            percent=None,
+            next_window=next_win_iso,
+        )
+
+    if not cfg.url_valid or cfg.url is None:
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=None,
+            phase="idle",
+            reason="url_invalid",
+            percent=None,
+            next_window=next_win_iso,
+        )
+
+    # Read and verify spooled channel envelope from scratch using Apply's own state (D1, R2).
+    channel_file = env.spool_dir / "channel.json"
+    try:
+        raw_channel = _read_spool_regular_bytes(channel_file, max_bytes=MAX_CHANNEL_ENVELOPE_BYTES)
+    except ApplySpoolError as exc:
+        raw_diag_reason = fetch_diag.get("reason")
+        diag_reason: str = (
+            raw_diag_reason
+            if isinstance(raw_diag_reason, str)
+            and raw_diag_reason in ("network_unreachable", "fetch_failed", "backoff_waiting")
+            else exc.reason
+        )
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=state.offered_release,
+            phase="idle",
+            reason=diag_reason,
+            percent=None,
+            next_window=next_win_iso,
+        )
+
+    seq_k = sequence_key(cfg.url, cfg.platform, cfg.channel)
+    highest_seq = state.sequences.get(seq_k)
+    judge_res = judge_channel(
+        raw_channel,
+        keyring_path=env.keyring_path,
+        expected_platform=cfg.platform,
+        expected_channel=cfg.channel,
+        running_release=running_release,
+        station_id=cfg.station_id,
+        station_group=cfg.group,
+        highest_sequence=highest_seq,
+        failed_releases=state.failed_releases.keys(),
+        now_utc=now,
+        clock_synced=True,
+        work_dir=env.data_dir / "update",
+    )
+
+    offered_release = judge_res.payload.release if judge_res.payload is not None else None
+
+    # R2: advance highest_sequence ONLY when signature AND the whole document were accepted!
+    if judge_res.document_accepted and judge_res.payload is not None:
+        if highest_seq is None or judge_res.payload.sequence > highest_seq:
+            state.sequences[seq_k] = judge_res.payload.sequence
+        state.last_success = now_iso
+
+    if not judge_res.document_accepted or judge_res.action != "update" or judge_res.payload is None:
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=offered_release,
+            phase=judge_res.phase,
+            reason=judge_res.reason,
+            percent=None,
+            next_window=next_win_iso,
+        )
+
+    if cfg.mode == "notify":
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=offered_release,
+            phase="idle",
+            reason="notify_only",
+            percent=None,
+            next_window=next_win_iso,
+        )
+
+    payload = judge_res.payload
+    assert isinstance(booted_slot, str) and booted_slot in ("a", "b")
+    target_slot = other_slot("a" if booted_slot == "a" else "b")
+    slot_state = read_state(env.data_dir / "update" / "state.json")
+    target_rec = slot_state.slots[target_slot] if slot_state is not None else None
+    already_installed = (
+        target_rec is not None
+        and target_rec.status == "written"
+        and target_rec.release == payload.release
+        and target_rec.bundle_sha256 == payload.bundle.sha256
+    )
+
+    # Determine whether this update requires --repair (R6a).
+    use_repair = False
+    if not rec_ok:
+        if not repair_eligible:
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="installed_waiting_for_window" if already_installed else "idle",
+                reason="recording_unmet_waiting",
+                percent=None,
+                next_window=next_win_iso,
+            )
+        # R6a: --repair is only used inside the window (or operator --now).
+        if not now_override:
+            if win_eval.invalid:
+                return _finalize_and_write_status(
+                    env,
+                    cfg,
+                    state,
+                    running_release=running_release,
+                    offered_release=offered_release,
+                    phase="installed_waiting_for_window" if already_installed else "idle",
+                    reason="window_invalid",
+                    percent=None,
+                    next_window=None,
+                    repair=True,
+                )
+            if not win_eval.in_window:
+                return _finalize_and_write_status(
+                    env,
+                    cfg,
+                    state,
+                    running_release=running_release,
+                    offered_release=offered_release,
+                    phase="installed_waiting_for_window" if already_installed else "idle",
+                    reason="outside_window",
+                    percent=None,
+                    next_window=next_win_iso,
+                    repair=True,
+                )
+        use_repair = True
+
+    if not already_installed:
+        spool_bundle = env.spool_dir / "bundles" / f"{payload.bundle.sha256}.slot.tar"
+        part_bundle = spool_bundle.with_name(spool_bundle.name + ".part")
+        if not spool_bundle.exists() and not spool_bundle.is_symlink():
+            if part_bundle.is_file() and not part_bundle.is_symlink():
+                pct = (
+                    int(part_bundle.stat().st_size * 100 // payload.bundle.size_bytes)
+                    if payload.bundle.size_bytes > 0
+                    else 0
+                )
+                return _finalize_and_write_status(
+                    env,
+                    cfg,
+                    state,
+                    running_release=running_release,
+                    offered_release=offered_release,
+                    phase="downloading",
+                    reason="download_incomplete",
+                    percent=min(99, pct),
+                    next_window=next_win_iso,
+                    repair=use_repair,
+                )
+            # Propagate fetch refusal (metered, insufficient space, oversized download).
+            fetch_reason = fetch_diag.get("reason")
+            reason_out = (
+                fetch_reason
+                if isinstance(fetch_reason, str)
+                and fetch_reason
+                in (
+                    "metered_connection",
+                    "insufficient_space",
+                    "download_size_exceeded",
+                    "bundle_hash_mismatch",
+                    "model_download_failed",
+                    "model_hash_mismatch",
+                )
+                else "spool_missing"
+            )
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="idle",
+                reason=reason_out,
+                percent=None,
+                next_window=next_win_iso,
+                repair=use_repair,
+            )
+
+        # Copy spooled bundle into root-owned 0700 staging dir while verifying O_NOFOLLOW,
+        # st_nlink == 1, exact signed size, and SHA-256 (D1, R12 anti-swap).
+        env.staging_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(env.staging_dir, 0o700)
+        staged_bundle = env.staging_dir / f"{payload.bundle.sha256}.slot.tar"
+        try:
+            stage_verified_file_from_spool(
+                spool_bundle,
+                staged_bundle,
+                expected_size=payload.bundle.size_bytes,
+                expected_sha256=payload.bundle.sha256,
+                mode=0o600,
+                mismatch_reason="bundle_hash_mismatch",
+            )
+            manifest = verify_and_read_bundle(
+                staged_bundle,
+                keyring_path=env.keyring_path,
+                now_utc=now,
+                clock_synced=True,
+                work_dir=env.staging_dir,
+            )
+            if (
+                manifest.release != payload.release
+                or manifest.platform != payload.platform
+                or manifest.schema_head != payload.schema_head
+            ):
+                raise ApplySpoolError(
+                    "bundle_channel_mismatch",
+                    f"bundle manifest ({manifest.release}/{manifest.platform}/"
+                    f"{manifest.schema_head}) does not match channel "
+                    f"({payload.release}/{payload.platform}/{payload.schema_head})",
+                )
+            install_spooled_models(
+                manifest.models,
+                spool_dir=env.spool_dir,
+                models_dir=env.models_dir,
+                owner_uid=env.model_owner_uid,
+                owner_gid=env.model_owner_gid,
+            )
+            env.switcher.install(staged_bundle, repair=use_repair)
+        except ApplySpoolError as exc:
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="idle",
+                reason=exc.reason,
+                percent=None,
+                next_window=next_win_iso,
+                repair=use_repair,
+            )
+        except BundleVerificationError:
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="idle",
+                reason="bundle_invalid",
+                percent=None,
+                next_window=next_win_iso,
+                repair=use_repair,
+            )
+        except SlotRefusalError as exc:
+            reason_code = (
+                "insufficient_space"
+                if exc.code == "insufficient_space"
+                else (
+                    "recording_unmet_waiting"
+                    if exc.code == "recorders_not_recording"
+                    else "install_failed"
+                )
+            )
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="idle",
+                reason=reason_code,
+                percent=None,
+                next_window=next_win_iso,
+                repair=use_repair,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                staged_bundle.unlink(missing_ok=True)
+
+    # Bundle is installed in inactive slot; check update window before activating (R6, R9).
+    if not now_override:
+        if win_eval.invalid:
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="installed_waiting_for_window",
+                reason="window_invalid",
+                percent=None,
+                next_window=None,
+                repair=use_repair,
+            )
+        if not win_eval.in_window:
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="installed_waiting_for_window",
+                reason="outside_window",
+                percent=None,
+                next_window=next_win_iso,
+                repair=use_repair,
+            )
+
+    try:
+        env.switcher.activate(repair=use_repair)
+    except SlotRefusalError as exc:
+        reason_code = (
+            "recording_unmet_waiting"
+            if exc.code == "recorders_not_recording"
+            else "activate_failed"
+        )
+        return _finalize_and_write_status(
+            env,
+            cfg,
+            state,
+            running_release=running_release,
+            offered_release=offered_release,
+            phase="installed_waiting_for_window",
+            reason=reason_code,
+            percent=None,
+            next_window=next_win_iso,
+            repair=use_repair,
+        )
+
+    return _finalize_and_write_status(
+        env,
+        cfg,
+        state,
+        running_release=running_release,
+        offered_release=offered_release,
+        phase="trial",
+        reason="repair_armed" if use_repair else "activated",
+        percent=None,
+        next_window=next_win_iso,
+        repair=use_repair,
+    )
+
+
+def run_retry(env: ApplyEnvironment, *, release: str | None = None) -> dict[str, Any]:
+    """Clear failed release record(s) so an operator can retry a failed release (R7, R9)."""
+    cfg = load_update_config(
+        update_env_path=env.update_env_path,
+        station_id_path=env.station_id_path,
+        platform=env.platform,
+    )
+    state = read_client_state(env.client_state_path)
+    # Ingest any pending log entries FIRST so they are marked processed and not re-added later.
+    sync_audit_log_failures(state, env.switcher)
+
+    if release is not None:
+        cleared = [release] if state.failed_releases.pop(release, None) is not None else []
+    else:
+        cleared = sorted(state.failed_releases.keys())
+        state.failed_releases.clear()
+
+    if state.phase == "failed":
+        state.phase = "idle"
+        state.reason = "idle"
+    write_client_state_durable(env.client_state_path, state)
+    write_fetch_hint(env.spool_dir, state)
+
+    now = env.now_utc().astimezone(dt.UTC)
+    win_eval = evaluate_window(
+        cfg.window_raw,
+        cfg.timezone_raw,
+        now,
+        min_remaining_minutes=MIN_WINDOW_REMAINING_MINUTES,
+    )
+    slot_status = env.switcher.status()
+    booted_slot = slot_status.get("booted_slot")
+    raw_slots = slot_status.get("slots")
+    slots_map: dict[str, Any] = raw_slots if isinstance(raw_slots, dict) else {}
+    running_rec = slots_map.get(booted_slot) if isinstance(booted_slot, str) else None
+    running_release = (
+        running_rec.get("release")
+        if isinstance(running_rec, dict) and isinstance(running_rec.get("release"), str)
+        else None
+    )
+    status_doc = build_status_document(
+        mode=cfg.mode,
+        channel=cfg.channel,
+        group=cfg.group,
+        running_release=running_release,
+        offered_release=state.offered_release,
+        phase=state.phase,
+        reason=state.reason,
+        percent=state.percent,
+        last_check=state.last_check,
+        last_success=state.last_success,
+        next_window=format_utc(win_eval.next_window_utc),
+        repair=state.repair,
+    )
+    write_status_file(env.status_path, status_doc)
+    return {"cleared": cleared, "status": status_doc}
