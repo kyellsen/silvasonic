@@ -293,26 +293,37 @@ def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     else:
         print(redactor.redact(format_write_summary(result, is_replace=False)), flush=True)
 
-    # R7a: follow first boot after write --usb unless --no-follow; ending follow is NEVER a failure.
+    # R7a & L3: follow first boot after write --usb unless --no-follow; ending or failing
+    # to follow MUST NEVER fail `write` or suggest the medium is incomplete.
     if result.way == "usb" and not bool(getattr(args, "no_follow", False)):
         follow_stream = sys.stderr if args.json else sys.stdout
 
         def _emit_follow(line: str) -> None:
             print(redactor.redact(line), file=follow_stream, flush=True)
 
-        lifecycle.follow_station_first_boot(
-            station_name=result.station_name,
-            station_id=result.station_id,
-            host=result.host,
-            written_at=result.written_at,
-            fleet_url=result.fleet_url,
-            fleet_admin_url=args.fleet_admin_url,
-            token_status=result.token_status,
-            min_expected_mics=result.microphones_expected,
-            batch_path=batch_path,
-            progress_fn=_emit_follow,
-            redactor=redactor,
-        )
+        try:
+            lifecycle.follow_station_first_boot(
+                station_name=result.station_name,
+                station_id=result.station_id,
+                host=result.host,
+                written_at=result.written_at,
+                fleet_url=result.fleet_url,
+                fleet_admin_url=args.fleet_admin_url,
+                token_status=result.token_status,
+                min_expected_mics=result.microphones_expected,
+                batch_path=batch_path,
+                progress_fn=_emit_follow,
+                redactor=redactor,
+            )
+        except KeyboardInterrupt:
+            _emit_follow(
+                f"{result.station_name}: stopped following (medium is written and verified)."
+            )
+        except Exception as exc:
+            _emit_follow(
+                f"{result.station_name}: first-boot follow ended with an error "
+                f"({exc}); the medium is written and verified."
+            )
     return EXIT_OK
 
 
@@ -427,7 +438,9 @@ def _cmd_status(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
             print(redactor.redact(json.dumps(fres.to_dict(), indent=2, sort_keys=True)))
         if fres.outcome == "accepted":
             return EXIT_OK
-        if fres.outcome == "no_fleet":
+        if fres.outcome in {"no_fleet", "auth_refused"} or (
+            fres.outcome == "timeout" and fres.last_state == "server_unavailable"
+        ):
             return EXIT_SERVER_UNAVAILABLE
         if fres.outcome in {"timeout", "interrupted"}:
             return EXIT_ATTENTION
@@ -877,8 +890,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "boards":
             return _cmd_boards(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
-    except writer_child.PreWriteInterruptError:
-        print("cancelled before modifying medium (medium untouched)", file=sys.stderr)
+    except writer_child.PreWriteInterruptError as exc:
+        msg = str(exc).strip() or "cancelled before modifying medium (medium untouched)"
+        if "medium untouched" not in msg.lower():
+            msg = f"{msg} (medium untouched)"
+        print(redactor.redact(msg), file=sys.stderr)
         return 130
     except writer_child.PostWriteInterruptError as exc:
         print(redactor.redact(str(exc)), file=sys.stderr)

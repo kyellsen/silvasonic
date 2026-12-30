@@ -876,8 +876,8 @@ def _patch_enrol_disk_for_cli(
         contents_summary="Silvasonic medium",
     )
 
-    def _fake_inspect(**_kw: Any) -> writer_child.DiskInspection:
-        return inspection
+    def _fake_inspect(**_kw: Any) -> tuple[writer_child.DiskInspection, writer._DiscoveryContext]:
+        return inspection, writer._DiscoveryContext(way="reader")
 
     monkeypatch.setattr(writer, "_discover_and_inspect_target_disk", _fake_inspect)
     monkeypatch.setattr(disks, "validate_target_disk", lambda *_a, **_kw: None)

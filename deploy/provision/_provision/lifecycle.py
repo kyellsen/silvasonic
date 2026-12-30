@@ -2184,7 +2184,7 @@ def format_retire_result(result: RetireStationResult) -> str:
 
 # ── First-boot following (usb1, R7a) ─────────────────────────────────────────
 
-FollowOutcome = Literal["accepted", "timeout", "interrupted", "no_fleet", "error"]
+FollowOutcome = Literal["accepted", "timeout", "interrupted", "no_fleet", "auth_refused", "error"]
 
 
 @dataclass(frozen=True)
@@ -2240,7 +2240,7 @@ def follow_station_first_boot(
     progress_fn: ProgressFn | None = None,
     redactor: SecretRedactor | None = None,
     timeout_s: float = FOLLOW_TIMEOUT_S,
-    poll_interval_s: float = FOLLOW_POLL_INTERVAL_S,
+    poll_interval_s: float | None = None,
     unseen_warn_s: float = FOLLOW_UNSEEN_WARN_S,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -2320,10 +2320,12 @@ def follow_station_first_boot(
             signal.signal(signal.SIGINT, _on_sigint)
             installed_handler = True
 
+    effective_poll_s = FOLLOW_POLL_INTERVAL_S if poll_interval_s is None else poll_interval_s
     start = monotonic()
     deadline = start + max(0.0, timeout_s)
     last_state = "waiting"
     last_conn_issue: str | None = None
+    ever_queried_server = False
     emitted_registered = False
     emitted_seen = False
     emitted_unseen_10m = False
@@ -2364,6 +2366,7 @@ def follow_station_first_boot(
 
             try:
                 sdoc = client.get_station(station_id)
+                ever_queried_server = True
                 last_conn_issue = None
             except fleet_client.FleetAuthError as exc:
                 issue = f"fleet server refused login ({exc})"
@@ -2374,7 +2377,7 @@ def follow_station_first_boot(
                     station_name=clean_name,
                     station_id=station_id,
                     host=sanitize_terminal_text(host),
-                    outcome="error",
+                    outcome="auth_refused",
                     last_state="auth_refused",
                     version=cur_version,
                     slot=cur_slot,
@@ -2385,6 +2388,8 @@ def follow_station_first_boot(
                 )
             except (fleet_client.FleetUnavailableError, fleet_client.FleetError) as exc:
                 issue = f"fleet server unavailable ({exc})"
+                if not ever_queried_server:
+                    last_state = "server_unavailable"
                 if last_conn_issue != issue:
                     _emit(f"{clean_name}: {issue}; retrying...")
                     last_conn_issue = issue
@@ -2469,8 +2474,10 @@ def follow_station_first_boot(
                                 "(slot acceptance not reported by server)"
                             )
 
+            # L2: never claim the station was "not seen" unless the fleet server actually answered.
             if (
-                not emitted_seen
+                ever_queried_server
+                and not emitted_seen
                 and not emitted_unseen_10m
                 and (monotonic() - start) >= unseen_warn_s
             ):
@@ -2519,7 +2526,7 @@ def follow_station_first_boot(
                     lines=tuple(emitted),
                 )
 
-            step_s = min(poll_interval_s, max(0.0, deadline - now_t))
+            step_s = min(effective_poll_s, max(0.0, deadline - now_t))
             if sleep_fn is time.sleep:
                 # Sleep in short slices so a SIGINT flag stops promptly without raising.
                 wake_at = monotonic() + step_s
@@ -2542,7 +2549,7 @@ def follow_batch_station(
     progress_fn: ProgressFn | None = None,
     redactor: SecretRedactor | None = None,
     timeout_s: float = FOLLOW_TIMEOUT_S,
-    poll_interval_s: float = FOLLOW_POLL_INTERVAL_S,
+    poll_interval_s: float | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     install_sigint_handler: bool = True,

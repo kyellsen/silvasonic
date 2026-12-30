@@ -487,6 +487,31 @@ class _DiscoveryContext:
     disk_link_speed: str | None = None
 
 
+def _assert_single_board_medium(
+    candidates: Sequence[disks.DiskInfo],
+    *,
+    board: bootloader.UsbBootBoard,
+    sys_block_root: Path,
+) -> list[disks.DiskInfo]:
+    """Return whole disks with media on *board*'s USB port and refuse >1 medium (D5, L6)."""
+    on_board = [
+        d
+        for d in candidates
+        if d.disk_type == "disk"
+        and d.size_bytes > 0
+        and disks.resolve_disk_usb_port(d, sys_block_root=sys_block_root) == board.usb_port
+    ]
+    if len(on_board) > 1:
+        listing = "; ".join(d.describe() for d in on_board)
+        raise disks.DiskError(
+            f"more than one medium appeared on board ...{board.serial_suffix} "
+            f"(USB port {board.usb_port}): {listing}. Remove either the SD card or the "
+            "NVMe SSD before writing — two media with the same partition labels in one "
+            "station are not safe"
+        )
+    return on_board
+
+
 def _discover_target_disk(
     *,
     device: Path | None,
@@ -587,53 +612,67 @@ def _discover_target_disk(
                 sleep_fn=sleep_fn,
             )
 
-        before = facts_reader()
-        progress_fn(
-            f"Booting board ...{board.serial_suffix} (USB port {board.usb_port}) into USB disk "
-            "mode..."
-        )
-        disks.boot_rpiboot_usb_disk_mode(
-            rpiboot_bin,
-            resolved_gadget,
-            serial=board.serial,
-            timeout_s=rpiboot_timeout_s,
-            redactor=redactor,
-            runner=rpiboot_runner,
-        )
-        progress_fn(
-            f"Waiting for the medium (SD card or SSD) on board ...{board.serial_suffix} "
-            f"(USB port {board.usb_port}) to appear..."
-        )
-
-        def _on_board_port(candidate: disks.DiskInfo) -> bool:
-            return (
-                disks.resolve_disk_usb_port(candidate, sys_block_root=sys_block_root)
-                == board.usb_port
+        try:
+            before = facts_reader()
+            progress_fn(
+                f"Booting board ...{board.serial_suffix} (USB port {board.usb_port}) into USB disk "
+                "mode..."
+            )
+            try:
+                disks.boot_rpiboot_usb_disk_mode(
+                    rpiboot_bin,
+                    resolved_gadget,
+                    serial=board.serial,
+                    timeout_s=rpiboot_timeout_s,
+                    redactor=redactor,
+                    runner=rpiboot_runner,
+                )
+            except disks.RpibootError as exc:
+                if bl_outcome is not None and bl_outcome.status == "written":
+                    raise disks.RpibootError(
+                        f"{exc} (bootloader on board ...{board.serial_suffix} is already updated "
+                        "and cached — unplug USB-C, hold the power button, reconnect USB-C, and "
+                        "repeat the command to enter USB disk mode)"
+                    ) from exc
+                raise
+            progress_fn(
+                f"Waiting for the medium (SD card or SSD) on board ...{board.serial_suffix} "
+                f"(USB port {board.usb_port}) to appear..."
             )
 
-        appeared = disks.wait_for_new_disk(
-            before,
-            facts_reader=facts_reader,
-            disk_filter=_on_board_port,
-            settle_s=settle_s,
-            poll_interval_s=poll_interval_s,
-            monotonic=monotonic,
-            sleep_fn=sleep_fn,
-        )
-        if not appeared:
-            raise disks.DiskError(
-                f"no medium appeared on board ...{board.serial_suffix} "
-                f"(USB port {board.usb_port}) before timeout"
+            def _on_board_port(candidate: disks.DiskInfo) -> bool:
+                return (
+                    disks.resolve_disk_usb_port(candidate, sys_block_root=sys_block_root)
+                    == board.usb_port
+                )
+
+            appeared = disks.wait_for_new_disk(
+                before,
+                facts_reader=facts_reader,
+                disk_filter=_on_board_port,
+                settle_s=settle_s,
+                poll_interval_s=poll_interval_s,
+                monotonic=monotonic,
+                sleep_fn=sleep_fn,
             )
-        # D5: USB mode writes to exactly one disk of the board; refuse card + SSD at once.
-        if len(appeared) > 1:
-            listing = "; ".join(d.describe() for d in appeared)
-            raise disks.DiskError(
-                f"more than one medium appeared on board ...{board.serial_suffix} "
-                f"(USB port {board.usb_port}): {listing}. Remove either the SD card or the "
-                "NVMe SSD before writing — two media with the same partition labels in one "
-                "station are not safe"
-            )
+            if not appeared:
+                raise disks.DiskError(
+                    f"no medium appeared on board ...{board.serial_suffix} "
+                    f"(USB port {board.usb_port}) before timeout"
+                )
+            # D5 & L6: check both the settled list and the final listing for a second medium on
+            # the board's USB port (e.g. an NVMe SSD finishing enumeration after an SD card).
+            _assert_single_board_medium(appeared, board=board, sys_block_root=sys_block_root)
+            all_after = facts_reader()
+            _assert_single_board_medium(all_after, board=board, sys_block_root=sys_block_root)
+        except KeyboardInterrupt as exc:
+            if bl_outcome is not None and bl_outcome.status == "written":
+                raise PreWriteInterruptError(
+                    f"cancelled before modifying medium (medium untouched; note: Raspberry Pi 5 "
+                    f"bootloader on board ...{board.serial_suffix} was already updated "
+                    f"({bl_outcome.date or 'current'}) and cached)"
+                ) from exc
+            raise
         chosen = appeared[0]
         if device is not None:
             dev_real = str(device.resolve())
@@ -642,7 +681,6 @@ def _discover_target_disk(
                     f"device {device} is not the medium on board USB port {board.usb_port} "
                     f"(found {chosen.path})"
                 )
-        all_after = facts_reader()
         link_speed = disks.resolve_disk_usb_speed(
             chosen, sys_block_root=sys_block_root, sys_usb_root=sys_usb_root
         )
@@ -930,15 +968,22 @@ def _parse_confirmation_answer(
     return _ParsedConfirmation()
 
 
-def _unpack_discovery_result(
-    raw: tuple[DiskInspection, _DiscoveryContext] | DiskInspection,
-    *,
-    rpiboot: bool,
-) -> tuple[DiskInspection, _DiscoveryContext]:
-    """Accept ``(DiskInspection, _DiscoveryContext)`` or a monkeypatched ``DiskInspection``."""
-    if isinstance(raw, tuple):
-        return raw
-    return raw, _DiscoveryContext(way="usb" if rpiboot else "reader")
+def _bootloader_changed_note(
+    discovery_ctx: _DiscoveryContext | None,
+) -> str:
+    """Return a concise note when the board's bootloader was already updated in this run (L1)."""
+    if (
+        discovery_ctx is None
+        or discovery_ctx.board is None
+        or discovery_ctx.bootloader_outcome is None
+        or discovery_ctx.bootloader_outcome.status != "written"
+    ):
+        return ""
+    date_part = discovery_ctx.bootloader_outcome.date or "current"
+    return (
+        f" (note: board ...{discovery_ctx.board.serial_suffix} bootloader was already updated "
+        f"to {date_part} and cached)"
+    )
 
 
 def _provision_full_medium(
@@ -994,6 +1039,7 @@ def _provision_full_medium(
 
     # 1-3. Validate batch & bundle, discover/inspect disk, and reserve station.
     # L1 (R18): Ctrl-C anywhere before a disk is chosen or modified is a pre-write interrupt.
+    discovery_ctx: _DiscoveryContext | None = None
     try:
         spec0, issues0 = batch.parse_and_validate_batch(batch_path)
         if spec0 is None or issues0:
@@ -1027,42 +1073,43 @@ def _provision_full_medium(
         # 2. Discover target disk (with board discovery & bootloader when --usb),
         #    then inspect it read-only via the root child (--inspect).
         explicit_device = device is not None
-        inspection, discovery_ctx = _unpack_discovery_result(
-            _discover_and_inspect_target_disk(
-                device=device,
-                rpiboot=rpiboot,
-                gadget_dir=gadget_dir,
-                rpiboot_timeout_s=rpiboot_timeout_s,
-                facts_reader=facts_reader,
-                rpiboot_runner=rpiboot_runner,
-                inspector_runner=inspector_runner,
-                redactor=redactor,
-                progress_fn=emit,
-                settle_s=settle_s,
-                poll_interval_s=poll_interval_s,
-                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-                usb_port=usb_port,
-                board_suffix=board_suffix,
-                bootloader_mode=bootloader_mode,
-                run_bootloader=rpiboot,
-                root_img_path=prepared.root_img_path,
-                cache_dir=cache_dir,
-                bootloader_state_path=bootloader_state_path,
-                bootloader_config_path=bootloader_config_path,
-                sys_usb_root=sys_usb_root,
-                sys_block_root=sys_block_root,
-                board_timeout_s=board_timeout_s,
-                replug_prompt_after_s=replug_prompt_after_s,
-                replug_timeout_s=replug_timeout_s,
-                python_runner=python_runner,
-                monotonic=monotonic,
-                sleep_fn=sleep_fn,
-            ),
+        inspection, discovery_ctx = _discover_and_inspect_target_disk(
+            device=device,
             rpiboot=rpiboot,
+            gadget_dir=gadget_dir,
+            rpiboot_timeout_s=rpiboot_timeout_s,
+            facts_reader=facts_reader,
+            rpiboot_runner=rpiboot_runner,
+            inspector_runner=inspector_runner,
+            redactor=redactor,
+            progress_fn=emit,
+            settle_s=settle_s,
+            poll_interval_s=poll_interval_s,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            usb_port=usb_port,
+            board_suffix=board_suffix,
+            bootloader_mode=bootloader_mode,
+            run_bootloader=rpiboot,
+            root_img_path=prepared.root_img_path,
+            cache_dir=cache_dir,
+            bootloader_state_path=bootloader_state_path,
+            bootloader_config_path=bootloader_config_path,
+            sys_usb_root=sys_usb_root,
+            sys_block_root=sys_block_root,
+            board_timeout_s=board_timeout_s,
+            replug_prompt_after_s=replug_prompt_after_s,
+            replug_timeout_s=replug_timeout_s,
+            python_runner=python_runner,
+            monotonic=monotonic,
+            sleep_fn=sleep_fn,
         )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
         pre_probe = inspection.station_probe
+        if discovery_ctx.board is not None:
+            _assert_single_board_medium(
+                all_disks, board=discovery_ctx.board, sys_block_root=sys_block_root
+            )
         board_serial_suffix = (
             discovery_ctx.board.serial_suffix if discovery_ctx.board is not None else None
         )
@@ -1123,8 +1170,13 @@ def _provision_full_medium(
                 f"every station in batch {spec.batch_id!r} is already claimed or written"
             )
     except KeyboardInterrupt as exc:
+        if isinstance(exc, bootloader.BootloaderInterruptedError):
+            raise PreWriteInterruptError(str(exc)) from exc
         if not isinstance(exc, PreWriteInterruptError):
-            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+            note = _bootloader_changed_note(discovery_ctx)
+            raise PreWriteInterruptError(
+                f"cancelled before modifying medium (medium untouched){note}"
+            ) from exc
         raise
 
     station_spec = next(st for st in spec.stations if st.name == reservation.name)
@@ -1243,7 +1295,13 @@ def _provision_full_medium(
             board=discovery_ctx.board,
             bootloader_outcome=bl_outcome,
         )
-        conf = _parse_confirmation_answer(ask(prompt), overrides, action_label=mode)
+        try:
+            conf = _parse_confirmation_answer(ask(prompt), overrides, action_label=mode)
+        except WriteAbortedError as exc:
+            note = _bootloader_changed_note(discovery_ctx)
+            if note:
+                raise WriteAbortedError(f"{exc}{note}") from exc
+            raise
         confirmed_serial = conf.confirmed_serial
         confirmed_wipe_serial = conf.confirmed_wipe_serial
         confirmed_replace_serial = conf.confirmed_replace_serial
@@ -1928,7 +1986,10 @@ def _provision_full_medium(
                 if isinstance(exc, KeyboardInterrupt) and not isinstance(
                     exc, PreWriteInterruptError
                 ):
-                    raise PreWriteInterruptError("cancelled before modifying medium") from exc
+                    note = _bootloader_changed_note(discovery_ctx)
+                    raise PreWriteInterruptError(
+                        f"cancelled before modifying medium (medium untouched){note}"
+                    ) from exc
             elif is_replace and not write_completed:
                 # R13 (L1): a replacement write that fails BEFORE the replacement medium is
                 # written and read back leaves the old medium's token valid and revokes the
@@ -1939,7 +2000,10 @@ def _provision_full_medium(
             raise
     except KeyboardInterrupt as exc:
         if not child_started and not isinstance(exc, PreWriteInterruptError):
-            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+            note = _bootloader_changed_note(discovery_ctx)
+            raise PreWriteInterruptError(
+                f"cancelled before modifying medium (medium untouched){note}"
+            ) from exc
         raise
     finally:
         if not started_written and not fleet_registered:
@@ -2289,42 +2353,46 @@ def enrol_station(
         )
     except KeyboardInterrupt as exc:
         if not isinstance(exc, PreWriteInterruptError):
-            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+            raise PreWriteInterruptError(
+                "cancelled before modifying medium (medium untouched)"
+            ) from exc
         raise
     station_spec = next(st for st in spec.stations if st.name == reservation.name)
     enrolled_recorded = False
     child_started = False
+    discovery_ctx: _DiscoveryContext | None = None
     try:
         # 3. Discover and read-only inspect the target medium (reusing write's exact helper, F6).
         explicit_device = device is not None
-        inspection, discovery_ctx = _unpack_discovery_result(
-            _discover_and_inspect_target_disk(
-                device=device,
-                rpiboot=rpiboot,
-                gadget_dir=gadget_dir,
-                rpiboot_timeout_s=rpiboot_timeout_s,
-                facts_reader=facts_reader,
-                rpiboot_runner=rpiboot_runner,
-                inspector_runner=inspector_runner,
-                redactor=redactor,
-                progress_fn=emit,
-                settle_s=settle_s,
-                poll_interval_s=poll_interval_s,
-                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-                usb_port=usb_port,
-                board_suffix=board_suffix,
-                run_bootloader=False,
-                sys_usb_root=sys_usb_root,
-                sys_block_root=sys_block_root,
-                board_timeout_s=board_timeout_s,
-                monotonic=monotonic,
-                sleep_fn=sleep_fn,
-            ),
+        inspection, discovery_ctx = _discover_and_inspect_target_disk(
+            device=device,
             rpiboot=rpiboot,
+            gadget_dir=gadget_dir,
+            rpiboot_timeout_s=rpiboot_timeout_s,
+            facts_reader=facts_reader,
+            rpiboot_runner=rpiboot_runner,
+            inspector_runner=inspector_runner,
+            redactor=redactor,
+            progress_fn=emit,
+            settle_s=settle_s,
+            poll_interval_s=poll_interval_s,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            usb_port=usb_port,
+            board_suffix=board_suffix,
+            run_bootloader=False,
+            sys_usb_root=sys_usb_root,
+            sys_block_root=sys_block_root,
+            board_timeout_s=board_timeout_s,
+            monotonic=monotonic,
+            sleep_fn=sleep_fn,
         )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
         pre_probe = inspection.station_probe
+        if discovery_ctx.board is not None:
+            _assert_single_board_medium(
+                all_disks, board=discovery_ctx.board, sys_block_root=sys_block_root
+            )
         enrol_board_suffix = (
             discovery_ctx.board.serial_suffix if discovery_ctx.board is not None else None
         )
@@ -2825,7 +2893,10 @@ def enrol_station(
         )
     except KeyboardInterrupt as exc:
         if not child_started and not isinstance(exc, PreWriteInterruptError):
-            raise PreWriteInterruptError("cancelled before modifying medium") from exc
+            note = _bootloader_changed_note(discovery_ctx)
+            raise PreWriteInterruptError(
+                f"cancelled before modifying medium (medium untouched){note}"
+            ) from exc
         raise
     finally:
         if not enrolled_recorded:

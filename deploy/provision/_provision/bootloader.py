@@ -40,6 +40,7 @@ BOARD_SERIAL_SUFFIX_LEN: int = 6
 BOARD_WAIT_TIMEOUT_S: float = 60.0
 REPLUG_PROMPT_AFTER_S: float = 10.0
 REPLUG_WAIT_TIMEOUT_S: float = 120.0
+REPLUG_STABLE_S: float = 3.0
 BOOTLOADER_RPIBOOT_TIMEOUT_S: int = 120
 _TIMEOUT_EXIT_CODE: int = 124
 
@@ -85,6 +86,10 @@ ProgressFn = Callable[[str], None]
 
 class BootloaderError(RuntimeError):
     """Raised when USB board discovery or Pi 5 bootloader preparation/flashing fails."""
+
+
+class BootloaderInterruptedError(KeyboardInterrupt):
+    """Raised on Ctrl-C during or immediately after a Pi 5 bootloader update (M1, L1)."""
 
 
 @dataclass(frozen=True)
@@ -308,6 +313,7 @@ def wait_for_board_replug(
     sys_usb_root: Path = DEFAULT_SYS_USB_ROOT,
     prompt_after_s: float = REPLUG_PROMPT_AFTER_S,
     timeout_s: float = REPLUG_WAIT_TIMEOUT_S,
+    stable_s: float = REPLUG_STABLE_S,
     poll_interval_s: float = 0.25,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -319,6 +325,8 @@ def wait_for_board_replug(
     saw_absent = False
     prompted_replug = False
     want_serial = board.serial.strip().lower()
+    stable_devnum: str | None = None
+    stable_since: float | None = None
 
     while True:
         candidates = [
@@ -329,12 +337,26 @@ def wait_for_board_replug(
         ]
         if not candidates:
             saw_absent = True
+            stable_devnum = None
+            stable_since = None
         else:
             current = candidates[0]
-            # Accept if we saw the board leave and come back, or its USB devnum changed
-            # (proof of a fresh USB enumeration), or no devnum was exposed (test fixture).
-            if saw_absent or board.devnum is None or current.devnum != board.devnum:
+            if saw_absent:
                 return current
+            # M2: do not accept a lingering stage-2 recovery USB enumeration that is about
+            # to disconnect on recovery_reboot=1. Without seeing the board disappear first,
+            # require a different devnum (or unknown devnum) to remain present continuously
+            # for at least `stable_s` seconds.
+            if board.devnum is None or current.devnum != board.devnum:
+                now_present = monotonic()
+                if stable_since is None or current.devnum != stable_devnum:
+                    stable_devnum = current.devnum
+                    stable_since = now_present
+                elif (now_present - stable_since) >= stable_s:
+                    return current
+            else:
+                stable_devnum = None
+                stable_since = None
 
         elapsed = monotonic() - start
         if not prompted_replug and elapsed >= prompt_after_s and progress_fn is not None:
@@ -603,10 +625,6 @@ def build_bootloader_staging_dir(
             "bootloader config read back from built pieeprom.bin differs from expected D2 config"
         )
 
-    # Remove helper input files not needed by rpiboot (keep .rpi-eeprom-config only if needed;
-    # rpiboot ignores dotfiles, but keeping staging clean is even safer — actually tests may
-    # inspect .rpi-eeprom-config after build_bootloader_staging_dir, so leave hidden helper
-    # only if harmless; wait: rpiboot loads files by exact filename requests from recovery.bin!).
     pieeprom_sha256 = hashlib.sha256(pieeprom_out.read_bytes()).hexdigest()
     ts_value = int(time.time()) if now_ts is None else int(now_ts)
     sig_path.write_text(f"{pieeprom_sha256}\nts: {ts_value}\n", encoding="ascii")
@@ -683,6 +701,41 @@ def is_board_bootloader_current(cache_path: Path, *, serial: str, sha256: str) -
     return entry is not None and entry.get("sha256", "").lower() == sha256.lower()
 
 
+def _write_cache_unlocked(cache_path: Path, boards: Mapping[str, Mapping[str, str]]) -> None:
+    payload = (
+        json.dumps({"schema_version": 1, "boards": dict(boards)}, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    tmp_path = cache_path.with_name(f".{cache_path.name}.tmp.{os.getpid()}")
+    try:
+        fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, cache_path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise BootloaderError(f"cannot write bootloader cache {cache_path}: {exc}") from exc
+
+
+def invalidate_board_bootloader(cache_path: Path, *, serial: str) -> None:
+    """Remove any cached bootloader record for *serial* before starting a flash (M1)."""
+    if not cache_path.exists():
+        return
+    key = serial.strip().lower()
+    with _exclusive_cache_lock(cache_path):
+        boards = _read_cache_unlocked(cache_path)
+        if key in boards:
+            del boards[key]
+            _write_cache_unlocked(cache_path, boards)
+
+
 def record_board_bootloader(
     cache_path: Path,
     *,
@@ -698,26 +751,7 @@ def record_board_bootloader(
             "date": date,
             "updated_at": ledger.utc_now_iso(),
         }
-        payload = (
-            json.dumps({"schema_version": 1, "boards": boards}, indent=2, sort_keys=True) + "\n"
-        ).encode("utf-8")
-        tmp_path = cache_path.with_name(f".{cache_path.name}.tmp.{os.getpid()}")
-        try:
-            fd = os.open(
-                tmp_path,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-            )
-            try:
-                os.write(fd, payload)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp_path, cache_path)
-        except OSError as exc:
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-            raise BootloaderError(f"cannot write bootloader cache {cache_path}: {exc}") from exc
+        _write_cache_unlocked(cache_path, boards)
 
 
 # ── Flashing via rpiboot -j and metadata verification (R3) ───────────────────
@@ -913,15 +947,28 @@ def ensure_board_bootloader(
                 f"Updating Raspberry Pi 5 bootloader on board ...{board.serial_suffix} "
                 f"(port {board.usb_port}, release {built.date})..."
             )
-        flash_bootloader_rpiboot(
-            rpiboot_bin,
-            built,
-            board=board,
-            meta_dir=meta_dir,
-            timeout_s=rpiboot_timeout_s,
-            runner=rpiboot_runner,
-            redactor=redactor,
-        )
+        # M1: invalidate any prior cache entry BEFORE flashing so a failed or interrupted
+        # re-flash can never be mistaken for an up-to-date bootloader on the next auto run.
+        invalidate_board_bootloader(cache_path, serial=board.serial)
+        try:
+            flash_bootloader_rpiboot(
+                rpiboot_bin,
+                built,
+                board=board,
+                meta_dir=meta_dir,
+                timeout_s=rpiboot_timeout_s,
+                runner=rpiboot_runner,
+                redactor=redactor,
+            )
+        except KeyboardInterrupt as exc:
+            msg = (
+                f"cancelled during bootloader update on board ...{board.serial_suffix} "
+                f"(medium untouched; board bootloader update was interrupted and cache was "
+                f"cleared — {_recovery_hint(board)})"
+            )
+            if progress_fn is not None:
+                progress_fn(msg)
+            raise BootloaderInterruptedError(msg) from exc
         record_board_bootloader(
             cache_path,
             serial=board.serial,
@@ -935,16 +982,23 @@ def ensure_board_bootloader(
             f"Bootloader updated ({built.date}, sha256={built.sha256[:12]}...). "
             f"Waiting for board ...{board.serial_suffix} to return in USB boot mode..."
         )
-    returned_board = wait_for_board_replug(
-        board,
-        pinned_usb_port=pinned_usb_port,
-        sys_usb_root=sys_usb_root,
-        prompt_after_s=replug_prompt_after_s,
-        timeout_s=replug_timeout_s,
-        monotonic=monotonic,
-        sleep_fn=sleep_fn,
-        progress_fn=progress_fn,
-    )
+    try:
+        returned_board = wait_for_board_replug(
+            board,
+            pinned_usb_port=pinned_usb_port,
+            sys_usb_root=sys_usb_root,
+            prompt_after_s=replug_prompt_after_s,
+            timeout_s=replug_timeout_s,
+            monotonic=monotonic,
+            sleep_fn=sleep_fn,
+            progress_fn=progress_fn,
+        )
+    except KeyboardInterrupt as exc:
+        raise BootloaderInterruptedError(
+            f"cancelled while waiting for board ...{board.serial_suffix} to return "
+            f"(medium untouched; note: Raspberry Pi 5 bootloader ({built.date}) was already "
+            f"updated and cached — {_recovery_hint(board)})"
+        ) from exc
     return returned_board, BootloaderOutcome(
         mode=mode,
         status="written",

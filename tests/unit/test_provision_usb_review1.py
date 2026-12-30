@@ -733,21 +733,36 @@ class TestReview1LowFindings:
         built, cache_dir, batch_file, secret_helper = _setup_batch(
             tmp_path / "no_usb", include_rpi_eeprom=False
         )
-        for bad_kw in (
-            {"usb_port": "1-2.1"},
-            {"board_suffix": "ab1234"},
-            {"bootloader_mode": "never"},
-        ):
-            with pytest.raises(writer.WriteError, match="--usb"):
-                writer.write_station(
-                    batch_file,
-                    rpiboot=False,
-                    keyring_path=built.keyring_path,
-                    cache_dir=cache_dir,
-                    secret_command=[str(secret_helper)],
-                    facts_reader=list,
-                    **bad_kw,
-                )
+        with pytest.raises(writer.WriteError, match="--usb"):
+            writer.write_station(
+                batch_file,
+                rpiboot=False,
+                usb_port="1-2.1",
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=list,
+            )
+        with pytest.raises(writer.WriteError, match="--usb"):
+            writer.write_station(
+                batch_file,
+                rpiboot=False,
+                board_suffix="ab1234",
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=list,
+            )
+        with pytest.raises(writer.WriteError, match="--usb"):
+            writer.write_station(
+                batch_file,
+                rpiboot=False,
+                bootloader_mode="never",
+                keyring_path=built.keyring_path,
+                cache_dir=cache_dir,
+                secret_command=[str(secret_helper)],
+                facts_reader=list,
+            )
 
     def test_l6_second_medium_appearing_after_settle_is_still_refused_d5(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

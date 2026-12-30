@@ -201,14 +201,21 @@ class TestUsbWriteEndToEndR1ToR7:
         )
 
         rpiboot_cmds: list[list[str]] = []
-        active_disk: list[Any] = [other_disk]  # Another USB disk is already present on 1-9!
+        active_disk: list[Any] = []
         prompts_seen: list[str] = []
+        now = {"t": 0.0}
+
+        def _sleep_usb(dt_s: float) -> None:
+            now["t"] += max(dt_s, 0.5)
+            if not (usb_root / "1-2.1").exists():
+                _make_usb_board(usb_root, "1-2.1", serial=board_serial, devnum="11", speed="480")
 
         def _make_rpiboot_runner(target_disk: Any) -> Any:
             def _runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
                 rpiboot_cmds.append(list(cmd))
                 if "-j" in cmd:
-                    # Bootloader flash step: write metadata JSON and bump devnum to simulate reboot.
+                    # Bootloader flash step: write metadata JSON and remove sysfs entry so
+                    # wait_for_board_replug sees real board reboot and return.
                     d_idx = cmd.index("-d")
                     j_idx = cmd.index("-j")
                     sha = hashlib.sha256(
@@ -218,10 +225,11 @@ class TestUsbWriteEndToEndR1ToR7:
                         json.dumps({"EEPROM_UPDATE": "SUCCESS", "EEPROM_HASH": sha}),
                         encoding="utf-8",
                     )
-                    (usb_root / "1-2.1" / "devnum").write_text("11\n", encoding="ascii")
+                    shutil.rmtree(usb_root / "1-2.1")
                 else:
-                    # Mass-storage gadget step: expose the board's disk on port 1-2.1.
-                    active_disk.append(target_disk)
+                    # Mass-storage gadget step: expose both an unrelated new USB disk on port
+                    # 1-9 AND the target board's disk on port 1-2.1 to exercise port filtering.
+                    active_disk.extend([other_disk, target_disk])
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
             return _runner
@@ -254,6 +262,8 @@ class TestUsbWriteEndToEndR1ToR7:
             sys_usb_root=usb_root,
             settle_s=0.0,
             poll_interval_s=0.0,
+            monotonic=lambda: now["t"],
+            sleep_fn=_sleep_usb,
             _allow_sparse_file_for_tests=True,
         )
         assert len(prompts_seen) == 1
@@ -300,7 +310,7 @@ class TestUsbWriteEndToEndR1ToR7:
 
         # Run 2: same board, --bootloader auto -> SKIPS bootloader, only 1 rpiboot call!
         rpiboot_cmds.clear()
-        active_disk[:] = [other_disk]
+        active_disk.clear()
         res2 = writer.write_station(
             batch_file,
             rpiboot=True,
@@ -315,6 +325,8 @@ class TestUsbWriteEndToEndR1ToR7:
             sys_usb_root=usb_root,
             settle_s=0.0,
             poll_interval_s=0.0,
+            monotonic=lambda: now["t"],
+            sleep_fn=_sleep_usb,
             _allow_sparse_file_for_tests=True,
         )
         assert len(rpiboot_cmds) == 1
@@ -445,9 +457,20 @@ class TestUsbWriteEndToEndR1ToR7:
             "    is_block_device=False, is_regular_file=True, usb_port=cfg['other_port'],\n"
             ")\n"
             "appeared = {'yes': False}\n"
+            "now = {'t': 0.0}\n"
+            "def _sleep(dt_s):\n"
+            "    now['t'] += max(dt_s, 0.5)\n"
+            "    pdir = usb_root / cfg['port']\n"
+            "    if not pdir.exists():\n"
+            "        pdir.mkdir(parents=True, exist_ok=True)\n"
+            "        (pdir / 'idVendor').write_text('0a5c\\n', encoding='ascii')\n"
+            "        (pdir / 'idProduct').write_text('2712\\n', encoding='ascii')\n"
+            "        (pdir / 'serial').write_text(cfg['serial'] + '\\n', encoding='ascii')\n"
+            "        (pdir / 'devnum').write_text('99\\n', encoding='ascii')\n"
+            "        (pdir / 'speed').write_text('480\\n', encoding='ascii')\n"
             "def _facts():\n"
-            "    # Always expose the sibling port's disk too so cross-port filtering is proved.\n"
-            "    return [other_disk, my_disk] if appeared['yes'] else [other_disk]\n"
+            "    # Expose sibling + own disks only after rpiboot so port filtering is proved.\n"
+            "    return [other_disk, my_disk] if appeared['yes'] else []\n"
             "def _rpiboot(cmd, **_kw):\n"
             "    if '-j' in cmd:\n"
             "        d_idx, j_idx = cmd.index('-d'), cmd.index('-j')\n"
@@ -457,7 +480,7 @@ class TestUsbWriteEndToEndR1ToR7:
             "        (Path(cmd[j_idx+1]) / f\"{cfg['serial']}.json\").write_text(\n"
             "            meta, encoding='utf-8'\n"
             "        )\n"
-            "        (usb_root / cfg['port'] / 'devnum').write_text('99\\n', encoding='ascii')\n"
+            "        shutil.rmtree(usb_root / cfg['port'])\n"
             "    else:\n"
             "        appeared['yes'] = True\n"
             "    return subprocess.CompletedProcess(cmd, 0, b'', b'')\n"
@@ -472,6 +495,7 @@ class TestUsbWriteEndToEndR1ToR7:
             "    cache_dir=Path(cfg['cache_dir']), secret_command=[cfg['secret_helper']],\n"
             "    facts_reader=_facts, rpiboot_runner=_rpiboot, confirm_fn=lambda _p: 'y',\n"
             "    child_runner=_child, sys_usb_root=usb_root, settle_s=0.0, poll_interval_s=0.0,\n"
+            "    monotonic=lambda: now['t'], sleep_fn=_sleep,\n"
             "    _allow_sparse_file_for_tests=True,\n"
             ")\n"
             "print(json.dumps(res.to_dict()))\n",
@@ -657,6 +681,12 @@ class TestUsbWriteEndToEndR1ToR7:
 
         appeared = {"yes": False}
         bl_flashes = {"n": 0}
+        now = {"t": 0.0}
+
+        def _sleep_r4(dt_s: float) -> None:
+            now["t"] += max(dt_s, 0.5)
+            if not (usb_root / "1-2.1").exists():
+                _make_usb_board(usb_root, "1-2.1", serial=serial, devnum="2")
 
         def _facts() -> list[Any]:
             return [d_obj] if appeared["yes"] else []
@@ -672,7 +702,7 @@ class TestUsbWriteEndToEndR1ToR7:
                     json.dumps({"EEPROM_UPDATE": "SUCCESS", "EEPROM_HASH": sha}),
                     encoding="utf-8",
                 )
-                (usb_root / "1-2.1" / "devnum").write_text("2\n", encoding="ascii")
+                shutil.rmtree(usb_root / "1-2.1")
             else:
                 appeared["yes"] = True
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
@@ -696,6 +726,8 @@ class TestUsbWriteEndToEndR1ToR7:
                 sys_usb_root=usb_root,
                 settle_s=0.0,
                 poll_interval_s=0.0,
+                monotonic=lambda: now["t"],
+                sleep_fn=_sleep_r4,
                 _allow_sparse_file_for_tests=True,
             )
         with p_disk.open("rb") as fh:
