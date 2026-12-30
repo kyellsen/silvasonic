@@ -16,6 +16,7 @@ Wants=silvasonic-update-fetch.service
 Type=oneshot
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/local/sbin/silvasonic-update apply
+TimeoutStartSec=1800
 
 # Resource Limits & QoS (ADR-0020, R6, R10)
 MemoryHigh=128M

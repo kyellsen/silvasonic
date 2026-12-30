@@ -17,6 +17,7 @@ User=silvasonic-update-fetch
 Group=silvasonic-update-fetch
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/local/sbin/silvasonic-update fetch
+TimeoutStartSec=3600
 
 # Resource Limits & QoS (ADR-0020, R4, R10)
 MemoryHigh=96M

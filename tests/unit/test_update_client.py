@@ -2213,7 +2213,7 @@ class TestEndToEndPullUpdateAndControls:
             return tick["t"]
 
         body_l3, err_l3, _det_l3 = upd_fetch._fetch_channel_bytes(
-            "https://updates.example.invalid/v1/rpi5-arm64/stable.json",
+            url="https://updates.example.invalid/v1/rpi5-arm64/stable.json",
             user_agent="silvasonic-update/0.13.0",
             opener=_SlowOpener(),
             timeout_s=30.0,
@@ -2226,6 +2226,7 @@ class TestEndToEndPullUpdateAndControls:
         #    (b) HTTPS origin redirecting to a REACHABLE loopback HTTP server refuses BEFORE
         #        the target server sees any request!
         redir_tree = tmp_path / "redir-tree"
+        redir_tree.mkdir()
         (redir_tree / "ok.txt").write_bytes(b"HELLO")
         with (
             _LoopbackUpdateServer(redir_tree) as srv_target,
@@ -2253,7 +2254,7 @@ class TestEndToEndPullUpdateAndControls:
                 )
             assert srv_target.requests == []
 
-        # 5. M4 NetworkManager metered parsing (nmcli yes / guess-yes / yes (guessed) / no + busctl).
+        # 5. M4 NetworkManager metered parsing (nmcli yes/guess-yes/no + busctl).
         assert upd_fetch._parse_metered_output("yes\n") is True
         assert upd_fetch._parse_metered_output("guess-yes\n") is True
         assert upd_fetch._parse_metered_output("yes (guessed)\n") is True

@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,27 +88,23 @@ def build_user_agent(running_release: str | None) -> str:
     return f"silvasonic-update/{cleaned[:64]}"
 
 
+def _parse_metered_output(raw: str) -> bool | None:
+    """Parse ``nmcli`` or ``busctl`` metered output into True/False/None (R4)."""
+    for line in raw.splitlines():
+        val = line.strip().lower()
+        if not val:
+            continue
+        if ":" in val:
+            val = val.split(":", 1)[1].strip()
+        if val in ("yes", "yes (guessed)", "guess-yes", "guess_yes", "1", "3", "u 1", "u 3"):
+            return True
+        if val in ("no", "no (guessed)", "guess-no", "guess_no", "2", "4", "u 2", "u 4"):
+            return False
+    return None
+
+
 def default_is_metered() -> bool:
     """Return True if NetworkManager reports a metered or guessed-metered connection (R4)."""
-    nmcli = shutil.which("nmcli")
-    if nmcli is not None:
-        try:
-            proc = subprocess.run(
-                [nmcli, "-t", "-f", "METERED", "general"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=5.0,
-            )
-            if proc.returncode == 0:
-                val = proc.stdout.strip().lower()
-                if val.startswith("yes") or val in ("1", "3"):
-                    return True
-                if val.startswith("no") or val in ("2", "4"):
-                    return False
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-
     busctl = shutil.which("busctl")
     if busctl is not None:
         try:
@@ -126,11 +123,32 @@ def default_is_metered() -> bool:
                 timeout=5.0,
             )
             if proc.returncode == 0:
-                parts = proc.stdout.strip().split()
-                if parts and parts[-1] in ("1", "3"):
-                    return True
+                parsed = _parse_metered_output(proc.stdout)
+                if parsed is not None:
+                    return parsed
         except (OSError, subprocess.TimeoutExpired):
             pass
+
+    nmcli = shutil.which("nmcli")
+    if nmcli is not None:
+        for cmd in (
+            [nmcli, "-t", "-f", "METERED", "general"],
+            [nmcli, "-t", "-f", "GENERAL.METERED", "device", "show"],
+        ):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5.0,
+                )
+                if proc.returncode == 0:
+                    parsed = _parse_metered_output(proc.stdout)
+                    if parsed is not None:
+                        return parsed
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     return False
 
 
@@ -154,7 +172,9 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     def __init__(self, *, allow_loopback_http: bool) -> None:
         super().__init__()
         self._allow_loopback_http = allow_loopback_http
-        self._hops = 0
+        self._hops_by_req: weakref.WeakKeyDictionary[urllib.request.Request, int] = (
+            weakref.WeakKeyDictionary()
+        )
 
     def redirect_request(
         self,
@@ -165,8 +185,8 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: http.client.HTTPMessage,
         newurl: str,
     ) -> urllib.request.Request | None:
-        self._hops += 1
-        if self._hops > MAX_REDIRECTS:
+        hops = self._hops_by_req.get(req, 0) + 1
+        if hops > MAX_REDIRECTS:
             raise urllib.error.HTTPError(
                 req.full_url, code, f"too many redirects (> {MAX_REDIRECTS})", headers, fp
             )
@@ -184,6 +204,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             )
         new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
         if new_req is not None:
+            self._hops_by_req[new_req] = hops
             # Never carry Range/Host across an unexpected host change if urllib stripped/kept it.
             ua = req.get_header("User-agent")
             if ua:
@@ -370,8 +391,10 @@ def _fetch_channel_bytes(
     user_agent: str,
     opener: urllib.request.OpenerDirector,
     timeout_s: float,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> tuple[bytes | None, str | None, str]:
-    """Fetch channel JSON envelope bounded to 64 KiB and 30 s (R1)."""
+    """Fetch channel JSON envelope bounded to 64 KiB and total ``timeout_s`` deadline (R1, L3)."""
+    deadline = monotonic() + timeout_s
     req = urllib.request.Request(
         url,
         headers={
@@ -382,13 +405,22 @@ def _fetch_channel_bytes(
         method="GET",
     )
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
+        rem_open = deadline - monotonic()
+        if rem_open <= 0:
+            return None, "network_unreachable", "channel check exceeded total timeout"
+        with opener.open(req, timeout=rem_open) as resp:
             status = getattr(resp, "status", 200)
             if status != 200:
                 return None, "fetch_failed", f"HTTP {status} fetching channel"
             chunks: list[bytes] = []
             total = 0
             while True:
+                if monotonic() > deadline:
+                    return (
+                        None,
+                        "network_unreachable",
+                        f"channel check exceeded {timeout_s:.0f} s deadline",
+                    )
                 chunk = resp.read(16384)
                 if not chunk:
                     break
@@ -414,6 +446,7 @@ def _download_resumable_file(
     expected_sha256: str,
     expected_size: int | None,
     max_size_bytes: int,
+    space_limit_bytes: int | None = None,
     rate_limit_kib: int,
     user_agent: str,
     opener: urllib.request.OpenerDirector,
@@ -525,20 +558,32 @@ def _download_resumable_file(
         elif status == 200:
             # Server sent full body from 0 (either fresh download or Range unsupported).
             cl_raw = resp.headers.get("Content-Length")
-            if cl_raw is not None and cl_raw.strip().isdigit() and int(cl_raw.strip()) > size_limit:
-                with contextlib.suppress(OSError):
-                    part_path.unlink()
-                return (
-                    False,
-                    "download_size_exceeded",
-                    f"Content-Length {cl_raw.strip()} exceeds signed size {size_limit}",
-                    None,
-                )
+            if cl_raw is not None and cl_raw.strip().isdigit():
+                cl_int = int(cl_raw.strip())
+                if space_limit_bytes is not None and cl_int > space_limit_bytes:
+                    with contextlib.suppress(OSError):
+                        part_path.unlink()
+                    return (
+                        False,
+                        "insufficient_space",
+                        f"Content-Length {cl_int} exceeds free space budget {space_limit_bytes}",
+                        None,
+                    )
+                if cl_int > size_limit:
+                    with contextlib.suppress(OSError):
+                        part_path.unlink()
+                    return (
+                        False,
+                        "download_size_exceeded",
+                        f"Content-Length {cl_int} exceeds signed size {size_limit}",
+                        None,
+                    )
             open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC
             total_written = 0
         else:
             return False, "fetch_failed", f"unexpected HTTP status {status}", None
 
+        last_reported_pct = -5
         fd = os.open(part_path, open_flags, 0o644)
         try:
             with os.fdopen(fd, "wb") as out_fh:
@@ -566,6 +611,16 @@ def _download_resumable_file(
                     if not chunk:
                         break
                     total_written += len(chunk)
+                    if space_limit_bytes is not None and total_written > space_limit_bytes:
+                        out_fh.close()
+                        with contextlib.suppress(OSError):
+                            part_path.unlink()
+                        return (
+                            False,
+                            "insufficient_space",
+                            f"download exceeded free space reserve ({space_limit_bytes} bytes)",
+                            None,
+                        )
                     if total_written > size_limit:
                         out_fh.close()
                         with contextlib.suppress(OSError):
@@ -579,7 +634,10 @@ def _download_resumable_file(
                     out_fh.write(chunk)
                     session_bytes += len(chunk)
                     if on_progress is not None and size_limit > 0:
-                        on_progress(min(99, int(total_written * 100 // size_limit)))
+                        pct_now = min(99, int(total_written * 100 // size_limit))
+                        if pct_now >= last_reported_pct + 5:
+                            last_reported_pct = pct_now
+                            on_progress(pct_now)
 
                     # Token-bucket pacing to honour SILVASONIC_UPDATE_RATE_LIMIT_KIB (R4).
                     expected_elapsed = session_bytes / float(bytes_per_sec)
@@ -787,6 +845,7 @@ def run_fetch(
         user_agent=ua,
         opener=opener,
         timeout_s=env.http_timeout_s,
+        monotonic=env.monotonic,
     )
     if raw_channel is None:
         new_failures = prev_failures + 1
@@ -1127,6 +1186,14 @@ def run_fetch(
             )
             return res
 
+        # L2: compute exact headroom above the 3 GiB / 5 % reserve so unsized models cannot
+        # download past the reserve.
+        d_total, d_free = env.disk_usage(env.spool_dir)
+        reserve = max(
+            MIN_FREE_BYTES_AFTER_DOWNLOAD, int(d_total * MIN_FREE_FRACTION_AFTER_DOWNLOAD)
+        )
+        model_space_limit = max(0, part_sz + max(0, d_free - reserve))
+
         model_url = f"{validated_url}/v1/models/{model.sha256}"
         m_ok, m_reason, m_detail, m_pct = _download_resumable_file(
             url=model_url,
@@ -1134,6 +1201,7 @@ def run_fetch(
             expected_sha256=model.sha256,
             expected_size=model.size_bytes,
             max_size_bytes=DEFAULT_MAX_MODEL_BYTES,
+            space_limit_bytes=model_space_limit,
             rate_limit_kib=cfg.rate_limit_kib,
             user_agent=ua,
             opener=opener,
