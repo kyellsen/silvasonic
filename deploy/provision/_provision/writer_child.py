@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -23,6 +24,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -2651,6 +2653,41 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_PR_SET_PDEATHSIG: int = 1
+
+
+def install_parent_death_signal(sig: int = signal.SIGTERM) -> bool:
+    """Ask the Linux kernel to send *sig* when the parent process exits (mass1 R12).
+
+    Guards against the ``fork``/``prctl`` race by recording ``os.getppid()``
+    before calling ``prctl(PR_SET_PDEATHSIG, sig)`` and exiting immediately if
+    the parent already disappeared in the meantime.
+    """
+    if sys.platform != "linux":
+        return False
+    initial_ppid = os.getppid()
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        ]
+        prctl.restype = ctypes.c_int
+        rc = prctl(_PR_SET_PDEATHSIG, ctypes.c_ulong(sig), 0, 0, 0)
+    except OSError:
+        return False
+    if rc != 0:
+        return False
+    # If the parent exited before prctl ran, our parent PID changed (typically to 1 or a subreaper).
+    if os.getppid() != initial_ppid:
+        raise SystemExit(128 + sig)
+    return True
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint for privileged ``writer_child.py`` modes via ``sudo``.
 
@@ -2658,6 +2695,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ``--bootloader-card-plan``. Always enforces real block-device mode
     (``_allow_sparse_file_for_tests=False``).
     """
+    install_parent_death_signal()
     args = _build_cli_parser().parse_args(argv)
     redactor = SecretRedactor()
     try:

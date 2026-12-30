@@ -315,6 +315,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: fake_time["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
+            max_polls=500,
             _allow_sparse_file_for_tests=True,
         )
 
@@ -488,6 +489,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
+            max_polls=500,
             _allow_sparse_file_for_tests=True,
         )
 
@@ -603,6 +605,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
+            max_polls=500,
             _allow_sparse_file_for_tests=True,
         )
 
@@ -723,6 +726,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep2,
             install_sigint_handler=False,
+            max_polls=500,
             _allow_sparse_file_for_tests=True,
         )
         assert res2.exit_code == 0
@@ -863,6 +867,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
+            max_polls=500,
             interrupt_counter=sigint_counts,
             _allow_sparse_file_for_tests=True,
         )

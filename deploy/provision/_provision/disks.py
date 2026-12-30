@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from _provision import ensure_repo_import_paths
+from _provision import ensure_repo_import_paths, poll
 from _provision.secrets import SecretRedactor, run_clean_subprocess
 
 ensure_repo_import_paths()
@@ -1004,14 +1004,23 @@ def wait_for_new_disk(
     poll_interval_s: float = 0.5,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    stop_check: Callable[[], bool] | None = None,
+    max_polls: int | None = None,
 ) -> list[DiskInfo]:
     """Poll *facts_reader* until newly inserted disk(s) appear and stabilize; return latest poll."""
-    deadline = monotonic() + timeout_s
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=timeout_s,
+        max_polls=max_polls,
+        stop_check=stop_check,
+    )
     seen_names: list[str] = []
     seen_disks: list[DiskInfo] = []
-    stable_since = monotonic()
+    stable_since = budget.start
 
-    while monotonic() < deadline:
+    while not budget.expired():
+        if budget.should_stop():
+            return seen_disks
         current = find_new_disks(before, facts_reader())
         if disk_filter is not None:
             current = [d for d in current if disk_filter(d)]
@@ -1024,7 +1033,8 @@ def wait_for_new_disk(
             seen_disks = current
             if seen_disks and (monotonic() - stable_since) >= settle_s:
                 return seen_disks
-        sleep_fn(poll_interval_s)
+        budget.record_poll("wait_for_new_disk")
+        budget.sleep_and_track(sleep_fn, poll_interval_s)
     return seen_disks
 
 

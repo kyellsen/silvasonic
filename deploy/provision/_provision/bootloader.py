@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from _provision import ledger, staging
+from _provision import ledger, poll, staging
 from _provision.secrets import SecretRedactor, run_clean_subprocess
 
 #: Broadcom BCM2712 (Raspberry Pi 5) USB boot ROM vendor and product IDs (hex, lowercase).
@@ -245,6 +245,8 @@ def wait_for_rpiboot_board(
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     progress_fn: ProgressFn | None = None,
+    stop_check: Callable[[], bool] | None = None,
+    max_polls: int | None = None,
 ) -> UsbBootBoard:
     """Find one Raspberry Pi 5 in USB boot mode via sysfs before any ``sudo`` (R2)."""
     if board_suffix is not None and not board_suffix.strip().lstrip("."):
@@ -252,10 +254,19 @@ def wait_for_rpiboot_board(
     if usb_port is not None and not usb_port.strip():
         raise BootloaderError("--usb-port must not be empty")
 
-    deadline = monotonic() + timeout_s
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=timeout_s,
+        max_polls=max_polls,
+        stop_check=stop_check,
+    )
     prompted = False
 
     while True:
+        if budget.should_stop():
+            raise BootloaderInterruptedError(
+                "stopped while waiting for a Raspberry Pi 5 in USB boot mode"
+            )
         all_boards = list_rpiboot_boards(sys_usb_root=sys_usb_root)
         matched = _filter_boards(all_boards, usb_port=usb_port, board_suffix=board_suffix)
 
@@ -275,7 +286,7 @@ def wait_for_rpiboot_board(
                 "pass --usb-port <port> or more trailing characters to --board"
             )
 
-        if monotonic() >= deadline:
+        if budget.expired():
             secs = round(timeout_s)
             if usb_port is not None or board_suffix is not None:
                 sel_parts = [
@@ -302,13 +313,14 @@ def wait_for_rpiboot_board(
                 "to this workstation, and try again"
             )
 
+        budget.record_poll("wait_for_rpiboot_board")
         if not prompted and progress_fn is not None:
             progress_fn(
                 "Waiting for a Raspberry Pi 5 in USB boot mode "
                 "(unplug power, hold its power button, connect USB-C)..."
             )
             prompted = True
-        sleep_fn(poll_interval_s)
+        budget.sleep_and_track(sleep_fn, poll_interval_s)
 
 
 def wait_for_board_replug(
@@ -324,10 +336,15 @@ def wait_for_board_replug(
     sleep_fn: Callable[[float], None] = time.sleep,
     progress_fn: ProgressFn | None = None,
     stop_check: Callable[[], bool] | None = None,
+    max_polls: int | None = None,
 ) -> UsbBootBoard:
     """Wait for *board*'s serial to re-enter USB boot mode after flashing bootloader (D4)."""
-    start = monotonic()
-    deadline = start + timeout_s
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=timeout_s,
+        max_polls=max_polls,
+        stop_check=stop_check,
+    )
     saw_absent = False
     prompted_replug = False
     want_serial = board.serial.strip().lower()
@@ -335,7 +352,7 @@ def wait_for_board_replug(
     stable_since: float | None = None
 
     while True:
-        if stop_check is not None and stop_check():
+        if budget.should_stop():
             raise BootloaderInterruptedError(
                 f"stopped while waiting for board ...{board.serial_suffix} to return in USB "
                 "boot mode (bootloader is already updated and cached)"
@@ -369,7 +386,7 @@ def wait_for_board_replug(
                 stable_devnum = None
                 stable_since = None
 
-        elapsed = monotonic() - start
+        elapsed = budget.elapsed()
         if not prompted_replug and elapsed >= prompt_after_s and progress_fn is not None:
             progress_fn(
                 f"Board ...{board.serial_suffix} not back in USB boot mode yet: "
@@ -377,14 +394,15 @@ def wait_for_board_replug(
             )
             prompted_replug = True
 
-        if monotonic() >= deadline:
+        if budget.expired():
             raise BootloaderError(
                 f"board ...{board.serial_suffix} did not return in USB boot mode within "
                 f"{round(timeout_s)} s after bootloader update; its bootloader is already "
                 "updated and cached — unplug USB-C, hold the power button, reconnect USB-C, "
                 "and repeat the command to write the medium"
             )
-        sleep_fn(poll_interval_s)
+        budget.record_poll("wait_for_board_replug")
+        budget.sleep_and_track(sleep_fn, poll_interval_s)
 
 
 # ── Bootloader configuration (D2) ────────────────────────────────────────────

@@ -10,6 +10,7 @@ following (R0).
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import csv
 import io
@@ -36,6 +37,7 @@ from _provision import (
     fleet_client,
     ledger,
     lifecycle,
+    poll,
     staging,
     writer,
     writer_child,
@@ -57,6 +59,9 @@ DEFAULT_PARALLEL: int = 4
 
 #: Default sudo timestamp refresh interval in seconds (mass1 R3).
 DEFAULT_SUDO_REFRESH_INTERVAL_S: float = 60.0
+
+#: Default maximum wall time for a single series command on the injected clock (mass1 R12).
+DEFAULT_SERIES_MAX_WAIT_S: float = 24.0 * 3600.0
 
 
 class SeriesError(RuntimeError):
@@ -818,6 +823,9 @@ def write_many(
     sleep_fn: Callable[[float], None] = time.sleep,
     install_sigint_handler: bool = True,
     interrupt_counter: list[int] | None = None,
+    stop_check: Callable[[], bool] | None = None,
+    max_wait_s: float = DEFAULT_SERIES_MAX_WAIT_S,
+    max_polls: int | None = None,
     stop_after_idle_polls: int | None = None,
     follow_timeout_s: float = lifecycle.FOLLOW_TIMEOUT_S,
     follow_poll_interval_s: float | None = None,
@@ -1025,6 +1033,17 @@ def write_many(
             if p.poll() is None:
                 with contextlib.suppress(OSError):
                     p.terminate()
+        for p in targets:
+            if p.poll() is None:
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    p.wait(timeout=1.0)
+            if p.poll() is None:
+                with contextlib.suppress(OSError):
+                    p.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    p.wait(timeout=0.5)
+
+    atexit.register(_terminate_running_popens)
 
     def _check_interrupts(active_count: int) -> tuple[bool, bool]:
         nonlocal soft_stop_announced, hard_stop_announced
@@ -1132,6 +1151,10 @@ def write_many(
                 register_popen=_register_popen,
                 check_interrupts=_check_interrupts,
                 handle_sudo_reauth=_handle_sudo_reauth_if_needed,
+                stop_check=stop_check,
+                max_wait_s=max_wait_s,
+                max_polls=max_polls,
+                terminate_popens=_terminate_running_popens,
                 stop_after_idle_polls=stop_after_idle_polls,
                 _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             )
@@ -1186,10 +1209,16 @@ def write_many(
                 handle_sudo_reauth=_handle_sudo_reauth_if_needed,
                 hard_stop_event=hard_stop_event,
                 sigint_counts=sigint_counts,
+                stop_check=stop_check,
+                max_wait_s=max_wait_s,
+                max_polls=max_polls,
+                terminate_popens=_terminate_running_popens,
                 stop_after_idle_polls=stop_after_idle_polls,
                 _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             )
     finally:
+        _terminate_running_popens()
+        atexit.unregister(_terminate_running_popens)
         active_sudo.stop_keepalive()
         _restore_sigint(prev_sigint, installed_sigint)
 
@@ -1336,10 +1365,20 @@ def _run_readers_loop(
     register_popen: writer.PopenRegisterFn,
     check_interrupts: Callable[[int], tuple[bool, bool]],
     handle_sudo_reauth: Callable[[Mapping[str, threading.Thread]], bool],
+    stop_check: Callable[[], bool] | None,
+    max_wait_s: float,
+    max_polls: int | None,
+    terminate_popens: Callable[[], None],
     stop_after_idle_polls: int | None,
     _allow_sparse_file_for_tests: bool,
 ) -> None:
     """Discover cards inserted after confirmation into numbered readers and write in parallel."""
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=max_wait_s,
+        max_polls=max_polls,
+        stop_check=stop_check,
+    )
     # D3: baseline snapshot of readers already holding media BEFORE confirmation.
     baseline_disks = facts_reader()
     reader_state: dict[
@@ -1509,13 +1548,14 @@ def _run_readers_loop(
 
         if not handle_sudo_reauth(active_threads):
             for thr in list(active_threads.values()):
-                thr.join()
+                thr.join(timeout=5.0)
             return
 
         with state_lock:
             done_so_far = len(written_records)
 
-        if (soft_stop or done_so_far >= target_count) and not active_threads:
+        external_stop = budget.should_stop() or budget.expired()
+        if (soft_stop or external_stop or done_so_far >= target_count) and not active_threads:
             return
 
         # Poll current disks (R1: empty multi-slot disks have size_bytes == 0 -> not media).
@@ -1545,6 +1585,7 @@ def _run_readers_loop(
         started_any = False
         if (
             not soft_stop
+            and not external_stop
             and not active_sudo.reauth_needed
             and (done_so_far + len(active_threads)) < target_count
             and len(active_threads) < parallel
@@ -1675,7 +1716,14 @@ def _run_readers_loop(
             if stop_after_idle_polls is not None and idle_polls >= stop_after_idle_polls:
                 return
 
-        sleep_fn(poll_interval_s)
+        try:
+            budget.record_poll("write_many(readers)")
+        except poll.PollCapExceededError:
+            terminate_popens()
+            for thr in list(active_threads.values()):
+                thr.join(timeout=5.0)
+            raise
+        budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
 
 
 # ── USB-C series loop (R0, R2, D3, D3a, R5, R7) ─────────────────────────────
@@ -1731,10 +1779,20 @@ def _run_usb_loop(
     handle_sudo_reauth: Callable[[Mapping[str, threading.Thread]], bool],
     hard_stop_event: threading.Event,
     sigint_counts: list[int],
+    stop_check: Callable[[], bool] | None,
+    max_wait_s: float,
+    max_polls: int | None,
+    terminate_popens: Callable[[], None],
     stop_after_idle_polls: int | None,
     _allow_sparse_file_for_tests: bool,
 ) -> None:
     """Discover Pi 5 boards in USB boot mode, flash bootloader, write medium in parallel (R0)."""
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=max_wait_s,
+        max_polls=max_polls,
+        stop_check=stop_check,
+    )
     finished_board_serials: set[str] = set()
     active_board_serials: set[str] = set()
     active_threads: dict[str, threading.Thread] = {}
@@ -1840,6 +1898,7 @@ def _run_usb_loop(
                 poll_interval_s=poll_interval_s,
                 monotonic=monotonic,
                 sleep_fn=sleep_fn,
+                stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
             )
             if not appeared:
                 reason = (
@@ -2117,13 +2176,14 @@ def _run_usb_loop(
 
         if not handle_sudo_reauth(active_threads):
             for thr in list(active_threads.values()):
-                thr.join()
+                thr.join(timeout=5.0)
             return
 
         with state_lock:
             done_so_far = len(written_records)
 
-        if (soft_stop or done_so_far >= target_count) and not active_threads:
+        external_stop = budget.should_stop() or budget.expired()
+        if (soft_stop or external_stop or done_so_far >= target_count) and not active_threads:
             return
 
         boards_now = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
@@ -2138,6 +2198,7 @@ def _run_usb_loop(
         started_any = False
         if (
             not soft_stop
+            and not external_stop
             and not active_sudo.reauth_needed
             and (done_so_far + len(active_threads)) < target_count
             and len(active_threads) < parallel
@@ -2181,7 +2242,15 @@ def _run_usb_loop(
             if stop_after_idle_polls is not None and idle_polls >= stop_after_idle_polls:
                 return
 
-        sleep_fn(poll_interval_s)
+        try:
+            budget.record_poll("write_many(usb)")
+        except poll.PollCapExceededError:
+            hard_stop_event.set()
+            terminate_popens()
+            for thr in list(active_threads.values()):
+                thr.join(timeout=5.0)
+            raise
+        budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
 
 
 # ── D3a: provision.py bootloader <batch or bundle> ───────────────────────────
@@ -2272,6 +2341,9 @@ def flash_bootloaders_many(
     sleep_fn: Callable[[float], None] = time.sleep,
     install_sigint_handler: bool = True,
     interrupt_counter: list[int] | None = None,
+    stop_check: Callable[[], bool] | None = None,
+    max_wait_s: float = DEFAULT_SERIES_MAX_WAIT_S,
+    max_polls: int | None = None,
     stop_after_idle_polls: int | None = None,
 ) -> BootloaderSeriesResult:
     """Update Pi 5 bootloaders on boards without media in USB boot mode (mass1 D3a).
@@ -2365,6 +2437,12 @@ def flash_bootloaders_many(
     results: list[BootloaderBoardResult] = []
     idle_polls = 0
     soft_announced = False
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=max_wait_s,
+        max_polls=max_polls,
+        stop_check=stop_check,
+    )
 
     def _worker_flash(board: bootloader.UsbBootBoard) -> None:
         skey = board.serial.strip().lower()
@@ -2497,7 +2575,8 @@ def flash_bootloaders_many(
             with state_lock:
                 done_ok = sum(1 for r in results if r.status in {"written", "already_current"})
 
-            if count is not None and done_ok >= count and not active_threads:
+            external_stop = budget.should_stop() or budget.expired()
+            if (external_stop or (count is not None and done_ok >= count)) and not active_threads:
                 break
 
             boards_now = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
@@ -2510,6 +2589,7 @@ def flash_bootloaders_many(
             started_any = False
             if (
                 sigint_counts[0] == 0
+                and not external_stop
                 and not active_sudo.reauth_needed
                 and len(active_threads) < parallel
                 and (count is None or (done_ok + len(active_threads)) < count)
@@ -2543,7 +2623,13 @@ def flash_bootloaders_many(
                 if stop_after_idle_polls is not None and idle_polls >= stop_after_idle_polls:
                     break
 
-            sleep_fn(poll_interval_s)
+            try:
+                budget.record_poll("flash_bootloaders_many")
+            except poll.PollCapExceededError:
+                for thr in list(active_threads.values()):
+                    thr.join(timeout=5.0)
+                raise
+            budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
     finally:
         active_sudo.stop_keepalive()
         _restore_sigint(prev_sigint, installed_sigint)

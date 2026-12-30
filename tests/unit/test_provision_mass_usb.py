@@ -356,6 +356,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
+            max_polls=500,
             follow_poll_interval_s=1.0,
             _allow_sparse_file_for_tests=True,
         )
@@ -482,6 +483,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
+            max_polls=500,
             stop_after_idle_polls=3,
             _allow_sparse_file_for_tests=True,
         )
@@ -549,6 +551,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             monotonic=lambda: now["t"],
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
+            max_polls=500,
         )
         assert res.exit_code == 0
         assert res.total_recorded_boards == 2
@@ -573,6 +576,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             monotonic=lambda: now["t"],
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
+            max_polls=500,
         )
         assert res2.exit_code == 0
         assert flashed_serials == []
@@ -649,6 +653,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
                 bp,
                 fleet_transport=_transport,
                 install_sigint_handler=False,
+                max_polls=500,
                 poll_interval_s=0.0,
                 monotonic=lambda: clk["t"],
                 sleep_fn=_adv_sleep,

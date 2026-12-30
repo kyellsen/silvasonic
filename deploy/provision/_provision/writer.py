@@ -376,7 +376,8 @@ def _run_sudo_child_json(
                         f"Interrupt received; waiting for privileged {label} child to finish..."
                     )
                 consecutive_kbi = 0
-                while True:
+                interrupt_deadline = time.monotonic() + 15.0
+                while time.monotonic() < interrupt_deadline:
                     try:
                         raw_line = next(popen.stderr)
                         consecutive_kbi = 0
@@ -400,14 +401,27 @@ def _run_sudo_child_json(
                     stderr_lines.append(line)
                     if progress_fn is not None and line:
                         progress_fn(line)
-                while popen.poll() is None:
+                wait_rounds = 0
+                while (
+                    popen.poll() is None
+                    and time.monotonic() < interrupt_deadline
+                    and wait_rounds < 60
+                ):
+                    wait_rounds += 1
                     try:
-                        popen.wait()
+                        popen.wait(timeout=0.5)
                     except (subprocess.TimeoutExpired, KeyboardInterrupt):
                         continue
                     except OSError:
                         break
-                while out_thread.is_alive():
+                if popen.poll() is None:
+                    with contextlib.suppress(OSError):
+                        popen.kill()
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+                        popen.wait(timeout=1.0)
+                join_rounds = 0
+                while out_thread.is_alive() and join_rounds < 10:
+                    join_rounds += 1
                     try:
                         out_thread.join(timeout=0.5)
                     except KeyboardInterrupt:
@@ -418,6 +432,18 @@ def _run_sudo_child_json(
                     ) from exc
                 raise
             finally:
+                if popen.poll() is None:
+                    with contextlib.suppress(OSError):
+                        popen.terminate()
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+                        popen.wait(timeout=2.0)
+                    if popen.poll() is None:
+                        with contextlib.suppress(OSError):
+                            popen.kill()
+                        with contextlib.suppress(
+                            OSError, subprocess.TimeoutExpired, KeyboardInterrupt
+                        ):
+                            popen.wait(timeout=1.0)
                 if popen_register is not None:
                     popen_register(None)
         stdout_bytes = b"".join(stdout_chunks)

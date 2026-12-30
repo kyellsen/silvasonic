@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from _provision import batch, fleet_client, ledger
+from _provision import batch, fleet_client, ledger, poll
 from _provision.secrets import SecretRedactor, sanitize_terminal_text
 
 ConfirmFn = Callable[[str], str]
@@ -2246,6 +2246,7 @@ def follow_station_first_boot(
     sleep_fn: Callable[[float], None] = time.sleep,
     install_sigint_handler: bool = True,
     stop_check: Callable[[], bool] | None = None,
+    max_polls: int | None = None,
 ) -> FollowResult:
     """Follow one station's first boot using ``status``'s fleet client until accepted (R7a).
 
@@ -2321,8 +2322,14 @@ def follow_station_first_boot(
             installed_handler = True
 
     effective_poll_s = FOLLOW_POLL_INTERVAL_S if poll_interval_s is None else poll_interval_s
-    start = monotonic()
-    deadline = start + max(0.0, timeout_s)
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=timeout_s,
+        max_polls=max_polls,
+        stop_check=_should_stop,
+    )
+    start = budget.start
+    deadline = budget.deadline if budget.deadline is not None else start + max(0.0, timeout_s)
     last_state = "waiting"
     last_conn_issue: str | None = None
     ever_queried_server = False
@@ -2507,7 +2514,7 @@ def follow_station_first_boot(
                 )
 
             now_t = monotonic()
-            if now_t >= deadline:
+            if budget.expired():
                 _emit(
                     f"{clean_name}: follow timed out after {round(timeout_s / 60)} minutes "
                     f"(last state: {last_state}). Pick up later with '{pickup_hint}'."
@@ -2526,14 +2533,26 @@ def follow_station_first_boot(
                     lines=tuple(emitted),
                 )
 
+            budget.record_poll("follow_station_first_boot")
             step_s = min(effective_poll_s, max(0.0, deadline - now_t))
             if sleep_fn is time.sleep:
                 # Sleep in short slices so a SIGINT flag stops promptly without raising.
-                wake_at = monotonic() + step_s
-                while not _should_stop() and monotonic() < wake_at:
-                    sleep_fn(min(0.25, max(0.0, wake_at - monotonic())))
+                def _sliced_sleep(total_s: float) -> None:
+                    wake_at = monotonic() + total_s
+                    slice_stagnant = 0
+                    while not _should_stop() and monotonic() < wake_at:
+                        t_b = monotonic()
+                        sleep_fn(min(0.25, max(0.0, wake_at - t_b)))
+                        if monotonic() <= t_b:
+                            slice_stagnant += 1
+                            if slice_stagnant >= 16:
+                                break
+                        else:
+                            slice_stagnant = 0
+
+                budget.sleep_and_track(_sliced_sleep, step_s)
             else:
-                sleep_fn(step_s)
+                budget.sleep_and_track(sleep_fn, step_s)
     finally:
         if installed_handler and prev_sigint is not None:
             with contextlib.suppress(OSError, ValueError):
@@ -2553,6 +2572,8 @@ def follow_batch_station(
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     install_sigint_handler: bool = True,
+    stop_check: Callable[[], bool] | None = None,
+    max_polls: int | None = None,
 ) -> FollowResult:
     """Resolve *station_name* from *batch_path* and its ledger, then follow its first boot (R7a)."""
     active_redactor = redactor if redactor is not None else SecretRedactor()
@@ -2601,6 +2622,8 @@ def follow_batch_station(
         monotonic=monotonic,
         sleep_fn=sleep_fn,
         install_sigint_handler=install_sigint_handler,
+        stop_check=stop_check,
+        max_polls=max_polls,
     )
 
 
@@ -2640,6 +2663,7 @@ def follow_batch_first_boots(
     sleep_fn: Callable[[float], None] = time.sleep,
     install_sigint_handler: bool = True,
     stop_check: Callable[[], bool] | None = None,
+    max_polls: int | None = None,
 ) -> BatchFollowResult:
     """Follow the first boots of all written stations in *batch_path* via ``status``'s client (R0).
 
@@ -2828,8 +2852,14 @@ def follow_batch_first_boots(
         )
 
     effective_poll_s = FOLLOW_POLL_INTERVAL_S if poll_interval_s is None else poll_interval_s
-    start = monotonic()
-    deadline = start + max(0.0, timeout_s)
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=timeout_s,
+        max_polls=max_polls,
+        stop_check=_should_stop,
+    )
+    start = budget.start
+    deadline = budget.deadline if budget.deadline is not None else start + max(0.0, timeout_s)
     ever_queried_server = False
     last_conn_issue: str | None = None
     pickup_hint = f"provision.py status {shlex.quote(str(batch_path))} --follow"
@@ -3007,7 +3037,7 @@ def follow_batch_first_boots(
                 return _finish("interrupted")
 
             now_t = monotonic()
-            if now_t >= deadline:
+            if budget.expired():
                 pending_names = [tr.clean_name for tr in tracks if not tr.done]
                 _emit(
                     f"Batch {spec.batch_id}: follow timed out after {round(timeout_s / 60)} "
@@ -3015,13 +3045,26 @@ def follow_batch_first_boots(
                 )
                 return _finish("timeout")
 
+            budget.record_poll("follow_batch_first_boots")
             step_s = min(effective_poll_s, max(0.0, deadline - now_t))
             if sleep_fn is time.sleep:
-                wake_at = monotonic() + step_s
-                while not _should_stop() and monotonic() < wake_at:
-                    sleep_fn(min(0.25, max(0.0, wake_at - monotonic())))
+
+                def _sliced_sleep_batch(total_s: float) -> None:
+                    wake_at = monotonic() + total_s
+                    slice_stagnant = 0
+                    while not _should_stop() and monotonic() < wake_at:
+                        t_b = monotonic()
+                        sleep_fn(min(0.25, max(0.0, wake_at - t_b)))
+                        if monotonic() <= t_b:
+                            slice_stagnant += 1
+                            if slice_stagnant >= 16:
+                                break
+                        else:
+                            slice_stagnant = 0
+
+                budget.sleep_and_track(_sliced_sleep_batch, step_s)
             else:
-                sleep_fn(step_s)
+                budget.sleep_and_track(sleep_fn, step_s)
     finally:
         if installed_handler and prev_sigint is not None:
             with contextlib.suppress(OSError, ValueError):
