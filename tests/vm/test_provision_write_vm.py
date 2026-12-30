@@ -13,6 +13,7 @@ Not executed inside the headless unit-test sandbox.
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -103,6 +104,12 @@ microphones_expected = 1
 gateway_login = "vm-gw"
 ssh_keys = ["{slot_rehearsal.ssh_public_key}"]
 
+# What the rig is: 2 GiB of RAM, no fan, no USB-C supply.
+[defaults.hardware]
+ram_gib_min = 1
+fan = false
+power = "poe"
+
 [[stations]]
 name = "VM Bench One"
 host = "{slot_rehearsal.hostname}"
@@ -181,6 +188,11 @@ else:
     assert status["slots"]["a"]["confirmed_once"] is True
     assert status["slots"]["b"]["confirmed_once"] is True
     assert "first_boot" not in status
+    bench = json.loads(vm.exec(["cat", "/data/update/hardware-check.json"], check=True).stdout)
+    assert bench["overall"] in ("ok", "warn"), bench
+    assert bench["expected"]["ram_gib_min"] == 1
+    assert bench["expected"]["fan"] is False
+    assert bench["expected"]["power"] == "poe"
     vm.exec_as_user("station", ["true"], check=True)
     vm.wait_for_recorder_segment_after_boot(timeout=120.0)
     vm.shutdown(timeout=60.0)
