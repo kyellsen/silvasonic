@@ -133,6 +133,16 @@ class DataManifest:
 
 
 @dataclass(frozen=True)
+class StagedModelFile:
+    """Verified on-disk cached model file to be written directly by ``writer_child`` (M1)."""
+
+    rel_path: str
+    src_path: Path
+    sha256: str
+    size_bytes: int
+
+
+@dataclass(frozen=True)
 class StagedStation:
     """Active in-memory staged tree and metadata for one station."""
 
@@ -144,6 +154,7 @@ class StagedStation:
     ssh_host_key_fingerprints: Mapping[str, str]
     manifest: DataManifest
     ssh_host_public_keys: Mapping[str, str] = field(default_factory=dict)
+    model_files: tuple[StagedModelFile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -525,8 +536,9 @@ def _stage_verified_models(
     *,
     accounts: persistence.AccountMap,
     entries: dict[str, DataManifestEntry],
-) -> None:
-    """Create ``silvasonic/models/`` and copy verified model files with SHA-256 checks."""
+    copy_into_data_dir: bool = True,
+) -> tuple[StagedModelFile, ...]:
+    """Create ``silvasonic/models/`` dirs and either stage or reference cached models (M1)."""
     silv_uid = accounts.resolve_uid("silvasonic", context="silvasonic/models")
     silv_gid = accounts.resolve_gid("silvasonic", context="silvasonic/models")
 
@@ -543,6 +555,7 @@ def _stage_verified_models(
     )
 
     chunk_bytes = 1024 * 1024  # Bounded 1 MiB streaming copy buffer (mass1 R8).
+    staged_models: list[StagedModelFile] = []
     for asset in prepared.release_models:
         src = prepared.models_dir / asset.path
         if not src.is_file() or src.is_symlink():
@@ -565,38 +578,55 @@ def _stage_verified_models(
                     mode=0o755,
                 )
 
-        dst_path = data_dir / rel_file
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256()
-        total_len = 0
-        dst_fd = os.open(
-            dst_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o644,
-        )
-        try:
-            os.fchmod(dst_fd, 0o644)
-            with src.open("rb") as src_fh:
-                while True:
-                    chunk = src_fh.read(chunk_bytes)
-                    if not chunk:
-                        break
-                    digest.update(chunk)
-                    total_len += len(chunk)
-                    view = memoryview(chunk)
-                    written = 0
-                    while written < len(view):
-                        written += os.write(dst_fd, view[written:])
-            os.fsync(dst_fd)
-        finally:
-            os.close(dst_fd)
-        if asset.size_bytes is not None and total_len != asset.size_bytes:
-            raise StagingError(
-                f"cached model {asset.path} size mismatch: {total_len} != {asset.size_bytes}"
+        if copy_into_data_dir:
+            dst_path = data_dir / rel_file
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            total_len = 0
+            dst_fd = os.open(
+                dst_path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o644,
             )
-        if digest.hexdigest() != asset.sha256:
-            raise StagingError(f"cached model {asset.path} SHA-256 mismatch")
+            try:
+                os.fchmod(dst_fd, 0o644)
+                with src.open("rb") as src_fh:
+                    while True:
+                        chunk = src_fh.read(chunk_bytes)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        total_len += len(chunk)
+                        view = memoryview(chunk)
+                        written = 0
+                        while written < len(view):
+                            written += os.write(dst_fd, view[written:])
+                os.fsync(dst_fd)
+            finally:
+                os.close(dst_fd)
+            if asset.size_bytes is not None and total_len != asset.size_bytes:
+                raise StagingError(
+                    f"cached model {asset.path} size mismatch: {total_len} != {asset.size_bytes}"
+                )
+            if digest.hexdigest() != asset.sha256:
+                raise StagingError(f"cached model {asset.path} SHA-256 mismatch")
+        else:
+            # M1: leave zero model bytes in /dev/shm; writer_child verifies SHA-256 & writes
+            # directly from the on-disk cache into ext4 via debugfs -w.
+            total_len = src.stat().st_size
+            if asset.size_bytes is not None and total_len != asset.size_bytes:
+                raise StagingError(
+                    f"cached model {asset.path} size mismatch: {total_len} != {asset.size_bytes}"
+                )
 
+        staged_models.append(
+            StagedModelFile(
+                rel_path=rel_file,
+                src_path=src.resolve(),
+                sha256=asset.sha256,
+                size_bytes=total_len,
+            )
+        )
         entries[rel_file] = DataManifestEntry(
             rel_path=rel_file,
             kind="file",
@@ -606,6 +636,7 @@ def _stage_verified_models(
             gid=silv_gid,
             mode=0o644,
         )
+    return tuple(staged_models)
 
 
 def _stage_gateway_env(
@@ -663,6 +694,7 @@ def stage_station(
     fleet_report_interval_s: float | None = None,
     existing_station_id: str | None = None,
     include_provisioned_mark: bool = True,
+    copy_models_into_data_dir: bool = True,
     staging_base: Path = DEFAULT_STAGING_BASE,
     persistence_tsv: Path = DEFAULT_PERSISTENCE_TSV,
     redactor: SecretRedactor | None = None,
@@ -826,8 +858,14 @@ def stage_station(
                 mode=0o600,
             )
 
-        # 4. silvasonic/models/ with verified models from cache
-        _stage_verified_models(data_dir, prepared, accounts=accounts, entries=entries)
+        # 4. silvasonic/models/ with verified models from cache (or references when M1 off-RAM)
+        staged_models = _stage_verified_models(
+            data_dir,
+            prepared,
+            accounts=accounts,
+            entries=entries,
+            copy_into_data_dir=copy_models_into_data_dir,
+        )
 
         # 5. identity/* via imported abp4 commands (with chief_1 L1 & L2 guards)
         install_mod = load_abp4_install_module()
@@ -1102,16 +1140,21 @@ def stage_station(
             mode=0o644,
         )
 
-        # Verify 1-to-1 bijection between staged files/dirs under data/ and manifest entries.
+        # Verify 1-to-1 bijection between staged files/dirs under data/ (plus on-disk
+        # model_files written directly into ext4 by writer_child under M1) and manifest entries.
+        deferred_model_rels = (
+            {m.rel_path for m in staged_models} if not copy_models_into_data_dir else set()
+        )
         disk_rels: set[str] = {""}
         for p in data_dir.rglob("*"):
             disk_rels.add(p.relative_to(data_dir).as_posix())
-        if disk_rels != set(entries):
+        if (disk_rels | deferred_model_rels) != set(entries) or (disk_rels & deferred_model_rels):
             extra_disk = sorted(disk_rels - set(entries))
-            extra_manifest = sorted(set(entries) - disk_rels)
+            extra_manifest = sorted(set(entries) - (disk_rels | deferred_model_rels))
+            overlap = sorted(disk_rels & deferred_model_rels)
             raise StagingError(
                 f"staged data tree / manifest mismatch: disk_only={extra_disk}, "
-                f"manifest_only={extra_manifest}"
+                f"manifest_only={extra_manifest}, deferred_overlap={overlap}"
             )
 
         ordered_entries = tuple(
@@ -1128,6 +1171,7 @@ def stage_station(
             ssh_host_key_fingerprints=fingerprints,
             manifest=DataManifest(entries=ordered_entries),
             ssh_host_public_keys=public_keys,
+            model_files=staged_models if not copy_models_into_data_dir else (),
         )
     finally:
         _unregister_and_remove_dir(staging_root)

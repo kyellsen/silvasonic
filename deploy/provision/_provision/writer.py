@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import select
 import shutil
 import subprocess
 import sys
@@ -55,6 +56,7 @@ from _provision.writer_child import (
     EnrolPlan,
     EnrolResult,
     PlanManifestEntry,
+    PlanModelFile,
     PostWriteInterruptError,
     PreWriteInterruptError,
     StepTiming,
@@ -65,6 +67,8 @@ from _provision.writer_child import (
     save_enrol_plan,
     save_write_plan,
 )
+
+_DEFAULT_RUN_CLEAN_SUBPROCESS = run_clean_subprocess
 
 #: Path to the single privileged child script started via ``sudo`` (R3).
 WRITER_CHILD_SCRIPT: Path = Path(__file__).resolve().parent / "writer_child.py"
@@ -158,6 +162,7 @@ class ProvisionedMediumResult:
     bootloader_sha256: str | None = None
     bootloader_seconds: float | None = None
     images_seconds: float | None = None
+    images_bytes: int | None = None
     readback_seconds: float | None = None
     fleet_url: str | None = None
     written_at: str | None = None
@@ -206,6 +211,8 @@ class ProvisionedMediumResult:
             out["bootloader"] = bl_doc
         if self.images_seconds is not None:
             out["images_seconds"] = round(self.images_seconds, 4)
+        if self.images_bytes is not None:
+            out["images_bytes"] = self.images_bytes
         if self.readback_seconds is not None:
             out["readback_seconds"] = round(self.readback_seconds, 4)
         if self.token_may_exist_on_server:
@@ -241,20 +248,103 @@ def _parse_child_refusal_json(
     return None
 
 
+def stop_child_via_stdin_and_signal(popen: subprocess.Popen[bytes]) -> None:
+    """Ask a privileged child to exit via stdin control pipe and SIGTERM (H1, M5, L1).
+
+    Writing a ``STOP`` line and closing ``popen.stdin`` crosses ``sudo`` even when
+    ``popen.terminate()`` fails with ``PermissionError`` against root ``sudo``.
+    """
+    stdin_stream = getattr(popen, "stdin", None)
+    if stdin_stream is not None:
+        with contextlib.suppress(OSError, ValueError):
+            stdin_stream.write(b"STOP\n")
+            stdin_stream.flush()
+        with contextlib.suppress(OSError, ValueError):
+            stdin_stream.close()
+    if popen.poll() is None:
+        with contextlib.suppress(OSError):
+            popen.terminate()
+
+
+def _infer_images_bytes(write_res: WriteResult) -> int | None:
+    """Return image write bytes from *write_res* (explicit field or slot step timings, L6)."""
+    if write_res.images_bytes is not None:
+        return write_res.images_bytes
+    slot_steps = {"boot-a", "root-a", "boot-b", "root-b"}
+    # Each slot step records bytes_transferred = write + uncached read-back = 2x image bytes.
+    slot_total = sum(
+        s.bytes_transferred // 2
+        for s in write_res.steps
+        if s.step in slot_steps and s.bytes_transferred > 0
+    )
+    return slot_total if slot_total > 0 else None
+
+
 def run_sudo_inspector(
     device_path: Path,
     *,
     redactor: SecretRedactor | None = None,
     runner: disks.SubprocessRunner | None = None,
     sudo_non_interactive: bool = False,
+    shield_sigint: bool = False,
 ) -> DiskInspection:
     """Spawn the read-only root inspector via ``sudo writer_child.py --inspect`` (chief_2 #1)."""
     sudo_prefix = ["sudo", "-n"] if sudo_non_interactive else ["sudo"]
     cmd = [*sudo_prefix, sys.executable, str(WRITER_CHILD_SCRIPT), "--inspect", str(device_path)]
     if runner is not None:
         proc = runner(cmd, redactor=redactor, timeout=None)
-    else:
+    elif run_clean_subprocess is not _DEFAULT_RUN_CLEAN_SUBPROCESS:
         proc = run_clean_subprocess(cmd, redactor=redactor, timeout=None)
+    else:
+        cmd.append("--watch-stdin")
+        if shield_sigint:
+            cmd.append("--ignore-sigint")
+        clean_env = assert_clean_subprocess_args(cmd, redactor=redactor)
+        with subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=clean_env,
+            process_group=0 if shield_sigint else None,
+        ) as popen:
+            out_stream = popen.stdout
+            err_stream = popen.stderr
+            assert out_stream is not None and err_stream is not None
+            stdout_chunks: list[bytes] = []
+            stderr_chunks: list[bytes] = []
+
+            def _drain(stream: Any, target: list[bytes]) -> None:
+                target.append(stream.read())
+
+            t_out = threading.Thread(target=_drain, args=(out_stream, stdout_chunks), daemon=True)
+            t_err = threading.Thread(target=_drain, args=(err_stream, stderr_chunks), daemon=True)
+            t_out.start()
+            t_err.start()
+            try:
+                returncode = popen.wait()
+                t_out.join()
+                t_err.join()
+            finally:
+                if popen.poll() is None:
+                    stop_child_via_stdin_and_signal(popen)
+                    with contextlib.suppress(OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+                        popen.wait(timeout=2.0)
+                    if popen.poll() is None:
+                        with contextlib.suppress(OSError):
+                            popen.kill()
+                        with contextlib.suppress(
+                            OSError, subprocess.TimeoutExpired, KeyboardInterrupt
+                        ):
+                            popen.wait(timeout=1.0)
+                else:
+                    stdin_stream = getattr(popen, "stdin", None)
+                    if stdin_stream is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            stdin_stream.close()
+            proc = subprocess.CompletedProcess(
+                cmd, returncode, b"".join(stdout_chunks), b"".join(stderr_chunks)
+            )
     if proc.returncode != 0:
         refusal = _parse_child_refusal_json(proc.stdout, redactor=redactor)
         if refusal is not None:
@@ -286,6 +376,8 @@ def _run_sudo_child_json(
     runner: disks.SubprocessRunner | None = None,
     sudo_non_interactive: bool = False,
     popen_register: PopenRegisterFn | None = None,
+    shield_sigint: bool = False,
+    stop_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Run ``sudo writer_child.py <flag> <plan_path>``, streaming stderr and returning JSON."""
     sudo_prefix = ["sudo", "-n"] if sudo_non_interactive else ["sudo"]
@@ -320,13 +412,18 @@ def _run_sudo_child_json(
         stdout_bytes = proc.stdout
         returncode = proc.returncode
     else:
+        cmd.append("--watch-stdin")
+        if shield_sigint:
+            cmd.append("--ignore-sigint")
         try:
             clean_env = assert_clean_subprocess_args(cmd, redactor=redactor)
             popen_cm = subprocess.Popen(
                 cmd,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=clean_env,
+                process_group=0 if shield_sigint else None,
             )
         except (OSError, ValueError, SecretLeakError) as exc:
             raise disks.DiskRefusalError(
@@ -344,22 +441,50 @@ def _run_sudo_child_json(
                 assert popen.stdout is not None
                 stdout_chunks.append(popen.stdout.read())
 
+            def _consume_stderr_line(raw_line: bytes) -> None:
+                nonlocal saw_write_started
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if redactor is not None:
+                    line = redactor.redact(line)
+                if line == CHILD_WRITE_STARTED_MARKER:
+                    saw_write_started = True
+                    return
+                if line in internal_markers:
+                    return
+                stderr_lines.append(line)
+                if progress_fn is not None and line:
+                    progress_fn(line)
+
             out_thread = threading.Thread(target=_drain_stdout, daemon=True)
             out_thread.start()
+            err_fd: int | None = None
+            if stop_check is not None and hasattr(popen.stderr, "fileno"):
+                with contextlib.suppress(OSError, ValueError):
+                    err_fd = popen.stderr.fileno()
             try:
-                for raw_line in popen.stderr:
-                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                    if redactor is not None:
-                        line = redactor.redact(line)
-                    if line == CHILD_WRITE_STARTED_MARKER:
-                        saw_write_started = True
-                        continue
-                    if line in internal_markers:
-                        continue
-                    stderr_lines.append(line)
-                    if progress_fn is not None and line:
-                        progress_fn(line)
-                out_thread.join()
+                if err_fd is not None:
+                    while True:
+                        if stop_check is not None and stop_check():
+                            stop_child_via_stdin_and_signal(popen)
+                            break
+                        try:
+                            ready, _, _ = select.select([err_fd], [], [], 0.2)
+                        except OSError:
+                            break
+                        if not ready:
+                            if popen.poll() is not None:
+                                for tail_line in popen.stderr:
+                                    _consume_stderr_line(tail_line)
+                                break
+                            continue
+                        raw_line = popen.stderr.readline()
+                        if not raw_line:
+                            break
+                        _consume_stderr_line(raw_line)
+                else:
+                    for raw_line in popen.stderr:
+                        _consume_stderr_line(raw_line)
+                out_thread.join(timeout=5.0)
                 returncode = popen.wait()
             except KeyboardInterrupt as exc:
                 # L5 (R22) & M1: a SIGINT reaching only the parent may not stop the root
@@ -369,8 +494,7 @@ def _run_sudo_child_json(
                 # blocks; wait for child exit, and never let PermissionError or
                 # TimeoutExpired replace the interrupt.
                 if popen.poll() is None:
-                    with contextlib.suppress(OSError):
-                        popen.terminate()
+                    stop_child_via_stdin_and_signal(popen)
                 if popen.poll() is None and progress_fn is not None:
                     progress_fn(
                         f"Interrupt received; waiting for privileged {label} child to finish..."
@@ -390,17 +514,7 @@ def _run_sudo_child_json(
                         if popen.poll() is None and progress_fn is not None:
                             progress_fn(f"Still waiting for privileged {label} child to finish...")
                         continue
-                    line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                    if redactor is not None:
-                        line = redactor.redact(line)
-                    if line == CHILD_WRITE_STARTED_MARKER:
-                        saw_write_started = True
-                        continue
-                    if line in internal_markers:
-                        continue
-                    stderr_lines.append(line)
-                    if progress_fn is not None and line:
-                        progress_fn(line)
+                    _consume_stderr_line(raw_line)
                 wait_rounds = 0
                 while (
                     popen.poll() is None
@@ -433,8 +547,7 @@ def _run_sudo_child_json(
                 raise
             finally:
                 if popen.poll() is None:
-                    with contextlib.suppress(OSError):
-                        popen.terminate()
+                    stop_child_via_stdin_and_signal(popen)
                     with contextlib.suppress(OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
                         popen.wait(timeout=2.0)
                     if popen.poll() is None:
@@ -444,6 +557,11 @@ def _run_sudo_child_json(
                             OSError, subprocess.TimeoutExpired, KeyboardInterrupt
                         ):
                             popen.wait(timeout=1.0)
+                else:
+                    stdin_stream = getattr(popen, "stdin", None)
+                    if stdin_stream is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            stdin_stream.close()
                 if popen_register is not None:
                     popen_register(None)
         stdout_bytes = b"".join(stdout_chunks)
@@ -480,6 +598,8 @@ def run_sudo_writer_child(
     runner: disks.SubprocessRunner | None = None,
     sudo_non_interactive: bool = False,
     popen_register: PopenRegisterFn | None = None,
+    shield_sigint: bool = False,
+    stop_check: Callable[[], bool] | None = None,
 ) -> WriteResult:
     """Spawn the single privileged child via ``sudo`` and stream stderr progress live (M3)."""
     doc = _run_sudo_child_json(
@@ -491,6 +611,8 @@ def run_sudo_writer_child(
         runner=runner,
         sudo_non_interactive=sudo_non_interactive,
         popen_register=popen_register,
+        shield_sigint=shield_sigint,
+        stop_check=stop_check,
     )
     try:
         raw_steps = doc.get("steps")
@@ -506,6 +628,7 @@ def run_sudo_writer_child(
                         )
                     )
         raw_img_s = doc.get("images_seconds")
+        raw_img_b = doc.get("images_bytes")
         raw_rb_s = doc.get("readback_seconds")
         return WriteResult(
             gpt_guid=str(doc["gpt_guid"]),
@@ -513,6 +636,11 @@ def run_sudo_writer_child(
             total_seconds=float(doc["total_seconds"]),
             steps=tuple(parsed_steps),
             images_seconds=float(raw_img_s) if isinstance(raw_img_s, (int, float)) else None,
+            images_bytes=(
+                int(raw_img_b)
+                if isinstance(raw_img_b, int) and not isinstance(raw_img_b, bool)
+                else None
+            ),
             readback_seconds=float(raw_rb_s) if isinstance(raw_rb_s, (int, float)) else None,
         )
     except (KeyError, TypeError, ValueError) as exc:
@@ -1193,6 +1321,8 @@ def _provision_full_medium(
     release_claim_on_midwrite_error: bool = False,
     popen_register: PopenRegisterFn | None = None,
     step_callback: StepCallback | None = None,
+    shield_sigint: bool = False,
+    child_stop_check: Callable[[], bool] | None = None,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
@@ -1922,6 +2052,7 @@ def _provision_full_medium(
                 existing_station_id=reservation.station_id,
                 persistence_tsv=persistence_tsv,
                 redactor=redactor,
+                copy_models_into_data_dir=False,
             ) as staged:
                 plan = WritePlan(
                     device_path=disk.path,
@@ -1948,6 +2079,15 @@ def _provision_full_medium(
                             mode=e.mode,
                         )
                         for e in staged.manifest.entries
+                    ),
+                    model_files=tuple(
+                        PlanModelFile(
+                            rel_path=m.rel_path,
+                            src_path=str(m.src_path),
+                            sha256=m.sha256,
+                            size_bytes=m.size_bytes,
+                        )
+                        for m in staged.model_files
                     ),
                     readback_files=_select_readback_files(staged.manifest),
                     explicit_device=explicit_device,
@@ -1989,6 +2129,8 @@ def _provision_full_medium(
                             progress_fn=_child_progress,
                             sudo_non_interactive=sudo_non_interactive,
                             popen_register=popen_register,
+                            shield_sigint=shield_sigint,
+                            stop_check=child_stop_check,
                         )
                 except (
                     FileNotFoundError,
@@ -2232,6 +2374,7 @@ def _provision_full_medium(
                         bootloader_sha256=bl_outcome.sha256 if bl_outcome is not None else None,
                         bootloader_seconds=bl_outcome.seconds if bl_outcome is not None else None,
                         images_seconds=write_res.images_seconds,
+                        images_bytes=_infer_images_bytes(write_res),
                         readback_seconds=write_res.readback_seconds,
                         fleet_url=spec.fleet_url,
                         written_at=replaced_ev.timestamp,
@@ -2312,6 +2455,7 @@ def _provision_full_medium(
                     bootloader_sha256=bl_outcome.sha256 if bl_outcome is not None else None,
                     bootloader_seconds=bl_outcome.seconds if bl_outcome is not None else None,
                     images_seconds=write_res.images_seconds,
+                    images_bytes=_infer_images_bytes(write_res),
                     readback_seconds=write_res.readback_seconds,
                     fleet_url=spec.fleet_url,
                     written_at=written_ev.timestamp,
@@ -2427,6 +2571,8 @@ def write_station(
     release_claim_on_midwrite_error: bool = False,
     popen_register: PopenRegisterFn | None = None,
     step_callback: StepCallback | None = None,
+    shield_sigint: bool = False,
+    child_stop_check: Callable[[], bool] | None = None,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
@@ -2485,6 +2631,8 @@ def write_station(
         release_claim_on_midwrite_error=release_claim_on_midwrite_error,
         popen_register=popen_register,
         step_callback=step_callback,
+        shield_sigint=shield_sigint,
+        child_stop_check=child_stop_check,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         _skip_checks_for_tests=_skip_checks_for_tests,
     )

@@ -30,6 +30,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -161,6 +162,42 @@ class PlanManifestEntry:
 
 
 @dataclass(frozen=True)
+class PlanModelFile:
+    """Verified on-disk model file written directly into ext4 by the child (mass1 M1)."""
+
+    rel_path: str
+    src_path: str
+    sha256: str
+    size_bytes: int
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict (zero secret material)."""
+        return {
+            "rel_path": self.rel_path,
+            "src_path": self.src_path,
+            "sha256": self.sha256,
+            "size_bytes": self.size_bytes,
+        }
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> PlanModelFile:
+        """Validate and deserialize a :class:`PlanModelFile`."""
+        rel = doc.get("rel_path")
+        src = doc.get("src_path")
+        sha = doc.get("sha256")
+        sz = doc.get("size_bytes")
+        if not isinstance(rel, str) or not rel or rel.startswith("/") or ".." in rel.split("/"):
+            raise WriterChildError(f"invalid model_file rel_path: {rel!r}")
+        if not isinstance(src, str) or not src:
+            raise WriterChildError(f"invalid model_file src_path: {src!r}")
+        if not isinstance(sha, str) or len(sha) != 64:
+            raise WriterChildError(f"invalid model_file sha256: {sha!r}")
+        if isinstance(sz, bool) or not isinstance(sz, int) or sz < 0:
+            raise WriterChildError(f"invalid model_file size_bytes: {sz!r}")
+        return cls(rel_path=rel, src_path=src, sha256=sha.lower(), size_bytes=sz)
+
+
+@dataclass(frozen=True)
 class WritePlan:
     """Non-secret execution plan passed from parent to privileged writer child."""
 
@@ -203,6 +240,7 @@ class WritePlan:
     expected_has_recordings: bool = False
     require_series_blank_eligibility: bool = False
     series_source: Literal["usb", "readers"] = "readers"
+    model_files: tuple[PlanModelFile, ...] = ()
     schema_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
@@ -250,6 +288,8 @@ class WritePlan:
         if self.require_series_blank_eligibility:
             out["require_series_blank_eligibility"] = True
             out["series_source"] = self.series_source
+        if self.model_files:
+            out["model_files"] = [m.to_dict() for m in self.model_files]
         return out
 
     @classmethod
@@ -308,6 +348,10 @@ class WritePlan:
         if not isinstance(raw_fstype, str):
             raise WriterChildError("write plan field 'expected_fstype' must be a string")
 
+        raw_models = doc.get("model_files") or []
+        if not isinstance(raw_models, list):
+            raise WriterChildError("write plan field 'model_files' must be a list")
+
         return cls(
             schema_version=1,
             device_path=_req_str("device_path"),
@@ -355,6 +399,7 @@ class WritePlan:
                 doc.get("require_series_blank_eligibility", False)
             ),
             series_source="usb" if doc.get("series_source") == "usb" else "readers",
+            model_files=tuple(PlanModelFile.from_dict(m) for m in raw_models),
         )
 
 
@@ -478,6 +523,7 @@ class WriteResult:
     total_seconds: float
     steps: tuple[StepTiming, ...]
     images_seconds: float | None = None
+    images_bytes: int | None = None
     readback_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -490,6 +536,8 @@ class WriteResult:
         }
         if self.images_seconds is not None:
             out["images_seconds"] = round(self.images_seconds, 4)
+        if self.images_bytes is not None:
+            out["images_bytes"] = self.images_bytes
         if self.readback_seconds is not None:
             out["readback_seconds"] = round(self.readback_seconds, 4)
         return out
@@ -1555,6 +1603,7 @@ def execute_write_plan(
     total_start = time.monotonic()
     total_bytes = 0
     images_seconds = 0.0
+    images_bytes = 0
     readback_seconds = 0.0
 
     def _record_step(name: str, nbytes: int, t0: float) -> None:
@@ -1694,6 +1743,7 @@ def execute_write_plan(
                 allow_sparse_skip=allow_sparse,
             )
             images_seconds += time.monotonic() - t_w
+            images_bytes += written_bytes
             t_rb = time.monotonic()
             actual_sha = hash_fd_range(handle.fd, off, img_size)
             readback_seconds += time.monotonic() - t_rb
@@ -1772,14 +1822,52 @@ def execute_write_plan(
             size_bytes=data_size,
         )
         t_w = time.monotonic()
+        # M1: verify any off-RAM cached model files in bounded 1 MiB chunks before writing.
+        model_write_cmds: list[str] = []
+        model_bytes_written = 0
+        for mf in plan.model_files:
+            src_p = Path(mf.src_path)
+            try:
+                st_m = os.lstat(src_p)
+            except OSError as exc:
+                raise WriterChildError(
+                    f"cached model file missing or unreadable ({mf.rel_path}): {exc}"
+                ) from exc
+            if stat.S_ISLNK(st_m.st_mode) or not stat.S_ISREG(st_m.st_mode):
+                raise WriterChildError(
+                    f"refusing symlink or non-regular cached model file ({mf.rel_path})"
+                )
+            m_hash = hashlib.sha256()
+            m_len = 0
+            m_fd = os.open(src_p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                while True:
+                    chunk = os.read(m_fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    m_hash.update(chunk)
+                    m_len += len(chunk)
+            finally:
+                os.close(m_fd)
+            if m_len != mf.size_bytes:
+                raise WriterChildError(
+                    f"cached model {mf.rel_path} size mismatch ({m_len} != {mf.size_bytes})"
+                )
+            if m_hash.hexdigest() != mf.sha256:
+                raise WriterChildError(f"cached model {mf.rel_path} SHA-256 mismatch")
+            safe_src_m = _assert_safe_debugfs_path(str(src_p))
+            safe_dst_m = _assert_safe_debugfs_path(f"/{mf.rel_path}")
+            model_write_cmds.append(f'write "{safe_src_m}" "{safe_dst_m}"')
+            model_bytes_written += m_len
+
         with handle.yield_to_external_tool():
             p_mkfs = _run_tool(mke2fs_cmd, redactor=redactor)
             if p_mkfs.returncode != 0:
                 err = p_mkfs.stderr.decode("utf-8", errors="replace").strip()
                 raise WriterChildError(f"mke2fs failed on data partition: {err}")
 
-            # Build debugfs -w ownership & mode commands from the manifest.
-            owner_cmds: list[str] = []
+            # Build debugfs -w model writes + ownership & mode commands from the manifest.
+            owner_cmds: list[str] = list(model_write_cmds)
             for entry in plan.data_manifest:
                 inner = "/" if entry.rel_path == "" else f"/{entry.rel_path}"
                 safe_inner = _assert_safe_debugfs_path(inner)
@@ -1799,6 +1887,7 @@ def execute_write_plan(
                     redactor=redactor,
                 )
         images_seconds += time.monotonic() - t_w
+        images_bytes += model_bytes_written
 
         t_rb = time.monotonic()
         _drop_page_cache(handle.fd, data_off, data_size)
@@ -1949,6 +2038,7 @@ def execute_write_plan(
         total_seconds=total_elapsed,
         steps=tuple(steps_log),
         images_seconds=images_seconds,
+        images_bytes=images_bytes,
         readback_seconds=readback_seconds,
     )
 
@@ -2650,7 +2740,50 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         "--inspect",
         help="Device path to inspect read-only before confirmation (writes nothing).",
     )
+    parser.add_argument(
+        "--watch-stdin",
+        action="store_true",
+        help="Exit promptly if stdin hits EOF or receives STOP (parent death / 2nd Ctrl-C).",
+    )
+    parser.add_argument(
+        "--ignore-sigint",
+        action="store_true",
+        help="Ignore SIGINT so first Ctrl-C in write-many lets running media finish.",
+    )
     return parser
+
+
+def start_parent_stdin_watcher() -> threading.Thread:
+    """Watch FD 0 for EOF or ``STOP`` so this worker ends with ``provision.py`` (H1, M5).
+
+    Works even when ``sudo`` sits between ``provision.py`` and ``writer_child.py``
+    and survives ``provision.py``'s death or refuses ``SIGTERM`` from an unprivileged
+    parent. When triggered, terminates this worker's own process group (including any
+    active ``lsblk``/``mke2fs``/``debugfs`` child) before exiting.
+    """
+
+    def _watch() -> None:
+        while True:
+            try:
+                chunk = os.read(0, 64)
+            except OSError:
+                chunk = b""
+            if not chunk or b"STOP" in chunk:
+                my_pid = os.getpid()
+                with contextlib.suppress(OSError):
+                    if os.getpgrp() == my_pid:
+                        os.killpg(my_pid, signal.SIGTERM)
+                    else:
+                        os.kill(my_pid, signal.SIGTERM)
+                time.sleep(0.1)
+                with contextlib.suppress(OSError):
+                    if os.getpgrp() == my_pid:
+                        os.killpg(my_pid, signal.SIGKILL)
+                os._exit(128 + signal.SIGTERM)
+
+    thr = threading.Thread(target=_watch, name="silvasonic-stdin-watcher", daemon=True)
+    thr.start()
+    return thr
 
 
 _PR_SET_PDEATHSIG: int = 1
@@ -2697,6 +2830,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     install_parent_death_signal()
     args = _build_cli_parser().parse_args(argv)
+    if args.ignore_sigint:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    stdin_is_pipe = False
+    with contextlib.suppress(OSError):
+        stdin_is_pipe = stat.S_ISFIFO(os.fstat(0).st_mode)
+    if args.watch_stdin or stdin_is_pipe:
+        with contextlib.suppress(OSError):
+            os.setpgrp()
+        start_parent_stdin_watcher()
     redactor = SecretRedactor()
     try:
         if args.inspect is not None:

@@ -463,6 +463,7 @@ def _cmd_bootloader_card(args: argparse.Namespace, *, redactor: SecretRedactor) 
         wipe=bool(args.wipe),
         keyring_path=keyring_path,
         cache_dir=cache_dir,
+        confirm_fn=series.prompt_stderr if args.json else None,
     )
     if args.json:
         print(redactor.redact(json.dumps(res.to_dict(), indent=2, sort_keys=True)))

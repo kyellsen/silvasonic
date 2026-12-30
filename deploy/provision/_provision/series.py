@@ -382,6 +382,29 @@ class SeriesWriteResult:
             out["follow"] = self.follow_result.to_dict()
         return out
 
+    def to_dict(self) -> dict[str, Any]:
+        """Alias of :meth:`to_summary_dict` for API consistency."""
+        return self.to_summary_dict()
+
+
+def prompt_stderr(prompt: str) -> str:
+    """Write *prompt* to stderr and read one line from stdin (L4: keeps ``--json`` stdout pure)."""
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if line == "":
+        raise EOFError("EOF when reading confirmation")
+    return line.rstrip("\r\n")
+
+
+def _truncate_tty_line(line: str, width: int) -> str:
+    """Fit a single TTY line within *width* columns so live redraws never wrap (L3)."""
+    if width < 1 or len(line) <= width:
+        return line
+    if width == 1:
+        return "…"
+    return line[: width - 1] + "…"
+
 
 @dataclass
 class _SlotDisplayState:
@@ -402,6 +425,7 @@ class SeriesDisplay:
         json_mode: bool = False,
         is_tty: bool | None = None,
         redactor: SecretRedactor | None = None,
+        columns: int | None = None,
     ) -> None:
         """Initialize display mode (JSON, interactive TTY, or plain lines)."""
         self._stream: TextIO = stream if stream is not None else sys.stdout
@@ -414,6 +438,7 @@ class SeriesDisplay:
         else:
             self.is_tty = bool(is_tty) and not json_mode
         self._redactor = redactor if redactor is not None else SecretRedactor()
+        self._columns = columns
         self._lock = threading.Lock()
         self._slots: dict[str, _SlotDisplayState] = {}
         self._slot_order: list[str] = []
@@ -430,7 +455,7 @@ class SeriesDisplay:
 
     def _format_slot_line(self, st: _SlotDisplayState) -> str:
         pct = f"{st.percent:3d}%" if st.percent is not None else "  - "
-        base = f"{st.slot:<12}  {st.station:<24}  {st.step:<16}  {pct}"
+        base = f"{st.slot:<10}  {st.station:<16}  {st.step:<11}  {pct}"
         if st.detail:
             return f"{base}  {st.detail}"
         return base
@@ -440,7 +465,15 @@ class SeriesDisplay:
             return
         if self._drawn_lines > 0:
             self._stream.write(f"\x1b[{self._drawn_lines}A\r\x1b[J")
-        lines = [self._format_slot_line(self._slots[k]) for k in self._slot_order]
+        width = (
+            self._columns
+            if self._columns is not None
+            else shutil.get_terminal_size(fallback=(80, 24)).columns
+        )
+        lines = [
+            _truncate_tty_line(self._format_slot_line(self._slots[k]), width)
+            for k in self._slot_order
+        ]
         if lines:
             self._stream.write("\n".join(lines) + "\n")
             self._stream.flush()
@@ -842,7 +875,10 @@ def write_many(
         raise SeriesError("--bootloader only applies to --source usb")
 
     redactor = SecretRedactor()
-    ask = confirm_fn if confirm_fn is not None else input
+    ask = confirm_fn if confirm_fn is not None else (prompt_stderr if json_mode else input)
+    effective_prompt_text = (
+        prompt_text if prompt_text is not None else (prompt_stderr if json_mode else None)
+    )
     display = SeriesDisplay(
         stream=output_stream,
         json_mode=json_mode,
@@ -945,7 +981,12 @@ def write_many(
         else:
             readers_bundle_has_bl = False
 
-    # 2. ONE confirmation at the start (D2, D3, D3a).
+    # 2. Snapshot pre-confirmation disks BEFORE asking (M4), then ONE confirmation (D2, D3, D3a).
+    pre_confirm_disks: list[disks.DiskInfo] = []
+    if source == "readers":
+        with contextlib.suppress(Exception):
+            pre_confirm_disks = list(facts_reader())
+
     prompt = _build_series_confirmation_prompt(
         spec=spec,
         bundle_release=prepared.bundle_manifest.release,
@@ -968,7 +1009,7 @@ def write_many(
         remaining_names,
         secret_command=secret_command,
         redactor=redactor,
-        prompt_text=prompt_text,
+        prompt_text=effective_prompt_text,
         prompt_secret=prompt_secret,
     )
 
@@ -1030,9 +1071,7 @@ def write_many(
         with state_lock:
             targets = list(active_popens)
         for p in targets:
-            if p.poll() is None:
-                with contextlib.suppress(OSError):
-                    p.terminate()
+            writer.stop_child_via_stdin_and_signal(p)
         for p in targets:
             if p.poll() is None:
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
@@ -1084,7 +1123,12 @@ def write_many(
                 redactor=redactor,
                 _allow_sparse_file_for_tests=True,
             )
-        return writer.run_sudo_inspector(dev_path, redactor=redactor, sudo_non_interactive=True)
+        return writer.run_sudo_inspector(
+            dev_path,
+            redactor=redactor,
+            sudo_non_interactive=True,
+            shield_sigint=True,
+        )
 
     def _handle_sudo_reauth_if_needed(active_threads: Mapping[str, threading.Thread]) -> bool:
         """Pause new starts, drain running media, then prompt sudo alone (R3).
@@ -1151,6 +1195,8 @@ def write_many(
                 register_popen=_register_popen,
                 check_interrupts=_check_interrupts,
                 handle_sudo_reauth=_handle_sudo_reauth_if_needed,
+                hard_stop_event=hard_stop_event,
+                pre_confirm_disks=pre_confirm_disks,
                 stop_check=stop_check,
                 max_wait_s=max_wait_s,
                 max_polls=max_polls,
@@ -1365,6 +1411,8 @@ def _run_readers_loop(
     register_popen: writer.PopenRegisterFn,
     check_interrupts: Callable[[int], tuple[bool, bool]],
     handle_sudo_reauth: Callable[[Mapping[str, threading.Thread]], bool],
+    hard_stop_event: threading.Event,
+    pre_confirm_disks: Sequence[disks.DiskInfo],
     stop_check: Callable[[], bool] | None,
     max_wait_s: float,
     max_polls: int | None,
@@ -1379,20 +1427,15 @@ def _run_readers_loop(
         max_polls=max_polls,
         stop_check=stop_check,
     )
-    # D3: baseline snapshot of readers already holding media BEFORE confirmation.
-    baseline_disks = facts_reader()
+    device_to_rid: dict[str, str] = {}
     reader_state: dict[
         str, Literal["idle", "baseline_occupied", "writing", "awaiting_removal"]
     ] = {}
-    for d in baseline_disks:
-        if d.disk_type == "disk" and d.size_bytes > 0:
-            rid = _reader_identity(d, by_path_dir=by_path_dir)
-            reader_state[rid] = "baseline_occupied"
-
     reader_numbers: dict[str, int] = {}
     next_reader_num = 1
     active_threads: dict[str, threading.Thread] = {}
     idle_polls = 0
+    last_poll_warning: str | None = None
 
     def _slot_label(rid: str) -> str:
         nonlocal next_reader_num
@@ -1400,6 +1443,39 @@ def _run_readers_loop(
             reader_numbers[rid] = next_reader_num
             next_reader_num += 1
         return f"Reader {reader_numbers[rid]}"
+
+    # D3 / M4: baseline snapshot taken BEFORE confirmation.
+    # Host system disks stay completely silent; non-system cards already present in a
+    # reader before confirmation are left untouched AND named with their reader.
+    for d in pre_confirm_disks:
+        if d.disk_type != "disk" or d.size_bytes <= 0:
+            continue
+        rid = _reader_identity(d, by_path_dir=by_path_dir)
+        device_to_rid[d.real_path] = rid
+        if d.has_swap() or d.has_dm_crypt_lvm_holder() or d.system_mountpoints():
+            reader_state[rid] = "baseline_occupied"
+            continue
+        slot_lbl = _slot_label(rid)
+        reason = "present before confirmation; remove and re-insert to write"
+        reader_state[rid] = "baseline_occupied"
+        rejected_records.append(
+            SeriesRejectedRecord(
+                slot=slot_lbl,
+                reader_id=rid,
+                device_path=d.path,
+                reason=reason,
+            )
+        )
+        display.update_slot(
+            slot=slot_lbl,
+            reader_id=rid,
+            station="-",
+            step="rejected",
+            percent=None,
+            detail=f"left untouched: {reason}",
+            event_kind="rejected",
+            extra_json={"device": d.path, "reason": reason},
+        )
 
     def _worker_write_reader(
         rid: str,
@@ -1453,10 +1529,22 @@ def _run_readers_loop(
                 release_claim_on_midwrite_error=True,
                 popen_register=register_popen,
                 step_callback=_on_step,
+                shield_sigint=True,
+                child_stop_check=hard_stop_event.is_set,
                 _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             )
             elapsed_s = max(res.total_seconds, monotonic() - t0)
-            mb_s = (res.total_bytes / 1_000_000.0) / elapsed_s if elapsed_s > 0.0 else 0.0
+            write_bytes = (
+                res.images_bytes
+                if (res.images_bytes is not None and res.images_bytes > 0)
+                else res.total_bytes
+            )
+            write_s = (
+                res.images_seconds
+                if (res.images_seconds is not None and res.images_seconds > 0.0)
+                else elapsed_s
+            )
+            mb_s = (write_bytes / 1_000_000.0) / write_s if write_s > 0.0 else 0.0
             rec = SeriesWrittenRecord(
                 slot=slot_lbl,
                 reader_id=rid,
@@ -1470,9 +1558,7 @@ def _run_readers_loop(
             )
             with state_lock:
                 written_records.append(rec)
-                reader_bytes_and_seconds.setdefault(slot_lbl, []).append(
-                    (res.total_bytes, elapsed_s)
-                )
+                reader_bytes_and_seconds.setdefault(slot_lbl, []).append((write_bytes, write_s))
                 reader_state[rid] = "awaiting_removal"
             msg = f"take out: {res.station_name}, …{res.short_id}"
             display.update_slot(
@@ -1555,16 +1641,59 @@ def _run_readers_loop(
             done_so_far = len(written_records)
 
         external_stop = budget.should_stop() or budget.expired()
-        if (soft_stop or external_stop or done_so_far >= target_count) and not active_threads:
+        if external_stop:
+            hard_stop_event.set()
+            terminate_popens()
+            for thr in list(active_threads.values()):
+                thr.join(timeout=0.5)
+            return
+        if (soft_stop or done_so_far >= target_count) and not active_threads:
             return
 
         # Poll current disks (R1: empty multi-slot disks have size_bytes == 0 -> not media).
-        all_disks = facts_reader()
+        # M2: transient lsblk failure must never bring down running sibling writes.
+        try:
+            all_disks = facts_reader()
+        except Exception as exc:
+            warn = sanitize_terminal_text(redactor.redact(str(exc)))
+            if warn != last_poll_warning:
+                last_poll_warning = warn
+                display.emit_event(
+                    {"event": "poll_warning", "message": warn},
+                    plain_message=f"Disk poll warning (keeping running writes alive): {warn}",
+                )
+            try:
+                budget.record_poll("write_many(readers)")
+            except poll.PollCapExceededError:
+                hard_stop_event.set()
+                terminate_popens()
+                for thr in list(active_threads.values()):
+                    thr.join(timeout=0.5)
+                raise
+            budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
+            continue
+        last_poll_warning = None
+
         present_media: dict[str, disks.DiskInfo] = {}
+        present_real_paths: set[str] = set()
         for d in all_disks:
             if d.disk_type != "disk" or d.size_bytes <= 0:
                 continue
-            rid = _reader_identity(d, by_path_dir=by_path_dir)
+            present_real_paths.add(d.real_path)
+            raw_rid = _reader_identity(d, by_path_dir=by_path_dir)
+            # M3: keep the active/occupied reader identity for a physical device even if
+            # udev finishes creating its /dev/disk/by-path symlink on a later poll.
+            with state_lock:
+                existing_rid = device_to_rid.get(d.real_path)
+                if existing_rid is not None and reader_state.get(existing_rid, "idle") in {
+                    "baseline_occupied",
+                    "writing",
+                    "awaiting_removal",
+                }:
+                    rid = existing_rid
+                else:
+                    rid = raw_rid
+                    device_to_rid[d.real_path] = rid
             present_media[rid] = d
 
         # D4: only transition awaiting_removal / baseline_occupied -> idle once card is removed.
@@ -1572,6 +1701,9 @@ def _run_readers_loop(
             for rid, st_val in list(reader_state.items()):
                 if st_val in {"baseline_occupied", "awaiting_removal"} and rid not in present_media:
                     reader_state[rid] = "idle"
+                    for rp, mapped_rid in list(device_to_rid.items()):
+                        if mapped_rid == rid and rp not in present_real_paths:
+                            del device_to_rid[rp]
                     if rid in reader_numbers:
                         display.update_slot(
                             slot=f"Reader {reader_numbers[rid]}",
@@ -1719,9 +1851,10 @@ def _run_readers_loop(
         try:
             budget.record_poll("write_many(readers)")
         except poll.PollCapExceededError:
+            hard_stop_event.set()
             terminate_popens()
             for thr in list(active_threads.values()):
-                thr.join(timeout=5.0)
+                thr.join(timeout=0.5)
             raise
         budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
 
@@ -1798,11 +1931,22 @@ def _run_usb_loop(
     active_threads: dict[str, threading.Thread] = {}
     # Port -> serial_lower for boards that failed/rejected and must be unplugged first.
     rejected_ports_waiting_unplug: dict[str, str] = {}
+    # L2: boards already in USB disk mode that hit SudoAuthRequiredError and must resume
+    # directly at inspection + write once sudo re-authenticates.
+    paused_usb_disk_boards: list[
+        tuple[bootloader.UsbBootBoard, bootloader.BootloaderOutcome | None, disks.DiskInfo]
+    ] = []
     idle_polls = 0
+    last_poll_warning: str | None = None
 
     def _worker_usb_board(
         board: bootloader.UsbBootBoard,
         reservation: ledger.StationReservation,
+        *,
+        resume_disk_mode: (
+            tuple[bootloader.UsbBootBoard, bootloader.BootloaderOutcome | None, disks.DiskInfo]
+            | None
+        ) = None,
     ) -> None:
         serial_key = board.serial.strip().lower()
         slot_lbl = f"port {board.usb_port}"
@@ -1811,161 +1955,170 @@ def _run_usb_loop(
         wifi = wifi_secrets[st_spec.wifi] if st_spec.wifi is not None else None
         t0 = monotonic()
         handed_to_writer = False
+        in_disk_mode_target: (
+            tuple[bootloader.UsbBootBoard, bootloader.BootloaderOutcome | None, disks.DiskInfo]
+            | None
+        ) = resume_disk_mode
         try:
-            # Step 1: Bootloader (skipped if already current in bootloaders.json or never).
-            display.update_slot(
-                slot=slot_lbl,
-                reader_id=board.usb_port,
-                station=reservation.name,
-                step="bootloader",
-                percent=5,
-                detail=f"board …{board.serial_suffix}",
-            )
-
-            def _bl_progress(msg: str) -> None:
-                step_nm = (
-                    "replug"
-                    if "return in usb" in msg.lower() or "unplug" in msg.lower()
-                    else "bootloader"
-                )
-                pct = 10 if step_nm == "replug" else 6
+            if resume_disk_mode is not None:
+                returned_board, bl_outcome, chosen_disk = resume_disk_mode
+                slot_lbl = f"port {returned_board.usb_port}"
+            else:
+                # Step 1: Bootloader (skipped if already current in bootloaders.json or never).
                 display.update_slot(
                     slot=slot_lbl,
                     reader_id=board.usb_port,
                     station=reservation.name,
-                    step=step_nm,
-                    percent=pct,
-                    detail=msg,
+                    step="bootloader",
+                    percent=5,
+                    detail=f"board …{board.serial_suffix}",
                 )
 
-            returned_board, bl_outcome = bootloader.ensure_board_bootloader(
-                board,
-                root_img=prepared.root_img_path,
-                mode=bootloader_mode,
-                rpiboot_bin=rpiboot_bin,
-                cache_path=bootloader_cache_path,
-                pinned_usb_port=None,
-                config_path=bootloader_config_path,
-                sys_usb_root=sys_usb_root,
-                rpiboot_timeout_s=rpiboot_timeout_s,
-                replug_prompt_after_s=replug_prompt_after_s,
-                replug_timeout_s=replug_timeout_s,
-                rpiboot_runner=rpiboot_runner,
-                python_runner=python_runner,
-                progress_fn=_bl_progress,
-                redactor=redactor,
-                monotonic=monotonic,
-                sleep_fn=sleep_fn,
-                sudo_non_interactive=True,
-                wait_for_replug=True,
-                stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 1,
-                pre_extracted_payload=pre_bl_payload,
-            )
-            slot_lbl = f"port {returned_board.usb_port}"
+                def _bl_progress(msg: str) -> None:
+                    step_nm = (
+                        "replug"
+                        if "return in usb" in msg.lower() or "unplug" in msg.lower()
+                        else "bootloader"
+                    )
+                    pct = 10 if step_nm == "replug" else 6
+                    display.update_slot(
+                        slot=slot_lbl,
+                        reader_id=board.usb_port,
+                        station=reservation.name,
+                        step=step_nm,
+                        percent=pct,
+                        detail=msg,
+                    )
 
-            # Step 2: Boot into USB mass-storage mode and find the single medium on this port.
-            display.update_slot(
-                slot=slot_lbl,
-                reader_id=returned_board.usb_port,
-                station=reservation.name,
-                step="usb-disk",
-                percent=12,
-                detail=f"board …{returned_board.serial_suffix}",
-            )
-            before_disks = facts_reader()
-            disks.boot_rpiboot_usb_disk_mode(
-                rpiboot_bin,
-                resolved_gadget,
-                serial=returned_board.serial,
-                timeout_s=rpiboot_timeout_s,
-                sudo_non_interactive=True,
-                redactor=redactor,
-                runner=rpiboot_runner,
-            )
+                returned_board, bl_outcome = bootloader.ensure_board_bootloader(
+                    board,
+                    root_img=prepared.root_img_path,
+                    mode=bootloader_mode,
+                    rpiboot_bin=rpiboot_bin,
+                    cache_path=bootloader_cache_path,
+                    pinned_usb_port=None,
+                    config_path=bootloader_config_path,
+                    sys_usb_root=sys_usb_root,
+                    rpiboot_timeout_s=rpiboot_timeout_s,
+                    replug_prompt_after_s=replug_prompt_after_s,
+                    replug_timeout_s=replug_timeout_s,
+                    rpiboot_runner=rpiboot_runner,
+                    python_runner=python_runner,
+                    progress_fn=_bl_progress,
+                    redactor=redactor,
+                    monotonic=monotonic,
+                    sleep_fn=sleep_fn,
+                    sudo_non_interactive=True,
+                    wait_for_replug=True,
+                    stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 1,
+                    pre_extracted_payload=pre_bl_payload,
+                )
+                slot_lbl = f"port {returned_board.usb_port}"
 
-            def _on_this_port(candidate: disks.DiskInfo) -> bool:
-                return (
-                    disks.resolve_disk_usb_port(candidate, sys_block_root=sys_block_root)
+                # Step 2: Boot into USB mass-storage mode and find the single medium on this port.
+                display.update_slot(
+                    slot=slot_lbl,
+                    reader_id=returned_board.usb_port,
+                    station=reservation.name,
+                    step="usb-disk",
+                    percent=12,
+                    detail=f"board …{returned_board.serial_suffix}",
+                )
+                before_disks = facts_reader()
+                disks.boot_rpiboot_usb_disk_mode(
+                    rpiboot_bin,
+                    resolved_gadget,
+                    serial=returned_board.serial,
+                    timeout_s=rpiboot_timeout_s,
+                    sudo_non_interactive=True,
+                    redactor=redactor,
+                    runner=rpiboot_runner,
+                )
+
+                def _on_this_port(candidate: disks.DiskInfo) -> bool:
+                    return (
+                        disks.resolve_disk_usb_port(candidate, sys_block_root=sys_block_root)
+                        == returned_board.usb_port
+                    )
+
+                appeared = disks.wait_for_new_disk(
+                    before_disks,
+                    facts_reader=facts_reader,
+                    disk_filter=_on_this_port,
+                    timeout_s=usb_disk_timeout_s,
+                    settle_s=settle_s,
+                    poll_interval_s=poll_interval_s,
+                    monotonic=monotonic,
+                    sleep_fn=sleep_fn,
+                    stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
+                )
+                if not appeared:
+                    reason = (
+                        f"no medium appeared on board …{returned_board.serial_suffix} "
+                        f"(port {returned_board.usb_port})"
+                    )
+                    with state_lock:
+                        rejected_records.append(
+                            SeriesRejectedRecord(
+                                slot=slot_lbl,
+                                reader_id=returned_board.usb_port,
+                                device_path=slot_lbl,
+                                reason=reason,
+                            )
+                        )
+                        rejected_ports_waiting_unplug[returned_board.usb_port] = serial_key
+                    display.update_slot(
+                        slot=slot_lbl,
+                        reader_id=returned_board.usb_port,
+                        station="-",
+                        step="rejected",
+                        percent=None,
+                        detail=f"left alone: {reason}",
+                        event_kind="rejected",
+                        extra_json={"device": slot_lbl, "reason": reason},
+                    )
+                    return
+
+                all_after = facts_reader()
+                on_port_all = [
+                    d
+                    for d in all_after
+                    if d.disk_type == "disk"
+                    and d.size_bytes > 0
+                    and disks.resolve_disk_usb_port(d, sys_block_root=sys_block_root)
                     == returned_board.usb_port
-                )
-
-            appeared = disks.wait_for_new_disk(
-                before_disks,
-                facts_reader=facts_reader,
-                disk_filter=_on_this_port,
-                timeout_s=usb_disk_timeout_s,
-                settle_s=settle_s,
-                poll_interval_s=poll_interval_s,
-                monotonic=monotonic,
-                sleep_fn=sleep_fn,
-                stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
-            )
-            if not appeared:
-                reason = (
-                    f"no medium appeared on board …{returned_board.serial_suffix} "
-                    f"(port {returned_board.usb_port})"
-                )
-                with state_lock:
-                    rejected_records.append(
-                        SeriesRejectedRecord(
-                            slot=slot_lbl,
-                            reader_id=returned_board.usb_port,
-                            device_path=slot_lbl,
-                            reason=reason,
-                        )
+                ]
+                if len(appeared) > 1 or len(on_port_all) > 1:
+                    multi = on_port_all if len(on_port_all) > 1 else appeared
+                    listing = ", ".join(d.path for d in multi)
+                    reason = (
+                        f"two or more media on board …{returned_board.serial_suffix} "
+                        f"(port {returned_board.usb_port}): {listing}"
                     )
-                    rejected_ports_waiting_unplug[returned_board.usb_port] = serial_key
-                display.update_slot(
-                    slot=slot_lbl,
-                    reader_id=returned_board.usb_port,
-                    station="-",
-                    step="rejected",
-                    percent=None,
-                    detail=f"left alone: {reason}",
-                    event_kind="rejected",
-                    extra_json={"device": slot_lbl, "reason": reason},
-                )
-                return
-
-            all_after = facts_reader()
-            on_port_all = [
-                d
-                for d in all_after
-                if d.disk_type == "disk"
-                and d.size_bytes > 0
-                and disks.resolve_disk_usb_port(d, sys_block_root=sys_block_root)
-                == returned_board.usb_port
-            ]
-            if len(appeared) > 1 or len(on_port_all) > 1:
-                multi = on_port_all if len(on_port_all) > 1 else appeared
-                listing = ", ".join(d.path for d in multi)
-                reason = (
-                    f"two or more media on board …{returned_board.serial_suffix} "
-                    f"(port {returned_board.usb_port}): {listing}"
-                )
-                with state_lock:
-                    rejected_records.append(
-                        SeriesRejectedRecord(
-                            slot=slot_lbl,
-                            reader_id=returned_board.usb_port,
-                            device_path=listing,
-                            reason=reason,
+                    with state_lock:
+                        rejected_records.append(
+                            SeriesRejectedRecord(
+                                slot=slot_lbl,
+                                reader_id=returned_board.usb_port,
+                                device_path=listing,
+                                reason=reason,
+                            )
                         )
+                        rejected_ports_waiting_unplug[returned_board.usb_port] = serial_key
+                    display.update_slot(
+                        slot=slot_lbl,
+                        reader_id=returned_board.usb_port,
+                        station="-",
+                        step="rejected",
+                        percent=None,
+                        detail=f"left alone: {reason}",
+                        event_kind="rejected",
+                        extra_json={"device": listing, "reason": reason},
                     )
-                    rejected_ports_waiting_unplug[returned_board.usb_port] = serial_key
-                display.update_slot(
-                    slot=slot_lbl,
-                    reader_id=returned_board.usb_port,
-                    station="-",
-                    step="rejected",
-                    percent=None,
-                    detail=f"left alone: {reason}",
-                    event_kind="rejected",
-                    extra_json={"device": listing, "reason": reason},
-                )
-                return
+                    return
 
-            chosen_disk = appeared[0]
+                chosen_disk = appeared[0]
+                in_disk_mode_target = (returned_board, bl_outcome, chosen_disk)
             inspection = inspect_disk_fn(Path(chosen_disk.path))
             blank_probe = (
                 inspection.blank_probe
@@ -2053,10 +2206,22 @@ def _run_usb_loop(
                 release_claim_on_midwrite_error=True,
                 popen_register=register_popen,
                 step_callback=_on_step,
+                shield_sigint=True,
+                child_stop_check=hard_stop_event.is_set,
                 _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             )
             elapsed_s = max(res.total_seconds, monotonic() - t0)
-            mb_s = (res.total_bytes / 1_000_000.0) / elapsed_s if elapsed_s > 0.0 else 0.0
+            write_bytes = (
+                res.images_bytes
+                if (res.images_bytes is not None and res.images_bytes > 0)
+                else res.total_bytes
+            )
+            write_s = (
+                res.images_seconds
+                if (res.images_seconds is not None and res.images_seconds > 0.0)
+                else elapsed_s
+            )
+            mb_s = (write_bytes / 1_000_000.0) / write_s if write_s > 0.0 else 0.0
             rec = SeriesWrittenRecord(
                 slot=slot_lbl,
                 reader_id=returned_board.usb_port,
@@ -2072,9 +2237,7 @@ def _run_usb_loop(
             with state_lock:
                 written_records.append(rec)
                 finished_board_serials.add(serial_key)
-                reader_bytes_and_seconds.setdefault(slot_lbl, []).append(
-                    (res.total_bytes, elapsed_s)
-                )
+                reader_bytes_and_seconds.setdefault(slot_lbl, []).append((write_bytes, write_s))
             msg = f"unplug: {res.station_name}, …{res.short_id}"
             display.update_slot(
                 slot=slot_lbl,
@@ -2095,6 +2258,9 @@ def _run_usb_loop(
                 },
             )
         except (writer.SudoAuthRequiredError, bootloader.BootloaderSudoRequiredError):
+            if in_disk_mode_target is not None:
+                with state_lock:
+                    paused_usb_disk_boards.append(in_disk_mode_target)
             active_sudo.mark_reauth_needed()
             display.update_slot(
                 slot=slot_lbl,
@@ -2183,10 +2349,38 @@ def _run_usb_loop(
             done_so_far = len(written_records)
 
         external_stop = budget.should_stop() or budget.expired()
-        if (soft_stop or external_stop or done_so_far >= target_count) and not active_threads:
+        if external_stop:
+            hard_stop_event.set()
+            terminate_popens()
+            for thr in list(active_threads.values()):
+                thr.join(timeout=0.5)
+            return
+        if (soft_stop or done_so_far >= target_count) and not active_threads:
             return
 
-        boards_now = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
+        # M2: transient sysfs poll failure must never abort running sibling writes.
+        try:
+            boards_now = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
+        except Exception as exc:
+            warn = sanitize_terminal_text(redactor.redact(str(exc)))
+            if warn != last_poll_warning:
+                last_poll_warning = warn
+                display.emit_event(
+                    {"event": "poll_warning", "message": warn},
+                    plain_message=f"USB poll warning (keeping running writes alive): {warn}",
+                )
+            try:
+                budget.record_poll("write_many(usb)")
+            except poll.PollCapExceededError:
+                hard_stop_event.set()
+                terminate_popens()
+                for thr in list(active_threads.values()):
+                    thr.join(timeout=0.5)
+                raise
+            budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
+            continue
+        last_poll_warning = None
+
         present_by_port = {b.usb_port: b.serial.strip().lower() for b in boards_now}
 
         # Clear rejected ports once the offending board has been unplugged or changed.
@@ -2203,6 +2397,42 @@ def _run_usb_loop(
             and (done_so_far + len(active_threads)) < target_count
             and len(active_threads) < parallel
         ):
+            # L2: resume boards already in USB disk mode that paused for sudo re-auth first.
+            while (
+                len(active_threads) < parallel
+                and (done_so_far + len(active_threads)) < target_count
+            ):
+                with state_lock:
+                    if not paused_usb_disk_boards:
+                        break
+                    resumed_target = paused_usb_disk_boards[0]
+                    r_board = resumed_target[0]
+                    r_skey = r_board.serial.strip().lower()
+                    if r_skey in finished_board_serials or r_skey in active_board_serials:
+                        paused_usb_disk_boards.pop(0)
+                        continue
+                    reservation = ledger.reserve_station_for_write(
+                        lp,
+                        batch_id=spec.batch_id,
+                        candidates=candidates,
+                        in_flight_names=tuple(in_flight_station_names),
+                    )
+                    if reservation is None:
+                        break
+                    paused_usb_disk_boards.pop(0)
+                    in_flight_station_names.add(reservation.name)
+                    active_board_serials.add(r_skey)
+                thr = threading.Thread(
+                    target=_worker_usb_board,
+                    args=(r_board, reservation),
+                    kwargs={"resume_disk_mode": resumed_target},
+                    name=f"silvasonic-usb-{r_board.usb_port}",
+                    daemon=True,
+                )
+                active_threads[r_skey] = thr
+                thr.start()
+                started_any = True
+
             for board in boards_now:
                 if len(active_threads) >= parallel:
                     break
@@ -2211,6 +2441,8 @@ def _run_usb_loop(
                 skey = board.serial.strip().lower()
                 with state_lock:
                     if skey in finished_board_serials or skey in active_board_serials:
+                        continue
+                    if any(b.serial.strip().lower() == skey for b, _, _ in paused_usb_disk_boards):
                         continue
                     if rejected_ports_waiting_unplug.get(board.usb_port) == skey:
                         continue
@@ -2235,7 +2467,9 @@ def _run_usb_loop(
                 thr.start()
                 started_any = True
 
-        if started_any or active_threads:
+        with state_lock:
+            has_paused_usb = bool(paused_usb_disk_boards)
+        if started_any or active_threads or has_paused_usb or active_sudo.reauth_needed:
             idle_polls = 0
         else:
             idle_polls += 1
@@ -2248,7 +2482,7 @@ def _run_usb_loop(
             hard_stop_event.set()
             terminate_popens()
             for thr in list(active_threads.values()):
-                thr.join(timeout=5.0)
+                thr.join(timeout=0.5)
             raise
         budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
 
@@ -2437,6 +2671,8 @@ def flash_bootloaders_many(
     results: list[BootloaderBoardResult] = []
     idle_polls = 0
     soft_announced = False
+    hard_stop_event = threading.Event()
+    last_poll_warning: str | None = None
     budget = poll.PollBudget(
         monotonic=monotonic,
         timeout_s=max_wait_s,
@@ -2472,6 +2708,7 @@ def flash_bootloaders_many(
                 sleep_fn=sleep_fn,
                 sudo_non_interactive=True,
                 wait_for_replug=False,
+                stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
                 pre_extracted_payload=payload,
             )
             elapsed = max(outcome.seconds, monotonic() - t0)
@@ -2549,8 +2786,9 @@ def flash_bootloaders_many(
                     del active_threads[skey]
 
             if sigint_counts[0] >= 2:
+                hard_stop_event.set()
                 for thr in list(active_threads.values()):
-                    thr.join(timeout=5.0)
+                    thr.join(timeout=2.0)
                 break
             if sigint_counts[0] == 1:
                 if not soft_announced:
@@ -2576,10 +2814,36 @@ def flash_bootloaders_many(
                 done_ok = sum(1 for r in results if r.status in {"written", "already_current"})
 
             external_stop = budget.should_stop() or budget.expired()
-            if (external_stop or (count is not None and done_ok >= count)) and not active_threads:
+            if external_stop:
+                hard_stop_event.set()
+                for thr in list(active_threads.values()):
+                    thr.join(timeout=0.5)
+                break
+            if count is not None and done_ok >= count and not active_threads:
                 break
 
-            boards_now = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
+            try:
+                boards_now = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
+            except Exception as exc:
+                warn = sanitize_terminal_text(redactor.redact(str(exc)))
+                if warn != last_poll_warning:
+                    last_poll_warning = warn
+                    display.emit_event(
+                        {"event": "poll_warning", "message": warn},
+                        plain_message=f"USB poll warning (keeping running updates alive): {warn}",
+                    )
+                try:
+                    budget.record_poll("flash_bootloaders_many")
+                except poll.PollCapExceededError:
+                    hard_stop_event.set()
+                    for thr in list(active_threads.values()):
+                        thr.join(timeout=0.5)
+                    raise
+                budget.sleep_and_track(
+                    sleep_fn, poll_interval_s, active_workers=bool(active_threads)
+                )
+                continue
+            last_poll_warning = None
             present_by_port = {b.usb_port: b.serial.strip().lower() for b in boards_now}
             with state_lock:
                 for port_k, bad_s in list(failed_ports_waiting_unplug.items()):
@@ -2626,8 +2890,9 @@ def flash_bootloaders_many(
             try:
                 budget.record_poll("flash_bootloaders_many")
             except poll.PollCapExceededError:
+                hard_stop_event.set()
                 for thr in list(active_threads.values()):
-                    thr.join(timeout=5.0)
+                    thr.join(timeout=0.5)
                 raise
             budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
     finally:

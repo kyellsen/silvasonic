@@ -246,7 +246,10 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
                     # Insert nonblank on LUN 2 while pre_disk stays on LUN 1.
                     current_disks[:] = [empty_slot_disk, pre_disk, nonblank_disk]
                     stage["phase"] = 1
-                elif p == 1 and any(e.get("event") == "rejected" for e in _json_events_so_far()):
+                elif p == 1 and any(
+                    e.get("event") == "rejected" and e.get("reader_id") == lun2
+                    for e in _json_events_so_far()
+                ):
                     # Remove both pre_disk and nonblank_disk once nonblank was rejected.
                     current_disks[:] = [empty_slot_disk]
                     stage["phase"] = 2
@@ -334,13 +337,16 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
         secret_calls = (tmp_path / "secret_calls.log").read_text(encoding="utf-8").splitlines()
         assert secret_calls == ["gateway_login:bench-gateway", "wifi:bench-wifi"]
 
-        # D3: non-blank card was rejected, named with its reader, and byte-for-byte untouched!
+        # D3 / M4: both pre-confirmation card (LUN 1) and non-blank card (LUN 2) were named
+        # with their reader and left byte-for-byte untouched!
         assert _read_head(nonblank_path, 512) == nonblank_before
-        assert len(result.rejected) == 1
-        assert result.rejected[0].reader_id == lun2
-        assert result.rejected[0].slot == "Reader 1"  # First reader used!
+        assert len(result.rejected) == 2
+        rej_by_rid = {r.reader_id: r for r in result.rejected}
+        assert lun1 in rej_by_rid and lun2 in rej_by_rid
+        assert rej_by_rid[lun1].slot == "Reader 1"
+        assert rej_by_rid[lun2].slot == "Reader 2"
 
-        # D4 & R1: 3 stations written; LUN 1 kept its Reader 2 number across card1 and card3!
+        # D4 & R1: 3 stations written; LUN 1 kept its Reader 1 number across card1 and card3!
         assert result.exit_code == 0
         assert len(result.written) == 3
         assert result.left_over == ()
@@ -351,7 +357,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
         }
         lun1_records = [w for w in result.written if w.reader_id == lun1]
         assert len(lun1_records) == 2
-        assert lun1_records[0].slot == lun1_records[1].slot == "Reader 2"
+        assert lun1_records[0].slot == lun1_records[1].slot == "Reader 1"
 
         # R5: NDJSON events (one JSON object per line), zero secrets, take out message, summary.
         raw_out = json_buf.getvalue()
