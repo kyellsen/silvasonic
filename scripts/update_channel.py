@@ -2320,6 +2320,10 @@ def prune_tree(
                 unreferenced.append(candidate)
 
         # v1/models/ is shared across platforms; collect model refs across ALL platforms first.
+        models_dir = tree / "v1" / "models"
+        has_models_on_disk = models_dir.is_dir() and any(
+            not p.name.startswith(".") for p in models_dir.iterdir()
+        )
         referenced_model_shas: set[str] = set()
         for all_pdir in _iter_platform_dirs(tree, None):
             for ch_path in _iter_channel_files(all_pdir):
@@ -2339,6 +2343,11 @@ def prune_tree(
                 bundle_file = all_pdir / parsed.bundle.path
                 if bundle_file.is_file() and not bundle_file.is_symlink():
                     referenced_model_shas.update(_extract_bundle_model_shas(bundle_file))
+                elif has_models_on_disk:
+                    raise UpdateChannelError(
+                        f"refusing to prune models while live channel {ch_path} references "
+                        f"missing local bundle {bundle_file}"
+                    )
 
         for platform_dir in _iter_platform_dirs(tree, platform):
             referenced: set[Path] = set()

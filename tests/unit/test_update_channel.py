@@ -3338,6 +3338,7 @@ class TestUpdateTrustAndEndToEnd:
     ) -> None:
         """M5/L13/M4: publish from model_assets.fetch layout, fail-closed prune, exact errors."""
         import hashlib
+        import shutil
 
         import model_assets
         import update_channel
@@ -3424,8 +3425,8 @@ class TestUpdateTrustAndEndToEnd:
         assert (models_dir / f"{bat_sha}.license.txt").is_file()
         assert (models_dir / f"{bat_sha}.attribution.txt").is_file()
 
-        # M4: corrupted model file fails verify with exact hash mismatch diagnostic.
-        (models_dir / bat_sha).write_bytes(b"CORRUPTED-WEIGHTS")
+        # M4: corrupted model file (same length) fails verify with exact hash mismatch diagnostic.
+        (models_dir / bat_sha).write_bytes(b"X" * len(bat_bytes))
         rc_corrupt = update_channel.main(
             ["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])]
         )
@@ -3437,7 +3438,7 @@ class TestUpdateTrustAndEndToEnd:
         # M4: wrong-hash file in cache refused with explicit message.
         bad_cache = tmp_path / "bad-hash-cache"
         shutil.copytree(fetched_cache, bad_cache)
-        (bad_cache / "bats" / "bsgbat_v0.21_r1.onnx").write_bytes(b"WRONG-BYTES")
+        (bad_cache / "bats" / "bsgbat_v0.21_r1.onnx").write_bytes(b"Y" * len(bat_bytes))
         rc_bad_hash = update_channel.main(
             [
                 "--tree",
