@@ -2267,3 +2267,126 @@ class TestEndToEndPullUpdateAndControls:
         assert upd_fetch._parse_metered_output("u 3\n") is True
         assert upd_fetch._parse_metered_output("u 2\n") is False
         assert upd_fetch._parse_metered_output("u 4\n") is False
+
+    def test_m3_static_unit_checks_catch_all_eight_parsed_and_dropin_mutations(
+        self, tmp_path: Path
+    ) -> None:
+        """M3: both build_image and silvasonic_slot.units catch parsed/drop-in unit mutations."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import build_image
+        from silvasonic_slot import units as slot_units
+
+        def _make_root(name: str) -> Path:
+            r = tmp_path / name
+            shutil.copytree(ROOT / "deploy" / "slot", r, symlinks=True)
+            (r / "etc" / "passwd").write_text(
+                "silvasonic-update-fetch:x:454:454::/nonexistent:/usr/sbin/nologin\n",
+                encoding="utf-8",
+            )
+            (r / "etc" / "group").write_text("silvasonic-update-fetch:x:454:\n", encoding="utf-8")
+            return r
+
+        def _both_catch(r: Path, keyword: str) -> None:
+            bi_errs = [
+                f
+                for f in build_image.check_root_static(r, arch="arm64", check_fstab_generator=False)
+                if "update" in f.lower() or keyword.lower() in f.lower()
+            ]
+            su_errs = slot_units.validate_slot_root_units(r)
+            assert any(keyword.lower() in e.lower() for e in bi_errs), (
+                f"build_image missed {keyword}: {bi_errs}"
+            )
+            assert any(keyword.lower() in e.lower() for e in su_errs), (
+                f"units.py missed {keyword}: {su_errs}"
+            )
+
+        # 1. Delete PrivateNetwork=yes directive while comment still contains "PrivateNetwork=yes"!
+        r1 = _make_root("m3-del-privnet")
+        p1 = r1 / "etc" / "systemd" / "system" / "silvasonic-update-apply.service"
+        p1.write_text(
+            "\n".join(
+                ln
+                for ln in p1.read_text("utf-8").splitlines()
+                if ln.strip() != "PrivateNetwork=yes"
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        assert "PrivateNetwork=yes" in p1.read_text("utf-8")  # comment still has it!
+        _both_catch(r1, "PrivateNetwork")
+
+        # 2. Append later PrivateNetwork=no (last directive wins).
+        r2 = _make_root("m3-later-privnet-no")
+        p2 = r2 / "etc" / "systemd" / "system" / "silvasonic-update-apply.service"
+        p2.write_text(p2.read_text("utf-8") + "PrivateNetwork=no\n", encoding="utf-8")
+        _both_catch(r2, "PrivateNetwork")
+
+        # 3. Drop-in overriding PrivateNetwork=no and FailureAction=reboot.
+        r3 = _make_root("m3-dropin")
+        d3 = r3 / "etc" / "systemd" / "system" / "silvasonic-update-apply.service.d"
+        d3.mkdir()
+        (d3 / "99-bad.conf").write_text(
+            "[Unit]\nFailureAction=reboot\n[Service]\nPrivateNetwork=no\n",
+            encoding="utf-8",
+        )
+        _both_catch(r3, "PrivateNetwork")
+        _both_catch(r3, "FailureAction")
+
+        # 4. Append later User=root on Fetch (last directive wins).
+        r4 = _make_root("m3-user-root")
+        p4 = r4 / "etc" / "systemd" / "system" / "silvasonic-update-fetch.service"
+        p4.write_text(p4.read_text("utf-8") + "User=root\n", encoding="utf-8")
+        _both_catch(r4, "User=")
+
+        # 5. Remove sandbox/limit lines (ProtectSystem, MemoryMax, OOMScoreAdjust).
+        r5 = _make_root("m3-no-sandbox")
+        p5 = r5 / "etc" / "systemd" / "system" / "silvasonic-update-fetch.service"
+        p5.write_text(
+            "\n".join(
+                ln
+                for ln in p5.read_text("utf-8").splitlines()
+                if not ln.strip().startswith(("ProtectSystem=", "MemoryMax=", "OOMScoreAdjust="))
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        _both_catch(r5, "ProtectSystem")
+        _both_catch(r5, "MemoryMax")
+        _both_catch(r5, "OOMScoreAdjust")
+
+        # 6. BindsTo= / PartOf= a Recorder unit.
+        r6 = _make_root("m3-bindsto")
+        p6 = r6 / "etc" / "systemd" / "system" / "silvasonic-update-fetch.service"
+        p6.write_text(
+            p6.read_text("utf-8").replace(
+                "[Unit]\n", "[Unit]\nBindsTo=silvasonic-recorder@mic0.service\n"
+            ),
+            encoding="utf-8",
+        )
+        _both_catch(r6, "BindsTo")
+
+        r6b = _make_root("m3-partof")
+        p6b = r6b / "etc" / "systemd" / "system" / "silvasonic-update-apply.service"
+        p6b.write_text(
+            p6b.read_text("utf-8").replace("[Unit]\n", "[Unit]\nPartOf=silvasonic-capture.slice\n"),
+            encoding="utf-8",
+        )
+        _both_catch(r6b, "PartOf")
+
+        # 7. SuccessAction=reboot.
+        r7 = _make_root("m3-success-action")
+        p7 = r7 / "etc" / "systemd" / "system" / "silvasonic-update-apply.service"
+        p7.write_text(
+            p7.read_text("utf-8").replace("[Unit]\n", "[Unit]\nSuccessAction=reboot\n"),
+            encoding="utf-8",
+        )
+        _both_catch(r7, "SuccessAction")
+
+        # 8. Requires= on an update unit.
+        r8 = _make_root("m3-requires")
+        p8 = r8 / "etc" / "systemd" / "system" / "silvasonic-update-apply.service"
+        p8.write_text(
+            p8.read_text("utf-8").replace("[Unit]\n", "[Unit]\nRequires=network-online.target\n"),
+            encoding="utf-8",
+        )
+        _both_catch(r8, "Requires")
