@@ -640,3 +640,19 @@ class TestReview3E1ExplicitExpectedFromErrors:
         assert exp.ram_gib_min == 4
         assert exp.fan is True
         assert exp.microphones_expected == 2
+
+
+class TestReview4L1PoeWordingAndL2ClosingRead:
+    """Follow-up fixes for review_1 of the R11 fix round (L1, L2, L4)."""
+
+    def test_l1_poe_power_summary_says_reported_not_negotiated(self, tmp_path: Path) -> None:
+        from silvasonic_hardware.bench import HardwareExpected, check_power
+        from silvasonic_hardware.inventory import collect_inventory
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
+        fx.set_board(max_current_ma=3000, usb_max_current_enable=False)
+        inv = collect_inventory(fx.build_env())
+        res = check_power(inv, HardwareExpected(power="poe"))
+        assert res["status"] == "ok", res
+        assert "3000 mA reported" in res["summary"], res
+        assert "negotiated" not in res["summary"].lower(), res
