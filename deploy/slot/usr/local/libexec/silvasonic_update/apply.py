@@ -80,9 +80,13 @@ SILVASONIC_MODEL_GID = 450
 
 _COPY_CHUNK_BYTES = 256 * 1024
 
-#: Switcher install refusal codes inherent to the bundle or the bundle against this
-#: station (C2). Only these codes are remembered in ``failed_install_bundles``; any
-#: other ``SlotRefusalError`` code is treated as transient and retried on the next run.
+#: Read flags for files other accounts may have placed: no symlink, and no wait for a FIFO's
+#: writer (``O_NONBLOCK`` has no effect on a regular file).
+_UNTRUSTED_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+
+#: Verification and install refusal codes inherent to the bundle or the bundle against this
+#: station (C2). Only these codes are remembered in ``failed_install_bundles``; any other code
+#: (a busy lock, a certificate not valid yet) is transient and retried on the next run.
 PERMANENT_INSTALL_REFUSAL_CODES: frozenset[str] = frozenset(
     {
         "platform_mismatch",
@@ -95,7 +99,6 @@ PERMANENT_INSTALL_REFUSAL_CODES: frozenset[str] = frozenset(
         "signature_missing",
         "signature_invalid",
         "certificate_expired",
-        "certificate_not_yet_valid",
         "certificate_untrusted",
         "image_size_mismatch",
         "image_hash_mismatch",
@@ -427,7 +430,7 @@ def update_recording_timers(
 def _read_spool_regular_bytes(path: Path, *, max_bytes: int) -> bytes:
     """Open a spooled file with ``O_NOFOLLOW``, require ``st_nlink == 1``, and bound size."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, _UNTRUSTED_READ_FLAGS)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             raise ApplySpoolError("spool_missing", f"spooled file missing: {path}") from exc
@@ -555,7 +558,7 @@ def stage_verified_file_from_spool(
     directory ``fsync`` all operate strictly relative to ``dst_dir_fd`` (C1).
     """
     try:
-        in_fd = os.open(spool_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        in_fd = os.open(spool_path, _UNTRUSTED_READ_FLAGS)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             raise ApplySpoolError("spool_missing", f"spooled file missing: {spool_path}") from exc
@@ -729,9 +732,7 @@ def install_spooled_models(
                 # Check existing destination relative to cur_fd without following symlinks.
                 existing_fd = -1
                 try:
-                    existing_fd = os.open(
-                        filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd
-                    )
+                    existing_fd = os.open(filename, _UNTRUSTED_READ_FLAGS, dir_fd=cur_fd)
                 except OSError as exc:
                     if exc.errno == errno.ENOENT:
                         existing_fd = -1
@@ -1292,15 +1293,17 @@ def _run_apply_locked(env: ApplyEnvironment, *, now_override: bool = False) -> d
                 next_window=next_win_iso,
                 repair=use_repair,
             )
-        except BundleVerificationError:
-            state.failed_install_bundles[bundle_fail_key] = "bundle_invalid"
+        except BundleVerificationError as exc:
+            permanent = exc.code in PERMANENT_INSTALL_REFUSAL_CODES
+            if permanent:
+                state.failed_install_bundles[bundle_fail_key] = "bundle_invalid"
             return _finalize_and_write_status(
                 env,
                 cfg,
                 state,
                 running_release=running_release,
                 offered_release=offered_release,
-                phase="failed",
+                phase="failed" if permanent else "idle",
                 reason="bundle_invalid",
                 percent=None,
                 next_window=next_win_iso,

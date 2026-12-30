@@ -221,11 +221,16 @@ def _has_force_check_flag(run_dir: Path) -> bool:
     return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
 
 
-def _has_apply_now_flag(run_dir: Path) -> bool:
-    """Return ``True`` when a root-only ``0600`` regular ``apply-now`` marker exists (L5)."""
+def _consume_apply_now_flag(run_dir: Path) -> bool:
+    """Remove the ``apply-now`` marker; ``True`` if it was a root-only ``0600`` file (L5).
+
+    The run that reads the marker removes it: a CLI killed before its own clean-up must not
+    leave later timer runs activating outside the window.
+    """
     flag_path = run_dir / _APPLY_NOW_FILENAME
     try:
         st = os.lstat(flag_path)
+        flag_path.unlink()
     except OSError:
         return False
     return (
@@ -378,7 +383,7 @@ def main(
                 platform=args.platform,
             )
         )
-        doc = run_apply(a_env, now_override=_has_apply_now_flag(args.run_dir))
+        doc = run_apply(a_env, now_override=_consume_apply_now_flag(args.run_dir))
         _emit(doc, as_json=args.json)
         return 0
 
