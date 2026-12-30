@@ -123,6 +123,7 @@ FIXED_UIDS: dict[str, int] = {
     "silvasonic": 450,
     "caddy": 451,
     "systemd-timesync": 452,
+    "silvasonic-update-fetch": 454,
     "station": 1000,
 }
 FIXED_GIDS: dict[str, int] = {
@@ -131,6 +132,7 @@ FIXED_GIDS: dict[str, int] = {
     "caddy": 451,
     "systemd-timesync": 452,
     "systemd-journal": 453,
+    "silvasonic-update-fetch": 454,
     "station": 1000,
 }
 
@@ -148,6 +150,7 @@ CASE1_REQUIRED_ENABLED_UNITS: dict[str, str] = {
     "silvasonic-slot-confirm.service": "multi-user.target.wants",
     "silvasonic-slot-deadline.timer": "timers.target.wants",
     "silvasonic-slot-outer-deadline.timer": "sysinit.target.wants",
+    "silvasonic-update.timer": "timers.target.wants",
 }
 
 #: Complete set of non-``image``/non-``absent`` rows from ``deploy/image/persistence.tsv`` (R4).
@@ -157,6 +160,7 @@ KNOWN_PERSISTENCE_ROWS: frozenset[tuple[str, str, str]] = frozenset(
     {
         ("bind", "silvasonic", "/var/lib/silvasonic"),
         ("data_only", "update", ""),
+        ("data_only", "update-spool", ""),
         (
             "bind",
             "host/NetworkManager/system-connections",
@@ -2058,6 +2062,11 @@ def evaluate_case2_persistence(
                 "update_marker"
             ):
                 findings.append("/data/update marker missing in slot B")
+        elif key == ("data_only", "update-spool", ""):
+            if slot_a.get("update_spool_marker") != slot_b.get(
+                "update_spool_marker"
+            ) or not slot_b.get("update_spool_marker"):
+                findings.append("/data/update-spool marker missing in slot B")
         elif key == (
             "bind",
             "host/NetworkManager/system-connections",
