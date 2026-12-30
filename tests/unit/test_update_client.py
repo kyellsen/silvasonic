@@ -3293,3 +3293,24 @@ class TestEndToEndPullUpdateAndControls:
             == 0
         )
         assert seen_now == [True, False, False]
+
+    def test_c5_pending_finalize_has_no_duplicate_field_declarations(self) -> None:
+        """C5: PendingFinalize in silvasonic_slot/state.py declares each field once."""
+        import ast
+
+        src = (SLOT_LIB / "silvasonic_slot" / "state.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        pf_cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "PendingFinalize"
+        )
+        field_names = [
+            stmt.target.id
+            for stmt in pf_cls.body
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+        ]
+        assert len(field_names) == len(set(field_names)), (
+            f"duplicate field declaration in PendingFinalize: {field_names}"
+        )
+        assert field_names.count("repair") == 1
