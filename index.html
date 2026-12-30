@@ -1101,6 +1101,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="arch/contracts/update_channel/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Update Channel
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1790,6 +1818,34 @@
     
   
     Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="deployment/update_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Update Server & Root CA
   
 
     
@@ -5586,7 +5642,7 @@
 <li><a href="arch/lifecycle-configuration/">Lifecycle Configuration</a></li>
 <li><a href="arch/frontend_features/">Frontend Feature Specs</a> · <a href="arch/frontend_design_system/">Frontend Design System</a> · <a href="arch/web_interface_shell/">Web Interface Shell</a></li>
 <li><a href="api/">Station API contract</a> <em>(draft)</em> · <a href="api/#fleet-api">Fleet API contract</a> <em>(proposed)</em></li>
-<li><a href="arch/contracts/">Cross-Language Data Contracts</a>: <a href="arch/contracts/recorder_config/">Recorder Config</a> · <a href="arch/contracts/service_status/">Service Status</a> · <a href="arch/contracts/segment_journal/">Segment Journal</a> · <a href="arch/contracts/release_manifest/">Release Manifest</a> · <a href="arch/contracts/fleet_report/">Fleet Report</a></li>
+<li><a href="arch/contracts/">Cross-Language Data Contracts</a>: <a href="arch/contracts/recorder_config/">Recorder Config</a> · <a href="arch/contracts/service_status/">Service Status</a> · <a href="arch/contracts/segment_journal/">Segment Journal</a> · <a href="arch/contracts/release_manifest/">Release Manifest</a> · <a href="arch/contracts/fleet_report/">Fleet Report</a> · <a href="arch/contracts/slot_bundle/">Slot Bundle</a> · <a href="arch/contracts/update_channel/">Update Channel</a></li>
 </ul>
 <h2 id="services">Services<a class="headerlink" href="#services" title="Permanent link">&para;</a></h2>
 <h3 id="implemented">Implemented<a class="headerlink" href="#implemented" title="Permanent link">&para;</a></h3>
@@ -5611,6 +5667,7 @@
 <li><a href="deployment/">Deployment Guide</a></li>
 <li><a href="deployment/ab-conversion-runbook/">Station A/B Conversion Runbook (Steps 0 to 5)</a> <em>(partial)</em></li>
 <li><a href="deployment/provisioning/">Provisioning New Stations</a> <em>(partial)</em></li>
+<li><a href="deployment/update_server/">Update Server &amp; Offline Root CA Runbook</a> <em>(partial)</em></li>
 <li><a href="deployment/fleet_server/">Fleet Server Deployment</a> <em>(TO-BE)</em></li>
 </ul>
 <h2 id="adrs">ADRs<a class="headerlink" href="#adrs" title="Permanent link">&para;</a></h2>
@@ -5658,7 +5715,7 @@
 <li><a href="adr/0041-service-status-and-logs-without-redis/">ADR-0041: Service Status and Logs without Redis</a> <em>(carried forward by ADR-0042)</em></li>
 <li><a href="adr/0042-native-units-rust-first/">ADR-0042: Native systemd Units and Rust-First Station Architecture</a> <em>(accepted)</em></li>
 <li><a href="adr/0043-python-3-14/">ADR-0043: Python 3.14, until ai-edge-litert ships for 3.15</a></li>
-<li><a href="adr/0044-rollout-and-updates/">ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates</a> <em>(deferred post-MVP; amended by ADR-0042)</em></li>
+<li><a href="adr/0044-rollout-and-updates/">ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates</a> <em>(amended by ADR-0042, 2026-12-22 &amp; 2026-12-29)</em></li>
 <li><a href="adr/0045-rust-signal-kernels/">ADR-0045: One Language per Building Block — Rust Kernels Where the Station Computes</a> <em>(amended by ADR-0042)</em></li>
 <li><a href="adr/0046-permissive-analysis-models/">ADR-0046: Analysis Models — Permissive by Default</a></li>
 <li><a href="adr/0047-fleet-stage-1-status-reports/">ADR-0047: Fleet Stage 1 — Stations Report Their Status</a> <em>(accepted)</em></li>

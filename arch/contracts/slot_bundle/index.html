@@ -1008,6 +1008,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../update_channel/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Update Channel
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1697,6 +1725,34 @@
     
   
     Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../deployment/update_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Update Server & Root CA
   
 
     
@@ -5038,7 +5094,7 @@
 
 <h1 id="contract-slot-bundle">Contract: <code>slot-bundle</code><a class="headerlink" href="#contract-slot-bundle" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Normative (<strong>AS-IS</strong>) · <strong>Version:</strong> <code>1.0.0</code>
+<p><strong>Status:</strong> Normative (<strong>AS-IS</strong>) · <strong>Version:</strong> <code>1.1.0</code>
 <strong>Source Model:</strong> <code>silvasonic.core.schemas.slot_bundle.SlotBundleManifest</code>
 <strong>JSON Schema:</strong> <a href="https://github.com/kyellsen/silvasonic/blob/main/contracts/slot-bundle/schema.json"><code>contracts/slot-bundle/schema.json</code></a>
 <strong>Authority:</strong> <a href="../../../adr/0044-rollout-and-updates/">ADR-0044</a> (§5.4), <a href="../../../adr/0042-native-units-rust-first/">ADR-0042</a> (B-2)</p>
@@ -5057,6 +5113,7 @@
 <p>Top-level object (<code>SlotBundleManifest</code>):</p>
 <ul>
 <li><strong><code>contract_version</code></strong> (optional integer <code>&gt;= 1</code>, default <code>1</code>): Major version of the contract. Readers refuse only <code>contract_version &gt; 1</code>.</li>
+<li><strong><code>kind</code></strong> (optional string, const <code>"silvasonic-slot-bundle"</code>, added in <code>1.1.0</code>, ADR-0044 §6 D3): Document type discriminator emitted by <code>scripts/build_slot_bundle.py</code> so bundles and <code>update-channel</code> payloads verified against the same CA cannot be substituted for one another. Existing stations ignore unknown fields, and bundles built before <code>1.1.0</code> without <code>kind</code> stay valid.</li>
 <li><strong><code>release</code></strong> (SemVer 2.0.0 string, required): Release identifier of the Silvasonic stack in the slot image (e.g. <code>"0.14.0+a1b2c3d4"</code>).</li>
 <li><strong><code>platform</code></strong> (string matching <code>^[a-z0-9]+(?:[-_][a-z0-9]+)+$</code>, required): Hardware platform identifier (default <code>"rpi5-arm64"</code>).</li>
 <li><strong><code>built_at</code></strong> (UTC RFC 3339 timestamp, required): Build timestamp of the slot bundle.</li>

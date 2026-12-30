@@ -896,6 +896,34 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../arch/contracts/update_channel/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Update Channel
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -1585,6 +1613,34 @@
     
   
     Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../deployment/update_server/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Update Server & Root CA
   
 
     
@@ -3173,6 +3229,45 @@
     <span class="md-ellipsis">
       
         5.10 Assumptions, and what was not verified
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Amendment 2026-12-29: Signed Update Channels and Offline Root CA
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Amendment 2026-12-29: Signed Update Channels and Offline Root CA">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#61-decisions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.1 Decisions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#62-what-stays-open-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.2 What Stays Open (TO-BE)
       
     </span>
   </a>
@@ -5356,6 +5451,45 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Amendment 2026-12-29: Signed Update Channels and Offline Root CA
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="6. Amendment 2026-12-29: Signed Update Channels and Offline Root CA">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#61-decisions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.1 Decisions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#62-what-stays-open-to-be" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6.2 What Stays Open (TO-BE)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -5378,10 +5512,11 @@
 
 <h1 id="adr-0044-rollout-read-only-ab-os-images-and-pull-updates">ADR-0044: Rollout, Read-Only A/B OS Images and Pull Updates<a class="headerlink" href="#adr-0044-rollout-read-only-ab-os-images-and-pull-updates" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> Accepted 2026-12-09 • deferred until after the MVP on 2026-12-10 (<a href="../0042-native-units-rust-first/">ADR-0042</a>, B-12) • the deferral ended for the first station on 2026-12-22 (owner) • §5 proposed, five questions open (§5.9) • <strong>Date:</strong> 2026-12-09</p>
+<p><strong>Status:</strong> Accepted 2026-12-09 • deferred until after the MVP on 2026-12-10 (<a href="../0042-native-units-rust-first/">ADR-0042</a>, B-12) • the deferral ended for the first station on 2026-12-22 (owner) • §5 proposed, five questions open (§5.9) • amended 2026-12-29 (§6): §2.4 pulled forward (signed update channels and offline root CA) • <strong>Date:</strong> 2026-12-09</p>
 <p><strong>Amended 2026-12-10 (<a href="../0042-native-units-rust-first/">ADR-0042</a>, B-12):</strong> Read-only A/B OS images (RAUC + Pi 5 <code>tryboot</code>) are deferred until after the MVP to be decided again with operating experience; for the MVP, the <code>/opt/silvasonic/releases/&lt;version&gt;+&lt;sha&gt;/</code> release tarball switched via <code>/opt/silvasonic/current</code> is the station update path (<a href="../0042-native-units-rust-first/#28-releases-installer-and-acceptance-d-9-d-10-b-1-b-8-b-10-b-12">ADR-0042 §2.8</a>).</p>
 <p><strong>Fact note 2026-12-18 (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056</a>, accepted):</strong> The first native station, on the tarball path of ADR-0042 §2.8, measured a recording gap of about 17 s for a reboot and a Recorder stop of 0.24 s for an update through the installer; its operating system and its data share one file system. The early one-shot boot unit of §2.3 step 6 does not exist yet: after a rollback across a schema change the previous release's migration step exits 4 and the database clients stay down, while the Recorder records. ADR-0056 decides the state layout that the partitions of §2.1 need, and that unit for tarball releases. With it the owner confirmed the one-level bundle of §2.2 at the measured gap and placed the station's identity in a directory of the <code>data</code> partition; this ADR's decisions and its deferral are unchanged.</p>
 <p><strong>Amended 2026-12-22 (§5):</strong> The owner decided on 2026-12-22 that the first station runs completely on A/B system slots before 2027-01-01. §5 designs the smallest complete A/B for that station and corrects §2.1 to §2.3 for what the firmware of the Raspberry Pi 5 does: one boot partition per slot, and one trial boot without a counter. For this step a small switcher of the repository's own stands in RAUC's place (§5.4). The update server, the channels, the staged rollout, the offline root CA, the automatic mode and the update screens of §2.4 and §2.5 stay deferred, each with its reason (§5.1). A general Linux host stays on the tarball path. The station is converted on its own SSD, without a second medium and with nobody at the device (owner, 2026-12-22; §5.6).</p>
+<p><strong>Amended 2026-12-29 (§6):</strong> The owner pulled the offline root CA and pull updates forward on 2026-12-29 so they work before the next device is set up, targeting several hundred stations. §2.4 is no longer deferred. The project's own switcher and slot bundle stay permanently; RAUC and <code>.raucb</code> are not used. §6 records decisions D1 to D9 (static signed channel envelopes, document <code>kind</code> tags, anti-replay <code>sequence</code> and <code>expires_at</code>, deterministic SHA-256 wave buckets, offline root CA hierarchy and trust transition) and what stays open for the pull client.</p>
 <p><strong>Related:</strong> <a href="../0011-audio-recording-strategy/">ADR-0011</a>, <a href="../0037-sqlite-station-database/">ADR-0037</a>, <a href="../0038-connection-classes-and-upload-path/">ADR-0038</a>, <a href="../0039-schema-migrations/">ADR-0039</a>, <a href="../0042-native-units-rust-first/">ADR-0042</a>, <a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>, <a href="../0048-network-setup-wifi/">ADR-0048</a>, <a href="../0049-reference-hardware-media-and-platforms/">ADR-0049</a></p>
 </blockquote>
 <h2 id="1-context-problem">1. Context &amp; Problem<a class="headerlink" href="#1-context-problem" title="Permanent link">&para;</a></h2>
@@ -5443,11 +5578,11 @@
 <li><strong>Dedicated, isolated updater:</strong> updates run via a minimal <code>silvasonic-updater.timer</code> + <code>rauc</code> systemd service, strictly decoupled from the Station API and Controller. Even if an application bug breaks the API or UI, the station can still pull a hotfix.</li>
 <li><strong>Offline / USB / GUI update uses the same path:</strong> an offline station in the field accepts the exact same signed <code>.raucb</code> bundle via local GUI upload or USB stick and hands it to RAUC — same signature verification, same A/B rollback, no second updater implementation.</li>
 </ul>
-<p><em>Amended 2026-12-22 (§5.4):</em> in the first step the artifact is a signed slot bundle that the repository's own switcher installs, not a <code>.raucb</code>, and the update is started by the operator with a local file. RAUC is decided again with the update server.</p>
+<p><em>Amended 2026-12-22 (§5.4) and 2026-12-29 (§6):</em> the artifact is a signed slot bundle installed by the repository's own switcher (<code>silvasonic-slot</code>), not a <code>.raucb</code>; RAUC is not used (§6, D8).</p>
 <h3 id="23-closed-ab-database-rollback-chain">2.3 Closed A/B + Database Rollback Chain<a class="headerlink" href="#23-closed-ab-database-rollback-chain" title="Permanent link">&para;</a></h3>
 <p>An A/B bootloader reverts only the OS/code slot, <strong>not</strong> the SQLite database on <code>data</code>. To close the rollback gap left open in <a href="../0039-schema-migrations/">ADR-0039</a> (where slot A would refuse a newer schema with exit code 4):</p>
 <ol>
-<li>While slot A records normally, RAUC verifies the bundle signature and streams the update into the inactive slot B.</li>
+<li>While slot A records normally, the switcher (<code>silvasonic-slot</code>) verifies the signed slot bundle's CMS signature and writes the update into the inactive slot B.</li>
 <li>Inside the permitted reboot window — and only if disk space is healthy — the updater takes a consistent pre-migration database backup (<code>VACUUM INTO</code>, <a href="../0037-sqlite-station-database/">ADR-0037</a>) on <code>data</code> and writes an atomic upgrade marker (<code>pending_upgrade.json</code>: target slot, previous version, pre-migration schema version, backup path).</li>
 <li>Hardware watchdog is armed; Pi 5 firmware boots once into slot B via <code>tryboot</code>.</li>
 <li>Slot B runs schema migrations and performs a <strong>strictly local health check</strong>: OS boot completed, migration succeeded, Recorder writes genuine audio samples, local Station API responds healthy. <strong>The health check never depends on internet or fleet connectivity</strong>, so a station in a dead zone never rolls back erroneously.</li>
@@ -5455,19 +5590,19 @@
 <li><strong>On failure, hang or watchdog reset back into slot A:</strong> an early one-shot boot unit in slot A detects the open <code>pending_upgrade.json</code> marker indicating slot B did not confirm, automatically restores the pre-migration SQLite backup before any database client starts, logs the rollback reason, and clears the marker. Recording resumes cleanly on slot A.</li>
 <li>Schema migrations follow expand-and-contract / additive evolution wherever practical to minimize risk across long offline version jumps.</li>
 </ol>
-<p><em>Corrected 2026-12-22 (§5.4, §5.5):</em> the firmware tries the other slot exactly once and counts nothing. A slot becomes permanent by one write to <code>autoboot.txt</code>, not by <code>rauc status mark-good</code>. The backup of step 2 and its record are the migration step's own journal (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.3</a>), and the unit of step 6 is <code>silvasonic-database-recover.service</code> (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.4</a>): it decides from the database version and the journal and reads no <code>pending_upgrade.json</code>.</p>
+<p><em>Corrected 2026-12-22 (§5.4, §5.5) and 2026-12-29 (§6, D8):</em> the firmware tries the other slot exactly once and counts nothing. <code>silvasonic-slot</code> verifies and writes <code>.slot.tar</code> bundles (RAUC and <code>.raucb</code> are not used), and a slot becomes permanent by one write to <code>autoboot.txt</code>, not by <code>rauc status mark-good</code>. The backup of step 2 and its record are the migration step's own journal (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.3</a>), and the unit of step 6 is <code>silvasonic-database-recover.service</code> (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.4</a>): it decides from the database version and the journal and reads no <code>pending_upgrade.json</code>.</p>
 <h3 id="24-update-domain-release-funnel-cryptography-10-years">2.4 Update Domain, Release Funnel &amp; Cryptography (10+ Years)<a class="headerlink" href="#24-update-domain-release-funnel-cryptography-10-years" title="Permanent link">&para;</a></h3>
-<p><em>2026-12-22:</em> everything in this section waits (§5.1), except that a bundle is signed and verified from the first update on.</p>
+<p><em>Amended 2026-12-29 (§6):</em> §2.4 is no longer deferred (replacing the 2026-12-22 deferral note). Static HTTPS files serve signed single-file channel envelopes (<code>v1/&lt;platform&gt;/&lt;channel&gt;.json</code>) and signed slot bundles (<code>v1/&lt;platform&gt;/bundles/&lt;file&gt;</code>) — RAUC and <code>.raucb</code> are not used (D1, D2, D8). The wave rule, <code>sequence</code>/<code>expires_at</code> anti-replay and freeze controls, offline root CA hierarchy (<code>pathlen:1</code>), and keyring transition are specified in §6 (D3–D9).</p>
 <ul>
-<li><strong>Own update domain (<code>updates.silvasonic.de</code>):</strong> a small, stateless HTTPS endpoint (e.g., Hetzner Object Storage behind Caddy) serves signed release manifests per hardware line (<code>platform: rpi5-arm64</code>, open for future Pi generations) and <code>.raucb</code> bundles. Stations never hard-code <code>github.com</code>, so storage providers can change over 10+ years without touching field units. The update base URL is configurable in station settings so organisations can run a private mirror.</li>
+<li><strong>Own update domain (<code>updates.silvasonic.de</code>):</strong> a small, stateless HTTPS static file server (e.g., object storage or static web root behind Caddy, no server program) serves signed channel envelopes per hardware line (<code>v1/&lt;platform&gt;/&lt;channel&gt;.json</code>, default <code>platform: rpi5-arm64</code>, open for future Pi generations) and signed slot bundles (<code>v1/&lt;platform&gt;/bundles/&lt;file&gt;</code>). Stations never hard-code <code>github.com</code>, so storage providers can change over 10+ years without touching field units. The update base URL is configurable in station settings so organisations can run a private mirror.</li>
 <li><strong>Build once, promote everywhere (GitHub Actions on <code>ubuntu-24.04-arm</code>):</strong><ol>
 <li><strong>Development (<code>nightly</code> / local dev):</strong> desk test Pi uses temporary <code>systemd-sysext</code> overlays (gone on reboot) or the <code>nightly</code> channel.</li>
-<li><strong>Canary (<code>beta</code>):</strong> tagging <code>vX.Y.Z-rc.1</code> on a green <code>main</code> commit builds (<code>rpi-image-gen</code>) and signs the <code>.raucb</code> bundle once and publishes it to <code>beta.json</code> for Kyell's continuous-operation stations (48–72 h soak with real microphones: zero audio loss, clean migration, stable RAM/disk).</li>
-<li><strong>Staged rollout (<code>stable</code>):</strong> tagging <code>vX.Y.Z</code> on the <strong>same commit</strong> promotes the <strong>exact same signed bundle</strong> to <code>stable.json</code> (no rebuild), with <code>rollout_percent</code> stepped from <code>10</code> to <code>100</code> (and immediately haltable via <code>rollout_percent: 0</code>). Autonomous stations evaluate the wave locally without tracking via <code>hash(station_id + version) % 100 &lt; rollout_percent</code>.</li>
+<li><strong>Canary (<code>beta</code>):</strong> tagging <code>vX.Y.Z-rc.1</code> on a green <code>main</code> commit builds and signs the slot bundle once and publishes it to <code>v1/&lt;platform&gt;/beta.json</code> for Kyell's continuous-operation stations (48–72 h soak with real microphones: zero audio loss, clean migration, stable RAM/disk).</li>
+<li><strong>Staged rollout (<code>stable</code>):</strong> promoting to <code>v1/&lt;platform&gt;/stable.json</code> references the <strong>exact same signed slot bundle</strong> (no rebuild), with <code>rollout</code> (<code>groups</code>, <code>percent</code> stepped from <code>0</code> to <code>100</code>, and <code>paused: true</code> to halt immediately). Autonomous stations evaluate the wave locally without tracking via the deterministic SHA-256 bucket rule of §6 (D5).</li>
 </ol>
 </li>
-<li><strong>Bundle cryptography &amp; key rotation:</strong> RAUC verifies bundles against a long-lived <strong>offline Root CA</strong> (15–20 year lifetime, stored offline — never on GitHub or the update host) with rotatable intermediate signing certificates. Transport uses standard public TLS (Let's Encrypt + current <code>ca-certificates</code> in the OS slot).</li>
-<li><strong>Software anti-rollback &amp; slot protection:</strong> the inactive slot stays unmounted and read-only outside RAUC installs. In automatic mode, network updates accept only versions ≥ currently installed, preventing silent downgrade attacks from a compromised mirror; rollbacks occur only to the local previous slot or via explicit admin action.</li>
+<li><strong>Bundle and channel cryptography &amp; key rotation:</strong> the switcher and pull client verify bundles and channel envelopes against a long-lived <strong>offline Root CA</strong> (20-year lifetime, ECDSA P-384, <code>pathlen:1</code>, stored offline — never on GitHub or the update host) that signs 2-year signing certificates directly and leaves room for an intermediate CA later without replacing the root (§6, D6). Transport uses standard public TLS (Let's Encrypt + current <code>ca-certificates</code> in the OS slot).</li>
+<li><strong>Software anti-rollback &amp; slot protection:</strong> the inactive slot stays unmounted and read-only outside switcher installs. In automatic mode, network updates accept only versions ≥ currently installed, preventing silent downgrade attacks from a compromised mirror; rollbacks occur only to the local previous slot or via explicit admin action.</li>
 <li><strong>Local update audit log:</strong> stored on <code>data</code> (timestamp, old → new version, channel/source, outcome and rollback reason), displayed in the Station UI and optionally summarized in fleet reports.</li>
 </ul>
 <h3 id="25-user-control-capture-protection">2.5 User Control &amp; Capture Protection<a class="headerlink" href="#25-user-control-capture-protection" title="Permanent link">&para;</a></h3>
@@ -5475,7 +5610,7 @@
 <li><strong>Update mode setting:</strong><ul>
 <li><code>auto</code> <em>(default)</em> — checks daily with random jitter, downloads into slot B in the background, reboots only inside the permitted window.</li>
 <li><code>notify</code> — shows the available version and changelog in the UI; installs only after admin confirmation.</li>
-<li><code>manual</code> — no automatic checks; updates only via uploaded <code>.raucb</code> bundle or CLI.</li>
+<li><code>manual</code> — no automatic checks; updates only via uploaded signed slot bundle (<code>.slot.tar</code>) or CLI.</li>
 </ul>
 </li>
 <li><strong>Capture-protection defaults:</strong> no automatic updates over metered links (<a href="../0038-connection-classes-and-upload-path/">ADR-0038 §2.5</a>); configurable reboot window (e.g., midday rather than nocturnal bat activity or dawn chorus); no reboot under critical disk pressure or failed DB backup; one-click "Boot previous version" rollback in the UI.</li>
@@ -5484,7 +5619,7 @@
 <h2 id="3-options-considered">3. Options Considered<a class="headerlink" href="#3-options-considered" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Hardware Secure Boot / OTP eFuses / TPM:</strong> Rejected. Physical tampering with an outdoor Pi's SD card is outside Silvasonic's threat model, and permanent eFuses complicate repair, data recovery and hardware reuse.</li>
-<li><strong>Custom TLS Server PKI / ignoring TLS validation:</strong> Rejected. Stations reach public HTTPS (<code>updates.silvasonic.de</code>), not air-gapped factory networks; standard public TLS plus independent RAUC bundle signatures cover both transport and artifact integrity.</li>
+<li><strong>Custom TLS Server PKI / ignoring TLS validation:</strong> Rejected. Stations reach public HTTPS (<code>updates.silvasonic.de</code>), not air-gapped factory networks; standard public TLS plus independent CMS signatures on bundles and channels cover both transport and artifact integrity.</li>
 <li><strong>Push updates via MQTT / WebSockets or Ansible Pull over Tailscale:</strong> Rejected. Adds persistent brokers or VPN lock-in (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>); outbound HTTPS pull works behind every residential router and CGNAT for 10+ years, and Tailscale stays optional owner remote access (<a href="../0035-https-and-certificates/">ADR-0035</a>).</li>
 <li><strong>Container registry (<code>ghcr.io</code>) + <code>podman auto-update</code> for station services:</strong> Rejected. Station services leave containers in v0.13.0; <code>ghcr.io</code> remains solely for the fleet server image (<a href="../0047-fleet-stage-1-status-reports/">ADR-0047</a>).</li>
 <li><strong>Separate OS and application update ecosystems:</strong> Rejected for the Pi 5 appliance. Untested version combinations between OS, native audio libraries, Python and Silvasonic are a major failure source over a 10-year lifetime.</li>
@@ -5497,12 +5632,12 @@
 <li>Every Pi 5 station is flashed from one CI-built image and updates itself safely behind any NAT without operator SSH access or VPN lock-in.</li>
 <li>Bit-identical promotion from <code>beta</code> to <code>stable</code> ensures field devices run the exact bytes soaked on Kyell's hardware.</li>
 <li>Automatic pre-migration backup restore closes the SQLite schema-mismatch gap on watchdog fallback.</li>
-<li>CRA-aligned auto-update default while preserving full user sovereignty (<code>notify</code> / <code>manual</code>, configurable mirror URL, offline <code>.raucb</code>).</li>
+<li>CRA-aligned auto-update default while preserving full user sovereignty (<code>notify</code> / <code>manual</code>, configurable mirror URL, offline signed slot bundle).</li>
 </ul>
 </li>
 <li><strong>Negative:</strong><ul>
 <li>Requires maintaining an offline Root CA and certificate rotation procedure.</li>
-<li>Full bundles transfer more bytes than deltas until RAUC adaptive/casync is enabled (mitigated by waiting for unmetered connections).</li>
+<li>Full slot bundles transfer more bytes than deltas (mitigated by waiting for unmetered connections; delta updates remain deferred).</li>
 <li><code>silvasonic-birdnet</code> must install cleanly from <code>uv.lock</code> (no <code>uv pip install -e</code>) before CI image builds are reproducible.</li>
 </ul>
 </li>
@@ -5578,18 +5713,18 @@
 <tbody>
 <tr>
 <td>The update server, its manifests and the pull timer (§2.2, §2.4)</td>
-<td>waits</td>
-<td>There is one station, and its operator reaches it. Nothing a server does protects a recording, and a public endpoint is a service to run and to secure. A local file takes the path a pulled file will take: signature, inactive slot, trial, confirmation (§2.2).</td>
+<td><em>2026-12-29 (§6):</em> no longer waits</td>
+<td>Static HTTPS files (<code>v1/&lt;platform&gt;/&lt;channel&gt;.json</code> and <code>v1/&lt;platform&gt;/bundles/&lt;file&gt;</code>, D1–D2) are built in the publisher package; the pull client follows immediately after (§6.2).</td>
 </tr>
 <tr>
-<td>Channels, <code>beta</code> to <code>stable</code>, <code>rollout_percent</code> (§2.4)</td>
-<td>waits</td>
-<td>A staged rollout needs a population. One station is its own canary.</td>
+<td>Channels, <code>beta</code> to <code>stable</code>, wave <code>rollout</code> (§2.4)</td>
+<td><em>2026-12-29 (§6):</em> no longer waits</td>
+<td>Decided in §6 (D5): <code>rollout</code> (<code>groups</code>, <code>percent</code>, <code>paused</code>) with the deterministic SHA-256 bucket over <code>&lt;station_id&gt;\n&lt;release&gt;</code>.</td>
 </tr>
 <tr>
 <td>The offline root CA and its intermediates (§2.4)</td>
-<td>waits. <strong>The signature does not</strong></td>
-<td>The switcher verifies every bundle against a keyring in the running slot, from the first update on. The first signing certificate is self-signed and short-lived; where its key lives is the owner's question (§5.9, 2). The check is X.509 already, so the root CA arrives later as a new keyring, in an update signed by the first key, without a change of format or code.</td>
+<td><em>2026-12-29 (§6):</em> no longer waits</td>
+<td>Offline ECDSA P-384 root CA (<code>CA:TRUE, pathlen:1</code>, 20 years) signing 2-year ECDSA P-256 signers directly, adopted via the two-step keyring transition (D6, D9).</td>
 </tr>
 <tr>
 <td>The modes <code>auto</code> and <code>notify</code>, the reboot window, the rule against downgrades from the network (§2.4, §2.5)</td>
@@ -5603,8 +5738,8 @@
 </tr>
 <tr>
 <td>RAUC (§2.2)</td>
-<td>replaced for this step</td>
-<td>§5.4. Decided again with the update server, where its streaming and its deltas count.</td>
+<td><em>2026-12-29 (§6, D8):</em> not used</td>
+<td>The repository's own switcher (<code>silvasonic-slot</code>) and slot bundle stay permanently; RAUC and <code>.raucb</code> are not used.</td>
 </tr>
 <tr>
 <td>A rollback by the operator to a slot whose schema head is below the database's version</td>
@@ -5634,6 +5769,7 @@
 </tbody>
 </table>
 <p><em>Amended 2026-12-24 (<a href="../0057-provisioning-new-stations/">ADR-0057</a>):</em> flashing a fresh medium no longer waits. ADR-0057 designs it as a writer on the workstation that takes the signed slot bundle of §5.4 as its only input, writes the table of §5.2 complete and both slots, and makes <code>data</code> with the station's identity before the first boot; <code>scripts/flash_station.py</code> as it is goes when the first station is converted. Two things of this section change with it: on a fresh medium <code>bootsel</code> starts at 1 MiB, where the conversion keeps partition 1 in its place, and the table, the file system parameters and the tree of <code>data</code> get one home in the code that converter, writer and rig import. A new device boots plainly at first, passes the acceptance of §5.5 and then runs one real trial into its second slot.</p>
+<p><em>Amended 2026-12-29 (§6):</em> the static update server layout, signed update channels, wave rollout rule and offline root CA of §2.4 no longer wait, and the pull client follows immediately after. The repository's own switcher and slot bundle stay permanently; RAUC is not used (§6, D8). The update modes (<code>auto</code> / <code>notify</code>), the reboot window and the update screens remain for the following packages.</p>
 <h3 id="52-the-partition-table">5.2 The partition table<a class="headerlink" href="#52-the-partition-table" title="Permanent link">&para;</a></h3>
 <p>A GPT (A-1) with six partitions, the same on an NVMe SSD and on an SD card, in the order of their numbers on every medium. Every partition is found by its label and never by a device name, so <code>nvme0n1pN</code> and <code>mmcblk0pN</code> read alike.</p>
 <table>
@@ -5980,7 +6116,7 @@
 </tr>
 </tbody>
 </table>
-<p><strong>Decided: a switcher of our own for this step.</strong> What RAUC would save is the part that waits; what is needed now, RAUC does not have. The switcher's boot interface has the four verbs of a custom backend (which slot is the default, which one booted, arm a trial, commit), so RAUC can call it when the update server is built, and the decision is taken again there.</p>
+<p><strong>Decided: a switcher of our own.</strong> <em>Amended 2026-12-29 (§6, D8):</em> the repository's own switcher and slot bundle stay permanently; RAUC and <code>.raucb</code> are not used.</p>
 <p><strong>The switcher</strong> is <code>silvasonic-slot</code>, part of the image. It runs as root: it is what the installer is on a tarball station, and with the network helper the only root code (<a href="../0042-native-units-rust-first/">ADR-0042</a>). Its state is one file, <code>data/update/state.json</code>, written to a temporary file, synced, renamed, the directory synced. It appends every outcome to <code>data/update/update-log.jsonl</code>: time, from, to, the bundle's name and hash, the result and its reason. This is the audit log of §2.4. The operator's commands are <code>status</code>, <code>install &lt;file&gt;</code>, <code>activate</code>, <code>rollback</code> and <code>log</code>; the file is a bundle the operator copied onto <code>data</code>. At every boot its <strong>guard</strong>, a oneshot, reads from the device tree which partition booted and whether as a trial [F], compares that with the state and with <code>autoboot.txt</code>, and records what it found; it is ordered before the recover unit and after <code>data</code>'s mount, which it does not require. The guard, the confirming unit and the deadline timer of §5.5 never run while the mount of <code>data</code> is still undecided, and none of them needs it: that a boot is a trial they read from the device tree. Without <code>data</code> there is no state to read and none to write; the confirming unit then ends the trial as soon as the mount has failed, and the deadline timer ends it if that unit does not. One unit of the switcher is not ordered after the mount, or after anything else that waits for a file system: the outer timer of §5.5. No unit of the switcher is ordered before a Recorder (ADR-0056, rule 3).</p>
 <p><strong>A slot bundle</strong> is one file: a manifest (a new contract, <code>slot-bundle</code>: release, platform <code>rpi5-arm64</code>, schema head, the list of models, size and SHA-256 of both images), the CMS signature of the manifest, <code>boot.img</code> and <code>root.img</code>, compressed.</p>
 <p><strong><code>autoboot.txt</code></strong> always has one of two contents of equal length, this one and the one with <code>3</code> and <code>4</code> exchanged (A-10):</p>
@@ -6820,7 +6956,7 @@
 <tr>
 <td>A-18</td>
 <td>RAUC brings its own slot configuration and makes the installed slot the primary one at install</td>
-<td>its documentation, read when RAUC is decided again</td>
+<td>retired on 2026-12-29 (§6, D8): RAUC is not used</td>
 </tr>
 <tr>
 <td>A-19</td>
@@ -6900,6 +7036,73 @@
 </tbody>
 </table>
 <p><strong>Not read:</strong> RAUC's documentation beyond [F]; the source of <code>rpi-image-gen</code>; the documentation of the firmware beyond [F], in particular on a boot partition named by the reboot argument and on a table that changes from MBR to GPT; <code>scripts/build_release.py</code> beyond its constants and the start of <code>package_release</code>; <code>install.py</code> beyond the lines cited here and in ADR-0056; <code>janitor.py</code> beyond the names of its functions. The size of the operating system on the station, the time a check or a shrink of its file system takes, how its file system is filled towards its end, and the board's memory size are not in [S]; the memory class is taken from <code>deploy/native/README.md</code>.</p>
+<h2 id="6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca">6. Amendment 2026-12-29: Signed Update Channels and Offline Root CA<a class="headerlink" href="#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca" title="Permanent link">&para;</a></h2>
+<p><strong>AS-IS (decision) / TO-BE (pull client and server rollout).</strong> On 2026-12-29 the owner pulled the offline root CA and pull updates forward so that both are in place before the next device is set up, with a target scale of several hundred stations. §2.4 is no longer deferred. This amendment settles the publisher side — what a channel says, who may sign it, how trust transitions, and how waves are computed — so that the pull client in the next package reads a frozen contract.</p>
+<h3 id="61-decisions">6.1 Decisions<a class="headerlink" href="#61-decisions" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Decision</th>
+<th>Reason</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>D1</strong></td>
+<td><strong>Static HTTPS files, no server program:</strong> served under <code>v1/&lt;platform&gt;/&lt;channel&gt;.json</code> and <code>v1/&lt;platform&gt;/bundles/&lt;file&gt;</code>.</td>
+<td>Everything that requires trust is cryptographically signed; the host that serves the files is untrusted. A static file server needs no application runtime, database, or secret on the public host and survives hosting moves over 10+ years.</td>
+</tr>
+<tr>
+<td><strong>D2</strong></td>
+<td><strong>One signed file per channel:</strong> each channel file is a JSON envelope <code>{"payload": &lt;base64 of exact payload bytes&gt;, "signature": &lt;base64 of detached DER CMS over those bytes&gt;}</code>. Signatures are created and verified with the exact same <code>openssl cms</code> calls used for slot bundles.</td>
+<td>Bundling payload bytes and signature in one file guarantees a reader never observes a manifest and a signature from two different publications across caches or partial uploads, while keeping one cryptographic primitive across bundles and channels.</td>
+</tr>
+<tr>
+<td><strong>D3</strong></td>
+<td><strong>Explicit document <code>kind</code> and channel binding:</strong> because bundles and channels hang on the same CA and verify with <code>-purpose any</code>, the signed payload carries a required <code>kind: "silvasonic-update-channel"</code>, plus <code>platform</code> and <code>channel</code>. The <code>slot-bundle</code> manifest gains an optional additive <code>kind: "silvasonic-slot-bundle"</code> (<code>slot-bundle</code> <code>1.1.0</code>).</td>
+<td>Prevents cross-type substitution (presenting a signed bundle manifest as a channel payload or vice versa) and cross-channel substitution (presenting <code>beta</code> as <code>stable</code> or another platform's channel). Keeping <code>kind</code> optional on <code>slot-bundle</code> stays backward-compatible: existing stations ignore unknown fields and bundles built before <code>1.1.0</code> stay valid.</td>
+</tr>
+<tr>
+<td><strong>D4</strong></td>
+<td><strong>Monotonic <code>sequence</code> and bounded <code>expires_at</code>:</strong> <code>sequence</code> (integer from 1 to 2^53 - 1) rises with every publication of a channel; readers refuse a lower sequence than they have accepted. <code>expires_at</code> (strictly after <code>published_at</code>, default validity 180 days) bounds channel lifetime; an expired channel means "no update" and is reported, never an error that touches the station. <code>refresh</code> publishes the same release and rollout with the next <code>sequence</code> and a new <code>expires_at</code>.</td>
+<td>A rising <code>sequence</code> stops replay of an older signed channel file (such as an older rollout or release). <code>expires_at</code> stops an attacker from freezing a mirror indefinitely, while treating expiry as "no update" protects recording continuity if a publisher forgets to refresh.</td>
+</tr>
+<tr>
+<td><strong>D5</strong></td>
+<td><strong>Deterministic wave rule (<code>rollout</code>):</strong> a channel's <code>rollout</code> carries <code>groups</code> (stations in any listed group receive the release immediately), <code>percent</code> (<code>0</code> to <code>100</code> of all other stations), and <code>paused</code> (<code>true</code> stops every station). A non-paused station is in the wave when its group is listed or when <code>bucket &lt; percent</code>, where <code>bucket</code> is the first 8 bytes of <code>SHA-256(UTF-8("&lt;station_id&gt;\n&lt;release&gt;"))</code> read as an unsigned big-endian integer modulo 100 (<code>station_id</code> as canonical lower-case hyphenated UUID, one <code>0x0A</code> line feed, and <code>release</code> verbatim from the payload). Raising a wave publishes a new <code>sequence</code> and never touches the bundle.</td>
+<td>Replaces the unspecified <code>hash(station_id + version) % 100</code> in §2.4 with an exact cross-language rule (Python, stdlib client, and future Rust reader) pinned by fixed test vectors. With <code>bucket &lt; percent</code>, every station admitted at a smaller percentage stays admitted at a larger one, without server-side tracking.</td>
+</tr>
+<tr>
+<td><strong>D6</strong></td>
+<td><strong>Offline root CA signing directly, with <code>pathlen:1</code>:</strong> an offline ECDSA P-384 root CA (<code>CA:TRUE, pathlen:1</code>, <code>keyCertSign</code>, 20-year lifetime) signs ECDSA P-256 signing certificates (<code>CA:FALSE</code>, <code>digitalSignature</code>, <code>codeSigning</code>, 2-year default lifetime, never past the root's end) directly. No intermediate CA is created now, but <code>pathlen:1</code> allows one later without replacing the root (<a href="../0057-provisioning-new-stations/">ADR-0057</a> N-8).</td>
+<td>Direct signing keeps the initial ceremony minimal for one operator while preserving a clean path to delegated intermediate CAs later. Verified on 2026-12-29 that an ECDSA P-256 signer issued by a root CA with the certificate embedded in the CMS passes the station's unchanged <code>openssl cms -verify … -purpose any</code>.</td>
+</tr>
+<tr>
+<td><strong>D7</strong></td>
+<td><strong>Station verification code unchanged in the publisher package:</strong> <code>deploy/slot/**</code> is not modified when building the channel contract and publisher tools.</td>
+<td>Keeps the publisher package isolated from the station switcher and proves compatibility directly against the station's existing <code>verify_and_read_bundle</code>.</td>
+</tr>
+<tr>
+<td><strong>D8</strong></td>
+<td><strong>Project switcher and slot bundle stay; no RAUC:</strong> <code>silvasonic-slot</code> and <code>.slot.tar</code> remain the permanent update mechanism. RAUC and <code>.raucb</code> are not used.</td>
+<td>The switcher, slot bundle, and firmware <code>tryboot</code> path are already built, tested in the VM, and proven on hardware. Adopting RAUC would replace working code with a custom-backend translation layer without adding capabilities the pull architecture requires.</td>
+</tr>
+<tr>
+<td><strong>D9</strong></td>
+<td><strong>Two-step trust transition:</strong> existing stations trust only today's self-signed certificate (<code>deploy/image/keyring/slot-keyring.pem</code>). The first bundle whose keyring carries the new offline root CA is still signed with today's key; for a transition window both certificates remain in the keyring; once deployed stations hold the root, today's certificate leaves the keyring.</td>
+<td>Allows existing field stations to adopt the offline root CA over the normal verified update path without physical access or reflashing, and without breaking bundles signed during the overlap window.</td>
+</tr>
+</tbody>
+</table>
+<h3 id="62-what-stays-open-to-be">6.2 What Stays Open (TO-BE)<a class="headerlink" href="#62-what-stays-open-to-be" title="Permanent link">&para;</a></h3>
+<p>The publisher contract (<code>update-channel</code> <code>1.0.0</code>), the additive <code>slot-bundle</code> <code>1.1.0</code> <code>kind</code> tag, the publisher CLI (<code>scripts/update_channel.py</code>), the offline CA CLI (<code>scripts/signing_ca.py</code>), and the static server / CA runbook belong to the publisher package. The following stay open for subsequent packages:</p>
+<ul>
+<li><strong>Pull client on the station:</strong> periodic HTTPS fetcher reading <code>identity/update.env</code>, verifying channel envelopes, persisting last-seen <code>sequence</code> per channel, evaluating <code>rollout</code> and <code>expires_at</code>, downloading bundles with range/resume support, and handing verified bundles to <code>silvasonic-slot install</code>.</li>
+<li><strong>Update modes and network anti-downgrade:</strong> implementing <code>auto</code>, <code>notify</code>, and <code>manual</code> behaviour (§2.5) and enforcing non-downgrade for automatic pulls.</li>
+<li><strong>Reboot window and capture protection:</strong> scheduling activation inside the configured reboot window while keeping off metered links, a full disk and anything the Recorder could feel (§2.5).</li>
+<li><strong>UI and Console visibility:</strong> update status and controls in the Station UI (§2.5) and fleet-wide rollout visibility in the Fleet Console.</li>
+</ul>
 
 
 
