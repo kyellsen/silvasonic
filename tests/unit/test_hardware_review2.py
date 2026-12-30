@@ -304,7 +304,7 @@ class TestReview2M3MutationKillers:
 class TestReview2L1ToL4AndL6L8L9:
     """L1-L4, L6, L8 (CLI), L9: remaining hardware findings from review_2."""
 
-    def test_l1_sighup_restores_fan_state_and_governor(self, tmp_path: Path) -> None:
+    def test_l1_sighup_restores_fan_state(self, tmp_path: Path) -> None:
         fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
         policy = fx.sys_root / "class" / "thermal" / "thermal_zone0" / "policy"
         cur_state = fx.sys_root / "class" / "thermal" / "cooling_device0" / "cur_state"
@@ -356,7 +356,8 @@ class TestReview2L1ToL4AndL6L8L9:
                 assert proc.poll() is None, proc.communicate()
                 time.sleep(0.05)
             assert ready_marker.exists(), "child never entered fan check"
-            assert policy.read_text(encoding="utf-8").strip() == "user_space"
+            assert policy.read_text(encoding="utf-8").strip() == "step_wise"
+            assert cur_state.read_text(encoding="utf-8").strip() == "4"
             proc.send_signal(signal.SIGHUP)
             proc.communicate(timeout=10.0)
         finally:
@@ -504,6 +505,7 @@ class TestReview2L1ToL4AndL6L8L9:
             "CPUQuota=400%",
             "IOWeight=1",
             "OOMScoreAdjust=500",
+            "TimeoutStartSec=270",
         ):
             assert prop in cmd, f"missing property {prop!r} in {cmd}"
         sep_idx = cmd.index("--")

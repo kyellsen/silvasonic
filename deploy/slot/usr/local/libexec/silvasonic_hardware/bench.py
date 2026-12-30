@@ -1,10 +1,10 @@
 """Active first-boot hardware bench checks and status formatting (R2, R5, R6, D3, D5).
 
 Never opens a microphone device (judges audio on Recorder-promoted segments
-instead), runs CPU/I/O tests at the lowest priority, restores fan state and
-thermal governor on every exit path including SIGTERM, deletes temporary
-storage test files on every exit path, and never modifies ``provisioned.json``
-or any A/B slot state.
+instead), runs CPU/I/O tests at the lowest priority, restores the fan cooling
+state on every exit path including SIGTERM/SIGINT/SIGHUP without switching the
+thermal zone policy, unlinks temporary storage test files immediately, and
+never modifies ``provisioned.json`` or any A/B slot state.
 """
 
 from __future__ import annotations
@@ -30,13 +30,13 @@ from typing import Any, Literal
 from .inventory import (
     collect_inventory,
     collect_silvasonic_media_labels,
-    find_cpu_thermal_zone,
     find_fan_cooling_device,
     has_global_ip_address,
     read_fan_rpm,
     read_meminfo_mib,
     read_temperature_c,
     read_throttled_raw,
+    read_throttled_raw_fresh,
 )
 from .io_utils import (
     DEFAULT_BENCH_OUTPUT_PATH,
@@ -51,7 +51,11 @@ from .io_utils import (
     utc_now_iso,
     write_json_atomic_0644,
 )
-from .profiles import device_matches_profile, load_profile_match_rules
+from .profiles import (
+    load_all_profile_match_rules,
+    load_profile_match_rules,
+    score_device_against_expected_profile,
+)
 
 #: Shared hard budget for all non-network active checks combined (seconds, R2, L4).
 ACTIVE_CHECKS_BUDGET_SECONDS = 150.0
@@ -512,27 +516,10 @@ def check_fan(
             details={"idle_rpm": idle_rpm, "peak_rpm": None},
         )
 
-    zone = find_cpu_thermal_zone(env)
-    policy_path = (zone / "policy") if zone is not None else None
-    avail_policies_path = (zone / "available_policies") if zone is not None else None
-    prev_policy = read_text_opt(policy_path) if policy_path is not None else None
-    avail_policies = (
-        (read_text_opt(avail_policies_path) or "").split() if avail_policies_path else []
-    )
-    switched_policy = False
     peak_rpm = idle_rpm
     interrupted = False
 
     try:
-        if (
-            policy_path is not None
-            and prev_policy is not None
-            and "user_space" in avail_policies
-            and prev_policy != "user_space"
-        ):
-            policy_path.write_text("user_space\n", encoding="utf-8")
-            switched_policy = True
-
         for _ in range(max(1, env.fan_sample_count)):
             if stop_flag is not None and stop_flag.requested:
                 interrupted = True
@@ -558,18 +545,15 @@ def check_fan(
             details={"idle_rpm": idle_rpm, "peak_rpm": peak_rpm},
         )
     finally:
-        # Always restore BOTH cooling state and thermal governor (R2), independently.
+        # Always restore the cooling state (C1: thermal zone policy is never modified).
         with contextlib.suppress(OSError):
             cur_state_path.write_text(f"{prev_state}\n", encoding="utf-8")
-        if switched_policy and policy_path is not None and prev_policy is not None:
-            with contextlib.suppress(OSError):
-                policy_path.write_text(f"{prev_policy}\n", encoding="utf-8")
 
     if interrupted:
         return _make_check(
             "fan",
             "fail",
-            "fan test interrupted by termination signal (state and governor restored)",
+            "fan test interrupted by termination signal (fan state restored)",
             remedy="re-run 'silvasonic-hardware bench' to complete the fan check",
             details={"idle_rpm": idle_rpm, "peak_rpm": peak_rpm},
         )
@@ -959,7 +943,7 @@ def check_thermal(
     rpm_after = read_fan_rpm(env)
     if rpm_after is not None:
         fan_peaks.append(rpm_after)
-    throttled_after = read_throttled_raw(env)
+    throttled_after = read_throttled_raw(env) if interrupted else read_throttled_raw_fresh(env)
     if throttled_after is not None:
         throttled_samples.append(throttled_after)
 
@@ -1047,7 +1031,7 @@ def check_thermal(
             "thermal",
             "warn",
             f"{temp_desc}; throttling and undervoltage flags not readable",
-            remedy="verify Pi firmware sysfs get_throttled reporting",
+            remedy="verify Pi firmware get_throttled (sysfs or vcgencmd) reporting",
             details={
                 "temp_before_c": temp_before,
                 "peak_temp_c": peak_temp,
@@ -1111,7 +1095,7 @@ def check_power(
 
     if expected.power == "poe":
         cur_text = (
-            f"{max_cur} mA negotiated" if isinstance(max_cur, int) else "USB-C current not reported"
+            f"{max_cur} mA reported" if isinstance(max_cur, int) else "USB-C current not reported"
         )
         if flags_unreadable:
             return _make_check(
@@ -1341,8 +1325,42 @@ def _read_boot_btime(env: HardwareEnvironment) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def _find_promoted_segments_since_boot(env: HardwareEnvironment) -> list[Path]:
-    """Return the newest promoted FLAC/WAV segment per Recorder workspace since this boot."""
+def _read_recorder_workspace_name(env: HardwareEnvironment, instance_id: str) -> str:
+    """Resolve ``workspace_name`` from the Recorder config, falling back to ``instance_id``."""
+    candidates = (
+        env.data_dir / "silvasonic" / "config" / "recorder" / f"{instance_id}.json",
+        env.recorder_data_dir.parent / "config" / "recorder" / f"{instance_id}.json",
+    )
+    for cfg_path in candidates:
+        try:
+            doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(doc, dict):
+            ws = doc.get("workspace_name")
+            if isinstance(ws, str) and ws.strip():
+                return ws.strip()
+    return instance_id
+
+
+def _active_recording_workspaces(env: HardwareEnvironment) -> set[str] | None:
+    """Return workspace names of Recorders in ``recording`` state, or ``None`` if none exist."""
+    snaps = _snapshot_recorders(env)
+    if not snaps:
+        return None
+    return {
+        _read_recorder_workspace_name(env, inst)
+        for inst, st in snaps.items()
+        if st.get("state") == "recording"
+    }
+
+
+def _find_promoted_segments_since_boot(
+    env: HardwareEnvironment,
+    *,
+    allowed_workspaces: set[str] | None = None,
+) -> list[Path]:
+    """Return the newest promoted FLAC/WAV segment per active Recorder workspace since boot."""
     rec_root = env.recorder_data_dir
     if not rec_root.is_dir():
         return []
@@ -1351,6 +1369,8 @@ def _find_promoted_segments_since_boot(env: HardwareEnvironment) -> list[Path]:
     with contextlib.suppress(OSError):
         for ws_dir in sorted(rec_root.iterdir()):
             if not ws_dir.is_dir():
+                continue
+            if allowed_workspaces is not None and ws_dir.name not in allowed_workspaces:
                 continue
             raw_dir = ws_dir / "data" / "raw"
             if not raw_dir.is_dir():
@@ -1381,6 +1401,7 @@ def _analyze_segment_subprocess(
 ) -> dict[str, Any]:
     if env.signal_analyzer is not None:
         return env.signal_analyzer(segment_path)
+    eff_timeout = max(5.0, min(30.0, timeout_s))
     cmd = [
         str(env.release_python),
         "-I",
@@ -1389,17 +1410,26 @@ def _analyze_segment_subprocess(
         _SIGNAL_ANALYZE_SCRIPT,
         str(segment_path),
     ]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=max(5.0, min(30.0, timeout_s)),
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=eff_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"signal decode timed out after {eff_timeout:.0f} s") from exc
+    except OSError as exc:
+        raise RuntimeError(f"signal decoder unavailable ({type(exc).__name__})") from exc
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        raise RuntimeError(f"signal decode failed: {detail}")
-    parsed = json.loads(proc.stdout)
+        raise RuntimeError(
+            f"corrupt or unreadable audio segment (decoder exited {proc.returncode})"
+        )
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("signal decoder returned invalid JSON") from exc
     if not isinstance(parsed, dict):
         raise RuntimeError("signal decoder returned non-object JSON")
     return parsed
@@ -1437,6 +1467,8 @@ def check_microphone(
         )
 
     profile_slug = expected.microphone_profile
+    name_only_match = False
+    found_ids = [str(d.get("usb_id") or d.get("name") or "unknown") for d in devices]
     if profile_slug and profile_slug != "generic_usb":
         rules = load_profile_match_rules(env.profiles_dir, profile_slug)
         if rules is None or not rules.has_criteria():
@@ -1447,22 +1479,33 @@ def check_microphone(
                 remedy="check the batch file's microphone_profile against the release profiles",
                 details={"expected_profile": profile_slug},
             )
-        if not any(device_matches_profile(d, rules) for d in devices):
-            found_ids = [d.get("usb_id") or d.get("name") for d in devices]
+        all_rules = load_all_profile_match_rules(env.profiles_dir)
+        best_score = max(
+            (score_device_against_expected_profile(d, rules, all_rules) for d in devices),
+            default=0,
+        )
+        if best_score == 0:
             return _make_check(
                 "microphone",
                 "fail",
                 f"no connected microphone matches expected profile {profile_slug!r} "
-                f"(found: {', '.join(str(x) for x in found_ids)})",
+                f"(found: {', '.join(found_ids)})",
                 remedy=f"connect a {profile_slug} microphone or update the batch profile",
                 details={
                     "expected_profile": profile_slug,
                     "found_devices": found_ids,
                 },
             )
+        if best_score < 100:
+            name_only_match = True
 
-    segments = _find_promoted_segments_since_boot(env)
-    if len(segments) < expected.microphones_expected:
+    active_workspaces = _active_recording_workspaces(env)
+    required_segments = max(
+        expected.microphones_expected,
+        len(active_workspaces) if active_workspaces else 0,
+    )
+    segments = _find_promoted_segments_since_boot(env, allowed_workspaces=active_workspaces)
+    if len(segments) < required_segments:
         # On stations without an RTC battery, an NTP clock step during network wait moves
         # /proc/stat btime forward past already-promoted segments' mtime (L3). Wait bounded
         # for one more segment cycle before failing.
@@ -1474,14 +1517,19 @@ def check_microphone(
         wait_deadline = env.monotonic() + min(max_seg_s + 5.0, 20.0)
         if deadline_m is not None:
             wait_deadline = min(wait_deadline, deadline_m)
-        while len(segments) < expected.microphones_expected:
+        while len(segments) < required_segments:
             if stop_flag is not None and stop_flag.requested:
                 break
             remaining = wait_deadline - env.monotonic()
             if remaining <= 0:
                 break
             env.sleep(min(1.0, remaining))
-            segments = _find_promoted_segments_since_boot(env)
+            active_workspaces = _active_recording_workspaces(env)
+            required_segments = max(
+                expected.microphones_expected,
+                len(active_workspaces) if active_workspaces else 0,
+            )
+            segments = _find_promoted_segments_since_boot(env, allowed_workspaces=active_workspaces)
 
     if not segments:
         return _make_check(
@@ -1491,12 +1539,12 @@ def check_microphone(
             remedy="check that silvasonic-recorder is running and writing segments to /data",
             details={"expected_count": expected.microphones_expected, "segments_checked": 0},
         )
-    if len(segments) < expected.microphones_expected:
+    if len(segments) < required_segments:
         return _make_check(
             "microphone",
             "fail",
             f"found promoted audio segments for only {len(segments)} of "
-            f"{expected.microphones_expected} expected microphone(s) since this boot",
+            f"{required_segments} expected recording microphone(s) since this boot",
             remedy="check that every expected Recorder is running and writing segments to /data",
             details={
                 "expected_count": expected.microphones_expected,
@@ -1506,7 +1554,7 @@ def check_microphone(
 
     clipped_any = False
     analyzed: list[dict[str, Any]] = []
-    for seg_path in segments[: expected.microphones_expected]:
+    for seg_path in segments:
         decode_timeout = (
             max(5.0, min(30.0, deadline_m - env.monotonic())) if deadline_m is not None else 30.0
         )
@@ -1549,15 +1597,27 @@ def check_microphone(
         if peak >= CLIP_PEAK_THRESHOLD and clip_ratio >= CLIP_RATIO_THRESHOLD:
             clipped_any = True
 
-    if clipped_any:
+    if name_only_match or clipped_any:
+        warn_parts: list[str] = []
+        remedies: list[str] = []
+        if name_only_match:
+            warn_parts.append(
+                f"matched profile {profile_slug!r} by ALSA name only "
+                f"(found: {', '.join(found_ids)})"
+            )
+            remedies.append("verify the microphone USB IDs against the profile match rules")
+        if clipped_any:
+            warn_parts.append("promoted segment is clipped")
+            remedies.append("check microphone gain, placement, or loud bench noise")
         return _make_check(
             "microphone",
             "warn",
-            f"{len(devices)} capture device(s) verified; promoted segment is clipped",
-            remedy="check microphone gain, placement, or loud bench noise",
+            f"{len(devices)} capture device(s) verified; {'; '.join(warn_parts)}",
+            remedy="; ".join(remedies),
             details={
                 "expected_count": expected.microphones_expected,
                 "expected_profile": profile_slug,
+                "found_devices": found_ids,
                 "segments": analyzed,
             },
         )

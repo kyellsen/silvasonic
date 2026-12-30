@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -105,8 +106,32 @@ def load_profile_match_rules(profiles_dir: Path, slug: str) -> ProfileMatchRules
     )
 
 
-def device_matches_profile(device: dict[str, Any], rules: ProfileMatchRules) -> bool:
-    """Return True if a capture audio device from inventory matches ``rules`` (R2)."""
+def load_all_profile_match_rules(profiles_dir: Path) -> list[ProfileMatchRules]:
+    """Load match rules for every profile YAML in ``profiles_dir`` (M1)."""
+    if not profiles_dir.is_dir():
+        return []
+    out: list[ProfileMatchRules] = []
+    try:
+        paths = sorted(profiles_dir.glob("*.yml"))
+    except OSError:
+        return []
+    for path in paths:
+        slug = path.stem
+        if slug == "generic_usb":
+            continue
+        rules = load_profile_match_rules(profiles_dir, slug)
+        if rules is not None and rules.has_criteria():
+            out.append(rules)
+    return out
+
+
+def score_device_profile(device: dict[str, Any], rules: ProfileMatchRules) -> int:
+    """Score a capture device against ``rules`` matching Controller's ``_score_profile`` (L5).
+
+    Returns:
+        ``100`` for an exact USB Vendor+Product ID match, ``50`` for an ALSA name
+        substring match, or ``0`` otherwise.
+    """
     usb_id = device.get("usb_id")
     dev_vid: str | None = None
     dev_pid: str | None = None
@@ -114,22 +139,46 @@ def device_matches_profile(device: dict[str, Any], rules: ProfileMatchRules) -> 
         parts = usb_id.lower().split(":", 1)
         dev_vid, dev_pid = parts[0].strip(), parts[1].strip()
 
-    names: list[str] = []
-    for key in ("name", "alsa_id"):
-        val = device.get(key)
-        if isinstance(val, str) and val:
-            names.append(val.lower())
+    if (
+        rules.usb_vendor_id
+        and rules.usb_product_id
+        and dev_vid == rules.usb_vendor_id
+        and dev_pid == rules.usb_product_id
+    ):
+        return 100
 
-    def _name_matches(needle: str) -> bool:
-        low = needle.lower()
-        return any(low in n for n in names)
-
-    if rules.usb_vendor_id and rules.usb_product_id:
-        return dev_vid == rules.usb_vendor_id and dev_pid == rules.usb_product_id
-    if rules.usb_vendor_id and rules.alsa_name_contains:
-        return dev_vid == rules.usb_vendor_id and _name_matches(rules.alsa_name_contains)
-    if rules.usb_vendor_id:
-        return dev_vid == rules.usb_vendor_id
     if rules.alsa_name_contains:
-        return _name_matches(rules.alsa_name_contains)
-    return False
+        needle = rules.alsa_name_contains.lower()
+        for key in ("name", "alsa_id"):
+            val = device.get(key)
+            if isinstance(val, str) and needle in val.lower():
+                return 50
+
+    return 0
+
+
+def score_device_against_expected_profile(
+    device: dict[str, Any],
+    expected_rules: ProfileMatchRules,
+    all_rules: Sequence[ProfileMatchRules],
+) -> int:
+    """Score ``device`` for ``expected_rules``, rejecting devices claimed by another profile (M1).
+
+    Mirrors Controller's ``ProfileMatcher.match``: a name-only match (score 50)
+    counts only if no other profile in ``all_rules`` claims the device with an
+    exact USB Vendor+Product ID match (score 100).
+    """
+    expected_score = score_device_profile(device, expected_rules)
+    if expected_score == 100:
+        return 100
+    if expected_score == 50:
+        for other in all_rules:
+            if other.slug != expected_rules.slug and score_device_profile(device, other) == 100:
+                return 0
+        return 50
+    return 0
+
+
+def device_matches_profile(device: dict[str, Any], rules: ProfileMatchRules) -> bool:
+    """Return True if a capture audio device from inventory matches ``rules`` (R2, L5)."""
+    return score_device_profile(device, rules) > 0

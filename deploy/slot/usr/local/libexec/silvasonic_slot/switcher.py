@@ -454,6 +454,8 @@ def build_hardware_bench_systemd_run_cmd(
         "IOWeight=1",
         "-p",
         "OOMScoreAdjust=500",
+        "-p",
+        "TimeoutStartSec=270",
         "--",
         str(hardware_bin),
         "--data-dir",
@@ -947,11 +949,25 @@ class SlotSwitcher:
                 failed_check="hardware_check",
             )
 
-        failed_items = [
-            item
-            for item in doc.get("checks", [])
-            if isinstance(item, dict) and item.get("status") == "fail"
-        ]
+        raw_checks = doc.get("checks")
+        if not isinstance(raw_checks, list) or len(raw_checks) == 0:
+            return ConfirmationOutcome(
+                ok=False,
+                reason="hardware bench reported no check results",
+                failed_check="hardware_check",
+            )
+
+        valid_check_statuses = ("ok", "warn", "fail", "skipped")
+        for item in raw_checks:
+            if not isinstance(item, dict) or item.get("status") not in valid_check_statuses:
+                bad_status = item.get("status") if isinstance(item, dict) else type(item).__name__
+                return ConfirmationOutcome(
+                    ok=False,
+                    reason=f"hardware bench reported unknown check status ({bad_status!r})",
+                    failed_check="hardware_check",
+                )
+
+        failed_items = [item for item in raw_checks if item.get("status") == "fail"]
         if failed_items:
             first_name = sanitize_single_line(str(failed_items[0].get("name") or "")) or "check"
             parts: list[str] = []
@@ -966,6 +982,14 @@ class SlotSwitcher:
                 ok=False,
                 reason=" | ".join(parts),
                 failed_check=f"hardware_{first_name}",
+            )
+
+        overall = doc.get("overall")
+        if overall not in ("ok", "warn"):
+            return ConfirmationOutcome(
+                ok=False,
+                reason=f"hardware bench reported overall={overall!r} without a named failing check",
+                failed_check="hardware_check",
             )
 
         if proc.returncode != 0:

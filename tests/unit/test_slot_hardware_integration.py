@@ -513,6 +513,7 @@ class TestUnitsAndConfirmIsolation:
             "CPUQuota=400%",
             "IOWeight=1",
             "OOMScoreAdjust=500",
+            "TimeoutStartSec=270",
         ):
             assert prop in cmd, f"missing property {prop!r} in {cmd}"
         sep = cmd.index("--")

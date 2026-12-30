@@ -40,6 +40,7 @@ BENCH_SYSTEMD_PROPERTIES: tuple[str, ...] = (
     "CPUQuota=400%",
     "IOWeight=1",
     "OOMScoreAdjust=500",
+    "TimeoutStartSec=270",
 )
 
 
@@ -132,10 +133,8 @@ def _resolve_expected(
 ) -> tuple[HardwareExpected, str]:
     """Resolve bench expectations from provisioned.json, prior hardware-check.json, or defaults."""
     if expected_from is not None:
-        try:
-            doc = _read_regular_json_object(expected_from)
-        except FileNotFoundError:
-            return HardwareExpected(), "defaults"
+        # E1: an explicitly passed path that does not exist or cannot be read is always an error.
+        doc = _read_regular_json_object(expected_from)
         return HardwareExpected.from_provisioned_doc(doc), expected_from.name
 
     mark_path = data_dir / "update" / "provisioned.json"
@@ -256,19 +255,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_OK
 
     if args.command == "bench":
-        hw_bin = _should_wrap_bench_with_systemd_run(bool(args.no_systemd_run))
-        if hw_bin is not None:
-            wrapped = build_bench_systemd_run_cmd(
-                hardware_bin=hw_bin,
-                data_dir=args.data_dir,
-                run_dir=args.run_dir,
-                output=args.output,
-                expected_from=args.expected_from,
-                as_json=bool(args.json),
-            )
-            proc = subprocess.run(wrapped, check=False)
-            return int(proc.returncode)
-
         out_path = (
             args.output
             if args.output is not None
@@ -283,6 +269,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             print(f"error: cannot read hardware expectations: {exc}", file=sys.stderr)
             return EXIT_FAIL
+
+        hw_bin = _should_wrap_bench_with_systemd_run(bool(args.no_systemd_run))
+        if hw_bin is not None:
+            wrapped = build_bench_systemd_run_cmd(
+                hardware_bin=hw_bin,
+                data_dir=args.data_dir,
+                run_dir=args.run_dir,
+                output=args.output,
+                expected_from=args.expected_from,
+                as_json=bool(args.json),
+            )
+            proc = subprocess.run(wrapped, check=False)
+            return int(proc.returncode)
         doc = run_bench(
             env,
             expected,

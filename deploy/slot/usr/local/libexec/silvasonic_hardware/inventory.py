@@ -35,6 +35,7 @@ _CARD_NUM_RE = re.compile(r"^card(\d+)$")
 _PART_SUFFIX_RE = re.compile(r"^(mmcblk\d+|nvme\d+n\d+)p\d+$")
 _SIMPLE_PART_RE = re.compile(r"^([a-z]+)\d+$")
 _RATES_NUM_RE = re.compile(r"\d+")
+_VCGENCMD_THROTTLED_RE = re.compile(r"^throttled=0x([0-9a-fA-F]{1,8})$")
 
 
 def _read_board(env: HardwareEnvironment) -> dict[str, Any]:
@@ -422,8 +423,8 @@ def read_temperature_c(env: HardwareEnvironment) -> float | None:
     return round(raw / 1000.0, 2) if raw is not None else None
 
 
-def read_throttled_raw(env: HardwareEnvironment) -> int | None:
-    """Read the Pi firmware ``get_throttled`` hex bitmask from sysfs, or ``None``."""
+def _read_throttled_sysfs(env: HardwareEnvironment) -> int | None:
+    """Read Pi firmware ``get_throttled`` hex bitmask from sysfs if present."""
     candidates: list[Path] = []
     fw_drv = env.sys_root / "bus" / "platform" / "drivers" / "raspberrypi-firmware"
     if fw_drv.is_dir():
@@ -442,6 +443,48 @@ def read_throttled_raw(env: HardwareEnvironment) -> int | None:
         except ValueError:
             continue
     return None
+
+
+def read_throttled_raw(env: HardwareEnvironment) -> int | None:
+    """Read Pi firmware throttling/undervoltage bitmask: sysfs first, else ``vcgencmd`` (M1).
+
+    When falling back to ``vcgencmd get_throttled``, enforces at most one subprocess
+    per second (using ``env.monotonic()``) and parses ``throttled=0x<hex>`` strictly.
+    """
+    sysfs_val = _read_throttled_sysfs(env)
+    if sysfs_val is not None:
+        return sysfs_val
+
+    now_m = env.monotonic()
+    if env._vcgencmd_last_m is not None and (now_m - env._vcgencmd_last_m) < 1.0:
+        return env._vcgencmd_last_val
+
+    proc = env.cmd_runner(["vcgencmd", "get_throttled"])
+    parsed: int | None = None
+    if proc.returncode == 0 and proc.stdout:
+        match = _VCGENCMD_THROTTLED_RE.match(proc.stdout.strip())
+        if match is not None:
+            parsed = int(match.group(1), 16)
+    env._vcgencmd_last_m = now_m
+    env._vcgencmd_last_val = parsed
+    return parsed
+
+
+def read_throttled_raw_fresh(env: HardwareEnvironment) -> int | None:
+    """Read a fresh throttling/undervoltage bitmask without exceeding 1 ``vcgencmd``/s (L2).
+
+    If sysfs is absent and a ``vcgencmd`` call happened less than 1 s ago, waits out
+    the remainder of that second so flags raised right before load end are never missed.
+    """
+    sysfs_val = _read_throttled_sysfs(env)
+    if sysfs_val is not None:
+        return sysfs_val
+
+    if env._vcgencmd_last_m is not None:
+        remaining = 1.0 - (env.monotonic() - env._vcgencmd_last_m)
+        if remaining > 0.0:
+            env.sleep(remaining + 0.001)
+    return read_throttled_raw(env)
 
 
 def _read_rpi_volt_alarm(env: HardwareEnvironment) -> bool | None:
