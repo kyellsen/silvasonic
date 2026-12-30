@@ -28,7 +28,6 @@ from silvasonic_slot.autoboot import other_slot
 from silvasonic_slot.bundle import (
     BundleVerificationError,
     ModelSpec,
-    hash_file_sha256,
     parse_rfc3339_utc,
     verify_and_read_bundle,
 )
@@ -355,6 +354,86 @@ def _read_spool_regular_bytes(path: Path, *, max_bytes: int) -> bytes:
             os.close(fd)
 
 
+def _open_or_create_dir_fd(
+    parent_fd: int,
+    name: str,
+    *,
+    mode: int,
+    owner_uid: int | None,
+    owner_gid: int | None,
+) -> int:
+    """Open or create subdirectory ``name`` relative to ``parent_fd`` without following symlinks.
+
+    Existing directories keep their existing owner and mode. Only a directory created by this
+    call receives ``fchmod``/``fchown`` on its verified descriptor (C1).
+    """
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        raise ApplySpoolError("spool_invalid", f"unsafe directory component: {name!r}")
+
+    open_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    for _attempt in range(2):
+        try:
+            return os.open(name, open_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ApplySpoolError(
+                    "model_path_conflict",
+                    f"refusing symlink or non-directory component {name!r}",
+                ) from exc
+            if exc.errno != errno.ENOENT:
+                raise ApplySpoolError(
+                    "spool_invalid", f"cannot open directory component {name!r}: {exc}"
+                ) from exc
+
+        try:
+            os.mkdir(name, mode, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise ApplySpoolError(
+                "spool_invalid", f"cannot create directory component {name!r}: {exc}"
+            ) from exc
+
+        try:
+            fd = os.open(name, open_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ApplySpoolError(
+                    "model_path_conflict",
+                    f"refusing symlink or non-directory component {name!r}",
+                ) from exc
+            raise ApplySpoolError(
+                "spool_invalid", f"cannot reopen created directory {name!r}: {exc}"
+            ) from exc
+        try:
+            os.fchmod(fd, mode)
+            if owner_uid is not None and owner_gid is not None and os.geteuid() == 0:
+                os.fchown(fd, owner_uid, owner_gid)
+            with contextlib.suppress(OSError):
+                os.fsync(parent_fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    raise ApplySpoolError(
+        "model_path_conflict", f"concurrent modification while opening directory {name!r}"
+    )
+
+
+def _hash_fd_sha256(fd: int) -> tuple[str, int]:
+    """Stream-hash an already-opened regular file descriptor without path lookups."""
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = os.read(fd, _COPY_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        digest.update(chunk)
+    return digest.hexdigest(), total
+
+
 def stage_verified_file_from_spool(
     spool_path: Path,
     dst_path: Path,
@@ -365,8 +444,13 @@ def stage_verified_file_from_spool(
     owner_uid: int | None = None,
     owner_gid: int | None = None,
     mismatch_reason: str = "bundle_hash_mismatch",
+    dst_dir_fd: int | None = None,
 ) -> None:
-    """Copy ``spool_path`` into ``dst_path`` safely (no symlinks/hard links) and verify SHA-256."""
+    """Copy ``spool_path`` into ``dst_path`` safely (no symlinks/hard links) and verify SHA-256.
+
+    When ``dst_dir_fd`` is provided, temporary creation, atomic ``os.replace``, cleanup, and
+    directory ``fsync`` all operate strictly relative to ``dst_dir_fd`` (C1).
+    """
     try:
         in_fd = os.open(spool_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as exc:
@@ -376,8 +460,11 @@ def stage_verified_file_from_spool(
             "spool_invalid", f"cannot safely open spooled file {spool_path}: {exc}"
         ) from exc
 
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst_path.with_name(f".{dst_path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    dst_name = dst_path.name
+    tmp_name = f".{dst_name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+    tmp_path = dst_path.with_name(tmp_name)
+    if dst_dir_fd is None:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
     replaced = False
     try:
         st = os.fstat(in_fd)
@@ -394,11 +481,11 @@ def stage_verified_file_from_spool(
                 f"spooled file size {st.st_size} != signed {expected_size}",
             )
 
-        out_fd = os.open(
-            tmp_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-            mode,
-        )
+        out_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        if dst_dir_fd is not None:
+            out_fd = os.open(tmp_name, out_flags, mode, dir_fd=dst_dir_fd)
+        else:
+            out_fd = os.open(tmp_path, out_flags, mode)
         digest = hashlib.sha256()
         total = 0
         try:
@@ -438,19 +525,27 @@ def stage_verified_file_from_spool(
                 f"SHA-256 mismatch staging {spool_path.name}: got {actual_sha}, "
                 f"expected {expected_sha256}",
             )
-        os.replace(tmp_path, dst_path)
-        replaced = True
-        dir_fd = os.open(dst_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        if dst_dir_fd is not None:
+            os.replace(tmp_name, dst_name, src_dir_fd=dst_dir_fd, dst_dir_fd=dst_dir_fd)
+            replaced = True
+            os.fsync(dst_dir_fd)
+        else:
+            os.replace(tmp_path, dst_path)
+            replaced = True
+            dir_fd = os.open(dst_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
     finally:
         if in_fd >= 0:
             os.close(in_fd)
         if not replaced:
             with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
+                if dst_dir_fd is not None:
+                    os.unlink(tmp_name, dir_fd=dst_dir_fd)
+                else:
+                    tmp_path.unlink(missing_ok=True)
 
 
 def install_spooled_models(
@@ -461,80 +556,137 @@ def install_spooled_models(
     owner_uid: int | None,
     owner_gid: int | None,
 ) -> int:
-    """Verify and place missing bundle models into ``models_dir`` (R5).
+    """Verify and place missing bundle models into ``models_dir`` (R5, C1).
 
-    Never overwrites an existing file with another hash (raises
-    ``model_path_conflict``), never removes models, and sets provisioning
-    ownership/modes (``silvasonic:silvasonic``, dirs ``0755``, files ``0644``).
+    Walks from ``models_dir.parent`` (``/data/silvasonic``) using ``O_DIRECTORY | O_NOFOLLOW``
+    descriptors, creates missing directories with ``mkdirat``, and applies ``fchmod``/``fchown``
+    only to directories created during this run. Refuses any symlink along the way with
+    ``model_path_conflict``, never overwrites an existing file with another hash, and never
+    removes models.
     """
     if not models:
         return 0
-    models_dir.mkdir(parents=True, exist_ok=True)
-    if owner_uid is not None and owner_gid is not None and os.geteuid() == 0:
-        with contextlib.suppress(OSError):
-            os.chown(models_dir, owner_uid, owner_gid)
-        os.chmod(models_dir, 0o755)
 
-    models_root = models_dir.resolve()
-    installed = 0
+    try:
+        base_fd = os.open(
+            models_dir.parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ApplySpoolError(
+                "model_path_conflict",
+                f"refusing symlink or non-directory base path: {models_dir.parent}",
+            ) from exc
+        raise ApplySpoolError(
+            "spool_invalid", f"cannot open base models parent {models_dir.parent}: {exc}"
+        ) from exc
 
-    for model in models:
-        target_resolved = (models_dir / model.path).resolve()
-        if not target_resolved.is_relative_to(models_root):
-            raise ApplySpoolError("spool_invalid", f"model path escapes models_dir: {model.path!r}")
-        target = models_dir / model.path
-
-        # Check existing destination FIRST: never overwrite a file with another hash (R5).
-        try:
-            st = os.lstat(target)
-        except FileNotFoundError:
-            st = None
-        if st is not None:
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                raise ApplySpoolError(
-                    "model_path_conflict",
-                    f"existing model target is not a regular file: {target}",
-                )
-            existing_sha = hash_file_sha256(target)
-            if existing_sha != model.sha256:
-                raise ApplySpoolError(
-                    "model_path_conflict",
-                    f"refusing to overwrite existing model {model.path!r} with different SHA-256 "
-                    f"(existing={existing_sha}, wanted={model.sha256})",
-                )
-            if model.size_bytes is not None and st.st_size != model.size_bytes:
-                raise ApplySpoolError(
-                    "model_path_conflict",
-                    f"existing model {model.path!r} size {st.st_size} != expected "
-                    f"{model.size_bytes}",
-                )
-            continue
-
-        # Ensure intermediate directories exist with provisioning owner/mode (0755).
-        rel_parts = Path(model.path).parts[:-1]
-        cur = models_dir
-        for part in rel_parts:
-            cur = cur / part
-            if cur.is_symlink():
-                raise ApplySpoolError("model_path_conflict", f"refusing symlink dir {cur}")
-            if not cur.exists():
-                cur.mkdir(mode=0o755)
-                os.chmod(cur, 0o755)
-                if owner_uid is not None and owner_gid is not None and os.geteuid() == 0:
-                    os.chown(cur, owner_uid, owner_gid)
-
-        spool_model = spool_dir / "models" / model.sha256
-        stage_verified_file_from_spool(
-            spool_model,
-            target,
-            expected_size=model.size_bytes,
-            expected_sha256=model.sha256,
-            mode=0o644,
+    models_fd = -1
+    try:
+        models_fd = _open_or_create_dir_fd(
+            base_fd,
+            models_dir.name,
+            mode=0o755,
             owner_uid=owner_uid,
             owner_gid=owner_gid,
-            mismatch_reason="model_hash_mismatch",
         )
-        installed += 1
+    finally:
+        os.close(base_fd)
+
+    installed = 0
+    try:
+        for model in models:
+            rel_path = Path(model.path)
+            if rel_path.is_absolute():
+                raise ApplySpoolError(
+                    "spool_invalid", f"absolute model path refused: {model.path!r}"
+                )
+            rel_parts = rel_path.parts
+            if not rel_parts or any(p in ("", ".", "..") or "/" in p for p in rel_parts):
+                raise ApplySpoolError(
+                    "spool_invalid", f"model path escapes models_dir: {model.path!r}"
+                )
+
+            cur_fd = models_fd
+            owned_fds: list[int] = []
+            try:
+                for part in rel_parts[:-1]:
+                    nxt_fd = _open_or_create_dir_fd(
+                        cur_fd,
+                        part,
+                        mode=0o755,
+                        owner_uid=owner_uid,
+                        owner_gid=owner_gid,
+                    )
+                    owned_fds.append(nxt_fd)
+                    cur_fd = nxt_fd
+
+                filename = rel_parts[-1]
+                # Check existing destination relative to cur_fd without following symlinks.
+                existing_fd = -1
+                try:
+                    existing_fd = os.open(
+                        filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=cur_fd
+                    )
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT:
+                        existing_fd = -1
+                    elif exc.errno == errno.ELOOP:
+                        raise ApplySpoolError(
+                            "model_path_conflict",
+                            f"existing model target is a symlink: {model.path!r}",
+                        ) from exc
+                    else:
+                        raise ApplySpoolError(
+                            "model_path_conflict",
+                            f"cannot safely inspect existing model {model.path!r}: {exc}",
+                        ) from exc
+
+                if existing_fd >= 0:
+                    try:
+                        st = os.fstat(existing_fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            raise ApplySpoolError(
+                                "model_path_conflict",
+                                f"existing model target is not a regular file: {model.path!r}",
+                            )
+                        existing_sha, existing_size = _hash_fd_sha256(existing_fd)
+                    finally:
+                        os.close(existing_fd)
+                    if existing_sha != model.sha256:
+                        raise ApplySpoolError(
+                            "model_path_conflict",
+                            f"refusing to overwrite existing model {model.path!r} with different "
+                            f"SHA-256 (existing={existing_sha}, wanted={model.sha256})",
+                        )
+                    if model.size_bytes is not None and existing_size != model.size_bytes:
+                        raise ApplySpoolError(
+                            "model_path_conflict",
+                            f"existing model {model.path!r} size {existing_size} != expected "
+                            f"{model.size_bytes}",
+                        )
+                    continue
+
+                spool_model = spool_dir / "models" / model.sha256
+                stage_verified_file_from_spool(
+                    spool_model,
+                    models_dir / model.path,
+                    expected_size=model.size_bytes,
+                    expected_sha256=model.sha256,
+                    mode=0o644,
+                    owner_uid=owner_uid,
+                    owner_gid=owner_gid,
+                    mismatch_reason="model_hash_mismatch",
+                    dst_dir_fd=cur_fd,
+                )
+                installed += 1
+            finally:
+                for fd in reversed(owned_fds):
+                    os.close(fd)
+    finally:
+        if models_fd >= 0:
+            os.close(models_fd)
 
     return installed
 
