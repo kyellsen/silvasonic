@@ -224,8 +224,11 @@ def validate_update_unit_sections(
     svc_sec = sections.get("Service", {})
 
     for tok in _effective_list(unit_sec, "Before"):
-        if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
-            issues.append(f"update unit {unit_name} orders Before={tok} (forbidden)")
+        if tok != "shutdown.target":
+            issues.append(
+                f"update unit {unit_name} orders Before={tok} "
+                "(only Before=shutdown.target is allowed)"
+            )
 
     for dep_key in ("BindsTo", "PartOf"):
         for tok in _effective_list(unit_sec, dep_key):
@@ -238,7 +241,7 @@ def validate_update_unit_sections(
     if req_tokens:
         issues.append(f"update unit {unit_name} must not set Requires={' '.join(req_tokens)}")
 
-    for act_key in ("FailureAction", "SuccessAction"):
+    for act_key in ("FailureAction", "SuccessAction", "StartLimitAction"):
         act_val = _effective_last(unit_sec, act_key)
         if act_val is not None and act_val.lower() not in ("", "none"):
             issues.append(f"update unit {unit_name} must not set {act_key}={act_val!r}")
