@@ -1852,3 +1852,203 @@ class TestEndToEndPullUpdateAndControls:
         (root / "etc" / "tmpfiles.d" / "silvasonic-update.conf").unlink()
         errs = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
         assert any("tmpfiles" in e.lower() or "update-spool" in e for e in errs), errs
+
+    def test_h2_check_starts_systemd_units_never_calls_run_fetch_in_process(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """H2: `silvasonic-update check` starts the two systemd units and never calls run_fetch."""
+        run_dir = tmp_path / "run-update"
+        run_dir.mkdir()
+        spool_dir = tmp_path / "spool"
+        spool_dir.mkdir()
+        status_doc = upd_state.build_status_document(
+            mode="auto",
+            channel="stable",
+            group="default",
+            running_release="0.13.0+11111111",
+            offered_release=None,
+            phase="idle",
+            reason="up_to_date",
+            percent=None,
+            last_check="2027-01-01T12:00:00Z",
+            last_success="2027-01-01T12:00:00Z",
+            next_window="2027-01-02T11:00:00Z",
+        )
+        upd_state.write_status_file(run_dir / "status.json", status_doc)
+
+        def _forbid_in_process(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("check must run through systemd units, never in-process (H2)")
+
+        monkeypatch.setattr(upd_cli, "run_fetch", _forbid_in_process)
+        monkeypatch.setattr(upd_cli, "run_apply", _forbid_in_process)
+
+        started: list[str] = []
+        force_seen_during_fetch = False
+
+        def _fake_unit_runner(unit: str) -> int:
+            nonlocal force_seen_during_fetch
+            started.append(unit)
+            if unit == "silvasonic-update-fetch.service":
+                force_seen_during_fetch = (run_dir / "force-check").is_file()
+            return 0
+
+        rc = upd_cli.main(
+            ["--json", "--run-dir", str(run_dir), "--spool-dir", str(spool_dir), "check"],
+            euid=0,
+            unit_runner=_fake_unit_runner,
+        )
+        assert rc == 0
+        assert started == [
+            "silvasonic-update-fetch.service",
+            "silvasonic-update-apply.service",
+        ]
+        assert force_seen_during_fetch is True
+        assert not (run_dir / "force-check").exists()
+        assert json.loads(capsys.readouterr().out)["reason"] == "up_to_date"
+
+        # Non-root caller fails cleanly without traceback and touches nothing in spool.
+        rc_nonroot = upd_cli.main(
+            ["--run-dir", str(run_dir), "--spool-dir", str(spool_dir), "check"],
+            euid=1000,
+            unit_runner=_fake_unit_runner,
+        )
+        assert rc_nonroot != 0
+        assert "root" in capsys.readouterr().err.lower()
+        assert list(spool_dir.iterdir()) == []
+
+    def test_r3_r9_cli_main_executes_status_retry_apply_now_and_fetch_exit_zero(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """R3/R9/M4: exercise status, fetch (R3 exit 0 + force-check), retry, and apply --now."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        t0 = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=3, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            days=1,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=t0,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path, pki=pki, base_url=srv.base_url, window="11:00-14:00", timezone="UTC"
+            )
+            h = st["harness"]
+            sw = h.make_switcher()
+            clock: dict[str, Any] = {"now": t0, "synced": False}
+
+            def _make_f_env(_args: Any) -> upd_fetch.FetchEnvironment:
+                return upd_fetch.FetchEnvironment(
+                    spool_dir=st["spool_dir"],
+                    models_dir=h.models_dir,
+                    keyring_path=h.keyring_path,
+                    update_env_path=st["update_env"],
+                    station_id_path=st["station_id_path"],
+                    running_release=lambda: "0.13.0+11111111",
+                    now_utc=lambda: clock["now"],
+                    is_clock_synced=lambda: clock["synced"],
+                    is_metered=lambda: False,
+                    disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                    sleep=lambda _s: None,
+                )
+
+            def _make_a_env(_args: Any) -> upd_apply.ApplyEnvironment:
+                return upd_apply.ApplyEnvironment(
+                    switcher=sw,
+                    data_dir=h.data_dir,
+                    spool_dir=st["spool_dir"],
+                    run_dir=st["upd_run_dir"],
+                    update_env_path=st["update_env"],
+                    station_id_path=st["station_id_path"],
+                    keyring_path=h.keyring_path,
+                    now_utc=lambda: clock["now"],
+                    is_clock_synced=lambda: clock["synced"],
+                    model_owner_uid=None,
+                    model_owner_gid=None,
+                )
+
+            common = [
+                "--data-dir",
+                str(h.data_dir),
+                "--spool-dir",
+                str(st["spool_dir"]),
+                "--run-dir",
+                str(st["upd_run_dir"]),
+                "--update-env",
+                str(st["update_env"]),
+                "--station-id-file",
+                str(st["station_id_path"]),
+                "--keyring",
+                str(h.keyring_path),
+            ]
+
+            # 1. R3 exit 0 via cli.main for unsynced clock, unreachable server, and expired channel.
+            assert upd_cli.main(["--json", *common, "fetch"], fetch_env_factory=_make_f_env) == 0
+            assert json.loads(capsys.readouterr().out)["reason"] == "clock_unsynced"
+
+            clock["synced"] = True
+            srv.fail_status = 503
+            assert upd_cli.main(["--json", *common, "fetch"], fetch_env_factory=_make_f_env) == 0
+            assert json.loads(capsys.readouterr().out)["reason"] == "network_unreachable"
+
+            # force-check marker bypasses backoff so next fetch immediately hits server again.
+            srv.fail_status = None
+            clock["now"] = t0 + dt.timedelta(days=2)
+            (st["upd_run_dir"] / "force-check").write_text("1\n", encoding="utf-8")
+            assert upd_cli.main(["--json", *common, "fetch"], fetch_env_factory=_make_f_env) == 0
+            assert json.loads(capsys.readouterr().out)["reason"] == "channel_expired"
+            (st["upd_run_dir"] / "force-check").unlink()
+
+            # 2. Fetch valid bundle, run apply --now via cli.main outside window -> arms trial!
+            clock["now"] = t0
+            assert (
+                upd_cli.main(
+                    ["--json", *common, "fetch", "--bypass-backoff"],
+                    fetch_env_factory=_make_f_env,
+                )
+                == 0
+            )
+            capsys.readouterr()
+
+            assert (
+                upd_cli.main(
+                    ["--json", *common, "apply", "--now"],
+                    euid=0,
+                    apply_env_factory=_make_a_env,
+                )
+                == 0
+            )
+            apply_out = json.loads(capsys.readouterr().out)
+            assert apply_out["phase"] == "trial" and apply_out["reason"] == "activated"
+
+            # 3. `status` (plain + JSON) reads written status.json and exits 0.
+            assert upd_cli.main(["--json", *common, "status"]) == 0
+            assert json.loads(capsys.readouterr().out)["phase"] == "trial"
+            assert upd_cli.main([*common, "status"]) == 0
+            assert "phase: trial" in capsys.readouterr().out
+
+            # 4. `retry` via cli.main executes cleanly and clears failures.
+            cs = upd_state.read_client_state(h.data_dir / "update" / "client-state.json")
+            cs.failed_releases["0.14.0+22222222"] = upd_state.FailedReleaseRecord(
+                release="0.14.0+22222222", reason="trial_fallback", failed_at="2027-01-01T00:00:00Z"
+            )
+            upd_state.write_client_state_durable(h.data_dir / "update" / "client-state.json", cs)
+            assert (
+                upd_cli.main(["--json", *common, "retry"], euid=0, apply_env_factory=_make_a_env)
+                == 0
+            )
+            assert json.loads(capsys.readouterr().out)["cleared"] == ["0.14.0+22222222"]
