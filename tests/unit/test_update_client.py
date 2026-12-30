@@ -2997,6 +2997,125 @@ class TestEndToEndPullUpdateAndControls:
                 upd_state.read_client_state(a_env3.client_state_path).failed_install_bundles == {}
             )
 
+    @pytest.mark.parametrize(
+        ("code", "phase", "remembered"),
+        [
+            ("certificate_not_yet_valid", "idle", False),
+            ("keyring_missing", "idle", False),
+            ("signature_invalid", "failed", True),
+        ],
+    )
+    def test_c2_verification_failures_stick_only_when_inherent_to_the_bundle(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        code: str,
+        phase: str,
+        remembered: bool,
+    ) -> None:
+        """A bundle check that time or the station can heal is tried again on the next run."""
+        import update_channel
+        from silvasonic_slot.bundle import BundleVerificationError
+
+        pki = _make_pki(tmp_path / "pki")
+        bundle = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        t0 = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=bundle,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=t0,
+        )
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path / "station",
+                pki=pki,
+                base_url=srv.base_url,
+                window="11:00-14:00",
+                timezone="UTC",
+            )
+            harness = st["harness"]
+            fetched = upd_fetch.run_fetch(
+                upd_fetch.FetchEnvironment(
+                    spool_dir=st["spool_dir"],
+                    models_dir=harness.models_dir,
+                    keyring_path=harness.keyring_path,
+                    update_env_path=st["update_env"],
+                    station_id_path=st["station_id_path"],
+                    running_release=lambda: "0.13.0+11111111",
+                    now_utc=lambda: t0,
+                    is_clock_synced=lambda: True,
+                    is_metered=lambda: False,
+                    disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                    sleep=lambda _s: None,
+                )
+            )
+            assert fetched.bundle_ready is True
+        env = upd_apply.ApplyEnvironment(
+            switcher=harness.make_switcher(),
+            data_dir=harness.data_dir,
+            spool_dir=st["spool_dir"],
+            run_dir=st["upd_run_dir"],
+            update_env_path=st["update_env"],
+            station_id_path=st["station_id_path"],
+            keyring_path=harness.keyring_path,
+            now_utc=lambda: t0,
+            is_clock_synced=lambda: True,
+            disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+            model_owner_uid=None,
+            model_owner_gid=None,
+        )
+
+        def _refuse(*_a: Any, **_kw: Any) -> Any:
+            raise BundleVerificationError(code, "simulated")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(upd_apply, "verify_and_read_bundle", _refuse)
+            doc = upd_apply.run_apply(env)
+        assert (doc["phase"], doc["reason"]) == (phase, "bundle_invalid")
+        kept = upd_state.read_client_state(env.client_state_path).failed_install_bundles
+        assert bool(kept) is remembered
+
+        doc = upd_apply.run_apply(env)
+        assert harness.boot_backend.tryboot_armed is not remembered, doc
+
+    @pytest.mark.timeout(20)
+    def test_fifo_in_spool_or_model_tree_is_refused_without_blocking(self, tmp_path: Path) -> None:
+        """Opening a FIFO for reading would hold Apply and its lock until the unit times out."""
+        from silvasonic_slot.bundle import ModelSpec
+
+        fifo = tmp_path / "fifo"
+        os.mkfifo(fifo)
+        with pytest.raises(upd_apply.ApplySpoolError) as exc:
+            upd_apply._read_spool_regular_bytes(fifo, max_bytes=10)
+        assert exc.value.reason == "spool_invalid"
+        with pytest.raises(upd_apply.ApplySpoolError) as exc:
+            upd_apply.stage_verified_file_from_spool(
+                fifo, tmp_path / "out", expected_size=None, expected_sha256="0" * 64, mode=0o600
+            )
+        assert exc.value.reason == "spool_invalid"
+        (tmp_path / "models").mkdir()
+        os.mkfifo(tmp_path / "models" / "m.onnx")
+        with pytest.raises(upd_apply.ApplySpoolError) as exc:
+            upd_apply.install_spooled_models(
+                (ModelSpec(id="m", path="m.onnx", sha256="0" * 64, size_bytes=1),),
+                spool_dir=tmp_path,
+                models_dir=tmp_path / "models",
+                owner_uid=None,
+                owner_gid=None,
+            )
+        assert exc.value.reason == "model_path_conflict"
+
     def test_c3_operator_rollback_blocks_rearm_and_normal_update_adds_nothing(
         self, tmp_path: Path
     ) -> None:
@@ -3252,7 +3371,8 @@ class TestEndToEndPullUpdateAndControls:
         monkeypatch.setattr(upd_cli, "run_apply", _capture_run_apply)
         dummy_env: Any = object()
 
-        # Valid 0600 marker -> now_override=True.
+        # Valid 0600 marker -> now_override=True, once: a marker whose CLI died (SIGHUP) must not
+        # let the next timer run activate outside the window.
         marker = run_dir / "apply-now"
         marker.write_text("1\n", encoding="utf-8")
         os.chmod(marker, 0o600)
@@ -3265,8 +3385,10 @@ class TestEndToEndPullUpdateAndControls:
             == 0
         )
         assert seen_now == [True]
+        assert not marker.exists()
 
         # World-readable 0644 marker -> refused (now_override=False).
+        marker.write_text("1\n", encoding="utf-8")
         os.chmod(marker, 0o644)
         assert (
             upd_cli.main(
@@ -3277,7 +3399,7 @@ class TestEndToEndPullUpdateAndControls:
             == 0
         )
         assert seen_now == [True, False]
-        marker.unlink()
+        marker.unlink(missing_ok=True)
 
         # Symlinked marker -> refused (now_override=False).
         target = tmp_path / "sym-target"
