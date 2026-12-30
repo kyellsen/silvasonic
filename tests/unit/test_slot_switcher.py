@@ -3365,3 +3365,50 @@ class TestConfirmationAndTable2Failures:
         assert res["reboot"] is False
         assert reboots == []
         assert any(e["result"] == "autoboot_repair_failed" for e in sw.log())
+
+
+@pytest.mark.unit
+class TestBundleDocumentKindAndRepair:
+    """up2 R8 (bundle kind validation) and R6a (switcher --repair option)."""
+
+    def test_r8_bundle_reader_refuses_wrong_kind_and_accepts_missing_or_matching_kind(
+        self, tmp_path: Path
+    ) -> None:
+        """up2 R8: manifest with wrong kind is refused; missing or matching kind stays valid."""
+        from silvasonic_slot import bundle as slot_bundle
+
+        base_doc = {
+            "contract_version": 1,
+            "release": "0.14.0+a1b2c3d4",
+            "platform": "rpi5-arm64",
+            "built_at": "2026-12-29T12:00:00Z",
+            "schema_head": 9,
+            "boot": {"size_bytes": 4096, "sha256": "a" * 64},
+            "root": {"size_bytes": 8192, "sha256": "b" * 64},
+            "models": [],
+        }
+
+        # Absent kind stays valid (pre-1.1.0 slot bundles).
+        parsed_absent = slot_bundle._validate_manifest_doc(
+            dict(base_doc), bundle_name="b.slot.tar", bundle_sha256="c" * 64
+        )
+        assert parsed_absent.release == "0.14.0+a1b2c3d4"
+
+        # Matching kind stays valid (1.1.0 slot bundles).
+        parsed_ok = slot_bundle._validate_manifest_doc(
+            {**base_doc, "kind": "silvasonic-slot-bundle"},
+            bundle_name="b.slot.tar",
+            bundle_sha256="c" * 64,
+        )
+        assert parsed_ok.release == "0.14.0+a1b2c3d4"
+
+        # Wrong kind (e.g. a signed update-channel payload or unknown kind) is refused.
+        for bad_kind in ("silvasonic-update-channel", "other-kind", "", 123):
+            with pytest.raises(slot_bundle.BundleVerificationError) as exc_info:
+                slot_bundle._validate_manifest_doc(
+                    {**base_doc, "kind": bad_kind},
+                    bundle_name="b.slot.tar",
+                    bundle_sha256="c" * 64,
+                )
+            assert exc_info.value.code == "manifest_invalid"
+            assert "kind" in str(exc_info.value).lower()
