@@ -1901,13 +1901,13 @@ class TestEndToEndPullUpdateAndControls:
         monkeypatch.setattr(upd_cli, "run_apply", _forbid_in_process)
 
         started: list[str] = []
-        force_seen_during_fetch = False
+        force_seen_during_apply = False
 
         def _fake_unit_runner(unit: str) -> int:
-            nonlocal force_seen_during_fetch
+            nonlocal force_seen_during_apply
             started.append(unit)
-            if unit == "silvasonic-update-fetch.service":
-                force_seen_during_fetch = (run_dir / "force-check").is_file()
+            if unit == "silvasonic-update-apply.service":
+                force_seen_during_apply = (run_dir / "force-check").is_file()
             return 0
 
         rc = upd_cli.main(
@@ -1916,11 +1916,8 @@ class TestEndToEndPullUpdateAndControls:
             unit_runner=_fake_unit_runner,
         )
         assert rc == 0
-        assert started == [
-            "silvasonic-update-fetch.service",
-            "silvasonic-update-apply.service",
-        ]
-        assert force_seen_during_fetch is True
+        assert started == ["silvasonic-update-apply.service"]
+        assert force_seen_during_apply is True
         assert not (run_dir / "force-check").exists()
         assert json.loads(capsys.readouterr().out)["reason"] == "up_to_date"
 
@@ -2031,7 +2028,7 @@ class TestEndToEndPullUpdateAndControls:
             assert json.loads(capsys.readouterr().out)["reason"] == "channel_expired"
             (st["upd_run_dir"] / "force-check").unlink()
 
-            # 2. Fetch valid bundle, run apply --now via cli.main outside window -> arms trial!
+            # 2. Fetch valid bundle, run apply --now via cli.main outside window -> unit arms trial!
             clock["now"] = t0
             assert (
                 upd_cli.main(
@@ -2042,15 +2039,25 @@ class TestEndToEndPullUpdateAndControls:
             )
             capsys.readouterr()
 
+            def _sim_apply_unit(unit: str) -> int:
+                assert unit == "silvasonic-update-apply.service"
+                return upd_cli.main(
+                    [*common, "apply"],
+                    euid=0,
+                    apply_env_factory=_make_a_env,
+                )
+
             assert (
                 upd_cli.main(
                     ["--json", *common, "apply", "--now"],
                     euid=0,
-                    apply_env_factory=_make_a_env,
+                    unit_runner=_sim_apply_unit,
                 )
                 == 0
             )
-            apply_out = json.loads(capsys.readouterr().out)
+            # Strip plain stdout from the simulated unit before JSON output from apply --now.
+            raw_out = capsys.readouterr().out
+            apply_out = json.loads(raw_out[raw_out.index("{") :])
             assert apply_out["phase"] == "trial" and apply_out["reason"] == "activated"
 
             # 3. `status` (plain + JSON) reads written status.json and exits 0.
@@ -3129,3 +3136,160 @@ class TestEndToEndPullUpdateAndControls:
                 "0.14.0+22222222"
                 not in upd_state.read_client_state(a_env.client_state_path).failed_releases
             )
+
+    def test_c7_l5_check_starts_apply_once_and_apply_now_uses_unit_marker_and_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """C7 + L5: check starts Apply once; apply --now probes lock and uses 0600 unit marker."""
+        run_dir = tmp_path / "run-update"
+        run_dir.mkdir()
+        spool_dir = tmp_path / "spool"
+        spool_dir.mkdir()
+        status_doc = upd_state.build_status_document(
+            mode="auto",
+            channel="stable",
+            group="default",
+            running_release="0.13.0+11111111",
+            offered_release="0.14.0+22222222",
+            phase="trial",
+            reason="activated",
+            percent=None,
+            last_check="2027-01-01T12:00:00Z",
+            last_success="2027-01-01T12:00:00Z",
+            next_window="2027-01-02T11:00:00Z",
+        )
+        upd_state.write_status_file(run_dir / "status.json", status_doc)
+
+        def _forbid_in_process(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("apply --now / check must never run Apply in-process")
+
+        monkeypatch.setattr(upd_cli, "run_apply", _forbid_in_process)
+
+        # 1. C7: check starts ONLY Apply (Wants= pulls Fetch once) and cleans marker on failure.
+        started_c7: list[str] = []
+        force_modes: list[int] = []
+
+        def _fail_apply_runner(unit: str) -> int:
+            started_c7.append(unit)
+            force_modes.append(stat.S_IMODE((run_dir / "force-check").stat().st_mode))
+            return 1
+
+        rc_c7_fail = upd_cli.main(
+            ["--json", "--run-dir", str(run_dir), "--spool-dir", str(spool_dir), "check"],
+            euid=0,
+            unit_runner=_fail_apply_runner,
+        )
+        assert rc_c7_fail == 1
+        assert started_c7 == ["silvasonic-update-apply.service"]
+        assert force_modes == [0o644]
+        assert not (run_dir / "force-check").exists()
+        capsys.readouterr()
+
+        # 2. L5: apply --now creates 0600 marker, starts Apply unit, removes marker, prints status.
+        started_l5: list[str] = []
+        now_modes: list[int] = []
+
+        def _ok_now_runner(unit: str) -> int:
+            started_l5.append(unit)
+            marker = run_dir / "apply-now"
+            assert marker.is_file() and not marker.is_symlink()
+            now_modes.append(stat.S_IMODE(marker.stat().st_mode))
+            return 0
+
+        rc_now_ok = upd_cli.main(
+            ["--json", "--run-dir", str(run_dir), "apply", "--now"],
+            euid=0,
+            unit_runner=_ok_now_runner,
+        )
+        out_now = json.loads(capsys.readouterr().out)
+        assert rc_now_ok == 0
+        assert started_l5 == ["silvasonic-update-apply.service"]
+        assert now_modes == [0o600]
+        assert not (run_dir / "apply-now").exists()
+        assert out_now["phase"] == "trial" and out_now["reason"] == "activated"
+
+        # 3. L5: marker is ALSO removed when the Apply unit fails.
+        def _fail_now_runner(_unit: str) -> int:
+            assert (run_dir / "apply-now").is_file()
+            return 1
+
+        rc_now_fail = upd_cli.main(
+            ["--json", "--run-dir", str(run_dir), "apply", "--now"],
+            euid=0,
+            unit_runner=_fail_now_runner,
+        )
+        assert rc_now_fail == 1
+        assert not (run_dir / "apply-now").exists()
+        capsys.readouterr()
+
+        # 4. L5: when apply.lock is held, apply --now starts nothing, tells operator, exits 1.
+        lock_path = run_dir / "apply.lock"
+        started_busy: list[str] = []
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rc_now_busy = upd_cli.main(
+                ["--json", "--run-dir", str(run_dir), "apply", "--now"],
+                euid=0,
+                unit_runner=lambda u: started_busy.append(u) or 0,
+            )
+            busy_io = capsys.readouterr()
+            assert rc_now_busy == 1
+            assert started_busy == []
+            assert not (run_dir / "apply-now").exists()
+            assert "progress" in busy_io.err.lower() or "lock" in busy_io.err.lower()
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+        # 5. L5: service entrypoint `apply` honours root-only 0600 marker, ignores loose/symlink.
+        seen_now: list[bool] = []
+
+        def _capture_run_apply(_env: Any, *, now_override: bool = False) -> dict[str, Any]:
+            seen_now.append(now_override)
+            return status_doc
+
+        monkeypatch.setattr(upd_cli, "run_apply", _capture_run_apply)
+        dummy_env: Any = object()
+
+        # Valid 0600 marker -> now_override=True.
+        marker = run_dir / "apply-now"
+        marker.write_text("1\n", encoding="utf-8")
+        os.chmod(marker, 0o600)
+        assert (
+            upd_cli.main(
+                ["--json", "--run-dir", str(run_dir), "apply"],
+                euid=0,
+                apply_env_factory=lambda _a: dummy_env,
+            )
+            == 0
+        )
+        assert seen_now == [True]
+
+        # World-readable 0644 marker -> refused (now_override=False).
+        os.chmod(marker, 0o644)
+        assert (
+            upd_cli.main(
+                ["--json", "--run-dir", str(run_dir), "apply"],
+                euid=0,
+                apply_env_factory=lambda _a: dummy_env,
+            )
+            == 0
+        )
+        assert seen_now == [True, False]
+        marker.unlink()
+
+        # Symlinked marker -> refused (now_override=False).
+        target = tmp_path / "sym-target"
+        target.write_text("1\n", encoding="utf-8")
+        os.chmod(target, 0o600)
+        marker.symlink_to(target)
+        assert (
+            upd_cli.main(
+                ["--json", "--run-dir", str(run_dir), "apply"],
+                euid=0,
+                apply_env_factory=lambda _a: dummy_env,
+            )
+            == 0
+        )
+        assert seen_now == [True, False, False]
