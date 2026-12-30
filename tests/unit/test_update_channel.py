@@ -2932,3 +2932,42 @@ class TestUpdateTrustAndEndToEnd:
         assert rc != 0
         err = capsys.readouterr().err.lower()
         assert "transition keyring" in err
+
+    def test_show_marks_expired_channel(self, tmp_path: Path) -> None:
+        """up2 R15(c): show marks a channel whose expires_at has passed."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki", signer_days=730)
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime.now(dt.UTC)
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b1,
+            channel="stable",
+            days=10,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=now,
+        )
+
+        # Before expiry: not marked expired.
+        live = update_channel.show_tree(tree=tree, keyring_path=pki["keyring"], now_utc=now)
+        assert len(live) == 1
+        assert live[0].expired is False
+        live_line = update_channel._format_show_entry(live[0])
+        assert "(expired)" not in live_line.lower()
+
+        # After channel expires_at (while signer cert is still valid): marked expired.
+        after_channel_expiry = now + dt.timedelta(days=15)
+        expired = update_channel.show_tree(
+            tree=tree, keyring_path=pki["keyring"], now_utc=after_channel_expiry
+        )
+        assert len(expired) == 1
+        assert expired[0].expired is True
+        exp_line = update_channel._format_show_entry(expired[0])
+        assert "(expired)" in exp_line.lower()

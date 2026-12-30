@@ -175,6 +175,7 @@ class ChannelShowEntry:
     signer_not_after: dt.datetime
     bundle_signer_not_after: dt.datetime | None = None
     signature_status: str = "unverified"
+    expired: bool = False
 
 
 def _require_openssl() -> str:
@@ -1921,6 +1922,7 @@ def show_tree(
                     signer_not_after=signer_end,
                     bundle_signer_not_after=bundle_signer_end,
                     signature_status=sig_status,
+                    expired=parsed.expired,
                 )
             )
     return entries
@@ -2214,11 +2216,14 @@ def _format_show_entry(entry: ChannelShowEntry) -> str:
         if entry.bundle_signer_not_after is not None
         else "missing"
     )
+    expires_str = _format_rfc3339(entry.expires_at)
+    if entry.expired:
+        expires_str = f"{expires_str} (expired)"
     return (
         f"{entry.platform}/{entry.channel}  "
         f"release={entry.release}  seq={entry.sequence}  "
         f"wave=groups:[{groups_str}],percent:{entry.percent},{state}  "
-        f"expires={_format_rfc3339(entry.expires_at)}  "
+        f"expires={expires_str}  "
         f"signer_expires={_format_rfc3339(entry.signer_not_after)}  "
         f"bundle_signer_expires={bundle_end}  "
         f"status={entry.signature_status}"
