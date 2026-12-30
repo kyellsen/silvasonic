@@ -1753,3 +1753,102 @@ class TestEndToEndPullUpdateAndControls:
         (root / "usr" / "local" / "sbin" / "silvasonic-update").unlink()
         errs2 = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
         assert any("silvasonic-update" in e for e in errs2), errs2
+
+    def test_h1_apply_never_creates_missing_spool_directory(self, tmp_path: Path) -> None:
+        """H1: Apply must never create /data/update-spool as root when absent on an upgrade."""
+        pki = _make_pki(tmp_path / "pki")
+        st = _setup_station(
+            tmp_path, pki=pki, base_url="http://127.0.0.1:9", mode="manual", timezone="UTC"
+        )
+        h = st["harness"]
+        spool_dir = st["spool_dir"]
+        shutil.rmtree(spool_dir)
+        assert not spool_dir.exists()
+
+        now = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        a_env = upd_apply.ApplyEnvironment(
+            switcher=h.make_switcher(),
+            data_dir=h.data_dir,
+            spool_dir=spool_dir,
+            run_dir=st["upd_run_dir"],
+            update_env_path=st["update_env"],
+            station_id_path=st["station_id_path"],
+            keyring_path=h.keyring_path,
+            now_utc=lambda: now,
+            is_clock_synced=lambda: True,
+            model_owner_uid=None,
+            model_owner_gid=None,
+        )
+        doc = upd_apply.run_apply(a_env)
+        assert doc["reason"] == "mode_manual"
+        assert not spool_dir.exists(), "Apply created missing spool_dir as root (H1)"
+
+    def test_h1_l12_tmpfiles_creates_spool_and_inaccessible_paths_safe(
+        self, tmp_path: Path
+    ) -> None:
+        """H1/L12: tmpfiles.d creates /data/update-spool as 454; InaccessiblePaths use '-'."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import build_image
+
+        tmpfiles_conf = ROOT / "deploy" / "slot" / "etc" / "tmpfiles.d" / "silvasonic-update.conf"
+        assert tmpfiles_conf.is_file(), "missing deploy/slot/etc/tmpfiles.d/silvasonic-update.conf"
+        conf_lines = [
+            ln.strip()
+            for ln in tmpfiles_conf.read_text("utf-8").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        assert any(
+            ln.split()[:5]
+            == [
+                "d",
+                "/data/update-spool",
+                "0750",
+                "silvasonic-update-fetch",
+                "silvasonic-update-fetch",
+            ]
+            for ln in conf_lines
+        ), conf_lines
+
+        fetch_unit = (
+            ROOT
+            / "deploy"
+            / "slot"
+            / "etc"
+            / "systemd"
+            / "system"
+            / "silvasonic-update-fetch.service"
+        ).read_text("utf-8")
+        assert "systemd-tmpfiles-setup.service" in fetch_unit
+
+        inacc_tokens: list[str] = []
+        for raw in fetch_unit.splitlines():
+            ln = raw.strip()
+            if ln.startswith("InaccessiblePaths="):
+                inacc_tokens.extend(ln.split("=", 1)[1].split())
+        assert inacc_tokens, "Fetch unit missing InaccessiblePaths="
+        assert all(tok.startswith("-") for tok in inacc_tokens), inacc_tokens
+        for required_hidden in (
+            "-/data/update",
+            "-/data/silvasonic/database",
+            "-/var/lib/silvasonic/database",
+            "-/etc/silvasonic/credentials",
+            "-/data/identity/credentials",
+        ):
+            assert required_hidden in inacc_tokens, f"missing {required_hidden} in {inacc_tokens}"
+
+        # Static check must fail if tmpfiles.d creator is missing for ReadWritePaths=/data/update-spool.
+        root = tmp_path / "root"
+        shutil.copytree(ROOT / "deploy" / "slot", root, symlinks=True)
+        (root / "etc" / "passwd").write_text(
+            "silvasonic-update-fetch:x:454:454::/nonexistent:/usr/sbin/nologin\n",
+            encoding="utf-8",
+        )
+        (root / "etc" / "group").write_text(
+            "silvasonic-update-fetch:x:454:\n",
+            encoding="utf-8",
+        )
+        (root / "etc" / "tmpfiles.d" / "silvasonic-update.conf").unlink()
+        errs = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
+        assert any("tmpfiles" in e.lower() or "update-spool" in e for e in errs), errs
