@@ -1,9 +1,10 @@
 # Periodic timer for Silvasonic autonomous pull updates (ADR-0044 §6, up2 R1, R10).
 #
-# Fires no earlier than 15 minutes after boot, then every 6 hours with a random
-# delay of up to 1 hour, persistent across downtime. Activates Apply, which
-# Wants= and runs After= Fetch so Fetch (unprivileged, network) runs first and
-# Apply (root, PrivateNetwork=yes) verifies and acts second.
+# Fires no earlier than 15 minutes after boot (catching up after downtime), then
+# every 6 hours with a random delay of up to 1 hour. Persistent=true is included
+# per R1 (without OnCalendar=, catch-up after downtime is handled by OnBootSec=).
+# Activates Apply, which Wants= and runs After= Fetch so Fetch (unprivileged,
+# network) runs first and Apply (root, PrivateNetwork=yes) verifies and acts second.
 # Never ordered before a Recorder (ADR-0056 rule 3) and carries no FailureAction=.
 
 [Unit]
