@@ -656,3 +656,53 @@ class TestReview4L1PoeWordingAndL2ClosingRead:
         assert res["status"] == "ok", res
         assert "3000 mA reported" in res["summary"], res
         assert "negotiated" not in res["summary"].lower(), res
+
+    def test_l2_flag_raised_in_last_second_of_load_is_caught(self, tmp_path: Path) -> None:
+        from silvasonic_hardware import bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
+        shutil.rmtree(fx.sys_root / "bus")
+        now_s = [0.0]
+        vc_call_times: list[float] = []
+
+        def _advancing_monotonic() -> float:
+            # 2 ms drift per clock read mirrors real loop overhead so the final poll
+            # falls < 1.0 s before the 30.0 s load end.
+            now_s[0] += 0.002
+            return now_s[0]
+
+        def _sleep(secs: float) -> None:
+            now_s[0] += secs
+
+        def _handler(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd == ["vcgencmd", "get_throttled"]:
+                vc_call_times.append(now_s[0])
+                # Raise flag at 29.6 s into the 30 s load: strictly after the final
+                # in-loop poll (~29.2 s) and < 1.0 s before the loop ends at ~30.0 s.
+                load_start = vc_call_times[0] if vc_call_times else 0.0
+                val = "0x50005" if (now_s[0] - load_start) >= 29.6 else "0x0"
+                return subprocess.CompletedProcess(cmd, 0, f"throttled={val}\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "unmocked")
+
+        fx.cmd_handler = _handler
+        env = fx.build_env()
+        env.monotonic = _advancing_monotonic
+        env.sleep = _sleep
+        env.load_runner = None
+        env.cpu_count = lambda: 1
+        env.load_duration_s = 30.0
+
+        fake_proc_cls = mock.MagicMock()
+        fake_proc_cls.return_value.is_alive.return_value = False
+        with mock.patch.object(bench.multiprocessing, "Process", fake_proc_cls):
+            doc = bench.run_bench(
+                env,
+                bench.HardwareExpected(fan=False, network=(), microphones_expected=0),
+                output_path=None,
+            )
+
+        by_name = {c["name"]: c for c in doc["checks"]}
+        assert by_name["thermal"]["status"] == "fail", by_name["thermal"]
+        assert by_name["power"]["status"] == "fail", by_name["power"]
+        for prev_t, next_t in itertools.pairwise(vc_call_times):
+            assert next_t - prev_t >= 1.0, vc_call_times
