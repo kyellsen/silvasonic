@@ -2989,3 +2989,143 @@ class TestEndToEndPullUpdateAndControls:
             assert (
                 upd_state.read_client_state(a_env3.client_state_path).failed_install_bundles == {}
             )
+
+    def test_c3_operator_rollback_blocks_rearm_and_normal_update_adds_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """C3: operator rollback marks old release failed; normal confirmed adds nothing."""
+        import update_channel
+
+        assert "operator_rollback" in upd_judge.VALID_REASONS
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        b3 = _build_signed_bundle(
+            tmp_path / "b3", release="0.15.0+33333333", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        t0 = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=t0,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path, pki=pki, base_url=srv.base_url, window="11:00-14:00", timezone="UTC"
+            )
+            h = st["harness"]
+            sw = h.make_switcher()
+            clock: dict[str, Any] = {"now": t0}
+            rel: dict[str, str] = {"r": "0.13.0+11111111"}
+
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: rel["r"],
+                now_utc=lambda: clock["now"],
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            a_env = upd_apply.ApplyEnvironment(
+                switcher=sw,
+                data_dir=h.data_dir,
+                spool_dir=st["spool_dir"],
+                run_dir=st["upd_run_dir"],
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                keyring_path=h.keyring_path,
+                now_utc=lambda: clock["now"],
+                is_clock_synced=lambda: True,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+
+            # 1. Normal update 0.13.0 -> 0.14.0 confirmed: failed_releases MUST stay empty.
+            assert upd_fetch.run_fetch(f_env).bundle_ready is True
+            d1 = upd_apply.run_apply(a_env)
+            assert d1["phase"] == "trial" and d1["reason"] == "activated"
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+            rel["r"] = "0.14.0+22222222"
+            assert sw.confirm()["result"] == "confirmed"
+            clock["now"] = t0 + dt.timedelta(minutes=20)
+            d_normal = upd_apply.run_apply(a_env)
+            assert d_normal["reason"] == "up_to_date"
+            cs_normal = upd_state.read_client_state(a_env.client_state_path)
+            assert cs_normal.failed_releases == {}
+
+            # 2. Operator rolls back 0.14.0 -> 0.13.0 and confirms: next Apply refuses 0.14.0!
+            sw.rollback()
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=True)
+            rel["r"] = "0.13.0+11111111"
+            assert sw.confirm()["result"] == "confirmed"
+
+            clock["now"] = t0 + dt.timedelta(minutes=60)
+            upd_fetch.run_fetch(f_env, bypass_backoff=True)
+            d_after_rb = upd_apply.run_apply(a_env)
+            assert d_after_rb["phase"] == "failed"
+            assert d_after_rb["reason"] == "release_failed_previously"
+            assert h.boot_backend.tryboot_armed is False
+            cs_rb = upd_state.read_client_state(a_env.client_state_path)
+            assert "0.14.0+22222222" in cs_rb.failed_releases
+            rec_rb = cs_rb.failed_releases["0.14.0+22222222"]
+            assert rec_rb.reason == "operator_rollback"
+            assert rec_rb.repair_no_recorder_only is False
+
+            # 3. R6b (24 h uninterrupted healthy recording) MUST NOT clear operator_rollback.
+            for hrs in (6, 12, 18, 24, 30):
+                upd_apply.update_recording_timers(
+                    cs_rb,
+                    sw,
+                    now_utc=clock["now"] + dt.timedelta(hours=hrs),
+                    clock_synced=True,
+                )
+            assert "0.14.0+22222222" in cs_rb.failed_releases
+
+            # 4. A higher release (0.15.0) IS accepted and armed without needing retry.
+            t_next = t0 + dt.timedelta(days=1)
+            clock["now"] = t_next
+            update_channel.publish_bundle(
+                tree=tree,
+                bundle_path=b3,
+                channel="stable",
+                percent=100,
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                now_utc=t_next,
+            )
+            assert upd_fetch.run_fetch(f_env, bypass_backoff=True).bundle_ready is True
+            d_higher = upd_apply.run_apply(a_env)
+            assert d_higher["phase"] == "trial"
+            assert d_higher["reason"] == "activated"
+            assert h.boot_backend.tryboot_armed is True
+
+            # 5. Operator `retry` also clears the operator_rollback record explicitly.
+            retry_out = upd_apply.run_retry(a_env, release="0.14.0+22222222")
+            assert retry_out["cleared"] == ["0.14.0+22222222"]
+            assert (
+                "0.14.0+22222222"
+                not in upd_state.read_client_state(a_env.client_state_path).failed_releases
+            )
