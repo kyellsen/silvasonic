@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import fcntl
 import hashlib
 import http.client
 import http.server
@@ -2694,3 +2695,297 @@ class TestEndToEndPullUpdateAndControls:
         assert existing_parent_ino not in chowned_inos
         assert new_sub.stat().st_ino in chowned_inos
         assert new_file.stat().st_ino in chowned_inos
+
+    def test_c2_transient_install_refusals_retry_permanent_stay_and_apply_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """C2 + lock: only permanent refusals stick; busy Apply lock protects staging & state."""
+        import update_channel
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        t0 = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=t0,
+        )
+
+        # 0. Named constant lists only bundle/station-inherent permanent refusal codes.
+        perm_codes = upd_apply.PERMANENT_INSTALL_REFUSAL_CODES
+        for expected_perm in (
+            "platform_mismatch",
+            "bundle_older_than_running",
+            "schema_head_below_db",
+            "partition_too_small",
+            "image_hash_mismatch",
+            "manifest_invalid",
+            "signature_invalid",
+        ):
+            assert expected_perm in perm_codes
+        for expected_transient in (
+            "slot_lock_busy",
+            "slot_mount_failed",
+            "other_slot_mounted",
+            "database_unreadable",
+            "data_not_mounted",
+            "topology_conflict",
+            "partition_missing",
+            "in_unconfirmed_trial",
+            "not_confirmed_slot",
+            "model_missing",
+        ):
+            assert expected_transient not in perm_codes
+
+        with _LoopbackUpdateServer(tree) as srv:
+            # 1. Busy slot.lock (slot_lock_busy) is transient -> next run succeeds.
+            st1 = _setup_station(
+                tmp_path / "sub1",
+                pki=pki,
+                base_url=srv.base_url,
+                window="11:00-14:00",
+                timezone="UTC",
+            )
+            h1 = st1["harness"]
+            sw1 = h1.make_switcher()
+            f_env1 = upd_fetch.FetchEnvironment(
+                spool_dir=st1["spool_dir"],
+                models_dir=h1.models_dir,
+                keyring_path=h1.keyring_path,
+                update_env_path=st1["update_env"],
+                station_id_path=st1["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            assert upd_fetch.run_fetch(f_env1).bundle_ready is True
+
+            a_env1 = upd_apply.ApplyEnvironment(
+                switcher=sw1,
+                data_dir=h1.data_dir,
+                spool_dir=st1["spool_dir"],
+                run_dir=st1["upd_run_dir"],
+                update_env_path=st1["update_env"],
+                station_id_path=st1["station_id_path"],
+                keyring_path=h1.keyring_path,
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+            slot_lock_path = h1.run_dir / "slot.lock"
+            slot_lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_fd = os.open(slot_lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                d_busy = upd_apply.run_apply(a_env1)
+                assert d_busy["phase"] == "idle"
+                assert d_busy["reason"] == "install_failed"
+                assert (
+                    upd_state.read_client_state(a_env1.client_state_path).failed_install_bundles
+                    == {}
+                )
+            finally:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                os.close(lock_fd)
+
+            d_after_busy = upd_apply.run_apply(a_env1)
+            assert d_after_busy["phase"] == "trial"
+            assert d_after_busy["reason"] == "activated"
+            assert h1.boot_backend.tryboot_armed is True
+
+            # 2. Transient slot_mount_failed -> next run goes through.
+            st2 = _setup_station(
+                tmp_path / "sub2",
+                pki=pki,
+                base_url=srv.base_url,
+                window="11:00-14:00",
+                timezone="UTC",
+            )
+            h2 = st2["harness"]
+            sw2 = h2.make_switcher()
+            f_env2 = upd_fetch.FetchEnvironment(
+                spool_dir=st2["spool_dir"],
+                models_dir=h2.models_dir,
+                keyring_path=h2.keyring_path,
+                update_env_path=st2["update_env"],
+                station_id_path=st2["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            assert upd_fetch.run_fetch(f_env2).bundle_ready is True
+            a_env2 = upd_apply.ApplyEnvironment(
+                switcher=sw2,
+                data_dir=h2.data_dir,
+                spool_dir=st2["spool_dir"],
+                run_dir=st2["upd_run_dir"],
+                update_env_path=st2["update_env"],
+                station_id_path=st2["station_id_path"],
+                keyring_path=h2.keyring_path,
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+            orig_install2 = sw2.install
+            mount_fail_once = {"done": False}
+
+            def _fail_mount_once(bundle_path: Path, **kw: Any) -> dict[str, Any]:
+                if not mount_fail_once["done"]:
+                    mount_fail_once["done"] = True
+                    raise SlotRefusalError("slot_mount_failed", "simulated transient mount error")
+                return orig_install2(bundle_path, **kw)
+
+            monkeypatch.setattr(sw2, "install", _fail_mount_once)
+            d_mnt = upd_apply.run_apply(a_env2)
+            assert d_mnt["phase"] == "idle"
+            assert d_mnt["reason"] == "install_failed"
+            assert (
+                upd_state.read_client_state(a_env2.client_state_path).failed_install_bundles == {}
+            )
+
+            d_mnt_ok = upd_apply.run_apply(a_env2)
+            assert d_mnt_ok["phase"] == "trial"
+            assert d_mnt_ok["reason"] == "activated"
+            assert h2.boot_backend.tryboot_armed is True
+
+            # 3. Permanent refusal (platform_mismatch) stays remembered and skips re-install.
+            st3 = _setup_station(
+                tmp_path / "sub3",
+                pki=pki,
+                base_url=srv.base_url,
+                window="11:00-14:00",
+                timezone="UTC",
+            )
+            h3 = st3["harness"]
+            sw3 = h3.make_switcher()
+            f_env3 = upd_fetch.FetchEnvironment(
+                spool_dir=st3["spool_dir"],
+                models_dir=h3.models_dir,
+                keyring_path=h3.keyring_path,
+                update_env_path=st3["update_env"],
+                station_id_path=st3["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            assert upd_fetch.run_fetch(f_env3).bundle_ready is True
+            a_env3 = upd_apply.ApplyEnvironment(
+                switcher=sw3,
+                data_dir=h3.data_dir,
+                spool_dir=st3["spool_dir"],
+                run_dir=st3["upd_run_dir"],
+                update_env_path=st3["update_env"],
+                station_id_path=st3["station_id_path"],
+                keyring_path=h3.keyring_path,
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+            perm_calls = 0
+
+            def _perm_fail(_bundle_path: Path, **_kw: Any) -> dict[str, Any]:
+                nonlocal perm_calls
+                perm_calls += 1
+                raise SlotRefusalError("platform_mismatch", "bundle platform wrong")
+
+            monkeypatch.setattr(sw3, "install", _perm_fail)
+            d_perm1 = upd_apply.run_apply(a_env3)
+            assert d_perm1["phase"] == "failed"
+            assert d_perm1["reason"] == "install_failed"
+            assert perm_calls == 1
+            assert (
+                len(upd_state.read_client_state(a_env3.client_state_path).failed_install_bundles)
+                == 1
+            )
+
+            d_perm2 = upd_apply.run_apply(a_env3)
+            assert d_perm2["phase"] == "failed"
+            assert d_perm2["reason"] == "install_failed"
+            assert perm_calls == 1
+
+            # 4. C2 addition: non-blocking Apply lock protects staging/state; retry refuses plainly.
+            assert "apply_lock_busy" in upd_judge.VALID_REASONS
+            assert a_env3.apply_lock_path == st3["upd_run_dir"] / "apply.lock"
+            a_env3.staging_dir.mkdir(parents=True, exist_ok=True)
+            active_staged = a_env3.staging_dir / "active-run.slot.tar"
+            active_staged.write_bytes(b"IN-FLIGHT-STAGED-BUNDLE")
+            state_before = a_env3.client_state_path.read_bytes()
+            status_before = a_env3.status_path.read_bytes()
+            common3 = [
+                "--data-dir",
+                str(h3.data_dir),
+                "--spool-dir",
+                str(st3["spool_dir"]),
+                "--run-dir",
+                str(st3["upd_run_dir"]),
+                "--update-env",
+                str(st3["update_env"]),
+                "--station-id-file",
+                str(st3["station_id_path"]),
+                "--keyring",
+                str(h3.keyring_path),
+            ]
+            a_env3.apply_lock_path.parent.mkdir(parents=True, exist_ok=True)
+            alock_fd = os.open(a_env3.apply_lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(alock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                capsys.readouterr()
+                rc_apply = upd_cli.main(
+                    ["--json", *common3, "apply"],
+                    euid=0,
+                    apply_env_factory=lambda _a: a_env3,
+                )
+                out_apply = json.loads(capsys.readouterr().out)
+                assert rc_apply == 0
+                assert out_apply["reason"] == "apply_lock_busy"
+                assert active_staged.read_bytes() == b"IN-FLIGHT-STAGED-BUNDLE"
+                assert a_env3.client_state_path.read_bytes() == state_before
+                assert a_env3.status_path.read_bytes() == status_before
+
+                rc_retry = upd_cli.main(
+                    ["--json", *common3, "retry"],
+                    euid=0,
+                    apply_env_factory=lambda _a: a_env3,
+                )
+                retry_io = capsys.readouterr()
+                assert rc_retry == 1
+                assert "lock" in retry_io.err.lower() or "progress" in retry_io.err.lower()
+                assert a_env3.client_state_path.read_bytes() == state_before
+                assert a_env3.status_path.read_bytes() == status_before
+            finally:
+                fcntl.flock(alock_fd, fcntl.LOCK_UN)
+                os.close(alock_fd)
+
+            rc_retry_ok = upd_cli.main(
+                ["--json", *common3, "retry"],
+                euid=0,
+                apply_env_factory=lambda _a: a_env3,
+            )
+            assert rc_retry_ok == 0
+            assert (
+                upd_state.read_client_state(a_env3.client_state_path).failed_install_bundles == {}
+            )
