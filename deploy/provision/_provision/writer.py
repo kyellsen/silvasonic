@@ -36,16 +36,21 @@ from _provision import (
     staging,
 )
 from _provision.secrets import (
+    GatewayLoginSecret,
     SecretLeakError,
     SecretRedactor,
     SecretResolver,
+    WifiSecret,
     assert_clean_subprocess_args,
     run_clean_subprocess,
 )
 from _provision.writer_child import (
+    BOOTLOADER_CARD_MIN_DISK_BYTES,
     CHILD_ENROL_FLEET_ENV_STARTED_MARKER,
     CHILD_WRITE_STARTED_MARKER,
     ENROL_FLEET_ENV_SENTINEL_NAME,
+    BootloaderCardPlan,
+    BootloaderCardResult,
     DiskInspection,
     EnrolPlan,
     EnrolResult,
@@ -56,6 +61,7 @@ from _provision.writer_child import (
     WritePlan,
     WriteResult,
     inspect_target_disk,
+    save_bootloader_card_plan,
     save_enrol_plan,
     save_write_plan,
 )
@@ -67,15 +73,57 @@ ConfirmFn = Callable[[str], str]
 ProgressFn = Callable[[str], None]
 ChildRunner = Callable[..., WriteResult]
 EnrolChildRunner = Callable[..., EnrolResult]
+BootloaderCardChildRunner = Callable[..., BootloaderCardResult]
 InspectorRunner = Callable[..., DiskInspection]
+StepCallback = Callable[[str, int], None]
+PopenRegisterFn = Callable[[subprocess.Popen[bytes] | None], None]
 
 
 class WriteError(RuntimeError):
     """Base error raised by the unprivileged ``write`` orchestrator."""
 
 
+class SudoAuthRequiredError(WriteError):
+    """Raised when ``sudo -n`` fails because sudo requires a password prompt (mass1 R3)."""
+
+
 class WriteAbortedError(WriteError):
     """Raised when the operator declines confirmation before writing."""
+
+
+def _is_sudo_password_required_stderr(stderr_text: str) -> bool:
+    low = stderr_text.lower()
+    return (
+        "a password is required" in low
+        or "password is required" in low
+        or "no tty present" in low
+        or "a terminal is required" in low
+    )
+
+
+_CHILD_STEP_PERCENTS: dict[str, tuple[str, int]] = {
+    "clear-table": ("clear-table", 20),
+    "bootsel": ("bootsel", 25),
+    "boot-a": ("boot-a", 30),
+    "root-a": ("root-a", 50),
+    "boot-b": ("boot-b", 55),
+    "root-b": ("root-b", 75),
+    "machine-id-root-a": ("machine-id-a", 80),
+    "machine-id-root-b": ("machine-id-b", 83),
+    "data": ("data", 95),
+    "gpt": ("gpt", 98),
+}
+
+
+def _parse_child_step_progress(line: str) -> tuple[str, int] | None:
+    stripped = line.strip()
+    if not stripped.startswith("["):
+        return None
+    end = stripped.find("]")
+    if end <= 1:
+        return None
+    key = stripped[1:end]
+    return _CHILD_STEP_PERCENTS.get(key)
 
 
 @dataclass(frozen=True)
@@ -198,9 +246,11 @@ def run_sudo_inspector(
     *,
     redactor: SecretRedactor | None = None,
     runner: disks.SubprocessRunner | None = None,
+    sudo_non_interactive: bool = False,
 ) -> DiskInspection:
     """Spawn the read-only root inspector via ``sudo writer_child.py --inspect`` (chief_2 #1)."""
-    cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), "--inspect", str(device_path)]
+    sudo_prefix = ["sudo", "-n"] if sudo_non_interactive else ["sudo"]
+    cmd = [*sudo_prefix, sys.executable, str(WRITER_CHILD_SCRIPT), "--inspect", str(device_path)]
     if runner is not None:
         proc = runner(cmd, redactor=redactor, timeout=None)
     else:
@@ -212,6 +262,8 @@ def run_sudo_inspector(
         stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
         if redactor is not None:
             stderr_text = redactor.redact(stderr_text)
+        if sudo_non_interactive and _is_sudo_password_required_stderr(stderr_text):
+            raise SudoAuthRequiredError(f"sudo re-authentication required: {stderr_text}")
         raise WriteError(
             f"privileged disk inspection failed: {stderr_text or f'exit status {proc.returncode}'}"
         )
@@ -232,9 +284,12 @@ def _run_sudo_child_json(
     redactor: SecretRedactor | None = None,
     progress_fn: ProgressFn | None = None,
     runner: disks.SubprocessRunner | None = None,
+    sudo_non_interactive: bool = False,
+    popen_register: PopenRegisterFn | None = None,
 ) -> dict[str, Any]:
     """Run ``sudo writer_child.py <flag> <plan_path>``, streaming stderr and returning JSON."""
-    cmd = ["sudo", sys.executable, str(WRITER_CHILD_SCRIPT), flag, str(plan_path)]
+    sudo_prefix = ["sudo", "-n"] if sudo_non_interactive else ["sudo"]
+    cmd = [*sudo_prefix, sys.executable, str(WRITER_CHILD_SCRIPT), flag, str(plan_path)]
     saw_write_started = False
     internal_markers = {CHILD_WRITE_STARTED_MARKER, CHILD_ENROL_FLEET_ENV_STARTED_MARKER}
     if runner is not None:
@@ -282,6 +337,8 @@ def _run_sudo_child_json(
         stderr_lines: list[str] = []
         with popen_cm as popen:
             assert popen.stdout is not None and popen.stderr is not None
+            if popen_register is not None:
+                popen_register(popen)
 
             def _drain_stdout() -> None:
                 assert popen.stdout is not None
@@ -360,11 +417,16 @@ def _run_sudo_child_json(
                         f"privileged {label} cancelled before modifying medium"
                     ) from exc
                 raise
+            finally:
+                if popen_register is not None:
+                    popen_register(None)
         stdout_bytes = b"".join(stdout_chunks)
         stderr_text = "\n".join(stderr_lines)
 
     if returncode != 0:
         if not saw_write_started:
+            if sudo_non_interactive and _is_sudo_password_required_stderr(stderr_text):
+                raise SudoAuthRequiredError(f"sudo re-authentication required: {stderr_text}")
             refusal = _parse_child_refusal_json(stdout_bytes, redactor=redactor)
             if refusal is not None:
                 raise refusal
@@ -390,6 +452,8 @@ def run_sudo_writer_child(
     redactor: SecretRedactor | None = None,
     progress_fn: ProgressFn | None = None,
     runner: disks.SubprocessRunner | None = None,
+    sudo_non_interactive: bool = False,
+    popen_register: PopenRegisterFn | None = None,
 ) -> WriteResult:
     """Spawn the single privileged child via ``sudo`` and stream stderr progress live (M3)."""
     doc = _run_sudo_child_json(
@@ -399,6 +463,8 @@ def run_sudo_writer_child(
         redactor=redactor,
         progress_fn=progress_fn,
         runner=runner,
+        sudo_non_interactive=sudo_non_interactive,
+        popen_register=popen_register,
     )
     try:
         raw_steps = doc.get("steps")
@@ -425,6 +491,38 @@ def run_sudo_writer_child(
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise WriteError(f"privileged writer child returned malformed result JSON: {exc}") from exc
+
+
+def run_sudo_bootloader_card_child(
+    plan_path: Path,
+    *,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    runner: disks.SubprocessRunner | None = None,
+) -> BootloaderCardResult:
+    """Spawn the single privileged child via ``sudo --bootloader-card-plan`` (mass1 R9)."""
+    doc = _run_sudo_child_json(
+        "--bootloader-card-plan",
+        plan_path,
+        label="bootloader-card",
+        redactor=redactor,
+        progress_fn=progress_fn,
+        runner=runner,
+    )
+    try:
+        raw_files = doc.get("files_written")
+        if not isinstance(raw_files, list) or not all(isinstance(x, str) for x in raw_files):
+            raise KeyError("files_written")
+        return BootloaderCardResult(
+            files_written=tuple(raw_files),
+            partition_offset_bytes=int(doc["partition_offset_bytes"]),
+            partition_size_bytes=int(doc["partition_size_bytes"]),
+            total_seconds=float(doc["total_seconds"]),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WriteError(
+            f"privileged bootloader-card child returned malformed result JSON: {exc}"
+        ) from exc
 
 
 def run_sudo_enrol_child(
@@ -1028,6 +1126,19 @@ def _provision_full_medium(
     bootloader_config_path: Path = bootloader.DEFAULT_BOOTLOADER_CONFIG_PATH,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    pre_validated_spec: batch.BatchSpec | None = None,
+    pre_prepared_bundle: bundle_cache.PreparedBundle | None = None,
+    pre_discovered: tuple[DiskInspection, _DiscoveryContext] | None = None,
+    pre_reserved_station: ledger.StationReservation | None = None,
+    pre_resolved_secrets: tuple[GatewayLoginSecret, WifiSecret | None] | None = None,
+    skip_confirmation: bool = False,
+    require_series_blank_eligibility: bool = False,
+    series_source: Literal["usb", "readers"] = "readers",
+    sudo_non_interactive: bool = False,
+    in_flight_names: Sequence[str] = (),
+    release_claim_on_midwrite_error: bool = False,
+    popen_register: PopenRegisterFn | None = None,
+    step_callback: StepCallback | None = None,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
@@ -1037,32 +1148,40 @@ def _provision_full_medium(
     ask = confirm_fn if confirm_fn is not None else input
     is_replace = mode == "replace"
 
+    def _step(name: str, pct: int) -> None:
+        if step_callback is not None:
+            step_callback(name, pct)
+
     # 1-3. Validate batch & bundle, discover/inspect disk, and reserve station.
     # L1 (R18): Ctrl-C anywhere before a disk is chosen or modified is a pre-write interrupt.
     discovery_ctx: _DiscoveryContext | None = None
     try:
-        spec0, issues0 = batch.parse_and_validate_batch(batch_path)
-        if spec0 is None or issues0:
-            formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues0)
-            raise WriteError(f"invalid batch file: {formatted}")
+        if pre_validated_spec is not None and pre_prepared_bundle is not None:
+            spec = pre_validated_spec
+            prepared = pre_prepared_bundle
+        else:
+            spec0, issues0 = batch.parse_and_validate_batch(batch_path)
+            if spec0 is None or issues0:
+                formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues0)
+                raise WriteError(f"invalid batch file: {formatted}")
 
-        prepared = bundle_cache.prepare_bundle_and_models(
-            spec0.bundle_path,
-            expected_sha256=spec0.bundle_sha256,
-            keyring_path=keyring_path,
-            cache_dir=cache_dir,
-            model_source_cache=model_cache,
-            redactor=redactor,
-            required_platform=required_platform,
-        )
-        spec, issues = batch.parse_and_validate_batch(
-            batch_path,
-            known_profiles=prepared.profile_slugs,
-            max_microphones=prepared.max_microphones,
-        )
-        if spec is None or issues:
-            formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues)
-            raise WriteError(f"batch failed release-aware validation: {formatted}")
+            prepared = bundle_cache.prepare_bundle_and_models(
+                spec0.bundle_path,
+                expected_sha256=spec0.bundle_sha256,
+                keyring_path=keyring_path,
+                cache_dir=cache_dir,
+                model_source_cache=model_cache,
+                redactor=redactor,
+                required_platform=required_platform,
+            )
+            spec, issues = batch.parse_and_validate_batch(
+                batch_path,
+                known_profiles=prepared.profile_slugs,
+                max_microphones=prepared.max_microphones,
+            )
+            if spec is None or issues:
+                formatted = "; ".join(redactor.redact(i.format_line(batch_path)) for i in issues)
+                raise WriteError(f"batch failed release-aware validation: {formatted}")
 
         # R5 (L5): resolve and validate the fleet administration URL before disk confirmation
         # and before any secret is requested.
@@ -1072,37 +1191,40 @@ def _provision_full_medium(
 
         # 2. Discover target disk (with board discovery & bootloader when --usb),
         #    then inspect it read-only via the root child (--inspect).
-        explicit_device = device is not None
-        inspection, discovery_ctx = _discover_and_inspect_target_disk(
-            device=device,
-            rpiboot=rpiboot,
-            gadget_dir=gadget_dir,
-            rpiboot_timeout_s=rpiboot_timeout_s,
-            facts_reader=facts_reader,
-            rpiboot_runner=rpiboot_runner,
-            inspector_runner=inspector_runner,
-            redactor=redactor,
-            progress_fn=emit,
-            settle_s=settle_s,
-            poll_interval_s=poll_interval_s,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            usb_port=usb_port,
-            board_suffix=board_suffix,
-            bootloader_mode=bootloader_mode,
-            run_bootloader=rpiboot,
-            root_img_path=prepared.root_img_path,
-            cache_dir=cache_dir,
-            bootloader_state_path=bootloader_state_path,
-            bootloader_config_path=bootloader_config_path,
-            sys_usb_root=sys_usb_root,
-            sys_block_root=sys_block_root,
-            board_timeout_s=board_timeout_s,
-            replug_prompt_after_s=replug_prompt_after_s,
-            replug_timeout_s=replug_timeout_s,
-            python_runner=python_runner,
-            monotonic=monotonic,
-            sleep_fn=sleep_fn,
-        )
+        explicit_device = device is not None and not require_series_blank_eligibility
+        if pre_discovered is not None:
+            inspection, discovery_ctx = pre_discovered
+        else:
+            inspection, discovery_ctx = _discover_and_inspect_target_disk(
+                device=device,
+                rpiboot=rpiboot,
+                gadget_dir=gadget_dir,
+                rpiboot_timeout_s=rpiboot_timeout_s,
+                facts_reader=facts_reader,
+                rpiboot_runner=rpiboot_runner,
+                inspector_runner=inspector_runner,
+                redactor=redactor,
+                progress_fn=emit,
+                settle_s=settle_s,
+                poll_interval_s=poll_interval_s,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+                usb_port=usb_port,
+                board_suffix=board_suffix,
+                bootloader_mode=bootloader_mode,
+                run_bootloader=rpiboot,
+                root_img_path=prepared.root_img_path,
+                cache_dir=cache_dir,
+                bootloader_state_path=bootloader_state_path,
+                bootloader_config_path=bootloader_config_path,
+                sys_usb_root=sys_usb_root,
+                sys_block_root=sys_block_root,
+                board_timeout_s=board_timeout_s,
+                replug_prompt_after_s=replug_prompt_after_s,
+                replug_timeout_s=replug_timeout_s,
+                python_runner=python_runner,
+                monotonic=monotonic,
+                sleep_fn=sleep_fn,
+            )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
         pre_probe = inspection.station_probe
@@ -1119,7 +1241,9 @@ def _provision_full_medium(
         # 3. Reserve station under the ledger lock (parallel writes/replaces never collide).
         ledger_path = ledger.ledger_path_for_batch(batch_path)
         candidates = [(st.name, st.host) for st in spec.stations]
-        if is_replace:
+        if pre_reserved_station is not None:
+            reservation: ledger.StationReservation | None = pre_reserved_station
+        elif is_replace:
             if station_name is None:
                 raise WriteError("--station <name> is required for replace")
             allow_reported_started = False
@@ -1151,7 +1275,7 @@ def _provision_full_medium(
                     )
                 ):
                     allow_reported_started = True
-            reservation: ledger.StationReservation | None = ledger.reserve_station_for_replace(
+            reservation = ledger.reserve_station_for_replace(
                 ledger_path,
                 batch_id=spec.batch_id,
                 candidates=candidates,
@@ -1164,6 +1288,7 @@ def _provision_full_medium(
                 batch_id=spec.batch_id,
                 candidates=candidates,
                 station_name=station_name,
+                in_flight_names=in_flight_names,
             )
         if reservation is None:
             raise WriteError(
@@ -1226,6 +1351,27 @@ def _provision_full_medium(
         def _pre_probe_fn(_p: Path) -> disks.ExistingStationProbe:
             return pre_probe
 
+        effective_skip_checks = set(_skip_checks_for_tests)
+        if require_series_blank_eligibility:
+            if wipe or explicit_device:
+                raise disks.DiskRefusalError(
+                    disks.RULE_SERIES_ELIGIBILITY,
+                    "--wipe and explicit_device are forbidden in series write mode",
+                )
+            blank_probe = (
+                inspection.blank_probe
+                if inspection.blank_probe is not None
+                else disks.probe_blank_or_factory_formatted(
+                    Path(disk.real_path), disk, pre_probe, redactor=redactor
+                )
+            )
+            series_reason = disks.check_series_medium_eligibility(
+                disk, blank_probe, source=series_source
+            )
+            if series_reason is not None:
+                raise disks.DiskRefusalError(disks.RULE_SERIES_ELIGIBILITY, series_reason)
+            effective_skip_checks.add(disks.RULE_SERIAL)
+
         disks.validate_target_disk(
             disk,
             all_disks,
@@ -1236,7 +1382,7 @@ def _provision_full_medium(
             probe_fn=_pre_probe_fn,
             redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=overrides.pre_skip,
+            _skip_checks_for_tests=overrides.pre_skip | frozenset(effective_skip_checks),
         )
 
         # Compute real storage figures (ADR-0057 §2.4) unless min_size is skipped for N5.
@@ -1278,35 +1424,42 @@ def _provision_full_medium(
             emit(prior_medium_warning)
 
         # 4. Print disk, contents, station, and §2.4 figures and ask ONCE (R8, chief_2 #1).
-        prompt = _build_confirmation_prompt(
-            disk,
-            station_spec,
-            station_id=reservation.station_id,
-            batch_spec=spec,
-            bundle_release=prepared.bundle_manifest.release,
-            figures=figures,
-            needs_serial_override=overrides.needs_fixed_serial,
-            needs_size_model_override=overrides.needs_size_model,
-            needs_wipe_serial=overrides.needs_wipe_serial,
-            needs_replace_own_serial=overrides.needs_replace_own_serial,
-            replace_own_notice=replace_own_notice,
-            contents_summary=inspection.contents_summary,
-            prior_medium_warning=prior_medium_warning,
-            board=discovery_ctx.board,
-            bootloader_outcome=bl_outcome,
-        )
-        try:
-            conf = _parse_confirmation_answer(ask(prompt), overrides, action_label=mode)
-        except WriteAbortedError as exc:
-            note = _bootloader_changed_note(discovery_ctx)
-            if note:
-                raise WriteAbortedError(f"{exc}{note}") from exc
-            raise
-        confirmed_serial = conf.confirmed_serial
-        confirmed_wipe_serial = conf.confirmed_wipe_serial
-        confirmed_replace_serial = conf.confirmed_replace_serial
-        confirmed_model = conf.confirmed_model
-        confirmed_size_gib = conf.confirmed_size_gib
+        if skip_confirmation:
+            confirmed_serial = None
+            confirmed_wipe_serial = None
+            confirmed_replace_serial = None
+            confirmed_model = None
+            confirmed_size_gib = None
+        else:
+            prompt = _build_confirmation_prompt(
+                disk,
+                station_spec,
+                station_id=reservation.station_id,
+                batch_spec=spec,
+                bundle_release=prepared.bundle_manifest.release,
+                figures=figures,
+                needs_serial_override=overrides.needs_fixed_serial,
+                needs_size_model_override=overrides.needs_size_model,
+                needs_wipe_serial=overrides.needs_wipe_serial,
+                needs_replace_own_serial=overrides.needs_replace_own_serial,
+                replace_own_notice=replace_own_notice,
+                contents_summary=inspection.contents_summary,
+                prior_medium_warning=prior_medium_warning,
+                board=discovery_ctx.board,
+                bootloader_outcome=bl_outcome,
+            )
+            try:
+                conf = _parse_confirmation_answer(ask(prompt), overrides, action_label=mode)
+            except WriteAbortedError as exc:
+                note = _bootloader_changed_note(discovery_ctx)
+                if note:
+                    raise WriteAbortedError(f"{exc}{note}") from exc
+                raise
+            confirmed_serial = conf.confirmed_serial
+            confirmed_wipe_serial = conf.confirmed_wipe_serial
+            confirmed_replace_serial = conf.confirmed_replace_serial
+            confirmed_model = conf.confirmed_model
+            confirmed_size_gib = conf.confirmed_size_gib
 
         # Validate the full disk rule set with the operator's typed confirmation.
         disks.validate_target_disk(
@@ -1325,22 +1478,33 @@ def _provision_full_medium(
             probe_fn=_pre_probe_fn,
             redactor=redactor,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            _skip_checks_for_tests=_skip_checks_for_tests,
+            _skip_checks_for_tests=frozenset(effective_skip_checks),
         )
 
         # 5. Resolve runtime secrets (never before disk validation & confirmation).
-        resolver = SecretResolver.from_environment(
-            cli_command=secret_command,
-            redactor=redactor,
-            prompt_text=prompt_text,
-            prompt_secret=prompt_secret,
-        )
-        gw_secret = resolver.resolve_gateway_login(station_spec.gateway_login)
-        wifi_secret = (
-            resolver.resolve_wifi(station_spec.wifi) if station_spec.wifi is not None else None
-        )
+        if pre_resolved_secrets is not None:
+            gw_secret, wifi_secret = pre_resolved_secrets
+            redactor.register_many(
+                [
+                    gw_secret.password_hash,
+                    gw_secret.password,
+                    wifi_secret.psk if wifi_secret is not None else None,
+                ]
+            )
+        else:
+            resolver = SecretResolver.from_environment(
+                cli_command=secret_command,
+                redactor=redactor,
+                prompt_text=prompt_text,
+                prompt_secret=prompt_secret,
+            )
+            gw_secret = resolver.resolve_gateway_login(station_spec.gateway_login)
+            wifi_secret = (
+                resolver.resolve_wifi(station_spec.wifi) if station_spec.wifi is not None else None
+            )
 
         # 6. Fleet server registration & bound token (R7, R13, R14).
+        _step("register", 15)
         token_secret: str | None = None
         token_id: str | None = None
         token_prefix: str | None = None
@@ -1573,10 +1737,15 @@ def _provision_full_medium(
             nonlocal saw_write_started
             if line == CHILD_WRITE_STARTED_MARKER:
                 saw_write_started = True
+                _step("writing", 19)
                 return
+            parsed_step = _parse_child_step_progress(line)
+            if parsed_step is not None:
+                _step(parsed_step[0], parsed_step[1])
             emit(line)
 
         try:
+            _step("stage", 18)
             with staging.stage_station(
                 spec,
                 station_spec,
@@ -1635,14 +1804,26 @@ def _provision_full_medium(
                     expected_has_six_labels=pre_probe.has_six_labels,
                     expected_station_id=pre_probe.station_id,
                     expected_has_recordings=pre_probe.has_recordings,
+                    require_series_blank_eligibility=require_series_blank_eligibility,
+                    series_source=series_source,
                 )
                 plan_path = staged.root_dir / "write-plan.json"
                 save_write_plan(plan, plan_path)
 
-                runner_fn = child_runner if child_runner is not None else run_sudo_writer_child
                 child_started = True
                 try:
-                    write_res = runner_fn(plan_path, redactor=redactor, progress_fn=_child_progress)
+                    if child_runner is not None:
+                        write_res = child_runner(
+                            plan_path, redactor=redactor, progress_fn=_child_progress
+                        )
+                    else:
+                        write_res = run_sudo_writer_child(
+                            plan_path,
+                            redactor=redactor,
+                            progress_fn=_child_progress,
+                            sudo_non_interactive=sudo_non_interactive,
+                            popen_register=popen_register,
+                        )
                 except (
                     FileNotFoundError,
                     PermissionError,
@@ -1976,13 +2157,24 @@ def _provision_full_medium(
             # interrupted write (never marked refused in .claims.json).
             if not saw_write_started:
                 _cleanup_pre_write_refusal()
+                if release_claim_on_midwrite_error:
+                    with contextlib.suppress(ledger.LedgerError):
+                        ledger.release_station_reservation(ledger_path, reservation.name)
                 raise
             if is_replace and not write_completed:
                 _revoke_new_token_best_effort()
+            if release_claim_on_midwrite_error:
+                with contextlib.suppress(ledger.LedgerError):
+                    ledger.release_station_reservation(ledger_path, reservation.name)
             raise WriteError(f"write interrupted after modifying medium: {exc}") from exc
         except BaseException as exc:
-            if not child_started or isinstance(exc, PreWriteInterruptError):
+            if not child_started or isinstance(
+                exc, (PreWriteInterruptError, SudoAuthRequiredError)
+            ):
                 _cleanup_pre_write_refusal()
+                if release_claim_on_midwrite_error:
+                    with contextlib.suppress(ledger.LedgerError):
+                        ledger.release_station_reservation(ledger_path, reservation.name)
                 if isinstance(exc, KeyboardInterrupt) and not isinstance(
                     exc, PreWriteInterruptError
                 ):
@@ -1990,13 +2182,17 @@ def _provision_full_medium(
                     raise PreWriteInterruptError(
                         f"cancelled before modifying medium (medium untouched){note}"
                     ) from exc
-            elif is_replace and not write_completed:
-                # R13 (L1): a replacement write that fails BEFORE the replacement medium is
-                # written and read back leaves the old medium's token valid and revokes the
-                # newly minted token. Once read-back has succeeded (`write_completed`), the
-                # finished replacement medium holds the new token, so it must NOT be revoked
-                # on a post-read-back ledger error or interrupt.
-                _revoke_new_token_best_effort()
+            else:
+                if is_replace and not write_completed:
+                    # R13 (L1): a replacement write that fails BEFORE the replacement medium is
+                    # written and read back leaves the old medium's token valid and revokes the
+                    # newly minted token. Once read-back has succeeded (`write_completed`), the
+                    # finished replacement medium holds the new token, so it must NOT be revoked
+                    # on a post-read-back ledger error or interrupt.
+                    _revoke_new_token_best_effort()
+                if release_claim_on_midwrite_error and not write_completed:
+                    with contextlib.suppress(ledger.LedgerError):
+                        ledger.release_station_reservation(ledger_path, reservation.name)
             raise
     except KeyboardInterrupt as exc:
         if not child_started and not isinstance(exc, PreWriteInterruptError):
@@ -2052,6 +2248,19 @@ def write_station(
     bootloader_config_path: Path = bootloader.DEFAULT_BOOTLOADER_CONFIG_PATH,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    pre_validated_spec: batch.BatchSpec | None = None,
+    pre_prepared_bundle: bundle_cache.PreparedBundle | None = None,
+    pre_discovered: tuple[DiskInspection, _DiscoveryContext] | None = None,
+    pre_reserved_station: ledger.StationReservation | None = None,
+    pre_resolved_secrets: tuple[GatewayLoginSecret, WifiSecret | None] | None = None,
+    skip_confirmation: bool = False,
+    require_series_blank_eligibility: bool = False,
+    series_source: Literal["usb", "readers"] = "readers",
+    sudo_non_interactive: bool = False,
+    in_flight_names: Sequence[str] = (),
+    release_claim_on_midwrite_error: bool = False,
+    popen_register: PopenRegisterFn | None = None,
+    step_callback: StepCallback | None = None,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
@@ -2097,8 +2306,252 @@ def write_station(
         bootloader_config_path=bootloader_config_path,
         monotonic=monotonic,
         sleep_fn=sleep_fn,
+        pre_validated_spec=pre_validated_spec,
+        pre_prepared_bundle=pre_prepared_bundle,
+        pre_discovered=pre_discovered,
+        pre_reserved_station=pre_reserved_station,
+        pre_resolved_secrets=pre_resolved_secrets,
+        skip_confirmation=skip_confirmation,
+        require_series_blank_eligibility=require_series_blank_eligibility,
+        series_source=series_source,
+        sudo_non_interactive=sudo_non_interactive,
+        in_flight_names=in_flight_names,
+        release_claim_on_midwrite_error=release_claim_on_midwrite_error,
+        popen_register=popen_register,
+        step_callback=step_callback,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         _skip_checks_for_tests=_skip_checks_for_tests,
+    )
+
+
+@dataclass(frozen=True)
+class BootloaderCardWriteResult:
+    """Summary returned after ``provision.py bootloader-card`` finishes (mass1 R9)."""
+
+    bundle_release: str
+    device_path: str
+    bootloader_date: str
+    bootloader_sha256: str
+    files_written: tuple[str, ...]
+    total_seconds: float
+    boards_record_updated: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict."""
+        return {
+            "bundle_release": self.bundle_release,
+            "device_path": self.device_path,
+            "bootloader_date": self.bootloader_date,
+            "bootloader_sha256": self.bootloader_sha256,
+            "files_written": list(self.files_written),
+            "total_seconds": round(self.total_seconds, 4),
+            "boards_record_updated": self.boards_record_updated,
+            "note": (
+                "Boards updated with a bootloader card do not enter the workstation "
+                "record of finished boards (bootloaders.json)."
+            ),
+        }
+
+
+def resolve_bundle_or_batch_target(target_path: Path) -> tuple[Path, str | None]:
+    """Accept either a ``.slot.tar`` bundle file or a ``.toml`` batch file (D3a, R9)."""
+    if target_path.suffix.lower() == ".toml":
+        bundle_path, bundle_sha = batch.extract_bundle_reference(target_path)
+        if bundle_path is None:
+            raise WriteError(f"cannot resolve [batch].bundle from batch file {target_path}")
+        return bundle_path, bundle_sha
+    return target_path, None
+
+
+def write_bootloader_card(
+    bundle_or_batch_path: Path,
+    *,
+    device: Path,
+    wipe: bool = False,
+    keyring_path: Path = DEFAULT_KEYRING_PATH,
+    cache_dir: Path | None = None,
+    bootloader_config_path: Path = bootloader.DEFAULT_BOOTLOADER_CONFIG_PATH,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    confirm_fn: ConfirmFn | None = None,
+    inspector_runner: InspectorRunner | None = None,
+    card_child_runner: BootloaderCardChildRunner | None = None,
+    python_runner: disks.SubprocessRunner = run_clean_subprocess,
+    progress_fn: ProgressFn | None = None,
+    required_platform: str = bundle_cache.REQUIRED_PLATFORM,
+    _allow_sparse_file_for_tests: bool = False,
+) -> BootloaderCardWriteResult:
+    """Write a reusable Pi 5 FAT32 bootloader recovery SD card (mass1 R9).
+
+    Protects the target with the same refusals as ``write`` (whole disk, system
+    disk, fixed disk, serial uniqueness, mounts, existing station data, ``--wipe``)
+    and uses the verified bundle's bootloader files and D2 config. Does NOT enter
+    any board into ``bootloaders.json``.
+    """
+    redactor = SecretRedactor()
+    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    ask = confirm_fn if confirm_fn is not None else input
+
+    bundle_path, expected_sha = resolve_bundle_or_batch_target(bundle_or_batch_path)
+    verified = bundle_cache.prepare_verified_bundle_images(
+        bundle_path,
+        expected_sha256=expected_sha,
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        redactor=redactor,
+        required_platform=required_platform,
+    )
+    payload = bootloader.extract_bootloader_from_root_img(verified.root_img_path, redactor=redactor)
+
+    inspection, _ctx = _discover_and_inspect_target_disk(
+        device=device,
+        rpiboot=False,
+        gadget_dir=None,
+        rpiboot_timeout_s=disks.RPIBOOT_TIMEOUT_S,
+        facts_reader=facts_reader,
+        rpiboot_runner=run_clean_subprocess,
+        inspector_runner=inspector_runner,
+        redactor=redactor,
+        progress_fn=emit,
+        settle_s=0.0,
+        poll_interval_s=0.1,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+    )
+    disk = inspection.disk
+    all_disks = list(inspection.all_disks)
+    pre_probe = inspection.station_probe
+
+    base_skip = frozenset({disks.RULE_MIN_SIZE})
+    overrides = _compute_disk_override_flags(
+        disk,
+        all_disks,
+        pre_probe,
+        explicit_device=True,
+        wipe=wipe,
+        base_skip=base_skip,
+    )
+
+    def _pre_probe_fn(_p: Path) -> disks.ExistingStationProbe:
+        return pre_probe
+
+    disks.validate_target_disk(
+        disk,
+        all_disks,
+        explicit_device=True,
+        allow_desktop_mounts_to_unmount=True,
+        probe_fn=_pre_probe_fn,
+        redactor=redactor,
+        _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        _skip_checks_for_tests=overrides.pre_skip,
+    )
+    if disk.size_bytes < BOOTLOADER_CARD_MIN_DISK_BYTES:
+        raise disks.DiskRefusalError(
+            disks.RULE_MIN_SIZE,
+            f"{disk.path} ({disk.size_bytes / (1024**2):.1f} MiB) is too small for a "
+            f"bootloader recovery card (minimum {BOOTLOADER_CARD_MIN_DISK_BYTES // (1024**2)} MiB)",
+        )
+
+    with staging.private_staging_dir(prefix="silvasonic-bootloader-") as priv_root:
+        card_dir = priv_root / "card"
+        card_dir.mkdir(mode=0o700)
+        built = bootloader.build_bootloader_card_staging_dir(
+            payload,
+            card_dir,
+            config_path=bootloader_config_path,
+            runner=python_runner,
+            redactor=redactor,
+        )
+        card_files: list[str] = ["recovery.bin"]
+        if built.has_recovery_dat:
+            card_files.append("recovery.dat")
+        card_files.extend(["pieeprom.bin", "pieeprom.sig", "config.txt"])
+
+        lines = [
+            f"Target disk: {disk.describe()}",
+            f"Bundle:      {verified.bundle_manifest.release}",
+            f"Bootloader:  {built.date} (sha256={built.sha256[:12]}...)",
+            f"Files:       {', '.join(card_files)} (FAT32; pieeprom.bin stays reusable)",
+            f"Contents:    {inspection.contents_summary}",
+            "Note:        Boards updated with a bootloader card do not enter the workstation "
+            "record of finished boards (bootloaders.json).",
+        ]
+        if overrides.needs_size_model:
+            expected_gib = f"{disk.size_bytes / (1024**3):.1f}"
+            lines.append(
+                f"Disk serial is empty or duplicated. Type '{expected_gib} {disk.model}' "
+                "to confirm overwriting this card: "
+            )
+        elif overrides.needs_fixed_serial or overrides.needs_wipe_serial:
+            lines.append(
+                f"All data on {disk.path} will be erased. Type serial '{disk.serial}' to confirm: "
+            )
+        else:
+            lines.append(
+                f"All data on {disk.path} will be erased. Write bootloader recovery card? [y/N]: "
+            )
+        conf = _parse_confirmation_answer(
+            ask("\n".join(lines)), overrides, action_label="bootloader-card"
+        )
+
+        disks.validate_target_disk(
+            disk,
+            all_disks,
+            explicit_device=True,
+            confirmed_serial=conf.confirmed_serial,
+            confirmed_model=conf.confirmed_model,
+            confirmed_size_gib=conf.confirmed_size_gib,
+            wipe=wipe,
+            confirmed_wipe_serial=conf.confirmed_wipe_serial,
+            allow_desktop_mounts_to_unmount=True,
+            probe_fn=_pre_probe_fn,
+            redactor=redactor,
+            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            _skip_checks_for_tests=base_skip,
+        )
+
+        plan = BootloaderCardPlan(
+            device_path=disk.path,
+            expected_real_path=disk.real_path,
+            expected_model=disk.model,
+            expected_serial=disk.serial,
+            expected_size_bytes=disk.size_bytes,
+            expected_st_rdev=disk.st_rdev,
+            expected_st_ino=disk.st_ino,
+            staging_dir=str(card_dir),
+            files=tuple(card_files),
+            explicit_device=True,
+            confirmed_serial=conf.confirmed_serial,
+            confirmed_model=conf.confirmed_model,
+            confirmed_size_gib=conf.confirmed_size_gib,
+            wipe=wipe,
+            confirmed_wipe_serial=conf.confirmed_wipe_serial,
+            unmount_desktop_mounts=bool(disk.desktop_mountpoints()),
+            expected_sector_size=disk.logical_sector_size,
+            check_inspected_contents=True,
+            expected_children=disk.children,
+            expected_mountpoints=disk.mountpoints,
+            expected_fstype=disk.fstype,
+            expected_contents_summary=inspection.contents_summary,
+            expected_diskseq=disk.diskseq,
+            expected_has_six_labels=pre_probe.has_six_labels,
+            expected_station_id=pre_probe.station_id,
+            expected_has_recordings=pre_probe.has_recordings,
+        )
+        plan_path = priv_root / "bootloader-card-plan.json"
+        save_bootloader_card_plan(plan, plan_path)
+
+        runner_fn = (
+            card_child_runner if card_child_runner is not None else run_sudo_bootloader_card_child
+        )
+        res = runner_fn(plan_path, redactor=redactor, progress_fn=emit)
+
+    return BootloaderCardWriteResult(
+        bundle_release=verified.bundle_manifest.release,
+        device_path=disk.path,
+        bootloader_date=built.date,
+        bootloader_sha256=built.sha256,
+        files_written=res.files_written,
+        total_seconds=res.total_seconds,
+        boards_record_updated=False,
     )
 
 

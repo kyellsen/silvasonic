@@ -2602,3 +2602,427 @@ def follow_batch_station(
         sleep_fn=sleep_fn,
         install_sigint_handler=install_sigint_handler,
     )
+
+
+@dataclass(frozen=True)
+class BatchFollowResult:
+    """Aggregate result of following first boots of a whole batch (mass1 R0)."""
+
+    batch_id: str
+    outcome: FollowOutcome
+    stations: tuple[FollowResult, ...]
+    elapsed_seconds: float
+    lines: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to stable JSON keys."""
+        return {
+            "batch_id": self.batch_id,
+            "outcome": self.outcome,
+            "stations": [s.to_dict() for s in self.stations],
+            "elapsed_seconds": round(self.elapsed_seconds, 4),
+            "lines": list(self.lines),
+        }
+
+
+def follow_batch_first_boots(
+    batch_path: Path,
+    *,
+    station_names: Sequence[str] | None = None,
+    fleet_admin_url: str | None = None,
+    fleet_transport: fleet_client.HttpTransport | None = None,
+    progress_fn: ProgressFn | None = None,
+    redactor: SecretRedactor | None = None,
+    timeout_s: float = FOLLOW_TIMEOUT_S,
+    poll_interval_s: float | None = None,
+    unseen_warn_s: float = FOLLOW_UNSEEN_WARN_S,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    install_sigint_handler: bool = True,
+    stop_check: Callable[[], bool] | None = None,
+) -> BatchFollowResult:
+    """Follow the first boots of all written stations in *batch_path* via ``status``'s client (R0).
+
+    Uses the exact same fleet client, recording/slot extraction, 10-minute
+    unseen bootloader diagnostic, 30-minute timeout, and flag-only SIGINT
+    handler as :func:`follow_station_first_boot`.
+    """
+    active_redactor = redactor if redactor is not None else SecretRedactor()
+    emitted: list[str] = []
+
+    def _emit(line: str) -> None:
+        safe = sanitize_terminal_text(active_redactor.redact(line))
+        emitted.append(safe)
+        if progress_fn is not None:
+            progress_fn(safe)
+
+    spec, issues = batch.parse_and_validate_batch(batch_path, require_external_files=False)
+    if spec is None or issues:
+        formatted = "; ".join(active_redactor.redact(i.format_line(batch_path)) for i in issues)
+        raise LifecycleError(f"invalid batch file: {formatted}")
+
+    lp = ledger.ledger_path_for_batch(batch_path)
+    claims = ledger.read_claims_readonly(lp)
+    events, _tail_warning = ledger.read_ledger_lenient_tail(lp)
+    for ev in events:
+        if ev.batch_id != spec.batch_id:
+            raise ledger.LedgerError(
+                f"ledger {lp.name} belongs to batch {ev.batch_id!r}, not {spec.batch_id!r}"
+            )
+    events_by_name: dict[str, list[ledger.LedgerEvent]] = {}
+    for ev in events:
+        events_by_name.setdefault(ev.name, []).append(ev)
+
+    filter_set = set(station_names) if station_names is not None else None
+    targets: list[tuple[batch.StationSpec, _LedgerStationSummary]] = []
+    for st in spec.stations:
+        if filter_set is not None and st.name not in filter_set:
+            continue
+        summary = _summarize_ledger_station(
+            st.name, st.host, events_by_name.get(st.name, []), claims.get(st.name, {})
+        )
+        if summary.written and not summary.is_retired and summary.station_id is not None:
+            targets.append((st, summary))
+
+    if not targets:
+        _emit(f"Batch {spec.batch_id}: no written stations to follow.")
+        return BatchFollowResult(
+            batch_id=spec.batch_id,
+            outcome="accepted",
+            stations=(),
+            elapsed_seconds=0.0,
+            lines=tuple(emitted),
+        )
+
+    def _no_fleet_all(reason: str) -> BatchFollowResult:
+        results: list[FollowResult] = []
+        for st, summary in targets:
+            assert summary.station_id is not None
+            msg = (
+                f"Cannot follow first boot for {sanitize_terminal_text(st.name)}: {reason}. "
+                f"Check the station's own page at {_station_own_page_hint(st.host)}."
+            )
+            _emit(msg)
+            results.append(
+                FollowResult(
+                    station_name=sanitize_terminal_text(st.name),
+                    station_id=summary.station_id,
+                    host=sanitize_terminal_text(st.host),
+                    outcome="no_fleet",
+                    last_state="no_fleet",
+                    version=None,
+                    slot=None,
+                    slot_accepted=None,
+                    recording=None,
+                    elapsed_seconds=0.0,
+                    lines=(msg,),
+                )
+            )
+        return BatchFollowResult(
+            batch_id=spec.batch_id,
+            outcome="no_fleet",
+            stations=tuple(results),
+            elapsed_seconds=0.0,
+            lines=tuple(emitted),
+        )
+
+    if spec.fleet_url is None:
+        return _no_fleet_all("batch does not configure fleet_url")
+    try:
+        resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+    except fleet_client.FleetError as exc:
+        return _no_fleet_all(str(exc))
+    if resolved_admin_url is None:
+        return _no_fleet_all(
+            "fleet administration URL is not configured "
+            "(set SILVASONIC_FLEET_ADMIN_URL or pass --fleet-admin-url)"
+        )
+
+    client = fleet_client.FleetAdminClient(
+        resolved_admin_url,
+        redactor=active_redactor,
+        transport=fleet_transport,
+    )
+
+    stop_flag = [False]
+
+    def _on_sigint(_signum: int, _frame: Any) -> None:
+        stop_flag[0] = True
+
+    def _should_stop() -> bool:
+        return stop_flag[0] or (stop_check is not None and stop_check())
+
+    prev_sigint: Any = None
+    installed_handler = False
+    if install_sigint_handler and threading.current_thread() is threading.main_thread():
+        with contextlib.suppress(OSError, ValueError):
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _on_sigint)
+            installed_handler = True
+
+    @dataclass
+    class _Track:
+        st: batch.StationSpec
+        summary: _LedgerStationSummary
+        clean_name: str
+        station_id: str
+        done: bool = False
+        outcome: FollowOutcome = "timeout"
+        last_state: str = "waiting"
+        emitted_registered: bool = False
+        emitted_seen: bool = False
+        emitted_unseen_10m: bool = False
+        last_recording_key: tuple[bool | None, int | None, int | None] | None = None
+        last_slot_key: tuple[str | None, str | None, bool | None] | None = None
+        version: str | None = None
+        slot: str | None = None
+        slot_accepted: bool | None = None
+        recording: bool | None = None
+        lines: list[str] | None = None
+
+    tracks: list[_Track] = []
+    for st, summary in targets:
+        assert summary.station_id is not None
+        tr = _Track(
+            st=st,
+            summary=summary,
+            clean_name=sanitize_terminal_text(st.name),
+            station_id=summary.station_id,
+            lines=[],
+        )
+        if summary.token_status == "pending":
+            msg = (
+                f"Cannot follow first boot for {tr.clean_name}: medium was written without a "
+                f"fleet token (token: pending). Check {_station_own_page_hint(st.host)}."
+            )
+            _emit(msg)
+            assert tr.lines is not None
+            tr.lines.append(msg)
+            tr.done = True
+            tr.outcome = "no_fleet"
+            tr.last_state = "no_fleet"
+        tracks.append(tr)
+
+    if all(tr.done for tr in tracks):
+        return BatchFollowResult(
+            batch_id=spec.batch_id,
+            outcome="no_fleet",
+            stations=tuple(
+                FollowResult(
+                    station_name=tr.clean_name,
+                    station_id=tr.station_id,
+                    host=sanitize_terminal_text(tr.st.host),
+                    outcome=tr.outcome,
+                    last_state=tr.last_state,
+                    version=None,
+                    slot=None,
+                    slot_accepted=None,
+                    recording=None,
+                    elapsed_seconds=0.0,
+                    lines=tuple(tr.lines or ()),
+                )
+                for tr in tracks
+            ),
+            elapsed_seconds=0.0,
+            lines=tuple(emitted),
+        )
+
+    effective_poll_s = FOLLOW_POLL_INTERVAL_S if poll_interval_s is None else poll_interval_s
+    start = monotonic()
+    deadline = start + max(0.0, timeout_s)
+    ever_queried_server = False
+    last_conn_issue: str | None = None
+    pickup_hint = f"provision.py status {shlex.quote(str(batch_path))} --follow"
+
+    def _track_emit(tr: _Track, line: str) -> None:
+        safe = sanitize_terminal_text(active_redactor.redact(line))
+        assert tr.lines is not None
+        tr.lines.append(safe)
+        _emit(safe)
+
+    def _finish(overall: FollowOutcome) -> BatchFollowResult:
+        elapsed = max(0.0, monotonic() - start)
+        st_results: list[FollowResult] = []
+        for tr in tracks:
+            st_outcome = tr.outcome if tr.done else overall
+            st_results.append(
+                FollowResult(
+                    station_name=tr.clean_name,
+                    station_id=tr.station_id,
+                    host=sanitize_terminal_text(tr.st.host),
+                    outcome=st_outcome,
+                    last_state=tr.last_state,
+                    version=tr.version,
+                    slot=tr.slot,
+                    slot_accepted=tr.slot_accepted,
+                    recording=tr.recording,
+                    elapsed_seconds=elapsed,
+                    lines=tuple(tr.lines or ()),
+                )
+            )
+        return BatchFollowResult(
+            batch_id=spec.batch_id,
+            outcome=overall,
+            stations=tuple(st_results),
+            elapsed_seconds=elapsed,
+            lines=tuple(emitted),
+        )
+
+    try:
+        while True:
+            if _should_stop():
+                _emit(f"Batch {spec.batch_id}: stopped following. Pick up with '{pickup_hint}'.")
+                return _finish("interrupted")
+
+            server_by_id: dict[str, dict[str, Any]] | None = None
+            try:
+                station_docs = client.list_stations(lifecycles=ALL_LIFECYCLES)
+                ever_queried_server = True
+                last_conn_issue = None
+                server_by_id = {
+                    str(sdoc["id"]): sdoc
+                    for sdoc in station_docs
+                    if isinstance(sdoc.get("id"), str)
+                }
+            except fleet_client.FleetAuthError as exc:
+                issue = f"fleet server refused login ({exc})"
+                if last_conn_issue != issue:
+                    _emit(f"Batch {spec.batch_id}: {issue}")
+                    last_conn_issue = issue
+                for tr in tracks:
+                    if not tr.done:
+                        tr.last_state = "auth_refused"
+                return _finish("auth_refused")
+            except (fleet_client.FleetUnavailableError, fleet_client.FleetError) as exc:
+                issue = f"fleet server unavailable ({exc})"
+                if not ever_queried_server:
+                    for tr in tracks:
+                        if not tr.done:
+                            tr.last_state = "server_unavailable"
+                if last_conn_issue != issue:
+                    _emit(f"Batch {spec.batch_id}: {issue}; retrying...")
+                    last_conn_issue = issue
+
+            if server_by_id is not None:
+                for tr in tracks:
+                    if tr.done:
+                        continue
+                    sdoc = server_by_id.get(tr.station_id)
+                    if sdoc is None:
+                        continue
+                    lc = _clean_server_str(sdoc.get("lifecycle"), redactor=active_redactor)
+                    last_seen_at = format_utc_rfc3339(
+                        sdoc.get("last_report_at")
+                        if isinstance(sdoc.get("last_report_at"), str)
+                        else None
+                    )
+                    seen = _is_seen_since_written(
+                        written_at=tr.summary.written_at, last_seen_at=last_seen_at
+                    )
+                    if not seen:
+                        if not tr.emitted_registered:
+                            tr.last_state = f"registered ({lc or 'prepared'})"
+                            _track_emit(
+                                tr,
+                                f"{tr.clean_name}: registered (lifecycle={lc or 'prepared'}, "
+                                "waiting for first report)",
+                            )
+                            tr.emitted_registered = True
+                    else:
+                        if not tr.emitted_seen:
+                            tr.last_state = f"seen ({last_seen_at})"
+                            _track_emit(
+                                tr,
+                                f"{tr.clean_name}: first seen ({last_seen_at}, "
+                                f"lifecycle={lc or 'unknown'})",
+                            )
+                            tr.emitted_seen = True
+                        rec, rec_count, exp_count = _extract_recording_info(
+                            sdoc, min_expected=tr.st.microphones_expected
+                        )
+                        tr.recording = rec
+                        rec_key = (rec, rec_count, exp_count)
+                        if rec is not None and rec_key != tr.last_recording_key:
+                            counts = (
+                                f" ({rec_count}/{exp_count})"
+                                if rec_count is not None and exp_count is not None
+                                else ""
+                            )
+                            if rec:
+                                tr.last_state = f"recording{counts}"
+                                _track_emit(tr, f"{tr.clean_name}: recording{counts}")
+                            else:
+                                tr.last_state = f"not recording{counts}"
+                                _track_emit(tr, f"{tr.clean_name}: not recording{counts}")
+                            tr.last_recording_key = rec_key
+
+                        ver, sl, sl_acc = _extract_version_and_slot(sdoc, redactor=active_redactor)
+                        tr.version, tr.slot, tr.slot_accepted = ver, sl, sl_acc
+                        slot_key = (ver, sl, sl_acc)
+                        if (ver is not None or sl is not None) and slot_key != tr.last_slot_key:
+                            tr.last_slot_key = slot_key
+                            if sl is not None and sl_acc is True:
+                                tr.last_state = f"accepted (version {ver or 'unknown'}, slot {sl})"
+                                _track_emit(
+                                    tr,
+                                    f"{tr.clean_name}: accepted "
+                                    f"(version {ver or 'unknown'}, slot {sl})",
+                                )
+                                tr.done = True
+                                tr.outcome = "accepted"
+                            elif sl is not None and sl_acc is False:
+                                tr.last_state = (
+                                    f"version {ver or 'unknown'}, slot {sl} (not yet accepted)"
+                                )
+                                _track_emit(
+                                    tr,
+                                    f"{tr.clean_name}: version {ver or 'unknown'}, "
+                                    f"slot {sl} (not yet accepted)",
+                                )
+                            elif ver is not None:
+                                tr.last_state = (
+                                    f"version {ver} (slot acceptance not reported by server)"
+                                )
+                                _track_emit(
+                                    tr,
+                                    f"{tr.clean_name}: version {ver} "
+                                    "(slot acceptance not reported by server)",
+                                )
+
+            if all(tr.done for tr in tracks):
+                return _finish("accepted")
+
+            if ever_queried_server and (monotonic() - start) >= unseen_warn_s:
+                for tr in tracks:
+                    if not tr.done and not tr.emitted_seen and not tr.emitted_unseen_10m:
+                        _track_emit(
+                            tr,
+                            f"{tr.clean_name}: not seen after 10 minutes — check Raspberry Pi 5 "
+                            "bootloader date (>= 2025-03-10), power, network, and microphone",
+                        )
+                        tr.emitted_unseen_10m = True
+
+            if _should_stop():
+                _emit(f"Batch {spec.batch_id}: stopped following. Pick up with '{pickup_hint}'.")
+                return _finish("interrupted")
+
+            now_t = monotonic()
+            if now_t >= deadline:
+                pending_names = [tr.clean_name for tr in tracks if not tr.done]
+                _emit(
+                    f"Batch {spec.batch_id}: follow timed out after {round(timeout_s / 60)} "
+                    f"minutes (pending: {', '.join(pending_names)}). Pick up with '{pickup_hint}'."
+                )
+                return _finish("timeout")
+
+            step_s = min(effective_poll_s, max(0.0, deadline - now_t))
+            if sleep_fn is time.sleep:
+                wake_at = monotonic() + step_s
+                while not _should_stop() and monotonic() < wake_at:
+                    sleep_fn(min(0.25, max(0.0, wake_at - monotonic())))
+            else:
+                sleep_fn(step_s)
+    finally:
+        if installed_handler and prev_sigint is not None:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signal.SIGINT, prev_sigint)

@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -69,8 +70,15 @@ CHILD_ENROL_FLEET_ENV_STARTED_MARKER: str = "  [enrol-fleet-env] writing fleet.e
 #: Sentinel file name inside the ``0700`` staging root marking that ``fleet.env`` write began.
 ENROL_FLEET_ENV_SENTINEL_NAME: str = ".enrol-fleet-env-started"
 
-#: Streaming I/O chunk size (4 MiB).
+#: Streaming I/O chunk size (4 MiB; bounded per-medium buffer, mass1 R8).
 _CHUNK_BYTES: int = 4 * 1024 * 1024
+
+#: Bootloader recovery SD card geometry (mass1 R9): single 64 MiB FAT32 partition at 1 MiB.
+BOOTLOADER_CARD_PART_OFFSET_BYTES: int = 1 * table.MIB
+BOOTLOADER_CARD_PART_SIZE_BYTES: int = 64 * table.MIB
+BOOTLOADER_CARD_MIN_DISK_BYTES: int = 66 * table.MIB
+BOOTLOADER_CARD_VOLUME_LABEL: str = "PI5BOOT"
+_MBR_FAT32_LBA_TYPE: int = 0x0C
 
 #: Minimum ``data`` size used ONLY when N5 tests explicitly skip ``RULE_MIN_SIZE``.
 _N5_SKIP_MIN_DATA_BYTES: int = 1 * table.GIB
@@ -191,11 +199,13 @@ class WritePlan:
     expected_has_six_labels: bool = False
     expected_station_id: str | None = None
     expected_has_recordings: bool = False
+    require_series_blank_eligibility: bool = False
+    series_source: Literal["usb", "readers"] = "readers"
     schema_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the non-secret plan to JSON-compatible dict."""
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "device_path": self.device_path,
             "expected_real_path": self.expected_real_path,
@@ -235,6 +245,10 @@ class WritePlan:
             "expected_station_id": self.expected_station_id,
             "expected_has_recordings": self.expected_has_recordings,
         }
+        if self.require_series_blank_eligibility:
+            out["require_series_blank_eligibility"] = True
+            out["series_source"] = self.series_source
+        return out
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> WritePlan:
@@ -335,6 +349,10 @@ class WritePlan:
             expected_has_six_labels=bool(doc.get("expected_has_six_labels", False)),
             expected_station_id=_opt_str("expected_station_id"),
             expected_has_recordings=bool(doc.get("expected_has_recordings", False)),
+            require_series_blank_eligibility=bool(
+                doc.get("require_series_blank_eligibility", False)
+            ),
+            series_source="usb" if doc.get("series_source") == "usb" else "readers",
         )
 
 
@@ -346,17 +364,21 @@ class DiskInspection:
     all_disks: tuple[disks.DiskInfo, ...]
     station_probe: disks.ExistingStationProbe
     contents_summary: str
+    blank_probe: disks.BlankMediumProbe | None = None
     schema_version: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to one JSON-compatible document (zero secret material)."""
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "disk": self.disk.to_dict(),
             "all_disks": [d.to_dict() for d in self.all_disks],
             "station_probe": self.station_probe.to_dict(),
             "contents_summary": self.contents_summary,
         }
+        if self.blank_probe is not None:
+            out["blank_probe"] = self.blank_probe.to_dict()
+        return out
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> DiskInspection:
@@ -376,12 +398,17 @@ class DiskInspection:
             or not isinstance(contents, str)
         ):
             raise WriterChildError("malformed disk inspection JSON document")
+        raw_blank = doc.get("blank_probe")
+        blank_probe = (
+            disks.BlankMediumProbe.from_dict(raw_blank) if isinstance(raw_blank, Mapping) else None
+        )
         return cls(
             schema_version=1,
             disk=disks.DiskInfo.from_dict(raw_disk),
             all_disks=tuple(disks.DiskInfo.from_dict(item) for item in raw_all),
             station_probe=disks.ExistingStationProbe.from_dict(raw_probe),
             contents_summary=contents,
+            blank_probe=blank_probe,
         )
 
 
@@ -407,14 +434,19 @@ def inspect_target_disk(
     if disk.disk_type == "disk":
         station_probe = disks.probe_existing_station_data(Path(disk.real_path), redactor=redactor)
         contents_summary = disks.summarize_disk_contents(disk, station_probe)
+        blank_probe: disks.BlankMediumProbe | None = disks.probe_blank_or_factory_formatted(
+            Path(disk.real_path), disk, station_probe, redactor=redactor
+        )
     else:
         station_probe = disks.ExistingStationProbe(has_six_labels=False)
         contents_summary = f"non-disk node ({disk.disk_type})"
+        blank_probe = None
     return DiskInspection(
         disk=disk,
         all_disks=tuple(all_disks),
         station_probe=station_probe,
         contents_summary=contents_summary,
+        blank_probe=blank_probe,
     )
 
 
@@ -739,7 +771,7 @@ def write_image_to_fd(
     :func:`is_sparse_target_zero` proves the target range reads as zeros.
     """
     target_zero = allow_sparse_skip and is_sparse_target_zero(dst_fd, dst_offset, expected_size)
-    zero_buf = b"\x00" * _CHUNK_BYTES
+    zero_buf = (b"\x00" * _CHUNK_BYTES) if target_zero else b""
     copied = 0
     with src_path.open("rb") as src_fh:
         while copied < expected_size:
@@ -1181,7 +1213,7 @@ def _child_identity_key(child: disks.DiskChild, *, include_mounts: bool = True) 
 
 
 def _verify_inspected_medium_unchanged(
-    plan: WritePlan | EnrolPlan,
+    plan: WritePlan | EnrolPlan | BootloaderCardPlan,
     disk: disks.DiskInfo,
     *,
     redactor: SecretRedactor | None,
@@ -1238,7 +1270,9 @@ def _verify_inspected_medium_unchanged(
     return fresh_probe
 
 
-def _verify_disk_identity_fields(plan: WritePlan | EnrolPlan, disk: disks.DiskInfo) -> None:
+def _verify_disk_identity_fields(
+    plan: WritePlan | EnrolPlan | BootloaderCardPlan, disk: disks.DiskInfo
+) -> None:
     if disk.real_path != plan.expected_real_path:
         raise disks.DiskRefusalError(
             disks.RULE_NODE_TYPE,
@@ -1280,7 +1314,7 @@ def _verify_disk_identity_fields(plan: WritePlan | EnrolPlan, disk: disks.DiskIn
 
 
 def _child_reverify_medium(
-    plan: WritePlan | EnrolPlan,
+    plan: WritePlan | EnrolPlan | BootloaderCardPlan,
     *,
     handle: Any,
     facts_reader: disks.DiskFactsReader,
@@ -1415,6 +1449,30 @@ def _child_reverify_plan(
     _skip_checks_for_tests: frozenset[str],
 ) -> tuple[disks.DiskInfo, table.DiskLayout]:
     """Re-verify disk identity, inspected contents, and refusal rules for ``write``/``replace``."""
+    effective_skip = set(_skip_checks_for_tests)
+    extra_check: Callable[[disks.DiskInfo, disks.ExistingStationProbe], None] | None = None
+    if plan.require_series_blank_eligibility:
+        if plan.wipe or plan.explicit_device:
+            raise disks.DiskRefusalError(
+                disks.RULE_SERIES_ELIGIBILITY,
+                "series write plan must never enable --wipe or explicit_device overrides",
+            )
+
+        def _series_d3_check(disk_obj: disks.DiskInfo, probe: disks.ExistingStationProbe) -> None:
+            blank_probe = disks.probe_blank_or_factory_formatted(
+                Path(disk_obj.real_path), disk_obj, probe, redactor=redactor
+            )
+            reason = disks.check_series_medium_eligibility(
+                disk_obj, blank_probe, source=plan.series_source
+            )
+            if reason is not None:
+                raise disks.DiskRefusalError(disks.RULE_SERIES_ELIGIBILITY, reason)
+
+        extra_check = _series_d3_check
+        # Multi-slot USB card readers share one USB serial across logical units (mass1 R1);
+        # series mode enforces strictly stronger D3 blank + 64 GB..2 TB + removable checks.
+        effective_skip.add(disks.RULE_SERIAL)
+
     disk, layout, _probe = _child_reverify_medium(
         plan,
         handle=handle,
@@ -1422,10 +1480,11 @@ def _child_reverify_plan(
         unmount_runner=unmount_runner,
         redactor=redactor,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-        _skip_checks_for_tests=_skip_checks_for_tests,
+        _skip_checks_for_tests=frozenset(effective_skip),
         allow_resume_station_id=plan.allow_resume_station_id,
         allow_replace_station_id=plan.allow_replace_station_id,
         confirmed_replace_serial=plan.confirmed_replace_serial,
+        extra_probe_check=extra_check,
     )
     if layout is None:
         layout = table.compute_layout(
@@ -2179,6 +2238,394 @@ def execute_enrol_plan(
     )
 
 
+@dataclass(frozen=True)
+class BootloaderCardPlan:
+    """Non-secret execution plan for ``provision.py bootloader-card`` (mass1 R9)."""
+
+    device_path: str
+    expected_real_path: str
+    expected_model: str
+    expected_serial: str
+    expected_size_bytes: int
+    expected_st_rdev: int
+    expected_st_ino: int
+    staging_dir: str
+    files: tuple[str, ...]
+    explicit_device: bool = True
+    confirmed_serial: str | None = None
+    confirmed_model: str | None = None
+    confirmed_size_gib: str | None = None
+    wipe: bool = False
+    confirmed_wipe_serial: str | None = None
+    unmount_desktop_mounts: bool = False
+    expected_sector_size: int = table.SECTOR_SIZE
+    check_inspected_contents: bool = True
+    expected_children: tuple[disks.DiskChild, ...] = ()
+    expected_mountpoints: tuple[str, ...] = ()
+    expected_fstype: str = ""
+    expected_contents_summary: str | None = None
+    expected_diskseq: int | None = None
+    expected_has_six_labels: bool = False
+    expected_station_id: str | None = None
+    expected_has_recordings: bool = False
+    schema_version: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict (zero secret material)."""
+        return {
+            "schema_version": self.schema_version,
+            "device_path": self.device_path,
+            "expected_real_path": self.expected_real_path,
+            "expected_model": self.expected_model,
+            "expected_serial": self.expected_serial,
+            "expected_size_bytes": self.expected_size_bytes,
+            "expected_st_rdev": self.expected_st_rdev,
+            "expected_st_ino": self.expected_st_ino,
+            "staging_dir": self.staging_dir,
+            "files": list(self.files),
+            "explicit_device": self.explicit_device,
+            "confirmed_serial": self.confirmed_serial,
+            "confirmed_model": self.confirmed_model,
+            "confirmed_size_gib": self.confirmed_size_gib,
+            "wipe": self.wipe,
+            "confirmed_wipe_serial": self.confirmed_wipe_serial,
+            "unmount_desktop_mounts": self.unmount_desktop_mounts,
+            "expected_sector_size": self.expected_sector_size,
+            "check_inspected_contents": self.check_inspected_contents,
+            "expected_children": [c.to_dict() for c in self.expected_children],
+            "expected_mountpoints": list(self.expected_mountpoints),
+            "expected_fstype": self.expected_fstype,
+            "expected_contents_summary": self.expected_contents_summary,
+            "expected_diskseq": self.expected_diskseq,
+            "expected_has_six_labels": self.expected_has_six_labels,
+            "expected_station_id": self.expected_station_id,
+            "expected_has_recordings": self.expected_has_recordings,
+        }
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> BootloaderCardPlan:
+        """Validate and parse a :class:`BootloaderCardPlan` from JSON."""
+        if doc.get("schema_version") != 1:
+            raise WriterChildError(
+                f"unsupported bootloader-card plan schema_version: {doc.get('schema_version')!r}"
+            )
+        raw_files = doc.get("files")
+        if not isinstance(raw_files, list) or not all(
+            isinstance(x, str) and bool(x) for x in raw_files
+        ):
+            raise WriterChildError("bootloader-card plan missing 'files' string list")
+
+        def _req_str(key: str) -> str:
+            val = doc.get(key)
+            if not isinstance(val, str):
+                raise WriterChildError(f"bootloader-card plan field {key!r} must be a string")
+            return val
+
+        def _req_int(key: str) -> int:
+            val = doc.get(key)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise WriterChildError(
+                    f"bootloader-card plan field {key!r} must be a non-negative integer"
+                )
+            return val
+
+        def _opt_str(key: str) -> str | None:
+            val = doc.get(key)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise WriterChildError(
+                    f"bootloader-card plan field {key!r} must be a string or null"
+                )
+            return val
+
+        def _opt_int(key: str) -> int | None:
+            val = doc.get(key)
+            if val is None:
+                return None
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise WriterChildError(
+                    f"bootloader-card plan field {key!r} must be a non-negative integer or null"
+                )
+            return val
+
+        raw_children = doc.get("expected_children", ())
+        if not isinstance(raw_children, (list, tuple)):
+            raise WriterChildError("bootloader-card plan 'expected_children' must be a list")
+        raw_mounts = doc.get("expected_mountpoints", ())
+        if not isinstance(raw_mounts, (list, tuple)) or not all(
+            isinstance(x, str) for x in raw_mounts
+        ):
+            raise WriterChildError(
+                "bootloader-card plan 'expected_mountpoints' must be a string list"
+            )
+        raw_fstype = doc.get("expected_fstype", "")
+        if not isinstance(raw_fstype, str):
+            raise WriterChildError("bootloader-card plan 'expected_fstype' must be a string")
+
+        return cls(
+            schema_version=1,
+            device_path=_req_str("device_path"),
+            expected_real_path=_req_str("expected_real_path"),
+            expected_model=_req_str("expected_model"),
+            expected_serial=_req_str("expected_serial"),
+            expected_size_bytes=_req_int("expected_size_bytes"),
+            expected_st_rdev=_req_int("expected_st_rdev"),
+            expected_st_ino=_req_int("expected_st_ino"),
+            staging_dir=_req_str("staging_dir"),
+            files=tuple(raw_files),
+            explicit_device=bool(doc.get("explicit_device", True)),
+            confirmed_serial=_opt_str("confirmed_serial"),
+            confirmed_model=_opt_str("confirmed_model"),
+            confirmed_size_gib=_opt_str("confirmed_size_gib"),
+            wipe=bool(doc.get("wipe", False)),
+            confirmed_wipe_serial=_opt_str("confirmed_wipe_serial"),
+            unmount_desktop_mounts=bool(doc.get("unmount_desktop_mounts", False)),
+            expected_sector_size=(
+                _req_int("expected_sector_size")
+                if "expected_sector_size" in doc
+                else table.SECTOR_SIZE
+            ),
+            check_inspected_contents=bool(doc.get("check_inspected_contents", True)),
+            expected_children=tuple(disks.DiskChild.from_dict(c) for c in raw_children),
+            expected_mountpoints=tuple(raw_mounts),
+            expected_fstype=raw_fstype,
+            expected_contents_summary=_opt_str("expected_contents_summary"),
+            expected_diskseq=_opt_int("expected_diskseq"),
+            expected_has_six_labels=bool(doc.get("expected_has_six_labels", False)),
+            expected_station_id=_opt_str("expected_station_id"),
+            expected_has_recordings=bool(doc.get("expected_has_recordings", False)),
+        )
+
+
+@dataclass(frozen=True)
+class BootloaderCardResult:
+    """Non-secret result emitted by the privileged child after writing a bootloader card (R9)."""
+
+    files_written: tuple[str, ...]
+    partition_offset_bytes: int
+    partition_size_bytes: int
+    total_seconds: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict."""
+        return {
+            "files_written": list(self.files_written),
+            "partition_offset_bytes": self.partition_offset_bytes,
+            "partition_size_bytes": self.partition_size_bytes,
+            "total_seconds": round(self.total_seconds, 4),
+        }
+
+
+def save_bootloader_card_plan(plan: BootloaderCardPlan, path: Path) -> None:
+    """Write a non-secret :class:`BootloaderCardPlan` with mode ``0600`` and ``O_NOFOLLOW``."""
+    _save_json_plan_file(plan.to_dict(), path)
+
+
+def load_bootloader_card_plan(path: Path) -> BootloaderCardPlan:
+    """Load and validate a :class:`BootloaderCardPlan` from *path*, refusing symlinks."""
+    return BootloaderCardPlan.from_dict(_load_json_plan_file(path, label="bootloader-card plan"))
+
+
+def _encode_single_fat32_mbr(start_lba: int, size_sectors: int) -> bytes:
+    """Build a 512-byte MBR with one FAT32 LBA (``0x0C``) primary partition entry."""
+    mbr = bytearray(table.SECTOR_SIZE)
+    # Partition 1 entry at byte offset 446: status, CHS start, type 0x0C, CHS end, LBA, sectors.
+    struct.pack_into(
+        "<BBBBBBBBII",
+        mbr,
+        446,
+        0x00,
+        0xFE,
+        0xFF,
+        0xFF,
+        _MBR_FAT32_LBA_TYPE,
+        0xFE,
+        0xFF,
+        0xFF,
+        start_lba,
+        size_sectors,
+    )
+    mbr[510:512] = table.MBR_SIGNATURE
+    return bytes(mbr)
+
+
+def _clear_small_disk_tables(fd: int, disk_bytes: int, sector_size: int) -> None:
+    """Zero sector 0 and primary/backup GPT header regions on *fd*."""
+    ent_sectors = table.entry_array_sectors(sector_size)
+    total_sectors = disk_bytes // sector_size
+    zero_sector = b"\x00" * sector_size
+    zero_entries = b"\x00" * (ent_sectors * sector_size)
+    steps: list[tuple[int, bytes]] = [
+        (0, zero_sector),
+        (1 * sector_size, zero_sector),
+        (2 * sector_size, zero_entries),
+    ]
+    if total_sectors > ent_sectors + 3:
+        backup_hdr_lba = total_sectors - 1
+        backup_ent_lba = backup_hdr_lba - ent_sectors
+        steps.append((backup_ent_lba * sector_size, zero_entries))
+        steps.append((backup_hdr_lba * sector_size, zero_sector))
+    for off, payload in steps:
+        _pwrite_all(fd, payload, off)
+        os.fsync(fd)
+
+
+def execute_bootloader_card_plan(
+    plan: BootloaderCardPlan,
+    *,
+    facts_reader: disks.DiskFactsReader = disks.read_disk_facts,
+    unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    _allow_sparse_file_for_tests: bool = False,
+    _blkrrpart_fn: BlkrrpartFn | None = None,
+) -> BootloaderCardResult:
+    """Write a reusable Pi 5 FAT32 bootloader recovery card protected by ``write`` refusals (R9)."""
+
+    def _report(line: str) -> None:
+        if progress_fn is not None:
+            progress_fn(line)
+
+    total_start = time.monotonic()
+    with _pre_write_refusal_guard(plan.device_path):
+        disks.verify_symlink_unchanged(
+            Path(plan.device_path),
+            expected_real_path=plan.expected_real_path,
+            expected_st_rdev=plan.expected_st_rdev,
+            expected_st_ino=plan.expected_st_ino,
+        )
+    real_path = Path(plan.expected_real_path)
+    staging_dir = Path(plan.staging_dir)
+
+    handle_cm = _exclusive_device_handle(
+        real_path,
+        expected_st_rdev=plan.expected_st_rdev,
+        expected_st_ino=plan.expected_st_ino,
+        allow_regular_file=_allow_sparse_file_for_tests,
+        defer_oexcl_on_ebusy=plan.unmount_desktop_mounts,
+    )
+    with _pre_write_refusal_guard(plan.device_path):
+        handle = handle_cm.__enter__()
+    write_started = False
+    try:
+        with _pre_write_refusal_guard(plan.device_path):
+            # Re-verify every write safety refusal (skip only station 64 GB RULE_MIN_SIZE,
+            # replaced below by the 66 MiB small bootloader card floor).
+            disk, _layout, _probe = _child_reverify_medium(
+                plan,
+                handle=handle,
+                facts_reader=facts_reader,
+                unmount_runner=unmount_runner,
+                redactor=redactor,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+                _skip_checks_for_tests=frozenset({disks.RULE_MIN_SIZE}),
+            )
+            if disk.size_bytes < BOOTLOADER_CARD_MIN_DISK_BYTES:
+                raise disks.DiskRefusalError(
+                    disks.RULE_MIN_SIZE,
+                    f"{disk.path} ({disk.size_bytes / table.MIB:.1f} MiB) is smaller than "
+                    f"minimum {BOOTLOADER_CARD_MIN_DISK_BYTES // table.MIB} MiB for a bootloader "
+                    "card",
+                )
+            for fname in plan.files:
+                if "/" in fname or "\\" in fname or fname in {".", ".."}:
+                    raise WriterChildError(f"invalid bootloader card filename: {fname!r}")
+                if not (staging_dir / fname).is_file():
+                    raise WriterChildError(f"staged bootloader card file missing: {fname}")
+            disks.verify_symlink_unchanged(
+                Path(plan.device_path),
+                expected_real_path=plan.expected_real_path,
+                expected_st_rdev=plan.expected_st_rdev,
+                expected_st_ino=plan.expected_st_ino,
+            )
+
+        # Step 1: clear sector 0 / GPT + BLKRRPART.
+        write_started = True
+        _report(CHILD_WRITE_STARTED_MARKER)
+        _clear_small_disk_tables(handle.fd, disk.size_bytes, disk.logical_sector_size)
+        if handle.is_blk or _blkrrpart_fn is not None:
+            reread = _blkrrpart_fn if _blkrrpart_fn is not None else _default_blkrrpart
+            reread(handle.fd, real_path)
+            post_disks = facts_reader()
+            for post_d in post_disks:
+                if post_d.real_path == disk.real_path and post_d.children:
+                    part_names = [c.name for c in post_d.children]
+                    raise PartitionRereadError(
+                        f"kernel still lists old partition(s) after BLKRRPART on {real_path}: "
+                        f"{', '.join(part_names)}"
+                    )
+
+        # Step 2: FAT32 at offset 1 MiB, size 64 MiB (1 sector/cluster -> valid FAT32).
+        part_off = BOOTLOADER_CARD_PART_OFFSET_BYTES
+        part_size = BOOTLOADER_CARD_PART_SIZE_BYTES
+        mkfs_cmd = filesystems.mkfs_vfat_args(
+            real_path,
+            label=BOOTLOADER_CARD_VOLUME_LABEL,
+            fat_bits=32,
+            sectors_per_cluster=1,
+            offset_bytes=part_off,
+            size_bytes=part_size,
+            sector_size=disk.logical_sector_size,
+        )
+        mcopy_img = filesystems.mcopy_target(real_path, offset_bytes=part_off)
+        with handle.yield_to_external_tool():
+            p_vfat = _run_tool(mkfs_cmd, redactor=redactor)
+            if p_vfat.returncode != 0:
+                err = p_vfat.stderr.decode("utf-8", errors="replace").strip()
+                raise WriterChildError(f"mkfs.vfat failed on bootloader card: {err}")
+            for fname in plan.files:
+                src_file = staging_dir / fname
+                p_cp = _run_tool(
+                    ["mcopy", "-i", mcopy_img, str(src_file), f"::/{fname}"],
+                    redactor=redactor,
+                )
+                if p_cp.returncode != 0:
+                    err = p_cp.stderr.decode("utf-8", errors="replace").strip()
+                    raise WriterChildError(f"mcopy failed for {fname}: {err}")
+
+        # Step 3: uncached read-back of every file byte-for-byte.
+        _drop_page_cache(handle.fd, part_off, part_size)
+        with handle.yield_to_external_tool():
+            for fname in plan.files:
+                expected_bytes = (staging_dir / fname).read_bytes()
+                p_mt = _run_tool(
+                    ["mtype", "-i", mcopy_img, f"::/{fname}"],
+                    redactor=redactor,
+                )
+                if p_mt.returncode != 0 or p_mt.stdout != expected_bytes:
+                    raise ReadbackError(f"bootloader card read-back mismatch for {fname}")
+
+        # Step 4: write single-partition MBR at sector 0 strictly last, then read back.
+        start_lba = part_off // disk.logical_sector_size
+        size_sectors = part_size // disk.logical_sector_size
+        mbr_bytes = _encode_single_fat32_mbr(start_lba, size_sectors)
+        _pwrite_all(handle.fd, mbr_bytes, 0)
+        _drop_page_cache(handle.fd, 0, disk.logical_sector_size)
+        got_mbr = os.pread(handle.fd, disk.logical_sector_size, 0)
+        if got_mbr != mbr_bytes:
+            raise ReadbackError("bootloader card MBR sector 0 read-back mismatch")
+    except disks.DiskRefusalError as exc:
+        handle_cm.__exit__(*sys.exc_info())
+        if write_started:
+            raise WriterChildError(
+                f"bootloader card write interrupted on {plan.device_path}: {exc}"
+            ) from exc
+        raise
+    except BaseException:
+        handle_cm.__exit__(*sys.exc_info())
+        raise
+    else:
+        handle_cm.__exit__(None, None, None)
+
+    return BootloaderCardResult(
+        files_written=plan.files,
+        partition_offset_bytes=BOOTLOADER_CARD_PART_OFFSET_BYTES,
+        partition_size_bytes=BOOTLOADER_CARD_PART_SIZE_BYTES,
+        total_seconds=time.monotonic() - total_start,
+    )
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="writer_child.py",
@@ -2194,6 +2641,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         help="Path to the non-secret EnrolPlan JSON file inside the 0700 RAM staging directory.",
     )
     group.add_argument(
+        "--bootloader-card-plan",
+        help="Path to the non-secret BootloaderCardPlan JSON file inside the 0700 RAM directory.",
+    )
+    group.add_argument(
         "--inspect",
         help="Device path to inspect read-only before confirmation (writes nothing).",
     )
@@ -2201,9 +2652,11 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for ``sudo python3 writer_child.py (--inspect | --plan | --enrol-plan)``.
+    """CLI entrypoint for privileged ``writer_child.py`` modes via ``sudo``.
 
-    Always enforces real block-device mode (``_allow_sparse_file_for_tests=False``).
+    Supports ``--inspect``, ``--plan``, ``--enrol-plan``, and
+    ``--bootloader-card-plan``. Always enforces real block-device mode
+    (``_allow_sparse_file_for_tests=False``).
     """
     args = _build_cli_parser().parse_args(argv)
     redactor = SecretRedactor()
@@ -2225,6 +2678,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _allow_sparse_file_for_tests=False,
             )
             print(json.dumps(enrol_res.to_dict(), sort_keys=True))
+            return 0
+        if args.bootloader_card_plan is not None:
+            card_plan = load_bootloader_card_plan(Path(args.bootloader_card_plan))
+            card_res = execute_bootloader_card_plan(
+                card_plan,
+                redactor=redactor,
+                progress_fn=lambda line: print(redactor.redact(line), file=sys.stderr, flush=True),
+                _allow_sparse_file_for_tests=False,
+            )
+            print(json.dumps(card_res.to_dict(), sort_keys=True))
             return 0
         plan = load_write_plan(Path(args.plan))
         result = execute_write_plan(

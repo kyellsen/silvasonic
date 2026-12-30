@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -86,6 +87,10 @@ ProgressFn = Callable[[str], None]
 
 class BootloaderError(RuntimeError):
     """Raised when USB board discovery or Pi 5 bootloader preparation/flashing fails."""
+
+
+class BootloaderSudoRequiredError(BootloaderError):
+    """Raised when ``sudo -n`` reports that re-authentication is required (mass1 R3)."""
 
 
 class BootloaderInterruptedError(KeyboardInterrupt):
@@ -318,6 +323,7 @@ def wait_for_board_replug(
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     progress_fn: ProgressFn | None = None,
+    stop_check: Callable[[], bool] | None = None,
 ) -> UsbBootBoard:
     """Wait for *board*'s serial to re-enter USB boot mode after flashing bootloader (D4)."""
     start = monotonic()
@@ -329,6 +335,11 @@ def wait_for_board_replug(
     stable_since: float | None = None
 
     while True:
+        if stop_check is not None and stop_check():
+            raise BootloaderInterruptedError(
+                f"stopped while waiting for board ...{board.serial_suffix} to return in USB "
+                "boot mode (bootloader is already updated and cached)"
+            )
         candidates = [
             b
             for b in list_rpiboot_boards(sys_usb_root=sys_usb_root)
@@ -548,7 +559,7 @@ def extract_bootloader_from_root_img(
 # ── Build staged recovery directory with python3 -I (R3) ─────────────────────
 
 
-def build_bootloader_staging_dir(
+def _build_signed_pieeprom(
     payload: BootloaderPayload,
     staging_dir: Path,
     *,
@@ -558,35 +569,25 @@ def build_bootloader_staging_dir(
     runner: SubprocessRunner = run_clean_subprocess,
     now_ts: int | None = None,
     redactor: SecretRedactor | None = None,
-) -> BuiltBootloader:
-    """Populate private *staging_dir* for ``rpiboot``, embed D2 config, and sign (D2, R3)."""
+) -> tuple[Path, Path, str]:
+    """Embed D2 config into ``pieeprom.bin``, verify read-back, and sign ``pieeprom.sig``."""
     effective_config = (
         config_text if config_text is not None else load_bootloader_config(config_path)
     )
     expected_settings = validate_bootloader_config(effective_config)
 
-    # Helper inputs kept as hidden files beside the recovery payload inside the private dir.
     src_pieeprom = staging_dir / ".pieeprom-src.bin"
     bootconf_file = staging_dir / ".bootconf.txt"
     script_file = staging_dir / ".rpi-eeprom-config"
 
-    bootcode5_path = staging_dir / "bootcode5.bin"
     pieeprom_out = staging_dir / "pieeprom.bin"
     sig_path = staging_dir / "pieeprom.sig"
-    recovery_cfg_path = staging_dir / "config.txt"
 
     src_pieeprom.write_bytes(payload.pieeprom_bytes)
     bootconf_file.write_text(effective_config, encoding="utf-8")
     script_file.write_bytes(payload.eeprom_config_script_bytes)
     os.chmod(script_file, 0o700)
 
-    bootcode5_path.write_bytes(payload.recovery_bin_bytes)
-    has_recovery_dat = payload.recovery_dat_bytes is not None
-    if payload.recovery_dat_bytes is not None:
-        (staging_dir / "recovery.dat").write_bytes(payload.recovery_dat_bytes)
-    recovery_cfg_path.write_text("recovery_reboot=1\n", encoding="ascii")
-
-    # Embed D2 config using the image's own rpi-eeprom-config under isolated python3 -I.
     embed_cmd = [
         python_executable,
         "-I",
@@ -607,7 +608,6 @@ def build_bootloader_staging_dir(
             f"(exit {proc.returncode}): {err or 'no output'}"
         )
 
-    # Read configuration back out of the built pieeprom.bin and verify against D2.
     readback_cmd = [python_executable, "-I", str(script_file), str(pieeprom_out)]
     rb_proc = runner(readback_cmd, redactor=redactor)
     if rb_proc.returncode != 0:
@@ -628,6 +628,85 @@ def build_bootloader_staging_dir(
     pieeprom_sha256 = hashlib.sha256(pieeprom_out.read_bytes()).hexdigest()
     ts_value = int(time.time()) if now_ts is None else int(now_ts)
     sig_path.write_text(f"{pieeprom_sha256}\nts: {ts_value}\n", encoding="ascii")
+    return pieeprom_out, sig_path, pieeprom_sha256
+
+
+def build_bootloader_staging_dir(
+    payload: BootloaderPayload,
+    staging_dir: Path,
+    *,
+    config_text: str | None = None,
+    config_path: Path = DEFAULT_BOOTLOADER_CONFIG_PATH,
+    python_executable: str = sys.executable,
+    runner: SubprocessRunner = run_clean_subprocess,
+    now_ts: int | None = None,
+    redactor: SecretRedactor | None = None,
+) -> BuiltBootloader:
+    """Populate private *staging_dir* for ``rpiboot``, embed D2 config, and sign (D2, R3)."""
+    bootcode5_path = staging_dir / "bootcode5.bin"
+    recovery_cfg_path = staging_dir / "config.txt"
+
+    bootcode5_path.write_bytes(payload.recovery_bin_bytes)
+    has_recovery_dat = payload.recovery_dat_bytes is not None
+    if payload.recovery_dat_bytes is not None:
+        (staging_dir / "recovery.dat").write_bytes(payload.recovery_dat_bytes)
+    recovery_cfg_path.write_text("recovery_reboot=1\n", encoding="ascii")
+
+    pieeprom_out, sig_path, pieeprom_sha256 = _build_signed_pieeprom(
+        payload,
+        staging_dir,
+        config_text=config_text,
+        config_path=config_path,
+        python_executable=python_executable,
+        runner=runner,
+        now_ts=now_ts,
+        redactor=redactor,
+    )
+
+    return BuiltBootloader(
+        date=payload.date,
+        sha256=pieeprom_sha256,
+        staging_dir=staging_dir,
+        pieeprom_path=pieeprom_out,
+        sig_path=sig_path,
+        has_recovery_dat=has_recovery_dat,
+    )
+
+
+def build_bootloader_card_staging_dir(
+    payload: BootloaderPayload,
+    staging_dir: Path,
+    *,
+    config_text: str | None = None,
+    config_path: Path = DEFAULT_BOOTLOADER_CONFIG_PATH,
+    python_executable: str = sys.executable,
+    runner: SubprocessRunner = run_clean_subprocess,
+    now_ts: int | None = None,
+    redactor: SecretRedactor | None = None,
+) -> BuiltBootloader:
+    """Populate private *staging_dir* for an SD bootloader recovery card (mass1 R9).
+
+    Writes ``recovery.bin``, optional ``recovery.dat``, ``pieeprom.bin`` (never
+    ``.upd``, so the card remains reusable across boards), ``pieeprom.sig``, and
+    ``config.txt`` (``recovery_reboot=0`` so the board signals completion with a
+    fast green LED).
+    """
+    (staging_dir / "recovery.bin").write_bytes(payload.recovery_bin_bytes)
+    has_recovery_dat = payload.recovery_dat_bytes is not None
+    if payload.recovery_dat_bytes is not None:
+        (staging_dir / "recovery.dat").write_bytes(payload.recovery_dat_bytes)
+    (staging_dir / "config.txt").write_text("recovery_reboot=0\n", encoding="ascii")
+
+    pieeprom_out, sig_path, pieeprom_sha256 = _build_signed_pieeprom(
+        payload,
+        staging_dir,
+        config_text=config_text,
+        config_path=config_path,
+        python_executable=python_executable,
+        runner=runner,
+        now_ts=now_ts,
+        redactor=redactor,
+    )
 
     return BuiltBootloader(
         date=payload.date,
@@ -651,19 +730,23 @@ def _lock_path_for_cache(cache_path: Path) -> Path:
     return cache_path.with_name(f".{cache_path.name}.lock")
 
 
+_CACHE_THREAD_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def _exclusive_cache_lock(cache_path: Path) -> Any:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _lock_path_for_cache(cache_path)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with _CACHE_THREAD_LOCK:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
-            yield
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+            os.close(fd)
 
 
 def _read_cache_unlocked(cache_path: Path) -> dict[str, dict[str, str]]:
@@ -691,6 +774,16 @@ def _read_cache_unlocked(cache_path: Path) -> dict[str, dict[str, str]]:
     return out
 
 
+def count_boards_with_bootloader(cache_path: Path, *, sha256: str) -> int:
+    """Count distinct boards in *cache_path* recorded with bootloader *sha256* (D3a)."""
+    if not cache_path.exists():
+        return 0
+    target = sha256.strip().lower()
+    with _exclusive_cache_lock(cache_path):
+        boards = _read_cache_unlocked(cache_path)
+    return sum(1 for entry in boards.values() if entry.get("sha256", "").lower() == target)
+
+
 def is_board_bootloader_current(cache_path: Path, *, serial: str, sha256: str) -> bool:
     """Return True iff *serial* was already flashed with *sha256* on this workstation (D3)."""
     if not cache_path.exists():
@@ -705,7 +798,7 @@ def _write_cache_unlocked(cache_path: Path, boards: Mapping[str, Mapping[str, st
     payload = (
         json.dumps({"schema_version": 1, "boards": dict(boards)}, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
-    tmp_path = cache_path.with_name(f".{cache_path.name}.tmp.{os.getpid()}")
+    tmp_path = cache_path.with_name(f".{cache_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     try:
         fd = os.open(
             tmp_path,
@@ -807,6 +900,7 @@ def flash_bootloader_rpiboot(
     board: UsbBootBoard,
     meta_dir: Path,
     timeout_s: int = BOOTLOADER_RPIBOOT_TIMEOUT_S,
+    sudo_non_interactive: bool = False,
     runner: SubprocessRunner = run_clean_subprocess,
     redactor: SecretRedactor | None = None,
 ) -> dict[str, Any]:
@@ -814,8 +908,9 @@ def flash_bootloader_rpiboot(
     if timeout_s <= 0:
         raise BootloaderError(f"rpiboot timeout must be positive, got {timeout_s}")
 
+    sudo_prefix = ["sudo", "-n"] if sudo_non_interactive else ["sudo"]
     cmd = [
-        "sudo",
+        *sudo_prefix,
         "timeout",
         str(timeout_s),
         rpiboot_bin,
@@ -843,6 +938,12 @@ def flash_bootloader_rpiboot(
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         if redactor is not None:
             err = redactor.redact(err)
+        if sudo_non_interactive and (
+            "a password is required" in err.lower()
+            or "password is required" in err.lower()
+            or "no tty present" in err.lower()
+        ):
+            raise BootloaderSudoRequiredError(f"sudo re-authentication required: {err}")
         detail = f": {err}" if err else ""
         raise BootloaderError(
             f"rpiboot bootloader flash failed (exit {proc.returncode}{detail}); "
@@ -893,6 +994,10 @@ def ensure_board_bootloader(
     redactor: SecretRedactor | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    sudo_non_interactive: bool = False,
+    wait_for_replug: bool = True,
+    stop_check: Callable[[], bool] | None = None,
+    pre_extracted_payload: BootloaderPayload | None = None,
 ) -> tuple[UsbBootBoard, BootloaderOutcome]:
     """Ensure *board* has the verified bundle's bootloader + D2 config, then wait for replug."""
     if mode == "never":
@@ -906,7 +1011,11 @@ def ensure_board_bootloader(
         )
 
     t0 = monotonic()
-    payload = extract_bootloader_from_root_img(root_img, redactor=redactor)
+    payload = (
+        pre_extracted_payload
+        if pre_extracted_payload is not None
+        else extract_bootloader_from_root_img(root_img, redactor=redactor)
+    )
 
     with staging.private_staging_dir(
         prefix="silvasonic-bootloader-",
@@ -957,6 +1066,7 @@ def ensure_board_bootloader(
                 board=board,
                 meta_dir=meta_dir,
                 timeout_s=rpiboot_timeout_s,
+                sudo_non_interactive=sudo_non_interactive,
                 runner=rpiboot_runner,
                 redactor=redactor,
             )
@@ -977,6 +1087,15 @@ def ensure_board_bootloader(
         )
 
     elapsed = max(0.0, monotonic() - t0)
+    if not wait_for_replug:
+        return board, BootloaderOutcome(
+            mode=mode,
+            status="written",
+            reason=None,
+            date=built.date,
+            sha256=built.sha256,
+            seconds=elapsed,
+        )
     if progress_fn is not None:
         progress_fn(
             f"Bootloader updated ({built.date}, sha256={built.sha256[:12]}...). "
@@ -992,6 +1111,7 @@ def ensure_board_bootloader(
             monotonic=monotonic,
             sleep_fn=sleep_fn,
             progress_fn=progress_fn,
+            stop_check=stop_check,
         )
     except KeyboardInterrupt as exc:
         raise BootloaderInterruptedError(
