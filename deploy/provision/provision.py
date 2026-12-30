@@ -289,9 +289,30 @@ def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
         **extra_usb_kwargs,
     )
     if args.json:
-        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
+        print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)), flush=True)
     else:
         print(redactor.redact(format_write_summary(result, is_replace=False)), flush=True)
+
+    # R7a: follow first boot after write --usb unless --no-follow; ending follow is NEVER a failure.
+    if result.way == "usb" and not bool(getattr(args, "no_follow", False)):
+        follow_stream = sys.stderr if args.json else sys.stdout
+
+        def _emit_follow(line: str) -> None:
+            print(redactor.redact(line), file=follow_stream, flush=True)
+
+        lifecycle.follow_station_first_boot(
+            station_name=result.station_name,
+            station_id=result.station_id,
+            host=result.host,
+            written_at=result.written_at,
+            fleet_url=result.fleet_url,
+            fleet_admin_url=args.fleet_admin_url,
+            token_status=result.token_status,
+            min_expected_mics=result.microphones_expected,
+            batch_path=batch_path,
+            progress_fn=_emit_follow,
+            redactor=redactor,
+        )
     return EXIT_OK
 
 
@@ -388,6 +409,30 @@ def _cmd_boards(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
 
 def _cmd_status(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     batch_path = Path(args.batch)
+    follow_station = getattr(args, "follow", None)
+    if follow_station is not None:
+        follow_stream = sys.stderr if args.json else sys.stdout
+
+        def _emit_follow(line: str) -> None:
+            print(redactor.redact(line), file=follow_stream, flush=True)
+
+        fres = lifecycle.follow_batch_station(
+            batch_path,
+            station_name=follow_station,
+            fleet_admin_url=args.fleet_admin_url,
+            progress_fn=_emit_follow,
+            redactor=redactor,
+        )
+        if args.json:
+            print(redactor.redact(json.dumps(fres.to_dict(), indent=2, sort_keys=True)))
+        if fres.outcome == "accepted":
+            return EXIT_OK
+        if fres.outcome == "no_fleet":
+            return EXIT_SERVER_UNAVAILABLE
+        if fres.outcome in {"timeout", "interrupted"}:
+            return EXIT_ATTENTION
+        return EXIT_ERROR
+
     report = lifecycle.inspect_batch_status(
         batch_path,
         fleet_admin_url=args.fleet_admin_url,
@@ -717,6 +762,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_status.add_argument("batch", help="Path to the TOML batch file.")
+    p_status.add_argument(
+        "--follow",
+        metavar="STATION",
+        default=None,
+        help=(
+            "Follow one named station's first boot on the fleet server until accepted "
+            "(up to 30 minutes or Ctrl-C)."
+        ),
+    )
     p_status.add_argument(
         "--fleet-admin-url",
         default=None,
