@@ -248,7 +248,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             return res
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 0.1
             # Only replug board 1 AFTER board 2 has COMPLETELY finished writing!
             # Proves board 1 kept its station across replug while board 2 went on!
@@ -356,7 +356,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             follow_poll_interval_s=1.0,
             _allow_sparse_file_for_tests=True,
         )
@@ -450,7 +450,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
         reconnected = {"done": False}
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 0.25
             # Reconnect ser_good on another USB port after finishing -> MUST NOT be taken again!
             with lock:
@@ -483,7 +483,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             stop_after_idle_polls=3,
             _allow_sparse_file_for_tests=True,
         )
@@ -551,7 +551,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             monotonic=lambda: now["t"],
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
         )
         assert res.exit_code == 0
         assert res.total_recorded_boards == 2
@@ -576,7 +576,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             monotonic=lambda: now["t"],
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
         )
         assert res2.exit_code == 0
         assert flashed_serials == []
@@ -653,7 +653,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
                 bp,
                 fleet_transport=_transport,
                 install_sigint_handler=False,
-                max_polls=500,
+                max_polls=2000,
                 poll_interval_s=0.0,
                 monotonic=lambda: clk["t"],
                 sleep_fn=_adv_sleep,

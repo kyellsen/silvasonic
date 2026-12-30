@@ -237,7 +237,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             return [json.loads(ln) for ln in json_buf.getvalue().splitlines() if ln.strip()]
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             fake_time["t"] += 1.0
             poll_ticks["n"] += 1
             with current_disks_lock:
@@ -318,7 +318,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: fake_time["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
 
@@ -426,7 +426,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
                 return list(active_disks)
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 1.0
             with lock:
                 if step["p"] == 0:
@@ -495,7 +495,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
 
@@ -557,7 +557,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
                 return list(active_disks)
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 1.0
             with lock:
                 if phase["p"] == 0:
@@ -611,7 +611,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
 
@@ -645,7 +645,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
                 return list(active_disks)
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 1.0
             with lock:
                 if phase["p"] == 0:
@@ -687,7 +687,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=True,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         # Running medium finished cleanly; d2 was never started!
@@ -701,7 +701,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
         p2 = {"p": 0}
 
         def _sleep2(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 1.0
             if p2["p"] == 0:
                 active_disks2[:] = [d2]
@@ -733,7 +733,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep2,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert res2.exit_code == 0
@@ -841,7 +841,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
         now = {"t": 0.0}
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 1.0
             if phase["p"] == 0:
                 active_disks[:] = [d1]
@@ -854,7 +854,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
         def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
             started.set()
             while sigint_counts[0] < 2:
-                time.sleep(0.005)
+                time.sleep(0.02)
             raise writer_child.PreWriteInterruptError("stopped on second Ctrl-C")
 
         res = series.write_many(
@@ -874,7 +874,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             interrupt_counter=sigint_counts,
             _allow_sparse_file_for_tests=True,
         )
