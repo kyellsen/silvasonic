@@ -5290,7 +5290,7 @@
 <li><strong>RAM:</strong> 8 GB</li>
 <li><strong>Storage:</strong> M.2 NVMe SSD (Gen 2 is many times what a station writes) on a PCIe HAT</li>
 <li><strong>Cooling:</strong> Active Cooler (Mandatory)</li>
-<li><strong>Power:</strong> Official 27W USB-C Power Supply, or PoE+ through a HAT that carries the NVMe too (the measurement device's, not yet measured on PoE)</li>
+<li><strong>Power:</strong> Official 27W USB-C Power Supply, or PoE+ through a HAT that carries the NVMe too (the measurement device's, <a href="#measurement-device">measured below</a>)</li>
 </ul>
 <h3 id="other-computers">Other Computers<a class="headerlink" href="#other-computers" title="Permanent link">&para;</a></h3>
 <p>The product is to run on Debian, Ubuntu, Linux Mint, Fedora and comparable distributions, on arm64 and x86_64, from any local disk (<a href="../adr/0049-reference-hardware-media-and-platforms/">ADR-0049</a> §2.4). Run so far: Fedora Atomic on x86_64 (the development workstation) and Raspberry Pi OS on the Raspberry Pi 5. The Raspberry Pi 4 is not tested.</p>
@@ -5305,7 +5305,7 @@
 <hr />
 <h2 id="measurement-device">Measurement Device<a class="headerlink" href="#measurement-device" title="Permanent link">&para;</a></h2>
 <blockquote>
-<p><strong>Status:</strong> AS-IS — installed over USB, read and first measured on 2026-12-05, on the USB-C supply. Five-minute runs from the NVMe, and from an SD card five-minute runs and one of two hours; nothing on PoE, nothing with the case closed for hours.</p>
+<p><strong>Status:</strong> AS-IS — installed over USB, read and first measured on 2026-12-05, on the USB-C supply; on PoE alone now, last measured on 2026-12-30. Five-minute runs from the NVMe, and from an SD card five-minute runs and one of two hours; nothing with the case closed for hours.</p>
 </blockquote>
 <p>The one device the hardware measurements of v0.8.1, v0.9.0, v0.13.0 and v0.14.0 run on. It runs stock Raspberry Pi OS Lite (Debian 13, kernel 6.18) from the NVMe until the station image of v0.14.0 exists.</p>
 <table>
@@ -5321,14 +5321,14 @@
 <tr>
 <td>Board</td>
 <td>Raspberry Pi 5, 8 GB, revision 1.1 (<code>d04171</code>)</td>
-<td>Boots from the NVMe with the factory boot order (<code>BOOT_ORDER=0xf461</code>: SD card, then NVMe) and an empty card slot. Bootloader release of 2026-09-25.</td>
-<td>Bootloader update to the release of 2026-12-02</td>
+<td>Boots from the NVMe with the factory boot order (<code>BOOT_ORDER=0xf461</code>: SD card, then NVMe) and an empty card slot. Bootloader release of 2026-09-25, since updated to 2026-12-02.</td>
+<td>—</td>
 </tr>
 <tr>
 <td>HAT</td>
 <td>GeeekPi P33, M.2 NVMe (M-key, 2230 to 2280) with PoE+ (802.3at, up to 25.5 W at the switch)</td>
 <td>The PCIe link comes up without an entry in <code>config.txt</code>. The HAT has no ID EEPROM (no <code>hat</code> node in the device tree).</td>
-<td>Everything on PoE: the 5 V the HAT delivers under load, and whether the USB ports get their full current (<code>usb_max_current_enable</code>)</td>
+<td>The current the USB ports really get on PoE: the firmware assumes a 3 A supply there and does not enable the full USB current (<code>usb_max_current_enable</code> off), which one ultrasonic microphone does not need</td>
 </tr>
 <tr>
 <td>SSD</td>
@@ -5345,11 +5345,12 @@
 <tr>
 <td>Power</td>
 <td>Raspberry Pi 27 W USB-C Power Supply for the bench; PoE+ in the field</td>
-<td>On the USB-C supply: 5 A negotiated, 5.13 V at the board, <code>get_throttled</code> <code>0x0</code>, full USB current enabled.</td>
-<td>The same with microphones attached, under load, and on PoE</td>
+<td>On the USB-C supply: 5 A negotiated, 5.13 V at the board, <code>get_throttled</code> <code>0x0</code>, full USB current enabled. On PoE alone, one ultrasonic microphone recording (2026-12-30): 3 A reported, which is the firmware's assumption without a USB-C supply and no fault; 5.15 V at the board; <code>get_throttled</code> <code>0x0</code> over more than five days, two runs of 30 s full load included.</td>
+<td>More than one microphone on PoE; PoE with the case closed for hours</td>
 </tr>
 </tbody>
 </table>
+<p>The hardware check a new station runs at its first boot (<a href="../deployment/provisioning/">provisioning</a>) ran on this device by hand on 2026-12-30, on PoE, beside a recording Recorder: every check <code>ok</code> in 42 s, at most 292 MiB of memory, 58 °C before and 74 °C at the peak of the 30 s full load, fan 9960 rpm at its highest step, NVMe 217 MiB/s written and 361 MiB/s read back. The Recorder lost no frame and did not restart. Not yet run on real hardware: a 4 GB board, an SD card, the first boot itself, and a check that fails.</p>
 <p>Two things the stock operating system does differently from what the stack expects; the <a href="https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md">prototype playbook</a> and the measurement script handle both:</p>
 <ul>
 <li>The memory controller of cgroups is off (<code>cgroup_disable=memory</code> on the kernel command line). Container memory limits (<a href="../adr/0020-resource-limits-qos/">ADR-0020</a>) and the measurement of memory per container need it on.</li>
