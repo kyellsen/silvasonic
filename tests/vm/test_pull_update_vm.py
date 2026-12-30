@@ -22,6 +22,7 @@ Requires KVM and prepared slot rehearsal images (``just build-vm-slots``).
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import http.server
 import json
@@ -39,10 +40,16 @@ import pytest
 from silvasonic.test_utils.station_vm import (
     PreparedSlotRehearsal,
     SlotRehearsalVm,
+    VmError,
     build_ssh_cmd,
-    create_case_disk,
     inject_root_files,
     read_partition_table,
+)
+from silvasonic.test_utils.station_vm.slot_rehearsal import (
+    DEFAULT_SLOT_DISK_LAYOUT,
+    assemble_ab_slot_disk,
+    build_data_partition_image,
+    standin_models_files,
 )
 
 pytestmark = pytest.mark.vm
@@ -54,7 +61,9 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 _GUEST_LOOPBACK_PORT = 18443
 _VM_STATION_ID = "01960000-0000-7000-8000-000000000101"
-_NTP_SHIM_DIR = "/run/vm-ntp-shim"
+# Debian's initramfs mounts /run noexec: a shim there is skipped without a word.
+_NTP_SHIM_DIR = "/dev/shm/vm-ntp-shim"
+_UPDATE_SERVICE_UNITS = ("silvasonic-update-fetch.service", "silvasonic-update-apply.service")
 
 
 class _StaticRangeServer:
@@ -212,7 +221,7 @@ def _render_update_vm_dropin(*, arch: str, platform: str) -> bytes:
 
 
 def _install_guest_ntp_shim(vm: SlotRehearsalVm) -> None:
-    """Install a volatile ``timedatectl`` shim in ``/run`` so offline VM simulates synced NTP."""
+    """Install a volatile ``timedatectl`` shim so the offline VM simulates a synced clock."""
     shim = (
         "#!/bin/sh\n"
         'if [ "$1" = "show" ] && [ "$2" = "-p" ] && [ "$3" = "NTPSynchronized" ]; then\n'
@@ -230,6 +239,58 @@ def _install_guest_ntp_shim(vm: SlotRehearsalVm) -> None:
         ],
         check=True,
     )
+    probe = vm.exec(
+        [f"{_NTP_SHIM_DIR}/timedatectl", "show", "-p", "NTPSynchronized", "--value"], check=True
+    )
+    assert probe.stdout.strip() == "yes", probe
+
+
+def _guest_update_report(vm: SlotRehearsalVm) -> str:
+    """Return what the update units reported, for the message of a failed assertion."""
+    return vm.exec(
+        [
+            "sh",
+            "-c",
+            "cat /data/update-spool/fetch-state.json /run/silvasonic-update/status.json; "
+            "journalctl --no-pager -o short-monotonic -u 'silvasonic-update*' "
+            "-u 'silvasonic-slot*' -n 80",
+        ],
+        check=False,
+    ).stdout
+
+
+def _fetch_and_arm_trial(vm: SlotRehearsalVm) -> None:
+    """Run Fetch, then Apply, and wait for the reboot into the slot-B trial."""
+    vm.exec(["systemctl", "start", "silvasonic-update-fetch.service"], check=True, timeout=600.0)
+    fetched = json.loads(vm.exec(["cat", "/data/update-spool/fetch-state.json"], check=True).stdout)
+    assert fetched["bundle_ready"] and fetched["models_ready"], _guest_update_report(vm)
+    vm.exec(["systemctl", "start", "--no-block", "silvasonic-update-apply.service"])
+    try:
+        record = vm.wait_for_exit(timeout=360.0)
+    except VmError as exc:
+        raise AssertionError(f"no reboot into the trial: {_guest_update_report(vm)}") from exc
+    assert record.exit_kind == "guest_reset", record
+
+
+def _install_guest_update_dropins(vm: SlotRehearsalVm, *, arch: str, platform: str) -> None:
+    """Point the update units of a freshly pulled slot at the VM shims through ``/run``."""
+    text = _render_update_vm_dropin(arch=arch, platform=platform).decode()
+    script = "".join(
+        f"mkdir -p /run/systemd/system/{unit}.d && "
+        f"cat > /run/systemd/system/{unit}.d/90-vm.conf <<'EOF'\n{text}EOF\n"
+        for unit in _UPDATE_SERVICE_UNITS
+    )
+    vm.exec(["sh", "-c", f"set -e\n{script}systemctl daemon-reload"], check=True)
+
+
+def _write_model_cache(cache_dir: Path) -> Path:
+    """Lay out the stand-in models of the rehearsal bundles as ``publish --model-cache`` wants."""
+    for rel, payload in standin_models_files().items():
+        target = cache_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        (target.parent / "LICENSE.txt").write_text("MIT (stand-in model)\n", encoding="utf-8")
+    return cache_dir
 
 
 def _open_window_around(now_utc: dt.datetime) -> str:
@@ -248,19 +309,36 @@ def _prepare_pull_vm_disk(
 ) -> Path:
     """Create a writable case disk with VM update drop-ins and loopback ``update.env``."""
     work_dir.mkdir(parents=True, exist_ok=True)
-    disk = work_dir / f"{disk_name}.raw"
-    create_case_disk(slot_rehearsal.base_disk, disk, writable_raw=True)
+    # The client keeps 3 GiB of ``data`` free, which is all the rig's default disk has.
+    layout = dataclasses.replace(DEFAULT_SLOT_DISK_LAYOUT, data_mib=8192)
+    data_img = build_data_partition_image(
+        work_dir / f"{disk_name}.data.img",
+        size_mib=layout.data_mib,
+        persistence_path=_REPO_ROOT / "deploy" / "image" / "persistence.tsv",
+        ssh_login_pub=slot_rehearsal.ssh_public_key,
+        host_keys_dir=slot_rehearsal.host_keys_dir,
+        slot_a_meta=slot_rehearsal.image_a,
+        machine_id=slot_rehearsal.machine_id,
+        hostname=slot_rehearsal.hostname,
+        models_files=standin_models_files(),
+    )
+    disk = assemble_ab_slot_disk(
+        work_dir / f"{disk_name}.raw",
+        boot_a_img=slot_rehearsal.image_a.boot_img,
+        root_a_img=slot_rehearsal.image_a.root_img,
+        data_img=data_img,
+        layout=layout,
+    )
 
     dropin = _render_update_vm_dropin(arch=slot_rehearsal.arch, platform=slot_rehearsal.platform)
-    for root_part in ("root-a", "root-b"):
-        inject_root_files(
-            disk,
-            root_part,
-            files={
-                "/etc/systemd/system/silvasonic-update-fetch.service.d/90-vm.conf": dropin,
-                "/etc/systemd/system/silvasonic-update-apply.service.d/90-vm.conf": dropin,
-            },
-        )
+    # Slot B is empty until the pull installs it: its drop-ins go into /run after its boot.
+    inject_root_files(
+        disk,
+        "root-a",
+        files={
+            f"/etc/systemd/system/{unit}.d/90-vm.conf": dropin for unit in _UPDATE_SERVICE_UNITS
+        },
+    )
 
     update_env = (
         f"SILVASONIC_UPDATE_URL=http://127.0.0.1:{_GUEST_LOOPBACK_PORT}\n"
@@ -269,6 +347,8 @@ def _prepare_pull_vm_disk(
         "SILVASONIC_UPDATE_MODE=auto\n"
         f"SILVASONIC_UPDATE_WINDOW={window}\n"
         "SILVASONIC_UPDATE_TIMEZONE=UTC\n"
+        # The default of 4 MiB/s stretches the 550 MB download to more than two minutes.
+        "SILVASONIC_UPDATE_RATE_LIMIT_KIB=65536\n"
     ).encode()
     inject_root_files(
         disk,
@@ -350,6 +430,7 @@ def test_pull_update_happy_path_commits_slot_b(
         bundle_path=slot_rehearsal.bundle_b_same,
         channel="stable",
         percent=100,
+        model_cache=_write_model_cache(tmp_path / "model-cache"),
         key_path=slot_rehearsal.signing_key,
         cert_path=slot_rehearsal.signing_cert,
         keyring_path=slot_rehearsal.signing_cert,
@@ -379,8 +460,7 @@ def test_pull_update_happy_path_commits_slot_b(
         _install_guest_ntp_shim(vm)
 
         with _GuestReverseTunnel(vm, guest_port=_GUEST_LOOPBACK_PORT, host_port=srv.port):
-            vm.exec(["systemctl", "start", "silvasonic-update-fetch.service"], check=True)
-            # Spool bundle must exist and belong to fixed account UID 454, mode 0750.
+            # The spool must exist and belong to the fixed account 454, mode 0750.
             spool_stat = vm.exec(
                 ["stat", "-c", "%u:%g %a", "/data/update-spool"],
                 check=True,
@@ -388,9 +468,7 @@ def test_pull_update_happy_path_commits_slot_b(
             assert spool_stat == "454:454 750", spool_stat
 
             # Apply has PrivateNetwork=yes and still installs + arms trial from spool!
-            vm.exec(["systemctl", "start", "--no-block", "silvasonic-update-apply.service"])
-            rec_a = vm.wait_for_exit(timeout=360.0)
-            assert rec_a.exit_kind == "guest_reset", rec_a
+            _fetch_and_arm_trial(vm)
 
     # Boot into one-shot slot-B trial and verify confirmation + commit.
     plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
@@ -402,6 +480,7 @@ def test_pull_update_happy_path_commits_slot_b(
 
     # Confirm status.json schema and CLI output on the updated slot.
     _install_guest_ntp_shim(vm)
+    _install_guest_update_dropins(vm, arch=slot_rehearsal.arch, platform=slot_rehearsal.platform)
     vm.exec(["systemctl", "start", "silvasonic-update-apply.service"], check=True)
     upd_status = json.loads(
         vm.exec(["cat", "/run/silvasonic-update/status.json"], check=True).stdout
@@ -456,10 +535,7 @@ def test_pull_update_failed_trial_falls_back_and_is_not_retried(
         _install_guest_ntp_shim(vm)
 
         with _GuestReverseTunnel(vm, guest_port=_GUEST_LOOPBACK_PORT, host_port=srv.port):
-            vm.exec(["systemctl", "start", "silvasonic-update-fetch.service"], check=True)
-            vm.exec(["systemctl", "start", "--no-block", "silvasonic-update-apply.service"])
-            rec_a1 = vm.wait_for_exit(timeout=360.0)
-            assert rec_a1.exit_kind == "guest_reset", rec_a1
+            _fetch_and_arm_trial(vm)
 
         # 2. Boot slot-B trial: masked Recorder fails Check 1 -> reboot back to slot A.
         plan_b = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
