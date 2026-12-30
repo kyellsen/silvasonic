@@ -3314,3 +3314,38 @@ class TestEndToEndPullUpdateAndControls:
             f"duplicate field declaration in PendingFinalize: {field_names}"
         )
         assert field_names.count("repair") == 1
+
+    def test_c6_sample_gap_tolerance_is_ten_hours(self, tmp_path: Path) -> None:
+        """C6: _MAX_CONTINUOUS_SAMPLE_GAP is 10 h so slow Fetch + jitter does not reset 24 h."""
+        gap = upd_apply._MAX_CONTINUOUS_SAMPLE_GAP
+        assert gap == dt.timedelta(hours=10)
+
+        h = _make_harness(tmp_path)
+        h.set_recorder("mic0", release="0.13.0+11111111", state="error", active=True)
+        sw = h.make_switcher()
+        t0 = dt.datetime(2027, 2, 1, 0, 0, 0, tzinfo=dt.UTC)
+        cs = upd_state.ClientState()
+
+        # 8h 5m ticks (6h period + 1h jitter + 1h Fetch timeout) MUST preserve the 24h streak.
+        upd_apply.update_recording_timers(cs, sw, now_utc=t0, clock_synced=True)
+        first_since = cs.recording_unmet_since
+        assert first_since is not None
+        upd_apply.update_recording_timers(
+            cs, sw, now_utc=t0 + dt.timedelta(hours=8, minutes=5), clock_synced=True
+        )
+        assert cs.recording_unmet_since == first_since
+        upd_apply.update_recording_timers(
+            cs, sw, now_utc=t0 + dt.timedelta(hours=16, minutes=10), clock_synced=True
+        )
+        assert cs.recording_unmet_since == first_since
+        _rec, _why, eligible = upd_apply.update_recording_timers(
+            cs, sw, now_utc=t0 + dt.timedelta(hours=24, minutes=15), clock_synced=True
+        )
+        assert eligible is True
+
+        # A gap > 10h resets the uninterrupted streak.
+        cs_reset = upd_state.ClientState()
+        upd_apply.update_recording_timers(cs_reset, sw, now_utc=t0, clock_synced=True)
+        t_late = t0 + dt.timedelta(hours=10, minutes=5)
+        upd_apply.update_recording_timers(cs_reset, sw, now_utc=t_late, clock_synced=True)
+        assert cs_reset.recording_unmet_since == slot_state.utc_now_iso(t_late)
