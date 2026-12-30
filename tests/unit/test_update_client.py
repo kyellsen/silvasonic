@@ -1292,11 +1292,16 @@ class TestEndToEndPullUpdateAndControls:
                 upd_state.read_client_state(a_env.client_state_path).recording_unmet_since is None
             )
 
-            # Synced at t0 -> starts 24 h unmet timer; before 24 h nothing happens.
+            # Synced at t0 -> starts 24 h unmet timer; regular 6 h ticks before 24 h wait.
             clock["synced"] = True
             d_start = upd_apply.run_apply(a_env)
             assert d_start["reason"] == "recording_unmet_waiting"
             assert h.boot_backend.tryboot_armed is False
+
+            for hrs in (6, 12, 18):
+                clock["now"] = t0 + dt.timedelta(hours=hrs)
+                assert upd_apply.run_apply(a_env)["reason"] == "recording_unmet_waiting"
+                assert h.boot_backend.tryboot_armed is False
 
             clock["now"] = t0 + dt.timedelta(hours=23, minutes=59)
             assert upd_apply.run_apply(a_env)["reason"] == "recording_unmet_waiting"
@@ -1336,25 +1341,34 @@ class TestEndToEndPullUpdateAndControls:
             assert d_fail["reason"] == "release_failed_previously"
             assert h.boot_backend.tryboot_armed is False
 
-            # Also seed an unrelated failure (e.g. api_health) to prove R6b keeps it!
-            cs = upd_state.read_client_state(a_env.client_state_path)
-            cs.failed_releases["0.13.9+other"] = upd_state.FailedReleaseRecord(
+            # M4/R6b: Also produce a genuine non-recorder failure through a real failed trial
+            # (Check 2 release_units failure on 0.13.9+other) so R6b proves it stays!
+            b_other = _build_signed_bundle(
+                tmp_path / "b-other",
                 release="0.13.9+other",
-                reason="api_health: unhealthy",
-                failed_at="2027-01-01T00:00:00Z",
-                result="confirm_failed",
-                repair=True,
-                repair_no_recorder_only=False,
+                key=pki["key"],
+                cert=pki["cert"],
             )
-            upd_state.write_client_state_durable(a_env.client_state_path, cs)
+            sw.install(b_other, repair=True)
+            sw.activate(repair=True)
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.13.9+other", state="recording", active=True)
+            h.failed_units.append("silvasonic-api.service")
+            res_other = sw.confirm()
+            assert res_other["result"] == "failed" and res_other["failed_check"] == "release_units"
+            h.failed_units.clear()
+            h.boot_backend.simulate_boot()
+            sw.guard()
 
             # R6b: Operator replaces microphone -> station records on old release!
             h.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=True)
             clock["now"] = t0 + dt.timedelta(hours=72)
-            # First run starts 24 h healthy streak; failure still present at +23h.
+            # First run ingests 0.13.9+other failure and starts 24 h healthy streak.
             assert upd_apply.run_apply(a_env)["reason"] == "release_failed_previously"
-            clock["now"] = t0 + dt.timedelta(hours=95)
-            assert upd_apply.run_apply(a_env)["reason"] == "release_failed_previously"
+            for hrs in (78, 84, 90, 95):
+                clock["now"] = t0 + dt.timedelta(hours=hrs)
+                assert upd_apply.run_apply(a_env)["reason"] == "release_failed_previously"
 
             # After 24 h uninterrupted healthy recording (t0 + 96 h):
             # 0.14.0+22222222 is cleared and takes the normal way WITHOUT --repair;

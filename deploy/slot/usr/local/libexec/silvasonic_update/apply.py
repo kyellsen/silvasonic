@@ -44,6 +44,11 @@ from .config import (
     evaluate_window,
     load_update_config,
 )
+from .fetch import (
+    MIN_FREE_BYTES_AFTER_DOWNLOAD,
+    MIN_FREE_FRACTION_AFTER_DOWNLOAD,
+    default_disk_usage,
+)
 from .judge import (
     MAX_CHANNEL_ENVELOPE_BYTES,
     StatusPhase,
@@ -97,6 +102,7 @@ class ApplyEnvironment:
     platform: str = "rpi5-arm64"
     now_utc: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC)
     is_clock_synced: Callable[[], bool] = _default_is_clock_synced
+    disk_usage: Callable[[Path], tuple[int, int]] = default_disk_usage
     model_owner_uid: int | None = SILVASONIC_MODEL_UID
     model_owner_gid: int | None = SILVASONIC_MODEL_GID
 
@@ -128,16 +134,32 @@ def _log_entry_key(entry: dict[str, Any]) -> str:
     )
 
 
-def sync_audit_log_failures(state: ClientState, switcher: SlotSwitcher) -> bool:
-    """Ingest new trial failures/confirmations from ``update-log.jsonl`` into ``state`` (R7, R6b).
+#: Max gap between timer ticks for uninterrupted 24 h tracking (L6: 6 h + 1 h jitter + 1 h).
+_MAX_CONTINUOUS_SAMPLE_GAP = dt.timedelta(hours=8)
 
+
+def _cleanup_staging_dir(staging_dir: Path) -> None:
+    """Remove leftover staged bundles or temp files left by a prior interrupted run (L1)."""
+    if not staging_dir.is_dir() or staging_dir.is_symlink():
+        return
+    for entry in staging_dir.iterdir():
+        with contextlib.suppress(OSError):
+            if entry.is_file() or entry.is_symlink():
+                entry.unlink()
+
+
+def sync_audit_log_failures(state: ClientState, switcher: SlotSwitcher) -> bool:
+    """Ingest new trial failures/confirmations from ``update-log.jsonl`` (R7, R6b, L7).
+
+    Uses a monotonic entry-count cursor (``processed_log_count``) so logs growing past 500
+    entries never re-ingest cleared failures or reset recording timers.
     Returns True if ``state`` was modified.
     """
     entries = switcher.log()
     seen = set(state.processed_log_keys)
     changed = False
 
-    # Pre-index confirm_failed entries by trial_id (and by release) so trial_fallback knows
+    # Pre-index confirm_failed entries by trial_id so trial_fallback knows
     # whether a --repair trial failed ONLY because no Recorder recorded (R6b).
     no_rec_confirm_by_trial: dict[str, bool] = {}
     other_confirm_by_trial: dict[str, bool] = {}
@@ -155,7 +177,8 @@ def sync_audit_log_failures(state: ClientState, switcher: SlotSwitcher) -> bool:
         else:
             other_confirm_by_trial[tid] = True
 
-    for entry in entries:
+    start_idx = state.processed_log_count if state.processed_log_count <= len(entries) else 0
+    for entry in entries[start_idx:]:
         key = _log_entry_key(entry)
         if key in seen:
             continue
@@ -175,7 +198,9 @@ def sync_audit_log_failures(state: ClientState, switcher: SlotSwitcher) -> bool:
         if result == "confirmed":
             if to_release in state.failed_releases:
                 del state.failed_releases[to_release]
+            state.failed_install_bundles.clear()
             state.recording_unmet_since = None
+            state.recording_unmet_last_seen = None
             continue
 
         if result in (
@@ -216,6 +241,9 @@ def sync_audit_log_failures(state: ClientState, switcher: SlotSwitcher) -> bool:
                 repair_no_recorder_only=is_repair_no_rec_only,
             )
 
+    if state.processed_log_count != len(entries):
+        state.processed_log_count = len(entries)
+        changed = True
     return changed
 
 
@@ -226,47 +254,71 @@ def update_recording_timers(
     now_utc: dt.datetime,
     clock_synced: bool,
 ) -> tuple[bool, str, bool]:
-    """Advance R6a/R6b 24 h recording timers via the switcher's own check.
+    """Advance R6a/R6b 24 h recording timers via the switcher's own check (L6).
 
     Returns ``(recording_ok, recording_reason, repair_eligible)``.
-    An unsynchronized clock NEVER advances or triggers either 24 h duration (R6a).
+    An unsynchronized clock NEVER advances or triggers either 24 h duration (R6a),
+    and a gap larger than ``_MAX_CONTINUOUS_SAMPLE_GAP`` (e.g. station powered off)
+    resets the uninterrupted streak (L6).
     """
     rec_ok, rec_reason = switcher.check_recording_health()
     now_iso = utc_now_iso(now_utc)
 
     if rec_ok:
         state.recording_unmet_since = None
+        state.recording_unmet_last_seen = None
         if clock_synced:
-            if state.recording_met_since is None:
+            last_seen = (
+                parse_rfc3339_utc(state.recording_met_last_seen)
+                if state.recording_met_last_seen is not None
+                else None
+            )
+            since = (
+                parse_rfc3339_utc(state.recording_met_since)
+                if state.recording_met_since is not None
+                else None
+            )
+            if (
+                since is None
+                or now_utc < since
+                or (last_seen is not None and now_utc - last_seen > _MAX_CONTINUOUS_SAMPLE_GAP)
+            ):
                 state.recording_met_since = now_iso
-            else:
-                since = parse_rfc3339_utc(state.recording_met_since)
-                if since is None or now_utc < since:
-                    state.recording_met_since = now_iso
-                elif now_utc - since >= REPAIR_CLEAR_HEALTHY_DURATION:
-                    # R6b: remove ONLY failures from --repair runs that failed solely
-                    # because no Recorder recorded; every other failure stays.
-                    to_remove = [
-                        rel
-                        for rel, rec in state.failed_releases.items()
-                        if rec.repair_no_recorder_only
-                    ]
-                    for rel in to_remove:
-                        del state.failed_releases[rel]
+            elif now_utc - since >= REPAIR_CLEAR_HEALTHY_DURATION:
+                # R6b: remove ONLY failures from --repair runs that failed solely
+                # because no Recorder recorded; every other failure stays.
+                to_remove = [
+                    rel for rel, rec in state.failed_releases.items() if rec.repair_no_recorder_only
+                ]
+                for rel in to_remove:
+                    del state.failed_releases[rel]
+            state.recording_met_last_seen = now_iso
         return True, rec_reason, False
 
     # Recording check is unmet.
     state.recording_met_since = None
+    state.recording_met_last_seen = None
     repair_eligible = False
     if clock_synced:
-        if state.recording_unmet_since is None:
+        last_seen = (
+            parse_rfc3339_utc(state.recording_unmet_last_seen)
+            if state.recording_unmet_last_seen is not None
+            else None
+        )
+        since = (
+            parse_rfc3339_utc(state.recording_unmet_since)
+            if state.recording_unmet_since is not None
+            else None
+        )
+        if (
+            since is None
+            or now_utc < since
+            or (last_seen is not None and now_utc - last_seen > _MAX_CONTINUOUS_SAMPLE_GAP)
+        ):
             state.recording_unmet_since = now_iso
-        else:
-            since = parse_rfc3339_utc(state.recording_unmet_since)
-            if since is None or now_utc < since:
-                state.recording_unmet_since = now_iso
-            elif now_utc - since >= REPAIR_UNMET_DURATION:
-                repair_eligible = True
+        elif now_utc - since >= REPAIR_UNMET_DURATION:
+            repair_eligible = True
+        state.recording_unmet_last_seen = now_iso
     return False, rec_reason, repair_eligible
 
 
@@ -488,15 +540,13 @@ def install_spooled_models(
 
 
 def _read_fetch_diagnostics(spool_dir: Path) -> dict[str, Any]:
-    """Read non-authoritative fetch status for diagnostic display ONLY (never for trust)."""
+    """Read non-authoritative fetch status safely (``O_NOFOLLOW``, bounded 64 KiB, L9)."""
     p = spool_dir / "fetch-state.json"
     try:
-        st = os.lstat(p)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return {}
-        doc = json.loads(p.read_text(encoding="utf-8"))
+        raw = _read_spool_regular_bytes(p, max_bytes=65536)
+        doc = json.loads(raw.decode("utf-8"))
         return doc if isinstance(doc, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (ApplySpoolError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
 
 
@@ -550,15 +600,19 @@ def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str,
         platform=env.platform,
     )
     state = read_client_state(env.client_state_path)
+    # L1: remove any stale staged bundle or temp file left by a prior crash/OOM.
+    _cleanup_staging_dir(env.staging_dir)
 
-    # Read non-authoritative fetch diagnostic timestamps (never trusted for decisions).
+    # Read non-authoritative fetch diagnostic timestamps safely (L9: validate RFC 3339).
     fetch_diag = _read_fetch_diagnostics(env.spool_dir)
-    if isinstance(fetch_diag.get("last_check"), str):
-        state.last_check = fetch_diag["last_check"]
+    raw_lc = fetch_diag.get("last_check")
+    if isinstance(raw_lc, str) and parse_rfc3339_utc(raw_lc) is not None:
+        state.last_check = raw_lc
     elif state.last_check is None:
         state.last_check = now_iso
-    if isinstance(fetch_diag.get("last_success"), str):
-        state.last_success = fetch_diag["last_success"]
+    raw_ls = fetch_diag.get("last_success")
+    if isinstance(raw_ls, str) and parse_rfc3339_utc(raw_ls) is not None:
+        state.last_success = raw_ls
 
     # Always inspect switcher status & update-log.jsonl first (R7, R6b).
     slot_status = env.switcher.status()
@@ -818,6 +872,24 @@ def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str,
         use_repair = True
 
     if not already_installed:
+        # L8: avoid re-staging/re-installing the exact same (release, sha256) that already failed
+        # deterministically (install_failed, model_path_conflict, bundle_invalid, mismatch).
+        bundle_fail_key = f"{payload.release}|{payload.bundle.sha256}"
+        prev_install_err = state.failed_install_bundles.get(bundle_fail_key)
+        if prev_install_err is not None:
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="failed",
+                reason=prev_install_err,
+                percent=None,
+                next_window=next_win_iso,
+                repair=use_repair,
+            )
+
         spool_bundle = env.spool_dir / "bundles" / f"{payload.bundle.sha256}.slot.tar"
         part_bundle = spool_bundle.with_name(spool_bundle.name + ".part")
         if not spool_bundle.exists() and not spool_bundle.is_symlink():
@@ -868,6 +940,25 @@ def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str,
                 repair=use_repair,
             )
 
+        # L1: verify data keeps the 3 GiB / 5 % free reserve BEFORE copying into staging.
+        d_total, d_free = env.disk_usage(env.data_dir)
+        reserve = max(
+            MIN_FREE_BYTES_AFTER_DOWNLOAD, int(d_total * MIN_FREE_FRACTION_AFTER_DOWNLOAD)
+        )
+        if d_free - payload.bundle.size_bytes < reserve:
+            return _finalize_and_write_status(
+                env,
+                cfg,
+                state,
+                running_release=running_release,
+                offered_release=offered_release,
+                phase="idle",
+                reason="insufficient_space",
+                percent=None,
+                next_window=next_win_iso,
+                repair=use_repair,
+            )
+
         # Copy spooled bundle into root-owned 0700 staging dir while verifying O_NOFOLLOW,
         # st_nlink == 1, exact signed size, and SHA-256 (D1, R12 anti-swap).
         env.staging_dir.mkdir(parents=True, exist_ok=True)
@@ -909,26 +1000,33 @@ def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str,
             )
             env.switcher.install(staged_bundle, repair=use_repair)
         except ApplySpoolError as exc:
+            if exc.reason in ("model_path_conflict", "bundle_channel_mismatch"):
+                state.failed_install_bundles[bundle_fail_key] = exc.reason
             return _finalize_and_write_status(
                 env,
                 cfg,
                 state,
                 running_release=running_release,
                 offered_release=offered_release,
-                phase="idle",
+                phase=(
+                    "failed"
+                    if exc.reason in ("model_path_conflict", "bundle_channel_mismatch")
+                    else "idle"
+                ),
                 reason=exc.reason,
                 percent=None,
                 next_window=next_win_iso,
                 repair=use_repair,
             )
         except BundleVerificationError:
+            state.failed_install_bundles[bundle_fail_key] = "bundle_invalid"
             return _finalize_and_write_status(
                 env,
                 cfg,
                 state,
                 running_release=running_release,
                 offered_release=offered_release,
-                phase="idle",
+                phase="failed",
                 reason="bundle_invalid",
                 percent=None,
                 next_window=next_win_iso,
@@ -944,13 +1042,15 @@ def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str,
                     else "install_failed"
                 )
             )
+            if reason_code == "install_failed":
+                state.failed_install_bundles[bundle_fail_key] = reason_code
             return _finalize_and_write_status(
                 env,
                 cfg,
                 state,
                 running_release=running_release,
                 offered_release=offered_release,
-                phase="idle",
+                phase="failed" if reason_code == "install_failed" else "idle",
                 reason=reason_code,
                 percent=None,
                 next_window=next_win_iso,
@@ -1037,9 +1137,12 @@ def run_retry(env: ApplyEnvironment, *, release: str | None = None) -> dict[str,
 
     if release is not None:
         cleared = [release] if state.failed_releases.pop(release, None) is not None else []
+        for k in [k for k in state.failed_install_bundles if k.startswith(f"{release}|")]:
+            del state.failed_install_bundles[k]
     else:
         cleared = sorted(state.failed_releases.keys())
         state.failed_releases.clear()
+        state.failed_install_bundles.clear()
 
     if state.phase == "failed":
         state.phase = "idle"

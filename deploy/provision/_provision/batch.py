@@ -961,13 +961,14 @@ def _validate_update_window(
         )
         return None
     duration = (24 * 60 - start_m + end_m) if end_m < start_m else (end_m - start_m)
-    if duration < 20:
+    if duration < 30:
         issues.append(
             ValidationIssue(
                 line,
                 field,
                 "invalid_value",
-                f"update_window {raw!r} must be at least 20 minutes long",
+                f"update_window {raw!r} must be at least 30 minutes long "
+                "(client requires >= 20 minutes remaining)",
             )
         )
         return None

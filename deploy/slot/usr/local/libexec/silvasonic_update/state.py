@@ -76,9 +76,13 @@ class ClientState:
     schema_version: int = CLIENT_STATE_SCHEMA_VERSION
     sequences: dict[str, int] = field(default_factory=dict)
     failed_releases: dict[str, FailedReleaseRecord] = field(default_factory=dict)
+    failed_install_bundles: dict[str, str] = field(default_factory=dict)
     processed_log_keys: list[str] = field(default_factory=list)
+    processed_log_count: int = 0
     recording_unmet_since: str | None = None
+    recording_unmet_last_seen: str | None = None
     recording_met_since: str | None = None
+    recording_met_last_seen: str | None = None
     consecutive_failures: int = 0
     next_attempt_at: str | None = None
     last_check: str | None = None
@@ -97,9 +101,13 @@ class ClientState:
             "failed_releases": {
                 rel: asdict(rec) for rel, rec in sorted(self.failed_releases.items())
             },
+            "failed_install_bundles": dict(sorted(self.failed_install_bundles.items())),
             "processed_log_keys": self.processed_log_keys[-_MAX_PROCESSED_LOG_KEYS:],
+            "processed_log_count": self.processed_log_count,
             "recording_unmet_since": self.recording_unmet_since,
+            "recording_unmet_last_seen": self.recording_unmet_last_seen,
             "recording_met_since": self.recording_met_since,
+            "recording_met_last_seen": self.recording_met_last_seen,
             "consecutive_failures": self.consecutive_failures,
             "next_attempt_at": self.next_attempt_at,
             "last_check": self.last_check,
@@ -133,11 +141,24 @@ class ClientState:
                 if isinstance(rel, str) and rel and isinstance(rec, dict):
                     failed[rel] = FailedReleaseRecord.from_dict(rec, release=rel)
 
+        raw_fib = data.get("failed_install_bundles")
+        failed_install_bundles: dict[str, str] = {}
+        if isinstance(raw_fib, dict):
+            for k, v in raw_fib.items():
+                if isinstance(k, str) and k and isinstance(v, str) and v:
+                    failed_install_bundles[k] = v
+
         raw_keys = data.get("processed_log_keys")
         keys = (
             [k for k in raw_keys if isinstance(k, str)][-_MAX_PROCESSED_LOG_KEYS:]
             if isinstance(raw_keys, list)
             else []
+        )
+        raw_lc = data.get("processed_log_count", 0)
+        log_count = (
+            raw_lc
+            if isinstance(raw_lc, int) and not isinstance(raw_lc, bool) and raw_lc >= 0
+            else 0
         )
 
         raw_cf = data.get("consecutive_failures", 0)
@@ -166,15 +187,27 @@ class ClientState:
             schema_version=CLIENT_STATE_SCHEMA_VERSION,
             sequences=seqs,
             failed_releases=failed,
+            failed_install_bundles=failed_install_bundles,
             processed_log_keys=keys,
+            processed_log_count=log_count,
             recording_unmet_since=(
                 data.get("recording_unmet_since")
                 if isinstance(data.get("recording_unmet_since"), str)
                 else None
             ),
+            recording_unmet_last_seen=(
+                data.get("recording_unmet_last_seen")
+                if isinstance(data.get("recording_unmet_last_seen"), str)
+                else None
+            ),
             recording_met_since=(
                 data.get("recording_met_since")
                 if isinstance(data.get("recording_met_since"), str)
+                else None
+            ),
+            recording_met_last_seen=(
+                data.get("recording_met_last_seen")
+                if isinstance(data.get("recording_met_last_seen"), str)
                 else None
             ),
             consecutive_failures=cf,
