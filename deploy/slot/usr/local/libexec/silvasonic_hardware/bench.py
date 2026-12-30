@@ -1094,7 +1094,7 @@ def check_power(
 
     if expected.power == "poe":
         cur_text = (
-            f"{max_cur} mA negotiated" if isinstance(max_cur, int) else "USB-C current not reported"
+            f"{max_cur} mA reported" if isinstance(max_cur, int) else "USB-C current not reported"
         )
         if flags_unreadable:
             return _make_check(
