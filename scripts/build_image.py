@@ -248,6 +248,7 @@ FIXED_ACCOUNTS: tuple[FixedAccount, ...] = (
     FixedAccount(name="caddy", uid=451, gid=451),
     FixedAccount(name="systemd-timesync", uid=452, gid=452),
     FixedAccount(name="systemd-journal", uid=None, gid=453),
+    FixedAccount(name="silvasonic-update-fetch", uid=454, gid=454),
     FixedAccount(name="station", uid=1000, gid=1000),
 )
 
@@ -373,6 +374,7 @@ _REQUIRED_EXECUTABLE_HELPERS: tuple[str, ...] = (
     "usr/local/sbin/silvasonic-wifi-watchdog.py",
     "usr/local/sbin/silvasonic-slot",
     "usr/local/sbin/silvasonic-hardware",
+    "usr/local/sbin/silvasonic-update",
 )
 
 #: Slot switcher units installed from ``deploy/slot`` and checked statically (AB3b R2).
@@ -418,6 +420,27 @@ _REQUIRED_HARDWARE_LIB_FILES: tuple[str, ...] = (
     "usr/local/libexec/silvasonic_hardware/cli.py",
     "usr/local/libexec/silvasonic_hardware/inventory.py",
     "usr/local/libexec/silvasonic_hardware/bench.py",
+)
+
+#: Pull-update client units and library files installed from ``deploy/slot`` (up2 R10).
+REQUIRED_UPDATE_UNITS: tuple[str, ...] = (
+    "silvasonic-update.timer",
+    "silvasonic-update-fetch.service",
+    "silvasonic-update-apply.service",
+)
+
+REQUIRED_UPDATE_ENABLED_UNITS: dict[str, str] = {
+    "silvasonic-update.timer": "timers.target.wants",
+}
+
+_REQUIRED_UPDATE_LIB_FILES: tuple[str, ...] = (
+    "usr/local/libexec/silvasonic_update/__init__.py",
+    "usr/local/libexec/silvasonic_update/config.py",
+    "usr/local/libexec/silvasonic_update/judge.py",
+    "usr/local/libexec/silvasonic_update/state.py",
+    "usr/local/libexec/silvasonic_update/fetch.py",
+    "usr/local/libexec/silvasonic_update/apply.py",
+    "usr/local/libexec/silvasonic_update/cli.py",
 )
 
 _VALID_PERSISTENCE_KINDS: frozenset[str] = frozenset(
@@ -2521,17 +2544,63 @@ def check_root_static(
         elif (helper_path.stat().st_mode & 0o111) != 0o111:
             findings.append(f"helper script /{helper_rel} is not executable")
 
-    # 7c. Slot switcher & hardware library, units, and links from deploy/slot (AB3b R2, hw1 R8).
-    for lib_rel in (*_REQUIRED_SLOT_LIB_FILES, *_REQUIRED_HARDWARE_LIB_FILES):
+    # 7c. Slot switcher, hardware & update library, units, and links (AB3b R2, hw1 R8, up2 R10).
+    for lib_rel in (
+        *_REQUIRED_SLOT_LIB_FILES,
+        *_REQUIRED_HARDWARE_LIB_FILES,
+        *_REQUIRED_UPDATE_LIB_FILES,
+    ):
         if not (root / lib_rel).is_file():
-            findings.append(f"missing slot/hardware library file /{lib_rel}")
+            findings.append(f"missing slot/hardware/update library file /{lib_rel}")
 
-    for unit in (*REQUIRED_SLOT_UNITS, *REQUIRED_HARDWARE_UNITS):
+    for unit in (*REQUIRED_SLOT_UNITS, *REQUIRED_HARDWARE_UNITS, *REQUIRED_UPDATE_UNITS):
         if _find_unit_target_in_root(root, unit) is None:
-            findings.append(f"missing or masked slot/hardware unit {unit}")
+            findings.append(f"missing or masked slot/hardware/update unit {unit}")
+
+    # 7d. Parsed section + drop-in privilege-separation & Recorder-safety checks (up2 R10, M3).
+    slot_libexec = (
+        Path(__file__).resolve().parent.parent / "deploy" / "slot" / "usr" / "local" / "libexec"
+    )
+    if str(slot_libexec) not in sys.path:
+        sys.path.insert(0, str(slot_libexec))
+    from silvasonic_slot import units as slot_units
+
+    findings.extend(slot_units.validate_update_units_in_root(root, require_present=True))
+
+    # 7e. Boot-time tmpfiles.d creator for every /data ReadWritePaths= of shipped units (up2 H1).
+    tmpfiles_entries: dict[str, tuple[str, str, str]] = {}
+    for tf_dir in (root / "etc" / "tmpfiles.d", root / "usr" / "lib" / "tmpfiles.d"):
+        if not tf_dir.is_dir():
+            continue
+        for conf in sorted(tf_dir.glob("*.conf")):
+            for raw_line in conf.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parts = stripped.split()
+                if len(parts) >= 5 and parts[0] in ("d", "D"):
+                    tmpfiles_entries[parts[1]] = (
+                        parts[2].lstrip(":"),
+                        parts[3].lstrip(":"),
+                        parts[4].lstrip(":"),
+                    )
+    spool_entry = tmpfiles_entries.get("/data/update-spool")
+    if spool_entry is None:
+        findings.append(
+            "missing tmpfiles.d entry creating /data/update-spool for silvasonic-update-fetch"
+        )
+    elif spool_entry != ("0750", "silvasonic-update-fetch", "silvasonic-update-fetch"):
+        findings.append(
+            "tmpfiles.d entry for /data/update-spool must be "
+            f"0750 silvasonic-update-fetch:silvasonic-update-fetch, got {spool_entry}"
+        )
 
     resolved_root = root.resolve()
-    all_slot_enabled = {**REQUIRED_SLOT_ENABLED_UNITS, **REQUIRED_HARDWARE_ENABLED_UNITS}
+    all_slot_enabled = {
+        **REQUIRED_SLOT_ENABLED_UNITS,
+        **REQUIRED_HARDWARE_ENABLED_UNITS,
+        **REQUIRED_UPDATE_ENABLED_UNITS,
+    }
     for unit, wants_dir_name in sorted(all_slot_enabled.items()):
         link = sys_dir / wants_dir_name / unit
         if not link.is_symlink():

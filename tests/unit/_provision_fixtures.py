@@ -23,6 +23,7 @@ DEFAULT_PASSWD_TEXT = (
     "silvasonic:x:450:450:Silvasonic:/var/lib/silvasonic:/usr/sbin/nologin\n"
     "caddy:x:451:451:Caddy:/var/lib/caddy:/usr/sbin/nologin\n"
     "systemd-timesync:x:452:452:systemd Time Synchronization:/:/usr/sbin/nologin\n"
+    "silvasonic-update-fetch:x:454:454:Update Fetcher:/data/update-spool:/usr/sbin/nologin\n"
     "station:x:1000:1000:Station Operator:/home/station:/bin/bash\n"
 )
 
@@ -32,6 +33,7 @@ DEFAULT_GROUP_TEXT = (
     "caddy:x:451:\n"
     "systemd-timesync:x:452:\n"
     "systemd-journal:x:453:\n"
+    "silvasonic-update-fetch:x:454:\n"
     "station:x:1000:\n"
 )
 

@@ -663,9 +663,9 @@ class TestNegativeBundlesAndEvaluators:
     def test_case2_persistence_table_coverage_fails_on_unknown_row_and_missing_bind(
         self, tmp_path: Path
     ) -> None:
-        # Real persistence.tsv has full coverage (17 non-image/non-absent rows).
+        # Real persistence.tsv has full coverage (18 non-image/non-absent rows).
         active = validate_persistence_table_coverage(_PERSISTENCE_TSV)
-        assert len(active) == 17
+        assert len(active) == 18
 
         # Seeded unknown row in persistence.tsv MUST fail loudly!
         mutated_tsv = tmp_path / "persistence.tsv"
@@ -682,6 +682,7 @@ class TestNegativeBundlesAndEvaluators:
             "station_id": "11111111-2222-3333-4444-555555555555",
             "data_root_marker": "data-ok",
             "update_marker": "upd-ok",
+            "update_spool_marker": "spool-ok",
             "wifi_profile": "case2-wifi.nmconnection",
             "nm_state_marker": "nm-ok",
             "rfkill_marker": "rf-ok",
@@ -821,6 +822,7 @@ class TestNegativeBundlesAndEvaluators:
             "station_id": "11111111-2222-3333-4444-555555555555",
             "data_root_marker": "data-ok",
             "update_marker": "upd-ok",
+            "update_spool_marker": "spool-ok",
             "wifi_profile": "case2-wifi.nmconnection",
             "nm_state_marker": "nm-ok",
             "rfkill_marker": "rf-ok",
@@ -1261,6 +1263,7 @@ class TestNegativeBundlesAndEvaluators:
             "station_id": "11111111-2222-3333-4444-555555555555",
             "data_root_marker": "data-ok",
             "update_marker": "upd-ok",
+            "update_spool_marker": "spool-ok",
             "wifi_profile": "case2-wifi.nmconnection",
             "nm_state_marker": "nm-ok",
             "rfkill_marker": "rf-ok",

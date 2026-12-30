@@ -309,6 +309,15 @@ def web_build_is_fresh(repo_root: Path) -> bool:
     return True
 
 
+def derive_higher_version(version: str) -> str:
+    """Return a SemVer above ``version`` with the same length (next major version)."""
+    major, dot, rest = version.partition(".")
+    higher = f"{int(major) + 1}{dot}{rest}"
+    if len(higher) != len(version):
+        raise BoxError(f"no higher version of the same length for {version!r}")
+    return higher
+
+
 def derive_second_commit(commit: str) -> str:
     """Derive a deterministic, valid 40-hex commit SHA whose 8-char prefix differs."""
     clean = commit.strip().lower()
@@ -524,6 +533,7 @@ def repack_bundle(
     output_dir: Path,
     *,
     new_commit: str | None = None,
+    new_version: str | None = None,
     modified_files: Mapping[str, bytes] | None = None,
     extra_files: Mapping[str, tuple[bytes, bool, str]] | None = None,
     drop_files: frozenset[str] | set[str] | None = None,
@@ -535,6 +545,7 @@ def repack_bundle(
 
     Streams unmodified tar members directly from the decompressed archive so
     repacking a full Stage 2 tarball finishes in seconds with bounded memory.
+    ``new_version`` must have the length of the old one: the id is patched into binaries.
     """
     if new_commit is not None:
         cleaned_commit = new_commit.strip().lower()
@@ -566,7 +577,8 @@ def repack_bundle(
             old_commit = str(manifest["commit"])
             target_commit = cleaned_commit or old_commit
             old_release_id = f"{version}+{old_commit[:8]}"
-            new_release_id = f"{version}+{target_commit[:8]}"
+            target_version = new_version or version
+            new_release_id = f"{target_version}+{target_commit[:8]}"
             arch_token = _arch_token_from_target(str(manifest["target_arch"]))
 
             artifact_by_path: dict[str, dict[str, Any]] = {
@@ -629,6 +641,7 @@ def repack_bundle(
                     "executable": is_exec,
                 }
 
+            manifest["version"] = target_version
             manifest["commit"] = target_commit
             manifest["artifacts"] = [artifact_by_path[k] for k in sorted(artifact_by_path)]
             if models_override is not None:

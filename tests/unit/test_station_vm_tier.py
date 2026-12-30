@@ -359,6 +359,7 @@ class TestVmSuiteWiring:
             "test_slot_first_boot.py",
             "test_provision_write_vm.py",
             "test_network_helper_vm.py",
+            "test_pull_update_vm.py",
             "test_slot_rehearsal_faults.py",
             "test_convert_steps_6_to_11.py",
         ):
@@ -371,6 +372,7 @@ class TestVmSuiteWiring:
         cmd = test_runner.cmd_vm_slots()
         assert "--offline" in cmd and "--no-sync" in cmd
         assert "tests/vm/test_slot_rehearsal.py" in cmd
+        assert "tests/vm/test_pull_update_vm.py" in cmd
 
         justfile = (_ROOT / "justfile").read_text(encoding="utf-8")
         assert "build-vm-slots" in justfile
