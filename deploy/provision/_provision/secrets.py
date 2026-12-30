@@ -248,7 +248,12 @@ def assert_clean_subprocess_args(
                     "refusing to pass secret-like literal to child process in environment "
                     f"variable {key}"
                 )
-    return sanitized_child_env(env, redactor=redactor)
+    clean_env = sanitized_child_env(env, redactor=redactor)
+    if Path(cmd[0]).name == "sudo":
+        # L-B: force C locale so sudo stderr ("a password is required") is never localized.
+        clean_env["LC_ALL"] = "C"
+        clean_env.pop("LANGUAGE", None)
+    return clean_env
 
 
 def run_clean_subprocess(

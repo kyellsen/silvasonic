@@ -55,7 +55,11 @@ if str(_PROVISION_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROVISION_ROOT))
 
 from _provision import disks, ensure_repo_import_paths  # noqa: E402
-from _provision.secrets import SecretRedactor, run_clean_subprocess  # noqa: E402
+from _provision.secrets import (  # noqa: E402
+    SecretRedactor,
+    assert_clean_subprocess_args,
+    run_clean_subprocess,
+)
 
 ensure_repo_import_paths()
 
@@ -957,6 +961,83 @@ def _debugfs_cat_bytes(
             f"{'; '.join(stderr_lines) or f'exit {proc.returncode}'}"
         )
     return proc.stdout
+
+
+def _debugfs_hash_file(
+    ext4_target: str,
+    inner_path: str,
+    *,
+    redactor: SecretRedactor | None = None,
+    timeout_s: float = 300.0,
+) -> tuple[int, str]:
+    """Stream ``debugfs -R 'cat ...'`` in 1 MiB chunks and return ``(size_bytes, sha256)`` (M-B)."""
+    safe_path = _assert_safe_debugfs_path(inner_path)
+    argv = ["debugfs", "-R", f'cat "{safe_path}"', ext4_target]
+    clean_env = assert_clean_subprocess_args(argv, redactor=redactor)
+    with subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=clean_env,
+    ) as popen:
+        out_stream = popen.stdout
+        err_stream = popen.stderr
+        assert out_stream is not None and err_stream is not None
+        stderr_chunks: list[bytes] = []
+
+        def _drain_err() -> None:
+            stderr_chunks.append(err_stream.read())
+
+        err_thread = threading.Thread(target=_drain_err, daemon=True)
+        err_thread.start()
+        digest = hashlib.sha256()
+        total_len = 0
+        deadline = time.monotonic() + timeout_s
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    with contextlib.suppress(OSError):
+                        popen.kill()
+                    raise ReadbackError(
+                        f"debugfs streamed read-back timed out after {timeout_s:.0f}s "
+                        f"for {inner_path}"
+                    )
+                chunk = out_stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                total_len += len(chunk)
+            remaining = max(1.0, deadline - time.monotonic())
+            returncode = popen.wait(timeout=remaining)
+            err_thread.join(timeout=5.0)
+        except subprocess.TimeoutExpired as exc:
+            with contextlib.suppress(OSError):
+                popen.kill()
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                popen.wait(timeout=2.0)
+            raise ReadbackError(
+                f"debugfs streamed read-back timed out after {timeout_s:.0f}s for {inner_path}"
+            ) from exc
+        finally:
+            if popen.poll() is None:
+                with contextlib.suppress(OSError):
+                    popen.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    popen.wait(timeout=2.0)
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        if redactor is not None:
+            stderr_text = redactor.redact(stderr_text)
+        stderr_lines = [
+            line.strip()
+            for line in stderr_text.splitlines()
+            if line.strip() and not _DEBUGFS_BANNER_RE.match(line.strip())
+        ]
+        if returncode != 0 or stderr_lines:
+            raise ReadbackError(
+                f"debugfs read-back failed for {inner_path}: "
+                f"{'; '.join(stderr_lines) or f'exit {returncode}'}"
+            )
+        return total_len, digest.hexdigest()
 
 
 def _parse_debugfs_stat_blocks(
@@ -1879,13 +1960,17 @@ def execute_write_plan(
                 owner_cmds.append(f'set_inode_field "{safe_inner}" mode 0{full_mode:o}')
 
             if owner_cmds:
-                _run_debugfs_script(
+                _write_out, write_errs = _run_debugfs_script(
                     data_target,
                     owner_cmds,
                     write=True,
                     work_dir=work_dir,
                     redactor=redactor,
                 )
+                if write_errs:
+                    raise WriterChildError(
+                        f"debugfs write/metadata errors on data partition: {'; '.join(write_errs)}"
+                    )
         images_seconds += time.monotonic() - t_w
         images_bytes += model_bytes_written
 
@@ -1946,6 +2031,24 @@ def execute_write_plan(
                         f"(expected {len(expected_bytes)} B, got {len(actual_bytes)} B)"
                     )
                 rb_bytes_total += len(actual_bytes)
+
+            # M-B: stream every off-RAM model file back from the uncached ext4 partition and
+            # verify exact byte length and SHA-256 against the manifest (bounded 1 MiB buffer).
+            for mf in plan.model_files:
+                got_len, got_sha = _debugfs_hash_file(
+                    data_target, f"/{mf.rel_path}", redactor=redactor
+                )
+                if got_len != mf.size_bytes:
+                    raise ReadbackError(
+                        f"model read-back size mismatch for /{mf.rel_path} "
+                        f"(expected {mf.size_bytes} B, got {got_len} B)"
+                    )
+                if got_sha != mf.sha256:
+                    raise ReadbackError(
+                        f"model read-back SHA-256 mismatch for /{mf.rel_path} "
+                        f"(expected {mf.sha256}, got {got_sha})"
+                    )
+                rb_bytes_total += got_len
 
         # Re-hash all four slot partitions after data creation (R5).
         recheck_specs = (

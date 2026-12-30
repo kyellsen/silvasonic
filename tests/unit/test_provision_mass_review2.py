@@ -278,7 +278,7 @@ class TestMassReview2Findings:
             out, errs = real_run_debugfs(
                 ext4_target, commands, write=write, work_dir=work_dir, redactor=redactor
             )
-            if write and any("write " in str(c) for c in commands):
+            if write and any("birdnet/model.bin" in str(c) for c in commands):
                 return out, [*errs, "write: Could not allocate block in ext2 filesystem"]
             return out, errs
 
@@ -310,7 +310,7 @@ class TestMassReview2Findings:
         def _truncate_before_write_debugfs(
             ext4_target: str, commands: Any, *, write: bool, work_dir: Path, redactor: Any = None
         ) -> tuple[str, list[str]]:
-            if write and any("write " in str(c) for c in commands):
+            if write and any("birdnet/model.bin" in str(c) for c in commands):
                 cached_model_path.write_bytes(orig_bytes[:1024])
             return real_run_debugfs(
                 ext4_target, commands, write=write, work_dir=work_dir, redactor=redactor

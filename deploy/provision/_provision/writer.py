@@ -287,6 +287,10 @@ def run_sudo_inspector(
     runner: disks.SubprocessRunner | None = None,
     sudo_non_interactive: bool = False,
     shield_sigint: bool = False,
+    popen_register: PopenRegisterFn | None = None,
+    stop_check: Callable[[], bool] | None = None,
+    timeout_s: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> DiskInspection:
     """Spawn the read-only root inspector via ``sudo writer_child.py --inspect`` (chief_2 #1)."""
     sudo_prefix = ["sudo", "-n"] if sudo_non_interactive else ["sudo"]
@@ -311,6 +315,8 @@ def run_sudo_inspector(
             out_stream = popen.stdout
             err_stream = popen.stderr
             assert out_stream is not None and err_stream is not None
+            if popen_register is not None:
+                popen_register(popen)
             stdout_chunks: list[bytes] = []
             stderr_chunks: list[bytes] = []
 
@@ -321,10 +327,27 @@ def run_sudo_inspector(
             t_err = threading.Thread(target=_drain, args=(err_stream, stderr_chunks), daemon=True)
             t_out.start()
             t_err.start()
+            started_at = monotonic()
             try:
-                returncode = popen.wait()
-                t_out.join()
-                t_err.join()
+                if stop_check is None and timeout_s is None:
+                    returncode = popen.wait()
+                else:
+                    while True:
+                        if stop_check is not None and stop_check():
+                            stop_child_via_stdin_and_signal(popen)
+                            raise WriteError("privileged disk inspection cancelled")
+                        if timeout_s is not None and (monotonic() - started_at) >= timeout_s:
+                            stop_child_via_stdin_and_signal(popen)
+                            raise WriteError(
+                                f"privileged disk inspection timed out after {timeout_s:.0f}s"
+                            )
+                        try:
+                            returncode = popen.wait(timeout=0.1)
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                t_out.join(timeout=2.0)
+                t_err.join(timeout=2.0)
             finally:
                 if popen.poll() is None:
                     stop_child_via_stdin_and_signal(popen)
@@ -342,6 +365,8 @@ def run_sudo_inspector(
                     if stdin_stream is not None:
                         with contextlib.suppress(OSError, ValueError):
                             stdin_stream.close()
+                if popen_register is not None:
+                    popen_register(None)
             proc = subprocess.CompletedProcess(
                 cmd, returncode, b"".join(stdout_chunks), b"".join(stderr_chunks)
             )

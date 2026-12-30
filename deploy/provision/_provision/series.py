@@ -63,6 +63,9 @@ DEFAULT_SUDO_REFRESH_INTERVAL_S: float = 60.0
 #: Default maximum wall time for a single series command on the injected clock (mass1 R12).
 DEFAULT_SERIES_MAX_WAIT_S: float = 24.0 * 3600.0
 
+#: Maximum time allowed for a single privileged disk inspection in series mode (M-C).
+DEFAULT_INSPECT_TIMEOUT_S: float = 120.0
+
 
 class SeriesError(RuntimeError):
     """Base error for ``write-many``, ``bootloader``, and ``labels`` operations."""
@@ -180,6 +183,55 @@ class SudoSession:
 
 
 # ── R6: Labels CSV export ────────────────────────────────────────────────────
+
+
+def _validate_labels_out_path(out_path: Path) -> None:
+    """Verify *out_path* is a usable regular-file destination before starting (L-A)."""
+    if out_path.is_symlink():
+        raise SeriesError(f"refusing symlink labels destination: {out_path}")
+    if out_path.exists() and not out_path.is_file():
+        raise SeriesError(f"labels destination is not a regular file: {out_path}")
+
+    # Check the target parent directory (or nearest existing ancestor if parent will be created).
+    parent = out_path.parent
+    check_dir = parent
+    while not check_dir.exists() and check_dir != check_dir.parent:
+        check_dir = check_dir.parent
+    if not check_dir.is_dir():
+        raise SeriesError(f"labels parent path is not a directory: {check_dir}")
+    probe = check_dir / f".silvasonic-labels-probe.{os.getpid()}.{threading.get_ident()}"
+    try:
+        fd = os.open(
+            probe,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+        os.close(fd)
+    except OSError as exc:
+        raise SeriesError(
+            f"labels destination directory {check_dir} is not writable: {exc}"
+        ) from exc
+    finally:
+        with contextlib.suppress(OSError):
+            probe.unlink(missing_ok=True)
+
+
+def _snapshot_reader_baseline(
+    facts_reader: disks.DiskFactsReader,
+    *,
+    sleep_fn: Callable[[float], None],
+    max_attempts: int = 3,
+) -> list[disks.DiskInfo]:
+    """Read reader baseline disks with bounded retry, failing closed on error (M-A)."""
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            return list(facts_reader())
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts:
+                sleep_fn(0.1)
+    raise SeriesError(f"cannot read initial disk list before starting series: {last_exc}")
 
 
 def write_labels_csv(
@@ -346,6 +398,7 @@ class SeriesWriteResult:
     exit_code: int
     labels_path: str | None = None
     follow_result: lifecycle.BatchFollowResult | None = None
+    deadline_reached: bool = False
 
     def to_summary_dict(self) -> dict[str, Any]:
         """Serialize the end summary event for ``--json`` (R5)."""
@@ -376,6 +429,8 @@ class SeriesWriteResult:
                 },
             },
         }
+        if self.deadline_reached:
+            out["deadline_reached"] = True
         if self.labels_path is not None:
             out["labels_path"] = self.labels_path
         if self.follow_result is not None:
@@ -633,6 +688,8 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
 
     if result.labels_path is not None:
         lines.append(f"  Labels CSV:     {result.labels_path}")
+    if result.deadline_reached:
+        lines.append("  Status:         ended at series time limit (deadline reached)")
     return "\n".join(lines)
 
 
@@ -873,6 +930,8 @@ def write_many(
         raise SeriesError(f"--count must be at least 1, got {count}")
     if source == "readers" and bootloader_mode is not None:
         raise SeriesError("--bootloader only applies to --source usb")
+    if labels_out is not None:
+        _validate_labels_out_path(labels_out)
 
     redactor = SecretRedactor()
     ask = confirm_fn if confirm_fn is not None else (prompt_stderr if json_mode else input)
@@ -981,11 +1040,11 @@ def write_many(
         else:
             readers_bundle_has_bl = False
 
-    # 2. Snapshot pre-confirmation disks BEFORE asking (M4), then ONE confirmation (D2, D3, D3a).
-    pre_confirm_disks: list[disks.DiskInfo] = []
+    # 2. Snapshot pre-confirmation disks BEFORE asking AND immediately AFTER the answer (M4, M-A),
+    #    retrying transient lsblk errors and failing closed rather than using an empty baseline.
+    pre_disks_before: list[disks.DiskInfo] = []
     if source == "readers":
-        with contextlib.suppress(Exception):
-            pre_confirm_disks = list(facts_reader())
+        pre_disks_before = _snapshot_reader_baseline(facts_reader, sleep_fn=sleep_fn)
 
     prompt = _build_series_confirmation_prompt(
         spec=spec,
@@ -1002,6 +1061,14 @@ def write_many(
     answer = ask(prompt).strip().lower()
     if answer not in {"y", "yes"}:
         raise SeriesAbortedError("write-many cancelled by operator; no medium touched")
+
+    pre_confirm_disks: list[disks.DiskInfo] = []
+    if source == "readers":
+        pre_disks_after = _snapshot_reader_baseline(facts_reader, sleep_fn=sleep_fn)
+        merged_pre: dict[str, disks.DiskInfo] = {}
+        for d in (*pre_disks_before, *pre_disks_after):
+            merged_pre[d.real_path] = d
+        pre_confirm_disks = list(merged_pre.values())
 
     # 3. Resolve runtime secrets ONCE per batch in memory only (R4).
     gw_secrets, wifi_secrets = _resolve_batch_secrets_once(
@@ -1057,6 +1124,7 @@ def write_many(
     rejected_records: list[SeriesRejectedRecord] = []
     reader_bytes_and_seconds: dict[str, list[tuple[int, float]]] = {}
     hard_stop_event = threading.Event()
+    deadline_reached_flag = [False]
     soft_stop_announced = False
     hard_stop_announced = False
 
@@ -1123,11 +1191,17 @@ def write_many(
                 redactor=redactor,
                 _allow_sparse_file_for_tests=True,
             )
+        remaining_s = max(1.0, max_wait_s - max(0.0, monotonic() - run_start))
+        inspect_timeout = min(DEFAULT_INSPECT_TIMEOUT_S, remaining_s)
         return writer.run_sudo_inspector(
             dev_path,
             redactor=redactor,
             sudo_non_interactive=True,
             shield_sigint=True,
+            popen_register=_register_popen,
+            stop_check=hard_stop_event.is_set,
+            timeout_s=inspect_timeout,
+            monotonic=monotonic,
         )
 
     def _handle_sudo_reauth_if_needed(active_threads: Mapping[str, threading.Thread]) -> bool:
@@ -1196,6 +1270,8 @@ def write_many(
                 check_interrupts=_check_interrupts,
                 handle_sudo_reauth=_handle_sudo_reauth_if_needed,
                 hard_stop_event=hard_stop_event,
+                sigint_counts=sigint_counts,
+                deadline_reached_flag=deadline_reached_flag,
                 pre_confirm_disks=pre_confirm_disks,
                 stop_check=stop_check,
                 max_wait_s=max_wait_s,
@@ -1255,6 +1331,7 @@ def write_many(
                 handle_sudo_reauth=_handle_sudo_reauth_if_needed,
                 hard_stop_event=hard_stop_event,
                 sigint_counts=sigint_counts,
+                deadline_reached_flag=deadline_reached_flag,
                 stop_check=stop_check,
                 max_wait_s=max_wait_s,
                 max_polls=max_polls,
@@ -1273,9 +1350,6 @@ def write_many(
         lp, batch_id=spec.batch_id, candidates=candidates
     )
 
-    if labels_out is not None:
-        write_labels_csv(batch_path, labels_out, redactor=redactor)
-
     avg_s = (
         sum(r.seconds for r in written_records) / len(written_records) if written_records else None
     )
@@ -1290,9 +1364,10 @@ def write_many(
             mb_per_s_by_reader[slot_lbl] = (tot_b / 1_000_000.0) / tot_s
 
     was_interrupted = sigint_counts[0] > 0
+    deadline_reached = deadline_reached_flag[0]
     if was_interrupted:
         exit_code = 130
-    elif len(written_records) < target_count and failed_records:
+    elif len(written_records) < target_count and (deadline_reached or failed_records):
         exit_code = 3
     else:
         exit_code = 0
@@ -1320,8 +1395,41 @@ def write_many(
         exit_code=exit_code,
         labels_path=str(labels_out) if labels_out is not None else None,
         follow_result=None,
+        deadline_reached=deadline_reached,
     )
+    # L-A: emit the end summary BEFORE writing labels so an unexpected late labels I/O error
+    # never loses the summary table, MB/s figures, or JSON summary event.
     display.emit_summary(result)
+
+    if labels_out is not None:
+        try:
+            write_labels_csv(batch_path, labels_out, redactor=redactor)
+        except Exception as exc:
+            err_msg = sanitize_terminal_text(redactor.redact(str(exc)))
+            display.emit_event(
+                {"event": "labels_error", "path": str(labels_out), "message": err_msg},
+                plain_message=(
+                    f"Error: could not write labels CSV {labels_out}: {err_msg} "
+                    f"(run 'provision.py labels {batch_path} --out <file.csv>' to export it)."
+                ),
+            )
+            result = SeriesWriteResult(
+                batch_id=result.batch_id,
+                source=result.source,
+                written=result.written,
+                failed=result.failed,
+                rejected=result.rejected,
+                left_over=result.left_over,
+                elapsed_seconds=result.elapsed_seconds,
+                avg_seconds_per_card=result.avg_seconds_per_card,
+                cards_per_hour=result.cards_per_hour,
+                mb_per_s_by_reader=result.mb_per_s_by_reader,
+                interrupted=result.interrupted,
+                exit_code=result.exit_code if result.exit_code != 0 else 1,
+                labels_path=None,
+                follow_result=result.follow_result,
+                deadline_reached=result.deadline_reached,
+            )
 
     if should_follow and not was_interrupted:
         follow_stream = sys.stderr if json_mode else (output_stream or sys.stdout)
@@ -1367,6 +1475,7 @@ def write_many(
             exit_code=result.exit_code,
             labels_path=result.labels_path,
             follow_result=follow_res,
+            deadline_reached=result.deadline_reached,
         )
 
     return result
@@ -1412,6 +1521,8 @@ def _run_readers_loop(
     check_interrupts: Callable[[int], tuple[bool, bool]],
     handle_sudo_reauth: Callable[[Mapping[str, threading.Thread]], bool],
     hard_stop_event: threading.Event,
+    sigint_counts: list[int],
+    deadline_reached_flag: list[bool],
     pre_confirm_disks: Sequence[disks.DiskInfo],
     stop_check: Callable[[], bool] | None,
     max_wait_s: float,
@@ -1429,7 +1540,7 @@ def _run_readers_loop(
     )
     device_to_rid: dict[str, str] = {}
     reader_state: dict[
-        str, Literal["idle", "baseline_occupied", "writing", "awaiting_removal"]
+        str, Literal["idle", "baseline_occupied", "inspecting", "writing", "awaiting_removal"]
     ] = {}
     reader_numbers: dict[str, int] = {}
     next_reader_num = 1
@@ -1477,12 +1588,126 @@ def _run_readers_loop(
             extra_json={"device": d.path, "reason": reason},
         )
 
-    def _worker_write_reader(
+    def _worker_inspect_and_write_reader(
         rid: str,
         slot_lbl: str,
-        inspection: writer_child.DiskInspection,
-        reservation: ledger.StationReservation,
+        disk: disks.DiskInfo,
     ) -> None:
+        # M-C: run disk inspection inside the reader's worker thread so a hanging card
+        # never blocks Ctrl-C, the series deadline, or sibling readers.
+        display.update_slot(
+            slot=slot_lbl,
+            reader_id=rid,
+            station="-",
+            step="inspect",
+            percent=5,
+        )
+        try:
+            inspection = inspect_disk_fn(Path(disk.path))
+        except writer.SudoAuthRequiredError:
+            active_sudo.mark_reauth_needed()
+            with state_lock:
+                reader_state[rid] = "idle"
+            return
+        except Exception as exc:
+            if hard_stop_event.is_set():
+                with state_lock:
+                    reader_state[rid] = "idle"
+                return
+            reason = sanitize_terminal_text(redactor.redact(str(exc)))
+            with state_lock:
+                rejected_records.append(
+                    SeriesRejectedRecord(
+                        slot=slot_lbl,
+                        reader_id=rid,
+                        device_path=disk.path,
+                        reason=reason,
+                    )
+                )
+                reader_state[rid] = "awaiting_removal"
+            display.update_slot(
+                slot=slot_lbl,
+                reader_id=rid,
+                station="-",
+                step="rejected",
+                percent=None,
+                detail=f"left untouched: {reason}",
+                event_kind="rejected",
+                extra_json={"device": disk.path, "reason": reason},
+            )
+            return
+
+        blank_probe = (
+            inspection.blank_probe
+            if inspection.blank_probe is not None
+            else disks.probe_blank_or_factory_formatted(
+                Path(inspection.disk.real_path),
+                inspection.disk,
+                inspection.station_probe,
+                redactor=redactor,
+            )
+        )
+        ineligible_reason = disks.check_series_medium_eligibility(
+            inspection.disk, blank_probe, source="readers"
+        )
+        if ineligible_reason is not None:
+            with state_lock:
+                rejected_records.append(
+                    SeriesRejectedRecord(
+                        slot=slot_lbl,
+                        reader_id=rid,
+                        device_path=inspection.disk.path,
+                        reason=ineligible_reason,
+                    )
+                )
+                reader_state[rid] = "awaiting_removal"
+            display.update_slot(
+                slot=slot_lbl,
+                reader_id=rid,
+                station="-",
+                step="rejected",
+                percent=None,
+                detail=f"left untouched: {ineligible_reason}",
+                event_kind="rejected",
+                extra_json={"device": inspection.disk.path, "reason": ineligible_reason},
+            )
+            return
+
+        if (
+            hard_stop_event.is_set()
+            or sigint_counts[0] >= 1
+            or active_sudo.reauth_needed
+            or budget.should_stop()
+            or budget.expired()
+        ):
+            with state_lock:
+                reader_state[rid] = "idle"
+            return
+
+        # R2: claim station under ledger lock BEFORE a byte is written.
+        with state_lock:
+            if (len(written_records) + len(in_flight_station_names)) >= target_count:
+                reader_state[rid] = "idle"
+                return
+            reservation = ledger.reserve_station_for_write(
+                lp,
+                batch_id=spec.batch_id,
+                candidates=candidates,
+                in_flight_names=tuple(in_flight_station_names),
+            )
+            if reservation is None:
+                reader_state[rid] = "idle"
+                return
+            in_flight_station_names.add(reservation.name)
+            reader_state[rid] = "writing"
+
+        display.update_slot(
+            slot=slot_lbl,
+            reader_id=rid,
+            station=reservation.name,
+            step="claimed",
+            percent=10,
+        )
         st_spec = next(st for st in spec.stations if st.name == reservation.name)
         gw = gw_secrets[st_spec.gateway_login]
         wifi = wifi_secrets[st_spec.wifi] if st_spec.wifi is not None else None
@@ -1640,8 +1865,21 @@ def _run_readers_loop(
         with state_lock:
             done_so_far = len(written_records)
 
-        external_stop = budget.should_stop() or budget.expired()
-        if external_stop:
+        if budget.expired():
+            deadline_reached_flag[0] = True
+            display.emit_event(
+                {"event": "deadline", "max_wait_s": max_wait_s},
+                plain_message=(
+                    f"Series time limit reached ({max_wait_s:.0f}s): stopping running "
+                    "operations and ending series."
+                ),
+            )
+            hard_stop_event.set()
+            terminate_popens()
+            for thr in list(active_threads.values()):
+                thr.join(timeout=0.5)
+            return
+        if budget.should_stop():
             hard_stop_event.set()
             terminate_popens()
             for thr in list(active_threads.values()):
@@ -1687,6 +1925,7 @@ def _run_readers_loop(
                 existing_rid = device_to_rid.get(d.real_path)
                 if existing_rid is not None and reader_state.get(existing_rid, "idle") in {
                     "baseline_occupied",
+                    "inspecting",
                     "writing",
                     "awaiting_removal",
                 }:
@@ -1717,7 +1956,6 @@ def _run_readers_loop(
         started_any = False
         if (
             not soft_stop
-            and not external_stop
             and not active_sudo.reauth_needed
             and (done_so_far + len(active_threads)) < target_count
             and len(active_threads) < parallel
@@ -1739,101 +1977,11 @@ def _run_readers_loop(
                     continue
 
                 slot_lbl = _slot_label(rid)
-                display.update_slot(
-                    slot=slot_lbl,
-                    reader_id=rid,
-                    station="-",
-                    step="inspect",
-                    percent=5,
-                )
-                try:
-                    inspection = inspect_disk_fn(Path(disk.path))
-                except writer.SudoAuthRequiredError:
-                    active_sudo.mark_reauth_needed()
-                    break
-                except Exception as exc:
-                    reason = sanitize_terminal_text(redactor.redact(str(exc)))
-                    with state_lock:
-                        rejected_records.append(
-                            SeriesRejectedRecord(
-                                slot=slot_lbl,
-                                reader_id=rid,
-                                device_path=disk.path,
-                                reason=reason,
-                            )
-                        )
-                        reader_state[rid] = "awaiting_removal"
-                    display.update_slot(
-                        slot=slot_lbl,
-                        reader_id=rid,
-                        station="-",
-                        step="rejected",
-                        percent=None,
-                        detail=f"left untouched: {reason}",
-                        event_kind="rejected",
-                        extra_json={"device": disk.path, "reason": reason},
-                    )
-                    continue
-
-                blank_probe = (
-                    inspection.blank_probe
-                    if inspection.blank_probe is not None
-                    else disks.probe_blank_or_factory_formatted(
-                        Path(inspection.disk.real_path),
-                        inspection.disk,
-                        inspection.station_probe,
-                        redactor=redactor,
-                    )
-                )
-                ineligible_reason = disks.check_series_medium_eligibility(
-                    inspection.disk, blank_probe, source="readers"
-                )
-                if ineligible_reason is not None:
-                    with state_lock:
-                        rejected_records.append(
-                            SeriesRejectedRecord(
-                                slot=slot_lbl,
-                                reader_id=rid,
-                                device_path=inspection.disk.path,
-                                reason=ineligible_reason,
-                            )
-                        )
-                        reader_state[rid] = "awaiting_removal"
-                    display.update_slot(
-                        slot=slot_lbl,
-                        reader_id=rid,
-                        station="-",
-                        step="rejected",
-                        percent=None,
-                        detail=f"left untouched: {ineligible_reason}",
-                        event_kind="rejected",
-                        extra_json={"device": inspection.disk.path, "reason": ineligible_reason},
-                    )
-                    continue
-
-                # R2: claim station under ledger lock BEFORE a byte is written.
                 with state_lock:
-                    reservation = ledger.reserve_station_for_write(
-                        lp,
-                        batch_id=spec.batch_id,
-                        candidates=candidates,
-                        in_flight_names=tuple(in_flight_station_names),
-                    )
-                    if reservation is None:
-                        break
-                    in_flight_station_names.add(reservation.name)
-                    reader_state[rid] = "writing"
-
-                display.update_slot(
-                    slot=slot_lbl,
-                    reader_id=rid,
-                    station=reservation.name,
-                    step="claimed",
-                    percent=10,
-                )
+                    reader_state[rid] = "inspecting"
                 thr = threading.Thread(
-                    target=_worker_write_reader,
-                    args=(rid, slot_lbl, inspection, reservation),
+                    target=_worker_inspect_and_write_reader,
+                    args=(rid, slot_lbl, disk),
                     name=f"silvasonic-reader-{rid}",
                     daemon=True,
                 )
@@ -1912,6 +2060,7 @@ def _run_usb_loop(
     handle_sudo_reauth: Callable[[Mapping[str, threading.Thread]], bool],
     hard_stop_event: threading.Event,
     sigint_counts: list[int],
+    deadline_reached_flag: list[bool],
     stop_check: Callable[[], bool] | None,
     max_wait_s: float,
     max_polls: int | None,
@@ -2348,8 +2497,21 @@ def _run_usb_loop(
         with state_lock:
             done_so_far = len(written_records)
 
-        external_stop = budget.should_stop() or budget.expired()
-        if external_stop:
+        if budget.expired():
+            deadline_reached_flag[0] = True
+            display.emit_event(
+                {"event": "deadline", "max_wait_s": max_wait_s},
+                plain_message=(
+                    f"Series time limit reached ({max_wait_s:.0f}s): stopping running "
+                    "operations and ending series."
+                ),
+            )
+            hard_stop_event.set()
+            terminate_popens()
+            for thr in list(active_threads.values()):
+                thr.join(timeout=0.5)
+            return
+        if budget.should_stop():
             hard_stop_event.set()
             terminate_popens()
             for thr in list(active_threads.values()):
@@ -2392,7 +2554,6 @@ def _run_usb_loop(
         started_any = False
         if (
             not soft_stop
-            and not external_stop
             and not active_sudo.reauth_needed
             and (done_so_far + len(active_threads)) < target_count
             and len(active_threads) < parallel
@@ -2530,13 +2691,14 @@ class BootloaderSeriesResult:
     total_recorded_boards: int
     interrupted: bool
     exit_code: int
+    deadline_reached: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict."""
         flashed = sum(1 for b in self.boards if b.status == "written")
         current = sum(1 for b in self.boards if b.status == "already_current")
         failed = sum(1 for b in self.boards if b.status == "failed")
-        return {
+        out: dict[str, Any] = {
             "event": "summary",
             "bundle_release": self.bundle_release,
             "bootloader_date": self.bootloader_date,
@@ -2549,6 +2711,9 @@ class BootloaderSeriesResult:
             "exit_code": self.exit_code,
             "boards": [b.to_dict() for b in self.boards],
         }
+        if self.deadline_reached:
+            out["deadline_reached"] = True
+        return out
 
 
 def flash_bootloaders_many(
@@ -2672,6 +2837,7 @@ def flash_bootloaders_many(
     idle_polls = 0
     soft_announced = False
     hard_stop_event = threading.Event()
+    deadline_reached = False
     last_poll_warning: str | None = None
     budget = poll.PollBudget(
         monotonic=monotonic,
@@ -2813,8 +2979,20 @@ def flash_bootloaders_many(
             with state_lock:
                 done_ok = sum(1 for r in results if r.status in {"written", "already_current"})
 
-            external_stop = budget.should_stop() or budget.expired()
-            if external_stop:
+            if budget.expired():
+                deadline_reached = True
+                display.emit_event(
+                    {"event": "deadline", "max_wait_s": max_wait_s},
+                    plain_message=(
+                        f"Bootloader series time limit reached ({max_wait_s:.0f}s): stopping "
+                        "running updates and ending series."
+                    ),
+                )
+                hard_stop_event.set()
+                for thr in list(active_threads.values()):
+                    thr.join(timeout=0.5)
+                break
+            if budget.should_stop():
                 hard_stop_event.set()
                 for thr in list(active_threads.values()):
                     thr.join(timeout=0.5)
@@ -2853,7 +3031,6 @@ def flash_bootloaders_many(
             started_any = False
             if (
                 sigint_counts[0] == 0
-                and not external_stop
                 and not active_sudo.reauth_needed
                 and len(active_threads) < parallel
                 and (count is None or (done_ok + len(active_threads)) < count)
@@ -2904,7 +3081,9 @@ def flash_bootloaders_many(
     )
     was_interrupted = sigint_counts[0] > 0
     failed_any = any(r.status == "failed" for r in results)
-    exit_code = 130 if was_interrupted else (3 if failed_any else 0)
+    done_ok_total = sum(1 for r in results if r.status in {"written", "already_current"})
+    deadline_incomplete = deadline_reached and (count is None or done_ok_total < count)
+    exit_code = 130 if was_interrupted else (3 if (failed_any or deadline_incomplete) else 0)
     summary = BootloaderSeriesResult(
         bundle_release=verified.bundle_manifest.release,
         bootloader_date=expected_bl_date,
@@ -2913,6 +3092,7 @@ def flash_bootloaders_many(
         total_recorded_boards=total_recorded,
         interrupted=was_interrupted,
         exit_code=exit_code,
+        deadline_reached=deadline_reached,
     )
     if json_mode:
         display.emit_event(summary.to_dict())
