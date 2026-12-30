@@ -3018,3 +3018,39 @@ class TestUpdateTrustAndEndToEnd:
             ["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])]
         )
         assert rc_bad != 0
+
+    def test_signing_cert_warning_silent_when_more_than_180_days_remain(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R15(e): 180-day warning stays silent for a signer that lives longer."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki", signer_days=365)
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        capsys.readouterr()
+        rc = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "publish",
+                "--bundle",
+                str(b1),
+                "--channel",
+                "stable",
+                "--key",
+                str(pki["key"]),
+                "--cert",
+                str(pki["cert"]),
+                "--keyring",
+                str(pki["keyring"]),
+            ]
+        )
+        assert rc == 0
+        err = capsys.readouterr().err.lower()
+        assert "warning:" not in err
+        assert "expires in" not in err
