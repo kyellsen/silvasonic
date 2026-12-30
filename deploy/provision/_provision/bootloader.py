@@ -37,6 +37,9 @@ DEFAULT_SYS_USB_ROOT: Path = Path("/sys/bus/usb/devices")
 #: Number of trailing serial characters shown to the operator and stored in the ledger.
 BOARD_SERIAL_SUFFIX_LEN: int = 6
 
+#: Minimum Raspberry Pi 5 bootloader release date supporting A/B tryboot/autoboot.txt (R11 L5).
+MIN_BOOTLOADER_DATE: str = "2025-03-10"
+
 #: Default wait timeouts for initial board discovery and post-flash replug (D4, R2).
 BOARD_WAIT_TIMEOUT_S: float = 60.0
 REPLUG_PROMPT_AFTER_S: float = 10.0
@@ -535,6 +538,13 @@ def extract_bootloader_from_root_img(
         raise BootloaderError(missing_msg)
 
     latest_date, pieeprom_filename = pieeprom_candidates[-1]
+    if latest_date < MIN_BOOTLOADER_DATE:
+        raise BootloaderError(
+            f"bundle bootloader {pieeprom_filename} ({latest_date}) is older than the minimum "
+            f"required date {MIN_BOOTLOADER_DATE}: an older Raspberry Pi 5 bootloader cannot boot "
+            "the A/B slot layout (tryboot / autoboot.txt); use a bundle with a newer rpi-eeprom "
+            "package or pass --bootloader never"
+        )
     ok_ee, pieeprom_bytes, _ = _run_debugfs_status(
         root_img, f"cat {chosen_dir}/{pieeprom_filename}", redactor=redactor
     )
@@ -767,7 +777,43 @@ def _exclusive_cache_lock(cache_path: Path) -> Any:
             os.close(fd)
 
 
-def _read_cache_unlocked(cache_path: Path) -> dict[str, dict[str, str]]:
+def _quarantine_damaged_cache_unlocked(
+    cache_path: Path,
+    *,
+    reason: str,
+    progress_fn: ProgressFn | None = None,
+) -> Path | None:
+    """Move a damaged ``bootloaders.json`` aside so it never blocks flashing (R11 L3)."""
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    aside = cache_path.with_name(f"{cache_path.name}.corrupt.{ts}")
+    suffix = 1
+    while aside.exists():
+        aside = cache_path.with_name(f"{cache_path.name}.corrupt.{ts}.{suffix}")
+        suffix += 1
+    moved_to: Path | None = None
+    try:
+        os.replace(cache_path, aside)
+        moved_to = aside
+    except OSError:
+        with contextlib.suppress(OSError):
+            cache_path.unlink(missing_ok=True)
+    moved_note = f" (moved aside to {moved_to.name})" if moved_to is not None else " (removed)"
+    msg = (
+        f"Warning: damaged bootloader record {cache_path} ({reason}){moved_note}; "
+        "the board will be flashed once more."
+    )
+    if progress_fn is not None:
+        progress_fn(msg)
+    else:
+        print(msg, file=sys.stderr)
+    return moved_to
+
+
+def _read_cache_unlocked(
+    cache_path: Path,
+    *,
+    progress_fn: ProgressFn | None = None,
+) -> dict[str, dict[str, str]]:
     try:
         st = os.lstat(cache_path)
     except FileNotFoundError:
@@ -777,14 +823,32 @@ def _read_cache_unlocked(cache_path: Path) -> dict[str, dict[str, str]]:
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise BootloaderError(f"refusing symlink or non-regular bootloader cache: {cache_path}")
     try:
-        doc = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BootloaderError(f"bootloader cache {cache_path} is unreadable: {exc}") from exc
+        raw_text = cache_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        _quarantine_damaged_cache_unlocked(
+            cache_path, reason=f"invalid UTF-8: {exc}", progress_fn=progress_fn
+        )
+        return {}
+    except OSError as exc:
+        raise BootloaderError(f"cannot read bootloader cache {cache_path}: {exc}") from exc
+    try:
+        doc = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        _quarantine_damaged_cache_unlocked(
+            cache_path, reason=f"invalid JSON: {exc}", progress_fn=progress_fn
+        )
+        return {}
     if not isinstance(doc, dict):
-        raise BootloaderError(f"bootloader cache {cache_path} must contain a JSON object")
+        _quarantine_damaged_cache_unlocked(
+            cache_path, reason="top-level JSON is not an object", progress_fn=progress_fn
+        )
+        return {}
     boards = doc.get("boards", {})
     if not isinstance(boards, dict):
-        raise BootloaderError(f"bootloader cache {cache_path} has malformed 'boards' mapping")
+        _quarantine_damaged_cache_unlocked(
+            cache_path, reason="malformed 'boards' mapping", progress_fn=progress_fn
+        )
+        return {}
     out: dict[str, dict[str, str]] = {}
     for k, v in boards.items():
         if isinstance(k, str) and isinstance(v, dict):
@@ -792,22 +856,33 @@ def _read_cache_unlocked(cache_path: Path) -> dict[str, dict[str, str]]:
     return out
 
 
-def count_boards_with_bootloader(cache_path: Path, *, sha256: str) -> int:
+def count_boards_with_bootloader(
+    cache_path: Path,
+    *,
+    sha256: str,
+    progress_fn: ProgressFn | None = None,
+) -> int:
     """Count distinct boards in *cache_path* recorded with bootloader *sha256* (D3a)."""
     if not cache_path.exists():
         return 0
     target = sha256.strip().lower()
     with _exclusive_cache_lock(cache_path):
-        boards = _read_cache_unlocked(cache_path)
+        boards = _read_cache_unlocked(cache_path, progress_fn=progress_fn)
     return sum(1 for entry in boards.values() if entry.get("sha256", "").lower() == target)
 
 
-def is_board_bootloader_current(cache_path: Path, *, serial: str, sha256: str) -> bool:
+def is_board_bootloader_current(
+    cache_path: Path,
+    *,
+    serial: str,
+    sha256: str,
+    progress_fn: ProgressFn | None = None,
+) -> bool:
     """Return True iff *serial* was already flashed with *sha256* on this workstation (D3)."""
     if not cache_path.exists():
         return False
     with _exclusive_cache_lock(cache_path):
-        boards = _read_cache_unlocked(cache_path)
+        boards = _read_cache_unlocked(cache_path, progress_fn=progress_fn)
     entry = boards.get(serial.strip().lower())
     return entry is not None and entry.get("sha256", "").lower() == sha256.lower()
 
@@ -835,13 +910,18 @@ def _write_cache_unlocked(cache_path: Path, boards: Mapping[str, Mapping[str, st
         raise BootloaderError(f"cannot write bootloader cache {cache_path}: {exc}") from exc
 
 
-def invalidate_board_bootloader(cache_path: Path, *, serial: str) -> None:
+def invalidate_board_bootloader(
+    cache_path: Path,
+    *,
+    serial: str,
+    progress_fn: ProgressFn | None = None,
+) -> None:
     """Remove any cached bootloader record for *serial* before starting a flash (M1)."""
     if not cache_path.exists():
         return
     key = serial.strip().lower()
     with _exclusive_cache_lock(cache_path):
-        boards = _read_cache_unlocked(cache_path)
+        boards = _read_cache_unlocked(cache_path, progress_fn=progress_fn)
         if key in boards:
             del boards[key]
             _write_cache_unlocked(cache_path, boards)
@@ -853,16 +933,56 @@ def record_board_bootloader(
     serial: str,
     sha256: str,
     date: str,
+    progress_fn: ProgressFn | None = None,
 ) -> None:
     """Atomically record that *serial* now carries bootloader *sha256* (*date*) (D3, R6)."""
     with _exclusive_cache_lock(cache_path):
-        boards = _read_cache_unlocked(cache_path)
+        boards = _read_cache_unlocked(cache_path, progress_fn=progress_fn)
         boards[serial.strip().lower()] = {
             "sha256": sha256.lower(),
             "date": date,
             "updated_at": ledger.utc_now_iso(),
         }
         _write_cache_unlocked(cache_path, boards)
+
+
+def plan_board_bootloader_action(
+    board: UsbBootBoard,
+    *,
+    payload: BootloaderPayload | None,
+    mode: BootloaderMode,
+    cache_path: Path,
+    config_path: Path = DEFAULT_BOOTLOADER_CONFIG_PATH,
+    staging_base: Path = staging.DEFAULT_STAGING_BASE,
+    python_runner: SubprocessRunner = run_clean_subprocess,
+    progress_fn: ProgressFn | None = None,
+    redactor: SecretRedactor | None = None,
+) -> tuple[bool, str]:
+    """Determine whether *board*'s bootloader will be written and describe it for L1 consent."""
+    if mode == "never" or payload is None:
+        return False, "skipped (--bootloader never)"
+    with staging.private_staging_dir(
+        prefix="silvasonic-bootloader-",
+        staging_base=staging_base,
+    ) as priv_root:
+        built = build_bootloader_staging_dir(
+            payload,
+            priv_root,
+            config_path=config_path,
+            runner=python_runner,
+            redactor=redactor,
+        )
+        if mode == "auto" and is_board_bootloader_current(
+            cache_path, serial=board.serial, sha256=built.sha256, progress_fn=progress_fn
+        ):
+            return (
+                False,
+                f"already current ({built.date}, sha256={built.sha256[:12]}...; will be skipped)",
+            )
+        return (
+            True,
+            f"will be written ({built.date}, sha256={built.sha256[:12]}...)",
+        )
 
 
 # ── Flashing via rpiboot -j and metadata verification (R3) ───────────────────
@@ -1053,7 +1173,7 @@ def ensure_board_bootloader(
         )
 
         if mode == "auto" and is_board_bootloader_current(
-            cache_path, serial=board.serial, sha256=built.sha256
+            cache_path, serial=board.serial, sha256=built.sha256, progress_fn=progress_fn
         ):
             if progress_fn is not None:
                 progress_fn(
@@ -1076,7 +1196,7 @@ def ensure_board_bootloader(
             )
         # M1: invalidate any prior cache entry BEFORE flashing so a failed or interrupted
         # re-flash can never be mistaken for an up-to-date bootloader on the next auto run.
-        invalidate_board_bootloader(cache_path, serial=board.serial)
+        invalidate_board_bootloader(cache_path, serial=board.serial, progress_fn=progress_fn)
         try:
             flash_bootloader_rpiboot(
                 rpiboot_bin,
@@ -1102,6 +1222,7 @@ def ensure_board_bootloader(
             serial=board.serial,
             sha256=built.sha256,
             date=built.date,
+            progress_fn=progress_fn,
         )
 
     elapsed = max(0.0, monotonic() - t0)

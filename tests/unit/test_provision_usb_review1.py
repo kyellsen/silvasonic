@@ -484,7 +484,12 @@ class TestReview1LowFindings:
                 appeared["yes"] = True
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-        # Decline at confirmation -> WriteAbortedError must mention bootloader was updated!
+        # Non-blank medium triggers a second confirmation after bootloader flash (R11 L1).
+        with p_disk.open("r+b") as fh:
+            fh.write(b"EXISTING-USER-DATA" + b"\x00" * 494)
+
+        # Decline at second confirmation -> WriteAbortedError must mention bootloader was updated!
+        answers_decline = iter(["y", "n"])
         with pytest.raises(writer.WriteAbortedError) as exc_decline:
             writer.write_station(
                 batch_file,
@@ -495,7 +500,7 @@ class TestReview1LowFindings:
                 secret_command=[str(secret_helper)],
                 facts_reader=_facts,
                 rpiboot_runner=_rpiboot,
-                confirm_fn=lambda _p: "n",
+                confirm_fn=lambda _p: next(answers_decline),
                 sys_usb_root=usb_root,
                 settle_s=0.0,
                 poll_interval_s=0.0,
@@ -505,8 +510,17 @@ class TestReview1LowFindings:
             )
         assert "bootloader" in str(exc_decline.value).lower()
 
-        # Also Ctrl-C after forced re-flash -> PreWriteInterruptError names bootloader change!
+        # Also Ctrl-C at second confirmation after forced re-flash -> PreWriteInterruptError names
+        # the bootloader change!
         appeared["yes"] = False
+        kbi_calls = {"n": 0}
+
+        def _kbi_on_second(_p: str) -> str:
+            kbi_calls["n"] += 1
+            if kbi_calls["n"] == 1:
+                return "y"
+            raise KeyboardInterrupt
+
         with pytest.raises(writer_child.PreWriteInterruptError) as exc_kbi:
             writer.write_station(
                 batch_file,
@@ -518,7 +532,7 @@ class TestReview1LowFindings:
                 secret_command=[str(secret_helper)],
                 facts_reader=_facts,
                 rpiboot_runner=_rpiboot,
-                confirm_fn=lambda _p: (_ for _ in ()).throw(KeyboardInterrupt()),
+                confirm_fn=_kbi_on_second,
                 sys_usb_root=usb_root,
                 settle_s=0.0,
                 poll_interval_s=0.0,
@@ -816,7 +830,9 @@ class TestReview1LowFindings:
 
         def _confirm(_p: str) -> str:
             prompt_called["n"] += 1
-            return "n"
+            # Prompt 1 is R11 L1 pre-board consent (before rpiboot); accept it so USB disk mode
+            # exposes both media, then D5 must refuse before any disk write or second prompt.
+            return "y"
 
         with pytest.raises(disks.DiskError) as exc_d5:
             writer.write_station(
@@ -835,7 +851,7 @@ class TestReview1LowFindings:
                 poll_interval_s=0.0,
                 _allow_sparse_file_for_tests=True,
             )
-        assert prompt_called["n"] == 0
+        assert prompt_called["n"] == 1
         msg = str(exc_d5.value)
         assert str(sd_path) in msg and str(ssd_path) in msg
         assert "partition labels" in msg.lower()

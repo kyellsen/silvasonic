@@ -707,8 +707,8 @@ class TestUsbWriteEndToEndR1ToR7:
                 appeared["yes"] = True
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
-        # Interrupt at confirmation (Ctrl-C) -> PreWriteInterruptError, disk still all zeros,
-        # no ledger lines written, yet bootloader is cached for fast rerun!
+        # Interrupt at first confirmation (Ctrl-C) -> PreWriteInterruptError, BOTH board
+        # (R11 L1: zero bootloader flashes before consent) and medium stay untouched, no ledger.
         def _interrupt_confirm(_prompt: str) -> str:
             raise KeyboardInterrupt
 
@@ -733,9 +733,9 @@ class TestUsbWriteEndToEndR1ToR7:
         with p_disk.open("rb") as fh:
             assert fh.read(4096) == b"\x00" * 4096
         assert not ledger.ledger_path_for_batch(batch_file).exists()
-        assert bl_flashes["n"] == 1
+        assert bl_flashes["n"] == 0
 
-        # Rerun succeeds and skips bootloader flashing thanks to D3 cache!
+        # Rerun with consent flashes bootloader once and writes the medium cleanly!
         appeared["yes"] = False
 
         def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
@@ -758,9 +758,11 @@ class TestUsbWriteEndToEndR1ToR7:
             sys_usb_root=usb_root,
             settle_s=0.0,
             poll_interval_s=0.0,
+            monotonic=lambda: now["t"],
+            sleep_fn=_sleep_r4,
             _allow_sparse_file_for_tests=True,
         )
         assert res.station_name == "ResumeBox"
-        assert res.bootloader_status == "skipped"
+        assert res.bootloader_status == "written"
         assert bl_flashes["n"] == 1
         p_disk.unlink(missing_ok=True)

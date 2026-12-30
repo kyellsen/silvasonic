@@ -1111,6 +1111,162 @@ def _prior_interrupted_medium_serials(
     return tuple(dict.fromkeys(serials))
 
 
+def peek_station_for_write(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str | None = None,
+    in_flight_names: Collection[str] = (),
+) -> tuple[str, str, str | None] | None:
+    """Read-only pre-check of station availability before touching any board (R11 L2).
+
+    Never creates or writes ``.claims.json`` or any lock file; the real atomic
+    reservation stays in :func:`reserve_station_for_write`.
+    """
+    events = _read_ledger_unlocked(ledger_path) if ledger_path.exists() else []
+    for ev in events:
+        if ev.batch_id != batch_id:
+            raise LedgerError(
+                f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+            )
+    claims = read_claims_readonly(ledger_path)
+    live_claims = {cname for cname, centry in claims.items() if _is_live_claim_entry(centry)}
+    live_claims.update(in_flight_names)
+
+    events_by_name: dict[str, list[LedgerEvent]] = {}
+    host_owner: dict[str, str] = {}
+    for ev in events:
+        events_by_name.setdefault(ev.name, []).append(ev)
+        host_owner[ev.host.lower()] = ev.name
+
+    if station_name is not None:
+        matched = [(n, h) for n, h in candidates if n == station_name]
+        if not matched:
+            raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+        name, host = matched[0]
+        if name in live_claims:
+            owner_pid = claims[name]["pid"]
+            raise LedgerError(
+                f"station {name!r} has an active claim held by live process {owner_pid}"
+            )
+        existing_host_owner = host_owner.get(host.lower())
+        if existing_host_owner is not None and existing_host_owner != name:
+            raise LedgerError(
+                f"host {host!r} already belongs to station {existing_host_owner!r} in ledger"
+            )
+        st_events = events_by_name.get(name, [])
+        if st_events:
+            last = st_events[-1]
+            if last.host.lower() != host.lower():
+                raise LedgerError(
+                    f"station {name!r} is recorded with host {last.host!r}, not {host!r}"
+                )
+            if last.event == "retired":
+                raise LedgerError(f"station {name!r} is retired and cannot be written")
+            last_completed = _last_completed_event(st_events)
+            if last_completed is not None:
+                raise LedgerError(
+                    f"station {name!r} is already {last_completed.event} in the ledger; "
+                    "use 'replace' to replace its medium"
+                )
+            if last.event != "started":
+                raise LedgerError(f"station {name!r} has unexpected ledger state {last.event!r}")
+            return name, host, last.station_id
+        claim_entry = claims.get(name)
+        claimed_sid = (
+            claim_entry.get("station_id")
+            if claim_entry is not None and isinstance(claim_entry.get("station_id"), str)
+            else None
+        )
+        return name, host, claimed_sid
+
+    # Auto-pick order mirrors reserve_station_for_write: interrupted started, claimed-sid, new.
+    for name, host in candidates:
+        if name in live_claims:
+            continue
+        st_events = events_by_name.get(name, [])
+        if (
+            st_events
+            and st_events[-1].event == "started"
+            and _last_completed_event(st_events) is None
+        ):
+            if st_events[-1].host.lower() != host.lower():
+                continue
+            return name, host, st_events[-1].station_id
+
+    for name, host in candidates:
+        if name in live_claims:
+            continue
+        if events_by_name.get(name):
+            continue
+        claim_entry = claims.get(name)
+        claimed_sid = (
+            claim_entry.get("station_id")
+            if claim_entry is not None and isinstance(claim_entry.get("station_id"), str)
+            else None
+        )
+        if claimed_sid is not None:
+            return name, host, claimed_sid
+
+    for name, host in candidates:
+        if name in live_claims:
+            continue
+        if events_by_name.get(name):
+            continue
+        existing_host_owner = host_owner.get(host.lower())
+        if existing_host_owner is not None and existing_host_owner != name:
+            continue
+        return name, host, None
+
+    return None
+
+
+def peek_station_for_replace(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str,
+    allow_reported_started: bool = False,
+) -> tuple[str, str, str]:
+    """Read-only pre-check of station eligibility for ``replace`` before touching a board (L2)."""
+    completed_kinds = {"written", "enrolled", "delivered", "replaced"}
+    events = _read_ledger_unlocked(ledger_path) if ledger_path.exists() else []
+    for ev in events:
+        if ev.batch_id != batch_id:
+            raise LedgerError(
+                f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+            )
+    claims = read_claims_readonly(ledger_path)
+    matched = [(n, h) for n, h in candidates if n == station_name]
+    if not matched:
+        raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+    name, host = matched[0]
+    active = claims.get(name)
+    if _is_live_claim_entry(active):
+        assert active is not None
+        raise LedgerError(
+            f"station {name!r} has an active claim held by live process {active['pid']}"
+        )
+    st_events = [ev for ev in events if ev.name == name]
+    if not st_events:
+        raise LedgerError(
+            f"station {name!r} has never been written in the ledger and cannot be replaced"
+        )
+    last = st_events[-1]
+    if last.host.lower() != host.lower():
+        raise LedgerError(f"station {name!r} is recorded with host {last.host!r}, not {host!r}")
+    if last.event == "retired":
+        raise LedgerError(f"station {name!r} is retired and cannot be replaced")
+    completed_indices = [idx for idx, ev in enumerate(st_events) if ev.event in completed_kinds]
+    if not completed_indices and not allow_reported_started:
+        raise LedgerError(
+            f"station {name!r} has never finished writing; resume with 'write' instead of 'replace'"
+        )
+    return name, host, last.station_id
+
+
 def reserve_station_for_write(
     ledger_path: Path,
     *,

@@ -665,6 +665,7 @@ def _discover_target_disk(
     python_runner: disks.SubprocessRunner = run_clean_subprocess,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    pre_board_confirm_fn: Callable[[bootloader.UsbBootBoard, str], None] | None = None,
 ) -> tuple[disks.DiskInfo, list[disks.DiskInfo], _DiscoveryContext]:
     """Find the target disk via ``--device``, ``--usb``/``--rpiboot``, or newly inserted media."""
     if not rpiboot:
@@ -689,7 +690,25 @@ def _discover_target_disk(
             raise disks.RpibootError("rpiboot is not installed on PATH")
         resolved_gadget = disks.find_rpiboot_gadget(Path(rpiboot_bin), gadget_dir=gadget_dir)
 
-        # R2: discover board in sysfs (0a5c:2712) BEFORE any sudo call.
+        effective_bl_mode: bootloader.BootloaderMode = (
+            bootloader_mode if bootloader_mode is not None else "auto"
+        )
+        effective_cache = cache_dir if cache_dir is not None else bundle_cache.default_cache_dir()
+        effective_bl_cache = (
+            bootloader_state_path
+            if bootloader_state_path is not None
+            else bootloader.default_bootloader_cache_path(effective_cache)
+        )
+        pre_bl_payload: bootloader.BootloaderPayload | None = None
+        if run_bootloader and effective_bl_mode != "never":
+            assert root_img_path is not None
+            # R11 L2/L5: verify bundle bootloader presence and minimum date (>= 2025-03-10)
+            # BEFORE touching any board or asking the operator.
+            pre_bl_payload = bootloader.extract_bootloader_from_root_img(
+                root_img_path, redactor=redactor
+            )
+
+        # R2: discover board in sysfs (0a5c:2712) BEFORE any sudo or rpiboot call.
         board = bootloader.wait_for_rpiboot_board(
             usb_port=usb_port,
             board_suffix=board_suffix,
@@ -701,20 +720,26 @@ def _discover_target_disk(
             progress_fn=progress_fn,
         )
 
+        # R11 L1: ask operator consent BEFORE any bootloader flash or rpiboot call.
+        if pre_board_confirm_fn is not None:
+            if run_bootloader:
+                _will_write, bl_desc = bootloader.plan_board_bootloader_action(
+                    board,
+                    payload=pre_bl_payload,
+                    mode=effective_bl_mode,
+                    cache_path=effective_bl_cache,
+                    config_path=bootloader_config_path,
+                    python_runner=python_runner,
+                    progress_fn=progress_fn,
+                    redactor=redactor,
+                )
+            else:
+                bl_desc = "unchanged (enrol enters USB disk mode only)"
+            pre_board_confirm_fn(board, bl_desc)
+
         # D1-D4 & R3: bootloader step comes FIRST, then the medium.
         bl_outcome: bootloader.BootloaderOutcome | None = None
         if run_bootloader:
-            effective_bl_mode: bootloader.BootloaderMode = (
-                bootloader_mode if bootloader_mode is not None else "auto"
-            )
-            effective_cache = (
-                cache_dir if cache_dir is not None else bundle_cache.default_cache_dir()
-            )
-            effective_bl_cache = (
-                bootloader_state_path
-                if bootloader_state_path is not None
-                else bootloader.default_bootloader_cache_path(effective_cache)
-            )
             assert root_img_path is not None
             board, bl_outcome = bootloader.ensure_board_bootloader(
                 board,
@@ -734,6 +759,7 @@ def _discover_target_disk(
                 redactor=redactor,
                 monotonic=monotonic,
                 sleep_fn=sleep_fn,
+                pre_extracted_payload=pre_bl_payload,
             )
 
         try:
@@ -969,6 +995,7 @@ def _discover_and_inspect_target_disk(
     python_runner: disks.SubprocessRunner = run_clean_subprocess,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    pre_board_confirm_fn: Callable[[bootloader.UsbBootBoard, str], None] | None = None,
 ) -> tuple[DiskInspection, _DiscoveryContext]:
     """Shared disk discovery + read-only root inspection used by write, replace, and enrol (F6)."""
     discovered_disk, _discovered_all, discovery_ctx = _discover_target_disk(
@@ -999,6 +1026,7 @@ def _discover_and_inspect_target_disk(
         python_runner=python_runner,
         monotonic=monotonic,
         sleep_fn=sleep_fn,
+        pre_board_confirm_fn=pre_board_confirm_fn,
     )
     if inspector_runner is not None:
         return inspector_runner(Path(discovered_disk.path), redactor=redactor), discovery_ctx
@@ -1215,7 +1243,103 @@ def _provision_full_medium(
         if spec.fleet_url is not None or fleet_admin_url is not None:
             resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
 
-        # 2. Discover target disk (with board discovery & bootloader when --usb),
+        # R11 L2: read-only station pre-check BEFORE touching any board (reservation stays below).
+        ledger_path = ledger.ledger_path_for_batch(batch_path)
+        candidates = [(st.name, st.host) for st in spec.stations]
+        prospective_station: tuple[str, str, str | None] | None = None
+        if pre_reserved_station is not None:
+            prospective_station = (
+                pre_reserved_station.name,
+                pre_reserved_station.host,
+                pre_reserved_station.station_id,
+            )
+        elif is_replace:
+            if station_name is None:
+                raise WriteError("--station <name> is required for replace")
+            if not any(n == station_name for n, _ in candidates):
+                raise WriteError(
+                    f"station {station_name!r} is not listed in batch {spec.batch_id!r}"
+                )
+            allow_rep_preview = False
+            started_only_preview = ledger.started_only_station_id_for_replace(
+                ledger_path,
+                batch_id=spec.batch_id,
+                candidates=candidates,
+                station_name=station_name,
+            )
+            if started_only_preview is not None and resolved_admin_url is not None:
+                probe_client_pre = fleet_client.FleetAdminClient(
+                    resolved_admin_url,
+                    redactor=redactor,
+                    transport=fleet_transport,
+                )
+                try:
+                    st_doc_pre = probe_client_pre.get_station(started_only_preview)
+                except fleet_client.FleetError:
+                    st_doc_pre = None
+                if (
+                    st_doc_pre is not None
+                    and st_doc_pre.get("lifecycle") != "retired"
+                    and (
+                        st_doc_pre.get("lifecycle") == "reporting"
+                        or st_doc_pre.get("first_report_at") is not None
+                    )
+                ):
+                    allow_rep_preview = True
+            try:
+                prospective_station = ledger.peek_station_for_replace(
+                    ledger_path,
+                    batch_id=spec.batch_id,
+                    candidates=candidates,
+                    station_name=station_name,
+                    allow_reported_started=allow_rep_preview,
+                )
+            except ledger.LedgerError as exc:
+                raise WriteError(str(exc)) from exc
+        else:
+            if station_name is not None and not any(n == station_name for n, _ in candidates):
+                raise WriteError(
+                    f"station {station_name!r} is not listed in batch {spec.batch_id!r}"
+                )
+            try:
+                prospective_station = ledger.peek_station_for_write(
+                    ledger_path,
+                    batch_id=spec.batch_id,
+                    candidates=candidates,
+                    station_name=station_name,
+                    in_flight_names=in_flight_names,
+                )
+            except ledger.LedgerError as exc:
+                raise WriteError(str(exc)) from exc
+            if prospective_station is None:
+                raise WriteError(
+                    f"no unwritten stations remain in batch {spec.batch_id!r} "
+                    "(every station is already claimed or written)"
+                )
+
+        # R11 L1: build pre-board consent callback for --usb so no rpiboot or bootloader
+        # flash runs before the operator confirms station, board serial, bootloader, and medium.
+        usb_pre_confirmed = False
+
+        def _usb_pre_board_confirm(board: bootloader.UsbBootBoard, bl_desc: str) -> None:
+            nonlocal usb_pre_confirmed
+            assert prospective_station is not None
+            st_nm, st_host, st_sid = prospective_station
+            id_part = f", id=...{st_sid[-6:]}" if st_sid is not None else ""
+            prompt_lines = [
+                f"Station:     {st_nm} (host={st_host}, group={spec.group}{id_part})",
+                f"Bundle:      {prepared.bundle_manifest.release}",
+                f"Board:       ...{board.serial_suffix} (USB port {board.usb_port})",
+                f"Bootloader:  {bl_desc}",
+                f"Medium:      the medium in board ...{board.serial_suffix} will be overwritten",
+                f"Continue with board ...{board.serial_suffix}? [y/N]: ",
+            ]
+            answer = ask("\n".join(prompt_lines)).strip().lower()
+            if answer not in {"y", "yes"}:
+                raise WriteAbortedError(f"{mode} cancelled by operator; board and medium untouched")
+            usb_pre_confirmed = True
+
+        # 2. Discover target disk (with board discovery, L1 consent, & bootloader when --usb),
         #    then inspect it read-only via the root child (--inspect).
         explicit_device = device is not None and not require_series_blank_eligibility
         if pre_discovered is not None:
@@ -1250,6 +1374,9 @@ def _provision_full_medium(
                 python_runner=python_runner,
                 monotonic=monotonic,
                 sleep_fn=sleep_fn,
+                pre_board_confirm_fn=(
+                    _usb_pre_board_confirm if (rpiboot and not skip_confirmation) else None
+                ),
             )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
@@ -1265,8 +1392,6 @@ def _provision_full_medium(
         bl_ledger_record = bl_outcome.to_ledger_record() if bl_outcome is not None else None
 
         # 3. Reserve station under the ledger lock (parallel writes/replaces never collide).
-        ledger_path = ledger.ledger_path_for_batch(batch_path)
-        candidates = [(st.name, st.host) for st in spec.stations]
         if pre_reserved_station is not None:
             reservation: ledger.StationReservation | None = pre_reserved_station
         elif is_replace:
@@ -1449,8 +1574,33 @@ def _provision_full_medium(
                 )
             emit(prior_medium_warning)
 
-        # 4. Print disk, contents, station, and §2.4 figures and ask ONCE (R8, chief_2 #1).
-        if skip_confirmation:
+        # 4. Print disk, contents, station, and §2.4 figures and ask confirmation (R8, R11 L1).
+        # Under R11 L1, once the operator already confirmed on --usb before touching the board,
+        # a D3 blank or factory-formatted medium (with no override prompt needed) proceeds without
+        # a second question; any other medium is named with what is on it and confirmed again.
+        usb_blank_skip_second = False
+        if usb_pre_confirmed and not (
+            overrides.needs_fixed_serial
+            or overrides.needs_size_model
+            or overrides.needs_wipe_serial
+            or overrides.needs_replace_own_serial
+        ):
+            usb_blank_probe = (
+                inspection.blank_probe
+                if inspection.blank_probe is not None
+                else disks.probe_blank_or_factory_formatted(
+                    Path(disk.real_path), disk, pre_probe, redactor=redactor
+                )
+            )
+            if usb_blank_probe.is_eligible:
+                usb_blank_skip_second = True
+
+        if skip_confirmation or usb_blank_skip_second:
+            if usb_blank_skip_second:
+                emit(
+                    f"Target disk: {disk.describe()} ({inspection.contents_summary}); "
+                    "medium is blank/factory-formatted — proceeding without a second prompt."
+                )
             confirmed_serial = None
             confirmed_wipe_serial = None
             confirmed_replace_serial = None
@@ -2841,6 +2991,22 @@ def enrol_station(
     child_started = False
     discovery_ctx: _DiscoveryContext | None = None
     try:
+        # R11 L1: on --usb, ask consent BEFORE calling rpiboot on the board.
+        def _enrol_pre_board_confirm(board: bootloader.UsbBootBoard, bl_desc: str) -> None:
+            prompt_lines = [
+                f"Station:     {station_spec.name} (host={station_spec.host}, "
+                f"group={spec.group}, station-id={reservation.station_id})",
+                f"Board:       ...{board.serial_suffix} (USB port {board.usb_port})",
+                f"Bootloader:  {bl_desc}",
+                f"Medium:      fleet credentials will be written to the medium in board "
+                f"...{board.serial_suffix}",
+                f"Fleet URL:   {spec.fleet_url}",
+                f"Continue with board ...{board.serial_suffix}? [y/N]: ",
+            ]
+            answer = ask("\n".join(prompt_lines)).strip().lower()
+            if answer not in {"y", "yes"}:
+                raise WriteAbortedError("enrol cancelled by operator; board and medium untouched")
+
         # 3. Discover and read-only inspect the target medium (reusing write's exact helper, F6).
         explicit_device = device is not None
         inspection, discovery_ctx = _discover_and_inspect_target_disk(
@@ -2864,6 +3030,7 @@ def enrol_station(
             board_timeout_s=board_timeout_s,
             monotonic=monotonic,
             sleep_fn=sleep_fn,
+            pre_board_confirm_fn=_enrol_pre_board_confirm if rpiboot else None,
         )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
