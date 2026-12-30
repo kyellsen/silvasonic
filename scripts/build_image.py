@@ -2557,32 +2557,15 @@ def check_root_static(
         if _find_unit_target_in_root(root, unit) is None:
             findings.append(f"missing or masked slot/hardware/update unit {unit}")
 
-    # 7d. Static privilege-separation & Recorder-safety checks for pull-update units (up2 R10).
-    for upd_unit in REQUIRED_UPDATE_UNITS:
-        target_rel = _find_unit_target_in_root(root, upd_unit)
-        if target_rel is None:
-            continue
-        unit_text = (root / target_rel.lstrip("/")).read_text(encoding="utf-8", errors="replace")
-        for raw_line in unit_text.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith(("#", ";")) or "=" not in line:
-                continue
-            key, val = (p.strip() for p in line.split("=", 1))
-            if key == "Before" and any(
-                tok.startswith(("silvasonic-recorder@", "silvasonic-capture.slice"))
-                for tok in val.split()
-            ):
-                findings.append(f"update unit {upd_unit} orders Before={val} (forbidden)")
-            elif key == "FailureAction" and val.lower() not in ("", "none"):
-                findings.append(f"update unit {upd_unit} must not set FailureAction={val}")
-            elif key == "Requires" and val:
-                findings.append(f"update unit {upd_unit} must not set Requires={val}")
-        if upd_unit == "silvasonic-update-fetch.service" and (
-            "User=silvasonic-update-fetch" not in unit_text
-        ):
-            findings.append(f"update unit {upd_unit} must run as User=silvasonic-update-fetch")
-        if upd_unit == "silvasonic-update-apply.service" and "PrivateNetwork=yes" not in unit_text:
-            findings.append(f"update unit {upd_unit} must set PrivateNetwork=yes")
+    # 7d. Parsed section + drop-in privilege-separation & Recorder-safety checks (up2 R10, M3).
+    slot_libexec = (
+        Path(__file__).resolve().parent.parent / "deploy" / "slot" / "usr" / "local" / "libexec"
+    )
+    if str(slot_libexec) not in sys.path:
+        sys.path.insert(0, str(slot_libexec))
+    from silvasonic_slot import units as slot_units
+
+    findings.extend(slot_units.validate_update_units_in_root(root, require_present=True))
 
     # 7e. Boot-time tmpfiles.d creator for every /data ReadWritePaths= of shipped units (up2 H1).
     tmpfiles_entries: dict[str, tuple[str, str, str]] = {}

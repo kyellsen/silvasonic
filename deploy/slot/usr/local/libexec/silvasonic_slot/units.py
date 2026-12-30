@@ -189,6 +189,134 @@ def _resolve_unit_path(slot_root: Path, unit_name: str) -> tuple[Path | None, st
     return None, f"missing required unit {unit_name}"
 
 
+_UPDATE_UNITS: tuple[str, ...] = (
+    UPDATE_FETCH_UNIT,
+    UPDATE_APPLY_UNIT,
+    UPDATE_TIMER_UNIT,
+)
+
+
+def _effective_list(sec: dict[str, list[str]], key: str) -> list[str]:
+    """Resolve a systemd list-valued directive honoring empty-value resets."""
+    tokens: list[str] = []
+    for raw_val in sec.get(key, ()):
+        if raw_val == "":
+            tokens.clear()
+        else:
+            tokens.extend(raw_val.split())
+    return tokens
+
+
+def _effective_last(sec: dict[str, list[str]], key: str) -> str | None:
+    """Resolve a single-valued systemd directive where the last assignment wins."""
+    vals = sec.get(key)
+    if not vals:
+        return None
+    return vals[-1]
+
+
+def validate_update_unit_sections(
+    unit_name: str, sections: dict[str, dict[str, list[str]]]
+) -> list[str]:
+    """Validate ADR-0020, ADR-0056 rule 3, and D1/R10 invariants on a parsed update unit."""
+    issues: list[str] = []
+    unit_sec = sections.get("Unit", {})
+    svc_sec = sections.get("Service", {})
+
+    for tok in _effective_list(unit_sec, "Before"):
+        if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
+            issues.append(f"update unit {unit_name} orders Before={tok} (forbidden)")
+
+    for dep_key in ("BindsTo", "PartOf"):
+        for tok in _effective_list(unit_sec, dep_key):
+            if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
+                issues.append(
+                    f"update unit {unit_name} binds to Recorder via {dep_key}={tok} (forbidden)"
+                )
+
+    req_tokens = _effective_list(unit_sec, "Requires")
+    if req_tokens:
+        issues.append(f"update unit {unit_name} must not set Requires={' '.join(req_tokens)}")
+
+    for act_key in ("FailureAction", "SuccessAction"):
+        act_val = _effective_last(unit_sec, act_key)
+        if act_val is not None and act_val.lower() not in ("", "none"):
+            issues.append(f"update unit {unit_name} must not set {act_key}={act_val!r}")
+
+    if unit_name == UPDATE_FETCH_UNIT:
+        eff_user = _effective_last(svc_sec, "User")
+        if eff_user != "silvasonic-update-fetch":
+            issues.append(
+                f"update unit {unit_name} must set User=silvasonic-update-fetch (got {eff_user!r})"
+            )
+        eff_group = _effective_last(svc_sec, "Group")
+        if eff_group != "silvasonic-update-fetch":
+            issues.append(
+                f"update unit {unit_name} must set Group=silvasonic-update-fetch "
+                f"(got {eff_group!r})"
+            )
+        eff_ps = _effective_last(svc_sec, "ProtectSystem")
+        if eff_ps != "strict":
+            issues.append(f"update unit {unit_name} must set ProtectSystem=strict (got {eff_ps!r})")
+        eff_nnp = _effective_last(svc_sec, "NoNewPrivileges")
+        if eff_nnp is None or eff_nnp.lower() not in ("yes", "true", "1"):
+            issues.append(f"update unit {unit_name} must set NoNewPrivileges=yes (got {eff_nnp!r})")
+        rw_paths = _effective_list(svc_sec, "ReadWritePaths")
+        if "/data/update-spool" not in rw_paths:
+            issues.append(f"update unit {unit_name} must allow ReadWritePaths=/data/update-spool")
+        for req_limit in ("MemoryMax", "CPUWeight", "IOWeight", "TimeoutStartSec"):
+            val = _effective_last(svc_sec, req_limit)
+            if not val:
+                issues.append(f"update unit {unit_name} missing required limit {req_limit}=")
+        oom_raw = _effective_last(svc_sec, "OOMScoreAdjust")
+        try:
+            oom_val = int(oom_raw) if oom_raw is not None else -1000
+        except ValueError:
+            oom_val = -1000
+        if oom_val < 400:
+            issues.append(f"update unit {unit_name} must set OOMScoreAdjust>=400 (got {oom_raw!r})")
+
+    if unit_name == UPDATE_APPLY_UNIT:
+        eff_pn = _effective_last(svc_sec, "PrivateNetwork")
+        if eff_pn is None or eff_pn.lower() not in ("yes", "true", "1"):
+            issues.append(f"update unit {unit_name} must set PrivateNetwork=yes (got {eff_pn!r})")
+        for req_limit in ("MemoryMax", "CPUWeight", "IOWeight", "TimeoutStartSec"):
+            val = _effective_last(svc_sec, req_limit)
+            if not val:
+                issues.append(f"update unit {unit_name} missing required limit {req_limit}=")
+        oom_raw = _effective_last(svc_sec, "OOMScoreAdjust")
+        try:
+            oom_val = int(oom_raw) if oom_raw is not None else -1000
+        except ValueError:
+            oom_val = -1000
+        if oom_val < 400:
+            issues.append(f"update unit {unit_name} must set OOMScoreAdjust>=400 (got {oom_raw!r})")
+
+    return issues
+
+
+def validate_update_units_in_root(slot_root: Path, *, require_present: bool = False) -> list[str]:
+    """Validate pull-update units (and their drop-ins) inside ``slot_root`` (M3)."""
+    issues: list[str] = []
+    for unit_name in _UPDATE_UNITS:
+        unit_path, err = _resolve_unit_path(slot_root, unit_name)
+        if unit_path is None:
+            if require_present:
+                issues.append(err or f"missing update unit {unit_name}")
+            continue
+        try:
+            raw = unit_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            issues.append(f"cannot read update unit {unit_name}: {exc}")
+            continue
+        if not raw.strip():
+            issues.append(f"update unit {unit_name} is empty")
+            continue
+        merged = _merge_dropins(slot_root, unit_name, _parse_unit_sections(raw))
+        issues.extend(validate_update_unit_sections(unit_name, merged))
+    return issues
+
+
 def validate_slot_root_units(slot_root: Path) -> list[str]:
     """Return a list of unit contract violations in ``slot_root`` (empty when valid)."""
     issues: list[str] = []
@@ -262,14 +390,11 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
                 f"{' or '.join(wants_dirs)})"
             )
 
-    # Optional non-rebooting units (ADR-0057 ND5, hw1, up2): validated when present.
+    # Optional non-rebooting units (ADR-0057 ND5, hw1): validated when present.
     for opt_unit in (
         FIRST_BOOT_UNIT,
         HARDWARE_INVENTORY_UNIT,
         HARDWARE_INVENTORY_TIMER,
-        UPDATE_FETCH_UNIT,
-        UPDATE_APPLY_UNIT,
-        UPDATE_TIMER_UNIT,
     ):
         opt_path, _opt_err = _resolve_unit_path(slot_root, opt_unit)
         if opt_path is None:
@@ -285,17 +410,15 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
         opt_sections = _merge_dropins(slot_root, opt_unit, _parse_unit_sections(opt_raw))
         opt_unit_sec = opt_sections.get("Unit", {})
 
-        opt_before_tokens: list[str] = []
-        for val in opt_unit_sec.get("Before", ()):
-            opt_before_tokens.extend(val.split())
-        for tok in opt_before_tokens:
+        for tok in _effective_list(opt_unit_sec, "Before"):
             if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
                 issues.append(f"unit {opt_unit} orders Before={tok} (forbidden before Recorder)")
 
-        opt_failure_actions = [v.lower() for v in opt_unit_sec.get("FailureAction", ())]
-        if opt_failure_actions and opt_failure_actions[-1] not in ("", "none"):
-            issues.append(
-                f"unit {opt_unit} must not set FailureAction= (got {opt_failure_actions[-1]!r})"
-            )
+        opt_fa = _effective_last(opt_unit_sec, "FailureAction")
+        if opt_fa is not None and opt_fa.lower() not in ("", "none"):
+            issues.append(f"unit {opt_unit} must not set FailureAction= (got {opt_fa!r})")
+
+    # Optional pull-update units (ADR-0044 §6, up2 R10/M3): full parsed + drop-in check.
+    issues.extend(validate_update_units_in_root(slot_root, require_present=False))
 
     return issues
