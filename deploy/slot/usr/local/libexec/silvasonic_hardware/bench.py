@@ -1,10 +1,10 @@
 """Active first-boot hardware bench checks and status formatting (R2, R5, R6, D3, D5).
 
 Never opens a microphone device (judges audio on Recorder-promoted segments
-instead), runs CPU/I/O tests at the lowest priority, restores fan state and
-thermal governor on every exit path including SIGTERM, deletes temporary
-storage test files on every exit path, and never modifies ``provisioned.json``
-or any A/B slot state.
+instead), runs CPU/I/O tests at the lowest priority, restores the fan cooling
+state on every exit path including SIGTERM/SIGINT/SIGHUP without switching the
+thermal zone policy, unlinks temporary storage test files immediately, and
+never modifies ``provisioned.json`` or any A/B slot state.
 """
 
 from __future__ import annotations
