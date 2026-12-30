@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -105,6 +106,25 @@ def load_profile_match_rules(profiles_dir: Path, slug: str) -> ProfileMatchRules
     )
 
 
+def load_all_profile_match_rules(profiles_dir: Path) -> list[ProfileMatchRules]:
+    """Load match rules for every profile YAML in ``profiles_dir`` (M1)."""
+    if not profiles_dir.is_dir():
+        return []
+    out: list[ProfileMatchRules] = []
+    try:
+        paths = sorted(profiles_dir.glob("*.yml"))
+    except OSError:
+        return []
+    for path in paths:
+        slug = path.stem
+        if slug == "generic_usb":
+            continue
+        rules = load_profile_match_rules(profiles_dir, slug)
+        if rules is not None and rules.has_criteria():
+            out.append(rules)
+    return out
+
+
 def score_device_profile(device: dict[str, Any], rules: ProfileMatchRules) -> int:
     """Score a capture device against ``rules`` matching Controller's ``_score_profile`` (L5).
 
@@ -134,6 +154,28 @@ def score_device_profile(device: dict[str, Any], rules: ProfileMatchRules) -> in
             if isinstance(val, str) and needle in val.lower():
                 return 50
 
+    return 0
+
+
+def score_device_against_expected_profile(
+    device: dict[str, Any],
+    expected_rules: ProfileMatchRules,
+    all_rules: Sequence[ProfileMatchRules],
+) -> int:
+    """Score ``device`` for ``expected_rules``, rejecting devices claimed by another profile (M1).
+
+    Mirrors Controller's ``ProfileMatcher.match``: a name-only match (score 50)
+    counts only if no other profile in ``all_rules`` claims the device with an
+    exact USB Vendor+Product ID match (score 100).
+    """
+    expected_score = score_device_profile(device, expected_rules)
+    if expected_score == 100:
+        return 100
+    if expected_score == 50:
+        for other in all_rules:
+            if other.slug != expected_rules.slug and score_device_profile(device, other) == 100:
+                return 0
+        return 50
     return 0
 
 

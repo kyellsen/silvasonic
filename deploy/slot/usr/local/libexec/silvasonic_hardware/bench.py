@@ -50,7 +50,11 @@ from .io_utils import (
     utc_now_iso,
     write_json_atomic_0644,
 )
-from .profiles import load_profile_match_rules, score_device_profile
+from .profiles import (
+    load_all_profile_match_rules,
+    load_profile_match_rules,
+    score_device_against_expected_profile,
+)
 
 #: Shared hard budget for all non-network active checks combined (seconds, R2, L4).
 ACTIVE_CHECKS_BUDGET_SECONDS = 150.0
@@ -1474,7 +1478,11 @@ def check_microphone(
                 remedy="check the batch file's microphone_profile against the release profiles",
                 details={"expected_profile": profile_slug},
             )
-        best_score = max((score_device_profile(d, rules) for d in devices), default=0)
+        all_rules = load_all_profile_match_rules(env.profiles_dir)
+        best_score = max(
+            (score_device_against_expected_profile(d, rules, all_rules) for d in devices),
+            default=0,
+        )
         if best_score == 0:
             return _make_check(
                 "microphone",
