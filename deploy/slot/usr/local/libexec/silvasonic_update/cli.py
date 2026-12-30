@@ -11,11 +11,16 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime as dt
 import json
 import os
 import signal
+import stat
+import subprocess
+import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -160,56 +165,120 @@ def _emit(payload: Any, *, as_json: bool) -> None:
         print(payload)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+_FORCE_CHECK_FILENAME = "force-check"
+
+
+def _default_unit_runner(unit: str) -> int:
+    """Start a systemd unit via ``systemctl start``."""
+    try:
+        proc = subprocess.run(["systemctl", "start", unit], check=False)
+    except OSError as exc:
+        print(f"failed to start {unit}: {exc}", file=sys.stderr)
+        return 1
+    return proc.returncode
+
+
+def _write_force_check_flag(run_dir: Path) -> Path:
+    """Atomically write the world-readable ``force-check`` marker in ``run_dir``."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(run_dir, 0o755)
+    flag_path = run_dir / _FORCE_CHECK_FILENAME
+    tmp_path = run_dir / f".{_FORCE_CHECK_FILENAME}.tmp.{os.getpid()}"
+    fd = os.open(
+        tmp_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o644,
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(b"1\n")
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o644)
+        os.replace(tmp_path, flag_path)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+    return flag_path
+
+
+def _has_force_check_flag(run_dir: Path) -> bool:
+    """Return ``True`` when a regular non-symlink ``force-check`` marker exists in ``run_dir``."""
+    flag_path = run_dir / _FORCE_CHECK_FILENAME
+    try:
+        st = os.lstat(flag_path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def _read_or_fallback_status(args: argparse.Namespace) -> dict[str, Any]:
+    status_path = args.run_dir / "status.json"
+    doc = read_status_file(status_path)
+    if doc is not None:
+        return doc
+    cfg = load_update_config(
+        update_env_path=args.update_env,
+        station_id_path=args.station_id_file,
+        platform=args.platform,
+    )
+    win = evaluate_window(
+        cfg.window_raw,
+        cfg.timezone_raw,
+        dt.datetime.now(dt.UTC),
+        min_remaining_minutes=MIN_WINDOW_REMAINING_MINUTES,
+    )
+    return build_status_document(
+        mode=cfg.mode,
+        channel=cfg.channel,
+        group=cfg.group,
+        running_release=None,
+        offered_release=None,
+        phase="disabled" if cfg.mode == "manual" else "idle",
+        reason="mode_manual" if cfg.mode == "manual" else "idle",
+        percent=None,
+        last_check=None,
+        last_success=None,
+        next_window=format_utc(win.next_window_utc),
+    )
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    euid: int | None = None,
+    unit_runner: Callable[[str], int] | None = None,
+    fetch_env_factory: Callable[[argparse.Namespace], FetchEnvironment] | None = None,
+    apply_env_factory: Callable[[argparse.Namespace], ApplyEnvironment] | None = None,
+) -> int:
     """CLI entrypoint for ``silvasonic-update``."""
     _STOP_EVENT.clear()
     _install_signal_handlers()
     parser = _build_parser()
     args = parser.parse_args(argv)
+    effective_uid = os.geteuid() if euid is None else euid
 
     if args.command == "status":
-        status_path = args.run_dir / "status.json"
-        doc = read_status_file(status_path)
-        if doc is None:
-            import datetime as dt
+        _emit(_read_or_fallback_status(args), as_json=args.json)
+        return 0
 
-            cfg = load_update_config(
+    if args.command == "fetch":
+        f_env = (
+            fetch_env_factory(args)
+            if fetch_env_factory is not None
+            else FetchEnvironment(
+                spool_dir=args.spool_dir,
+                models_dir=args.data_dir / "silvasonic" / "models",
+                keyring_path=args.keyring,
                 update_env_path=args.update_env,
                 station_id_path=args.station_id_file,
                 platform=args.platform,
             )
-            win = evaluate_window(
-                cfg.window_raw,
-                cfg.timezone_raw,
-                dt.datetime.now(dt.UTC),
-                min_remaining_minutes=MIN_WINDOW_REMAINING_MINUTES,
-            )
-            doc = build_status_document(
-                mode=cfg.mode,
-                channel=cfg.channel,
-                group=cfg.group,
-                running_release=None,
-                offered_release=None,
-                phase="disabled" if cfg.mode == "manual" else "idle",
-                reason="mode_manual" if cfg.mode == "manual" else "idle",
-                percent=None,
-                last_check=None,
-                last_success=None,
-                next_window=format_utc(win.next_window_utc),
-            )
-        _emit(doc, as_json=args.json)
-        return 0
-
-    if args.command == "fetch":
-        f_env = FetchEnvironment(
-            spool_dir=args.spool_dir,
-            models_dir=args.data_dir / "silvasonic" / "models",
-            keyring_path=args.keyring,
-            update_env_path=args.update_env,
-            station_id_path=args.station_id_file,
-            platform=args.platform,
         )
-        res = run_fetch(f_env, bypass_backoff=args.bypass_backoff, stop_flag=_STOP_EVENT)
+        bypass = bool(args.bypass_backoff) or _has_force_check_flag(args.run_dir)
+        res = run_fetch(f_env, bypass_backoff=bypass, stop_flag=_STOP_EVENT)
         _emit(
             {
                 "phase": res.phase,
@@ -224,36 +293,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    if args.command == "apply":
-        sw = _build_default_switcher(args)
-        a_env = ApplyEnvironment(
-            switcher=sw,
-            data_dir=args.data_dir,
-            spool_dir=args.spool_dir,
-            run_dir=args.run_dir,
-            update_env_path=args.update_env,
-            station_id_path=args.station_id_file,
-            keyring_path=args.keyring,
-            platform=args.platform,
-        )
-        doc = run_apply(a_env, now_override=args.now)
-        _emit(doc, as_json=args.json)
-        return 0
-
     if args.command == "check":
-        f_env = FetchEnvironment(
-            spool_dir=args.spool_dir,
-            models_dir=args.data_dir / "silvasonic" / "models",
-            keyring_path=args.keyring,
-            update_env_path=args.update_env,
-            station_id_path=args.station_id_file,
-            platform=args.platform,
-        )
-        fetch_res = run_fetch(f_env, bypass_backoff=True, stop_flag=_STOP_EVENT)
-        if os.geteuid() == 0:
-            sw = _build_default_switcher(args)
-            a_env = ApplyEnvironment(
-                switcher=sw,
+        if effective_uid != 0:
+            print(
+                "silvasonic-update check must be run as root (try: sudo silvasonic-update check)",
+                file=sys.stderr,
+            )
+            return 1
+        runner = unit_runner or _default_unit_runner
+        flag_path: Path | None = None
+        try:
+            flag_path = _write_force_check_flag(args.run_dir)
+            rc_fetch = runner("silvasonic-update-fetch.service")
+        finally:
+            if flag_path is not None:
+                with contextlib.suppress(OSError):
+                    flag_path.unlink(missing_ok=True)
+        rc_apply = runner("silvasonic-update-apply.service")
+        _emit(_read_or_fallback_status(args), as_json=args.json)
+        return rc_fetch if rc_fetch != 0 else rc_apply
+
+    if args.command == "apply":
+        if effective_uid != 0:
+            print(
+                "silvasonic-update apply must be run as root (try: sudo silvasonic-update apply)",
+                file=sys.stderr,
+            )
+            return 1
+        a_env = (
+            apply_env_factory(args)
+            if apply_env_factory is not None
+            else ApplyEnvironment(
+                switcher=_build_default_switcher(args),
                 data_dir=args.data_dir,
                 spool_dir=args.spool_dir,
                 run_dir=args.run_dir,
@@ -262,32 +333,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 keyring_path=args.keyring,
                 platform=args.platform,
             )
-            doc = run_apply(a_env, now_override=False)
-            _emit(doc, as_json=args.json)
-        else:
-            _emit(
-                {
-                    "phase": fetch_res.phase,
-                    "reason": fetch_res.reason,
-                    "detail": fetch_res.detail,
-                    "offered_release": fetch_res.offered_release,
-                    "percent": fetch_res.percent,
-                },
-                as_json=args.json,
-            )
+        )
+        doc = run_apply(a_env, now_override=args.now)
+        _emit(doc, as_json=args.json)
         return 0
 
     if args.command == "retry":
-        sw = _build_default_switcher(args)
-        a_env = ApplyEnvironment(
-            switcher=sw,
-            data_dir=args.data_dir,
-            spool_dir=args.spool_dir,
-            run_dir=args.run_dir,
-            update_env_path=args.update_env,
-            station_id_path=args.station_id_file,
-            keyring_path=args.keyring,
-            platform=args.platform,
+        if effective_uid != 0:
+            print(
+                "silvasonic-update retry must be run as root (try: sudo silvasonic-update retry)",
+                file=sys.stderr,
+            )
+            return 1
+        a_env = (
+            apply_env_factory(args)
+            if apply_env_factory is not None
+            else ApplyEnvironment(
+                switcher=_build_default_switcher(args),
+                data_dir=args.data_dir,
+                spool_dir=args.spool_dir,
+                run_dir=args.run_dir,
+                update_env_path=args.update_env,
+                station_id_path=args.station_id_file,
+                keyring_path=args.keyring,
+                platform=args.platform,
+            )
         )
         out = run_retry(a_env, release=args.release)
         _emit(out, as_json=args.json)

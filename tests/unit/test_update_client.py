@@ -1998,12 +1998,12 @@ class TestEndToEndPullUpdateAndControls:
 
             # 1. R3 exit 0 via cli.main for unsynced clock, unreachable server, and expired channel.
             assert upd_cli.main(["--json", *common, "fetch"], fetch_env_factory=_make_f_env) == 0
-            assert json.loads(capsys.readouterr().out)["reason"] == "clock_unsynced"
+            assert json.loads(capsys.readouterr().out)["reason"] == "clock_unsynchronized"
 
             clock["synced"] = True
             srv.fail_status = 503
             assert upd_cli.main(["--json", *common, "fetch"], fetch_env_factory=_make_f_env) == 0
-            assert json.loads(capsys.readouterr().out)["reason"] == "network_unreachable"
+            assert json.loads(capsys.readouterr().out)["reason"] == "fetch_failed"
 
             # force-check marker bypasses backoff so next fetch immediately hits server again.
             srv.fail_status = None
@@ -2044,7 +2044,10 @@ class TestEndToEndPullUpdateAndControls:
             # 4. `retry` via cli.main executes cleanly and clears failures.
             cs = upd_state.read_client_state(h.data_dir / "update" / "client-state.json")
             cs.failed_releases["0.14.0+22222222"] = upd_state.FailedReleaseRecord(
-                release="0.14.0+22222222", reason="trial_fallback", failed_at="2027-01-01T00:00:00Z"
+                release="0.14.0+22222222",
+                result="trial_fallback",
+                reason="trial_fallback",
+                failed_at="2027-01-01T00:00:00Z",
             )
             upd_state.write_client_state_durable(h.data_dir / "update" / "client-state.json", cs)
             assert (
