@@ -372,6 +372,7 @@ _REQUIRED_EXECUTABLE_HELPERS: tuple[str, ...] = (
     "usr/local/sbin/silvasonic-set-wifi-country",
     "usr/local/sbin/silvasonic-wifi-watchdog.py",
     "usr/local/sbin/silvasonic-slot",
+    "usr/local/sbin/silvasonic-hardware",
 )
 
 #: Slot switcher units installed from ``deploy/slot`` and checked statically (AB3b R2).
@@ -397,6 +398,26 @@ _REQUIRED_SLOT_LIB_FILES: tuple[str, ...] = (
     "usr/local/libexec/silvasonic_slot/__init__.py",
     "usr/local/libexec/silvasonic_slot/cli.py",
     "usr/local/libexec/silvasonic_slot/switcher.py",
+)
+
+#: Hardware inventory/bench units and library files installed from ``deploy/slot`` (hw1 R8).
+REQUIRED_HARDWARE_UNITS: tuple[str, ...] = (
+    "silvasonic-hardware-inventory.service",
+    "silvasonic-hardware-inventory.timer",
+)
+
+REQUIRED_HARDWARE_ENABLED_UNITS: dict[str, str] = {
+    "silvasonic-hardware-inventory.service": "multi-user.target.wants",
+    "silvasonic-hardware-inventory.timer": "timers.target.wants",
+}
+
+_REQUIRED_HARDWARE_LIB_FILES: tuple[str, ...] = (
+    "usr/local/libexec/silvasonic_hardware/__init__.py",
+    "usr/local/libexec/silvasonic_hardware/io_utils.py",
+    "usr/local/libexec/silvasonic_hardware/profiles.py",
+    "usr/local/libexec/silvasonic_hardware/cli.py",
+    "usr/local/libexec/silvasonic_hardware/inventory.py",
+    "usr/local/libexec/silvasonic_hardware/bench.py",
 )
 
 _VALID_PERSISTENCE_KINDS: frozenset[str] = frozenset(
@@ -2500,17 +2521,18 @@ def check_root_static(
         elif (helper_path.stat().st_mode & 0o111) != 0o111:
             findings.append(f"helper script /{helper_rel} is not executable")
 
-    # 7c. Slot switcher library, units, and enablement links from deploy/slot (AB3b R2).
-    for lib_rel in _REQUIRED_SLOT_LIB_FILES:
+    # 7c. Slot switcher & hardware library, units, and links from deploy/slot (AB3b R2, hw1 R8).
+    for lib_rel in (*_REQUIRED_SLOT_LIB_FILES, *_REQUIRED_HARDWARE_LIB_FILES):
         if not (root / lib_rel).is_file():
-            findings.append(f"missing slot switcher library file /{lib_rel}")
+            findings.append(f"missing slot/hardware library file /{lib_rel}")
 
-    for unit in REQUIRED_SLOT_UNITS:
+    for unit in (*REQUIRED_SLOT_UNITS, *REQUIRED_HARDWARE_UNITS):
         if _find_unit_target_in_root(root, unit) is None:
-            findings.append(f"missing or masked slot switcher unit {unit}")
+            findings.append(f"missing or masked slot/hardware unit {unit}")
 
     resolved_root = root.resolve()
-    for unit, wants_dir_name in sorted(REQUIRED_SLOT_ENABLED_UNITS.items()):
+    all_slot_enabled = {**REQUIRED_SLOT_ENABLED_UNITS, **REQUIRED_HARDWARE_ENABLED_UNITS}
+    for unit, wants_dir_name in sorted(all_slot_enabled.items()):
         link = sys_dir / wants_dir_name / unit
         if not link.is_symlink():
             findings.append(

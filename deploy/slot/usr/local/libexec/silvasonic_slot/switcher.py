@@ -54,11 +54,13 @@ from .confirm import (
 )
 from .guard import GuardInput, PendingTrialStatus, decide_guard
 from .provisioned import (
+    HardwareCheckError,
     ProvisionedMark,
     ProvisionedMarkError,
     ProvisionedState,
     format_first_boot_status_line,
     provisioned_mark_exists,
+    read_hardware_check_file,
     read_provisioned_mark,
     remove_provisioned_mark_durable,
     sanitize_single_line,
@@ -88,6 +90,11 @@ WORKER_IO_WEIGHT = 50
 
 #: Bounded lock wait timeout (seconds) for guard and confirm (Review 5 G2).
 DEFAULT_LOCK_WAIT_TIMEOUT_S = 30.0
+
+#: Hard timeout (seconds) for the hardware bench child process (150 s + 90 s net + 30 s margin, R3).
+DEFAULT_HARDWARE_BENCH_TIMEOUT_S = 270.0
+
+HardwareBenchRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 
 #: Complete ordered registry of every write kill-hook point across steps 2 to 10 (R3).
 ALL_WRITE_KILL_POINTS: tuple[str, ...] = (
@@ -187,6 +194,10 @@ class SwitcherConfig:
     now_utc: Callable[[], dt.datetime] | None = None
     systemd_io_runner: CommandRunner | None = None
     slot_bin_path: Path = Path("/usr/local/sbin/silvasonic-slot")
+    hardware_bin_path: Path = Path("/usr/local/sbin/silvasonic-hardware")
+    hardware_bench_timeout_s: float = DEFAULT_HARDWARE_BENCH_TIMEOUT_S
+    hardware_bench_runner: HardwareBenchRunner | None = None
+    use_systemd_run_for_bench: bool = False
     running_slot_metadata: Callable[[], tuple[str | None, str | None]] | None = None
     running_slot_schema_head: Callable[[], int | None] | None = None
     notice_sink: Callable[[str], None] | None = None
@@ -208,6 +219,11 @@ class SwitcherConfig:
     def provisioned_path(self) -> Path:
         """Path to ``data/update/provisioned.json`` (ADR-0057 §2.6)."""
         return self.data_dir / "update" / "provisioned.json"
+
+    @property
+    def hardware_check_path(self) -> Path:
+        """Path to ``data/update/hardware-check.json`` (ADR-0057 §2.6, hw1)."""
+        return self.data_dir / "update" / "hardware-check.json"
 
     @property
     def log_path(self) -> Path:
@@ -406,6 +422,75 @@ def build_slot_write_systemd_run_cmd(
         "--sha256",
         expected_sha256,
     ]
+
+
+def build_hardware_bench_systemd_run_cmd(
+    *,
+    hardware_bin: Path,
+    data_dir: Path,
+    expected_from: Path,
+    output_path: Path,
+) -> list[str]:
+    """Build a transient ``systemd-run`` command running the hardware bench at lowest weights."""
+    unit_name = f"silvasonic-hardware-bench-{os.getpid()}-{secrets.token_hex(3)}.service"
+    return [
+        "systemd-run",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "--quiet",
+        "--service-type=oneshot",
+        f"--unit={unit_name}",
+        "--description=Silvasonic hardware bench check",
+        "-p",
+        "MemoryHigh=384M",
+        "-p",
+        "MemoryMax=512M",
+        "-p",
+        "CPUWeight=1",
+        "-p",
+        "CPUQuota=400%",
+        "-p",
+        "IOWeight=1",
+        "-p",
+        "OOMScoreAdjust=500",
+        "-p",
+        "TimeoutStartSec=270",
+        "--",
+        str(hardware_bin),
+        "--data-dir",
+        os.path.abspath(data_dir),
+        "bench",
+        "--no-systemd-run",
+        "--expected-from",
+        os.path.abspath(expected_from),
+        "--output",
+        os.path.abspath(output_path),
+    ]
+
+
+def _run_hardware_bench_child(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+    """Run ``silvasonic-hardware bench`` as a child process with a hard timeout (R3)."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.communicate(timeout=2.0)
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 class SlotSwitcher:
@@ -799,6 +884,124 @@ class SlotSwitcher:
                 "complete first-boot acceptance first",
             )
 
+    def _run_hardware_bench(self) -> ConfirmationOutcome:
+        """Execute the active hardware bench check as a bounded child process (R3, D3)."""
+        out_path = self._cfg.hardware_check_path
+        # Remove any stale prior result so a crash or timeout can never pass on old data.
+        with contextlib.suppress(OSError):
+            if not out_path.is_symlink():
+                out_path.unlink(missing_ok=True)
+
+        if self._cfg.use_systemd_run_for_bench:
+            cmd = build_hardware_bench_systemd_run_cmd(
+                hardware_bin=self._cfg.hardware_bin_path,
+                data_dir=self._cfg.data_dir,
+                expected_from=self._cfg.provisioned_path,
+                output_path=out_path,
+            )
+        else:
+            cmd = [
+                str(self._cfg.hardware_bin_path),
+                "--data-dir",
+                str(self._cfg.data_dir),
+                "bench",
+                "--no-systemd-run",
+                "--expected-from",
+                str(self._cfg.provisioned_path),
+                "--output",
+                str(out_path),
+            ]
+        timeout_s = max(0.05, float(self._cfg.hardware_bench_timeout_s))
+        runner = (
+            self._cfg.hardware_bench_runner
+            if self._cfg.hardware_bench_runner is not None
+            else _run_hardware_bench_child
+        )
+        try:
+            proc = runner(cmd, timeout_s)
+        except subprocess.TimeoutExpired:
+            return ConfirmationOutcome(
+                ok=False,
+                reason=f"hardware bench timed out after {timeout_s:g} s",
+                failed_check="hardware_check",
+            )
+        except OSError as exc:
+            return ConfirmationOutcome(
+                ok=False,
+                reason=f"hardware bench failed to execute: {exc}",
+                failed_check="hardware_check",
+            )
+
+        try:
+            doc = read_hardware_check_file(out_path)
+        except HardwareCheckError as exc:
+            return ConfirmationOutcome(
+                ok=False,
+                reason=f"hardware bench produced unreadable result: {exc}",
+                failed_check="hardware_check",
+            )
+
+        if doc is None:
+            detail = sanitize_single_line(proc.stderr or proc.stdout) or f"exit {proc.returncode}"
+            return ConfirmationOutcome(
+                ok=False,
+                reason=f"hardware bench produced no result file ({detail})",
+                failed_check="hardware_check",
+            )
+
+        raw_checks = doc.get("checks")
+        if not isinstance(raw_checks, list) or len(raw_checks) == 0:
+            return ConfirmationOutcome(
+                ok=False,
+                reason="hardware bench reported no check results",
+                failed_check="hardware_check",
+            )
+
+        valid_check_statuses = ("ok", "warn", "fail", "skipped")
+        for item in raw_checks:
+            if not isinstance(item, dict) or item.get("status") not in valid_check_statuses:
+                bad_status = item.get("status") if isinstance(item, dict) else type(item).__name__
+                return ConfirmationOutcome(
+                    ok=False,
+                    reason=f"hardware bench reported unknown check status ({bad_status!r})",
+                    failed_check="hardware_check",
+                )
+
+        failed_items = [item for item in raw_checks if item.get("status") == "fail"]
+        if failed_items:
+            first_name = sanitize_single_line(str(failed_items[0].get("name") or "")) or "check"
+            parts: list[str] = []
+            for item in failed_items:
+                nm = sanitize_single_line(str(item.get("name") or "check")) or "check"
+                sm = sanitize_single_line(str(item.get("summary") or "failed")) or "failed"
+                rem = sanitize_single_line(
+                    item.get("remedy") if isinstance(item.get("remedy"), str) else None
+                )
+                parts.append(f"{nm}: {sm}; {rem}" if rem else f"{nm}: {sm}")
+            return ConfirmationOutcome(
+                ok=False,
+                reason=" | ".join(parts),
+                failed_check=f"hardware_{first_name}",
+            )
+
+        overall = doc.get("overall")
+        if overall not in ("ok", "warn"):
+            return ConfirmationOutcome(
+                ok=False,
+                reason=f"hardware bench reported overall={overall!r} without a named failing check",
+                failed_check="hardware_check",
+            )
+
+        if proc.returncode != 0:
+            detail = sanitize_single_line(proc.stderr or proc.stdout) or f"exit {proc.returncode}"
+            return ConfirmationOutcome(
+                ok=False,
+                reason=f"hardware bench exited abnormally (rc={proc.returncode}): {detail}",
+                failed_check="hardware_check",
+            )
+
+        return ConfirmationOutcome(ok=True, reason="ok")
+
     def _run_first_boot_acceptance_on_slot(
         self, *, slot: SlotId, state: SlotState, mark: ProvisionedMark
     ) -> ConfirmationOutcome:
@@ -815,7 +1018,7 @@ class SlotSwitcher:
         boot_wall_s = (
             max(0.0, self._now_utc().timestamp() - 5.0) if self._is_clock_synced() else 0.0
         )
-        return run_confirmation(
+        outcome = run_confirmation(
             env=self._env,
             expected_release=expected_release,
             expected_schema_head=expected_schema,
@@ -826,6 +1029,9 @@ class SlotSwitcher:
             confirm_timeout_s=self._cfg.confirm_timeout_s,
             expected_recording_count=mark.microphones_expected,
         )
+        if not outcome.ok:
+            return outcome
+        return self._run_hardware_bench()
 
     def _record_first_boot_failure(
         self,
@@ -911,6 +1117,14 @@ class SlotSwitcher:
                         mark, can_activate=can_activate, in_trial=booted.is_trial
                     )
                     out["provisioned"] = mark.to_dict()
+        if data_mounted and provisioned_mark_exists(self._cfg.hardware_check_path):
+            try:
+                hw_doc = read_hardware_check_file(self._cfg.hardware_check_path)
+            except HardwareCheckError as exc:
+                out["hardware_check"] = {"valid": False, "error": str(exc)}
+            else:
+                if hw_doc is not None:
+                    out["hardware_check"] = hw_doc
         return out
 
     def log(self, *, limit: int | None = None) -> list[dict[str, Any]]:

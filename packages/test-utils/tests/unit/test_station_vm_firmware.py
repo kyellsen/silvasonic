@@ -860,6 +860,10 @@ class TestDeviceTreeEncodingOverlayAndFdtPatcher:
         members = _unpack_cpio(cpio)
         assert members[".silvasonic-dt/partition"] == b"\x00\x00\x00\x04"
         assert members[".silvasonic-dt/tryboot"] == b"\x00\x00\x00\x01"
+        assert ".silvasonic-dt/build-timestamp" in members
+        assert len(members[".silvasonic-dt/build-timestamp"]) == 4
+        ts_val = struct.unpack(">I", members[".silvasonic-dt/build-timestamp"])[0]
+        assert ts_val >= 1_741_564_800  # 2025-03-10T00:00:00Z
         # Review 3 M1: overlay installs no-SSH watchdog watcher unit under /run/systemd/system.
         assert ".silvasonic-dt/watchdog-watch.sh" in members
         assert ".silvasonic-dt/watchdog-watch.service" in members

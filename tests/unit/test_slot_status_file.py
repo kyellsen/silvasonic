@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -203,6 +204,33 @@ def _make_switcher(
         poll_sleep=lambda: None,
     )
 
+    def _default_ok_bench(cmd: list[str], _timeout_s: float) -> subprocess.CompletedProcess[str]:
+        out_idx = cmd.index("--output") + 1
+        out_p = Path(cmd[out_idx])
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "checked_at": now_iso,
+                    "duration_s": 0.1,
+                    "overall": "ok",
+                    "checks": [
+                        {
+                            "name": "bootloader",
+                            "status": "ok",
+                            "summary": "ok",
+                            "remedy": None,
+                            "details": {},
+                        }
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
     captured_notices = notices if notices is not None else []
     cfg = SwitcherConfig(
         data_dir=data_dir,
@@ -218,6 +246,7 @@ def _make_switcher(
         notice_sink=captured_notices.append,
         recording_timeout_s=0.01,
         confirm_timeout_s=0.01,
+        hardware_bench_runner=_default_ok_bench,
     )
     switcher = SlotSwitcher(boot_backend=backend, config=cfg, confirm_env=env)
     return (

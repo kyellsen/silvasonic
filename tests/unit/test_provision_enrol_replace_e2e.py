@@ -690,15 +690,15 @@ class TestCliJsonHelpAndDocsR20:
         assert "silvasonic-alpha ssh-ed25519 AAAAC3NzaTest" in human_out
 
     def test_r20_provisioning_guide_marks_enrol_and_replace_as_is_and_rest_to_be(self) -> None:
-        """R20 / R17: guide marks enrol, replace, status, deliver, retire AS-IS; Console TO-BE."""
+        """R20 / R17 / hw1 R9: guide marks CLI + Console lifecycle AS-IS, hardware API/UI TO-BE."""
         doc = (REPO_ROOT / "docs" / "deployment" / "provisioning.md").read_text(encoding="utf-8")
         for cmd in ("enrol", "replace", "status", "deliver", "retire"):
             assert f"provision.py {cmd}" in doc
             assert f"`{cmd}`" in doc
-        # Locate the remaining TO-BE section (Fleet Console) and confirm all CLI commands are AS-IS.
-        to_be_idx = doc.index("## 9. Fleet Console Views (TO-BE)")
-        as_is_part = doc[:to_be_idx]
-        to_be_part = doc[to_be_idx:]
+        # Locate section 9 (Fleet Console AS-IS, hardware display TO-BE) and confirm CLI is AS-IS.
+        console_idx = doc.index("## 9. Fleet Console Views (AS-IS / TO-BE)")
+        as_is_part = doc[:console_idx]
+        console_part = doc[console_idx:]
         assert "AS-IS" in as_is_part
         for cmd in ("enrol", "replace", "status", "deliver", "retire"):
             headings = [
@@ -710,8 +710,10 @@ class TestCliJsonHelpAndDocsR20:
                 cmd,
                 headings,
             )
-            assert f"provision.py {cmd}" not in to_be_part
-        assert "Fleet Console" in to_be_part
+            assert f"provision.py {cmd}" not in console_part
+        assert "Fleet Console" in console_part
+        assert "AS-IS" in console_part
+        assert "TO-BE" in console_part
         # L2/L3 review_pv3c fixes reflected in the guide.
         assert "flock" in as_is_part
         assert "the next online run revokes it before minting a replacement" not in doc
