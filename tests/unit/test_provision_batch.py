@@ -1041,3 +1041,80 @@ timezone = "No/SuchZone"
         assert proc.returncode != 0
         combined = proc.stdout + proc.stderr
         assert f"{batch_file}:3: [bundle]" in combined
+
+    def test_r11_update_mode_defaults_and_update_window_validation_with_lines(
+        self, tmp_path: Path
+    ) -> None:
+        """up2 R11: update_mode default (auto with fleet_url/update_url, else manual) and window."""
+        from _provision import batch
+
+        bundle_file = tmp_path / "dummy.slot.tar"
+        bundle_file.write_bytes(b"placeholder")
+
+        # 1. Neither fleet_url nor explicit update_url -> update_mode defaults to manual.
+        f_none = _write_batch(
+            tmp_path / "none.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle_file}"\n\n'
+            '[[stations]]\nname = "Alpha"\ngateway_login = "gw"\n',
+        )
+        spec_none, issues_none = batch.parse_and_validate_batch(f_none)
+        assert issues_none == []
+        assert spec_none is not None
+        assert spec_none.update_mode == "manual"
+        assert spec_none.update_window == "11:00-14:00"
+
+        # 2. fleet_url set -> update_mode defaults to auto.
+        f_fleet = _write_batch(
+            tmp_path / "fleet.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle_file}"\n'
+            'fleet_url = "https://fleet.example.invalid"\n\n'
+            '[[stations]]\nname = "Alpha"\ngateway_login = "gw"\n',
+        )
+        spec_fleet, issues_fleet = batch.parse_and_validate_batch(f_fleet)
+        assert issues_fleet == []
+        assert spec_fleet is not None
+        assert spec_fleet.update_mode == "auto"
+
+        # 3. Explicit update_url set (without fleet_url) -> update_mode defaults to auto.
+        f_upd = _write_batch(
+            tmp_path / "upd.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle_file}"\n'
+            'update_url = "https://updates.example.invalid"\n'
+            'update_window = "22:00-02:00"\n\n'
+            '[[stations]]\nname = "Alpha"\ngateway_login = "gw"\n',
+        )
+        spec_upd, issues_upd = batch.parse_and_validate_batch(f_upd)
+        assert issues_upd == []
+        assert spec_upd is not None
+        assert spec_upd.update_mode == "auto"
+        assert spec_upd.update_window == "22:00-02:00"
+
+        # 4. Explicit update_mode="notify" overrides default.
+        f_notify = _write_batch(
+            tmp_path / "notify.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle_file}"\n'
+            'fleet_url = "https://fleet.example.invalid"\n'
+            'update_mode = "notify"\n\n'
+            '[[stations]]\nname = "Alpha"\ngateway_login = "gw"\n',
+        )
+        spec_notify, issues_notify = batch.parse_and_validate_batch(f_notify)
+        assert issues_notify == []
+        assert spec_notify is not None
+        assert spec_notify.update_mode == "notify"
+
+        # 5. Invalid update_mode and update_window report their exact source lines.
+        f_bad = _write_batch(
+            tmp_path / "bad.toml",
+            f'[batch]\nid = "b1"\nbundle = "{bundle_file}"\n'
+            'update_mode = "bogus"\n'
+            'update_window = "25:00-14:00"\n\n'
+            '[[stations]]\nname = "Alpha"\ngateway_login = "gw"\n'
+            'update_window = "12:00-12:00"\n',
+        )
+        spec_bad, issues_bad = batch.parse_and_validate_batch(f_bad)
+        assert spec_bad is None
+        assert any(i.field == "batch.update_mode" and i.line == 4 for i in issues_bad), issues_bad
+        assert any(i.field == "batch.update_window" and i.line == 5 for i in issues_bad), issues_bad
+        assert any(i.field == "stations[0].update_window" and i.line == 10 for i in issues_bad), (
+            issues_bad
+        )
