@@ -1,6 +1,6 @@
 # Update Server Deployment & Offline Root CA Runbook
 
-> **Status:** **AS-IS (publisher tools & contracts built):** `contracts/update-channel/` (`1.0.0`), `contracts/slot-bundle/` (`1.1.0`), `scripts/signing_ca.py`, and `scripts/update_channel.py` are implemented ([ADR-0044 §6](../adr/0044-rollout-and-updates.md#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca)). **TO-BE (not yet deployed live):** the production static host, the station pull client, and the live offline root CA ceremony follow in the next packages.
+> **Status:** **AS-IS (publisher tools, contracts, and station pull client built):** `contracts/update-channel/` (`1.0.0`), `contracts/slot-bundle/` (`1.1.0`), `scripts/signing_ca.py`, `scripts/update_channel.py` (including content-addressed model serving), and the station pull client `silvasonic-update` (`deploy/slot/usr/local/libexec/silvasonic_update/`) are implemented ([ADR-0044 §6](../adr/0044-rollout-and-updates.md#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca)). **TO-BE (not yet deployed live):** the production static host, the live offline root CA ceremony, and Station API / fleet report / Console rollout visibility follow in the next packages.
 
 Silvasonic stations pull updates from a plain static HTTPS file tree ([ADR-0044 §6 D1](../adr/0044-rollout-and-updates.md#61-decisions)). No server program, database, or private key runs on the update host: every channel file and every slot bundle is cryptographically signed offline and verified by the station against its keyring.
 
@@ -11,6 +11,10 @@ Silvasonic stations pull updates from a plain static HTTPS file tree ([ADR-0044 
 ```text
 <tree>/
 └── v1/
+    ├── models/                         # content-addressed ML model files (permissive licences only)
+    │   ├── <sha256>                    # immutable model bytes referenced by bundle manifests
+    │   ├── <sha256>.license.txt        # bundled SPDX licence text
+    │   └── <sha256>.attribution.txt    # required attribution text for CC-BY-* models
     └── <platform>/                     # e.g. rpi5-arm64
         ├── beta.json                   # signed UpdateChannelEnvelope (D2)
         ├── stable.json                 # signed UpdateChannelEnvelope (D2)
@@ -28,7 +32,7 @@ Any static web server or object storage behind a TLS proxy works as long as it m
 | --- | --- | --- |
 | **HTTPS** | Public TLS certificate (e.g. Let's Encrypt); redirect or refuse plain HTTP | Protects metadata in transit and lets stations use standard OS TLS trust alongside CMS signature checks |
 | **Channel caching** | `Cache-Control: no-cache` on `/v1/*/*.json` | Stations and intermediate caches must revalidate every check so a `pause` or new wave (`sequence`) is seen immediately |
-| **Bundle caching** | `Cache-Control: public, max-age=31536000, immutable` on `/v1/*/bundles/*` | Bundle filenames embed both the release and the SHA-256 prefix; bytes at a bundle URL never change |
+| **Bundle & model caching** | `Cache-Control: public, max-age=31536000, immutable` on `/v1/*/bundles/*` and `/v1/models/*` | Bundle filenames embed release + SHA-256 prefix and model paths are content-addressed by full SHA-256; bytes at these URLs never change |
 | **HTTP Range requests** | `Accept-Ranges: bytes` / `206 Partial Content` enabled | Stations on slow or intermittent uplinks resume interrupted bundle downloads without restarting from byte 0 |
 | **No directory listing** | Directory browsing disabled; dotfiles blocked (`404`) | Avoids exposing unreferenced files, staging artefacts, or directory indexes |
 
@@ -48,9 +52,12 @@ updates.example.org {
     @channels path_regexp channels ^/v1/[a-z0-9_-]+/[a-z0-9-]+\.json$
     header @channels Cache-Control "no-cache"
 
-    # Content-addressed slot bundles are immutable and cacheable.
+    # Content-addressed slot bundles and models are immutable and cacheable.
     @bundles path_regexp bundles ^/v1/[a-z0-9_-]+/bundles/[^/]+$
     header @bundles Cache-Control "public, max-age=31536000, immutable"
+
+    @models path_regexp models ^/v1/models/[0-9a-f]{64}(\.(license|attribution)\.txt)?$
+    header @models Cache-Control "public, max-age=31536000, immutable"
 
     # Serve static files with HTTP Range support and no directory listing (browse omitted).
     file_server
@@ -71,6 +78,7 @@ Never publish directly on the public host and never upload a channel file before
      --bundle ./silvasonic-0.14.0+a1b2c3d4-rpi5-arm64.slot.tar \
      --channel beta \
      --group canary --percent 0 \
+     --model-cache ./model-cache \
      --key /path/to/signer.key.pem \
      --cert /path/to/signer.cert.pem \
      --keyring ./slot-keyring.pem
@@ -78,17 +86,17 @@ Never publish directly on the public host and never upload a channel file before
    python3 scripts/update_channel.py --tree ./update-tree verify \
      --keyring ./slot-keyring.pem
    ```
-   Check the active channels, expiries, channel signer end date (`signer_expires`), referenced bundle signer end date (`bundle_signer_expires`), and signature status (`status=verified` or `status=signer_expired`) with:
+   When a bundle's manifest lists ML models, `publish` reads each model's declared SPDX licence from the verified `root.img` release manifest and accepts only permissive licences (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `CC0-1.0`, `CC-BY-4.0`), refusing any missing, unknown, or non-permissive licence. With `--model-cache`, `publish` copies and hash-verifies each model into `v1/models/<sha256>` alongside `<sha256>.license.txt` (and `<sha256>.attribution.txt` for `CC-BY-*` models). Check the active channels, expiries (`(expired)` marker once `expires_at` has passed), channel signer end date (`signer_expires`), referenced bundle signer end date (`bundle_signer_expires`), and signature status (`status=verified` or `status=signer_expired`) with:
    ```bash
    python3 scripts/update_channel.py --tree ./update-tree show \
      --keyring ./slot-keyring.pem
    ```
-   (Without `--keyring`, `show` prints `status=unverified` and notes this on stderr. `verify` fails with a non-zero exit code if zero channels match or if any channel signer has expired.)
-2. **Upload bundles FIRST** (excluding dotfiles and lock files, without `--delete`):
+   (Without `--keyring`, `show` prints `status=unverified` and notes this on stderr. `verify` verifies all channels, bundles, and referenced `v1/models/<sha256>` files; a tree containing verified bundles before its first channel is published exits `0` noting `0 channel(s)`, while an expired channel signer fails with a non-zero exit code.)
+2. **Upload bundles and models FIRST** (excluding dotfiles and lock files, without `--delete`):
    ```bash
    rsync -av --exclude='.*' \
      ./update-tree/v1/ user@updates.example.org:/srv/updates/v1/ \
-     --include='*/' --include='bundles/*' --exclude='*'
+     --include='*/' --include='bundles/*' --include='models/*' --exclude='*'
    ```
 3. **Upload channel files SECOND** (only after step 2 finishes cleanly):
    ```bash
@@ -96,16 +104,16 @@ Never publish directly on the public host and never upload a channel file before
      ./update-tree/v1/ user@updates.example.org:/srv/updates/v1/ \
      --include='*/' --include='*.json' --exclude='*'
    ```
-4. **Promote without rebuilding** (`promote --from beta --to stable`) or **advance a wave** (`wave --channel stable --percent 25`) updates only the channel `.json` file; upload step 3 alone is sufficient because the bundle is already live. Re-publishing or promoting the same release onto an existing channel keeps its current `groups`, `percent`, and `paused` state unless changed explicitly. Emergency `pause` works even on a workstation that holds only the channel `.json` files without the local multi-GB bundle files, and all state-changing commands (`publish`, `promote`, `wave`, `pause`, `resume`, `refresh`) accept `--min-sequence`.
-5. **Prune old bundles and orphaned temp artefacts after a grace period:**
+4. **Promote without rebuilding** (`promote --from beta --to stable`) or **advance a wave** (`wave --channel stable --percent 25`) updates only the channel `.json` file; upload step 3 alone is sufficient because the bundle and models are already live. Publishing or promoting a new release onto a **paused** channel preserves `paused: true` and prints a note on stderr — only `resume` lifts the emergency brake. Re-publishing or promoting the same release onto an existing channel keeps its current `groups`, `percent`, and `paused` state unless changed explicitly. Emergency `pause` works even on a workstation that holds only the channel `.json` files without the local multi-GB bundle files, and all state-changing commands (`publish`, `promote`, `wave`, `pause`, `resume`, `refresh`) accept `--min-sequence`.
+5. **Prune old bundles, models, and orphaned temp artefacts after a grace period:**
    ```bash
-   # Inspect unreferenced bundles and orphaned staging/work artefacts first (dry run)
+   # Inspect unreferenced bundles, models, and orphaned staging/work artefacts first (dry run)
    python3 scripts/update_channel.py --tree ./update-tree prune
 
    # Delete locally only once in-flight downloads have finished
    python3 scripts/update_channel.py --tree ./update-tree prune --yes
    ```
-   `prune --yes` removes unreferenced bundles as well as orphaned `.tmp.*` files and `.uc-sign-*` / `.uc-verify-*` work directories left by an interrupted publisher run. Remove the pruned bundle files from the remote host only after the updated channel files have been live long enough for in-flight station downloads to complete.
+   `prune --yes` removes unreferenced bundles, unreferenced `v1/models/<sha256>` files (and their `.license.txt`/`.attribution.txt` sidecars) no longer referenced by any live bundle across any platform, and orphaned `.tmp.*` / `.uc-sign-*` / `.uc-verify-*` publisher artefacts. Remove pruned files from the remote host only after the updated channel files have been live long enough for in-flight station downloads to complete.
 
 ## 4. Offline Root CA Runbook (AS-IS / TO-BE)
 
@@ -174,3 +182,19 @@ python3 scripts/signing_ca.py issue-signer \
     5. Verify locally (`update_channel.py verify`) and upload (bundles first, then channels). Stations still trust the 20-year root CA and resume pulling automatically.
 *   **Channel `expires_at` passed (without cert expiry):** Stations treat an expired channel as "no update" and report it without interrupting recording ([ADR-0044 §6 D4](../adr/0044-rollout-and-updates.md#61-decisions)). Run `update_channel.py refresh` with a valid signer and upload the refreshed channel file.
 *   **Offline root CA approaching expiry (well before year 20):** Create a replacement offline root CA at least two years in advance, ship a transition keyring carrying both old and new root CAs signed under the old root (the D9 pattern), then drop the old root once the fleet has migrated. A station that misses a root CA expiry altogether cannot verify signed updates after that date and must be recovered by hand.
+
+## 5. What a Station Does and When (AS-IS)
+
+Every slot image ships `silvasonic-update` (`deploy/slot/README.md`) as two privilege-separated systemd services triggered by `silvasonic-update.timer` (`OnBootSec=15min`, `OnUnitActiveSec=6h`, `RandomizedDelaySec=1h`, `Persistent=true`):
+
+| Condition / Stage | What the station does |
+| --- | --- |
+| **Mode `manual`** (or missing/unknown) | Makes zero network requests, touches no slot, reports `phase: "disabled"` (`mode_manual`). |
+| **Mode `notify`** | Fetches and verifies `<url>/v1/<platform>/<channel>.json` (`<= 64 KiB`, HTTPS only, redirects only to HTTPS, `User-Agent: silvasonic-update/<release>`, no `station_id` sent), reports `offered_release` (`notify_only`), downloads no bundle, touches no slot. |
+| **Clock unsynced / expired channel / server down** | Treated as "no update" (exit `0`, unit stays healthy, recording untouched). Repeated network/server failures back off exponentially (`6 h -> 12 h -> 24 h`, never faster than the 6 h timer). |
+| **Metered link or low disk space** | Refuses bundle/model downloads on metered NetworkManager links (`yes` or `guess-yes`) or when `/data` would have `< 3 GiB` or `< 5 %` free afterwards (`85 %`-full disks still update). |
+| **Bundle & model download (`Fetch`, UID `454`)** | Streams into `/data/update-spool` at lowest CPU/I/O weight and `4 MiB/s` default rate limit (`SILVASONIC_UPDATE_RATE_LIMIT_KIB`), resumes via HTTP `Range` across reboots, caps bytes strictly at signed size, verifies SHA-256, fetches missing `v1/models/<sha256>` assets, and removes stale spool files. |
+| **Install (`Apply`, root, `PrivateNetwork=yes`)** | Refuses while `/data/update/provisioned.json`, a `pending_trial`, or an unconfirmed running slot exists. Re-verifies channel, bundle, and model signatures/hashes into a root-only `0700` staging directory (rejecting symlinks and hard links), places missing models into `/data/silvasonic/models/<path>` (never overwriting a different hash or deleting running-release models), and runs `silvasonic-slot install` anytime outside the window. |
+| **Activate (`Apply`)** | Arms the one-shot `tryboot` only inside `SILVASONIC_UPDATE_WINDOW` (default `11:00-14:00`) in `SILVASONIC_UPDATE_TIMEZONE` (default `UTC`) with `>= 20 min` remaining (supports midnight-crossing windows; invalid window/timezone means "never" and is reported). Operators can override only the window with `silvasonic-update apply --now`. |
+| **24 h `--repair` & replaced microphone** | If `silvasonic-slot`'s recording check has been unmet for `24 h` uninterrupted (synced clock only, persisted across reboots), Apply passes `--repair` to `install` and `activate` inside the window. If a `--repair` trial fails solely because no Recorder recorded (`check1_no_recorder_recording`), `24 h` of uninterrupted healthy recording on the old release clears that failure so the release takes the normal path. **Limit:** a station whose only microphone stays dead gets one attempt per release and no new release until a higher release appears, the microphone recovers, or an operator runs `silvasonic-update retry` (a later package shows this in the Console). |
+| **Trial fallback or power cut** | After fallback or an unconfirmed trial (including a power cut during trial), Apply records the release in `failed_releases` and refuses to re-arm it regardless of timer ticks or rising `sequence`, until a higher release is published or an operator runs `silvasonic-update retry`. |

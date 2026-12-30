@@ -51,6 +51,8 @@ bundle = "silvasonic-0.14.0+12345678-rpi5-arm64.slot.tar"
 fleet_url = "https://fleet.example.invalid"
 group = "field-north"
 update_channel = "stable"
+update_mode = "auto"
+update_window = "11:00-14:00"
 
 [defaults]
 latitude = 54.0
@@ -86,6 +88,10 @@ medium = "nvme"
 power = "poe"
 ```
 
+- **Pull-update settings (`update_mode`, `update_window`, and `timezone`):**
+  - `update_mode` (under `[batch]`, optional: `"auto"`, `"notify"`, or `"manual"`): defaults to `"auto"` when `fleet_url` or an explicit `update_url` is set, and `"manual"` when neither is set.
+  - `update_window` (under `[batch]`, optional: `HH:MM-HH:MM`, default `"11:00-14:00"`, supports midnight-crossing spans such as `"22:00-04:00"` and refuses zero-width or malformed spans with the exact line number).
+  - `write` writes `SILVASONIC_UPDATE_URL`, `SILVASONIC_UPDATE_CHANNEL`, `SILVASONIC_UPDATE_GROUP`, `SILVASONIC_UPDATE_MODE`, `SILVASONIC_UPDATE_WINDOW`, and `SILVASONIC_UPDATE_TIMEZONE` (from each station's resolved `timezone`) into `identity/update.env`.
 - **Hardware expectations (`[defaults.hardware]` and `[stations.hardware]`):** Optional tables declaring what the board's first-boot hardware bench check expects:
   - `ram_gib_min` (integer `1..64`, default `4`; compared against installed RAM with kernel/firmware tolerance, since a 4 GB board exposes slightly under 4 GiB to Linux).
   - `fan` (boolean, default `true`; set `false` on fanless boards to skip the fan ramp check).
