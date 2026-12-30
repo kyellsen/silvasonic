@@ -932,9 +932,18 @@ def run_confirmation(
 
         failed_units = env.failed_release_units()
         if repair:
-            # In a repair trial where Check 1 governs Recorder health, a failed Recorder
-            # unit for a dead second microphone must not fail Check 2 while another records.
-            failed_units = [u for u in failed_units if not u.startswith("silvasonic-recorder@")]
+            # In a repair trial, only exempt Recorder units absent from the pre-switch
+            # recording snapshot (e.g. a second microphone already dead before the switch).
+            # Any Recorder that recorded before the switch MUST still fail Check 2 if it
+            # enters failed (M1).
+            pre_switch_units = {
+                f"silvasonic-recorder@{inst}.service" for inst in pre_switch_recorders
+            }
+            failed_units = [
+                u
+                for u in failed_units
+                if not u.startswith("silvasonic-recorder@") or u in pre_switch_units
+            ]
         if failed_units:
             return ConfirmationOutcome(
                 ok=False,
