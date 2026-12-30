@@ -645,7 +645,8 @@ def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str,
             next_window=next_win_iso,
             repair=trial_repair,
         )
-    if confirmed_slot != booted_slot or ab_default != booted_slot:
+    running_status = running_rec.get("status") if isinstance(running_rec, dict) else None
+    if confirmed_slot != booted_slot or ab_default != booted_slot or running_status != "confirmed":
         return _finalize_and_write_status(
             env,
             cfg,
