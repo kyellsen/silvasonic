@@ -2971,3 +2971,50 @@ class TestUpdateTrustAndEndToEnd:
         assert expired[0].expired is True
         exp_line = update_channel._format_show_entry(expired[0])
         assert "(expired)" in exp_line.lower()
+
+    def test_verify_accepts_interrupted_first_publication_with_bundles_and_no_channel(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R15(d): verify accepts a tree with verified bundles and no channel, and says so."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        # Simulate a first publish interrupted right after the bundle was placed.
+        def _abort_after_bundle(step: str) -> None:
+            if step == "after_bundle_replace":
+                raise RuntimeError("simulated kill before channel write")
+
+        with pytest.raises(RuntimeError, match="simulated kill"):
+            update_channel.publish_bundle(
+                tree=tree,
+                bundle_path=b1,
+                channel="stable",
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                _step_hook=_abort_after_bundle,
+            )
+
+        assert not (tree / "v1" / "rpi5-arm64" / "stable.json").exists()
+        bundles = list((tree / "v1" / "rpi5-arm64" / "bundles").glob("*.slot.tar"))
+        assert len(bundles) == 1
+
+        # verify accepts the tree and says there are bundles and no channel yet.
+        capsys.readouterr()
+        rc = update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+        assert rc == 0
+        out = capsys.readouterr().out.lower()
+        assert "no channel" in out and "bundle" in out
+
+        # A corrupted bundle in a channel-less tree is still refused.
+        bundles[0].write_bytes(b"corrupt")
+        rc_bad = update_channel.main(
+            ["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])]
+        )
+        assert rc_bad != 0

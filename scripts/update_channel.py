@@ -1837,8 +1837,31 @@ def verify_tree(
             verified_channels.append(parsed)
 
     if not verified_channels:
-        scope = f" for platform {platform!r}" if platform is not None else ""
-        raise UpdateChannelError(f"no channels found to verify in {tree}{scope}")
+        # A first publication interrupted after copying the bundle and before
+        # replacing the channel file leaves valid bundle(s) with no channel yet.
+        unreferenced_bundles = 0
+        for platform_dir in _iter_platform_dirs(tree, platform):
+            plat_name = platform_dir.name
+            _validate_platform_name(plat_name)
+            bundles_dir = platform_dir / "bundles"
+            if not bundles_dir.is_dir():
+                continue
+            for candidate in sorted(bundles_dir.iterdir()):
+                if candidate.name.startswith("."):
+                    continue
+                if candidate.is_symlink():
+                    raise UpdateChannelError(f"bundle file must not be a symlink: {candidate}")
+                if not candidate.is_file():
+                    continue
+                vb = verify_slot_bundle(candidate, keyring_path=keyring_path, now_utc=now)
+                if vb.platform != plat_name:
+                    raise UpdateChannelError(
+                        f"bundle platform {vb.platform!r} != directory platform {plat_name!r}"
+                    )
+                unreferenced_bundles += 1
+        if unreferenced_bundles == 0:
+            scope = f" for platform {platform!r}" if platform is not None else ""
+            raise UpdateChannelError(f"no channels found to verify in {tree}{scope}")
 
     return verified_channels
 
@@ -2334,7 +2357,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif args.command == "verify":
             channels = verify_tree(tree=tree, keyring_path=args.keyring, platform=args.platform)
-            print(f"verified {len(channels)} channel(s)")
+            if not channels:
+                print("verified 0 channel(s) (tree has verified bundle(s) and no channel yet)")
+            else:
+                print(f"verified {len(channels)} channel(s)")
         elif args.command == "show":
             entries = show_tree(tree=tree, platform=args.platform, keyring_path=args.keyring)
             if args.keyring is None:
