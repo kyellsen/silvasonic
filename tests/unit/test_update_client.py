@@ -1838,7 +1838,7 @@ class TestEndToEndPullUpdateAndControls:
         ):
             assert required_hidden in inacc_tokens, f"missing {required_hidden} in {inacc_tokens}"
 
-        # Static check must fail if tmpfiles.d creator is missing for ReadWritePaths=/data/update-spool.
+        # Static check must fail if tmpfiles.d creator is missing for /data/update-spool.
         root = tmp_path / "root"
         shutil.copytree(ROOT / "deploy" / "slot", root, symlinks=True)
         (root / "etc" / "passwd").write_text(

@@ -42,6 +42,7 @@ from silvasonic.test_utils.station_vm import (
     build_ssh_cmd,
     create_case_disk,
     inject_root_files,
+    read_partition_table,
 )
 
 pytestmark = pytest.mark.vm
@@ -361,6 +362,14 @@ def test_pull_update_happy_path_commits_slot_b(
         disk_name="pull-happy",
         window=_open_window_around(now_utc),
     )
+    # H1: simulate a station upgraded from a pre-up2 release that had no /data/update-spool;
+    # booting slot A must recreate it via /etc/tmpfiles.d/silvasonic-update.conf as 454:454 0750.
+    data_part = read_partition_table(disk).find_partition("data")
+    subprocess.run(
+        ["debugfs", "-w", "-R", "rmdir /update-spool", f"{disk}?offset={data_part.start_bytes}"],
+        check=True,
+        capture_output=True,
+    )
     vm = open_rehearsal_vm(disk, case_name="case-up2-pull-happy")
 
     with _StaticRangeServer(tree) as srv:
@@ -371,12 +380,12 @@ def test_pull_update_happy_path_commits_slot_b(
 
         with _GuestReverseTunnel(vm, guest_port=_GUEST_LOOPBACK_PORT, host_port=srv.port):
             vm.exec(["systemctl", "start", "silvasonic-update-fetch.service"], check=True)
-            # Spool bundle must exist and belong to fixed account UID 454.
+            # Spool bundle must exist and belong to fixed account UID 454, mode 0750.
             spool_stat = vm.exec(
-                ["stat", "-c", "%u:%g", "/data/update-spool"],
+                ["stat", "-c", "%u:%g %a", "/data/update-spool"],
                 check=True,
             ).stdout.strip()
-            assert spool_stat == "454:454", spool_stat
+            assert spool_stat == "454:454 750", spool_stat
 
             # Apply has PrivateNetwork=yes and still installs + arms trial from spool!
             vm.exec(["systemctl", "start", "--no-block", "silvasonic-update-apply.service"])

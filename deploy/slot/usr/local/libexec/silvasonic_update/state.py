@@ -275,7 +275,16 @@ def write_client_state_durable(path: Path, state: ClientState) -> None:
 
 
 def write_fetch_hint(spool_dir: Path, state: ClientState) -> None:
-    """Mirror non-authoritative sequence/failure hints for Fetch (Apply never trusts this file)."""
+    """Mirror non-authoritative sequence/failure hints for Fetch (Apply never trusts this file).
+
+    Never creates ``spool_dir`` (which must be owned by ``silvasonic-update-fetch``, H1) and
+    refuses symlinks at ``spool_dir``.
+    """
+    try:
+        dir_fd = os.open(spool_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return
+    os.close(dir_fd)
     hint = {
         "schema_version": 1,
         "sequences": dict(sorted(state.sequences.items())),

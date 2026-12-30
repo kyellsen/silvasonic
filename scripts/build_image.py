@@ -2584,6 +2584,34 @@ def check_root_static(
         if upd_unit == "silvasonic-update-apply.service" and "PrivateNetwork=yes" not in unit_text:
             findings.append(f"update unit {upd_unit} must set PrivateNetwork=yes")
 
+    # 7e. Boot-time tmpfiles.d creator for every /data ReadWritePaths= of shipped units (up2 H1).
+    tmpfiles_entries: dict[str, tuple[str, str, str]] = {}
+    for tf_dir in (root / "etc" / "tmpfiles.d", root / "usr" / "lib" / "tmpfiles.d"):
+        if not tf_dir.is_dir():
+            continue
+        for conf in sorted(tf_dir.glob("*.conf")):
+            for raw_line in conf.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parts = stripped.split()
+                if len(parts) >= 5 and parts[0] in ("d", "D"):
+                    tmpfiles_entries[parts[1]] = (
+                        parts[2].lstrip(":"),
+                        parts[3].lstrip(":"),
+                        parts[4].lstrip(":"),
+                    )
+    spool_entry = tmpfiles_entries.get("/data/update-spool")
+    if spool_entry is None:
+        findings.append(
+            "missing tmpfiles.d entry creating /data/update-spool for silvasonic-update-fetch"
+        )
+    elif spool_entry != ("0750", "silvasonic-update-fetch", "silvasonic-update-fetch"):
+        findings.append(
+            "tmpfiles.d entry for /data/update-spool must be "
+            f"0750 silvasonic-update-fetch:silvasonic-update-fetch, got {spool_entry}"
+        )
+
     resolved_root = root.resolve()
     all_slot_enabled = {
         **REQUIRED_SLOT_ENABLED_UNITS,

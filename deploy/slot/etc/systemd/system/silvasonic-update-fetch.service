@@ -9,7 +9,7 @@
 [Unit]
 Description=Silvasonic Pull Update Fetch (Unprivileged Network Half)
 Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
-After=local-fs.target network-online.target systemd-timesyncd.service
+After=local-fs.target systemd-tmpfiles-setup.service network-online.target systemd-timesyncd.service
 
 [Service]
 Type=oneshot
@@ -47,7 +47,7 @@ AmbientCapabilities=
 DevicePolicy=closed
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 ReadWritePaths=/data/update-spool
-InaccessiblePaths=/data/update /etc/silvasonic/credentials /data/silvasonic/database
+InaccessiblePaths=-/data/update -/data/silvasonic/database -/var/lib/silvasonic/database -/etc/silvasonic/credentials -/data/identity/credentials
 
 StandardOutput=journal
 StandardError=journal
