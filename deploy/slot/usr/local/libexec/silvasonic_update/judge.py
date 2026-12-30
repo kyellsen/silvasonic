@@ -124,6 +124,7 @@ VALID_REASONS: frozenset[str] = frozenset(
         "install_failed",
         "activate_failed",
         "apply_lock_busy",
+        "operator_rollback",
     }
 )
 

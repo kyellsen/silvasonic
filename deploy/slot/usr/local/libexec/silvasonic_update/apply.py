@@ -29,6 +29,7 @@ from silvasonic_slot.autoboot import other_slot
 from silvasonic_slot.bundle import (
     BundleVerificationError,
     ModelSpec,
+    compare_semver,
     parse_rfc3339_utc,
     verify_and_read_bundle,
 )
@@ -283,6 +284,21 @@ def sync_audit_log_failures(state: ClientState, switcher: SlotSwitcher) -> bool:
         if result == "confirmed":
             if to_release in state.failed_releases:
                 del state.failed_releases[to_release]
+            # C3: an operator rollback (confirmed entry with to_release < from_release)
+            # puts from_release on failed_releases so Apply will not re-arm it.
+            from_release = entry.get("from_release")
+            if isinstance(from_release, str) and from_release:
+                with contextlib.suppress(ValueError):
+                    if compare_semver(to_release, from_release) < 0:
+                        state.failed_releases[from_release] = FailedReleaseRecord(
+                            release=from_release,
+                            reason="operator_rollback",
+                            failed_at=ts,
+                            result="confirmed",
+                            trial_id=trial_id,
+                            repair=False,
+                            repair_no_recorder_only=False,
+                        )
             state.failed_install_bundles.clear()
             state.recording_unmet_since = None
             state.recording_unmet_last_seen = None
