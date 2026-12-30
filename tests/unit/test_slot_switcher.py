@@ -3596,3 +3596,45 @@ class TestBundleDocumentKindAndRepair:
         assert ns_act.repair is True
         ns_default = parser.parse_args(["activate"])
         assert ns_default.repair is False
+
+    def test_m1_repair_trial_fails_check2_when_pre_switch_recording_recorder_crashes(
+        self, tmp_path: Path
+    ) -> None:
+        """M1: repair trial must fail Check 2 if a pre-switch recording Recorder enters failed."""
+        # Two mics: mic0 recorded before switch, mic1 was dead before switch.
+        # On the new slot, mic0 passes Check 1 and then crashes into `failed` during Check 2.
+        h = _make_harness(tmp_path / "m1-pre-switch-crash")
+        b = h.build_bundle(release="0.14.0+22222222")
+        h.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=True)
+        h.set_recorder("mic1", release="0.13.0+11111111", state="error", active=True)
+        sw = h.make_switcher(recording_timeout_s=0.1, confirm_timeout_s=0.1)
+        sw.install(b, repair=True)
+        sw.activate(repair=True)
+
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        # mic0 passes Check 1, while both mic0 (pre-switch) and mic1 (already dead) show failed
+        # in Check 2's failed_release_units: mic0 MUST fail Check 2 with release_units!
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        h.set_recorder("mic1", release="0.14.0+22222222", state="error", active=False)
+        h.failed_units.append("silvasonic-recorder@mic0.service")
+        h.failed_units.append("silvasonic-recorder@mic1.service")
+        res = sw.confirm()
+        assert res["result"] == "failed", res
+        assert res["failed_check"] == "release_units", res
+
+        # Control: if ONLY the already-dead mic1 (absent from pre-switch snapshot) is failed
+        # while pre-switch mic0 stays healthy, repair trial still confirms.
+        h2 = _make_harness(tmp_path / "m1-dead-mic-exempt")
+        b2 = h2.build_bundle(release="0.14.0+22222222")
+        h2.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=True)
+        h2.set_recorder("mic1", release="0.13.0+11111111", state="error", active=True)
+        sw2 = h2.make_switcher(recording_timeout_s=0.1, confirm_timeout_s=0.1)
+        sw2.install(b2, repair=True)
+        sw2.activate(repair=True)
+        h2.boot_backend.simulate_boot()
+        sw2.guard()
+        h2.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        h2.set_recorder("mic1", release="0.14.0+22222222", state="error", active=False)
+        h2.failed_units.append("silvasonic-recorder@mic1.service")
+        assert sw2.confirm()["result"] == "confirmed"
