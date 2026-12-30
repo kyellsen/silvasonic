@@ -1083,7 +1083,28 @@ def _verify_existing_channel_for_update(
         )
         return parsed, []
     except UpdateChannelError as exc:
-        if "certificate has expired" not in str(exc).lower():
+        err_low = str(exc).lower()
+        if (
+            any(
+                marker in err_low
+                for marker in (
+                    "unable to get local issuer certificate",
+                    "self-signed certificate",
+                    "self signed certificate",
+                    "unable to verify the first certificate",
+                    "certificate verify error",
+                    "untrusted",
+                )
+            )
+            and "certificate has expired" not in err_low
+        ):
+            raise UpdateChannelError(
+                f"existing channel {expected_platform}/{expected_channel} was signed by a "
+                f"certificate no longer trusted by --keyring {keyring_path}; pass a transition "
+                "keyring containing both the old and new certificates (then run 'refresh' with "
+                f"the new signer before dropping the old certificate) ({exc})"
+            ) from exc
+        if "certificate has expired" not in err_low:
             raise
         if not allow_expired_previous:
             raise UpdateChannelError(

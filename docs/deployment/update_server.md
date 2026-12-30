@@ -136,7 +136,7 @@ Existing stations trust only today's self-signed certificate. Follow this three-
      --out ./deploy/image/keyring/slot-keyring.pem
    ```
 2. **Ship the transition bundle signed with today's key:** Existing stations accept it because they trust today's certificate; after installing it, they trust both today's certificate and any signer issued by the offline root CA.
-3. **Switch to the root-issued signer and later drop today's certificate:** Issue a signing certificate (`issue-signer`) and sign subsequent bundles and channels with it. Once every deployed station has adopted the transition keyring, rebuild the keyring with `--replace --add ./root.cert.pem` and ship it in a bundle signed by the root-issued signer.
+3. **Switch to the root-issued signer and later drop today's certificate:** Issue a signing certificate (`issue-signer`) and sign subsequent bundles and channels with it. Before dropping today's certificate from the keyring, run `update_channel.py refresh` on every active channel with the new signer while still passing the transition keyring (containing both certificates) so no channel file stays signed by the retiring certificate. Once every deployed station has adopted the transition keyring and every active channel has been refreshed with the new signer, rebuild the keyring with `--replace --add ./root.cert.pem` and ship it in a bundle signed by the root-issued signer. If a state command ever fails because an existing channel is still signed by a retired certificate that already left `--keyring`, pass the transition keyring once to `refresh` it with the new signer.
 
 ### 4.3 Routine Signing Certificate Rotation
 

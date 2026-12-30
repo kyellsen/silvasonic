@@ -2874,3 +2874,61 @@ class TestUpdateTrustAndEndToEnd:
             == 0
         )
         assert _read_rollout("stable")["paused"] is False
+
+    def test_state_command_untrusted_previous_cert_names_transition_keyring(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R15(b): untrusted prior channel cert error names the transition keyring."""
+        import update_channel
+
+        pki_old = _make_ca_and_signer(tmp_path / "pki-old")
+        pki_new = _make_ca_and_signer(tmp_path / "pki-new")
+        b1 = _build_small_bundle(
+            tmp_path / "b1",
+            release="0.14.0+11111111",
+            key=pki_old["key"],
+            cert=pki_old["cert"],
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki_old["key"]),
+                    "--cert",
+                    str(pki_old["cert"]),
+                    "--keyring",
+                    str(pki_old["keyring"]),
+                ]
+            )
+            == 0
+        )
+
+        # Run a state command with only the new keyring (old cert no longer present).
+        capsys.readouterr()
+        rc = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "refresh",
+                "--channel",
+                "stable",
+                "--key",
+                str(pki_new["key"]),
+                "--cert",
+                str(pki_new["cert"]),
+                "--keyring",
+                str(pki_new["keyring"]),
+            ]
+        )
+        assert rc != 0
+        err = capsys.readouterr().err.lower()
+        assert "transition keyring" in err
