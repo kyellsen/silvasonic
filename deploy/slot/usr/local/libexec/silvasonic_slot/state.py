@@ -122,6 +122,8 @@ class PendingTrial:
     recorders_known: bool = False
     confirm_refused_reason: str | None = None
     trial_id: str = ""
+    repair: bool = False
+    repair_switched_on_before: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingTrial | None:
@@ -176,6 +178,8 @@ class PendingTrial:
                 else None
             ),
             trial_id=trial_id,
+            repair=bool(data.get("repair", False)),
+            repair_switched_on_before=bool(data.get("repair_switched_on_before", False)),
         )
 
 
@@ -190,6 +194,7 @@ class PendingInstallLog:
     bundle_name: str | None
     bundle_sha256: str | None
     timestamp: str
+    repair: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingInstallLog | None:
@@ -214,6 +219,7 @@ class PendingInstallLog:
                 data.get("bundle_sha256") if isinstance(data.get("bundle_sha256"), str) else None
             ),
             timestamp=str(data.get("timestamp", "")),
+            repair=bool(data.get("repair", False)),
         )
 
 
@@ -228,9 +234,11 @@ class PendingFinalize:
     bundle_name: str | None
     bundle_sha256: str | None
     timestamp: str
+    repair: bool = False
     log_written: bool = False
     pruned: bool = False
     reason_note: str | None = None
+    repair: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingFinalize | None:
@@ -260,6 +268,7 @@ class PendingFinalize:
             reason_note=(
                 data.get("reason_note") if isinstance(data.get("reason_note"), str) else None
             ),
+            repair=bool(data.get("repair", False)),
         )
 
 
@@ -417,6 +426,8 @@ def append_audit_log(
     result: str,
     reason: str,
     trial_id: str | None = None,
+    repair: bool = False,
+    failed_check: str | None = None,
 ) -> dict[str, Any]:
     """Append one JSONL audit entry to ``data/update/update-log.jsonl`` durably."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -433,6 +444,10 @@ def append_audit_log(
     }
     if trial_id:
         entry["trial_id"] = trial_id
+    if repair:
+        entry["repair"] = True
+    if failed_check:
+        entry["failed_check"] = failed_check
     line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(
         log_path,

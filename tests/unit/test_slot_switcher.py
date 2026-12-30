@@ -3412,3 +3412,187 @@ class TestBundleDocumentKindAndRepair:
                 )
             assert exc_info.value.code == "manifest_invalid"
             assert "kind" in str(exc_info.value).lower()
+
+    def test_r6a_silent_recorder_repaired_with_repair_flag_and_logged(self, tmp_path: Path) -> None:
+        """up2 R6a: silent Recorder refused without --repair; repair release goes through."""
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        h = _make_harness(tmp_path / "silent-repair")
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        # Recorder mic0 is active but silent (error state).
+        h.set_recorder("mic0", release="0.13.0+11111111", state="error", active=True)
+        sw = h.make_switcher()
+
+        # Without --repair: install refuses unchanged.
+        with pytest.raises(SlotRefusalError) as exc_info:
+            sw.install(bundle)
+        assert exc_info.value.code == "recorders_not_recording"
+
+        # With --repair: install succeeds and names repair in audit log.
+        inst_res = sw.install(bundle, repair=True)
+        assert inst_res["repair"] is True
+        assert any(
+            e["result"] == "installed" and e.get("repair") is True and "repair" in e["reason"]
+            for e in sw.log()
+        )
+
+        # Without --repair: activate refuses unchanged.
+        with pytest.raises(SlotRefusalError) as act_exc:
+            sw.activate()
+        assert act_exc.value.code == "recorders_not_recording"
+
+        # With --repair: activate arms trial with repair=True.
+        act_res = sw.activate(repair=True)
+        assert act_res["repair"] is True
+
+        # Boot trial slot B where the new release repairs recording.
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        conf_res = sw.confirm()
+        assert conf_res["result"] == "confirmed"
+        assert any(
+            e["result"] == "confirmed" and e.get("repair") is True and "repair" in e["reason"]
+            for e in sw.log()
+        )
+
+    def test_r6a_one_of_two_mics_dead_goes_through_and_demands_healthy_mic(
+        self, tmp_path: Path
+    ) -> None:
+        """up2 R6a: 1 dead mic + 1 healthy mic updates with --repair and demands the healthy one."""
+        h = _make_harness(tmp_path / "two-mics")
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        h.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=True)
+        h.set_recorder("mic2", release="0.13.0+11111111", state="error", active=False)
+        h.unit_states["silvasonic-recorder@mic2.service"] = ("failed", "exit-code")
+        h.failed_units = ["silvasonic-recorder@mic2.service"]
+
+        sw = h.make_switcher()
+        sw.install(bundle, repair=True)
+        sw.activate(repair=True)
+
+        # Trial where mic0 keeps recording and mic2 stays dead/failed -> passes!
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        h.set_recorder("mic2", release="0.14.0+22222222", state="error", active=False)
+        h.unit_states["silvasonic-recorder@mic2.service"] = ("failed", "exit-code")
+        h.failed_units = ["silvasonic-recorder@mic2.service"]
+        res = sw.confirm()
+        assert res["result"] == "confirmed"
+
+        # Control: if the new release breaks the healthy mic0 (even if mic2 stays dead), it fails!
+        h2 = _make_harness(tmp_path / "two-mics-regress")
+        b2 = h2.build_bundle(release="0.14.0+22222222")
+        h2.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=True)
+        h2.set_recorder("mic2", release="0.13.0+11111111", state="error", active=False)
+        h2.unit_states["silvasonic-recorder@mic2.service"] = ("failed", "exit-code")
+        sw2 = h2.make_switcher(recording_timeout_s=0.05, confirm_timeout_s=0.05)
+        sw2.install(b2, repair=True)
+        sw2.activate(repair=True)
+        h2.boot_backend.simulate_boot()
+        sw2.guard()
+        # mic0 stops recording, mic2 magically starts -> mic0 was demanded, so trial MUST fail!
+        h2.set_recorder("mic0", release="0.14.0+22222222", state="error", active=True)
+        h2.set_recorder("mic2", release="0.14.0+22222222", state="recording", active=True)
+        res2 = sw2.confirm()
+        assert res2["result"] == "failed"
+        assert res2["failed_check"] == "check1_recorder"
+
+    def test_r6a_only_mic_dead_fails_repair_trial_with_no_recorder_marker(
+        self, tmp_path: Path
+    ) -> None:
+        """up2 R6a: when the only mic stays dead, repair trial fails and falls back."""
+        h = _make_harness(tmp_path / "only-mic-dead")
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        h.set_recorder("mic0", release="0.13.0+11111111", state="error", active=True)
+        sw = h.make_switcher(recording_timeout_s=0.05, confirm_timeout_s=0.05)
+        sw.install(bundle, repair=True)
+        sw.activate(repair=True)
+
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222", state="error", active=True)
+        res = sw.confirm()
+        assert res["result"] == "failed"
+        assert res["failed_check"] == "check1_no_recorder_recording"
+        assert any(
+            e["result"] == "confirm_failed"
+            and e.get("repair") is True
+            and e.get("failed_check") == "check1_no_recorder_recording"
+            for e in sw.log()
+        )
+
+    def test_r6a_no_instances_before_repaired_controller_and_no_instances_after(
+        self, tmp_path: Path
+    ) -> None:
+        """up2 R6a: no Recorder instance before -> repair goes through if Controller repairs."""
+        # Case 1: Controller was broken (0 instances before); new release starts mic0 recording.
+        h1 = _make_harness(tmp_path / "no-inst-repaired")
+        b1 = h1.build_bundle(release="0.14.0+22222222")
+        h1.recorder_docs.clear()
+        h1.recorder_active.clear()
+        sw1 = h1.make_switcher()
+        sw1.install(b1, repair=True)
+        sw1.activate(repair=True)
+        h1.boot_backend.simulate_boot()
+        sw1.guard()
+        h1.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        assert sw1.confirm()["result"] == "confirmed"
+
+        # Case 2: 0 instances before AND 0 instances after -> other checks alone decide.
+        h2 = _make_harness(tmp_path / "no-inst-both")
+        b2 = h2.build_bundle(release="0.14.0+22222222")
+        h2.recorder_docs.clear()
+        h2.recorder_active.clear()
+        sw2 = h2.make_switcher()
+        sw2.install(b2, repair=True)
+        sw2.activate(repair=True)
+        h2.boot_backend.simulate_boot()
+        sw2.guard()
+        assert sw2.confirm()["result"] == "confirmed"
+
+    def test_r6a_failed_unit_counts_as_switched_on_and_repairs(self, tmp_path: Path) -> None:
+        """up2 R6a: a failed Recorder unit counts as switched on; repair release confirms."""
+        # Repaired on new release -> confirmed.
+        h = _make_harness(tmp_path / "failed-unit-ok")
+        b = h.build_bundle(release="0.14.0+22222222")
+        h.set_recorder("mic0", release="0.13.0+11111111", state="error", active=False)
+        h.unit_states["silvasonic-recorder@mic0.service"] = ("failed", "exit-code")
+        sw = h.make_switcher()
+        sw.install(b, repair=True)
+        sw.activate(repair=True)
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+        h.unit_states["silvasonic-recorder@mic0.service"] = ("active", "running")
+        assert sw.confirm()["result"] == "confirmed"
+
+        # Still failed (or absent) on new release -> MUST NOT confirm!
+        h2 = _make_harness(tmp_path / "failed-unit-still-bad")
+        b2 = h2.build_bundle(release="0.14.0+22222222")
+        h2.set_recorder("mic0", release="0.13.0+11111111", state="error", active=False)
+        h2.unit_states["silvasonic-recorder@mic0.service"] = ("failed", "exit-code")
+        sw2 = h2.make_switcher(recording_timeout_s=0.05, confirm_timeout_s=0.05)
+        sw2.install(b2, repair=True)
+        sw2.activate(repair=True)
+        h2.boot_backend.simulate_boot()
+        sw2.guard()
+        # Even if recorder is missing after boot, it was switched-on (failed) before!
+        h2.recorder_docs.clear()
+        h2.recorder_active.clear()
+        res2 = sw2.confirm()
+        assert res2["result"] == "failed"
+        assert res2["failed_check"] == "check1_no_recorder_recording"
+
+    def test_r6a_cli_accepts_repair_flag(self) -> None:
+        """up2 R6a: silvasonic-slot install/activate accept --repair."""
+        from silvasonic_slot import cli
+
+        parser = cli._build_parser()
+        ns_inst = parser.parse_args(["install", "--repair", "/tmp/b.slot.tar"])
+        assert ns_inst.repair is True
+        ns_act = parser.parse_args(["activate", "--repair"])
+        assert ns_act.repair is True
+        ns_default = parser.parse_args(["activate"])
+        assert ns_default.repair is False

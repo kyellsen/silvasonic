@@ -622,6 +622,78 @@ def build_default_confirmation_environment(
     )
 
 
+def _switched_on_recorders(env: ConfirmationEnvironment) -> list[str]:
+    """Return Recorder instances whose unit is switched on (active or failed)."""
+    return sorted(
+        inst
+        for inst in env.list_recorder_instances()
+        if env.is_unit_active(f"silvasonic-recorder@{inst}.service")
+        or env.unit_status(f"silvasonic-recorder@{inst}.service")[0] == "failed"
+    )
+
+
+def _wait_for_at_least_one_recording(
+    *,
+    env: ConfirmationEnvironment,
+    rc: Any,
+    expected_release: str,
+    boot_wall_s: float,
+    start_monotonic: float,
+    recording_timeout_s: float,
+) -> tuple[bool, list[str], str]:
+    """Wait up to Check 1's timeout for at least one Recorder to record on ``expected_release``."""
+    while True:
+        instances = sorted(env.list_recorder_instances())
+        eff_timeout = compute_recording_timeout_s(
+            recording_timeout_s,
+            [env.recorder_config_path(inst) for inst in instances],
+        )
+        recording_instances: list[str] = []
+        non_recording: dict[str, str] = {}
+        for inst in instances:
+            unit = f"silvasonic-recorder@{inst}.service"
+            if not env.is_unit_active(unit):
+                st_name = env.unit_status(unit)[0]
+                non_recording[inst] = f"unit_{st_name}"
+                continue
+            pid = env.unit_main_pid(unit)
+            exe = env.read_proc_exe(pid)
+            if not env.exe_in_release(exe, expected_release):
+                non_recording[inst] = f"exe_outside_release (pid={pid}, exe={exe!r})"
+                continue
+            doc, st, err = env.read_and_validate_status(env.recorder_status_path(inst), inst)
+            if doc is None or st is None:
+                non_recording[inst] = err or "status_invalid"
+                continue
+            ts_val = float(doc["timestamp"])
+            if not (ts_val >= boot_wall_s - 2.0 or st.st_mtime >= boot_wall_s - 2.0):
+                non_recording[inst] = "status_stale"
+                continue
+            ok, rec_reason, _obs = rc.evaluate_recorder_status(
+                doc,
+                expected_release=expected_release,
+                switch_wall_s=boot_wall_s,
+                before=None,
+            )
+            if ok:
+                recording_instances.append(inst)
+            else:
+                non_recording[inst] = rec_reason
+
+        if recording_instances:
+            return True, recording_instances, "ok"
+
+        if time.monotonic() >= start_monotonic + eff_timeout:
+            if non_recording:
+                detail = "; ".join(
+                    f"{inst}={reason}" for inst, reason in sorted(non_recording.items())
+                )
+            else:
+                detail = "no recorder instances"
+            return False, [], detail
+        env.poll_sleep()
+
+
 def run_confirmation(
     *,
     env: ConfirmationEnvironment,
@@ -634,6 +706,8 @@ def run_confirmation(
     recording_timeout_s: float = DEFAULT_RECORDING_TIMEOUT_S,
     confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_S,
     expected_recording_count: int | None = None,
+    repair: bool = False,
+    repair_switched_on_before: bool = False,
 ) -> ConfirmationOutcome:
     """Run Check 1 (recording again or expected count) and Check 2 (station health)."""
     # Both time limits count from the same start moment after local-fs.target (ADR §5.5, F14b).
@@ -664,6 +738,7 @@ def run_confirmation(
     # within 120 s (or Recorder wait + 60 s), counted from start_monotonic (ADR §5.5, F14a).
     rc = load_recorder_check()
     check1_note: str | None = None
+    defer_repair_recorder_check = False
     if expected_recording_count is not None:
         if expected_recording_count == 0:
             check1_note = "microphones_expected=0; Check 1 skipped"
@@ -792,6 +867,34 @@ def run_confirmation(
                     failed_check="check1_recorder",
                 )
 
+        if repair:
+            had_recording_before = any(
+                isinstance(v, dict) and v.get("state") == "recording"
+                for v in pre_switch_recorders.values()
+            )
+            if had_recording_before:
+                check1_note = "repair: healthy pre-switch Recorder(s) confirmed recording"
+            elif repair_switched_on_before or _switched_on_recorders(env):
+                any_ok, rec_insts, detail = _wait_for_at_least_one_recording(
+                    env=env,
+                    rc=rc,
+                    expected_release=expected_release,
+                    boot_wall_s=boot_wall_s,
+                    start_monotonic=start_monotonic,
+                    recording_timeout_s=recording_timeout_s,
+                )
+                if not any_ok:
+                    return ConfirmationOutcome(
+                        ok=False,
+                        reason=f"repair check 1 failed: no Recorder is recording ({detail})",
+                        failed_check="check1_no_recorder_recording",
+                    )
+                check1_note = f"repair: recording active ({', '.join(rec_insts)})"
+            else:
+                # No instance before and none visible yet; re-check once silvasonic.target is up.
+                defer_repair_recorder_check = True
+                check1_note = "repair: no Recorder instances before or after; Check 2 decided"
+
     # Check 2: Everything else within confirm_timeout_s counted from start_monotonic (F14b).
     deadline = start_monotonic + confirm_timeout_s
     last_reason = "confirmation_timeout"
@@ -828,6 +931,10 @@ def run_confirmation(
             )
 
         failed_units = env.failed_release_units()
+        if repair:
+            # In a repair trial where Check 1 governs Recorder health, a failed Recorder
+            # unit for a dead second microphone must not fail Check 2 while another records.
+            failed_units = [u for u in failed_units if not u.startswith("silvasonic-recorder@")]
         if failed_units:
             return ConfirmationOutcome(
                 ok=False,
@@ -881,6 +988,25 @@ def run_confirmation(
                         if not gw_ok:
                             last_reason, last_check = f"gateway: {gw_reason}", "gateway_health"
                         else:
+                            if defer_repair_recorder_check and _switched_on_recorders(env):
+                                any_ok, rec_insts, detail = _wait_for_at_least_one_recording(
+                                    env=env,
+                                    rc=rc,
+                                    expected_release=expected_release,
+                                    boot_wall_s=boot_wall_s,
+                                    start_monotonic=start_monotonic,
+                                    recording_timeout_s=recording_timeout_s,
+                                )
+                                if not any_ok:
+                                    return ConfirmationOutcome(
+                                        ok=False,
+                                        reason=(
+                                            "repair check 1 failed: no Recorder is recording "
+                                            f"({detail})"
+                                        ),
+                                        failed_check="check1_no_recorder_recording",
+                                    )
+                                check1_note = f"repair: recording active ({', '.join(rec_insts)})"
                             return ConfirmationOutcome(
                                 ok=True, reason="ok", check1_note=check1_note
                             )
