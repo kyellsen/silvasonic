@@ -706,3 +706,76 @@ class TestReview4L1PoeWordingAndL2ClosingRead:
         assert by_name["power"]["status"] == "fail", by_name["power"]
         for prev_t, next_t in itertools.pairwise(vc_call_times):
             assert next_t - prev_t >= 1.0, vc_call_times
+
+    def test_l4_standby_recorder_workspace_with_config_is_not_judged(self, tmp_path: Path) -> None:
+        """L4: a standby Recorder's configured workspace must not fail or inflate required count."""
+        from silvasonic_hardware.bench import HardwareExpected, check_microphone
+        from silvasonic_hardware.inventory import collect_inventory
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
+        for d in list(fx.recorder_run_dir.iterdir()):
+            shutil.rmtree(d)
+        for d in list(fx.recorder_data_dir.iterdir()):
+            shutil.rmtree(d)
+
+        cfg_dir = fx.data_dir / "silvasonic" / "config" / "recorder"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+
+        # Standby Recorder with an explicit config pointing at a-old-workspace (silent!).
+        standby_id = "0869-0389-OLD0000000000001"
+        fx.set_recorder_status(standby_id, state="standby")
+        (cfg_dir / f"{standby_id}.json").write_text(
+            json.dumps({"workspace_name": "a-old-workspace"}),
+            encoding="utf-8",
+        )
+        fx.write_segment("a-old-workspace", kind="constant")
+
+        # Active recording Recorder with config pointing at z-new-workspace (healthy sine).
+        active_id = "0869-0389-NEW0000000000002"
+        fx.set_recorder_status(active_id, state="recording")
+        (cfg_dir / f"{active_id}.json").write_text(
+            json.dumps({"workspace_name": "z-new-workspace"}),
+            encoding="utf-8",
+        )
+        fx.write_segment("z-new-workspace", kind="sine")
+
+        env = fx.build_env()
+        res = check_microphone(
+            env, collect_inventory(env), HardwareExpected(microphones_expected=1)
+        )
+        assert res["status"] == "ok", res
+        assert len(res["details"]["segments"]) == 1
+
+    def test_l4_vcgencmd_default_runner_uses_short_timeout_and_catches_timeout_expired(
+        self,
+    ) -> None:
+        """L4: default_cmd_runner passes 2.0 s timeout for vcgencmd and handles TimeoutExpired."""
+        from silvasonic_hardware import io_utils
+
+        seen_timeouts: list[float | None] = []
+
+        def _fake_run(
+            cmd: list[str],
+            *,
+            capture_output: bool,
+            text: bool,
+            check: bool,
+            timeout: float,
+        ) -> subprocess.CompletedProcess[str]:
+            _ = (capture_output, text, check)
+            seen_timeouts.append(timeout)
+            return subprocess.CompletedProcess(cmd, 0, "throttled=0x0\n", "")
+
+        with mock.patch.object(io_utils.subprocess, "run", side_effect=_fake_run):
+            res_ok = io_utils.default_cmd_runner(["vcgencmd", "get_throttled"])
+        assert res_ok.returncode == 0
+        assert seen_timeouts == [2.0], seen_timeouts
+
+        with mock.patch.object(
+            io_utils.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["vcgencmd", "get_throttled"], 2.0),
+        ):
+            res_to = io_utils.default_cmd_runner(["vcgencmd", "get_throttled"])
+        assert res_to.returncode == 127
+        assert res_to.stdout == ""
