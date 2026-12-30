@@ -1,0 +1,1755 @@
+"""Unit and loopback end-to-end tests for ``silvasonic_update`` (ADR-0044 §6, up2).
+
+Covers D1-D6, R1-R10, and R12 completely offline without a Raspberry Pi:
+injectable clock, loopback HTTP server with real ``update_channel.py`` tree,
+throwaway CA, small images, NetworkManager metered probe, and fake-partition
+``SlotSwitcher``.
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import stat
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SLOT_LIB = ROOT / "deploy" / "slot" / "usr" / "local" / "libexec"
+SCRIPTS_DIR = ROOT / "scripts"
+for _p in (SLOT_LIB, SCRIPTS_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from silvasonic_slot import state as slot_state  # noqa: E402
+from silvasonic_update import apply as upd_apply  # noqa: E402
+from silvasonic_update import cli as upd_cli  # noqa: E402
+from silvasonic_update import config as upd_config  # noqa: E402
+from silvasonic_update import fetch as upd_fetch  # noqa: E402
+from silvasonic_update import judge as upd_judge  # noqa: E402
+from silvasonic_update import state as upd_state  # noqa: E402
+
+from tests.unit.test_slot_switcher import _make_harness  # noqa: E402
+
+
+def _make_pki(out: Path, *, signer_days: int = 730) -> dict[str, Path]:
+    import signing_ca
+
+    root_dir = out / "root"
+    signer_dir = out / "signer"
+    keyring = out / "slot-keyring.pem"
+    signing_ca._create_root_for_tests(root_dir, days=7300)
+    signing_ca.issue_signer(root_dir, signer_dir, days=signer_days)
+    signing_ca.update_keyring([root_dir / "root.cert.pem"], keyring)
+    return {
+        "root_dir": root_dir,
+        "key": signer_dir / "signer.key.pem",
+        "cert": signer_dir / "signer.cert.pem",
+        "keyring": keyring,
+    }
+
+
+def _make_ext4_root_with_models(work: Path, release_models: list[dict[str, Any]]) -> Path:
+    root_tree = work / "root-tree"
+    mf_path = root_tree / "opt" / "silvasonic" / "current" / "manifest.json"
+    mf_path.parent.mkdir(parents=True, exist_ok=True)
+    mf_path.write_text(
+        json.dumps(
+            {
+                "contract_version": 1,
+                "version": "0.14.0",
+                "commit": "a" * 40,
+                "built_at": "2026-12-29T12:00:00Z",
+                "target_arch": "aarch64",
+                "contracts": {"slot-bundle": "1.1.0"},
+                "artifacts": [
+                    {
+                        "path": "bin/silvasonic-recorder",
+                        "kind": "binary",
+                        "size_bytes": 1,
+                        "sha256": "0" * 64,
+                    }
+                ],
+                "models": release_models,
+            }
+        ),
+        encoding="utf-8",
+    )
+    img = work / "root.img"
+    subprocess.run(
+        ["mke2fs", "-q", "-t", "ext4", "-d", str(root_tree), str(img), "2M"],
+        check=True,
+        capture_output=True,
+    )
+    return img
+
+
+def _build_signed_bundle(
+    work: Path,
+    *,
+    release: str,
+    key: Path,
+    cert: Path,
+    platform: str = "rpi5-arm64",
+    schema_head: int = 9,
+    boot_bytes: bytes = b"BOOT-UP2-" * 512,
+    root_bytes: bytes | None = None,
+    release_models: list[dict[str, Any]] | None = None,
+) -> Path:
+    import build_slot_bundle
+
+    work.mkdir(parents=True, exist_ok=True)
+    boot_img = work / "boot.img"
+    boot_img.write_bytes(boot_bytes)
+    if release_models:
+        root_img = _make_ext4_root_with_models(work, release_models)
+        bundle_models = [
+            {
+                "id": m["id"],
+                "path": m["path"],
+                "sha256": m["sha256"],
+                "size_bytes": m["size_bytes"],
+            }
+            for m in release_models
+        ]
+        models_json = work / "models.json"
+        models_json.write_text(json.dumps(bundle_models), encoding="utf-8")
+    else:
+        root_img = work / "root.img"
+        root_img.write_bytes(root_bytes if root_bytes is not None else (b"ROOT-UP2-" * 1024))
+        models_json = None
+
+    out = work / f"silvasonic-{release}.slot.tar"
+    build_slot_bundle.build_slot_bundle(
+        boot_image=boot_img,
+        root_image=root_img,
+        release=release,
+        platform=platform,
+        schema_head=schema_head,
+        key_path=key,
+        cert_path=cert,
+        output_path=out,
+        models_path=models_json,
+    )
+    return out
+
+
+class _LoopbackUpdateServer:
+    """In-process loopback HTTP server with Range support and fault injection for R1/R4/R12."""
+
+    def __init__(self, tree_dir: Path) -> None:
+        self.tree_dir = tree_dir
+        self.requests: list[dict[str, Any]] = []
+        self.truncate_bundle_at: int | None = None
+        self.extra_bundle_bytes: bytes = b""
+        self.redirect_to: str | None = None
+        self.oversize_channel_bytes: int | None = None
+        self.fail_status: int | None = None
+        self._server: socketserver.TCPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+
+    def __enter__(self) -> _LoopbackUpdateServer:
+        parent = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                parent.requests.append(
+                    {
+                        "path": self.path,
+                        "headers": {k.lower(): v for k, v in self.headers.items()},
+                    }
+                )
+                if parent.fail_status is not None:
+                    self.send_response(parent.fail_status)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if parent.redirect_to is not None:
+                    self.send_response(302)
+                    self.send_header("Location", parent.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if parent.oversize_channel_bytes is not None and self.path.endswith(".json"):
+                    body = b"x" * parent.oversize_channel_bytes
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                rel = self.path.lstrip("/")
+                target = (parent.tree_dir / rel).resolve()
+                if not target.is_relative_to(parent.tree_dir.resolve()) or not target.is_file():
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                data = target.read_bytes()
+                is_bundle = "/bundles/" in self.path
+                if is_bundle and parent.extra_bundle_bytes:
+                    # Send more bytes than declared/signed!
+                    body = data + parent.extra_bundle_bytes
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    spec = rng.removeprefix("bytes=")
+                    start_s, end_s = spec.split("-", 1)
+                    start = int(start_s)
+                    end = int(end_s) if end_s else len(data) - 1
+                    if start >= len(data):
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{len(data)}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    end = min(end, len(data) - 1)
+                    chunk = data[start : end + 1]
+                    if is_bundle and parent.truncate_bundle_at is not None:
+                        cut = max(0, parent.truncate_bundle_at - start)
+                        chunk = chunk[:cut]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+
+                chunk = data
+                if is_bundle and parent.truncate_bundle_at is not None:
+                    chunk = data[: parent.truncate_bundle_at]
+                self.send_response(200)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        class _TCPServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        self._server = _TCPServer(("127.0.0.1", 0), _Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+
+def _setup_station(
+    tmp_path: Path,
+    *,
+    pki: dict[str, Path],
+    base_url: str,
+    mode: str = "auto",
+    channel: str = "stable",
+    group: str = "default",
+    window: str = "11:00-14:00",
+    timezone: str = "UTC",
+    station_id: str = "01960000-0000-7000-8000-000000000001",
+    running_release: str = "0.13.0+11111111",
+    rate_limit_kib: int = 4096,
+) -> dict[str, Any]:
+    h = _make_harness(tmp_path / "station", running_release=running_release)
+    # Grow synthetic root partitions to 4 MiB so ext4 root images with model manifests fit.
+    for part_name in ("root-a", "root-b"):
+        h.partitions[part_name].write_bytes(b"\x00" * (4 * 1024 * 1024))
+    # Replace harness keyring/key/cert with our CA-issued PKI.
+    h.keyring_path.write_bytes(pki["keyring"].read_bytes())
+    h.key_path = pki["key"]
+    h.cert_path = pki["cert"]
+
+    spool_dir = h.data_dir / "update-spool"
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    upd_run_dir = tmp_path / "run-update"
+    upd_run_dir.mkdir(parents=True, exist_ok=True)
+
+    update_env = h.identity_dir / "update.env"
+    update_env.write_text(
+        f"SILVASONIC_UPDATE_URL={base_url}\n"
+        f"SILVASONIC_UPDATE_CHANNEL={channel}\n"
+        f"SILVASONIC_UPDATE_GROUP={group}\n"
+        f"SILVASONIC_UPDATE_MODE={mode}\n"
+        f"SILVASONIC_UPDATE_WINDOW={window}\n"
+        f"SILVASONIC_UPDATE_TIMEZONE={timezone}\n"
+        f"SILVASONIC_UPDATE_RATE_LIMIT_KIB={rate_limit_kib}\n",
+        encoding="utf-8",
+    )
+    station_id_path = h.identity_dir / "station-id"
+    station_id_path.write_text(f"{station_id}\n", encoding="utf-8")
+
+    return {
+        "harness": h,
+        "spool_dir": spool_dir,
+        "upd_run_dir": upd_run_dir,
+        "update_env": update_env,
+        "station_id_path": station_id_path,
+        "running_release": running_release,
+    }
+
+
+@pytest.mark.unit
+class TestUpdateConfigAndJudge:
+    """D5, R1, R2, R6: config defaults, URL safety, rollout vectors, window, and judge rules."""
+
+    def test_d5_missing_or_unknown_mode_defaults_to_manual(self, tmp_path: Path) -> None:
+        cfg_missing = upd_config.load_update_config(
+            update_env_path=tmp_path / "nope.env",
+            station_id_path=tmp_path / "nope-id",
+        )
+        assert cfg_missing.mode == "manual"
+
+        env_bad = tmp_path / "update.env"
+        env_bad.write_text("SILVASONIC_UPDATE_MODE=turbo\n", encoding="utf-8")
+        cfg_bad = upd_config.load_update_config(
+            update_env_path=env_bad, station_id_path=tmp_path / "nope-id"
+        )
+        assert cfg_bad.mode == "manual"
+
+    def test_r1_url_validation_https_loopback_and_no_credentials(self) -> None:
+        ok_https, err1 = upd_config.validate_update_url("https://updates.example.invalid/repo/")
+        assert ok_https == "https://updates.example.invalid/repo" and err1 is None
+
+        ok_loop, err2 = upd_config.validate_update_url("http://127.0.0.1:8080")
+        assert ok_loop == "http://127.0.0.1:8080" and err2 is None
+
+        bad_http, _ = upd_config.validate_update_url("http://updates.example.invalid")
+        assert bad_http is None
+
+        bad_creds, _ = upd_config.validate_update_url("https://user:secret@updates.example.invalid")
+        assert bad_creds is None
+
+    def test_r6_window_normal_midnight_20min_margin_and_invalid(self) -> None:
+        # Normal window 11:00-14:00 UTC.
+        inside = upd_config.evaluate_window(
+            "11:00-14:00", "UTC", dt.datetime(2027, 1, 5, 13, 39, tzinfo=dt.UTC)
+        )
+        assert inside.in_window is True and inside.invalid is False
+
+        # Only 19 minutes left (< 20 min) -> NOT in window!
+        too_late = upd_config.evaluate_window(
+            "11:00-14:00", "UTC", dt.datetime(2027, 1, 5, 13, 41, tzinfo=dt.UTC)
+        )
+        assert too_late.in_window is False and too_late.invalid is False
+        assert too_late.next_window_utc == dt.datetime(2027, 1, 6, 11, 0, tzinfo=dt.UTC)
+
+        # Midnight crossing window 22:00-02:00 in Europe/Berlin (UTC+1 in January).
+        # 22:30 Berlin = 21:30 UTC -> in window!
+        mid1 = upd_config.evaluate_window(
+            "22:00-02:00", "Europe/Berlin", dt.datetime(2027, 1, 5, 21, 30, tzinfo=dt.UTC)
+        )
+        assert mid1.in_window is True
+
+        # 01:30 Berlin = 00:30 UTC -> 30 min left -> in window!
+        mid2 = upd_config.evaluate_window(
+            "22:00-02:00", "Europe/Berlin", dt.datetime(2027, 1, 6, 0, 30, tzinfo=dt.UTC)
+        )
+        assert mid2.in_window is True
+
+        # 01:45 Berlin = 00:45 UTC -> 15 min left (< 20 min) -> outside!
+        mid3 = upd_config.evaluate_window(
+            "22:00-02:00", "Europe/Berlin", dt.datetime(2027, 1, 6, 0, 45, tzinfo=dt.UTC)
+        )
+        assert mid3.in_window is False
+
+        # Invalid window and invalid timezone -> never (invalid=True, next_window=None).
+        for bad_w, bad_tz in (
+            ("not-a-window", "UTC"),
+            ("25:00-26:00", "UTC"),
+            ("12:00-12:00", "UTC"),
+            ("12:00-12:10", "UTC"),
+            ("11:00-14:00", "Mars/Olympus"),
+        ):
+            ev = upd_config.evaluate_window(
+                bad_w, bad_tz, dt.datetime(2027, 1, 5, 12, 0, tzinfo=dt.UTC)
+            )
+            assert ev.in_window is False and ev.invalid is True and ev.next_window_utc is None
+
+    def test_r2_rollout_vectors_match_contract_verbatim(self) -> None:
+        vectors_path = ROOT / "contracts" / "update-channel" / "examples" / "rollout_vectors.json"
+        data = json.loads(vectors_path.read_text(encoding="utf-8"))
+
+        for vec in data["bucket_vectors"]:
+            got = upd_judge.rollout_bucket(vec["station_id"], vec["release"])
+            assert got == vec["expected_bucket"], vec["name"]
+
+        for vec in data["wave_vectors"]:
+            rollout = upd_judge.ParsedChannelRollout(
+                groups=tuple(vec["groups"]),
+                percent=vec["percent"],
+                paused=vec["paused"],
+            )
+            got_in = upd_judge.station_in_wave(
+                vec["station_id"],
+                vec["release"],
+                rollout,
+                station_group=vec["station_group"],
+            )
+            assert got_in is vec["expected_in_wave"], vec["name"]
+
+    def test_r2_high_sequence_with_fault_never_moves_persisted_sequence(
+        self, tmp_path: Path
+    ) -> None:
+        """R2: a high-sequence file with another fault never advances highest_sequence."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+        def _sign_payload(doc: dict[str, Any]) -> bytes:
+            p_bytes = (json.dumps(doc) + "\n").encode("utf-8")
+            sig = update_channel._sign_cms_bytes(
+                p_bytes, key_path=pki["key"], cert_path=pki["cert"]
+            )
+            return json.dumps(
+                {
+                    "payload": base64.b64encode(p_bytes).decode("ascii"),
+                    "signature": base64.b64encode(sig).decode("ascii"),
+                }
+            ).encode("utf-8")
+
+        base_payload: dict[str, Any] = {
+            "contract_version": 1,
+            "kind": "silvasonic-update-channel",
+            "platform": "rpi5-arm64",
+            "channel": "stable",
+            "sequence": 500,
+            "published_at": (now - dt.timedelta(days=20)).isoformat().replace("+00:00", "Z"),
+            "expires_at": (now + dt.timedelta(days=10)).isoformat().replace("+00:00", "Z"),
+            "release": "0.14.0+11111111",
+            "schema_head": 9,
+            "bundle": {"path": "bundles/b.slot.tar", "size_bytes": 100, "sha256": "a" * 64},
+            "rollout": {"groups": [], "percent": 100, "paused": False},
+        }
+
+        # Fault 1: sequence > 9007199254740991 -> refused, document_accepted=False.
+        too_big = _sign_payload({**base_payload, "sequence": 9_007_199_254_740_992})
+        r_big = upd_judge.judge_channel(
+            too_big,
+            keyring_path=pki["keyring"],
+            expected_platform="rpi5-arm64",
+            expected_channel="stable",
+            running_release="0.13.0+11111111",
+            station_id="01960000-0000-7000-8000-000000000001",
+            station_group="default",
+            highest_sequence=5,
+            failed_releases=(),
+            now_utc=now,
+            clock_synced=True,
+        )
+        assert r_big.reason == "sequence_out_of_range" and r_big.document_accepted is False
+
+        # Fault 2: high sequence (500) + expired -> refused, document_accepted=False.
+        expired_hi = _sign_payload(
+            {
+                **base_payload,
+                "expires_at": (now - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            }
+        )
+        r_exp = upd_judge.judge_channel(
+            expired_hi,
+            keyring_path=pki["keyring"],
+            expected_platform="rpi5-arm64",
+            expected_channel="stable",
+            running_release="0.13.0+11111111",
+            station_id="01960000-0000-7000-8000-000000000001",
+            station_group="default",
+            highest_sequence=5,
+            failed_releases=(),
+            now_utc=now,
+            clock_synced=True,
+        )
+        assert r_exp.reason == "channel_expired" and r_exp.document_accepted is False
+
+        # Fault 3: high sequence (500) + wrong channel -> refused, document_accepted=False.
+        wrong_ch = _sign_payload({**base_payload, "channel": "beta"})
+        r_ch = upd_judge.judge_channel(
+            wrong_ch,
+            keyring_path=pki["keyring"],
+            expected_platform="rpi5-arm64",
+            expected_channel="stable",
+            running_release="0.13.0+11111111",
+            station_id="01960000-0000-7000-8000-000000000001",
+            station_group="default",
+            highest_sequence=5,
+            failed_releases=(),
+            now_utc=now,
+            clock_synced=True,
+        )
+        assert r_ch.reason == "channel_mismatch" and r_ch.document_accepted is False
+
+        # Verify Apply keeps highest_sequence at 5 when presented with expired_hi in spool!
+        st = _setup_station(tmp_path, pki=pki, base_url="http://127.0.0.1:9")
+        h = st["harness"]
+        sw = h.make_switcher()
+        a_env = upd_apply.ApplyEnvironment(
+            switcher=sw,
+            data_dir=h.data_dir,
+            spool_dir=st["spool_dir"],
+            run_dir=st["upd_run_dir"],
+            update_env_path=st["update_env"],
+            station_id_path=st["station_id_path"],
+            keyring_path=h.keyring_path,
+            now_utc=lambda: now,
+            is_clock_synced=lambda: True,
+            model_owner_uid=None,
+            model_owner_gid=None,
+        )
+        sk = upd_state.sequence_key("http://127.0.0.1:9", "rpi5-arm64", "stable")
+        cs = upd_state.ClientState(sequences={sk: 5})
+        upd_state.write_client_state_durable(a_env.client_state_path, cs)
+        (st["spool_dir"] / "channel.json").write_bytes(expired_hi)
+        doc = upd_apply.run_apply(a_env)
+        assert doc["reason"] == "channel_expired"
+        assert upd_state.read_client_state(a_env.client_state_path).sequences[sk] == 5
+
+
+@pytest.mark.unit
+class TestEndToEndPullUpdateAndControls:
+    """R1, R3, R4, R5, R6, R6a, R6b, R7, R9, R12 end-to-end without a Pi."""
+
+    def test_r12_e2e_happy_path_with_models_window_85pct_disk_and_confirmation(
+        self, tmp_path: Path
+    ) -> None:
+        """R1/R4/R5/R6/R9/R12: real tree + loopback server + model + 85% full disk -> confirmed."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        model_bytes = b"NEW-MODEL-ONNX-BYTES" * 128
+        model_sha = hashlib.sha256(model_bytes).hexdigest()
+        cache = tmp_path / "model-cache"
+        (cache / "birdnet").mkdir(parents=True)
+        (cache / "birdnet" / "new_model.onnx").write_bytes(model_bytes)
+        (cache / "birdnet" / "MODEL_LICENSE.txt").write_text("Apache-2.0\n", encoding="utf-8")
+
+        rel_models = [
+            {
+                "id": "birdnet-new",
+                "path": "birdnet/new_model.onnx",
+                "source_url": "https://example.invalid/new_model.onnx",
+                "size_bytes": len(model_bytes),
+                "sha256": model_sha,
+                "license": "Apache-2.0",
+            }
+        ]
+        b2 = _build_signed_bundle(
+            tmp_path / "b2",
+            release="0.14.0+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=rel_models,
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=9, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            model_cache=cache,
+            now_utc=now,
+        )
+
+        # Keep an existing model of the running release on data to verify R5 never removes it.
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path, pki=pki, base_url=srv.base_url, window="11:00-14:00", timezone="UTC"
+            )
+            h = st["harness"]
+            old_model = h.models_dir / "birdnet" / "old_model.onnx"
+            old_model.parent.mkdir(parents=True, exist_ok=True)
+            old_model.write_bytes(b"OLD-RUNNING-MODEL")
+
+            # R6 test: data is 85 % full (100 GiB total, 15 GiB free -> > 3 GiB and > 5 %).
+            data_total = 100 * 1024**3
+            data_free = 15 * 1024**3
+            h.free_space_bytes = data_free
+
+            clock = {"now": now}
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: clock["now"],
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (data_total, data_free),
+                sleep=lambda _s: None,
+            )
+            sw = h.make_switcher()
+            a_env = upd_apply.ApplyEnvironment(
+                switcher=sw,
+                data_dir=h.data_dir,
+                spool_dir=st["spool_dir"],
+                run_dir=st["upd_run_dir"],
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                keyring_path=h.keyring_path,
+                now_utc=lambda: clock["now"],
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+
+            # Fetch outside window (09:00 UTC).
+            f_res = upd_fetch.run_fetch(f_env)
+            assert f_res.bundle_ready is True and f_res.models_ready is True
+
+            # Verify R1: User-Agent is silvasonic-update/<release> and NO station_id in requests!
+            station_id = st["station_id_path"].read_text("utf-8").strip()
+            assert srv.requests
+            for req in srv.requests:
+                assert req["headers"]["user-agent"] == "silvasonic-update/0.13.0+11111111"
+                assert station_id not in req["path"]
+                assert all(station_id not in v for v in req["headers"].values())
+
+            # Apply outside window (09:00 UTC): installs slot B + model, waits for 11:00 window!
+            doc1 = upd_apply.run_apply(a_env)
+            assert doc1["phase"] == "installed_waiting_for_window"
+            assert doc1["reason"] == "outside_window"
+            assert h.boot_backend.tryboot_armed is False
+            assert (h.models_dir / "birdnet" / "new_model.onnx").read_bytes() == model_bytes
+            assert (
+                stat.S_IMODE((h.models_dir / "birdnet" / "new_model.onnx").stat().st_mode) == 0o644
+            )
+            assert old_model.read_bytes() == b"OLD-RUNNING-MODEL"
+
+            # Check R9 status.json schema, permissions, and absence of credentials / station_id.
+            status_file = st["upd_run_dir"] / "status.json"
+            assert stat.S_IMODE(status_file.stat().st_mode) == 0o644
+            raw_status = status_file.read_text("utf-8")
+            assert station_id not in raw_status
+            assert json.loads(raw_status)["schema_version"] == 1
+
+            # Advance clock into update window (11:30 UTC): Apply arms trial!
+            clock["now"] = now.replace(hour=11, minute=30)
+            doc2 = upd_apply.run_apply(a_env)
+            assert doc2["phase"] == "trial"
+            assert doc2["reason"] == "activated"
+            assert h.boot_backend.tryboot_armed is True
+
+            # Simulate trial boot into slot B and confirm!
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.14.0+22222222", state="recording", active=True)
+            assert sw.confirm()["result"] == "confirmed"
+            assert h.boot_backend.default_slot() == "b"
+
+    def test_r4_resumable_range_download_rate_limit_metered_and_space(self, tmp_path: Path) -> None:
+        """R4: Range resume across restarts, rate-limit pacing, metered refusal, 3 GiB / 5 %."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2",
+            release="0.14.0+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            root_bytes=b"R" * (160 * 1024),
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        ch, _ = update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=now,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(tmp_path, pki=pki, base_url=srv.base_url, rate_limit_kib=64)
+            h = st["harness"]
+            sleeps: list[float] = []
+            metered = {"val": True}
+            disk = {"total": 20 * 1024**3, "free": 2 * 1024**3}
+
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: now,
+                monotonic=lambda: 0.0,
+                sleep=lambda s: sleeps.append(s),
+                is_clock_synced=lambda: True,
+                is_metered=lambda: metered["val"],
+                disk_usage=lambda _p: (disk["total"], disk["free"]),
+            )
+
+            # 1. Metered connection refuses download.
+            r_met = upd_fetch.run_fetch(f_env)
+            assert r_met.reason == "metered_connection" and r_met.bundle_ready is False
+
+            # 2. Unmetered, but only 2 GiB free (< 3 GiB) -> insufficient_space.
+            metered["val"] = False
+            r_sp = upd_fetch.run_fetch(f_env)
+            assert r_sp.reason == "insufficient_space" and r_sp.bundle_ready is False
+
+            # 3. 100 GiB total, 4 GiB free (> 3 GiB, but < 5 % = 5 GiB) -> insufficient_space.
+            disk["total"] = 100 * 1024**3
+            disk["free"] = 4 * 1024**3
+            r_pct = upd_fetch.run_fetch(f_env)
+            assert r_pct.reason == "insufficient_space"
+
+            # 4. Enough space, first transfer truncated halfway -> resumable .part kept!
+            disk["free"] = 10 * 1024**3
+            half = ch.bundle.size_bytes // 2
+            srv.truncate_bundle_at = half
+            r_part = upd_fetch.run_fetch(f_env)
+            assert r_part.reason == "download_incomplete" and r_part.phase == "downloading"
+            part_file = st["spool_dir"] / "bundles" / f"{ch.bundle.sha256}.slot.tar.part"
+            assert part_file.is_file() and part_file.stat().st_size == half
+
+            # 5. Next run resumes via Range: bytes=<half>- and completes with pacing sleeps!
+            srv.truncate_bundle_at = None
+            srv.requests.clear()
+            r_done = upd_fetch.run_fetch(f_env)
+            assert r_done.bundle_ready is True and r_done.percent == 100
+            assert any(req["headers"].get("range") == f"bytes={half}-" for req in srv.requests), (
+                srv.requests
+            )
+            assert sleeps, "expected rate-limit pacing sleeps"
+
+    def test_r12_all_security_controls_refused_with_unchanged_slot(self, tmp_path: Path) -> None:
+        """R12: refuse every forged/tampered/spool-attack control with slot untouched."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        pki_foreign = _make_pki(tmp_path / "pki-foreign")
+        b_old = _build_signed_bundle(
+            tmp_path / "b-old", release="0.12.0+00000001", key=pki["key"], cert=pki["cert"]
+        )
+        b_new = _build_signed_bundle(
+            tmp_path / "b-new", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        b_foreign = _build_signed_bundle(
+            tmp_path / "b-for",
+            release="0.14.0+33333333",
+            key=pki_foreign["key"],
+            cert=pki_foreign["cert"],
+        )
+        b_amd64 = _build_signed_bundle(
+            tmp_path / "b-x86",
+            release="0.14.0+44444444",
+            platform="vm-amd64",
+            key=pki["key"],
+            cert=pki["cert"],
+        )
+
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        _ch1, _ = update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b_new,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=now,
+        )
+        stable_path = tree / "v1" / "rpi5-arm64" / "stable.json"
+        ch1_bytes = stable_path.read_bytes()
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path, pki=pki, base_url=srv.base_url, window="11:00-14:00", timezone="UTC"
+            )
+            h = st["harness"]
+            sw = h.make_switcher()
+            clock = {"now": now}
+
+            def _run_pair() -> tuple[upd_fetch.FetchResult, dict[str, Any]]:
+                f_env = upd_fetch.FetchEnvironment(
+                    spool_dir=st["spool_dir"],
+                    models_dir=h.models_dir,
+                    keyring_path=h.keyring_path,
+                    update_env_path=st["update_env"],
+                    station_id_path=st["station_id_path"],
+                    running_release=lambda: "0.13.0+11111111",
+                    now_utc=lambda: clock["now"],
+                    is_clock_synced=lambda: True,
+                    is_metered=lambda: False,
+                    disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                    sleep=lambda _s: None,
+                )
+                a_env = upd_apply.ApplyEnvironment(
+                    switcher=sw,
+                    data_dir=h.data_dir,
+                    spool_dir=st["spool_dir"],
+                    run_dir=st["upd_run_dir"],
+                    update_env_path=st["update_env"],
+                    station_id_path=st["station_id_path"],
+                    keyring_path=h.keyring_path,
+                    now_utc=lambda: clock["now"],
+                    is_clock_synced=lambda: True,
+                    model_owner_uid=None,
+                    model_owner_gid=None,
+                )
+                return upd_fetch.run_fetch(f_env, bypass_backoff=True), upd_apply.run_apply(a_env)
+
+            def _assert_slot_b_untouched() -> None:
+                cur = slot_state.read_state(h.state_path)
+                assert cur is not None and cur.slots["b"].status == "empty"
+                assert h.boot_backend.tryboot_armed is False
+
+            # 1. Server sends more bytes than signed.
+            srv.extra_bundle_bytes = b"EXTRA"
+            f1, a1 = _run_pair()
+            assert f1.reason == "download_size_exceeded"
+            assert a1["reason"] == "download_size_exceeded"
+            _assert_slot_b_untouched()
+            srv.extra_bundle_bytes = b""
+
+            # 2. Paused channel (seq 2).
+            update_channel.update_channel_state(
+                tree=tree,
+                platform="rpi5-arm64",
+                channel="stable",
+                paused=True,
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                now_utc=now,
+            )
+            _, a_paused = _run_pair()
+            assert a_paused["reason"] == "channel_paused"
+            _assert_slot_b_untouched()
+
+            # 3. Replayed older channel file (seq 1 < persisted seq 2).
+            stable_path.write_bytes(ch1_bytes)
+            _, a_rep = _run_pair()
+            assert a_rep["reason"] == "sequence_replay"
+            _assert_slot_b_untouched()
+
+            # 4. Expired channel file (seq 3, expires_at < clock["now"]).
+            update_channel.update_channel_state(
+                tree=tree,
+                platform="rpi5-arm64",
+                channel="stable",
+                paused=False,
+                days=1,
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                now_utc=now,
+            )
+            clock["now"] = now + dt.timedelta(days=2)
+            _, a_exp = _run_pair()
+            assert a_exp["reason"] == "channel_expired"
+            _assert_slot_b_untouched()
+            clock["now"] = now
+
+            # 5. Foreign CA channel file.
+            foreign_tree = tmp_path / "foreign-tree"
+            foreign_tree.mkdir()
+            update_channel.publish_bundle(
+                tree=foreign_tree,
+                bundle_path=b_foreign,
+                channel="stable",
+                percent=100,
+                min_sequence=10,
+                key_path=pki_foreign["key"],
+                cert_path=pki_foreign["cert"],
+                keyring_path=pki_foreign["keyring"],
+                now_utc=now,
+            )
+            stable_path.write_bytes(
+                (foreign_tree / "v1" / "rpi5-arm64" / "stable.json").read_bytes()
+            )
+            _, a_for = _run_pair()
+            assert a_for["reason"] == "certificate_untrusted"
+            _assert_slot_b_untouched()
+
+            # 6. Channel file for another channel (beta served at stable.json).
+            update_channel.publish_bundle(
+                tree=tree,
+                bundle_path=b_new,
+                channel="beta",
+                percent=100,
+                min_sequence=10,
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                now_utc=now,
+            )
+            stable_path.write_bytes((tree / "v1" / "rpi5-arm64" / "beta.json").read_bytes())
+            _, a_ch = _run_pair()
+            assert a_ch["reason"] == "channel_mismatch"
+            _assert_slot_b_untouched()
+
+            # 7. Channel file for another platform (vm-amd64 served at rpi5-arm64/stable.json).
+            update_channel.publish_bundle(
+                tree=tree,
+                bundle_path=b_amd64,
+                channel="stable",
+                percent=100,
+                min_sequence=10,
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                now_utc=now,
+            )
+            stable_path.write_bytes((tree / "v1" / "vm-amd64" / "stable.json").read_bytes())
+            _, a_plat = _run_pair()
+            assert a_plat["reason"] == "platform_mismatch"
+            _assert_slot_b_untouched()
+
+            # 8. Release below running release (0.12.0 < 0.13.0).
+            stable_path.unlink()
+            update_channel.publish_bundle(
+                tree=tree,
+                bundle_path=b_old,
+                channel="stable",
+                percent=100,
+                min_sequence=11,
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                now_utc=now,
+            )
+            _, a_old = _run_pair()
+            assert a_old["reason"] == "up_to_date"
+            _assert_slot_b_untouched()
+
+            # 9. Altered bundle on server (same length, flipped byte) -> refused by Fetch!
+            ch_live, _ = update_channel.publish_bundle(
+                tree=tree,
+                bundle_path=b_new,
+                channel="stable",
+                percent=100,
+                min_sequence=12,
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                now_utc=now,
+            )
+            srv_bundle = tree / "v1" / "rpi5-arm64" / ch_live.bundle.path
+            orig_bundle_bytes = srv_bundle.read_bytes()
+            altered = bytearray(orig_bundle_bytes)
+            altered[-1] ^= 0xFF
+            srv_bundle.write_bytes(bytes(altered))
+            f_alt, a_alt = _run_pair()
+            assert f_alt.reason == "bundle_hash_mismatch"
+            assert a_alt["reason"] == "bundle_hash_mismatch"
+            _assert_slot_b_untouched()
+            srv_bundle.write_bytes(orig_bundle_bytes)
+
+            # 10. Truncated bundle on server -> download_incomplete, slot untouched.
+            srv.truncate_bundle_at = len(orig_bundle_bytes) // 2
+            f_tr, a_tr = _run_pair()
+            assert f_tr.reason == "download_incomplete"
+            assert a_tr["reason"] == "download_incomplete"
+            _assert_slot_b_untouched()
+            srv.truncate_bundle_at = None
+
+            # 11. Spool swapped between Fetch and Apply (content swap, symlink, hard link)!
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: now,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            a_env = upd_apply.ApplyEnvironment(
+                switcher=sw,
+                data_dir=h.data_dir,
+                spool_dir=st["spool_dir"],
+                run_dir=st["upd_run_dir"],
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                keyring_path=h.keyring_path,
+                now_utc=lambda: now,
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+            assert upd_fetch.run_fetch(f_env, bypass_backoff=True).bundle_ready is True
+            spooled = st["spool_dir"] / "bundles" / f"{ch_live.bundle.sha256}.slot.tar"
+
+            # 11a: swapped content in spool -> Apply refuses bundle_hash_mismatch.
+            spooled.write_bytes(bytes(altered))
+            assert upd_apply.run_apply(a_env)["reason"] == "bundle_hash_mismatch"
+            _assert_slot_b_untouched()
+
+            # 11b: symlink in spool -> Apply refuses spool_invalid.
+            decoy = tmp_path / "decoy.tar"
+            decoy.write_bytes(orig_bundle_bytes)
+            spooled.unlink()
+            spooled.symlink_to(decoy)
+            assert upd_apply.run_apply(a_env)["reason"] == "spool_invalid"
+            _assert_slot_b_untouched()
+
+            # 11c: hard link in spool (st_nlink == 2) -> Apply refuses spool_invalid.
+            spooled.unlink()
+            os.link(decoy, spooled)
+            assert upd_apply.run_apply(a_env)["reason"] == "spool_invalid"
+            _assert_slot_b_untouched()
+
+    def test_r1_redirect_downgrade_and_oversized_channel_refused(self, tmp_path: Path) -> None:
+        """R1: redirect to non-loopback HTTP and >64 KiB channel response are refused."""
+        pki = _make_pki(tmp_path / "pki")
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(tmp_path, pki=pki, base_url=srv.base_url)
+            h = st["harness"]
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: now,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+
+            # Oversized channel (> 64 KiB) refused.
+            srv.oversize_channel_bytes = 65 * 1024
+            r_over = upd_fetch.run_fetch(f_env, bypass_backoff=True)
+            assert r_over.reason == "envelope_too_large"
+            srv.oversize_channel_bytes = None
+
+            # Redirect to non-loopback plain HTTP refused.
+            srv.redirect_to = "http://evil.example.invalid/channel.json"
+            r_redir = upd_fetch.run_fetch(f_env, bypass_backoff=True)
+            assert r_redir.reason == "network_unreachable"
+
+    def test_r3_unsynced_clock_and_backoff_never_faster_than_timer(self, tmp_path: Path) -> None:
+        """R3: unsynced clock -> clock_unsynchronized; repeated failures back off >= 6h."""
+        pki = _make_pki(tmp_path / "pki")
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime(2027, 1, 5, 12, 0, tzinfo=dt.UTC)
+        clock: dict[str, Any] = {"now": now, "synced": False}
+
+        with _LoopbackUpdateServer(tree) as srv:
+            srv.fail_status = 503
+            st = _setup_station(tmp_path, pki=pki, base_url=srv.base_url)
+            h = st["harness"]
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: clock["now"],
+                is_clock_synced=lambda: clock["synced"],
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+
+            # Unsynchronized clock makes zero HTTP requests.
+            r_clk = upd_fetch.run_fetch(f_env)
+            assert r_clk.reason == "clock_unsynchronized"
+            assert srv.requests == []
+
+            # Synced clock, server returns 503 -> 1st backoff is 6 hours.
+            clock["synced"] = True
+            r1 = upd_fetch.run_fetch(f_env)
+            assert r1.reason == "fetch_failed"
+            assert len(srv.requests) == 1
+
+            # 3 hours later: still backing off -> no HTTP request!
+            clock["now"] = now + dt.timedelta(hours=3)
+            r_wait = upd_fetch.run_fetch(f_env)
+            assert r_wait.reason == "backoff_waiting"
+            assert len(srv.requests) == 1
+
+            # 6 hours later: retries, fails again -> 2nd backoff is 12 hours!
+            clock["now"] = now + dt.timedelta(hours=6)
+            r2 = upd_fetch.run_fetch(f_env)
+            assert r2.reason == "fetch_failed"
+            assert len(srv.requests) == 2
+
+            clock["now"] = now + dt.timedelta(hours=14)
+            assert upd_fetch.run_fetch(f_env).reason == "backoff_waiting"
+            assert len(srv.requests) == 2
+
+            # Operator bypass_backoff runs immediately.
+            assert upd_fetch.run_fetch(f_env, bypass_backoff=True).reason == "fetch_failed"
+            assert len(srv.requests) == 3
+
+    def test_r5_apply_refuses_to_overwrite_existing_model_with_different_hash(
+        self, tmp_path: Path
+    ) -> None:
+        """R5: Apply never overwrites an existing model file with another SHA-256."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        model_bytes = b"NEW-MODEL-WEIGHTS"
+        model_sha = hashlib.sha256(model_bytes).hexdigest()
+        cache = tmp_path / "model-cache"
+        (cache / "birdnet").mkdir(parents=True)
+        (cache / "birdnet" / "shared.onnx").write_bytes(model_bytes)
+        (cache / "birdnet" / "MODEL_LICENSE.txt").write_text("MIT\n", encoding="utf-8")
+
+        b2 = _build_signed_bundle(
+            tmp_path / "b2",
+            release="0.14.0+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=[
+                {
+                    "id": "m-shared",
+                    "path": "birdnet/shared.onnx",
+                    "source_url": "https://example.invalid/shared.onnx",
+                    "size_bytes": len(model_bytes),
+                    "sha256": model_sha,
+                    "license": "MIT",
+                }
+            ],
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime.now(dt.UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            model_cache=cache,
+            now_utc=now,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(tmp_path, pki=pki, base_url=srv.base_url)
+            h = st["harness"]
+            existing = h.models_dir / "birdnet" / "shared.onnx"
+            existing.parent.mkdir(parents=True, exist_ok=True)
+            existing.write_bytes(b"DIFFERENT-EXISTING-WEIGHTS")
+
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: now,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            sw = h.make_switcher()
+            a_env = upd_apply.ApplyEnvironment(
+                switcher=sw,
+                data_dir=h.data_dir,
+                spool_dir=st["spool_dir"],
+                run_dir=st["upd_run_dir"],
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                keyring_path=h.keyring_path,
+                now_utc=lambda: now,
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+            assert upd_fetch.run_fetch(f_env).models_ready is True
+            res = upd_apply.run_apply(a_env)
+            assert res["reason"] == "model_path_conflict"
+            assert existing.read_bytes() == b"DIFFERENT-EXISTING-WEIGHTS"
+
+    def test_r6a_r6b_24h_repair_gate_only_one_attempt_and_replaced_mic_clearing(
+        self, tmp_path: Path
+    ) -> None:
+        """R6a/R6b/R7: 24h repair gate, single attempt, and replaced-mic failure clearing."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        t0 = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=t0,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path, pki=pki, base_url=srv.base_url, window="11:00-14:00", timezone="UTC"
+            )
+            h = st["harness"]
+            # Only microphone is dead (silent).
+            h.set_recorder("mic0", release="0.13.0+11111111", state="error", active=True)
+            sw = h.make_switcher(recording_timeout_s=0.05, confirm_timeout_s=0.05)
+
+            clock: dict[str, Any] = {"now": t0, "synced": False}
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: clock["now"],
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            a_env = upd_apply.ApplyEnvironment(
+                switcher=sw,
+                data_dir=h.data_dir,
+                spool_dir=st["spool_dir"],
+                run_dir=st["upd_run_dir"],
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                keyring_path=h.keyring_path,
+                now_utc=lambda: clock["now"],
+                is_clock_synced=lambda: clock["synced"],
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+            assert upd_fetch.run_fetch(f_env).bundle_ready is True
+
+            # Unsynchronized clock does NOT start or count towards 24 h!
+            upd_apply.run_apply(a_env)
+            assert (
+                upd_state.read_client_state(a_env.client_state_path).recording_unmet_since is None
+            )
+
+            # Synced at t0 -> starts 24 h unmet timer; before 24 h nothing happens.
+            clock["synced"] = True
+            d_start = upd_apply.run_apply(a_env)
+            assert d_start["reason"] == "recording_unmet_waiting"
+            assert h.boot_backend.tryboot_armed is False
+
+            clock["now"] = t0 + dt.timedelta(hours=23, minutes=59)
+            assert upd_apply.run_apply(a_env)["reason"] == "recording_unmet_waiting"
+            assert h.boot_backend.tryboot_armed is False
+
+            # At t0 + 24 h (12:00 next day, inside window): --repair runs and arms trial!
+            clock["now"] = t0 + dt.timedelta(hours=24)
+            d_rep = upd_apply.run_apply(a_env)
+            assert d_rep["phase"] == "trial"
+            assert d_rep["reason"] == "repair_armed"
+            assert d_rep["repair"] is True
+            assert h.boot_backend.tryboot_armed is True
+
+            # Trial boots with the only mic STILL dead -> confirm fails & falls back to slot A!
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.14.0+22222222", state="error", active=True)
+            assert sw.confirm()["result"] == "failed"
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.set_recorder("mic0", release="0.13.0+11111111", state="error", active=True)
+
+            # Next day (and even after sequence rises!): NOT tried again (1 trial per release!).
+            clock["now"] = t0 + dt.timedelta(hours=48)
+            update_channel.update_channel_state(
+                tree=tree,
+                platform="rpi5-arm64",
+                channel="stable",
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                now_utc=clock["now"],
+            )
+            upd_fetch.run_fetch(f_env, bypass_backoff=True)
+            d_fail = upd_apply.run_apply(a_env)
+            assert d_fail["phase"] == "failed"
+            assert d_fail["reason"] == "release_failed_previously"
+            assert h.boot_backend.tryboot_armed is False
+
+            # Also seed an unrelated failure (e.g. api_health) to prove R6b keeps it!
+            cs = upd_state.read_client_state(a_env.client_state_path)
+            cs.failed_releases["0.13.9+other"] = upd_state.FailedReleaseRecord(
+                release="0.13.9+other",
+                reason="api_health: unhealthy",
+                failed_at="2027-01-01T00:00:00Z",
+                result="confirm_failed",
+                repair=True,
+                repair_no_recorder_only=False,
+            )
+            upd_state.write_client_state_durable(a_env.client_state_path, cs)
+
+            # R6b: Operator replaces microphone -> station records on old release!
+            h.set_recorder("mic0", release="0.13.0+11111111", state="recording", active=True)
+            clock["now"] = t0 + dt.timedelta(hours=72)
+            # First run starts 24 h healthy streak; failure still present at +23h.
+            assert upd_apply.run_apply(a_env)["reason"] == "release_failed_previously"
+            clock["now"] = t0 + dt.timedelta(hours=95)
+            assert upd_apply.run_apply(a_env)["reason"] == "release_failed_previously"
+
+            # After 24 h uninterrupted healthy recording (t0 + 96 h):
+            # 0.14.0+22222222 is cleared and takes the normal way WITHOUT --repair;
+            # 0.13.9+other STAYS on failed_releases!
+            clock["now"] = t0 + dt.timedelta(hours=96)
+            d_norm = upd_apply.run_apply(a_env)
+            assert d_norm["phase"] == "trial"
+            assert d_norm["reason"] == "activated"
+            assert d_norm["repair"] is False
+            cs_after = upd_state.read_client_state(a_env.client_state_path)
+            assert "0.14.0+22222222" not in cs_after.failed_releases
+            assert "0.13.9+other" in cs_after.failed_releases
+
+    def test_r7_power_cut_trial_tried_once_and_operator_retry_and_apply_now(
+        self, tmp_path: Path
+    ) -> None:
+        """R7/R9: power-cut trial fails once; retry clears; apply --now skips window."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        t0 = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=3, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=t0,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path, pki=pki, base_url=srv.base_url, window="11:00-14:00", timezone="UTC"
+            )
+            h = st["harness"]
+            sw = h.make_switcher()
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            a_env = upd_apply.ApplyEnvironment(
+                switcher=sw,
+                data_dir=h.data_dir,
+                spool_dir=st["spool_dir"],
+                run_dir=st["upd_run_dir"],
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                keyring_path=h.keyring_path,
+                now_utc=lambda: t0,
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+            assert upd_fetch.run_fetch(f_env).bundle_ready is True
+
+            # Outside window (03:00 UTC), operator `apply --now` ignores window and arms trial!
+            d_now = upd_apply.run_apply(a_env, now_override=True)
+            assert d_now["phase"] == "trial" and d_now["reason"] == "activated"
+
+            # Simulate power cut during trial: slot B boots, guard marks started, power dies
+            # before confirm -> firmware boots slot A plainly -> guard logs trial_fallback!
+            h.boot_backend.simulate_boot()
+            sw.guard()
+            h.boot_backend.reboot_plain(force=True)
+            h.boot_backend.simulate_boot()
+            sw.guard()
+
+            # Next apply records the power-cut failure and refuses to re-arm.
+            d_after = upd_apply.run_apply(a_env, now_override=True)
+            assert d_after["phase"] == "failed" and d_after["reason"] == "release_failed_previously"
+            assert h.boot_backend.tryboot_armed is False
+
+            # Operator runs `silvasonic-update retry`: clears failure, does not re-ingest old log!
+            retry_out = upd_apply.run_retry(a_env)
+            assert retry_out["cleared"] == ["0.14.0+22222222"]
+            d_rearmed = upd_apply.run_apply(a_env, now_override=True)
+            assert d_rearmed["phase"] == "trial" and d_rearmed["reason"] == "activated"
+            assert h.boot_backend.tryboot_armed is True
+
+    def test_r9_r10_cli_and_systemd_units_compliance(self, tmp_path: Path) -> None:
+        """R9/R10: CLI parses all subcommands; units obey ADR-0020, ADR-0056 rule 3, and D1."""
+        parser = upd_cli._build_parser()
+        for argv in (
+            ["status"],
+            ["--json", "status"],
+            ["check"],
+            ["retry"],
+            ["retry", "--release", "0.14.0+12345678"],
+            ["apply"],
+            ["apply", "--now"],
+            ["fetch"],
+        ):
+            ns = parser.parse_args(argv)
+            assert ns.command in ("status", "check", "retry", "apply", "fetch")
+
+        # Validate shipped systemd unit files statically.
+        unit_dir = ROOT / "deploy" / "slot" / "etc" / "systemd" / "system"
+        timer_txt = (unit_dir / "silvasonic-update.timer").read_text("utf-8")
+        fetch_txt = (unit_dir / "silvasonic-update-fetch.service").read_text("utf-8")
+        apply_txt = (unit_dir / "silvasonic-update-apply.service").read_text("utf-8")
+
+        assert "OnBootSec=15min" in timer_txt
+        assert "OnUnitActiveSec=6h" in timer_txt
+        assert "RandomizedDelaySec=1h" in timer_txt
+        assert "Persistent=true" in timer_txt
+
+        assert "User=silvasonic-update-fetch" in fetch_txt
+        assert "ReadWritePaths=/data/update-spool" in fetch_txt
+        assert "ProtectSystem=strict" in fetch_txt
+        assert "OOMScoreAdjust=500" in fetch_txt
+
+        assert "PrivateNetwork=yes" in apply_txt
+        assert "OOMScoreAdjust=400" in apply_txt
+        assert "Wants=silvasonic-update-fetch.service" in apply_txt
+
+        for text in (timer_txt, fetch_txt, apply_txt):
+            active_lines = "\n".join(
+                line for line in text.splitlines() if not line.lstrip().startswith("#")
+            )
+            assert "silvasonic-recorder@" not in active_lines
+            assert "silvasonic-capture.slice" not in active_lines
+            assert "Requires=" not in active_lines
+            assert "FailureAction=" not in active_lines
+
+        # Verify silvasonic_slot.units accepts the shipped deploy/slot tree.
+        from silvasonic_slot import units as slot_units
+
+        assert slot_units.validate_slot_root_units(ROOT / "deploy" / "slot") == []
+
+    def test_d5_manual_and_notify_modes_never_touch_slot(self, tmp_path: Path) -> None:
+        """D5/R9: manual makes zero requests; notify fetches channel, skips bundle & slot."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=now,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            # 1. manual mode -> zero HTTP requests, disabled status.
+            st_m = _setup_station(
+                tmp_path / "m", pki=pki, base_url=srv.base_url, mode="manual", timezone="UTC"
+            )
+            hm = st_m["harness"]
+            fm = upd_fetch.run_fetch(
+                upd_fetch.FetchEnvironment(
+                    spool_dir=st_m["spool_dir"],
+                    models_dir=hm.models_dir,
+                    keyring_path=hm.keyring_path,
+                    update_env_path=st_m["update_env"],
+                    station_id_path=st_m["station_id_path"],
+                    running_release=lambda: "0.13.0+11111111",
+                    now_utc=lambda: now,
+                    is_clock_synced=lambda: True,
+                    is_metered=lambda: False,
+                    disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                    sleep=lambda _s: None,
+                )
+            )
+            assert fm.reason == "mode_manual"
+            assert srv.requests == []
+            am = upd_apply.run_apply(
+                upd_apply.ApplyEnvironment(
+                    switcher=hm.make_switcher(),
+                    data_dir=hm.data_dir,
+                    spool_dir=st_m["spool_dir"],
+                    run_dir=st_m["upd_run_dir"],
+                    update_env_path=st_m["update_env"],
+                    station_id_path=st_m["station_id_path"],
+                    keyring_path=hm.keyring_path,
+                    now_utc=lambda: now,
+                    is_clock_synced=lambda: True,
+                    model_owner_uid=None,
+                    model_owner_gid=None,
+                )
+            )
+            assert am["phase"] == "disabled" and am["reason"] == "mode_manual"
+
+            # 2. notify mode -> fetches channel only, no bundle download, slot untouched.
+            st_n = _setup_station(
+                tmp_path / "n", pki=pki, base_url=srv.base_url, mode="notify", timezone="UTC"
+            )
+            hn = st_n["harness"]
+            fn = upd_fetch.run_fetch(
+                upd_fetch.FetchEnvironment(
+                    spool_dir=st_n["spool_dir"],
+                    models_dir=hn.models_dir,
+                    keyring_path=hn.keyring_path,
+                    update_env_path=st_n["update_env"],
+                    station_id_path=st_n["station_id_path"],
+                    running_release=lambda: "0.13.0+11111111",
+                    now_utc=lambda: now,
+                    is_clock_synced=lambda: True,
+                    is_metered=lambda: False,
+                    disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                    sleep=lambda _s: None,
+                )
+            )
+            assert fn.reason == "notify_only" and fn.bundle_ready is False
+            assert len(srv.requests) == 1 and srv.requests[0]["path"].endswith("/stable.json")
+            an = upd_apply.run_apply(
+                upd_apply.ApplyEnvironment(
+                    switcher=hn.make_switcher(),
+                    data_dir=hn.data_dir,
+                    spool_dir=st_n["spool_dir"],
+                    run_dir=st_n["upd_run_dir"],
+                    update_env_path=st_n["update_env"],
+                    station_id_path=st_n["station_id_path"],
+                    keyring_path=hn.keyring_path,
+                    now_utc=lambda: now,
+                    is_clock_synced=lambda: True,
+                    model_owner_uid=None,
+                    model_owner_gid=None,
+                )
+            )
+            assert an["phase"] == "idle" and an["reason"] == "notify_only"
+            assert an["offered_release"] == "0.14.0+22222222"
+            assert hn.boot_backend.tryboot_armed is False
+
+    def test_r6_apply_guards_first_boot_trial_unconfirmed_and_stale_spool(
+        self, tmp_path: Path
+    ) -> None:
+        """R6/R4: refuse while provisioned.json, pending_trial, or unconfirmed slot; prune spool."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+        b2 = _build_signed_bundle(
+            tmp_path / "b2", release="0.14.0+22222222", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b2,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=now,
+        )
+
+        with _LoopbackUpdateServer(tree) as srv:
+            st = _setup_station(
+                tmp_path, pki=pki, base_url=srv.base_url, window="11:00-14:00", timezone="UTC"
+            )
+            h = st["harness"]
+            sw = h.make_switcher()
+
+            # Place a stale bundle in spool before fetching -> R4 cleanup removes it.
+            stale_file = st["spool_dir"] / "bundles" / ("0" * 64 + ".slot.tar")
+            stale_file.parent.mkdir(parents=True, exist_ok=True)
+            stale_file.write_bytes(b"STALE")
+
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: now,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                sleep=lambda _s: None,
+            )
+            assert upd_fetch.run_fetch(f_env).bundle_ready is True
+            assert not stale_file.exists()
+
+            a_env = upd_apply.ApplyEnvironment(
+                switcher=sw,
+                data_dir=h.data_dir,
+                spool_dir=st["spool_dir"],
+                run_dir=st["upd_run_dir"],
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                keyring_path=h.keyring_path,
+                now_utc=lambda: now,
+                is_clock_synced=lambda: True,
+                model_owner_uid=None,
+                model_owner_gid=None,
+            )
+
+            # Guard 1: provisioned.json present -> first_boot_pending.
+            mark = h.data_dir / "update" / "provisioned.json"
+            mark.write_text('{"schema_version":1,"state":"pending"}\n', encoding="utf-8")
+            d1 = upd_apply.run_apply(a_env)
+            assert d1["phase"] == "idle" and d1["reason"] == "first_boot_pending"
+            assert h.boot_backend.tryboot_armed is False
+            mark.unlink()
+
+            # Guard 2: running slot not confirmed -> slot_unconfirmed.
+            s_doc = slot_state.read_state(h.state_path)
+            assert s_doc is not None
+            s_doc.slots["a"].status = "written"
+            slot_state.write_state_durable(h.state_path, s_doc)
+            d2 = upd_apply.run_apply(a_env)
+            assert d2["phase"] == "idle" and d2["reason"] == "slot_unconfirmed"
+            s_doc.slots["a"].status = "confirmed"
+            slot_state.write_state_durable(h.state_path, s_doc)
+
+            # Guard 3: pending_trial present -> phase == "trial", reason == "trial_pending".
+            s_doc.pending_trial = slot_state.PendingTrial(
+                kind="update",
+                from_slot="a",
+                to_slot="b",
+                from_release="0.13.0+11111111",
+                to_release="0.14.0+22222222",
+                bundle_name="silvasonic-0.14.0+22222222.slot.tar",
+                bundle_sha256="a" * 64,
+                status="armed",
+                armed_at="2026-12-30T12:00:00Z",
+                trial_id="t-1",
+            )
+            slot_state.write_state_durable(h.state_path, s_doc)
+            d3 = upd_apply.run_apply(a_env)
+            assert d3["phase"] == "trial" and d3["reason"] == "trial_pending"
+
+    def test_r10_build_image_static_check_catches_bad_update_units(self, tmp_path: Path) -> None:
+        """R10: build_image.check_root_static rejects missing CLI or bad update unit rules."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import build_image
+
+        root = tmp_path / "root"
+        shutil.copytree(ROOT / "deploy" / "slot", root, symlinks=True)
+        (root / "etc" / "passwd").write_text(
+            "silvasonic-update-fetch:x:454:454::/nonexistent:/usr/sbin/nologin\n",
+            encoding="utf-8",
+        )
+        (root / "etc" / "group").write_text(
+            "silvasonic-update-fetch:x:454:\n",
+            encoding="utf-8",
+        )
+        # Valid copy has zero update-related findings.
+        base_findings = build_image.check_root_static(
+            root, arch="arm64", check_fstab_generator=False
+        )
+        assert not [f for f in base_findings if "silvasonic-update" in f or "update unit" in f], (
+            base_findings
+        )
+
+        # Removing PrivateNetwork=yes from apply service is caught.
+        apply_unit = root / "etc" / "systemd" / "system" / "silvasonic-update-apply.service"
+        orig = apply_unit.read_text("utf-8")
+        apply_unit.write_text(orig.replace("PrivateNetwork=yes", "PrivateNetwork=no"), "utf-8")
+        errs = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
+        assert any("PrivateNetwork=yes" in e for e in errs), errs
+        apply_unit.write_text(orig, "utf-8")
+
+        # Adding Before=silvasonic-recorder@.service is caught.
+        fetch_unit = root / "etc" / "systemd" / "system" / "silvasonic-update-fetch.service"
+        orig_f = fetch_unit.read_text("utf-8")
+        fetch_unit.write_text(
+            orig_f.replace("[Unit]\n", "[Unit]\nBefore=silvasonic-recorder@mic0.service\n"),
+            "utf-8",
+        )
+        errs_b = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
+        assert any("Before=" in e for e in errs_b), errs_b
+        fetch_unit.write_text(orig_f, "utf-8")
+
+        # Removing CLI entrypoint is caught.
+        (root / "usr" / "local" / "sbin" / "silvasonic-update").unlink()
+        errs2 = build_image.check_root_static(root, arch="arm64", check_fstab_generator=False)
+        assert any("silvasonic-update" in e for e in errs2), errs2
