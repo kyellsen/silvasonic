@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -20,6 +21,8 @@ import stat
 import subprocess
 import sys
 import threading
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -2055,3 +2058,211 @@ class TestEndToEndPullUpdateAndControls:
                 == 0
             )
             assert json.loads(capsys.readouterr().out)["cleared"] == ["0.14.0+22222222"]
+
+    def test_m2_l2_l3_l10_m4_fetch_throttling_unsized_model_deadline_redirects_rate_and_nm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M2/L2/L3/L10/M4: fetch write throttle, unsized cap, 30s deadline, redirects, rate, NM."""
+        import update_channel
+
+        pki = _make_pki(tmp_path / "pki")
+
+        # 1. M2 + M4 rate limit: download an incompressible ~3 MiB bundle (~48 chunks of 64 KiB).
+        #    Assert fetch-state writes <= 25 (throttled, not 1 per 64 KiB chunk) AND
+        #    monotonic simulated elapsed time matches rate_limit_kib within 15%.
+        big_root = os.urandom(3 * 1024 * 1024)
+        b_big = _build_signed_bundle(
+            tmp_path / "b-big",
+            release="0.14.0+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            root_bytes=big_root,
+        )
+        tree = tmp_path / "tree-m2"
+        tree.mkdir()
+        now = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b_big,
+            channel="stable",
+            percent=100,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=now,
+        )
+        bundle_bytes = b_big.stat().st_size
+
+        state_writes = 0
+        orig_record = upd_fetch._record_fetch_status
+
+        def _counting_record(*args: Any, **kwargs: Any) -> None:
+            nonlocal state_writes
+            state_writes += 1
+            orig_record(*args, **kwargs)
+
+        monkeypatch.setattr(upd_fetch, "_record_fetch_status", _counting_record)
+
+        mono_now = {"t": 100.0}
+        slept: list[float] = []
+
+        def _fake_sleep(sec: float) -> None:
+            slept.append(sec)
+            mono_now["t"] += sec
+
+        with _LoopbackUpdateServer(tree) as srv:
+            rate_kib = 256
+            st = _setup_station(
+                tmp_path / "m2",
+                pki=pki,
+                base_url=srv.base_url,
+                rate_limit_kib=rate_kib,
+            )
+            h = st["harness"]
+            f_env = upd_fetch.FetchEnvironment(
+                spool_dir=st["spool_dir"],
+                models_dir=h.models_dir,
+                keyring_path=h.keyring_path,
+                update_env_path=st["update_env"],
+                station_id_path=st["station_id_path"],
+                running_release=lambda: "0.13.0+11111111",
+                now_utc=lambda: now,
+                is_clock_synced=lambda: True,
+                is_metered=lambda: False,
+                disk_usage=lambda _p: (100 * 1024**3, 50 * 1024**3),
+                monotonic=lambda: mono_now["t"],
+                sleep=_fake_sleep,
+            )
+            res_big = upd_fetch.run_fetch(f_env)
+            assert res_big.bundle_ready is True
+            # ~40 chunks of 64 KiB -> throttled progress must write <= 25 times (M2).
+            assert state_writes <= 25, f"too many fetch-state writes: {state_writes}"
+            # Tight rate-limit check (M4): total simulated sleep matches bundle_bytes / rate.
+            expected_s = bundle_bytes / float(rate_kib * 1024)
+            total_slept = sum(slept)
+            assert 0.85 * expected_s <= total_slept <= 1.15 * expected_s, (
+                f"slept {total_slept:.3f}s, expected ~{expected_s:.3f}s"
+            )
+
+        monkeypatch.setattr(upd_fetch, "_record_fetch_status", orig_record)
+
+        # 2. L2: unsized model (size_bytes=None) exceeding free-space reserve MUST be refused
+        #    with insufficient_space (not downloaded past the 3 GiB / 5% reserve).
+        model_bytes = b"M" * (256 * 1024)
+        model_sha = hashlib.sha256(model_bytes).hexdigest()
+        m_tree = tmp_path / "tree-l2"
+        (m_tree / "v1" / "models").mkdir(parents=True)
+        (m_tree / "v1" / "models" / model_sha).write_bytes(model_bytes)
+        with _LoopbackUpdateServer(m_tree) as srv_m:
+            opener_m = upd_fetch.build_http_opener(allow_loopback_http=True)
+            # Only 64 KiB of headroom above the reserve -> 256 KiB unsized model must fail!
+            ok_m, reason_m, _detail_m, _pct_m = upd_fetch._download_resumable_file(
+                url=f"{srv_m.base_url}/v1/models/{model_sha}",
+                final_path=tmp_path / "l2-spool" / model_sha,
+                expected_sha256=model_sha,
+                expected_size=None,
+                max_size_bytes=64 * 1024,
+                space_limit_bytes=64 * 1024,
+                rate_limit_kib=4096,
+                user_agent="silvasonic-update/0.13.0",
+                opener=opener_m,
+                timeout_s=5.0,
+                monotonic=lambda: 0.0,
+                sleep=lambda _s: None,
+            )
+            assert ok_m is False and reason_m == "insufficient_space", (ok_m, reason_m)
+
+        # 3. L3: total wall-clock check deadline enforced across chunks + unit TimeoutStartSec.
+        fetch_unit = (
+            ROOT
+            / "deploy"
+            / "slot"
+            / "etc"
+            / "systemd"
+            / "system"
+            / "silvasonic-update-fetch.service"
+        ).read_text("utf-8")
+        assert "TimeoutStartSec=" in fetch_unit
+
+        class _SlowResp:
+            status = 200
+
+            def __init__(self) -> None:
+                self._n = 0
+
+            def __enter__(self) -> _SlowResp:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+            def read(self, _n: int) -> bytes:
+                self._n += 1
+                return b"x" if self._n <= 5 else b""
+
+        class _SlowOpener(urllib.request.OpenerDirector):
+            def open(self, fullurl: Any, data: Any = None, timeout: Any = 30.0) -> Any:
+                return _SlowResp()
+
+        tick = {"t": 0.0}
+
+        def _advancing_mono() -> float:
+            tick["t"] += 15.0
+            return tick["t"]
+
+        body_l3, err_l3, _det_l3 = upd_fetch._fetch_channel_bytes(
+            "https://updates.example.invalid/v1/rpi5-arm64/stable.json",
+            user_agent="silvasonic-update/0.13.0",
+            opener=_SlowOpener(),
+            timeout_s=30.0,
+            monotonic=_advancing_mono,
+        )
+        assert body_l3 is None and err_l3 == "network_unreachable"
+
+        # 4. L10 + M4 redirects:
+        #    (a) 6 separate 1-hop redirects on the SAME opener succeed (per-request hop counter).
+        #    (b) HTTPS origin redirecting to a REACHABLE loopback HTTP server refuses BEFORE
+        #        the target server sees any request!
+        redir_tree = tmp_path / "redir-tree"
+        (redir_tree / "ok.txt").write_bytes(b"HELLO")
+        with (
+            _LoopbackUpdateServer(redir_tree) as srv_target,
+            _LoopbackUpdateServer(redir_tree) as srv_redir,
+        ):
+            srv_redir.redirect_to = f"{srv_target.base_url}/ok.txt"
+            opener_loop = upd_fetch.build_http_opener(allow_loopback_http=True)
+            for _i in range(6):
+                with opener_loop.open(f"{srv_redir.base_url}/go", timeout=5.0) as r:
+                    assert r.read() == b"HELLO"
+
+            # M4: HTTPS-only opener redirecting to REACHABLE loopback HTTP target MUST fail
+            #     with non-HTTPS error and target sees ZERO requests.
+            srv_target.requests.clear()
+            handler_https = upd_fetch._SafeRedirectHandler(allow_loopback_http=False)
+            https_req = urllib.request.Request("https://updates.example.invalid/stable.json")
+            with pytest.raises(urllib.error.URLError, match="non-HTTPS"):
+                handler_https.redirect_request(
+                    https_req,
+                    None,
+                    302,
+                    "Found",
+                    http.client.HTTPMessage(),
+                    f"{srv_target.base_url}/ok.txt",
+                )
+            assert srv_target.requests == []
+
+        # 5. M4 NetworkManager metered parsing (nmcli yes / guess-yes / yes (guessed) / no + busctl).
+        assert upd_fetch._parse_metered_output("yes\n") is True
+        assert upd_fetch._parse_metered_output("guess-yes\n") is True
+        assert upd_fetch._parse_metered_output("yes (guessed)\n") is True
+        assert upd_fetch._parse_metered_output("GENERAL.METERED:yes (guessed)\n") is True
+        assert upd_fetch._parse_metered_output("no\n") is False
+        assert upd_fetch._parse_metered_output("no (guessed)\n") is False
+        assert upd_fetch._parse_metered_output("guess-no\n") is False
+        assert upd_fetch._parse_metered_output("unknown\n") is None
+        assert upd_fetch._parse_metered_output("u 1\n") is True
+        assert upd_fetch._parse_metered_output("u 3\n") is True
+        assert upd_fetch._parse_metered_output("u 2\n") is False
+        assert upd_fetch._parse_metered_output("u 4\n") is False
