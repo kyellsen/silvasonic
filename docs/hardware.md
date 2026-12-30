@@ -28,7 +28,7 @@ For testing, the prototype, and stations with a high write load or many Recorder
 *   **RAM:** 8 GB
 *   **Storage:** M.2 NVMe SSD (Gen 2 is many times what a station writes) on a PCIe HAT
 *   **Cooling:** Active Cooler (Mandatory)
-*   **Power:** Official 27W USB-C Power Supply, or PoE+ through a HAT that carries the NVMe too (the measurement device's, not yet measured on PoE)
+*   **Power:** Official 27W USB-C Power Supply, or PoE+ through a HAT that carries the NVMe too (the measurement device's, [measured below](#measurement-device))
 
 ### Other Computers
 
@@ -48,17 +48,19 @@ Silvasonic runs from an SD card or an SSD, by the same rules ([ADR-0049](adr/004
 
 ## Measurement Device
 
-> **Status:** AS-IS — installed over USB, read and first measured on 2026-12-05, on the USB-C supply. Five-minute runs from the NVMe, and from an SD card five-minute runs and one of two hours; nothing on PoE, nothing with the case closed for hours.
+> **Status:** AS-IS — installed over USB, read and first measured on 2026-12-05, on the USB-C supply; on PoE alone now, last measured on 2026-12-30. Five-minute runs from the NVMe, and from an SD card five-minute runs and one of two hours; nothing with the case closed for hours.
 
 The one device the hardware measurements of v0.8.1, v0.9.0, v0.13.0 and v0.14.0 run on. It runs stock Raspberry Pi OS Lite (Debian 13, kernel 6.18) from the NVMe until the station image of v0.14.0 exists.
 
 | Part | Model | Read on 2026-12-05 | Still open |
 | --- | --- | --- | --- |
-| Board | Raspberry Pi 5, 8 GB, revision 1.1 (`d04171`) | Boots from the NVMe with the factory boot order (`BOOT_ORDER=0xf461`: SD card, then NVMe) and an empty card slot. Bootloader release of 2026-09-25. | Bootloader update to the release of 2026-12-02 |
-| HAT | GeeekPi P33, M.2 NVMe (M-key, 2230 to 2280) with PoE+ (802.3at, up to 25.5 W at the switch) | The PCIe link comes up without an entry in `config.txt`. The HAT has no ID EEPROM (no `hat` node in the device tree). | Everything on PoE: the 5 V the HAT delivers under load, and whether the USB ports get their full current (`usb_max_current_enable`) |
+| Board | Raspberry Pi 5, 8 GB, revision 1.1 (`d04171`) | Boots from the NVMe with the factory boot order (`BOOT_ORDER=0xf461`: SD card, then NVMe) and an empty card slot. Bootloader release of 2026-09-25, since updated to 2026-12-02. | — |
+| HAT | GeeekPi P33, M.2 NVMe (M-key, 2230 to 2280) with PoE+ (802.3at, up to 25.5 W at the switch) | The PCIe link comes up without an entry in `config.txt`. The HAT has no ID EEPROM (no `hat` node in the device tree). | The current the USB ports really get on PoE: the firmware assumes a 3 A supply there and does not enable the full USB current (`usb_max_current_enable` off), which one ultrasonic microphone does not need |
 | SSD | Samsung SSD 990, 1 TB (MZ-V9V1T0BW), firmware `0B2QLXL7` | One lane at 5 GT/s (Gen 2); 463 MB/s sequential read; 37 °C idle. The controller reports as Samsung BM9C1 (PCI `144d:a80f`), which the PCI ID list names a DRAM-less QLC drive; it uses a 32 MiB host memory buffer. | Rated write endurance against a station's write volume; temperature and power draw while recording. Gen 3 is not planned: Gen 2 is many times what a station writes. |
 | Cooling | Raspberry Pi Active Cooler, under the HAT, in GeeekPi's aluminium case | Fan on the board's header: off at 44 °C idle, 2300 rpm at the lowest step, 6900 rpm at full when first read, 8400 rpm under the load of the later runs. | Temperature under analysis load with the case closed |
-| Power | Raspberry Pi 27 W USB-C Power Supply for the bench; PoE+ in the field | On the USB-C supply: 5 A negotiated, 5.13 V at the board, `get_throttled` `0x0`, full USB current enabled. | The same with microphones attached, under load, and on PoE |
+| Power | Raspberry Pi 27 W USB-C Power Supply for the bench; PoE+ in the field | On the USB-C supply: 5 A negotiated, 5.13 V at the board, `get_throttled` `0x0`, full USB current enabled. On PoE alone, one ultrasonic microphone recording (2026-12-30): 3 A reported, which is the firmware's assumption without a USB-C supply and no fault; 5.15 V at the board; `get_throttled` `0x0` over more than five days, two runs of 30 s full load included. | More than one microphone on PoE; PoE with the case closed for hours |
+
+The hardware check a new station runs at its first boot ([provisioning](deployment/provisioning.md)) ran on this device by hand on 2026-12-30, on PoE, beside a recording Recorder: every check `ok` in 42 s, at most 292 MiB of memory, 58 °C before and 74 °C at the peak of the 30 s full load, fan 9960 rpm at its highest step, NVMe 217 MiB/s written and 361 MiB/s read back. The Recorder lost no frame and did not restart. Not yet run on real hardware: a 4 GB board, an SD card, the first boot itself, and a check that fails.
 
 Two things the stock operating system does differently from what the stack expects; the [prototype playbook](https://github.com/kyellsen/silvasonic/blob/main/deploy/prototype/README.md) and the measurement script handle both:
 
