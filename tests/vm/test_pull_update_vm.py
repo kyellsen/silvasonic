@@ -259,12 +259,28 @@ def _guest_update_report(vm: SlotRehearsalVm) -> str:
     ).stdout
 
 
-def _fetch_and_arm_trial(vm: SlotRehearsalVm) -> None:
-    """Run Fetch, then Apply, and wait for the reboot into the slot-B trial."""
+def _fetch_and_arm_trial(vm: SlotRehearsalVm, *, outside_window: bool = False) -> None:
+    """Run Fetch, then Apply, and wait for the reboot into the slot-B trial.
+
+    Outside the window Apply must install and wait; only ``apply --now`` then arms the trial.
+    """
     vm.exec(["systemctl", "start", "silvasonic-update-fetch.service"], check=True, timeout=600.0)
     fetched = json.loads(vm.exec(["cat", "/data/update-spool/fetch-state.json"], check=True).stdout)
     assert fetched["bundle_ready"] and fetched["models_ready"], _guest_update_report(vm)
-    vm.exec(["systemctl", "start", "--no-block", "silvasonic-update-apply.service"])
+    if outside_window:
+        vm.exec(
+            ["systemctl", "start", "silvasonic-update-apply.service"], check=True, timeout=600.0
+        )
+        waiting = json.loads(
+            vm.exec(["cat", "/run/silvasonic-update/status.json"], check=True).stdout
+        )
+        assert (waiting["phase"], waiting["reason"]) == (
+            "installed_waiting_for_window",
+            "outside_window",
+        ), _guest_update_report(vm)
+        vm.exec(["systemd-run", "--collect", "silvasonic-update", "apply", "--now"], check=True)
+    else:
+        vm.exec(["systemctl", "start", "--no-block", "silvasonic-update-apply.service"])
     try:
         record = vm.wait_for_exit(timeout=360.0)
     except VmError as exc:
@@ -291,6 +307,13 @@ def _write_model_cache(cache_dir: Path) -> Path:
         target.write_bytes(payload)
         (target.parent / "LICENSE.txt").write_text("MIT (stand-in model)\n", encoding="utf-8")
     return cache_dir
+
+
+def _closed_window_after(now_utc: dt.datetime) -> str:
+    """Return a 2-hour UTC window that opens only six hours after ``now_utc``."""
+    start = (now_utc + dt.timedelta(hours=6)).strftime("%H:%M")
+    end = (now_utc + dt.timedelta(hours=8)).strftime("%H:%M")
+    return f"{start}-{end}"
 
 
 def _open_window_around(now_utc: dt.datetime) -> str:
@@ -496,7 +519,7 @@ def test_pull_update_failed_trial_falls_back_and_is_not_retried(
     open_rehearsal_vm: Callable[..., SlotRehearsalVm],
     tmp_path: Path,
 ) -> None:
-    """R13 (fallback): broken release falls back to slot A and client refuses to re-arm it."""
+    """R13 (fallback): ``apply --now`` arms a broken release; it falls back and stays refused."""
     import update_channel
 
     now_utc = dt.datetime.now(dt.UTC)
@@ -523,7 +546,7 @@ def test_pull_update_failed_trial_falls_back_and_is_not_retried(
         slot_rehearsal,
         tmp_path / "fallback-disk",
         disk_name="pull-fallback",
-        window=_open_window_around(now_utc),
+        window=_closed_window_after(now_utc),
     )
     vm = open_rehearsal_vm(disk, case_name="case-up2-pull-fallback")
 
@@ -535,7 +558,7 @@ def test_pull_update_failed_trial_falls_back_and_is_not_retried(
         _install_guest_ntp_shim(vm)
 
         with _GuestReverseTunnel(vm, guest_port=_GUEST_LOOPBACK_PORT, host_port=srv.port):
-            _fetch_and_arm_trial(vm)
+            _fetch_and_arm_trial(vm, outside_window=True)
 
         # 2. Boot slot-B trial: masked Recorder fails Check 1 -> reboot back to slot A.
         plan_b = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
