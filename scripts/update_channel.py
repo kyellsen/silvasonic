@@ -62,6 +62,21 @@ MAX_SEQUENCE = 9_007_199_254_740_991
 #: Remaining signing-certificate days threshold below which a warning is emitted (R3).
 CERT_WARN_DAYS = 180
 
+#: Permissive SPDX model licences allowed for redistribution on the update server (up2 R5).
+PERMISSIVE_MODEL_LICENSES: frozenset[str] = frozenset(
+    {
+        "Apache-2.0",
+        "MIT",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "CC0-1.0",
+        "CC-BY-4.0",
+    }
+)
+
+_DEBUGFS_BANNER_RE = re.compile(r"^debugfs\s+\d+\.\d+")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
 #: Required slot-bundle tar members in canonical order.
 REQUIRED_BUNDLE_MEMBERS: tuple[str, ...] = (
     "manifest.json",
@@ -109,6 +124,16 @@ class UpdateChannelError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class VerifiedBundleModel:
+    """One pinned ML model entry parsed from a verified slot bundle's manifest."""
+
+    id: str
+    path: str
+    sha256: str
+    size_bytes: int | None = None
+
+
+@dataclass(frozen=True)
 class VerifiedBundle:
     """Verified slot bundle manifest metadata and archive digest."""
 
@@ -121,6 +146,7 @@ class VerifiedBundle:
     boot_sha256: str
     root_size_bytes: int
     root_sha256: str
+    models: tuple[VerifiedBundleModel, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -775,6 +801,7 @@ def verify_slot_bundle(
         raise UpdateChannelError("bundle manifest.models must be a list")
     seen_model_ids: set[str] = set()
     seen_model_paths: set[str] = set()
+    parsed_models: list[VerifiedBundleModel] = []
     for idx, entry in enumerate(raw_models):
         if not isinstance(entry, dict):
             raise UpdateChannelError(f"bundle manifest.models[{idx}] must be an object")
@@ -802,6 +829,7 @@ def verify_slot_bundle(
             raise UpdateChannelError(f"duplicate model path in bundle manifest.models: {mpath!r}")
         seen_model_ids.add(mid)
         seen_model_paths.add(mpath)
+        parsed_models.append(VerifiedBundleModel(id=mid, path=mpath, sha256=msha, size_bytes=msize))
 
     # Stream-decompress and hash both partition images completely.
     with tarfile.open(bundle_path, "r:") as tf:
@@ -833,7 +861,274 @@ def verify_slot_bundle(
         boot_sha256=boot_sha,
         root_size_bytes=root_size,
         root_sha256=root_sha,
+        models=tuple(parsed_models),
     )
+
+
+def _read_release_manifest_licenses(
+    bundle_path: Path,
+    verified_bundle: VerifiedBundle,
+    *,
+    work_parent: Path | None = None,
+) -> dict[str, str]:
+    """Read ``/opt/silvasonic/current/manifest.json`` from ``root.img`` and return model licences.
+
+    Reconciles every model id, path, sha256, and optional size_bytes against
+    ``verified_bundle.models`` and validates every licence against
+    :data:`PERMISSIVE_MODEL_LICENSES` (up2 R5).
+    """
+    if not verified_bundle.models:
+        return {}
+    debugfs_bin = shutil.which("debugfs")
+    if debugfs_bin is None:
+        raise UpdateChannelError(
+            "debugfs (e2fsprogs) is required to inspect release manifest model licences"
+        )
+
+    with tempfile.TemporaryDirectory(dir=work_parent, prefix=".uc-verify-") as work:
+        root_img = Path(work) / "root.img"
+        with tarfile.open(bundle_path, "r:") as tf:
+            fh = tf.extractfile(tf.getmember("root.img.zst"))
+            if fh is None:
+                raise UpdateChannelError("cannot read root.img.zst from bundle")
+            with root_img.open("wb") as out_fh:
+                for plain in _iter_decompressed_zstd_chunks(
+                    fh,
+                    member_name="root.img.zst",
+                    expected_size=verified_bundle.root_size_bytes,
+                ):
+                    out_fh.write(plain)
+
+        proc = subprocess.run(
+            [debugfs_bin, "-R", "cat /opt/silvasonic/current/manifest.json", str(root_img)],
+            capture_output=True,
+            check=False,
+        )
+        stderr_lines = [
+            line
+            for line in proc.stderr.decode("utf-8", errors="replace").splitlines()
+            if line.strip() and not _DEBUGFS_BANNER_RE.match(line.strip())
+        ]
+        if proc.returncode != 0 or stderr_lines or not proc.stdout:
+            detail = "; ".join(stderr_lines) or f"exit {proc.returncode}"
+            raise UpdateChannelError(
+                f"cannot read /opt/silvasonic/current/manifest.json from bundle root.img: {detail}"
+            )
+        try:
+            rel_doc = json.loads(proc.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UpdateChannelError(f"invalid release manifest.json in root.img: {exc}") from exc
+
+    if not isinstance(rel_doc, dict) or not isinstance(rel_doc.get("models"), list):
+        raise UpdateChannelError("release manifest.json in root.img is missing 'models' list")
+
+    rel_by_id: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(rel_doc["models"]):
+        if not isinstance(item, dict):
+            raise UpdateChannelError(f"release manifest models[{idx}] must be an object")
+        mid = item.get("id")
+        if not isinstance(mid, str) or not mid:
+            raise UpdateChannelError(f"release manifest models[{idx}].id invalid")
+        if mid in rel_by_id:
+            raise UpdateChannelError(f"duplicate model id {mid!r} in release manifest")
+        rel_by_id[mid] = item
+
+    licenses: dict[str, str] = {}
+    for bm in verified_bundle.models:
+        if bm.id not in rel_by_id:
+            raise UpdateChannelError(
+                f"bundle model {bm.id!r} missing from release manifest.json in root.img"
+            )
+        rm = rel_by_id[bm.id]
+        if rm.get("path") != bm.path or rm.get("sha256") != bm.sha256:
+            raise UpdateChannelError(
+                f"bundle model {bm.id!r} path/sha256 differs from release manifest.json"
+            )
+        if (
+            bm.size_bytes is not None
+            and rm.get("size_bytes") is not None
+            and rm.get("size_bytes") != bm.size_bytes
+        ):
+            raise UpdateChannelError(
+                f"bundle model {bm.id!r} size_bytes differs from release manifest.json"
+            )
+        raw_lic = rm.get("license")
+        if not isinstance(raw_lic, str) or raw_lic not in PERMISSIVE_MODEL_LICENSES:
+            raise UpdateChannelError(
+                f"refusing to publish model {bm.id!r} with non-permissive or missing licence "
+                f"{raw_lic!r} (allowed: {sorted(PERMISSIVE_MODEL_LICENSES)})"
+            )
+        licenses[bm.id] = raw_lic
+    return licenses
+
+
+def _find_cached_model_file(model_cache: Path, model: VerifiedBundleModel) -> Path | None:
+    candidates = (
+        model_cache / model.path,
+        model_cache / model.sha256,
+        model_cache / Path(model.path).name,
+    )
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+    return None
+
+
+def _find_model_license_file(
+    model_cache: Path, model: VerifiedBundleModel, spdx_license: str
+) -> Path | None:
+    top_dir = model.path.split("/", 1)[0] if "/" in model.path else ""
+    candidates: list[Path] = [
+        model_cache / f"{model.path}.license.txt",
+        model_cache / f"{model.sha256}.license.txt",
+    ]
+    if top_dir:
+        candidates.extend(
+            [
+                model_cache / top_dir / "MODEL_LICENSE.txt",
+                model_cache / top_dir / "LICENSE.txt",
+                model_cache / top_dir / "LICENSE",
+            ]
+        )
+    candidates.append(model_cache / "licenses" / f"{spdx_license}.txt")
+    if Path(model.path).name.upper().startswith(("MODEL_LICENSE", "LICENSE")):
+        cached_self = _find_cached_model_file(model_cache, model)
+        if cached_self is not None:
+            candidates.append(cached_self)
+    if top_dir:
+        candidates.extend(
+            [
+                _REPO_ROOT / "services" / top_dir / "models" / "MODEL_LICENSE.txt",
+                _REPO_ROOT / "services" / top_dir / "models" / "LICENSE.txt",
+                _REPO_ROOT / "services" / top_dir / "models" / "LICENSE",
+            ]
+        )
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def _find_model_attribution_file(model_cache: Path, model: VerifiedBundleModel) -> Path | None:
+    top_dir = model.path.split("/", 1)[0] if "/" in model.path else ""
+    candidates: list[Path] = [
+        model_cache / f"{model.path}.attribution.txt",
+        model_cache / f"{model.sha256}.attribution.txt",
+    ]
+    if top_dir:
+        candidates.extend(
+            [
+                model_cache / top_dir / "ATTRIBUTION.md",
+                model_cache / top_dir / "ATTRIBUTION.txt",
+                model_cache / top_dir / "NOTICE.txt",
+                model_cache / top_dir / "NOTICE",
+                _REPO_ROOT / "services" / top_dir / "models" / "ATTRIBUTION.md",
+            ]
+        )
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def _publish_bundle_models(
+    *,
+    tree: Path,
+    bundle_path: Path,
+    verified_bundle: VerifiedBundle,
+    model_cache: Path | None,
+) -> None:
+    """Validate model licences and publish ``v1/models/<sha256>`` plus licence/attribution."""
+    if not verified_bundle.models:
+        return
+    licenses = _read_release_manifest_licenses(bundle_path, verified_bundle, work_parent=tree)
+    if model_cache is None or not model_cache.is_dir():
+        raise UpdateChannelError(
+            "bundle declares models; --model-cache <dir> is required to publish v1/models/<sha256>"
+        )
+
+    models_dir = tree / "v1" / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    # Validate all models, hashes, licences, and attributions BEFORE writing any file.
+    plan: list[tuple[VerifiedBundleModel, Path, Path, Path | None]] = []
+    for model in verified_bundle.models:
+        src = _find_cached_model_file(model_cache, model)
+        if src is None:
+            raise UpdateChannelError(
+                f"required model {model.id!r} ({model.path}) missing from --model-cache "
+                f"{model_cache}"
+            )
+        actual_size, actual_sha = _hash_regular_file(src)
+        if model.size_bytes is not None and actual_size != model.size_bytes:
+            raise UpdateChannelError(
+                f"cached model {model.id!r} size {actual_size} != manifest {model.size_bytes}"
+            )
+        if actual_sha != model.sha256:
+            raise UpdateChannelError(
+                f"cached model {model.id!r} SHA-256 mismatch: got {actual_sha}, "
+                f"expected {model.sha256}"
+            )
+        spdx = licenses[model.id]
+        lic_file = _find_model_license_file(model_cache, model, spdx)
+        if lic_file is None:
+            raise UpdateChannelError(
+                f"missing licence text for model {model.id!r} ({spdx}) in --model-cache "
+                f"{model_cache}"
+            )
+        attr_file = _find_model_attribution_file(model_cache, model)
+        if spdx == "CC-BY-4.0" and attr_file is None:
+            raise UpdateChannelError(
+                f"missing CC-BY-4.0 attribution file for model {model.id!r} in --model-cache "
+                f"{model_cache}"
+            )
+        plan.append((model, src, lic_file, attr_file))
+
+    for model, src, lic_file, attr_file in plan:
+        dst_model = models_dir / model.sha256
+        _atomic_copy_file(src, dst_model, expected_sha256=model.sha256)
+        _atomic_write_bytes(models_dir / f"{model.sha256}.license.txt", lic_file.read_bytes())
+        if attr_file is not None:
+            _atomic_write_bytes(
+                models_dir / f"{model.sha256}.attribution.txt", attr_file.read_bytes()
+            )
+
+
+def _verify_bundle_models_in_tree(
+    *,
+    tree: Path,
+    bundle_path: Path,
+    verified_bundle: VerifiedBundle,
+) -> None:
+    """Verify every model of ``verified_bundle`` exists in ``v1/models/<sha256>`` with notices."""
+    if not verified_bundle.models:
+        return
+    licenses = _read_release_manifest_licenses(bundle_path, verified_bundle, work_parent=None)
+    models_dir = tree / "v1" / "models"
+    for model in verified_bundle.models:
+        model_file = models_dir / model.sha256
+        if model_file.is_symlink() or not model_file.is_file():
+            raise UpdateChannelError(f"published model {model.id!r} missing at {model_file}")
+        disk_size, disk_sha = _hash_regular_file(model_file)
+        if model.size_bytes is not None and disk_size != model.size_bytes:
+            raise UpdateChannelError(
+                f"published model {model.id!r} size {disk_size} != manifest {model.size_bytes}"
+            )
+        if disk_sha != model.sha256:
+            raise UpdateChannelError(
+                f"published model {model.id!r} SHA-256 mismatch: got {disk_sha}, "
+                f"expected {model.sha256}"
+            )
+        lic_file = models_dir / f"{model.sha256}.license.txt"
+        if lic_file.is_symlink() or not lic_file.is_file() or lic_file.stat().st_size == 0:
+            raise UpdateChannelError(
+                f"published model {model.id!r} missing licence text at {lic_file}"
+            )
+        if licenses[model.id] == "CC-BY-4.0":
+            attr_file = models_dir / f"{model.sha256}.attribution.txt"
+            if attr_file.is_symlink() or not attr_file.is_file() or attr_file.stat().st_size == 0:
+                raise UpdateChannelError(
+                    f"published model {model.id!r} missing CC-BY-4.0 attribution at {attr_file}"
+                )
 
 
 def _decode_envelope(raw_bytes: bytes) -> tuple[bytes, bytes]:
@@ -1340,6 +1635,7 @@ def publish_bundle(
     cert_path: Path,
     chain_path: Path | None = None,
     keyring_path: Path,
+    model_cache: Path | None = None,
     now_utc: dt.datetime | None = None,
     _step_hook: Callable[[str], None] | None = None,
 ) -> tuple[VerifiedChannel, list[str]]:
@@ -1408,6 +1704,13 @@ def publish_bundle(
             force=force,
         )
         warnings.extend(rollout_warnings)
+
+        _publish_bundle_models(
+            tree=tree,
+            bundle_path=bundle_path,
+            verified_bundle=verified_bundle,
+            model_cache=model_cache,
+        )
 
         bundle_name = _bundle_filename(
             verified_bundle.release,
@@ -1762,7 +2065,11 @@ def _iter_platform_dirs(tree: Path, platform: str | None) -> list[Path]:
         _validate_platform_name(platform)
         pdir = v1_dir / platform
         return [pdir] if pdir.is_dir() else []
-    return sorted(p for p in v1_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
+    return sorted(
+        p
+        for p in v1_dir.iterdir()
+        if p.is_dir() and not p.name.startswith(".") and p.name != "models"
+    )
 
 
 def _iter_channel_files(platform_dir: Path) -> list[Path]:
@@ -1821,6 +2128,11 @@ def verify_tree(
                 verified_bundles[bundle_file] = verify_slot_bundle(
                     bundle_file, keyring_path=keyring_path, now_utc=now
                 )
+                _verify_bundle_models_in_tree(
+                    tree=tree,
+                    bundle_path=bundle_file,
+                    verified_bundle=verified_bundles[bundle_file],
+                )
             vb = verified_bundles[bundle_file]
             if vb.platform != parsed.platform:
                 raise UpdateChannelError(
@@ -1858,6 +2170,7 @@ def verify_tree(
                     raise UpdateChannelError(
                         f"bundle platform {vb.platform!r} != directory platform {plat_name!r}"
                     )
+                _verify_bundle_models_in_tree(tree=tree, bundle_path=candidate, verified_bundle=vb)
                 unreferenced_bundles += 1
         if unreferenced_bundles == 0:
             scope = f" for platform {platform!r}" if platform is not None else ""
@@ -1963,13 +2276,39 @@ def _is_orphaned_work_dir(path: Path) -> bool:
     )
 
 
+def _extract_bundle_model_shas(bundle_path: Path) -> set[str]:
+    """Read model SHA-256 digests declared in ``bundle_path``'s ``manifest.json``."""
+    try:
+        with tarfile.open(bundle_path, "r:") as tf:
+            fh = tf.extractfile(tf.getmember("manifest.json"))
+            if fh is None:
+                return set()
+            doc = json.loads(fh.read(_MAX_MANIFEST_BYTES + 1).decode("utf-8"))
+    except (OSError, tarfile.TarError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UpdateChannelError(
+            f"refusing to prune while referenced bundle {bundle_path} manifest is unreadable: {exc}"
+        ) from exc
+    if not isinstance(doc, dict):
+        return set()
+    raw_models = doc.get("models", [])
+    if not isinstance(raw_models, list):
+        return set()
+    shas: set[str] = set()
+    for entry in raw_models:
+        if isinstance(entry, dict):
+            sha = entry.get("sha256")
+            if isinstance(sha, str) and _SHA256_RE.fullmatch(sha):
+                shas.add(sha)
+    return shas
+
+
 def prune_tree(
     *,
     tree: Path,
     platform: str | None = None,
     yes: bool = False,
 ) -> list[Path]:
-    """Find (and when ``yes=True``, delete) unreferenced bundles and orphaned temp artefacts."""
+    """Find (and when ``yes=True``, delete) unreferenced bundles, models, and temp artefacts."""
     if not tree.is_dir():
         raise UpdateChannelError(f"tree directory does not exist: {tree}")
 
@@ -1979,6 +2318,27 @@ def prune_tree(
         for candidate in sorted(tree.iterdir()):
             if _is_orphaned_work_dir(candidate):
                 unreferenced.append(candidate)
+
+        # v1/models/ is shared across platforms; collect model refs across ALL platforms first.
+        referenced_model_shas: set[str] = set()
+        for all_pdir in _iter_platform_dirs(tree, None):
+            for ch_path in _iter_channel_files(all_pdir):
+                payload_bytes, _ = _decode_envelope(ch_path.read_bytes())
+                try:
+                    doc = json.loads(payload_bytes.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise UpdateChannelError(
+                        f"refusing to prune while {ch_path} is unreadable: {exc}"
+                    ) from exc
+                parsed = _validate_channel_payload(
+                    doc,
+                    expected_platform=all_pdir.name,
+                    expected_channel=ch_path.stem,
+                    now_utc=now,
+                )
+                bundle_file = all_pdir / parsed.bundle.path
+                if bundle_file.is_file() and not bundle_file.is_symlink():
+                    referenced_model_shas.update(_extract_bundle_model_shas(bundle_file))
 
         for platform_dir in _iter_platform_dirs(tree, platform):
             referenced: set[Path] = set()
@@ -2012,6 +2372,22 @@ def prune_tree(
                 if candidate.name.startswith(".") or not candidate.is_file():
                     continue
                 if candidate.resolve() not in referenced:
+                    unreferenced.append(candidate)
+
+        models_dir = tree / "v1" / "models"
+        if models_dir.is_dir():
+            for candidate in sorted(models_dir.iterdir()):
+                if _is_orphaned_staging_tmp(candidate):
+                    unreferenced.append(candidate)
+                    continue
+                if candidate.name.startswith(".") or not candidate.is_file():
+                    continue
+                base_sha = candidate.name
+                for suffix in (".license.txt", ".attribution.txt"):
+                    if base_sha.endswith(suffix):
+                        base_sha = base_sha.removesuffix(suffix)
+                        break
+                if base_sha not in referenced_model_shas:
                     unreferenced.append(candidate)
 
         if yes:
@@ -2120,6 +2496,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_pub.add_argument(
         "--notes-json", type=Path, default=None, help="Optional JSON file of localized notes"
+    )
+    p_pub.add_argument(
+        "--model-cache",
+        type=Path,
+        default=None,
+        help="Local directory holding verified model files, licences, and CC BY attribution",
     )
     _add_signing_args(p_pub)
 
@@ -2282,6 +2664,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cert_path=args.cert,
                 chain_path=args.chain,
                 keyring_path=args.keyring,
+                model_cache=args.model_cache,
             )
             _print_warnings(warnings)
             print(f"published {ch.platform}/{ch.channel} seq={ch.sequence} release={ch.release}")

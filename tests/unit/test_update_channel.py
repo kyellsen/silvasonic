@@ -3054,3 +3054,272 @@ class TestUpdateTrustAndEndToEnd:
         err = capsys.readouterr().err.lower()
         assert "warning:" not in err
         assert "expires in" not in err
+
+    def test_r5_publish_verify_prune_models_and_license_gate(self, tmp_path: Path) -> None:
+        """up2 R5: publish copies verified models + notices to v1/models/, verifies, and prunes."""
+        import hashlib
+
+        import update_channel
+
+        def _make_root_img_with_release_manifest(
+            work: Path, release_models: list[dict[str, object]]
+        ) -> Path:
+            root_tree = work / "root-tree"
+            mf_path = root_tree / "opt" / "silvasonic" / "current" / "manifest.json"
+            mf_path.parent.mkdir(parents=True, exist_ok=True)
+            mf_path.write_text(
+                json.dumps(
+                    {
+                        "contract_version": 1,
+                        "version": "0.14.0",
+                        "commit": "a" * 40,
+                        "built_at": "2026-12-29T12:00:00Z",
+                        "target_arch": "aarch64",
+                        "contracts": {"slot-bundle": "1.1.0"},
+                        "artifacts": [
+                            {
+                                "path": "bin/silvasonic-recorder",
+                                "kind": "binary",
+                                "size_bytes": 1,
+                                "sha256": "0" * 64,
+                            }
+                        ],
+                        "models": release_models,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            img = work / "root.img"
+            subprocess.run(
+                ["mke2fs", "-q", "-t", "ext4", "-d", str(root_tree), str(img), "2M"],
+                check=True,
+                capture_output=True,
+            )
+            return img
+
+        def _build_bundle_with_models(
+            work: Path,
+            *,
+            release: str,
+            key: Path,
+            cert: Path,
+            release_models: list[dict[str, object]],
+        ) -> Path:
+            import build_slot_bundle
+
+            work.mkdir(parents=True, exist_ok=True)
+            boot_img = work / "boot.img"
+            boot_img.write_bytes(b"BOOT-M-" * 512)
+            root_img = _make_root_img_with_release_manifest(work, release_models)
+            bundle_models = [
+                {
+                    "id": m["id"],
+                    "path": m["path"],
+                    "sha256": m["sha256"],
+                    "size_bytes": m["size_bytes"],
+                }
+                for m in release_models
+            ]
+            mf_models = work / "bundle-models.json"
+            mf_models.write_text(json.dumps(bundle_models), encoding="utf-8")
+            out = work / f"silvasonic-{release}.slot.tar"
+            build_slot_bundle.build_slot_bundle(
+                boot_image=boot_img,
+                root_image=root_img,
+                release=release,
+                platform="rpi5-arm64",
+                schema_head=9,
+                key_path=key,
+                cert_path=cert,
+                output_path=out,
+                models_path=mf_models,
+            )
+            return out
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        cache = tmp_path / "model-cache"
+        (cache / "birdnet").mkdir(parents=True)
+        (cache / "bats").mkdir(parents=True)
+
+        m_bird_bytes = b"BIRDNET-ONNX-WEIGHTS-V1"
+        m_bird_sha = hashlib.sha256(m_bird_bytes).hexdigest()
+        (cache / "birdnet" / "model.onnx").write_bytes(m_bird_bytes)
+        (cache / "birdnet" / "MODEL_LICENSE.txt").write_text(
+            "Apache License 2.0\n", encoding="utf-8"
+        )
+
+        m_bat_bytes = b"BSG-BAT-ONNX-WEIGHTS-V1"
+        m_bat_sha = hashlib.sha256(m_bat_bytes).hexdigest()
+        (cache / "bats" / "bat.onnx").write_bytes(m_bat_bytes)
+        (cache / "bats" / "LICENSE.txt").write_text("CC BY 4.0 License Text\n", encoding="utf-8")
+        (cache / "bats" / "ATTRIBUTION.md").write_text("BSG-BAT Attribution\n", encoding="utf-8")
+
+        rel_models_v1: list[dict[str, object]] = [
+            {
+                "id": "birdnet-v1",
+                "path": "birdnet/model.onnx",
+                "source_url": "https://example.invalid/birdnet.onnx",
+                "size_bytes": len(m_bird_bytes),
+                "sha256": m_bird_sha,
+                "license": "Apache-2.0",
+            },
+            {
+                "id": "bats-v1",
+                "path": "bats/bat.onnx",
+                "source_url": "https://example.invalid/bat.onnx",
+                "size_bytes": len(m_bat_bytes),
+                "sha256": m_bat_sha,
+                "license": "CC-BY-4.0",
+            },
+        ]
+        b1 = _build_bundle_with_models(
+            tmp_path / "b1",
+            release="0.14.0+11111111",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=rel_models_v1,
+        )
+
+        # 1. Non-permissive licence (e.g. CC-BY-NC-4.0) is refused.
+        b_nc = _build_bundle_with_models(
+            tmp_path / "b-nc",
+            release="0.14.0+nc000001",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=[{**rel_models_v1[0], "license": "CC-BY-NC-4.0"}],
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b_nc),
+                    "--model-cache",
+                    str(cache),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+
+        # 2. Missing model in --model-cache is refused.
+        empty_cache = tmp_path / "empty-cache"
+        empty_cache.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--model-cache",
+                    str(empty_cache),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+
+        # 3. Valid publish places v1/models/<sha256> + licence + CC-BY attribution.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--model-cache",
+                    str(cache),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        models_dir = tree / "v1" / "models"
+        assert (models_dir / m_bird_sha).read_bytes() == m_bird_bytes
+        assert (models_dir / f"{m_bird_sha}.license.txt").is_file()
+        assert (models_dir / m_bat_sha).read_bytes() == m_bat_bytes
+        assert (models_dir / f"{m_bat_sha}.license.txt").is_file()
+        assert (models_dir / f"{m_bat_sha}.attribution.txt").is_file()
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            == 0
+        )
+
+        # Removing CC-BY attribution makes verify fail.
+        attr_bytes = (models_dir / f"{m_bat_sha}.attribution.txt").read_bytes()
+        (models_dir / f"{m_bat_sha}.attribution.txt").unlink()
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            != 0
+        )
+        (models_dir / f"{m_bat_sha}.attribution.txt").write_bytes(attr_bytes)
+
+        # 4. Publish v2 without bat model -> prune removes bat model + sidecars, keeps birdnet.
+        b2 = _build_bundle_with_models(
+            tmp_path / "b2",
+            release="0.14.1+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=[rel_models_v1[0]],
+        )
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b2),
+                    "--model-cache",
+                    str(cache),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        pruned = update_channel.prune_tree(tree=tree, yes=True)
+        pruned_names = {p.name for p in pruned}
+        assert m_bat_sha in pruned_names
+        assert f"{m_bat_sha}.license.txt" in pruned_names
+        assert f"{m_bat_sha}.attribution.txt" in pruned_names
+        assert (models_dir / m_bird_sha).is_file()
+        assert not (models_dir / m_bat_sha).exists()
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            == 0
+        )
