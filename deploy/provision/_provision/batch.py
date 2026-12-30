@@ -15,7 +15,7 @@ import urllib.parse
 from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import available_timezones
 
 from _provision import load_abp4_install_module
@@ -113,8 +113,14 @@ _DEFAULTS_KEYS: frozenset[str] = frozenset(
         "ssh_keys",
         "network_helper",
         "station_env",
+        "hardware",
     }
 )
+
+_HARDWARE_KEYS: frozenset[str] = frozenset({"ram_gib_min", "fan", "medium", "network", "power"})
+_VALID_HARDWARE_MEDIA: frozenset[str] = frozenset({"sd", "nvme", "any"})
+_VALID_HARDWARE_NETWORKS: frozenset[str] = frozenset({"ethernet", "wifi"})
+_VALID_HARDWARE_POWERS: frozenset[str] = frozenset({"supply", "poe"})
 
 _STATION_KEYS: frozenset[str] = _DEFAULTS_KEYS | frozenset({"name", "host"})
 
@@ -154,6 +160,17 @@ class ValidationIssue:
 
 
 @dataclass(frozen=True)
+class HardwareExpectation:
+    """Validated per-station hardware bench expectations (ADR-0057 §2.6, hw1 R4)."""
+
+    ram_gib_min: int = 4
+    fan: bool = True
+    medium: Literal["sd", "nvme", "any"] = "any"
+    network: tuple[str, ...] = ("ethernet",)
+    power: Literal["supply", "poe"] = "supply"
+
+
+@dataclass(frozen=True)
 class StationSpec:
     """Validated specification of one station from a batch file."""
 
@@ -173,6 +190,7 @@ class StationSpec:
     ssh_keys: tuple[Path, ...]
     network_helper: bool
     station_env: tuple[tuple[str, str], ...]
+    hardware: HardwareExpectation = HardwareExpectation()
 
 
 @dataclass(frozen=True)
@@ -662,6 +680,137 @@ def _validate_station_env(
     return tuple(out)
 
 
+def _validate_hardware_table(
+    raw: Any,
+    *,
+    field: str,
+    line: int,
+    line_map: Mapping[str, int],
+    issues: list[ValidationIssue],
+) -> dict[str, Any]:
+    """Validate ``[defaults.hardware]`` or ``[stations.hardware]`` with exact line numbers."""
+    if not isinstance(raw, dict):
+        issues.append(ValidationIssue(line, field, "invalid_type", "hardware must be a TOML table"))
+        return {}
+    out: dict[str, Any] = {}
+    for key, val in raw.items():
+        entry_field = f"{field}.{key}"
+        entry_line = line_map.get(entry_field, line)
+        if key not in _HARDWARE_KEYS:
+            if _is_secret_key(key) or _value_looks_like_secret(val):
+                issues.append(
+                    ValidationIssue(
+                        entry_line,
+                        entry_field,
+                        "secret_in_batch",
+                        "secrets are forbidden in hardware expectations",
+                    )
+                )
+            else:
+                issues.append(
+                    ValidationIssue(
+                        entry_line,
+                        entry_field,
+                        "unknown_key",
+                        f"unknown hardware key {key!r}",
+                    )
+                )
+            continue
+
+        if key == "ram_gib_min":
+            if isinstance(val, bool) or not isinstance(val, int):
+                issues.append(
+                    ValidationIssue(
+                        entry_line, entry_field, "invalid_type", "ram_gib_min must be an integer"
+                    )
+                )
+            elif val < 1 or val > 64:
+                issues.append(
+                    ValidationIssue(
+                        entry_line,
+                        entry_field,
+                        "invalid_value",
+                        f"ram_gib_min must be within 1..64, got {val}",
+                    )
+                )
+            else:
+                out["ram_gib_min"] = val
+        elif key == "fan":
+            if not isinstance(val, bool):
+                issues.append(
+                    ValidationIssue(
+                        entry_line, entry_field, "invalid_type", "fan must be a boolean"
+                    )
+                )
+            else:
+                out["fan"] = val
+        elif key == "medium":
+            if not isinstance(val, str) or val not in _VALID_HARDWARE_MEDIA:
+                issues.append(
+                    ValidationIssue(
+                        entry_line,
+                        entry_field,
+                        "invalid_value",
+                        f"medium must be one of {sorted(_VALID_HARDWARE_MEDIA)}",
+                    )
+                )
+            else:
+                out["medium"] = val
+        elif key == "power":
+            if not isinstance(val, str) or val not in _VALID_HARDWARE_POWERS:
+                issues.append(
+                    ValidationIssue(
+                        entry_line,
+                        entry_field,
+                        "invalid_value",
+                        f"power must be one of {sorted(_VALID_HARDWARE_POWERS)}",
+                    )
+                )
+            else:
+                out["power"] = val
+        elif key == "network":
+            if not isinstance(val, list):
+                issues.append(
+                    ValidationIssue(
+                        entry_line,
+                        entry_field,
+                        "invalid_type",
+                        "network must be a list of interface kinds ('ethernet', 'wifi')",
+                    )
+                )
+            else:
+                seen_net: list[str] = []
+                bad_net = False
+                for item_idx, item in enumerate(val):
+                    item_line = line_map.get(f"{entry_field}[{item_idx}]", entry_line)
+                    if not isinstance(item, str) or item not in _VALID_HARDWARE_NETWORKS:
+                        issues.append(
+                            ValidationIssue(
+                                item_line,
+                                entry_field,
+                                "invalid_value",
+                                f"network entries must be one of "
+                                f"{sorted(_VALID_HARDWARE_NETWORKS)}, got {item!r}",
+                            )
+                        )
+                        bad_net = True
+                    elif item in seen_net:
+                        issues.append(
+                            ValidationIssue(
+                                item_line,
+                                entry_field,
+                                "duplicate",
+                                f"duplicate network kind {item!r}",
+                            )
+                        )
+                        bad_net = True
+                    else:
+                        seen_net.append(item)
+                if not bad_net:
+                    out["network"] = tuple(seen_net)
+    return out
+
+
 def _check_table_keys(
     table: Mapping[str, Any],
     *,
@@ -698,6 +847,7 @@ def _check_table_keys(
                 "update_url",
                 "ssh_keys",
                 "station_env",
+                "hardware",
             }
             and _value_looks_like_secret(value)
         ):
@@ -930,6 +1080,16 @@ def _validate_shared_fields(
         out["station_env"] = _validate_station_env(
             source["station_env"],
             field=f"{prefix}.station_env",
+            line=ln,
+            line_map=line_map,
+            issues=issues,
+        )
+
+    if "hardware" in source:
+        ln = line_map.get(f"{prefix}.hardware", table_line)
+        out["hardware"] = _validate_hardware_table(
+            source["hardware"],
+            field=f"{prefix}.hardware",
             line=ln,
             line_map=line_map,
             issues=issues,
@@ -1364,6 +1524,12 @@ def parse_and_validate_batch(
             merged: dict[str, Any] = dict(defaults_vals)
             merged.update(st_vals)
 
+            merged_hw: dict[str, Any] = {}
+            if isinstance(defaults_vals.get("hardware"), dict):
+                merged_hw.update(defaults_vals["hardware"])
+            if isinstance(st_vals.get("hardware"), dict):
+                merged_hw.update(st_vals["hardware"])
+
             lat: float | None = merged.get("latitude")
             lon: float | None = merged.get("longitude")
             has_lat_key = "latitude" in raw_station or (
@@ -1398,6 +1564,29 @@ def parse_and_validate_batch(
                     )
                 )
 
+            wifi_present = "wifi" in raw_station or (
+                isinstance(raw_doc.get("defaults"), dict) and "wifi" in raw_doc["defaults"]
+            )
+            explicit_hw_net = merged_hw.get("network")
+            if (
+                isinstance(explicit_hw_net, tuple)
+                and "wifi" in explicit_hw_net
+                and wifi_ref is None
+                and not wifi_present
+            ):
+                net_line = line_map.get(
+                    f"{prefix}.hardware.network",
+                    line_map.get("defaults.hardware.network", st_line),
+                )
+                issues.append(
+                    ValidationIssue(
+                        net_line,
+                        f"{prefix}.hardware.network",
+                        "missing_required",
+                        "hardware.network expects 'wifi' but no wifi profile is configured",
+                    )
+                )
+
             gw_login: str | None = merged.get("gateway_login")
             gw_present = "gateway_login" in raw_station or (
                 isinstance(raw_doc.get("defaults"), dict) and "gateway_login" in raw_doc["defaults"]
@@ -1413,6 +1602,16 @@ def parse_and_validate_batch(
                 )
 
             if name_val is not None and host_val is not None and gw_login is not None:
+                default_net: tuple[str, ...] = (
+                    ("ethernet", "wifi") if wifi_ref is not None else ("ethernet",)
+                )
+                hw_spec = HardwareExpectation(
+                    ram_gib_min=int(merged_hw.get("ram_gib_min", 4)),
+                    fan=bool(merged_hw.get("fan", True)),
+                    medium=merged_hw.get("medium", "any"),
+                    network=tuple(merged_hw.get("network", default_net)),
+                    power=merged_hw.get("power", "supply"),
+                )
                 stations_out.append(
                     StationSpec(
                         index=idx,
@@ -1431,6 +1630,7 @@ def parse_and_validate_batch(
                         ssh_keys=merged.get("ssh_keys", ()),
                         network_helper=merged.get("network_helper", False),
                         station_env=merged.get("station_env", ()),
+                        hardware=hw_spec,
                     )
                 )
 

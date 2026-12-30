@@ -1,0 +1,18 @@
+# Periodic refresh for Silvasonic read-only hardware inventory (ADR-0057 §2.6, hw1 M4).
+#
+# Refreshes /run/silvasonic-hardware/status.json once DHCP, NTP, and USB
+# microphones have settled after boot (OnBootSec=2min) and periodically
+# thereafter. Never ordered before a Recorder and carries no FailureAction=.
+
+[Unit]
+Description=Refresh Silvasonic Read-Only Hardware Inventory
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0057-provisioning-new-stations.md
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=15s
+Unit=silvasonic-hardware-inventory.service
+
+[Install]
+WantedBy=timers.target

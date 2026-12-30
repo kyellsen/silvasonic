@@ -2107,3 +2107,54 @@ class TestR9RecipeDocsAndWorkflow:
         ).unlink()
         findings = build_image.check_root_static(no_link, arch="amd64", check_fstab_generator=False)
         assert any("silvasonic-slot-guard.service" in f for f in findings), findings
+
+    def test_hw1_r8_check_root_static_verifies_hardware_tool_unit_and_links(
+        self, tmp_path: Path
+    ) -> None:
+        """hw1 R8: check_root_static checks silvasonic-hardware, lib, inventory unit, and link."""
+        clean = _make_clean_fabricated_root(tmp_path / "hw-clean", arch="amd64")
+        assert build_image.check_root_static(clean, arch="amd64", check_fstab_generator=False) == []
+
+        # 1. Missing silvasonic-hardware entrypoint.
+        no_bin = _make_clean_fabricated_root(tmp_path / "hw-no-bin", arch="amd64")
+        (no_bin / "usr" / "local" / "sbin" / "silvasonic-hardware").unlink()
+        f1 = build_image.check_root_static(no_bin, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-hardware" in f for f in f1), f1
+
+        # 2. Non-executable silvasonic-hardware entrypoint.
+        no_exec = _make_clean_fabricated_root(tmp_path / "hw-no-exec", arch="amd64")
+        (no_exec / "usr" / "local" / "sbin" / "silvasonic-hardware").chmod(0o644)
+        f2 = build_image.check_root_static(no_exec, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-hardware" in f and "executable" in f for f in f2), f2
+
+        # 3. Missing silvasonic_hardware library module.
+        no_lib = _make_clean_fabricated_root(tmp_path / "hw-no-lib", arch="amd64")
+        (no_lib / "usr" / "local" / "libexec" / "silvasonic_hardware" / "bench.py").unlink()
+        f3 = build_image.check_root_static(no_lib, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic_hardware" in f for f in f3), f3
+
+        # 4. Missing silvasonic-hardware-inventory.service unit.
+        no_unit = _make_clean_fabricated_root(tmp_path / "hw-no-unit", arch="amd64")
+        (no_unit / "etc" / "systemd" / "system" / "silvasonic-hardware-inventory.service").unlink()
+        f4 = build_image.check_root_static(no_unit, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-hardware-inventory.service" in f for f in f4), f4
+
+        # 5. Missing enablement symlink for silvasonic-hardware-inventory.service.
+        no_link = _make_clean_fabricated_root(tmp_path / "hw-no-link", arch="amd64")
+        (
+            no_link
+            / "etc"
+            / "systemd"
+            / "system"
+            / "multi-user.target.wants"
+            / "silvasonic-hardware-inventory.service"
+        ).unlink()
+        f5 = build_image.check_root_static(no_link, arch="amd64", check_fstab_generator=False)
+        assert any("silvasonic-hardware-inventory.service" in f for f in f5), f5
+
+    def test_l5_static_check_knows_every_hardware_module(self) -> None:
+        """L5: _REQUIRED_HARDWARE_LIB_FILES must cover every module in silvasonic_hardware."""
+        hw_dir = _ROOT / "deploy" / "slot" / "usr" / "local" / "libexec" / "silvasonic_hardware"
+        have = {p.name for p in hw_dir.glob("*.py")}
+        known = {Path(p).name for p in build_image._REQUIRED_HARDWARE_LIB_FILES}
+        assert have == known, f"missing from _REQUIRED_HARDWARE_LIB_FILES: {have - known}"
