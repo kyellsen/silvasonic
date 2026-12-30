@@ -1,0 +1,35 @@
+# Silvasonic read-only hardware inventory (ADR-0057 §2.6, hw1).
+#
+# Runs at boot after local-fs.target, NetworkManager, and systemd-timesyncd,
+# and is refreshed by silvasonic-hardware-inventory.timer once network, DHCP,
+# clock sync, and USB microphones have settled. Writes /run/silvasonic-hardware/status.json
+# (mode 0644). Never requires /data, is never ordered before a Recorder
+# (ADR-0056 rule 3), has no FailureAction=, and a failing or hanging run never
+# blocks boot, trial confirmation, commit, or recording (D6).
+
+[Unit]
+Description=Silvasonic Read-Only Hardware Inventory
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0057-provisioning-new-stations.md
+After=local-fs.target NetworkManager.service systemd-timesyncd.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=30s
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Prefix '-' ensures a non-zero exit never marks the unit failed or affects boot (D6).
+ExecStart=-/usr/local/sbin/silvasonic-hardware inventory
+
+# Resource Limits & QoS (ADR-0020)
+MemoryHigh=64M
+MemoryMax=96M
+CPUQuota=25%
+CPUWeight=10
+IOWeight=10
+OOMScoreAdjust=500
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-hardware-inventory
+
+[Install]
+WantedBy=multi-user.target

@@ -73,6 +73,7 @@ class ProvisionedMark:
     microphones_expected: int
     state: ProvisionedState = "pending"
     schema_version: int = PROVISIONED_SCHEMA_VERSION
+    hardware_expected: dict[str, Any] | None = None
     provisioned_at: str | None = None
     slot_a_passed_at: str | None = None
     trial_armed_at: str | None = None
@@ -89,7 +90,7 @@ class ProvisionedMark:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a deterministic JSON-compatible dictionary."""
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "microphones_expected": self.microphones_expected,
             "state": self.state,
@@ -102,6 +103,9 @@ class ProvisionedMark:
             "failed_at": self.failed_at,
             "updated_at": self.updated_at,
         }
+        if self.hardware_expected is not None:
+            out["hardware_expected"] = dict(self.hardware_expected)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProvisionedMark:
@@ -130,6 +134,17 @@ class ProvisionedMark:
             val = data.get(key)
             return val if isinstance(val, str) and val else None
 
+        raw_hw = data.get("hardware_expected")
+        hardware_expected: dict[str, Any] | None
+        if raw_hw is None:
+            hardware_expected = None
+        elif isinstance(raw_hw, dict):
+            hardware_expected = dict(raw_hw)
+        else:
+            raise ProvisionedMarkError(
+                f"invalid hardware_expected {type(raw_hw).__name__} (expected object or null)"
+            )
+
         raw_updated = data.get("updated_at", "")
         updated_at = raw_updated if isinstance(raw_updated, str) else ""
 
@@ -137,6 +152,7 @@ class ProvisionedMark:
             schema_version=raw_ver,
             microphones_expected=raw_mics,
             state=state,
+            hardware_expected=hardware_expected,
             provisioned_at=_opt_str("provisioned_at"),
             slot_a_passed_at=_opt_str("slot_a_passed_at"),
             trial_armed_at=_opt_str("trial_armed_at"),
@@ -305,3 +321,68 @@ def _format_failure_detail(failed_check: str | None, failure_reason: str | None)
             return clean_reason
         return f"{clean_check}: {clean_reason}"
     return clean_reason or clean_check or "not accepted"
+
+
+#: Supported major schema version of ``data/update/hardware-check.json`` (R6).
+HARDWARE_CHECK_SCHEMA_VERSION = 1
+
+
+class HardwareCheckError(RuntimeError):
+    """Raised when ``data/update/hardware-check.json`` exists but cannot be parsed or validated."""
+
+
+def read_hardware_check_file(path: Path) -> dict[str, Any] | None:
+    """Read and validate ``hardware-check.json`` (tolerant of unknown v1 keys), or ``None``."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise HardwareCheckError(f"cannot stat {path}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise HardwareCheckError(f"refusing symlink or non-regular file at {path}")
+
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HardwareCheckError(f"cannot parse {path}: {exc}") from exc
+
+    if not isinstance(doc, dict):
+        raise HardwareCheckError(f"hardware-check.json at {path} must be a JSON object")
+    ver = doc.get("schema_version")
+    if (
+        isinstance(ver, bool)
+        or not isinstance(ver, int)
+        or ver < 1
+        or ver > HARDWARE_CHECK_SCHEMA_VERSION
+    ):
+        raise HardwareCheckError(
+            f"unsupported hardware-check.json schema_version {ver!r} "
+            f"(expected 1..{HARDWARE_CHECK_SCHEMA_VERSION})"
+        )
+    if not isinstance(doc.get("checks"), list):
+        raise HardwareCheckError("hardware-check.json missing checks list")
+    return doc
+
+
+def format_hardware_check_status_lines(doc: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return ``(status, plain_line)`` for every ``fail`` and ``warn`` check (R5)."""
+    lines: list[tuple[str, str]] = []
+    checks = doc.get("checks")
+    if not isinstance(checks, list):
+        return lines
+    for item in checks:
+        if not isinstance(item, dict):
+            continue
+        status = item.get("status")
+        if status not in ("fail", "warn"):
+            continue
+        name = sanitize_single_line(str(item.get("name") or "hardware")) or "hardware"
+        summary = sanitize_single_line(str(item.get("summary") or status)) or status
+        remedy = sanitize_single_line(
+            item.get("remedy") if isinstance(item.get("remedy"), str) else None
+        )
+        text = f"{name}: {summary}; {remedy}" if remedy else f"{name}: {summary}"
+        lines.append((status, text))
+    return lines

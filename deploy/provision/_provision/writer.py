@@ -501,11 +501,21 @@ def _build_confirmation_prompt(
     contents_summary: str | None = None,
     prior_medium_warning: str | None = None,
 ) -> str:
+    mic_desc = (
+        f"{station.microphones_expected}x {station.microphone_profile or 'any'}"
+        if station.microphones_expected > 0
+        else "none"
+    )
+    net_desc = "+".join(station.hardware.network) if station.hardware.network else "none"
+    fan_desc = "yes" if station.hardware.fan else "no"
     lines = [
         f"Target disk: {disk.describe()}",
         f"Station:     {station.name} (host={station.host}, group={batch_spec.group}, "
         f"id=...{station_id[-6:]})",
         f"Bundle:      {bundle_release}",
+        f"Hardware:    RAM>={station.hardware.ram_gib_min} GiB, fan={fan_desc}, "
+        f"medium={station.hardware.medium}, network={net_desc}, "
+        f"power={station.hardware.power}, mic={mic_desc}",
     ]
     if contents_summary is not None:
         lines.append(f"Contents:    {contents_summary}")
