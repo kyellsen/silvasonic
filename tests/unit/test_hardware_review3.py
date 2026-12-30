@@ -326,6 +326,55 @@ class TestReview3L5ControllerProfileMatching:
         assert "0869:0399" in res["summary"], res
         assert "0869:0399" in str(res["details"].get("found_devices")), res
 
+    @pytest.mark.parametrize(
+        ("expected_profile", "found_usb_id", "found_name"),
+        [
+            (
+                "ultramic_384_evo",
+                "0869:0308",
+                "Dodotronic UltraMic 192K at usb-xhci-hcd.0-1, high speed : USB Audio",
+            ),
+            (
+                "ultramic_192k",
+                "0869:0389",
+                "Dodotronic UltraMic 384K EVO at usb-xhci-hcd.0-1, high speed : USB Audio",
+            ),
+            (
+                "ultramic_384_evo",
+                "0869:0306",
+                "Dodotronic UltraMic 250K at usb-xhci-hcd.0-1, high speed : USB Audio",
+            ),
+        ],
+    )
+    def test_m1_wrong_microphone_claimed_by_another_profile_fails(
+        self,
+        tmp_path: Path,
+        expected_profile: str,
+        found_usb_id: str,
+        found_name: str,
+    ) -> None:
+        """M1: a device claimed by another profile's exact USB ID must fail, never warn."""
+        from silvasonic_hardware.bench import HardwareExpected, check_microphone
+        from silvasonic_hardware.inventory import collect_inventory
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path)
+        fx.add_usb_mic(
+            1,
+            name=found_name,
+            card_id="UltraMic",
+            usb_id=found_usb_id,
+            rates="384000",
+            channels=1,
+        )
+        env = fx.build_env()
+        res = check_microphone(
+            env,
+            collect_inventory(env),
+            HardwareExpected(microphones_expected=1, microphone_profile=expected_profile),
+        )
+        assert res["status"] == "fail", res
+        assert found_usb_id in res["summary"], res
+
 
 class TestReview3L6ActiveRecordingWorkspaces:
     """L6: judge all workspaces of recording Recorders; a leftover workspace cannot hide silence."""
