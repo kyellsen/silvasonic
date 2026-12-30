@@ -542,17 +542,11 @@ def _stage_verified_models(
         mode=0o755,
     )
 
+    chunk_bytes = 1024 * 1024  # Bounded 1 MiB streaming copy buffer (mass1 R8).
     for asset in prepared.release_models:
         src = prepared.models_dir / asset.path
         if not src.is_file() or src.is_symlink():
             raise StagingError(f"verified model file missing from cache: {asset.path}")
-        raw = src.read_bytes()
-        if asset.size_bytes is not None and len(raw) != asset.size_bytes:
-            raise StagingError(
-                f"cached model {asset.path} size mismatch: {len(raw)} != {asset.size_bytes}"
-            )
-        if hashlib.sha256(raw).hexdigest() != asset.sha256:
-            raise StagingError(f"cached model {asset.path} SHA-256 mismatch")
 
         rel_file = f"{models_rel}/{asset.path}"
         parts = PurePosixPath(rel_file).parts
@@ -570,7 +564,39 @@ def _stage_verified_models(
                     gid=silv_gid,
                     mode=0o755,
                 )
-        _write_staged_file(data_dir / rel_file, raw, mode=0o644)
+
+        dst_path = data_dir / rel_file
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        total_len = 0
+        dst_fd = os.open(
+            dst_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o644,
+        )
+        try:
+            os.fchmod(dst_fd, 0o644)
+            with src.open("rb") as src_fh:
+                while True:
+                    chunk = src_fh.read(chunk_bytes)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    total_len += len(chunk)
+                    view = memoryview(chunk)
+                    written = 0
+                    while written < len(view):
+                        written += os.write(dst_fd, view[written:])
+            os.fsync(dst_fd)
+        finally:
+            os.close(dst_fd)
+        if asset.size_bytes is not None and total_len != asset.size_bytes:
+            raise StagingError(
+                f"cached model {asset.path} size mismatch: {total_len} != {asset.size_bytes}"
+            )
+        if digest.hexdigest() != asset.sha256:
+            raise StagingError(f"cached model {asset.path} SHA-256 mismatch")
+
         entries[rel_file] = DataManifestEntry(
             rel_path=rel_file,
             kind="file",

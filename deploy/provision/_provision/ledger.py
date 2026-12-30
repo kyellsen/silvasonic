@@ -16,8 +16,9 @@ import json
 import os
 import re
 import stat
+import threading
 import uuid
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -599,7 +600,9 @@ def _write_active_claims_unlocked(
     ledger_path: Path, claims: Mapping[str, Mapping[str, Any]]
 ) -> None:
     claims_path = _claims_path_for_ledger(ledger_path)
-    tmp_path = claims_path.with_name(f"{claims_path.name}.tmp.{os.getpid()}")
+    tmp_path = claims_path.with_name(
+        f"{claims_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    )
     payload = (json.dumps(dict(claims), sort_keys=True) + "\n").encode("utf-8")
     try:
         fd = os.open(
@@ -646,20 +649,24 @@ def _clear_active_claim_unlocked(ledger_path: Path, station_name: str) -> None:
         _write_active_claims_unlocked(ledger_path, claims)
 
 
+_LEDGER_THREAD_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def _exclusive_ledger_lock(ledger_path: Path) -> Generator[None]:
-    """Acquire an inter-process exclusive ``flock`` on the ledger's lock file."""
+    """Acquire an intra-process and inter-process exclusive lock on the ledger."""
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _lock_path_for_ledger(ledger_path)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with _LEDGER_THREAD_LOCK:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
-            yield
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+            os.close(fd)
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -1110,12 +1117,14 @@ def reserve_station_for_write(
     batch_id: str,
     candidates: Sequence[tuple[str, str]],
     station_name: str | None = None,
+    in_flight_names: Collection[str] = (),
 ) -> StationReservation | None:
     """Atomically reserve one station in ``.claims.json`` without appending ``started`` yet.
 
-    This prevents two parallel ``write`` processes from picking the same station while
-    ensuring an early refusal (disk safety, operator decline, or fleet 409 conflict)
-    leaves zero ledger lines behind.
+    This prevents two parallel ``write`` processes (or parallel ``write-many``
+    workers in the same process via *in_flight_names*) from picking the same
+    station while ensuring an early refusal (disk safety, operator decline, or
+    fleet 409 conflict) leaves zero ledger lines behind.
     """
     with _exclusive_ledger_lock(ledger_path):
         events = _read_ledger_unlocked(ledger_path)
@@ -1126,6 +1135,7 @@ def reserve_station_for_write(
                 )
         claims = _read_active_claims_unlocked(ledger_path)
         live_claims = {cname for cname, centry in claims.items() if _is_live_claim_entry(centry)}
+        live_claims.update(in_flight_names)
 
         events_by_name: dict[str, list[LedgerEvent]] = {}
         host_owner: dict[str, str] = {}
@@ -1996,6 +2006,107 @@ def record_delivered(
         _append_event_unlocked(ledger_path, event, redactor=redactor)
         _release_active_claim_unlocked(ledger_path, name)
         return event, True
+
+
+@dataclass(frozen=True)
+class StationLabelRow:
+    """Non-secret label fields for one written station (mass1 R6)."""
+
+    name: str
+    host: str
+    group: str
+    short_id: str
+    written_at: str
+
+
+def count_remaining_stations(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    in_flight_names: Collection[str] = (),
+) -> tuple[int, list[str]]:
+    """Return ``(count, station_names)`` still eligible for ``write`` / ``write-many``."""
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        live_claims = {cname for cname, centry in claims.items() if _is_live_claim_entry(centry)}
+        live_claims.update(in_flight_names)
+
+        events_by_name: dict[str, list[LedgerEvent]] = {}
+        host_owner: dict[str, str] = {}
+        for ev in events:
+            events_by_name.setdefault(ev.name, []).append(ev)
+            host_owner[ev.host.lower()] = ev.name
+
+        remaining: list[str] = []
+        for name, host in candidates:
+            if name in live_claims:
+                continue
+            st_events = events_by_name.get(name, [])
+            if st_events:
+                last = st_events[-1]
+                if (
+                    last.event == "started"
+                    and _last_completed_event(st_events) is None
+                    and last.host.lower() == host.lower()
+                ):
+                    remaining.append(name)
+            elif host.lower() not in host_owner:
+                remaining.append(name)
+        return len(remaining), remaining
+
+
+def collect_written_station_labels(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    group: str,
+    batch_stations: Sequence[tuple[str, str]],
+) -> list[StationLabelRow]:
+    """Collect label rows for all written (non-retired) stations in batch order (R6)."""
+    events = read_ledger(ledger_path)
+    for ev in events:
+        if ev.batch_id != batch_id:
+            raise LedgerError(
+                f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+            )
+    events_by_name: dict[str, list[LedgerEvent]] = {}
+    for ev in events:
+        events_by_name.setdefault(ev.name, []).append(ev)
+
+    rows: list[StationLabelRow] = []
+    for name, _host in batch_stations:
+        st_events = events_by_name.get(name, [])
+        if not st_events:
+            continue
+        if st_events[-1].event == "retired":
+            continue
+        last_completed = _last_completed_event(st_events)
+        if last_completed is None:
+            continue
+        written_ts: str | None = None
+        for ev in reversed(st_events):
+            if ev.event in {"written", "replaced"}:
+                written_ts = ev.timestamp
+                break
+        if written_ts is None:
+            written_ts = last_completed.timestamp
+        rows.append(
+            StationLabelRow(
+                name=name,
+                host=last_completed.host,
+                group=group,
+                short_id=last_completed.station_id[-6:],
+                written_at=written_ts,
+            )
+        )
+    return rows
 
 
 def record_retired(

@@ -50,6 +50,16 @@ class BundleCheckError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class VerifiedBundleImages:
+    """Verified slot bundle manifest, signing expiry, and unpacked cache image paths."""
+
+    bundle_manifest: slot_bundle.ParsedBundleManifest
+    boot_img_path: Path
+    root_img_path: Path
+    cert_not_after: dt.datetime
+
+
+@dataclass(frozen=True)
 class PreparedBundle:
     """Verified slot bundle, unpacked images, release metadata, and verified model cache."""
 
@@ -383,18 +393,17 @@ def _reconcile_model_lists(
             )
 
 
-def prepare_bundle_and_models(
+def prepare_verified_bundle_images(
     bundle_path: Path,
     *,
     expected_sha256: str | None = None,
     keyring_path: Path = DEFAULT_KEYRING_PATH,
     cache_dir: Path | None = None,
-    model_source_cache: Path | None = None,
     now_utc: dt.datetime | None = None,
     redactor: SecretRedactor | None = None,
     required_platform: str = REQUIRED_PLATFORM,
-) -> PreparedBundle:
-    """Verify bundle + cert, unpack images into cache, inspect release, and fetch/verify models."""
+) -> VerifiedBundleImages:
+    """Verify bundle + 180-day cert and unpack ``boot.img``/``root.img`` into cache (no models)."""
     effective_now = now_utc.astimezone(dt.UTC) if now_utc is not None else dt.datetime.now(dt.UTC)
     effective_cache = cache_dir if cache_dir is not None else default_cache_dir()
     effective_cache.mkdir(parents=True, exist_ok=True)
@@ -437,6 +446,41 @@ def prepare_bundle_and_models(
         )
     except slot_bundle.BundleVerificationError as exc:
         raise BundleCheckError(f"bundle image verification failed ({exc.code}): {exc}") from exc
+
+    return VerifiedBundleImages(
+        bundle_manifest=manifest,
+        boot_img_path=boot_img,
+        root_img_path=root_img,
+        cert_not_after=cert_not_after,
+    )
+
+
+def prepare_bundle_and_models(
+    bundle_path: Path,
+    *,
+    expected_sha256: str | None = None,
+    keyring_path: Path = DEFAULT_KEYRING_PATH,
+    cache_dir: Path | None = None,
+    model_source_cache: Path | None = None,
+    now_utc: dt.datetime | None = None,
+    redactor: SecretRedactor | None = None,
+    required_platform: str = REQUIRED_PLATFORM,
+) -> PreparedBundle:
+    """Verify bundle + cert, unpack images into cache, inspect release, and fetch/verify models."""
+    effective_cache = cache_dir if cache_dir is not None else default_cache_dir()
+    verified = prepare_verified_bundle_images(
+        bundle_path,
+        expected_sha256=expected_sha256,
+        keyring_path=keyring_path,
+        cache_dir=effective_cache,
+        now_utc=now_utc,
+        redactor=redactor,
+        required_platform=required_platform,
+    )
+    manifest = verified.bundle_manifest
+    boot_img = verified.boot_img_path
+    root_img = verified.root_img_path
+    cert_not_after = verified.cert_not_after
 
     # Read release manifest, defaults, profiles, and accounts from verified root.img via debugfs.
     release_manifest_raw = _read_root_text(
