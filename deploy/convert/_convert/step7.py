@@ -78,6 +78,7 @@ _KNOWN_DATA_RELS: frozenset[str] = frozenset(
         "silvasonic",
         "identity",
         "update",
+        "update-spool",
         "host/NetworkManager/system-connections",
         "host/NetworkManager/state",
         "host/rfkill",
@@ -1345,7 +1346,7 @@ def run_step7(
                 _ensure_relative_symlink(dst, "var/lib/silvasonic", hook=hook)
             elif rel == "identity":
                 _ensure_relative_symlink(dst, "etc/silvasonic", hook=hook)
-            elif rel == "update":
+            elif rel in ("update", "update-spool"):
                 dst.mkdir(parents=True, exist_ok=True)
                 os.chmod(dst, mode)
                 chown_fn(dst, uid, gid)

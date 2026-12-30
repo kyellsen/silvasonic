@@ -248,6 +248,7 @@ FIXED_ACCOUNTS: tuple[FixedAccount, ...] = (
     FixedAccount(name="caddy", uid=451, gid=451),
     FixedAccount(name="systemd-timesync", uid=452, gid=452),
     FixedAccount(name="systemd-journal", uid=None, gid=453),
+    FixedAccount(name="silvasonic-update-fetch", uid=454, gid=454),
     FixedAccount(name="station", uid=1000, gid=1000),
 )
 
@@ -373,6 +374,7 @@ _REQUIRED_EXECUTABLE_HELPERS: tuple[str, ...] = (
     "usr/local/sbin/silvasonic-wifi-watchdog.py",
     "usr/local/sbin/silvasonic-slot",
     "usr/local/sbin/silvasonic-hardware",
+    "usr/local/sbin/silvasonic-update",
 )
 
 #: Slot switcher units installed from ``deploy/slot`` and checked statically (AB3b R2).
@@ -418,6 +420,27 @@ _REQUIRED_HARDWARE_LIB_FILES: tuple[str, ...] = (
     "usr/local/libexec/silvasonic_hardware/cli.py",
     "usr/local/libexec/silvasonic_hardware/inventory.py",
     "usr/local/libexec/silvasonic_hardware/bench.py",
+)
+
+#: Pull-update client units and library files installed from ``deploy/slot`` (up2 R10).
+REQUIRED_UPDATE_UNITS: tuple[str, ...] = (
+    "silvasonic-update.timer",
+    "silvasonic-update-fetch.service",
+    "silvasonic-update-apply.service",
+)
+
+REQUIRED_UPDATE_ENABLED_UNITS: dict[str, str] = {
+    "silvasonic-update.timer": "timers.target.wants",
+}
+
+_REQUIRED_UPDATE_LIB_FILES: tuple[str, ...] = (
+    "usr/local/libexec/silvasonic_update/__init__.py",
+    "usr/local/libexec/silvasonic_update/config.py",
+    "usr/local/libexec/silvasonic_update/judge.py",
+    "usr/local/libexec/silvasonic_update/state.py",
+    "usr/local/libexec/silvasonic_update/fetch.py",
+    "usr/local/libexec/silvasonic_update/apply.py",
+    "usr/local/libexec/silvasonic_update/cli.py",
 )
 
 _VALID_PERSISTENCE_KINDS: frozenset[str] = frozenset(
@@ -2521,17 +2544,52 @@ def check_root_static(
         elif (helper_path.stat().st_mode & 0o111) != 0o111:
             findings.append(f"helper script /{helper_rel} is not executable")
 
-    # 7c. Slot switcher & hardware library, units, and links from deploy/slot (AB3b R2, hw1 R8).
-    for lib_rel in (*_REQUIRED_SLOT_LIB_FILES, *_REQUIRED_HARDWARE_LIB_FILES):
+    # 7c. Slot switcher, hardware & update library, units, and links (AB3b R2, hw1 R8, up2 R10).
+    for lib_rel in (
+        *_REQUIRED_SLOT_LIB_FILES,
+        *_REQUIRED_HARDWARE_LIB_FILES,
+        *_REQUIRED_UPDATE_LIB_FILES,
+    ):
         if not (root / lib_rel).is_file():
-            findings.append(f"missing slot/hardware library file /{lib_rel}")
+            findings.append(f"missing slot/hardware/update library file /{lib_rel}")
 
-    for unit in (*REQUIRED_SLOT_UNITS, *REQUIRED_HARDWARE_UNITS):
+    for unit in (*REQUIRED_SLOT_UNITS, *REQUIRED_HARDWARE_UNITS, *REQUIRED_UPDATE_UNITS):
         if _find_unit_target_in_root(root, unit) is None:
-            findings.append(f"missing or masked slot/hardware unit {unit}")
+            findings.append(f"missing or masked slot/hardware/update unit {unit}")
+
+    # 7d. Static privilege-separation & Recorder-safety checks for pull-update units (up2 R10).
+    for upd_unit in REQUIRED_UPDATE_UNITS:
+        target_rel = _find_unit_target_in_root(root, upd_unit)
+        if target_rel is None:
+            continue
+        unit_text = (root / target_rel.lstrip("/")).read_text(encoding="utf-8", errors="replace")
+        for raw_line in unit_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", ";")) or "=" not in line:
+                continue
+            key, val = (p.strip() for p in line.split("=", 1))
+            if key == "Before" and any(
+                tok.startswith(("silvasonic-recorder@", "silvasonic-capture.slice"))
+                for tok in val.split()
+            ):
+                findings.append(f"update unit {upd_unit} orders Before={val} (forbidden)")
+            elif key == "FailureAction" and val.lower() not in ("", "none"):
+                findings.append(f"update unit {upd_unit} must not set FailureAction={val}")
+            elif key == "Requires" and val:
+                findings.append(f"update unit {upd_unit} must not set Requires={val}")
+        if upd_unit == "silvasonic-update-fetch.service" and (
+            "User=silvasonic-update-fetch" not in unit_text
+        ):
+            findings.append(f"update unit {upd_unit} must run as User=silvasonic-update-fetch")
+        if upd_unit == "silvasonic-update-apply.service" and "PrivateNetwork=yes" not in unit_text:
+            findings.append(f"update unit {upd_unit} must set PrivateNetwork=yes")
 
     resolved_root = root.resolve()
-    all_slot_enabled = {**REQUIRED_SLOT_ENABLED_UNITS, **REQUIRED_HARDWARE_ENABLED_UNITS}
+    all_slot_enabled = {
+        **REQUIRED_SLOT_ENABLED_UNITS,
+        **REQUIRED_HARDWARE_ENABLED_UNITS,
+        **REQUIRED_UPDATE_ENABLED_UNITS,
+    }
     for unit, wants_dir_name in sorted(all_slot_enabled.items()):
         link = sys_dir / wants_dir_name / unit
         if not link.is_symlink():

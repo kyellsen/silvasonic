@@ -47,6 +47,12 @@ FIRST_BOOT_UNIT = "silvasonic-slot-first-boot.service"
 HARDWARE_INVENTORY_UNIT = "silvasonic-hardware-inventory.service"
 HARDWARE_INVENTORY_TIMER = "silvasonic-hardware-inventory.timer"
 
+#: Optional pull-update units validated when present (ADR-0044 §6, up2 R10).
+#: Deliberately excluded from :data:`REQUIRED_SLOT_UNITS` so pre-up2 slots remain armable.
+UPDATE_FETCH_UNIT = "silvasonic-update-fetch.service"
+UPDATE_APPLY_UNIT = "silvasonic-update-apply.service"
+UPDATE_TIMER_UNIT = "silvasonic-update.timer"
+
 _UNIT_SEARCH_DIRS: tuple[str, ...] = (
     "etc/systemd/system",
     "usr/lib/systemd/system",
@@ -256,8 +262,15 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
                 f"{' or '.join(wants_dirs)})"
             )
 
-    # Optional non-rebooting units (ADR-0057 ND5 & hw1): validated when present in the target root.
-    for opt_unit in (FIRST_BOOT_UNIT, HARDWARE_INVENTORY_UNIT, HARDWARE_INVENTORY_TIMER):
+    # Optional non-rebooting units (ADR-0057 ND5, hw1, up2): validated when present.
+    for opt_unit in (
+        FIRST_BOOT_UNIT,
+        HARDWARE_INVENTORY_UNIT,
+        HARDWARE_INVENTORY_TIMER,
+        UPDATE_FETCH_UNIT,
+        UPDATE_APPLY_UNIT,
+        UPDATE_TIMER_UNIT,
+    ):
         opt_path, _opt_err = _resolve_unit_path(slot_root, opt_unit)
         if opt_path is None:
             continue

@@ -1,0 +1,41 @@
+# Silvasonic pull-update Apply half (ADR-0044 §6, up2 D1, D3, R6, R10).
+#
+# Has root privileges for silvasonic-slot and NO network (PrivateNetwork=yes).
+# Trusts nothing Fetch wrote: re-verifies channel, bundle, and models from the
+# signed bytes before delegating slot writes and trial arming to silvasonic-slot.
+# Runs after silvasonic-update-fetch.service via Wants= (never Requires=), is
+# never ordered before a Recorder (ADR-0056 rule 3), and has no FailureAction=.
+
+[Unit]
+Description=Silvasonic Pull Update Apply (Privileged No-Network Half)
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0044-rollout-and-updates.md
+After=local-fs.target silvasonic-slot-guard.service silvasonic-update-fetch.service
+Wants=silvasonic-update-fetch.service
+
+[Service]
+Type=oneshot
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/local/sbin/silvasonic-update apply
+
+# Resource Limits & QoS (ADR-0020, R6, R10)
+MemoryHigh=128M
+MemoryMax=192M
+CPUQuota=50%
+CPUWeight=20
+IOWeight=50
+OOMScoreAdjust=400
+
+# Sandboxing: strictly no network (D1)
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-update-apply

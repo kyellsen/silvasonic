@@ -348,6 +348,7 @@ class TestStagedTreeAndManifest:
                 "silvasonic": 460,
                 "caddy": 461,
                 "systemd-timesync": 462,
+                "silvasonic-update-fetch": 464,
                 "station": 1001,
             },
             gids={
@@ -356,6 +357,7 @@ class TestStagedTreeAndManifest:
                 "caddy": 461,
                 "systemd-timesync": 462,
                 "systemd-journal": 463,
+                "silvasonic-update-fetch": 464,
                 "station": 1001,
             },
         )

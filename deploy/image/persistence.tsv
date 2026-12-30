@@ -19,6 +19,7 @@
 adr_item	kind	data_rel	target_path	owner	group	mode	mount_dep_units	notes
 Data root (`silvasonic/`)	bind	silvasonic	/var/lib/silvasonic	silvasonic	silvasonic	0755		Station data root (ADR-0056 §2.2); release units carry RequiresMountsFor=/var/lib/silvasonic
 Update state (`update/`)	data_only	update		root	root	0700		Switcher state, update log, and staged local bundles (ADR-0044 §5.2, §5.4)
+Update spool (`update-spool/`)	data_only	update-spool		silvasonic-update-fetch	silvasonic-update-fetch	0750		Unprivileged fetch spool for signed channels, bundles, and models (ADR-0044 §6)
 Kernel command line	image						Image boot files cmdline-a.txt and cmdline-b.txt selected by boot_partition (ADR-0044 §5.2)
 Wi-Fi profile with its key	bind	host/NetworkManager/system-connections	/etc/NetworkManager/system-connections	root	root	0700	NetworkManager.service	Saved Wi-Fi connection profiles
 NetworkManager's state and the radio's switch	bind	host/NetworkManager/state	/var/lib/NetworkManager	root	root	0755	NetworkManager.service	NetworkManager runtime/persistent state
