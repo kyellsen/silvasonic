@@ -2582,3 +2582,115 @@ class TestEndToEndPullUpdateAndControls:
                 assert stage_calls == 1, "Apply re-staged the same failing bundle on next tick (L8)"
             finally:
                 h.partitions["root-b"].write_bytes(orig_root_b)
+
+    def test_c1_install_spooled_models_symlink_and_existing_dir_safety(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """C1: refuse symlinked models or intermediate dirs; preserve existing dir owner/mode."""
+        from silvasonic_slot.bundle import ModelSpec
+
+        model_bytes = b"VERIFIED-MODEL-BYTES-C1"
+        model_sha = hashlib.sha256(model_bytes).hexdigest()
+        spool_dir = tmp_path / "spool"
+        (spool_dir / "models").mkdir(parents=True)
+        (spool_dir / "models" / model_sha).write_bytes(model_bytes)
+
+        chown_calls: list[tuple[str, int, int]] = []
+        fchown_calls: list[tuple[int, int, int]] = []
+
+        monkeypatch.setattr(upd_apply.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(
+            upd_apply.os,
+            "chown",
+            lambda p, u, g: chown_calls.append((os.path.realpath(p), u, g)),
+        )
+        monkeypatch.setattr(
+            upd_apply.os,
+            "fchown",
+            lambda fd, u, g: fchown_calls.append((os.fstat(fd).st_ino, u, g)),
+        )
+
+        # 1. `models` itself is a symlink to a victim directory -> refused, zero chown/chmod!
+        base1 = tmp_path / "case1"
+        base1.mkdir()
+        victim1 = tmp_path / "victim-etc-1"
+        victim1.mkdir(mode=0o700)
+        os.chmod(victim1, 0o700)
+        (base1 / "models").symlink_to(victim1)
+
+        m1 = ModelSpec(
+            id="m1", path="birdnet/m1.onnx", sha256=model_sha, size_bytes=len(model_bytes)
+        )
+        with pytest.raises(upd_apply.ApplySpoolError) as exc1:
+            upd_apply.install_spooled_models(
+                (m1,),
+                spool_dir=spool_dir,
+                models_dir=base1 / "models",
+                owner_uid=450,
+                owner_gid=450,
+            )
+        assert exc1.value.reason == "model_path_conflict"
+        assert chown_calls == []
+        assert fchown_calls == []
+        assert stat.S_IMODE(victim1.stat().st_mode) == 0o700
+        assert list(victim1.iterdir()) == []
+
+        # 2. Intermediate directory (`models/birdnet`) is a symlink to a victim directory.
+        base2 = tmp_path / "case2"
+        (base2 / "models").mkdir(parents=True)
+        victim2 = tmp_path / "victim-etc-2"
+        victim2.mkdir(mode=0o700)
+        os.chmod(victim2, 0o700)
+        (base2 / "models" / "birdnet").symlink_to(victim2)
+
+        with pytest.raises(upd_apply.ApplySpoolError) as exc2:
+            upd_apply.install_spooled_models(
+                (m1,),
+                spool_dir=spool_dir,
+                models_dir=base2 / "models",
+                owner_uid=450,
+                owner_gid=450,
+            )
+        assert exc2.value.reason == "model_path_conflict"
+        assert chown_calls == []
+        assert fchown_calls == []
+        assert stat.S_IMODE(victim2.stat().st_mode) == 0o700
+        assert list(victim2.iterdir()) == []
+
+        # 3. Existing directories keep their owner and mode; newly created subdirs + file get 450.
+        base3 = tmp_path / "case3"
+        existing_models = base3 / "models"
+        existing_parent = existing_models / "birdnet"
+        existing_parent.mkdir(parents=True)
+        os.chmod(existing_models, 0o750)
+        os.chmod(existing_parent, 0o700)
+        existing_models_ino = existing_models.stat().st_ino
+        existing_parent_ino = existing_parent.stat().st_ino
+
+        m3 = ModelSpec(
+            id="m3",
+            path="birdnet/nested/m3.onnx",
+            sha256=model_sha,
+            size_bytes=len(model_bytes),
+        )
+        installed = upd_apply.install_spooled_models(
+            (m3,),
+            spool_dir=spool_dir,
+            models_dir=existing_models,
+            owner_uid=450,
+            owner_gid=450,
+        )
+        assert installed == 1
+        assert chown_calls == []
+        assert stat.S_IMODE(existing_models.stat().st_mode) == 0o750
+        assert stat.S_IMODE(existing_parent.stat().st_mode) == 0o700
+        new_sub = existing_parent / "nested"
+        new_file = new_sub / "m3.onnx"
+        assert new_file.read_bytes() == model_bytes
+        assert stat.S_IMODE(new_sub.stat().st_mode) == 0o755
+        assert stat.S_IMODE(new_file.stat().st_mode) == 0o644
+        chowned_inos = {ino for ino, _u, _g in fchown_calls}
+        assert existing_models_ino not in chowned_inos
+        assert existing_parent_ino not in chowned_inos
+        assert new_sub.stat().st_ino in chowned_inos
+        assert new_file.stat().st_ino in chowned_inos
