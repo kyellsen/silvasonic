@@ -930,6 +930,17 @@ def _parse_confirmation_answer(
     return _ParsedConfirmation()
 
 
+def _unpack_discovery_result(
+    raw: tuple[DiskInspection, _DiscoveryContext] | DiskInspection,
+    *,
+    rpiboot: bool,
+) -> tuple[DiskInspection, _DiscoveryContext]:
+    """Accept ``(DiskInspection, _DiscoveryContext)`` or a monkeypatched ``DiskInspection``."""
+    if isinstance(raw, tuple):
+        return raw
+    return raw, _DiscoveryContext(way="usb" if rpiboot else "reader")
+
+
 def _provision_full_medium(
     batch_path: Path,
     *,
@@ -1016,35 +1027,38 @@ def _provision_full_medium(
         # 2. Discover target disk (with board discovery & bootloader when --usb),
         #    then inspect it read-only via the root child (--inspect).
         explicit_device = device is not None
-        inspection, discovery_ctx = _discover_and_inspect_target_disk(
-            device=device,
+        inspection, discovery_ctx = _unpack_discovery_result(
+            _discover_and_inspect_target_disk(
+                device=device,
+                rpiboot=rpiboot,
+                gadget_dir=gadget_dir,
+                rpiboot_timeout_s=rpiboot_timeout_s,
+                facts_reader=facts_reader,
+                rpiboot_runner=rpiboot_runner,
+                inspector_runner=inspector_runner,
+                redactor=redactor,
+                progress_fn=emit,
+                settle_s=settle_s,
+                poll_interval_s=poll_interval_s,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+                usb_port=usb_port,
+                board_suffix=board_suffix,
+                bootloader_mode=bootloader_mode,
+                run_bootloader=rpiboot,
+                root_img_path=prepared.root_img_path,
+                cache_dir=cache_dir,
+                bootloader_state_path=bootloader_state_path,
+                bootloader_config_path=bootloader_config_path,
+                sys_usb_root=sys_usb_root,
+                sys_block_root=sys_block_root,
+                board_timeout_s=board_timeout_s,
+                replug_prompt_after_s=replug_prompt_after_s,
+                replug_timeout_s=replug_timeout_s,
+                python_runner=python_runner,
+                monotonic=monotonic,
+                sleep_fn=sleep_fn,
+            ),
             rpiboot=rpiboot,
-            gadget_dir=gadget_dir,
-            rpiboot_timeout_s=rpiboot_timeout_s,
-            facts_reader=facts_reader,
-            rpiboot_runner=rpiboot_runner,
-            inspector_runner=inspector_runner,
-            redactor=redactor,
-            progress_fn=emit,
-            settle_s=settle_s,
-            poll_interval_s=poll_interval_s,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            usb_port=usb_port,
-            board_suffix=board_suffix,
-            bootloader_mode=bootloader_mode,
-            run_bootloader=rpiboot,
-            root_img_path=prepared.root_img_path,
-            cache_dir=cache_dir,
-            bootloader_state_path=bootloader_state_path,
-            bootloader_config_path=bootloader_config_path,
-            sys_usb_root=sys_usb_root,
-            sys_block_root=sys_block_root,
-            board_timeout_s=board_timeout_s,
-            replug_prompt_after_s=replug_prompt_after_s,
-            replug_timeout_s=replug_timeout_s,
-            python_runner=python_runner,
-            monotonic=monotonic,
-            sleep_fn=sleep_fn,
         )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
@@ -2283,27 +2297,30 @@ def enrol_station(
     try:
         # 3. Discover and read-only inspect the target medium (reusing write's exact helper, F6).
         explicit_device = device is not None
-        inspection, discovery_ctx = _discover_and_inspect_target_disk(
-            device=device,
+        inspection, discovery_ctx = _unpack_discovery_result(
+            _discover_and_inspect_target_disk(
+                device=device,
+                rpiboot=rpiboot,
+                gadget_dir=gadget_dir,
+                rpiboot_timeout_s=rpiboot_timeout_s,
+                facts_reader=facts_reader,
+                rpiboot_runner=rpiboot_runner,
+                inspector_runner=inspector_runner,
+                redactor=redactor,
+                progress_fn=emit,
+                settle_s=settle_s,
+                poll_interval_s=poll_interval_s,
+                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+                usb_port=usb_port,
+                board_suffix=board_suffix,
+                run_bootloader=False,
+                sys_usb_root=sys_usb_root,
+                sys_block_root=sys_block_root,
+                board_timeout_s=board_timeout_s,
+                monotonic=monotonic,
+                sleep_fn=sleep_fn,
+            ),
             rpiboot=rpiboot,
-            gadget_dir=gadget_dir,
-            rpiboot_timeout_s=rpiboot_timeout_s,
-            facts_reader=facts_reader,
-            rpiboot_runner=rpiboot_runner,
-            inspector_runner=inspector_runner,
-            redactor=redactor,
-            progress_fn=emit,
-            settle_s=settle_s,
-            poll_interval_s=poll_interval_s,
-            _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            usb_port=usb_port,
-            board_suffix=board_suffix,
-            run_bootloader=False,
-            sys_usb_root=sys_usb_root,
-            sys_block_root=sys_block_root,
-            board_timeout_s=board_timeout_s,
-            monotonic=monotonic,
-            sleep_fn=sleep_fn,
         )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
