@@ -3349,3 +3349,74 @@ class TestEndToEndPullUpdateAndControls:
         t_late = t0 + dt.timedelta(hours=10, minutes=5)
         upd_apply.update_recording_timers(cs_reset, sw, now_utc=t_late, clock_synced=True)
         assert cs_reset.recording_unmet_since == slot_state.utc_now_iso(t_late)
+
+    def test_l8_update_units_refuse_start_limit_action_and_non_shutdown_before(
+        self, tmp_path: Path
+    ) -> None:
+        """L8: parsed unit check refuses StartLimitAction!=none and Before!=shutdown.target."""
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import build_image
+        from silvasonic_slot import units as slot_units
+
+        def _make_root(name: str) -> Path:
+            r = tmp_path / name
+            shutil.copytree(ROOT / "deploy" / "slot", r, symlinks=True)
+            (r / "etc" / "passwd").write_text(
+                "silvasonic-update-fetch:x:454:454::/nonexistent:/usr/sbin/nologin\n",
+                encoding="utf-8",
+            )
+            (r / "etc" / "group").write_text("silvasonic-update-fetch:x:454:\n", encoding="utf-8")
+            return r
+
+        def _both_catch(r: Path, keyword: str) -> None:
+            bi_errs = build_image.check_root_static(r, arch="arm64", check_fstab_generator=False)
+            su_errs = slot_units.validate_slot_root_units(r)
+            assert any(keyword.lower() in e.lower() for e in bi_errs), (
+                f"build_image missed {keyword}: {bi_errs}"
+            )
+            assert any(keyword.lower() in e.lower() for e in su_errs), (
+                f"units.py missed {keyword}: {su_errs}"
+            )
+
+        # 1. StartLimitAction=reboot in unit file.
+        r1 = _make_root("l8-start-limit-unit")
+        p1 = r1 / "etc" / "systemd" / "system" / "silvasonic-update-apply.service"
+        p1.write_text(
+            p1.read_text("utf-8").replace("[Unit]\n", "[Unit]\nStartLimitAction=reboot\n"),
+            encoding="utf-8",
+        )
+        _both_catch(r1, "StartLimitAction")
+
+        # 2. StartLimitAction=reboot-force in drop-in.
+        r2 = _make_root("l8-start-limit-dropin")
+        d2 = r2 / "etc" / "systemd" / "system" / "silvasonic-update-fetch.service.d"
+        d2.mkdir()
+        (d2 / "99-limit.conf").write_text("[Unit]\nStartLimitAction=reboot-force\n", "utf-8")
+        _both_catch(r2, "StartLimitAction")
+
+        # 3. Before=sound.target in unit file (not shutdown.target).
+        r3 = _make_root("l8-before-sound")
+        p3 = r3 / "etc" / "systemd" / "system" / "silvasonic-update-fetch.service"
+        p3.write_text(
+            p3.read_text("utf-8").replace("[Unit]\n", "[Unit]\nBefore=sound.target\n"),
+            encoding="utf-8",
+        )
+        _both_catch(r3, "Before=sound.target")
+
+        # 4. Before=local-fs.target in drop-in.
+        r4 = _make_root("l8-before-dropin")
+        d4 = r4 / "etc" / "systemd" / "system" / "silvasonic-update-apply.service.d"
+        d4.mkdir()
+        (d4 / "99-order.conf").write_text("[Unit]\nBefore=local-fs.target\n", "utf-8")
+        _both_catch(r4, "Before=local-fs.target")
+
+        # 5. StartLimitAction=none and Before=shutdown.target ARE allowed.
+        r5 = _make_root("l8-allowed")
+        p5 = r5 / "etc" / "systemd" / "system" / "silvasonic-update-apply.service"
+        p5.write_text(
+            p5.read_text("utf-8").replace(
+                "[Unit]\n", "[Unit]\nStartLimitAction=none\nBefore=shutdown.target\n"
+            ),
+            encoding="utf-8",
+        )
+        assert slot_units.validate_update_units_in_root(r5, require_present=True) == []
