@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Silvasonic workstation station-provisioning CLI (ADR-0057, packages ND2, ND3, ND4 & usb1).
+"""Silvasonic workstation station-provisioning CLI (ADR-0057, ND2-ND4, usb1, mass1).
 
 Standard library only (Python 3.12+). Implements ``check <batch>``,
-``write <batch>``, ``enrol <batch> --station <name>``,
-``replace <batch> --station <name>``, ``status <batch>``,
-``deliver <batch>``, ``retire <batch> --station <name>``, and ``boards``.
+``write <batch>``, ``write-many <batch>``, ``bootloader <batch|bundle>``,
+``bootloader-card <bundle> --device <path>``, ``labels <batch> --out <csv>``,
+``enrol <batch> --station <name>``, ``replace <batch> --station <name>``,
+``status <batch>``, ``deliver <batch>``, ``retire <batch> --station <name>``,
+and ``boards``.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from _provision import (  # noqa: E402
     bundle_cache,
     disks,
     lifecycle,
+    series,
     writer,
     writer_child,
 )
@@ -397,6 +400,113 @@ def _cmd_replace(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     return EXIT_OK
 
 
+def _cmd_write_many(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    gadget_dir = Path(args.gadget_dir) if args.gadget_dir is not None else None
+    keyring_path = Path(args.keyring) if args.keyring is not None else DEFAULT_KEYRING_PATH
+    cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
+    model_cache = Path(args.model_cache) if args.model_cache is not None else None
+    labels_out = Path(args.labels) if args.labels is not None else None
+
+    follow_opt: bool | None = None
+    if getattr(args, "no_follow", False):
+        follow_opt = False
+    elif getattr(args, "follow", False):
+        follow_opt = True
+
+    res = series.write_many(
+        batch_path,
+        source=args.source,
+        parallel=int(args.parallel),
+        count=int(args.count) if args.count is not None else None,
+        bootloader_mode=args.bootloader,
+        labels_out=labels_out,
+        follow=follow_opt,
+        gadget_dir=gadget_dir,
+        rpiboot_timeout_s=int(args.rpiboot_timeout),
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        model_cache=model_cache,
+        secret_command=args.secret_cmd,
+        fleet_admin_url=args.fleet_admin_url,
+        json_mode=bool(args.json),
+    )
+    return res.exit_code
+
+
+def _cmd_bootloader(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    del redactor
+    target_path = Path(args.target)
+    keyring_path = Path(args.keyring) if args.keyring is not None else DEFAULT_KEYRING_PATH
+    cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
+    res = series.flash_bootloaders_many(
+        target_path,
+        count=int(args.count) if args.count is not None else None,
+        parallel=int(args.parallel),
+        mode=args.bootloader,
+        rpiboot_timeout_s=int(args.rpiboot_timeout),
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+        json_mode=bool(args.json),
+    )
+    return res.exit_code
+
+
+def _cmd_bootloader_card(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    bundle_path = Path(args.bundle)
+    device = Path(args.device)
+    keyring_path = Path(args.keyring) if args.keyring is not None else DEFAULT_KEYRING_PATH
+    cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
+    res = writer.write_bootloader_card(
+        bundle_path,
+        device=device,
+        wipe=bool(args.wipe),
+        keyring_path=keyring_path,
+        cache_dir=cache_dir,
+    )
+    if args.json:
+        print(redactor.redact(json.dumps(res.to_dict(), indent=2, sort_keys=True)))
+    else:
+        print(
+            f"Bootloader card written and verified ({res.device_path}).\n"
+            f"  Bundle:     {res.bundle_release}\n"
+            f"  Bootloader: {res.bootloader_date} (sha256={res.bootloader_sha256[:12]}...)\n"
+            f"  Files:      {', '.join(res.files_written)}\n"
+            f"  Duration:   {res.total_seconds:.1f}s\n"
+            "Usage: insert into a Raspberry Pi 5 and power on; wait for the fast green LED, "
+            "power off, and reuse the card on the next board.\n"
+            "Note: boards updated with a bootloader card do not enter the workstation record "
+            "of finished boards (bootloaders.json)."
+        )
+    return EXIT_OK
+
+
+def _cmd_labels(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    batch_path = Path(args.batch)
+    out_path = Path(args.out)
+    rows = series.write_labels_csv(batch_path, out_path, redactor=redactor)
+    if args.json:
+        payload = {
+            "ok": True,
+            "out": str(out_path),
+            "count": len(rows),
+            "labels": [
+                {
+                    "name": r.name,
+                    "host": r.host,
+                    "group": r.group,
+                    "short_id": r.short_id,
+                    "written_at": r.written_at,
+                }
+                for r in rows
+            ],
+        }
+        print(redactor.redact(json.dumps(payload, indent=2, sort_keys=True)))
+    else:
+        print(f"Wrote {len(rows)} station label(s) to {out_path}.")
+    return EXIT_OK
+
+
 def _cmd_boards(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     sys_usb_root = (
         Path(args.sys_usb_root)
@@ -426,6 +536,23 @@ def _cmd_status(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
 
         def _emit_follow(line: str) -> None:
             print(redactor.redact(line), file=follow_stream, flush=True)
+
+        if follow_station == "":
+            bres = lifecycle.follow_batch_first_boots(
+                batch_path,
+                fleet_admin_url=args.fleet_admin_url,
+                progress_fn=_emit_follow,
+                redactor=redactor,
+            )
+            if args.json:
+                print(redactor.redact(json.dumps(bres.to_dict(), indent=2, sort_keys=True)))
+            if bres.outcome == "accepted":
+                return EXIT_OK
+            if bres.outcome in {"no_fleet", "auth_refused"}:
+                return EXIT_SERVER_UNAVAILABLE
+            if bres.outcome in {"timeout", "interrupted"}:
+                return EXIT_ATTENTION
+            return EXIT_ERROR
 
         fres = lifecycle.follow_batch_station(
             batch_path,
@@ -777,11 +904,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("batch", help="Path to the TOML batch file.")
     p_status.add_argument(
         "--follow",
+        nargs="?",
+        const="",
         metavar="STATION",
         default=None,
         help=(
-            "Follow one named station's first boot on the fleet server until accepted "
-            "(up to 30 minutes or Ctrl-C)."
+            "Follow first boots on the fleet server until accepted (pass a station name "
+            "for one station, or omit the name to follow all written stations in the batch)."
         ),
     )
     p_status.add_argument(
@@ -864,6 +993,203 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+
+    p_write_many = sub.add_parser(
+        "write-many",
+        help=(
+            "Write a series of stations with one confirmation, over USB-C (default) or "
+            "card readers (--source readers)."
+        ),
+    )
+    p_write_many.add_argument("batch", help="Path to the TOML batch file.")
+    p_write_many.add_argument(
+        "--source",
+        choices=("usb", "readers"),
+        default="usb",
+        help="Provisioning transport: usb (default, bootloader + medium via USB-C) or readers.",
+    )
+    p_write_many.add_argument(
+        "--parallel",
+        type=int,
+        default=series.DEFAULT_PARALLEL,
+        help=f"Maximum stations written concurrently (default: {series.DEFAULT_PARALLEL}).",
+    )
+    p_write_many.add_argument(
+        "--count",
+        type=int,
+        default=None,
+        help="Stop after writing this many stations in this run (default: all remaining).",
+    )
+    p_write_many.add_argument(
+        "--labels",
+        metavar="CSV",
+        default=None,
+        help="Refresh this labels CSV file (name, host, group, short_id, written_at) at the end.",
+    )
+    p_write_many.add_argument(
+        "--bootloader",
+        choices=("auto", "always", "never"),
+        default=None,
+        help=("Pi 5 bootloader update policy with --source usb: auto (default), always, or never."),
+    )
+    follow_grp = p_write_many.add_mutually_exclusive_group()
+    follow_grp.add_argument(
+        "--follow",
+        action="store_true",
+        help="Follow the batch's first boots after writing finishes.",
+    )
+    follow_grp.add_argument(
+        "--no-follow",
+        action="store_true",
+        help="Do not follow first boots after write-many finishes.",
+    )
+    p_write_many.add_argument(
+        "--gadget-dir",
+        default=None,
+        help=f"Override directory of the {disks.RPIBOOT_GADGET} rpiboot boot image.",
+    )
+    p_write_many.add_argument(
+        "--rpiboot-timeout",
+        type=int,
+        default=disks.RPIBOOT_TIMEOUT_S,
+        help=f"Timeout in seconds for rpiboot (default: {disks.RPIBOOT_TIMEOUT_S}).",
+    )
+    p_write_many.add_argument(
+        "--fleet-admin-url",
+        default=None,
+        help="Fleet administration listener URL (default: SILVASONIC_FLEET_ADMIN_URL).",
+    )
+    p_write_many.add_argument(
+        "--secret-cmd",
+        default=None,
+        help="Override operator secret-lookup command (default: SILVASONIC_PROVISION_SECRET_CMD).",
+    )
+    p_write_many.add_argument(
+        "--keyring",
+        default=None,
+        help="Slot signing keyring PEM path (default: deploy/image/keyring/slot-keyring.pem).",
+    )
+    p_write_many.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Workstation cache directory for unpacked bundle images and models.",
+    )
+    p_write_many.add_argument(
+        "--model-cache",
+        default=None,
+        help="Optional local directory of pre-downloaded model files or archives.",
+    )
+    p_write_many.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit one NDJSON event per line.",
+    )
+
+    p_bl = sub.add_parser(
+        "bootloader",
+        help=(
+            "Update Raspberry Pi 5 bootloaders over USB-C for boards without media "
+            "(step 1 before write-many --source readers)."
+        ),
+    )
+    p_bl.add_argument(
+        "target",
+        help="Path to a TOML batch file or a signed .slot.tar bundle file.",
+    )
+    p_bl.add_argument(
+        "--count",
+        type=int,
+        default=None,
+        help="Stop after updating this many boards.",
+    )
+    p_bl.add_argument(
+        "--parallel",
+        type=int,
+        default=series.DEFAULT_PARALLEL,
+        help=f"Maximum boards flashed concurrently (default: {series.DEFAULT_PARALLEL}).",
+    )
+    p_bl.add_argument(
+        "--bootloader",
+        choices=("auto", "always"),
+        default="auto",
+        help="Bootloader update policy: auto (default, skip already current) or always.",
+    )
+    p_bl.add_argument(
+        "--rpiboot-timeout",
+        type=int,
+        default=bootloader.BOOTLOADER_RPIBOOT_TIMEOUT_S,
+        help=(
+            f"Timeout in seconds for rpiboot (default: {bootloader.BOOTLOADER_RPIBOOT_TIMEOUT_S})."
+        ),
+    )
+    p_bl.add_argument(
+        "--keyring",
+        default=None,
+        help="Slot signing keyring PEM path (default: deploy/image/keyring/slot-keyring.pem).",
+    )
+    p_bl.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Workstation cache directory for unpacked bundle images and bootloaders.json.",
+    )
+    p_bl.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit one NDJSON event per line.",
+    )
+
+    p_bl_card = sub.add_parser(
+        "bootloader-card",
+        help=(
+            "Write a reusable Pi 5 FAT32 bootloader recovery card (recovery.bin, "
+            "recovery.dat, pieeprom.bin, pieeprom.sig, config.txt)."
+        ),
+    )
+    p_bl_card.add_argument(
+        "bundle",
+        help="Path to a signed .slot.tar bundle (or a TOML batch file).",
+    )
+    p_bl_card.add_argument(
+        "--device",
+        required=True,
+        help="Target whole-disk device path for the small FAT32 card (e.g. /dev/sdb).",
+    )
+    p_bl_card.add_argument(
+        "--wipe",
+        action="store_true",
+        help="Allow overwriting an existing station medium (requires typing disk serial).",
+    )
+    p_bl_card.add_argument(
+        "--keyring",
+        default=None,
+        help="Slot signing keyring PEM path (default: deploy/image/keyring/slot-keyring.pem).",
+    )
+    p_bl_card.add_argument(
+        "--cache-dir",
+        default=None,
+        help="Workstation cache directory for unpacked bundle images.",
+    )
+    p_bl_card.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+
+    p_labels = sub.add_parser(
+        "labels",
+        help="Export name, host, group, short_id, and written_at CSV of all written stations.",
+    )
+    p_labels.add_argument("batch", help="Path to the TOML batch file.")
+    p_labels.add_argument(
+        "--out",
+        required=True,
+        help="Destination CSV file path.",
+    )
+    p_labels.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary.",
+    )
     return parser
 
 
@@ -877,6 +1203,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_check(args, redactor=redactor)
         if args.command == "write":
             return _cmd_write(args, redactor=redactor)
+        if args.command == "write-many":
+            return _cmd_write_many(args, redactor=redactor)
+        if args.command == "bootloader":
+            return _cmd_bootloader(args, redactor=redactor)
+        if args.command == "bootloader-card":
+            return _cmd_bootloader_card(args, redactor=redactor)
+        if args.command == "labels":
+            return _cmd_labels(args, redactor=redactor)
         if args.command == "enrol":
             return _cmd_enrol(args, redactor=redactor)
         if args.command == "replace":
@@ -900,7 +1234,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(redactor.redact(str(exc)), file=sys.stderr)
         return 130
     except KeyboardInterrupt:
-        if args.command in {"check", "status", "deliver", "retire", "boards"}:
+        if args.command in {"check", "status", "deliver", "retire", "boards", "labels"}:
             print("interrupted", file=sys.stderr)
         else:
             print(
