@@ -220,8 +220,9 @@ def _log_entry_key(entry: dict[str, Any]) -> str:
     )
 
 
-#: Max gap between timer ticks for uninterrupted 24 h tracking (L6: 6 h + 1 h jitter + 1 h).
-_MAX_CONTINUOUS_SAMPLE_GAP = dt.timedelta(hours=8)
+#: Max gap between timer ticks for uninterrupted 24 h tracking (C6: 6 h + 1 h jitter + 1 h Fetch
+#: timeout + margin).
+_MAX_CONTINUOUS_SAMPLE_GAP = dt.timedelta(hours=10)
 
 
 def _cleanup_staging_dir(staging_dir: Path) -> None:
