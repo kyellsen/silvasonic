@@ -426,7 +426,7 @@ class TestUsbReview2FindingsR11:
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
         # 1. Unknown --station -> refused BEFORE board discovery / rpiboot!
-        with pytest.raises(writer.WriteError, match="not listed in batch"):
+        with pytest.raises((ledger.LedgerError, writer.WriteError), match="not listed in batch"):
             writer.write_station(
                 batch_file,
                 station_name="No Such Station",

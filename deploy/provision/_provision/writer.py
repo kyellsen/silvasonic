@@ -1243,7 +1243,10 @@ def _provision_full_medium(
         if spec.fleet_url is not None or fleet_admin_url is not None:
             resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
 
-        # R11 L2: read-only station pre-check BEFORE touching any board (reservation stays below).
+        # R11 L2: read-only station pre-check BEFORE touching any board on --usb
+        # (the real locked reservation stays below, and non-USB card-reader flows keep
+        # their original order). Let LedgerError propagate directly so callers see the
+        # exact same exception type as reservation.
         ledger_path = ledger.ledger_path_for_batch(batch_path)
         candidates = [(st.name, st.host) for st in spec.stations]
         prospective_station: tuple[str, str, str | None] | None = None
@@ -1253,40 +1256,36 @@ def _provision_full_medium(
                 pre_reserved_station.host,
                 pre_reserved_station.station_id,
             )
-        elif is_replace:
-            if station_name is None:
-                raise WriteError("--station <name> is required for replace")
-            if not any(n == station_name for n, _ in candidates):
-                raise WriteError(
-                    f"station {station_name!r} is not listed in batch {spec.batch_id!r}"
+        elif rpiboot:
+            if is_replace:
+                if station_name is None:
+                    raise WriteError("--station <name> is required for replace")
+                allow_rep_preview = False
+                started_only_preview = ledger.started_only_station_id_for_replace(
+                    ledger_path,
+                    batch_id=spec.batch_id,
+                    candidates=candidates,
+                    station_name=station_name,
                 )
-            allow_rep_preview = False
-            started_only_preview = ledger.started_only_station_id_for_replace(
-                ledger_path,
-                batch_id=spec.batch_id,
-                candidates=candidates,
-                station_name=station_name,
-            )
-            if started_only_preview is not None and resolved_admin_url is not None:
-                probe_client_pre = fleet_client.FleetAdminClient(
-                    resolved_admin_url,
-                    redactor=redactor,
-                    transport=fleet_transport,
-                )
-                try:
-                    st_doc_pre = probe_client_pre.get_station(started_only_preview)
-                except fleet_client.FleetError:
-                    st_doc_pre = None
-                if (
-                    st_doc_pre is not None
-                    and st_doc_pre.get("lifecycle") != "retired"
-                    and (
-                        st_doc_pre.get("lifecycle") == "reporting"
-                        or st_doc_pre.get("first_report_at") is not None
+                if started_only_preview is not None and resolved_admin_url is not None:
+                    probe_client_pre = fleet_client.FleetAdminClient(
+                        resolved_admin_url,
+                        redactor=redactor,
+                        transport=fleet_transport,
                     )
-                ):
-                    allow_rep_preview = True
-            try:
+                    try:
+                        st_doc_pre = probe_client_pre.get_station(started_only_preview)
+                    except fleet_client.FleetError:
+                        st_doc_pre = None
+                    if (
+                        st_doc_pre is not None
+                        and st_doc_pre.get("lifecycle") != "retired"
+                        and (
+                            st_doc_pre.get("lifecycle") == "reporting"
+                            or st_doc_pre.get("first_report_at") is not None
+                        )
+                    ):
+                        allow_rep_preview = True
                 prospective_station = ledger.peek_station_for_replace(
                     ledger_path,
                     batch_id=spec.batch_id,
@@ -1294,14 +1293,7 @@ def _provision_full_medium(
                     station_name=station_name,
                     allow_reported_started=allow_rep_preview,
                 )
-            except ledger.LedgerError as exc:
-                raise WriteError(str(exc)) from exc
-        else:
-            if station_name is not None and not any(n == station_name for n, _ in candidates):
-                raise WriteError(
-                    f"station {station_name!r} is not listed in batch {spec.batch_id!r}"
-                )
-            try:
+            else:
                 prospective_station = ledger.peek_station_for_write(
                     ledger_path,
                     batch_id=spec.batch_id,
@@ -1309,13 +1301,11 @@ def _provision_full_medium(
                     station_name=station_name,
                     in_flight_names=in_flight_names,
                 )
-            except ledger.LedgerError as exc:
-                raise WriteError(str(exc)) from exc
-            if prospective_station is None:
-                raise WriteError(
-                    f"no unwritten stations remain in batch {spec.batch_id!r} "
-                    "(every station is already claimed or written)"
-                )
+                if prospective_station is None:
+                    raise WriteError(
+                        f"no unwritten stations remain in batch {spec.batch_id!r} "
+                        "(every station is already claimed or written)"
+                    )
 
         # R11 L1: build pre-board consent callback for --usb so no rpiboot or bootloader
         # flash runs before the operator confirms station, board serial, bootloader, and medium.
