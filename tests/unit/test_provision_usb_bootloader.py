@@ -712,3 +712,77 @@ class TestDiskUsbPortSpeedAndLedgerR2R5R7:
         assert events[2].way == "reader"
         assert events[2].board_serial_suffix is None
         assert events[2].bootloader is None
+
+    def test_wait_loops_always_terminate_by_deadline_on_injected_clock(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import bootloader, disks
+
+        usb_root = tmp_path / "sys_usb"
+        usb_root.mkdir()
+        clock = {"t": 0.0, "ticks": 0}
+
+        def _mono() -> float:
+            return clock["t"]
+
+        def _sleep(dt_s: float) -> None:
+            clock["ticks"] += 1
+            clock["t"] += max(dt_s, 1.0)
+
+        with pytest.raises(bootloader.BootloaderError):
+            bootloader.wait_for_rpiboot_board(
+                sys_usb_root=usb_root,
+                timeout_s=5.0,
+                poll_interval_s=1.0,
+                monotonic=_mono,
+                sleep_fn=_sleep,
+            )
+        assert clock["ticks"] <= 6
+
+        clock["t"] = 0.0
+        clock["ticks"] = 0
+        board = bootloader.UsbBootBoard(usb_port="1-2.1", serial="10000000aaaa1111", devnum="5")
+        with pytest.raises(bootloader.BootloaderError):
+            bootloader.wait_for_board_replug(
+                board,
+                sys_usb_root=usb_root,
+                prompt_after_s=2.0,
+                timeout_s=5.0,
+                poll_interval_s=1.0,
+                monotonic=_mono,
+                sleep_fn=_sleep,
+            )
+        assert clock["ticks"] <= 6
+
+        # Even if a disk list oscillates every poll, wait_for_new_disk stops at deadline.
+        clock["t"] = 0.0
+        clock["ticks"] = 0
+        d1 = disks.DiskInfo(
+            name="sdb",
+            path="/dev/sdb",
+            real_path="/dev/sdb",
+            size_bytes=64 * 1024**3,
+            tran="usb",
+            removable=True,
+            disk_type="disk",
+            model="Osc",
+            serial="OSC1",
+            usb_port="1-2.1",
+        )
+        flip = {"n": 0}
+
+        def _osc_facts() -> list[disks.DiskInfo]:
+            flip["n"] += 1
+            return [d1] if flip["n"] % 2 else []
+
+        res = disks.wait_for_new_disk(
+            [],
+            facts_reader=_osc_facts,
+            timeout_s=5.0,
+            settle_s=3.0,
+            poll_interval_s=1.0,
+            monotonic=_mono,
+            sleep_fn=_sleep,
+        )
+        assert clock["ticks"] <= 6
+        assert isinstance(res, list)

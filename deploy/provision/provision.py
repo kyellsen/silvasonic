@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Silvasonic workstation station-provisioning CLI (ADR-0057, packages ND2, ND3 & ND4).
+"""Silvasonic workstation station-provisioning CLI (ADR-0057, packages ND2, ND3, ND4 & usb1).
 
 Standard library only (Python 3.12+). Implements ``check <batch>``,
 ``write <batch>``, ``enrol <batch> --station <name>``,
 ``replace <batch> --station <name>``, ``status <batch>``,
-``deliver <batch>``, and ``retire <batch> --station <name>``.
+``deliver <batch>``, ``retire <batch> --station <name>``, and ``boards``.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ if str(_SELF_DIR) not in sys.path:
 from _provision import (  # noqa: E402
     DEFAULT_KEYRING_PATH,
     batch,
+    bootloader,
     bundle_cache,
     disks,
     lifecycle,
@@ -191,6 +192,71 @@ def _cmd_check(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     return EXIT_OK
 
 
+def format_write_summary(
+    result: writer.ProvisionedMediumResult,
+    *,
+    is_replace: bool = False,
+) -> str:
+    """Format post-write label, durations, link speed, and ordered next steps (R7, D3)."""
+    heading = "Replacement medium" if is_replace else "Medium"
+    lines: list[str] = [
+        f"Label: {result.station_name} | {result.host} | {result.short_id}",
+        f"{heading} written and verified ({result.device_path}, GPT {result.gpt_guid}).",
+    ]
+    for algo, fp in sorted(result.ssh_host_key_fingerprints.items()):
+        lines.append(f"  SSH {algo}: {fp}")
+
+    if is_replace and (result.known_hosts_remove_command or result.known_hosts_lines):
+        lines.append("Replace old SSH host keys in ~/.ssh/known_hosts:")
+        if result.known_hosts_remove_command:
+            lines.append(f"  {result.known_hosts_remove_command}")
+        for kh_line in result.known_hosts_lines:
+            lines.append(f"  {kh_line}")
+
+    if result.bootloader_reason == "never":
+        lines.append("Note: bootloader update was skipped (--bootloader never).")
+
+    # Step durations (R7) and optional disk link speed.
+    lines.append("Durations:")
+    if result.way == "usb":
+        if result.bootloader_status == "written" and result.bootloader_seconds is not None:
+            lines.append(
+                f"  Bootloader: {result.bootloader_seconds:.1f}s ({result.bootloader_date or ''})"
+            )
+        elif result.bootloader_reason == "never":
+            lines.append("  Bootloader: skipped (--bootloader never)")
+        elif result.bootloader_status == "skipped":
+            lines.append("  Bootloader: skipped (already current)")
+    if result.images_seconds is not None:
+        lines.append(f"  Images:     {result.images_seconds:.1f}s")
+    if result.readback_seconds is not None:
+        lines.append(f"  Read-back:  {result.readback_seconds:.1f}s")
+    lines.append(f"  Total:      {result.total_seconds:.1f}s")
+    if result.disk_link_speed is not None:
+        lines.append(f"Disk link speed: {result.disk_link_speed}")
+
+    lines.append("Next steps:")
+    if result.way == "usb":
+        lines.append("  1. Unplug the USB-C cable from this workstation.")
+        lines.append(
+            "  2. Connect the network (Ethernet cable or configured Wi-Fi) and microphone."
+        )
+        lines.append(
+            "  3. Connect the power supply or PoE the station will really run on "
+            "(the first boot tests that supply; a workstation USB port is no measure for it)."
+        )
+    else:
+        lines.append("  1. Remove the medium from the reader and insert it into the Pi 5.")
+        lines.append(
+            "  2. Connect the network (Ethernet cable or configured Wi-Fi) and microphone."
+        )
+        lines.append(
+            "  3. Connect the power supply or PoE the station will really run on "
+            "(the first boot tests that supply)."
+        )
+    return "\n".join(lines)
+
+
 def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     batch_path = Path(args.batch)
     device = Path(args.device) if args.device is not None else None
@@ -198,6 +264,14 @@ def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     keyring_path = Path(args.keyring) if args.keyring is not None else DEFAULT_KEYRING_PATH
     cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
     model_cache = Path(args.model_cache) if args.model_cache is not None else None
+
+    extra_usb_kwargs: dict[str, Any] = {}
+    if getattr(args, "usb_port", None) is not None:
+        extra_usb_kwargs["usb_port"] = args.usb_port
+    if getattr(args, "board", None) is not None:
+        extra_usb_kwargs["board_suffix"] = args.board
+    if getattr(args, "bootloader", None) is not None:
+        extra_usb_kwargs["bootloader_mode"] = args.bootloader
 
     result = writer.write_station(
         batch_path,
@@ -212,16 +286,12 @@ def _cmd_write(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
         model_cache=model_cache,
         secret_command=args.secret_cmd,
         fleet_admin_url=args.fleet_admin_url,
+        **extra_usb_kwargs,
     )
     if args.json:
         print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
     else:
-        print(
-            f"Label: {result.station_name} | {result.host} | {result.short_id}\n"
-            f"Medium written and verified ({result.device_path}, GPT {result.gpt_guid})."
-        )
-        for algo, fp in sorted(result.ssh_host_key_fingerprints.items()):
-            print(f"  SSH {algo}: {fp}")
+        print(redactor.redact(format_write_summary(result, is_replace=False)), flush=True)
     return EXIT_OK
 
 
@@ -229,6 +299,12 @@ def _cmd_enrol(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     batch_path = Path(args.batch)
     device = Path(args.device) if args.device is not None else None
     gadget_dir = Path(args.gadget_dir) if args.gadget_dir is not None else None
+
+    extra_usb_kwargs: dict[str, Any] = {}
+    if getattr(args, "usb_port", None) is not None:
+        extra_usb_kwargs["usb_port"] = args.usb_port
+    if getattr(args, "board", None) is not None:
+        extra_usb_kwargs["board_suffix"] = args.board
 
     result = writer.enrol_station(
         batch_path,
@@ -238,6 +314,7 @@ def _cmd_enrol(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
         gadget_dir=gadget_dir,
         rpiboot_timeout_s=int(args.rpiboot_timeout),
         fleet_admin_url=args.fleet_admin_url,
+        **extra_usb_kwargs,
     )
     if args.json:
         print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
@@ -258,6 +335,14 @@ def _cmd_replace(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
     cache_dir = Path(args.cache_dir) if args.cache_dir is not None else None
     model_cache = Path(args.model_cache) if args.model_cache is not None else None
 
+    extra_usb_kwargs: dict[str, Any] = {}
+    if getattr(args, "usb_port", None) is not None:
+        extra_usb_kwargs["usb_port"] = args.usb_port
+    if getattr(args, "board", None) is not None:
+        extra_usb_kwargs["board_suffix"] = args.board
+    if getattr(args, "bootloader", None) is not None:
+        extra_usb_kwargs["bootloader_mode"] = args.bootloader
+
     result = writer.replace_station(
         batch_path,
         station_name=args.station,
@@ -271,23 +356,33 @@ def _cmd_replace(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
         model_cache=model_cache,
         secret_command=args.secret_cmd,
         fleet_admin_url=args.fleet_admin_url,
+        **extra_usb_kwargs,
     )
     if args.json:
         print(redactor.redact(json.dumps(result.to_dict(), indent=2, sort_keys=True)))
     else:
-        print(
-            f"Label: {result.station_name} | {result.host} | {result.short_id}\n"
-            f"Replacement medium written and verified "
-            f"({result.device_path}, GPT {result.gpt_guid})."
-        )
-        for algo, fp in sorted(result.ssh_host_key_fingerprints.items()):
-            print(f"  SSH {algo}: {fp}")
-        if result.known_hosts_remove_command or result.known_hosts_lines:
-            print("Replace old SSH host keys in ~/.ssh/known_hosts:")
-            if result.known_hosts_remove_command:
-                print(f"  {result.known_hosts_remove_command}")
-            for kh_line in result.known_hosts_lines:
-                print(f"  {kh_line}")
+        print(redactor.redact(format_write_summary(result, is_replace=True)), flush=True)
+    return EXIT_OK
+
+
+def _cmd_boards(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
+    sys_usb_root = (
+        Path(args.sys_usb_root)
+        if getattr(args, "sys_usb_root", None) is not None
+        else bootloader.DEFAULT_SYS_USB_ROOT
+    )
+    boards = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
+    if args.json:
+        payload = {"boards": [b.to_public_dict() for b in boards]}
+        print(redactor.redact(json.dumps(payload, indent=2, sort_keys=True)))
+        return EXIT_OK
+    if not boards:
+        print("No Raspberry Pi 5 boards found in USB boot mode (0a5c:2712).")
+        return EXIT_OK
+    print("PORT       BOARD")
+    print("---------  ---------")
+    for b in boards:
+        print(f"{b.usb_port:<9}  ...{b.serial_suffix}")
     return EXIT_OK
 
 
@@ -391,9 +486,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow overwriting an existing station medium (requires typing disk serial).",
     )
     p_write.add_argument(
+        "--usb",
         "--rpiboot",
+        dest="rpiboot",
         action="store_true",
-        help="Boot a Raspberry Pi 5 into USB mass-storage mode via rpiboot for NVMe writing.",
+        help=(
+            "Write a card or SSD inside a Raspberry Pi 5 over USB-C via rpiboot "
+            "(updates the bootloader first by default; --rpiboot is an alias)."
+        ),
+    )
+    p_write.add_argument(
+        "--usb-port",
+        default=None,
+        help="Select one Raspberry Pi 5 by sysfs USB port path (e.g. 1-2.3) when using --usb.",
+    )
+    p_write.add_argument(
+        "--board",
+        default=None,
+        help="Select one Raspberry Pi 5 by the last characters of its serial when using --usb.",
+    )
+    p_write.add_argument(
+        "--bootloader",
+        choices=("auto", "always", "never"),
+        default=None,
+        help=(
+            "Pi 5 bootloader update policy with --usb: auto (default, flash once per board+hash), "
+            "always (force re-flash), or never (skip bootloader update)."
+        ),
+    )
+    p_write.add_argument(
+        "--no-follow",
+        action="store_true",
+        help="Do not follow first-boot status on the fleet server after write --usb finishes.",
     )
     p_write.add_argument(
         "--gadget-dir",
@@ -453,9 +577,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target whole-disk device path (e.g. /dev/sdb); skips waiting for a new disk.",
     )
     p_enrol.add_argument(
+        "--usb",
         "--rpiboot",
+        dest="rpiboot",
         action="store_true",
-        help="Boot a Raspberry Pi 5 into USB mass-storage mode via rpiboot for NVMe enrolment.",
+        help=(
+            "Enrol a card or SSD inside a Raspberry Pi 5 over USB-C via rpiboot "
+            "(--rpiboot is an alias)."
+        ),
+    )
+    p_enrol.add_argument(
+        "--usb-port",
+        default=None,
+        help="Select one Raspberry Pi 5 by sysfs USB port path (e.g. 1-2.3) when using --usb.",
+    )
+    p_enrol.add_argument(
+        "--board",
+        default=None,
+        help="Select one Raspberry Pi 5 by the last characters of its serial when using --usb.",
     )
     p_enrol.add_argument(
         "--gadget-dir",
@@ -500,9 +639,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow overwriting another station's medium (requires typing disk serial).",
     )
     p_replace.add_argument(
+        "--usb",
         "--rpiboot",
+        dest="rpiboot",
         action="store_true",
-        help="Boot a Raspberry Pi 5 into USB mass-storage mode via rpiboot for NVMe writing.",
+        help=(
+            "Write a replacement card or SSD inside a Raspberry Pi 5 over USB-C via rpiboot "
+            "(--rpiboot is an alias)."
+        ),
+    )
+    p_replace.add_argument(
+        "--usb-port",
+        default=None,
+        help="Select one Raspberry Pi 5 by sysfs USB port path (e.g. 1-2.3) when using --usb.",
+    )
+    p_replace.add_argument(
+        "--board",
+        default=None,
+        help="Select one Raspberry Pi 5 by the last characters of its serial when using --usb.",
+    )
+    p_replace.add_argument(
+        "--bootloader",
+        choices=("auto", "always", "never"),
+        default=None,
+        help=(
+            "Pi 5 bootloader update policy with --usb: auto (default, flash once per board+hash), "
+            "always (force re-flash), or never (skip bootloader update)."
+        ),
     )
     p_replace.add_argument(
         "--gadget-dir",
@@ -620,6 +783,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit machine-readable JSON output.",
     )
+    p_boards = sub.add_parser(
+        "boards",
+        help="List Raspberry Pi 5 boards currently in USB boot mode (0a5c:2712).",
+    )
+    p_boards.add_argument(
+        "--sys-usb-root",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
+    p_boards.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
     return parser
 
 
@@ -643,6 +820,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_deliver(args, redactor=redactor)
         if args.command == "retire":
             return _cmd_retire(args, redactor=redactor)
+        if args.command == "boards":
+            return _cmd_boards(args, redactor=redactor)
         parser.error(f"unknown command: {args.command}")
     except writer_child.PreWriteInterruptError:
         print("cancelled before modifying medium (medium untouched)", file=sys.stderr)
@@ -651,7 +830,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(redactor.redact(str(exc)), file=sys.stderr)
         return 130
     except KeyboardInterrupt:
-        if args.command in {"check", "status", "deliver", "retire"}:
+        if args.command in {"check", "status", "deliver", "retire", "boards"}:
             print("interrupted", file=sys.stderr)
         else:
             print(

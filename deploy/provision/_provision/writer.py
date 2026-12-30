@@ -28,6 +28,7 @@ from _provision import (
     DEFAULT_KEYRING_PATH,
     DEFAULT_PERSISTENCE_TSV,
     batch,
+    bootloader,
     bundle_cache,
     disks,
     fleet_client,
@@ -51,6 +52,7 @@ from _provision.writer_child import (
     PlanManifestEntry,
     PostWriteInterruptError,
     PreWriteInterruptError,
+    StepTiming,
     WritePlan,
     WriteResult,
     inspect_target_disk,
@@ -98,6 +100,20 @@ class ProvisionedMediumResult:
     known_hosts_lines: tuple[str, ...] = ()
     previous_medium: dict[str, Any] | None = None
     unrevoked_token_ids: tuple[str, ...] = ()
+    way: ledger.ProvisionWay = "reader"
+    board_serial_suffix: str | None = None
+    usb_port: str | None = None
+    disk_link_speed: str | None = None
+    bootloader_status: str | None = None
+    bootloader_reason: str | None = None
+    bootloader_date: str | None = None
+    bootloader_sha256: str | None = None
+    bootloader_seconds: float | None = None
+    images_seconds: float | None = None
+    readback_seconds: float | None = None
+    fleet_url: str | None = None
+    written_at: str | None = None
+    microphones_expected: int = 1
 
     @property
     def short_id(self) -> str:
@@ -121,7 +137,29 @@ class ProvisionedMediumResult:
             "ssh_host_key_fingerprints": dict(self.ssh_host_key_fingerprints),
             "total_bytes": self.total_bytes,
             "total_seconds": round(self.total_seconds, 4),
+            "way": self.way,
         }
+        if self.board_serial_suffix is not None:
+            out["board_serial_suffix"] = self.board_serial_suffix
+        if self.usb_port is not None:
+            out["usb_port"] = self.usb_port
+        if self.disk_link_speed is not None:
+            out["disk_link_speed"] = self.disk_link_speed
+        if self.bootloader_status is not None:
+            bl_doc: dict[str, Any] = {"status": self.bootloader_status}
+            if self.bootloader_reason is not None:
+                bl_doc["reason"] = self.bootloader_reason
+            if self.bootloader_date is not None:
+                bl_doc["date"] = self.bootloader_date
+            if self.bootloader_sha256 is not None:
+                bl_doc["sha256"] = self.bootloader_sha256
+            if self.bootloader_seconds is not None:
+                bl_doc["seconds"] = round(self.bootloader_seconds, 4)
+            out["bootloader"] = bl_doc
+        if self.images_seconds is not None:
+            out["images_seconds"] = round(self.images_seconds, 4)
+        if self.readback_seconds is not None:
+            out["readback_seconds"] = round(self.readback_seconds, 4)
         if self.token_may_exist_on_server:
             out["token_may_exist_on_server"] = True
         if self.known_hosts_remove_command is not None:
@@ -363,11 +401,27 @@ def run_sudo_writer_child(
         runner=runner,
     )
     try:
+        raw_steps = doc.get("steps")
+        parsed_steps: list[StepTiming] = []
+        if isinstance(raw_steps, list):
+            for s in raw_steps:
+                if isinstance(s, dict) and "step" in s:
+                    parsed_steps.append(
+                        StepTiming(
+                            step=str(s["step"]),
+                            bytes_transferred=int(s.get("bytes_transferred", 0)),
+                            seconds=float(s.get("seconds", 0.0)),
+                        )
+                    )
+        raw_img_s = doc.get("images_seconds")
+        raw_rb_s = doc.get("readback_seconds")
         return WriteResult(
             gpt_guid=str(doc["gpt_guid"]),
             total_bytes=int(doc["total_bytes"]),
             total_seconds=float(doc["total_seconds"]),
-            steps=(),
+            steps=tuple(parsed_steps),
+            images_seconds=float(raw_img_s) if isinstance(raw_img_s, (int, float)) else None,
+            readback_seconds=float(raw_rb_s) if isinstance(raw_rb_s, (int, float)) else None,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise WriteError(f"privileged writer child returned malformed result JSON: {exc}") from exc
@@ -423,6 +477,16 @@ def _select_readback_files(manifest: staging.DataManifest) -> tuple[str, ...]:
     return tuple(selected)
 
 
+@dataclass(frozen=True)
+class _DiscoveryContext:
+    """Transport, board, bootloader, and link-speed metadata from target disk discovery."""
+
+    way: ledger.ProvisionWay
+    board: bootloader.UsbBootBoard | None = None
+    bootloader_outcome: bootloader.BootloaderOutcome | None = None
+    disk_link_speed: str | None = None
+
+
 def _discover_target_disk(
     *,
     device: Path | None,
@@ -436,40 +500,172 @@ def _discover_target_disk(
     settle_s: float,
     poll_interval_s: float,
     _allow_sparse_file_for_tests: bool,
-) -> tuple[disks.DiskInfo, list[disks.DiskInfo]]:
-    """Find the target disk via ``--device``, ``--rpiboot``, or newly inserted media."""
+    usb_port: str | None = None,
+    board_suffix: str | None = None,
+    bootloader_mode: bootloader.BootloaderMode | None = None,
+    run_bootloader: bool = False,
+    root_img_path: Path | None = None,
+    cache_dir: Path | None = None,
+    bootloader_state_path: Path | None = None,
+    bootloader_config_path: Path = bootloader.DEFAULT_BOOTLOADER_CONFIG_PATH,
+    sys_usb_root: Path = bootloader.DEFAULT_SYS_USB_ROOT,
+    sys_block_root: Path = Path("/sys/block"),
+    board_timeout_s: float = bootloader.BOARD_WAIT_TIMEOUT_S,
+    replug_prompt_after_s: float = bootloader.REPLUG_PROMPT_AFTER_S,
+    replug_timeout_s: float = bootloader.REPLUG_WAIT_TIMEOUT_S,
+    python_runner: disks.SubprocessRunner = run_clean_subprocess,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[disks.DiskInfo, list[disks.DiskInfo], _DiscoveryContext]:
+    """Find the target disk via ``--device``, ``--usb``/``--rpiboot``, or newly inserted media."""
+    if not rpiboot:
+        if usb_port is not None or board_suffix is not None:
+            raise WriteError("--usb-port and --board require --usb")
+        if bootloader_mode is not None:
+            raise WriteError("--bootloader requires --usb")
+
     if device is not None and not rpiboot:
         all_disks = facts_reader()
         target = disks.resolve_device_disk(
             device, all_disks, _allow_sparse_file_for_tests=_allow_sparse_file_for_tests
         )
-        return target, all_disks
+        link_speed = disks.resolve_disk_usb_speed(
+            target, sys_block_root=sys_block_root, sys_usb_root=sys_usb_root
+        )
+        return target, all_disks, _DiscoveryContext(way="reader", disk_link_speed=link_speed)
 
-    before = facts_reader()
     if rpiboot:
         rpiboot_bin = shutil.which("rpiboot")
         if rpiboot_bin is None:
             raise disks.RpibootError("rpiboot is not installed on PATH")
         resolved_gadget = disks.find_rpiboot_gadget(Path(rpiboot_bin), gadget_dir=gadget_dir)
+
+        # R2: discover board in sysfs (0a5c:2712) BEFORE any sudo call.
+        board = bootloader.wait_for_rpiboot_board(
+            usb_port=usb_port,
+            board_suffix=board_suffix,
+            sys_usb_root=sys_usb_root,
+            timeout_s=board_timeout_s,
+            poll_interval_s=poll_interval_s,
+            monotonic=monotonic,
+            sleep_fn=sleep_fn,
+            progress_fn=progress_fn,
+        )
+
+        # D1-D4 & R3: bootloader step comes FIRST, then the medium.
+        bl_outcome: bootloader.BootloaderOutcome | None = None
+        if run_bootloader:
+            effective_bl_mode: bootloader.BootloaderMode = (
+                bootloader_mode if bootloader_mode is not None else "auto"
+            )
+            effective_cache = (
+                cache_dir if cache_dir is not None else bundle_cache.default_cache_dir()
+            )
+            effective_bl_cache = (
+                bootloader_state_path
+                if bootloader_state_path is not None
+                else bootloader.default_bootloader_cache_path(effective_cache)
+            )
+            assert root_img_path is not None
+            board, bl_outcome = bootloader.ensure_board_bootloader(
+                board,
+                root_img=root_img_path,
+                mode=effective_bl_mode,
+                rpiboot_bin=rpiboot_bin,
+                cache_path=effective_bl_cache,
+                pinned_usb_port=usb_port,
+                config_path=bootloader_config_path,
+                sys_usb_root=sys_usb_root,
+                rpiboot_timeout_s=rpiboot_timeout_s,
+                replug_prompt_after_s=replug_prompt_after_s,
+                replug_timeout_s=replug_timeout_s,
+                rpiboot_runner=rpiboot_runner,
+                python_runner=python_runner,
+                progress_fn=progress_fn,
+                redactor=redactor,
+                monotonic=monotonic,
+                sleep_fn=sleep_fn,
+            )
+
+        before = facts_reader()
         progress_fn(
-            "Unplug Pi power, hold its power button, connect USB-C to this machine, and release."
+            f"Booting board ...{board.serial_suffix} (USB port {board.usb_port}) into USB disk "
+            "mode..."
         )
         disks.boot_rpiboot_usb_disk_mode(
             rpiboot_bin,
             resolved_gadget,
+            serial=board.serial,
             timeout_s=rpiboot_timeout_s,
             redactor=redactor,
             runner=rpiboot_runner,
         )
-        progress_fn("Waiting for the Pi's NVMe to appear over USB...")
-    else:
-        progress_fn("Insert the blank card or USB enclosure now; waiting for a new disk...")
+        progress_fn(
+            f"Waiting for the medium (SD card or SSD) on board ...{board.serial_suffix} "
+            f"(USB port {board.usb_port}) to appear..."
+        )
 
+        def _on_board_port(candidate: disks.DiskInfo) -> bool:
+            return (
+                disks.resolve_disk_usb_port(candidate, sys_block_root=sys_block_root)
+                == board.usb_port
+            )
+
+        appeared = disks.wait_for_new_disk(
+            before,
+            facts_reader=facts_reader,
+            disk_filter=_on_board_port,
+            settle_s=settle_s,
+            poll_interval_s=poll_interval_s,
+            monotonic=monotonic,
+            sleep_fn=sleep_fn,
+        )
+        if not appeared:
+            raise disks.DiskError(
+                f"no medium appeared on board ...{board.serial_suffix} "
+                f"(USB port {board.usb_port}) before timeout"
+            )
+        # D5: USB mode writes to exactly one disk of the board; refuse card + SSD at once.
+        if len(appeared) > 1:
+            listing = "; ".join(d.describe() for d in appeared)
+            raise disks.DiskError(
+                f"more than one medium appeared on board ...{board.serial_suffix} "
+                f"(USB port {board.usb_port}): {listing}. Remove either the SD card or the "
+                "NVMe SSD before writing — two media with the same partition labels in one "
+                "station are not safe"
+            )
+        chosen = appeared[0]
+        if device is not None:
+            dev_real = str(device.resolve())
+            if chosen.path != str(device) and chosen.real_path != dev_real:
+                raise disks.DiskError(
+                    f"device {device} is not the medium on board USB port {board.usb_port} "
+                    f"(found {chosen.path})"
+                )
+        all_after = facts_reader()
+        link_speed = disks.resolve_disk_usb_speed(
+            chosen, sys_block_root=sys_block_root, sys_usb_root=sys_usb_root
+        )
+        return (
+            chosen,
+            all_after,
+            _DiscoveryContext(
+                way="usb",
+                board=board,
+                bootloader_outcome=bl_outcome,
+                disk_link_speed=link_speed,
+            ),
+        )
+
+    before = facts_reader()
+    progress_fn("Insert the blank card or USB enclosure now; waiting for a new disk...")
     appeared = disks.wait_for_new_disk(
         before,
         facts_reader=facts_reader,
         settle_s=settle_s,
         poll_interval_s=poll_interval_s,
+        monotonic=monotonic,
+        sleep_fn=sleep_fn,
     )
     if device is not None:
         dev_real = str(device.resolve())
@@ -482,7 +678,10 @@ def _discover_target_disk(
             f"more than one new disk appeared ({listing}); pass --device <path> to choose one"
         )
     all_after = facts_reader()
-    return appeared[0], all_after
+    link_speed = disks.resolve_disk_usb_speed(
+        appeared[0], sys_block_root=sys_block_root, sys_usb_root=sys_usb_root
+    )
+    return appeared[0], all_after, _DiscoveryContext(way="reader", disk_link_speed=link_speed)
 
 
 def _build_confirmation_prompt(
@@ -500,6 +699,8 @@ def _build_confirmation_prompt(
     replace_own_notice: str | None = None,
     contents_summary: str | None = None,
     prior_medium_warning: str | None = None,
+    board: bootloader.UsbBootBoard | None = None,
+    bootloader_outcome: bootloader.BootloaderOutcome | None = None,
 ) -> str:
     mic_desc = (
         f"{station.microphones_expected}x {station.microphone_profile or 'any'}"
@@ -517,6 +718,10 @@ def _build_confirmation_prompt(
         f"medium={station.hardware.medium}, network={net_desc}, "
         f"power={station.hardware.power}, mic={mic_desc}",
     ]
+    if board is not None:
+        lines.append(f"Board:       ...{board.serial_suffix} (USB port {board.usb_port})")
+    if bootloader_outcome is not None:
+        lines.append(f"Bootloader:  {bootloader_outcome.describe()}")
     if contents_summary is not None:
         lines.append(f"Contents:    {contents_summary}")
     if figures is not None:
@@ -586,9 +791,25 @@ def _discover_and_inspect_target_disk(
     settle_s: float,
     poll_interval_s: float,
     _allow_sparse_file_for_tests: bool,
-) -> DiskInspection:
+    usb_port: str | None = None,
+    board_suffix: str | None = None,
+    bootloader_mode: bootloader.BootloaderMode | None = None,
+    run_bootloader: bool = False,
+    root_img_path: Path | None = None,
+    cache_dir: Path | None = None,
+    bootloader_state_path: Path | None = None,
+    bootloader_config_path: Path = bootloader.DEFAULT_BOOTLOADER_CONFIG_PATH,
+    sys_usb_root: Path = bootloader.DEFAULT_SYS_USB_ROOT,
+    sys_block_root: Path = Path("/sys/block"),
+    board_timeout_s: float = bootloader.BOARD_WAIT_TIMEOUT_S,
+    replug_prompt_after_s: float = bootloader.REPLUG_PROMPT_AFTER_S,
+    replug_timeout_s: float = bootloader.REPLUG_WAIT_TIMEOUT_S,
+    python_runner: disks.SubprocessRunner = run_clean_subprocess,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[DiskInspection, _DiscoveryContext]:
     """Shared disk discovery + read-only root inspection used by write, replace, and enrol (F6)."""
-    discovered_disk, _discovered_all = _discover_target_disk(
+    discovered_disk, _discovered_all, discovery_ctx = _discover_target_disk(
         device=device,
         rpiboot=rpiboot,
         gadget_dir=gadget_dir,
@@ -600,17 +821,36 @@ def _discover_and_inspect_target_disk(
         settle_s=settle_s,
         poll_interval_s=poll_interval_s,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+        usb_port=usb_port,
+        board_suffix=board_suffix,
+        bootloader_mode=bootloader_mode,
+        run_bootloader=run_bootloader,
+        root_img_path=root_img_path,
+        cache_dir=cache_dir,
+        bootloader_state_path=bootloader_state_path,
+        bootloader_config_path=bootloader_config_path,
+        sys_usb_root=sys_usb_root,
+        sys_block_root=sys_block_root,
+        board_timeout_s=board_timeout_s,
+        replug_prompt_after_s=replug_prompt_after_s,
+        replug_timeout_s=replug_timeout_s,
+        python_runner=python_runner,
+        monotonic=monotonic,
+        sleep_fn=sleep_fn,
     )
     if inspector_runner is not None:
-        return inspector_runner(Path(discovered_disk.path), redactor=redactor)
+        return inspector_runner(Path(discovered_disk.path), redactor=redactor), discovery_ctx
     if _allow_sparse_file_for_tests:
-        return inspect_target_disk(
-            Path(discovered_disk.path),
-            facts_reader=facts_reader,
-            redactor=redactor,
-            _allow_sparse_file_for_tests=True,
+        return (
+            inspect_target_disk(
+                Path(discovered_disk.path),
+                facts_reader=facts_reader,
+                redactor=redactor,
+                _allow_sparse_file_for_tests=True,
+            ),
+            discovery_ctx,
         )
-    return run_sudo_inspector(Path(discovered_disk.path), redactor=redactor)
+    return run_sudo_inspector(Path(discovered_disk.path), redactor=redactor), discovery_ctx
 
 
 def _compute_disk_override_flags(
@@ -698,6 +938,9 @@ def _provision_full_medium(
     device: Path | None = None,
     wipe: bool = False,
     rpiboot: bool = False,
+    usb_port: str | None = None,
+    board_suffix: str | None = None,
+    bootloader_mode: bootloader.BootloaderMode | None = None,
     gadget_dir: Path | None = None,
     rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
     keyring_path: Path = DEFAULT_KEYRING_PATH,
@@ -713,12 +956,22 @@ def _provision_full_medium(
     inspector_runner: InspectorRunner | None = None,
     child_runner: ChildRunner | None = None,
     rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    python_runner: disks.SubprocessRunner = run_clean_subprocess,
     unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
     progress_fn: ProgressFn | None = None,
     persistence_tsv: Path = DEFAULT_PERSISTENCE_TSV,
     required_platform: str = bundle_cache.REQUIRED_PLATFORM,
     settle_s: float = disks.SETTLE_S,
     poll_interval_s: float = 0.5,
+    sys_usb_root: Path = bootloader.DEFAULT_SYS_USB_ROOT,
+    sys_block_root: Path = Path("/sys/block"),
+    board_timeout_s: float = bootloader.BOARD_WAIT_TIMEOUT_S,
+    replug_prompt_after_s: float = bootloader.REPLUG_PROMPT_AFTER_S,
+    replug_timeout_s: float = bootloader.REPLUG_WAIT_TIMEOUT_S,
+    bootloader_state_path: Path | None = None,
+    bootloader_config_path: Path = bootloader.DEFAULT_BOOTLOADER_CONFIG_PATH,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
@@ -760,9 +1013,10 @@ def _provision_full_medium(
         if spec.fleet_url is not None or fleet_admin_url is not None:
             resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
 
-        # 2. Discover target disk, then inspect it read-only via the root child (--inspect).
+        # 2. Discover target disk (with board discovery & bootloader when --usb),
+        #    then inspect it read-only via the root child (--inspect).
         explicit_device = device is not None
-        inspection = _discover_and_inspect_target_disk(
+        inspection, discovery_ctx = _discover_and_inspect_target_disk(
             device=device,
             rpiboot=rpiboot,
             gadget_dir=gadget_dir,
@@ -775,10 +1029,31 @@ def _provision_full_medium(
             settle_s=settle_s,
             poll_interval_s=poll_interval_s,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            usb_port=usb_port,
+            board_suffix=board_suffix,
+            bootloader_mode=bootloader_mode,
+            run_bootloader=rpiboot,
+            root_img_path=prepared.root_img_path,
+            cache_dir=cache_dir,
+            bootloader_state_path=bootloader_state_path,
+            bootloader_config_path=bootloader_config_path,
+            sys_usb_root=sys_usb_root,
+            sys_block_root=sys_block_root,
+            board_timeout_s=board_timeout_s,
+            replug_prompt_after_s=replug_prompt_after_s,
+            replug_timeout_s=replug_timeout_s,
+            python_runner=python_runner,
+            monotonic=monotonic,
+            sleep_fn=sleep_fn,
         )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
         pre_probe = inspection.station_probe
+        board_serial_suffix = (
+            discovery_ctx.board.serial_suffix if discovery_ctx.board is not None else None
+        )
+        bl_outcome = discovery_ctx.bootloader_outcome
+        bl_ledger_record = bl_outcome.to_ledger_record() if bl_outcome is not None else None
 
         # 3. Reserve station under the ledger lock (parallel writes/replaces never collide).
         ledger_path = ledger.ledger_path_for_batch(batch_path)
@@ -878,7 +1153,7 @@ def _provision_full_medium(
                     "permanently lost."
                 )
             replace_own_notice = (
-                f"WARNING: {disk.path} is the old card of station {station_spec.name!r} "
+                f"WARNING: {disk.path} is the old medium of station {station_spec.name!r} "
                 f"(station-id={reservation.station_id}). {rec_detail}"
             )
 
@@ -951,6 +1226,8 @@ def _provision_full_medium(
             replace_own_notice=replace_own_notice,
             contents_summary=inspection.contents_summary,
             prior_medium_warning=prior_medium_warning,
+            board=discovery_ctx.board,
+            bootloader_outcome=bl_outcome,
         )
         conf = _parse_confirmation_answer(ask(prompt), overrides, action_label=mode)
         confirmed_serial = conf.confirmed_serial
@@ -1188,6 +1465,9 @@ def _provision_full_medium(
                 bundle_release=prepared.bundle_manifest.release,
                 bundle_sha256=prepared.bundle_manifest.bundle_sha256,
                 medium=medium_start,
+                way=discovery_ctx.way,
+                board_serial_suffix=board_serial_suffix,
+                bootloader=bl_ledger_record,
                 token_id=token_id,
                 token_prefix=token_prefix,
                 token_status=token_status,
@@ -1393,6 +1673,9 @@ def _provision_full_medium(
                                     bundle_sha256=prepared.bundle_manifest.bundle_sha256,
                                     medium=medium_done,
                                     previous_medium=reservation.previous_medium,
+                                    way=discovery_ctx.way,
+                                    board_serial_suffix=board_serial_suffix,
+                                    bootloader=bl_ledger_record,
                                     token_id=token_id,
                                     token_prefix=token_prefix,
                                     token_status=token_status,
@@ -1439,7 +1722,7 @@ def _provision_full_medium(
                         if algo in staged.ssh_host_public_keys
                     )
                     try:
-                        ledger.record_replaced(
+                        replaced_ev = ledger.record_replaced(
                             ledger_path,
                             batch_id=spec.batch_id,
                             station_id=staged.station_id,
@@ -1449,6 +1732,9 @@ def _provision_full_medium(
                             bundle_sha256=prepared.bundle_manifest.bundle_sha256,
                             medium=medium_done,
                             previous_medium=reservation.previous_medium,
+                            way=discovery_ctx.way,
+                            board_serial_suffix=board_serial_suffix,
+                            bootloader=bl_ledger_record,
                             token_id=token_id,
                             token_prefix=token_prefix,
                             token_status=token_status,
@@ -1513,11 +1799,29 @@ def _provision_full_medium(
                             else None
                         ),
                         unrevoked_token_ids=tuple(dict.fromkeys(final_unrevoked)),
+                        way=discovery_ctx.way,
+                        board_serial_suffix=board_serial_suffix,
+                        usb_port=(
+                            discovery_ctx.board.usb_port
+                            if discovery_ctx.board is not None
+                            else None
+                        ),
+                        disk_link_speed=discovery_ctx.disk_link_speed,
+                        bootloader_status=bl_outcome.status if bl_outcome is not None else None,
+                        bootloader_reason=bl_outcome.reason if bl_outcome is not None else None,
+                        bootloader_date=bl_outcome.date if bl_outcome is not None else None,
+                        bootloader_sha256=bl_outcome.sha256 if bl_outcome is not None else None,
+                        bootloader_seconds=bl_outcome.seconds if bl_outcome is not None else None,
+                        images_seconds=write_res.images_seconds,
+                        readback_seconds=write_res.readback_seconds,
+                        fleet_url=spec.fleet_url,
+                        written_at=replaced_ev.timestamp,
+                        microphones_expected=station_spec.microphones_expected,
                     )
 
                 # Step 7 (ledger): durably append `written` and clear active claim.
                 try:
-                    ledger.record_write_completed(
+                    written_ev = ledger.record_write_completed(
                         ledger_path,
                         batch_id=spec.batch_id,
                         station_id=staged.station_id,
@@ -1526,6 +1830,9 @@ def _provision_full_medium(
                         bundle_release=prepared.bundle_manifest.release,
                         bundle_sha256=prepared.bundle_manifest.bundle_sha256,
                         medium=medium_done,
+                        way=discovery_ctx.way,
+                        board_serial_suffix=board_serial_suffix,
+                        bootloader=bl_ledger_record,
                         token_id=token_id,
                         token_prefix=token_prefix,
                         token_status=token_status,
@@ -1574,6 +1881,22 @@ def _provision_full_medium(
                     total_bytes=write_res.total_bytes,
                     total_seconds=write_res.total_seconds,
                     token_may_exist_on_server=token_may_exist_on_server,
+                    way=discovery_ctx.way,
+                    board_serial_suffix=board_serial_suffix,
+                    usb_port=(
+                        discovery_ctx.board.usb_port if discovery_ctx.board is not None else None
+                    ),
+                    disk_link_speed=discovery_ctx.disk_link_speed,
+                    bootloader_status=bl_outcome.status if bl_outcome is not None else None,
+                    bootloader_reason=bl_outcome.reason if bl_outcome is not None else None,
+                    bootloader_date=bl_outcome.date if bl_outcome is not None else None,
+                    bootloader_sha256=bl_outcome.sha256 if bl_outcome is not None else None,
+                    bootloader_seconds=bl_outcome.seconds if bl_outcome is not None else None,
+                    images_seconds=write_res.images_seconds,
+                    readback_seconds=write_res.readback_seconds,
+                    fleet_url=spec.fleet_url,
+                    written_at=written_ev.timestamp,
+                    microphones_expected=station_spec.microphones_expected,
                 )
         except disks.DiskRefusalError as exc:
             # R1 (L1) & L7: only a refusal BEFORE the first byte is modified is a pre-write
@@ -1617,6 +1940,9 @@ def write_station(
     device: Path | None = None,
     wipe: bool = False,
     rpiboot: bool = False,
+    usb_port: str | None = None,
+    board_suffix: str | None = None,
+    bootloader_mode: bootloader.BootloaderMode | None = None,
     gadget_dir: Path | None = None,
     rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
     keyring_path: Path = DEFAULT_KEYRING_PATH,
@@ -1632,12 +1958,22 @@ def write_station(
     inspector_runner: InspectorRunner | None = None,
     child_runner: ChildRunner | None = None,
     rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    python_runner: disks.SubprocessRunner = run_clean_subprocess,
     unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
     progress_fn: ProgressFn | None = None,
     persistence_tsv: Path = DEFAULT_PERSISTENCE_TSV,
     required_platform: str = bundle_cache.REQUIRED_PLATFORM,
     settle_s: float = disks.SETTLE_S,
     poll_interval_s: float = 0.5,
+    sys_usb_root: Path = bootloader.DEFAULT_SYS_USB_ROOT,
+    sys_block_root: Path = Path("/sys/block"),
+    board_timeout_s: float = bootloader.BOARD_WAIT_TIMEOUT_S,
+    replug_prompt_after_s: float = bootloader.REPLUG_PROMPT_AFTER_S,
+    replug_timeout_s: float = bootloader.REPLUG_WAIT_TIMEOUT_S,
+    bootloader_state_path: Path | None = None,
+    bootloader_config_path: Path = bootloader.DEFAULT_BOOTLOADER_CONFIG_PATH,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
@@ -1649,6 +1985,9 @@ def write_station(
         device=device,
         wipe=wipe,
         rpiboot=rpiboot,
+        usb_port=usb_port,
+        board_suffix=board_suffix,
+        bootloader_mode=bootloader_mode,
         gadget_dir=gadget_dir,
         rpiboot_timeout_s=rpiboot_timeout_s,
         keyring_path=keyring_path,
@@ -1664,12 +2003,22 @@ def write_station(
         inspector_runner=inspector_runner,
         child_runner=child_runner,
         rpiboot_runner=rpiboot_runner,
+        python_runner=python_runner,
         unmount_runner=unmount_runner,
         progress_fn=progress_fn,
         persistence_tsv=persistence_tsv,
         required_platform=required_platform,
         settle_s=settle_s,
         poll_interval_s=poll_interval_s,
+        sys_usb_root=sys_usb_root,
+        sys_block_root=sys_block_root,
+        board_timeout_s=board_timeout_s,
+        replug_prompt_after_s=replug_prompt_after_s,
+        replug_timeout_s=replug_timeout_s,
+        bootloader_state_path=bootloader_state_path,
+        bootloader_config_path=bootloader_config_path,
+        monotonic=monotonic,
+        sleep_fn=sleep_fn,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         _skip_checks_for_tests=_skip_checks_for_tests,
     )
@@ -1682,6 +2031,9 @@ def replace_station(
     device: Path | None = None,
     wipe: bool = False,
     rpiboot: bool = False,
+    usb_port: str | None = None,
+    board_suffix: str | None = None,
+    bootloader_mode: bootloader.BootloaderMode | None = None,
     gadget_dir: Path | None = None,
     rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
     keyring_path: Path = DEFAULT_KEYRING_PATH,
@@ -1697,12 +2049,22 @@ def replace_station(
     inspector_runner: InspectorRunner | None = None,
     child_runner: ChildRunner | None = None,
     rpiboot_runner: disks.SubprocessRunner = run_clean_subprocess,
+    python_runner: disks.SubprocessRunner = run_clean_subprocess,
     unmount_runner: disks.SubprocessRunner = run_clean_subprocess,
     progress_fn: ProgressFn | None = None,
     persistence_tsv: Path = DEFAULT_PERSISTENCE_TSV,
     required_platform: str = bundle_cache.REQUIRED_PLATFORM,
     settle_s: float = disks.SETTLE_S,
     poll_interval_s: float = 0.5,
+    sys_usb_root: Path = bootloader.DEFAULT_SYS_USB_ROOT,
+    sys_block_root: Path = Path("/sys/block"),
+    board_timeout_s: float = bootloader.BOARD_WAIT_TIMEOUT_S,
+    replug_prompt_after_s: float = bootloader.REPLUG_PROMPT_AFTER_S,
+    replug_timeout_s: float = bootloader.REPLUG_WAIT_TIMEOUT_S,
+    bootloader_state_path: Path | None = None,
+    bootloader_config_path: Path = bootloader.DEFAULT_BOOTLOADER_CONFIG_PATH,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
@@ -1714,6 +2076,9 @@ def replace_station(
         device=device,
         wipe=wipe,
         rpiboot=rpiboot,
+        usb_port=usb_port,
+        board_suffix=board_suffix,
+        bootloader_mode=bootloader_mode,
         gadget_dir=gadget_dir,
         rpiboot_timeout_s=rpiboot_timeout_s,
         keyring_path=keyring_path,
@@ -1729,12 +2094,22 @@ def replace_station(
         inspector_runner=inspector_runner,
         child_runner=child_runner,
         rpiboot_runner=rpiboot_runner,
+        python_runner=python_runner,
         unmount_runner=unmount_runner,
         progress_fn=progress_fn,
         persistence_tsv=persistence_tsv,
         required_platform=required_platform,
         settle_s=settle_s,
         poll_interval_s=poll_interval_s,
+        sys_usb_root=sys_usb_root,
+        sys_block_root=sys_block_root,
+        board_timeout_s=board_timeout_s,
+        replug_prompt_after_s=replug_prompt_after_s,
+        replug_timeout_s=replug_timeout_s,
+        bootloader_state_path=bootloader_state_path,
+        bootloader_config_path=bootloader_config_path,
+        monotonic=monotonic,
+        sleep_fn=sleep_fn,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         _skip_checks_for_tests=_skip_checks_for_tests,
     )
@@ -1754,6 +2129,9 @@ class EnrolledMediumResult:
     token_prefix: str
     token_status: str
     total_seconds: float
+    way: ledger.ProvisionWay = "reader"
+    board_serial_suffix: str | None = None
+    usb_port: str | None = None
 
     @property
     def short_id(self) -> str:
@@ -1762,7 +2140,7 @@ class EnrolledMediumResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict (zero secrets)."""
-        return {
+        out: dict[str, Any] = {
             "batch_id": self.batch_id,
             "station_id": self.station_id,
             "short_id": self.short_id,
@@ -1774,7 +2152,13 @@ class EnrolledMediumResult:
             "token_prefix": self.token_prefix,
             "token_status": self.token_status,
             "total_seconds": round(self.total_seconds, 4),
+            "way": self.way,
         }
+        if self.board_serial_suffix is not None:
+            out["board_serial_suffix"] = self.board_serial_suffix
+        if self.usb_port is not None:
+            out["usb_port"] = self.usb_port
+        return out
 
 
 def _build_enrol_confirmation_prompt(
@@ -1789,6 +2173,7 @@ def _build_enrol_confirmation_prompt(
     has_unfinished_replace: bool = False,
     unfinished_replace_serials: Sequence[str] = (),
     desktop_mounts: Sequence[str] = (),
+    board: bootloader.UsbBootBoard | None = None,
 ) -> str:
     lines = [
         f"Target disk: {disk.describe()}",
@@ -1797,6 +2182,8 @@ def _build_enrol_confirmation_prompt(
         f"Contents:    {contents_summary}",
         f"Fleet URL:   {batch_spec.fleet_url}",
     ]
+    if board is not None:
+        lines.append(f"Board:       ...{board.serial_suffix} (USB port {board.usb_port})")
     if desktop_mounts:
         lines.append(
             f"Mounted:     {', '.join(desktop_mounts)} "
@@ -1835,6 +2222,8 @@ def enrol_station(
     station_name: str,
     device: Path | None = None,
     rpiboot: bool = False,
+    usb_port: str | None = None,
+    board_suffix: str | None = None,
     gadget_dir: Path | None = None,
     rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
     fleet_admin_url: str | None = None,
@@ -1847,6 +2236,11 @@ def enrol_station(
     progress_fn: ProgressFn | None = None,
     settle_s: float = disks.SETTLE_S,
     poll_interval_s: float = 0.5,
+    sys_usb_root: Path = bootloader.DEFAULT_SYS_USB_ROOT,
+    sys_block_root: Path = Path("/sys/block"),
+    board_timeout_s: float = bootloader.BOARD_WAIT_TIMEOUT_S,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
     _allow_sparse_file_for_tests: bool = False,
 ) -> EnrolledMediumResult:
     """Enrol an offline-written medium on the fleet server without mounting (ADR-0057 §2.7)."""
@@ -1889,7 +2283,7 @@ def enrol_station(
     try:
         # 3. Discover and read-only inspect the target medium (reusing write's exact helper, F6).
         explicit_device = device is not None
-        inspection = _discover_and_inspect_target_disk(
+        inspection, discovery_ctx = _discover_and_inspect_target_disk(
             device=device,
             rpiboot=rpiboot,
             gadget_dir=gadget_dir,
@@ -1902,10 +2296,21 @@ def enrol_station(
             settle_s=settle_s,
             poll_interval_s=poll_interval_s,
             _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+            usb_port=usb_port,
+            board_suffix=board_suffix,
+            run_bootloader=False,
+            sys_usb_root=sys_usb_root,
+            sys_block_root=sys_block_root,
+            board_timeout_s=board_timeout_s,
+            monotonic=monotonic,
+            sleep_fn=sleep_fn,
         )
         disk = inspection.disk
         all_disks = list(inspection.all_disks)
         pre_probe = inspection.station_probe
+        enrol_board_suffix = (
+            discovery_ctx.board.serial_suffix if discovery_ctx.board is not None else None
+        )
 
         overrides = _compute_disk_override_flags(
             disk,
@@ -1996,6 +2401,7 @@ def enrol_station(
             has_unfinished_replace=reservation.has_unfinished_replace,
             unfinished_replace_serials=reservation.unfinished_replace_serials,
             desktop_mounts=desktop_mounts,
+            board=discovery_ctx.board,
         )
         conf = _parse_confirmation_answer(ask(prompt), overrides, action_label="enrol")
         confirmed_serial = conf.confirmed_serial
@@ -2069,6 +2475,8 @@ def enrol_station(
                 bundle_release=reservation.prior_bundle_release,
                 bundle_sha256=reservation.prior_bundle_sha256,
                 medium=medium_done,
+                way=discovery_ctx.way,
+                board_serial_suffix=enrol_board_suffix,
                 token_id=keep_tid,
                 token_prefix=reservation.last_token_prefix or "",
                 ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
@@ -2088,6 +2496,11 @@ def enrol_station(
                 token_prefix=reservation.last_token_prefix or "",
                 token_status="minted",
                 total_seconds=time.monotonic() - settle_start,
+                way=discovery_ctx.way,
+                board_serial_suffix=enrol_board_suffix,
+                usb_port=(
+                    discovery_ctx.board.usb_port if discovery_ctx.board is not None else None
+                ),
             )
 
         # F7: mint the new token FIRST and keep any older server tokens valid until the
@@ -2347,6 +2760,8 @@ def enrol_station(
                 bundle_release=reservation.prior_bundle_release,
                 bundle_sha256=reservation.prior_bundle_sha256,
                 medium=medium_done,
+                way=discovery_ctx.way,
+                board_serial_suffix=enrol_board_suffix,
                 token_id=minted.token_id,
                 token_prefix=minted.token_prefix,
                 ssh_host_key_fingerprints=reservation.prior_ssh_host_key_fingerprints,
@@ -2387,6 +2802,9 @@ def enrol_station(
             token_prefix=minted.token_prefix,
             token_status="minted",
             total_seconds=enrol_res.total_seconds,
+            way=discovery_ctx.way,
+            board_serial_suffix=enrol_board_suffix,
+            usb_port=(discovery_ctx.board.usb_port if discovery_ctx.board is not None else None),
         )
     except KeyboardInterrupt as exc:
         if not child_started and not isinstance(exc, PreWriteInterruptError):
