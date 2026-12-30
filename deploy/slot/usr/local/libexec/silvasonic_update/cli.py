@@ -34,7 +34,13 @@ from silvasonic_slot.boot import (
 from silvasonic_slot.confirm import build_default_confirmation_environment
 from silvasonic_slot.switcher import SlotSwitcher, SwitcherConfig
 
-from .apply import ApplyEnvironment, ApplyLockBusyError, run_apply, run_retry
+from .apply import (
+    ApplyEnvironment,
+    ApplyLockBusyError,
+    is_apply_lock_held,
+    run_apply,
+    run_retry,
+)
 from .config import (
     DEFAULT_STATION_ID_PATH,
     DEFAULT_UPDATE_ENV_PATH,
@@ -166,6 +172,7 @@ def _emit(payload: Any, *, as_json: bool) -> None:
 
 
 _FORCE_CHECK_FILENAME = "force-check"
+_APPLY_NOW_FILENAME = "apply-now"
 
 
 def _default_unit_runner(unit: str) -> int:
@@ -178,23 +185,23 @@ def _default_unit_runner(unit: str) -> int:
     return proc.returncode
 
 
-def _write_force_check_flag(run_dir: Path) -> Path:
-    """Atomically write the world-readable ``force-check`` marker in ``run_dir``."""
+def _write_flag_file(run_dir: Path, filename: str, *, mode: int) -> Path:
+    """Atomically write a marker file in ``run_dir`` with exact ``mode``."""
     run_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(run_dir, 0o755)
-    flag_path = run_dir / _FORCE_CHECK_FILENAME
-    tmp_path = run_dir / f".{_FORCE_CHECK_FILENAME}.tmp.{os.getpid()}"
+    flag_path = run_dir / filename
+    tmp_path = run_dir / f".{filename}.tmp.{os.getpid()}"
     fd = os.open(
         tmp_path,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-        0o644,
+        mode,
     )
     try:
         with os.fdopen(fd, "wb") as fh:
             fd = -1
             fh.write(b"1\n")
             fh.flush()
-            os.fchmod(fh.fileno(), 0o644)
+            os.fchmod(fh.fileno(), mode)
         os.replace(tmp_path, flag_path)
     finally:
         if fd >= 0:
@@ -212,6 +219,22 @@ def _has_force_check_flag(run_dir: Path) -> bool:
     except OSError:
         return False
     return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def _has_apply_now_flag(run_dir: Path) -> bool:
+    """Return ``True`` when a root-only ``0600`` regular ``apply-now`` marker exists (L5)."""
+    flag_path = run_dir / _APPLY_NOW_FILENAME
+    try:
+        st = os.lstat(flag_path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(st.st_mode)
+        and not stat.S_ISLNK(st.st_mode)
+        and st.st_nlink == 1
+        and st.st_uid == os.geteuid()
+        and (stat.S_IMODE(st.st_mode) & 0o077) == 0
+    )
 
 
 def _read_or_fallback_status(args: argparse.Namespace) -> dict[str, Any]:
@@ -303,15 +326,15 @@ def main(
         runner = unit_runner or _default_unit_runner
         flag_path: Path | None = None
         try:
-            flag_path = _write_force_check_flag(args.run_dir)
-            rc_fetch = runner("silvasonic-update-fetch.service")
+            flag_path = _write_flag_file(args.run_dir, _FORCE_CHECK_FILENAME, mode=0o644)
+            # C7: Apply's Wants= pulls Fetch once with force-check present.
+            rc_apply = runner("silvasonic-update-apply.service")
         finally:
             if flag_path is not None:
                 with contextlib.suppress(OSError):
                     flag_path.unlink(missing_ok=True)
-        rc_apply = runner("silvasonic-update-apply.service")
         _emit(_read_or_fallback_status(args), as_json=args.json)
-        return rc_fetch if rc_fetch != 0 else rc_apply
+        return rc_apply
 
     if args.command == "apply":
         if effective_uid != 0:
@@ -320,6 +343,27 @@ def main(
                 file=sys.stderr,
             )
             return 1
+        if args.now:
+            # L5: probe the Apply lock before starting the unit; never run Apply in-process.
+            lock_path = args.run_dir / "apply.lock"
+            if is_apply_lock_held(lock_path):
+                print(
+                    "silvasonic-update apply --now: another update apply run is in progress; "
+                    "try again once it finishes",
+                    file=sys.stderr,
+                )
+                return 1
+            runner = unit_runner or _default_unit_runner
+            now_flag: Path | None = None
+            try:
+                now_flag = _write_flag_file(args.run_dir, _APPLY_NOW_FILENAME, mode=0o600)
+                rc_now = runner("silvasonic-update-apply.service")
+            finally:
+                if now_flag is not None:
+                    with contextlib.suppress(OSError):
+                        now_flag.unlink(missing_ok=True)
+            _emit(_read_or_fallback_status(args), as_json=args.json)
+            return rc_now
         a_env = (
             apply_env_factory(args)
             if apply_env_factory is not None
@@ -334,7 +378,7 @@ def main(
                 platform=args.platform,
             )
         )
-        doc = run_apply(a_env, now_override=args.now)
+        doc = run_apply(a_env, now_override=_has_apply_now_flag(args.run_dir))
         _emit(doc, as_json=args.json)
         return 0
 
