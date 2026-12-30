@@ -14,12 +14,13 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import errno
+import fcntl
 import hashlib
 import json
 import os
 import secrets
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,7 @@ from .state import (
     build_status_document,
     format_utc,
     read_client_state,
+    read_status_file,
     sequence_key,
     write_client_state_durable,
     write_fetch_hint,
@@ -76,6 +78,32 @@ SILVASONIC_MODEL_UID = 450
 SILVASONIC_MODEL_GID = 450
 
 _COPY_CHUNK_BYTES = 256 * 1024
+
+#: Switcher install refusal codes inherent to the bundle or the bundle against this
+#: station (C2). Only these codes are remembered in ``failed_install_bundles``; any
+#: other ``SlotRefusalError`` code is treated as transient and retried on the next run.
+PERMANENT_INSTALL_REFUSAL_CODES: frozenset[str] = frozenset(
+    {
+        "platform_mismatch",
+        "bundle_older_than_running",
+        "schema_head_below_db",
+        "partition_too_small",
+        "bundle_invalid_archive",
+        "manifest_invalid",
+        "contract_version_unsupported",
+        "signature_missing",
+        "signature_invalid",
+        "certificate_expired",
+        "certificate_not_yet_valid",
+        "certificate_untrusted",
+        "image_size_mismatch",
+        "image_hash_mismatch",
+    }
+)
+
+
+class ApplyLockBusyError(RuntimeError):
+    """Raised when another Apply or retry process already holds ``apply.lock``."""
 
 
 class ApplySpoolError(RuntimeError):
@@ -124,6 +152,64 @@ class ApplyEnvironment:
     def status_path(self) -> Path:
         """Runtime status file ``/run/silvasonic-update/status.json`` (R9)."""
         return self.run_dir / "status.json"
+
+    @property
+    def apply_lock_path(self) -> Path:
+        """Exclusive non-blocking lock protecting staging and client state (C2)."""
+        return self.run_dir / "apply.lock"
+
+
+@contextlib.contextmanager
+def acquire_apply_lock(lock_path: Path) -> Generator[None]:
+    """Acquire non-blocking exclusive ``flock`` on ``lock_path`` (C2).
+
+    Raises :class:`ApplyLockBusyError` immediately if another Apply or retry
+    process holds the lock.
+    """
+    if not lock_path.parent.exists() and not lock_path.parent.is_symlink():
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(lock_path.parent, 0o755)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise ApplyLockBusyError(
+                    f"another silvasonic-update run holds exclusive lock {lock_path}"
+                ) from exc
+            raise
+        yield
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def is_apply_lock_held(lock_path: Path) -> bool:
+    """Probe whether another process currently holds ``lock_path`` without blocking."""
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return False
+        raise
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            raise
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 def _log_entry_key(entry: dict[str, Any]) -> str:
@@ -742,6 +828,25 @@ def _finalize_and_write_status(
 
 def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str, Any]:
     """Execute the privileged no-network Apply half (D1, D3, R2, R5, R6, R6a, R6b, R7, R9)."""
+    try:
+        with acquire_apply_lock(env.apply_lock_path):
+            return _run_apply_locked(env, now_override=now_override)
+    except ApplyLockBusyError as exc:
+        existing = read_status_file(env.status_path)
+        return {
+            "mode": existing.get("mode") if existing else None,
+            "channel": existing.get("channel") if existing else None,
+            "group": existing.get("group") if existing else None,
+            "running_release": existing.get("running_release") if existing else None,
+            "offered_release": existing.get("offered_release") if existing else None,
+            "phase": existing.get("phase", "idle") if existing else "idle",
+            "reason": "apply_lock_busy",
+            "detail": str(exc),
+        }
+
+
+def _run_apply_locked(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str, Any]:
+    """Body of :func:`run_apply` executed while holding ``env.apply_lock_path``."""
     now = env.now_utc().astimezone(dt.UTC)
     now_iso = utc_now_iso(now)
     clock_synced = env.is_clock_synced()
@@ -1185,24 +1290,26 @@ def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str,
                 repair=use_repair,
             )
         except SlotRefusalError as exc:
-            reason_code = (
-                "insufficient_space"
-                if exc.code == "insufficient_space"
-                else (
-                    "recording_unmet_waiting"
-                    if exc.code == "recorders_not_recording"
-                    else "install_failed"
-                )
-            )
-            if reason_code == "install_failed":
+            if exc.code == "insufficient_space":
+                reason_code = "insufficient_space"
+                phase_out: StatusPhase = "idle"
+            elif exc.code == "recorders_not_recording":
+                reason_code = "recording_unmet_waiting"
+                phase_out = "idle"
+            elif exc.code in PERMANENT_INSTALL_REFUSAL_CODES:
+                reason_code = "install_failed"
+                phase_out = "failed"
                 state.failed_install_bundles[bundle_fail_key] = reason_code
+            else:
+                reason_code = "install_failed"
+                phase_out = "idle"
             return _finalize_and_write_status(
                 env,
                 cfg,
                 state,
                 running_release=running_release,
                 offered_release=offered_release,
-                phase="failed" if reason_code == "install_failed" else "idle",
+                phase=phase_out,
                 reason=reason_code,
                 percent=None,
                 next_window=next_win_iso,
@@ -1278,6 +1385,12 @@ def run_apply(env: ApplyEnvironment, *, now_override: bool = False) -> dict[str,
 
 def run_retry(env: ApplyEnvironment, *, release: str | None = None) -> dict[str, Any]:
     """Clear failed release record(s) so an operator can retry a failed release (R7, R9)."""
+    with acquire_apply_lock(env.apply_lock_path):
+        return _run_retry_locked(env, release=release)
+
+
+def _run_retry_locked(env: ApplyEnvironment, *, release: str | None = None) -> dict[str, Any]:
+    """Body of :func:`run_retry` executed while holding ``env.apply_lock_path``."""
     cfg = load_update_config(
         update_env_path=env.update_env_path,
         station_id_path=env.station_id_path,

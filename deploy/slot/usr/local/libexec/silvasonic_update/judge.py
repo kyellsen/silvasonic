@@ -123,6 +123,7 @@ VALID_REASONS: frozenset[str] = frozenset(
         "repair_armed",
         "install_failed",
         "activate_failed",
+        "apply_lock_busy",
     }
 )
 

@@ -34,7 +34,7 @@ from silvasonic_slot.boot import (
 from silvasonic_slot.confirm import build_default_confirmation_environment
 from silvasonic_slot.switcher import SlotSwitcher, SwitcherConfig
 
-from .apply import ApplyEnvironment, run_apply, run_retry
+from .apply import ApplyEnvironment, ApplyLockBusyError, run_apply, run_retry
 from .config import (
     DEFAULT_STATION_ID_PATH,
     DEFAULT_UPDATE_ENV_PATH,
@@ -359,7 +359,15 @@ def main(
                 platform=args.platform,
             )
         )
-        out = run_retry(a_env, release=args.release)
+        try:
+            out = run_retry(a_env, release=args.release)
+        except ApplyLockBusyError as exc:
+            print(
+                f"silvasonic-update retry: another update apply run is in progress ({exc}); "
+                "try again once it finishes",
+                file=sys.stderr,
+            )
+            return 1
         _emit(out, as_json=args.json)
         return 0
 
