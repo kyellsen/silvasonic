@@ -36,6 +36,7 @@ from .inventory import (
     read_meminfo_mib,
     read_temperature_c,
     read_throttled_raw,
+    read_throttled_raw_fresh,
 )
 from .io_utils import (
     DEFAULT_BENCH_OUTPUT_PATH,
@@ -942,7 +943,7 @@ def check_thermal(
     rpm_after = read_fan_rpm(env)
     if rpm_after is not None:
         fan_peaks.append(rpm_after)
-    throttled_after = read_throttled_raw(env)
+    throttled_after = read_throttled_raw(env) if interrupted else read_throttled_raw_fresh(env)
     if throttled_after is not None:
         throttled_samples.append(throttled_after)
 

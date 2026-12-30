@@ -423,12 +423,8 @@ def read_temperature_c(env: HardwareEnvironment) -> float | None:
     return round(raw / 1000.0, 2) if raw is not None else None
 
 
-def read_throttled_raw(env: HardwareEnvironment) -> int | None:
-    """Read Pi firmware throttling/undervoltage bitmask: sysfs first, else ``vcgencmd`` (M1).
-
-    When falling back to ``vcgencmd get_throttled``, enforces at most one subprocess
-    per second (using ``env.monotonic()``) and parses ``throttled=0x<hex>`` strictly.
-    """
+def _read_throttled_sysfs(env: HardwareEnvironment) -> int | None:
+    """Read Pi firmware ``get_throttled`` hex bitmask from sysfs if present."""
     candidates: list[Path] = []
     fw_drv = env.sys_root / "bus" / "platform" / "drivers" / "raspberrypi-firmware"
     if fw_drv.is_dir():
@@ -446,6 +442,18 @@ def read_throttled_raw(env: HardwareEnvironment) -> int | None:
             return int(raw, 16)
         except ValueError:
             continue
+    return None
+
+
+def read_throttled_raw(env: HardwareEnvironment) -> int | None:
+    """Read Pi firmware throttling/undervoltage bitmask: sysfs first, else ``vcgencmd`` (M1).
+
+    When falling back to ``vcgencmd get_throttled``, enforces at most one subprocess
+    per second (using ``env.monotonic()``) and parses ``throttled=0x<hex>`` strictly.
+    """
+    sysfs_val = _read_throttled_sysfs(env)
+    if sysfs_val is not None:
+        return sysfs_val
 
     now_m = env.monotonic()
     if env._vcgencmd_last_m is not None and (now_m - env._vcgencmd_last_m) < 1.0:
@@ -460,6 +468,23 @@ def read_throttled_raw(env: HardwareEnvironment) -> int | None:
     env._vcgencmd_last_m = now_m
     env._vcgencmd_last_val = parsed
     return parsed
+
+
+def read_throttled_raw_fresh(env: HardwareEnvironment) -> int | None:
+    """Read a fresh throttling/undervoltage bitmask without exceeding 1 ``vcgencmd``/s (L2).
+
+    If sysfs is absent and a ``vcgencmd`` call happened less than 1 s ago, waits out
+    the remainder of that second so flags raised right before load end are never missed.
+    """
+    sysfs_val = _read_throttled_sysfs(env)
+    if sysfs_val is not None:
+        return sysfs_val
+
+    if env._vcgencmd_last_m is not None:
+        remaining = 1.0 - (env.monotonic() - env._vcgencmd_last_m)
+        if remaining > 0.0:
+            env.sleep(remaining + 0.001)
+    return read_throttled_raw(env)
 
 
 def _read_rpi_volt_alarm(env: HardwareEnvironment) -> bool | None:
