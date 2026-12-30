@@ -120,6 +120,7 @@ def build_test_slot_bundle(
     include_release_manifest: bool = True,
     include_rpi_eeprom: bool = False,
     rpi_eeprom_date: str = "2026-01-15",
+    include_recovery_dat: bool = True,
 ) -> BuiltTestBundle:
     """Create a real CMS-signed slot bundle with an ext4 ``root.img``."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -223,7 +224,8 @@ def build_test_slot_bundle(
             f"BASE-PI5-EEPROM-{rpi_eeprom_date}".encode("ascii")
         )
         (fw_latest / "recovery.bin").write_bytes(b"RECOVERY-BIN-2712")
-        (fw_latest / "recovery.dat").write_bytes(b"RECOVERY-DAT-2712")
+        if include_recovery_dat:
+            (fw_latest / "recovery.dat").write_bytes(b"RECOVERY-DAT-2712")
         os.symlink("latest", fw_base / "default")
         usr_bin = rootfs / "usr" / "bin"
         usr_bin.mkdir(parents=True, exist_ok=True)

@@ -681,6 +681,7 @@ class TestReadersSeriesCoreD1ToD4R1ToR8:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=True,
+            max_polls=500,
             _allow_sparse_file_for_tests=True,
         )
         # Running medium finished cleanly; d2 was never started!

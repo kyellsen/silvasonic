@@ -40,7 +40,7 @@ class TestBoundedWaitsR12:
         usb_root = tmp_path / "sys_usb"
         usb_root.mkdir()
 
-        # 1. Frozen clock + empty sysfs ends cleanly with timeout error (no endless loop).
+        # 1. Frozen clock + empty sysfs ends cleanly with timeout error (stagnant guard < 200).
         with pytest.raises(bootloader.BootloaderError, match="no Raspberry Pi 5 found"):
             bootloader.wait_for_rpiboot_board(
                 sys_usb_root=usb_root,
@@ -48,6 +48,7 @@ class TestBoundedWaitsR12:
                 poll_interval_s=0.0,
                 monotonic=lambda: 0.0,
                 sleep_fn=lambda _dt: None,
+                max_polls=200,
             )
 
         # 2. Stop flag ends immediately before any sleep.
@@ -90,7 +91,7 @@ class TestBoundedWaitsR12:
             devnum="2",
         )
 
-        # Frozen clock + board never returning ends cleanly via stagnant-clock guard.
+        # Frozen clock + board never returning ends cleanly via stagnant-clock guard (< 200).
         with pytest.raises(bootloader.BootloaderError, match="did not return"):
             bootloader.wait_for_board_replug(
                 board,
@@ -99,6 +100,7 @@ class TestBoundedWaitsR12:
                 poll_interval_s=0.0,
                 monotonic=lambda: 0.0,
                 sleep_fn=lambda _dt: None,
+                max_polls=200,
             )
 
         # Explicit max_polls cap fails fast.
@@ -116,7 +118,7 @@ class TestBoundedWaitsR12:
     def test_wait_for_new_disk_ends_on_frozen_clock_stop_flag_and_max_polls(self) -> None:
         from _provision import disks, poll
 
-        # 1. Frozen clock + unchanging empty disk list ends cleanly with [].
+        # 1. Frozen clock + unchanging empty disk list ends cleanly with [] (stagnant < 200).
         res = disks.wait_for_new_disk(
             [],
             facts_reader=lambda: [],
@@ -125,6 +127,7 @@ class TestBoundedWaitsR12:
             poll_interval_s=0.0,
             monotonic=lambda: 0.0,
             sleep_fn=lambda _dt: None,
+            max_polls=200,
         )
         assert res == []
 
@@ -187,7 +190,7 @@ class TestBoundedWaitsR12:
         ) -> tuple[int, Mapping[str, str], bytes]:
             return 503, {}, b"{}"
 
-        # 1. Single-station follow with frozen clock -> clean timeout (never spins).
+        # 1. Single-station follow with frozen clock -> clean timeout (stagnant guard < 200).
         res1 = lifecycle.follow_station_first_boot(
             station_name="Stuck One",
             station_id=sid,
@@ -201,6 +204,7 @@ class TestBoundedWaitsR12:
             monotonic=lambda: 0.0,
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
+            max_polls=200,
         )
         assert res1.outcome == "timeout"
 
@@ -222,7 +226,7 @@ class TestBoundedWaitsR12:
                 max_polls=3,
             )
 
-        # 3. Batch follow with frozen clock -> clean timeout.
+        # 3. Batch follow with frozen clock -> clean timeout (stagnant guard < 200).
         res_batch = lifecycle.follow_batch_first_boots(
             batch_file,
             fleet_admin_url="https://fleet-admin.example.invalid",
@@ -232,6 +236,7 @@ class TestBoundedWaitsR12:
             monotonic=lambda: 0.0,
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
+            max_polls=200,
         )
         assert res_batch.outcome == "timeout"
 
@@ -258,7 +263,7 @@ class TestBoundedWaitsR12:
             tmp_path, station_names=("Idle One",)
         )
 
-        # 1. Readers write_many with frozen clock + empty disk list ends cleanly.
+        # 1. Readers write_many with frozen clock + empty disk list ends cleanly (< 200).
         res_r = series.write_many(
             batch_file,
             source="readers",
@@ -274,6 +279,7 @@ class TestBoundedWaitsR12:
             monotonic=lambda: 0.0,
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
+            max_polls=200,
             _allow_sparse_file_for_tests=True,
         )
         assert len(res_r.written) == 0
@@ -322,6 +328,7 @@ class TestBoundedWaitsR12:
             monotonic=lambda: 0.0,
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
+            max_polls=200,
             _allow_sparse_file_for_tests=True,
         )
         assert len(res_u.written) == 0
@@ -340,6 +347,7 @@ class TestBoundedWaitsR12:
             monotonic=lambda: 0.0,
             sleep_fn=lambda _dt: None,
             install_sigint_handler=False,
+            max_polls=200,
         )
         assert len(res_bl.boards) == 0
 
