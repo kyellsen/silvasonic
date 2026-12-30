@@ -3055,86 +3055,91 @@ class TestUpdateTrustAndEndToEnd:
         assert "warning:" not in err
         assert "expires in" not in err
 
-    def test_r5_publish_verify_prune_models_and_license_gate(self, tmp_path: Path) -> None:
+    @staticmethod
+    def _make_root_img_with_release_manifest(
+        work: Path, release_models: list[dict[str, object]]
+    ) -> Path:
+        root_tree = work / "root-tree"
+        mf_path = root_tree / "opt" / "silvasonic" / "current" / "manifest.json"
+        mf_path.parent.mkdir(parents=True, exist_ok=True)
+        mf_path.write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "version": "0.14.0",
+                    "commit": "a" * 40,
+                    "built_at": "2026-12-29T12:00:00Z",
+                    "target_arch": "aarch64",
+                    "contracts": {"slot-bundle": "1.1.0"},
+                    "artifacts": [
+                        {
+                            "path": "bin/silvasonic-recorder",
+                            "kind": "binary",
+                            "size_bytes": 1,
+                            "sha256": "0" * 64,
+                        }
+                    ],
+                    "models": release_models,
+                }
+            ),
+            encoding="utf-8",
+        )
+        img = work / "root.img"
+        subprocess.run(
+            ["mke2fs", "-q", "-t", "ext4", "-d", str(root_tree), str(img), "2M"],
+            check=True,
+            capture_output=True,
+        )
+        return img
+
+    @classmethod
+    def _build_bundle_with_models(
+        cls,
+        work: Path,
+        *,
+        release: str,
+        key: Path,
+        cert: Path,
+        release_models: list[dict[str, object]],
+    ) -> Path:
+        import build_slot_bundle
+
+        work.mkdir(parents=True, exist_ok=True)
+        boot_img = work / "boot.img"
+        boot_img.write_bytes(b"BOOT-M-" * 512)
+        root_img = cls._make_root_img_with_release_manifest(work, release_models)
+        bundle_models = [
+            {
+                "id": m["id"],
+                "path": m["path"],
+                "sha256": m["sha256"],
+                "size_bytes": m["size_bytes"],
+            }
+            for m in release_models
+        ]
+        mf_models = work / "bundle-models.json"
+        mf_models.write_text(json.dumps(bundle_models), encoding="utf-8")
+        out = work / f"silvasonic-{release}.slot.tar"
+        build_slot_bundle.build_slot_bundle(
+            boot_image=boot_img,
+            root_image=root_img,
+            release=release,
+            platform="rpi5-arm64",
+            schema_head=9,
+            key_path=key,
+            cert_path=cert,
+            output_path=out,
+            models_path=mf_models,
+        )
+        return out
+
+    def test_r5_publish_verify_prune_models_and_license_gate(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         """up2 R5: publish copies verified models + notices to v1/models/, verifies, and prunes."""
         import hashlib
 
         import update_channel
-
-        def _make_root_img_with_release_manifest(
-            work: Path, release_models: list[dict[str, object]]
-        ) -> Path:
-            root_tree = work / "root-tree"
-            mf_path = root_tree / "opt" / "silvasonic" / "current" / "manifest.json"
-            mf_path.parent.mkdir(parents=True, exist_ok=True)
-            mf_path.write_text(
-                json.dumps(
-                    {
-                        "contract_version": 1,
-                        "version": "0.14.0",
-                        "commit": "a" * 40,
-                        "built_at": "2026-12-29T12:00:00Z",
-                        "target_arch": "aarch64",
-                        "contracts": {"slot-bundle": "1.1.0"},
-                        "artifacts": [
-                            {
-                                "path": "bin/silvasonic-recorder",
-                                "kind": "binary",
-                                "size_bytes": 1,
-                                "sha256": "0" * 64,
-                            }
-                        ],
-                        "models": release_models,
-                    }
-                ),
-                encoding="utf-8",
-            )
-            img = work / "root.img"
-            subprocess.run(
-                ["mke2fs", "-q", "-t", "ext4", "-d", str(root_tree), str(img), "2M"],
-                check=True,
-                capture_output=True,
-            )
-            return img
-
-        def _build_bundle_with_models(
-            work: Path,
-            *,
-            release: str,
-            key: Path,
-            cert: Path,
-            release_models: list[dict[str, object]],
-        ) -> Path:
-            import build_slot_bundle
-
-            work.mkdir(parents=True, exist_ok=True)
-            boot_img = work / "boot.img"
-            boot_img.write_bytes(b"BOOT-M-" * 512)
-            root_img = _make_root_img_with_release_manifest(work, release_models)
-            bundle_models = [
-                {
-                    "id": m["id"],
-                    "path": m["path"],
-                    "sha256": m["sha256"],
-                    "size_bytes": m["size_bytes"],
-                }
-                for m in release_models
-            ]
-            mf_models = work / "bundle-models.json"
-            mf_models.write_text(json.dumps(bundle_models), encoding="utf-8")
-            out = work / f"silvasonic-{release}.slot.tar"
-            build_slot_bundle.build_slot_bundle(
-                boot_image=boot_img,
-                root_image=root_img,
-                release=release,
-                platform="rpi5-arm64",
-                schema_head=9,
-                key_path=key,
-                cert_path=cert,
-                output_path=out,
-                models_path=mf_models,
-            )
-            return out
 
         pki = _make_ca_and_signer(tmp_path / "pki")
         cache = tmp_path / "model-cache"
@@ -3172,7 +3177,7 @@ class TestUpdateTrustAndEndToEnd:
                 "license": "CC-BY-4.0",
             },
         ]
-        b1 = _build_bundle_with_models(
+        b1 = self._build_bundle_with_models(
             tmp_path / "b1",
             release="0.14.0+11111111",
             key=pki["key"],
@@ -3181,7 +3186,7 @@ class TestUpdateTrustAndEndToEnd:
         )
 
         # 1. Non-permissive licence (e.g. CC-BY-NC-4.0) is refused.
-        b_nc = _build_bundle_with_models(
+        b_nc = self._build_bundle_with_models(
             tmp_path / "b-nc",
             release="0.14.0+nc000001",
             key=pki["key"],
@@ -3212,6 +3217,8 @@ class TestUpdateTrustAndEndToEnd:
             )
             != 0
         )
+        err_nc = capsys.readouterr().err
+        assert "CC-BY-NC-4.0" in err_nc and "permissive" in err_nc.lower(), err_nc
 
         # 2. Missing model in --model-cache is refused.
         empty_cache = tmp_path / "empty-cache"
@@ -3238,6 +3245,8 @@ class TestUpdateTrustAndEndToEnd:
             )
             != 0
         )
+        err_missing = capsys.readouterr().err
+        assert "missing" in err_missing.lower(), err_missing
 
         # 3. Valid publish places v1/models/<sha256> + licence + CC-BY attribution.
         assert (
@@ -3283,7 +3292,7 @@ class TestUpdateTrustAndEndToEnd:
         (models_dir / f"{m_bat_sha}.attribution.txt").write_bytes(attr_bytes)
 
         # 4. Publish v2 without bat model -> prune removes bat model + sidecars, keeps birdnet.
-        b2 = _build_bundle_with_models(
+        b2 = self._build_bundle_with_models(
             tmp_path / "b2",
             release="0.14.1+22222222",
             key=pki["key"],
@@ -3323,3 +3332,172 @@ class TestUpdateTrustAndEndToEnd:
             update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
             == 0
         )
+
+    def test_m5_l13_m4_real_model_cache_prune_missing_bundle_and_refusal_reasons(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """M5/L13/M4: publish from model_assets.fetch layout, fail-closed prune, exact errors."""
+        import hashlib
+
+        import model_assets
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        raw_cache = tmp_path / "raw-dl-cache"
+        raw_cache.mkdir()
+        bird_bytes = b"BIRDNET-REAL-SHAPE"
+        bird_sha = hashlib.sha256(bird_bytes).hexdigest()
+        bird_lic_bytes = b"Apache License, Version 2.0\n"
+        bird_lic_sha = hashlib.sha256(bird_lic_bytes).hexdigest()
+        bat_bytes = b"BSG-BAT-REAL-SHAPE"
+        bat_sha = hashlib.sha256(bat_bytes).hexdigest()
+
+        (raw_cache / "BirdNET+_V3.0_Global_12K_FP32.onnx").write_bytes(bird_bytes)
+        (raw_cache / "MODEL_LICENSE.txt").write_bytes(bird_lic_bytes)
+        (raw_cache / "bsgbat_v0.21_r1.onnx").write_bytes(bat_bytes)
+
+        assets = [
+            model_assets.AssetSpec(
+                id="birdnet-v3.0-12k-fp32",
+                path="birdnet/BirdNET+_V3.0_Global_12K_FP32.onnx",
+                source_url="https://example.invalid/BirdNET+_V3.0_Global_12K_FP32.onnx",
+                size_bytes=len(bird_bytes),
+                sha256=bird_sha,
+                license="Apache-2.0",
+            ),
+            model_assets.AssetSpec(
+                id="birdnet-v3.0-license",
+                path="birdnet/MODEL_LICENSE.txt",
+                source_url="https://example.invalid/MODEL_LICENSE.txt",
+                size_bytes=len(bird_lic_bytes),
+                sha256=bird_lic_sha,
+                license="Apache-2.0",
+            ),
+            model_assets.AssetSpec(
+                id="bats-bsg-bat-0.21-weights",
+                path="bats/bsgbat_v0.21_r1.onnx",
+                source_url="https://example.invalid/bsgbat_v0.21_r1.onnx",
+                size_bytes=len(bat_bytes),
+                sha256=bat_sha,
+                license="CC-BY-4.0",
+            ),
+        ]
+        # Populate cache strictly via model_assets.fetch_assets (no hand-placed LICENSE.txt!).
+        fetched_cache = tmp_path / "fetched-models"
+        model_assets.fetch_assets(assets, fetched_cache, cache_dir=raw_cache)
+
+        rel_models = [a.to_dict() for a in assets]
+        b_real = self._build_bundle_with_models(
+            tmp_path / "b-real",
+            release="0.14.0+a1b2c3d4",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=rel_models,
+        )
+        tree = tmp_path / "tree-m5"
+        tree.mkdir()
+
+        # M5: publishing real catalogue layout from model_assets.fetch output MUST succeed!
+        rc_ok = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "publish",
+                "--bundle",
+                str(b_real),
+                "--model-cache",
+                str(fetched_cache),
+                "--channel",
+                "stable",
+                "--key",
+                str(pki["key"]),
+                "--cert",
+                str(pki["cert"]),
+                "--keyring",
+                str(pki["keyring"]),
+            ]
+        )
+        out_err = capsys.readouterr()
+        assert rc_ok == 0, out_err.err
+        models_dir = tree / "v1" / "models"
+        assert (models_dir / bat_sha).read_bytes() == bat_bytes
+        assert (models_dir / f"{bat_sha}.license.txt").is_file()
+        assert (models_dir / f"{bat_sha}.attribution.txt").is_file()
+
+        # M4: corrupted model file fails verify with exact hash mismatch diagnostic.
+        (models_dir / bat_sha).write_bytes(b"CORRUPTED-WEIGHTS")
+        rc_corrupt = update_channel.main(
+            ["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])]
+        )
+        err_corrupt = capsys.readouterr().err
+        assert rc_corrupt != 0
+        assert "hash" in err_corrupt.lower() or "sha-256" in err_corrupt.lower(), err_corrupt
+        (models_dir / bat_sha).write_bytes(bat_bytes)
+
+        # M4: wrong-hash file in cache refused with explicit message.
+        bad_cache = tmp_path / "bad-hash-cache"
+        shutil.copytree(fetched_cache, bad_cache)
+        (bad_cache / "bats" / "bsgbat_v0.21_r1.onnx").write_bytes(b"WRONG-BYTES")
+        rc_bad_hash = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "publish",
+                "--bundle",
+                str(b_real),
+                "--model-cache",
+                str(bad_cache),
+                "--channel",
+                "beta",
+                "--key",
+                str(pki["key"]),
+                "--cert",
+                str(pki["cert"]),
+                "--keyring",
+                str(pki["keyring"]),
+            ]
+        )
+        err_bad_hash = capsys.readouterr().err
+        assert rc_bad_hash != 0
+        assert "sha-256" in err_bad_hash.lower() or "hash" in err_bad_hash.lower(), err_bad_hash
+
+        # M4: missing license field in release manifest refused with explicit message.
+        no_lic_model = {k: v for k, v in rel_models[0].items() if k != "license"}
+        b_nolic = self._build_bundle_with_models(
+            tmp_path / "b-nolic",
+            release="0.14.0+b1b2c3d4",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=[no_lic_model],
+        )
+        rc_nolic = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "publish",
+                "--bundle",
+                str(b_nolic),
+                "--model-cache",
+                str(fetched_cache),
+                "--channel",
+                "beta",
+                "--key",
+                str(pki["key"]),
+                "--cert",
+                str(pki["cert"]),
+                "--keyring",
+                str(pki["keyring"]),
+            ]
+        )
+        err_nolic = capsys.readouterr().err
+        assert rc_nolic != 0
+        assert "licen" in err_nolic.lower(), err_nolic
+
+        # L13: prune --yes MUST fail closed (leaving v1/models intact) when a live channel's
+        #      bundle file is absent locally (channel-only workstation).
+        for bundle_f in (tree / "v1" / "rpi5-arm64" / "bundles").glob("*.slot.tar"):
+            bundle_f.unlink()
+        with pytest.raises(update_channel.UpdateChannelError, match="missing"):
+            update_channel.prune_tree(tree=tree, yes=True)
+        assert (models_dir / bat_sha).read_bytes() == bat_bytes
+        assert (models_dir / bird_sha).read_bytes() == bird_bytes
