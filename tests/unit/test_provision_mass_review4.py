@@ -22,6 +22,7 @@ Covers:
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import os
 import shutil
@@ -64,6 +65,7 @@ def _format_factory_fat32(card_path: Path, tmp_path: Path, *, name: str = "fat")
     mkfs = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
     if mkfs is None:
         pytest.skip("mkfs.vfat not installed")
+    assert mkfs is not None
     _write_mbr(card_path, [(0x0C, _PART_OFFSET // 512, _PART_SIZE_FAT32 // 512)])
     part_img = tmp_path / f"{name}.fat"
     with part_img.open("wb") as fh:
@@ -131,16 +133,14 @@ class TestMassReview4Findings:
 
         def _make_d1(mounted: bool) -> disks.DiskInfo:
             base = _disk_for_reader(c1, name="sdb", serial="SETTLE-1", by_path="pci-settle-1")
-            return disks.DiskInfo(
-                **{
-                    **base.__dict__,
-                    "children": (part1_mounted if mounted else part1_unmounted,),
-                }
+            return dataclasses.replace(
+                base,
+                children=(part1_mounted if mounted else part1_unmounted,),
             )
 
         def _make_d2() -> disks.DiskInfo:
             base = _disk_for_reader(c2, name="sdc", serial="SETTLE-2", by_path="pci-settle-2")
-            return disks.DiskInfo(**{**base.__dict__, "children": (part2_unmounted,)})
+            return dataclasses.replace(base, children=(part2_unmounted,))
 
         def _facts() -> list[disks.DiskInfo]:
             with lock:
