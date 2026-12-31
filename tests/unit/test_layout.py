@@ -901,7 +901,7 @@ class TestR4PersistenceAndStageDataTree:
         self, tmp_path: Path
     ) -> None:
         rows = persistence.load_persistence_table(PERSISTENCE_TSV)
-        assert len(rows) == 30
+        assert len(rows) == 31
 
         stage_dir = tmp_path / "data-stage"
         manifest = persistence.stage_data_tree(
@@ -935,6 +935,9 @@ class TestR4PersistenceAndStageDataTree:
             "silvasonic", "silvasonic", "silvasonic", 450, 450, 0o755
         )
         assert by_path["update"] == persistence.DirectorySpec("update", "root", "root", 0, 0, 0o700)
+        assert by_path["update-spool"] == persistence.DirectorySpec(
+            "update-spool", "silvasonic-update-fetch", "silvasonic-update-fetch", 454, 454, 0o750
+        )
         assert by_path["host/NetworkManager"] == persistence.DirectorySpec(
             "host/NetworkManager", "root", "root", 0, 0, 0o755
         )
@@ -975,6 +978,7 @@ class TestR4PersistenceAndStageDataTree:
             "silvasonic:x:901:901::/var/lib/silvasonic:/usr/sbin/nologin\n"
             "caddy:x:902:902::/var/lib/caddy:/usr/sbin/nologin\n"
             "systemd-timesync:x:903:903::/var/lib/systemd/timesync:/usr/sbin/nologin\n"
+            "silvasonic-update-fetch:x:905:905::/data/update-spool:/usr/sbin/nologin\n"
             "station:x:1005:1005::/home/station:/bin/bash\n"
         )
         group = (
@@ -983,6 +987,7 @@ class TestR4PersistenceAndStageDataTree:
             "caddy:x:902:\n"
             "systemd-timesync:x:903:\n"
             "systemd-journal:x:904:\n"
+            "silvasonic-update-fetch:x:905:\n"
             "station:x:1005:\n"
         )
         accounts = persistence.AccountMap.from_passwd_group(passwd, group)

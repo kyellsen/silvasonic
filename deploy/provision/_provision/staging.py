@@ -405,13 +405,18 @@ def _render_station_seed_yml(station: StationSpec) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def _render_update_env(batch_spec: BatchSpec) -> bytes:
-    """Render ``identity/update.env`` (ADR-0057 §2.8)."""
+def _render_update_env(batch_spec: BatchSpec, station: StationSpec) -> bytes:
+    """Render ``identity/update.env`` (ADR-0057 §2.8, up2 R11)."""
+    mode = station.update_mode or batch_spec.update_mode
+    window = station.update_window or batch_spec.update_window
+    tz = station.timezone or "UTC"
     lines = [
         f"SILVASONIC_UPDATE_URL={batch_spec.update_url}",
         f"SILVASONIC_UPDATE_CHANNEL={batch_spec.update_channel}",
         f"SILVASONIC_UPDATE_GROUP={batch_spec.group}",
-        "SILVASONIC_UPDATE_MODE=manual",
+        f"SILVASONIC_UPDATE_MODE={mode}",
+        f"SILVASONIC_UPDATE_WINDOW={window}",
+        f"SILVASONIC_UPDATE_TIMEZONE={tz}",
     ]
     return ("\n".join(lines) + "\n").encode("utf-8")
 
@@ -913,10 +918,10 @@ def stage_station(
                 mode=0o600,
             )
 
-        # identity/update.env (ADR-0057 §2.8)
+        # identity/update.env (ADR-0057 §2.8, up2 R11)
         _write_staged_file(
             identity_dir / "update.env",
-            _render_update_env(batch_spec),
+            _render_update_env(batch_spec, station),
             mode=0o644,
         )
         _reg_file(

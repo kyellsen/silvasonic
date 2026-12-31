@@ -240,7 +240,9 @@ class TestStagedTreeAndManifest:
             assert "SILVASONIC_UPDATE_URL=https://updates.silvasonic.de" in update_env
             assert "SILVASONIC_UPDATE_CHANNEL=beta" in update_env
             assert "SILVASONIC_UPDATE_GROUP=field-north" in update_env
-            assert "SILVASONIC_UPDATE_MODE=manual" in update_env
+            assert "SILVASONIC_UPDATE_MODE=auto" in update_env
+            assert "SILVASONIC_UPDATE_WINDOW=11:00-14:00" in update_env
+            assert "SILVASONIC_UPDATE_TIMEZONE=Europe/Berlin" in update_env
             assert manifest_map["identity/update.env"].mode == 0o644
 
             assert (data / "identity" / "network-helper.enabled").is_file()
@@ -348,6 +350,7 @@ class TestStagedTreeAndManifest:
                 "silvasonic": 460,
                 "caddy": 461,
                 "systemd-timesync": 462,
+                "silvasonic-update-fetch": 464,
                 "station": 1001,
             },
             gids={
@@ -356,6 +359,7 @@ class TestStagedTreeAndManifest:
                 "caddy": 461,
                 "systemd-timesync": 462,
                 "systemd-journal": 463,
+                "silvasonic-update-fetch": 464,
                 "station": 1001,
             },
         )

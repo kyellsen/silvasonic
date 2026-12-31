@@ -114,6 +114,7 @@ def _make_clean_fabricated_root(tmp_path: Path, *, arch: str = "arm64") -> Path:
         "silvasonic:x:450:450:Silvasonic Station Service:/var/lib/silvasonic:/usr/sbin/nologin",
         "caddy:x:451:451:Caddy web server:/var/lib/caddy:/usr/sbin/nologin",
         "systemd-timesync:x:452:452:systemd Time Sync:/var/lib/systemd/timesync:/usr/sbin/nologin",
+        "silvasonic-update-fetch:x:454:454:Update Fetcher:/data/update-spool:/usr/sbin/nologin",
         "station:x:1000:1000:Silvasonic Station Operator:/home/station:/bin/bash",
     ]
     group_lines = [
@@ -125,6 +126,7 @@ def _make_clean_fabricated_root(tmp_path: Path, *, arch: str = "arm64") -> Path:
         "caddy:x:451:",
         "systemd-timesync:x:452:",
         "systemd-journal:x:453:station",
+        "silvasonic-update-fetch:x:454:",
         "station:x:1000:",
     ]
     (root / "etc" / "passwd").write_text("\n".join(passwd_lines) + "\n", encoding="utf-8")
@@ -1399,10 +1401,11 @@ class TestR4PersistenceTableAndDerivation:
                     f"§5.3 {rel}: expected owner:group {exp_owner}:{exp_group}, got {entry}"
                 )
 
-        # 4. Closed table: no undocumented rows outside ADR §5.2 and §5.3.
+        # 4. Closed table: no undocumented rows outside ADR §5.2, §5.3, and §6 (up2 R10).
         adr_items = {row[0] for row in s53_rows} | {
             "Data root (`silvasonic/`)",
             "Update state (`update/`)",
+            "Update spool (`update-spool/`)",
         }
         extra = set(entries_by_item) - adr_items
         if extra:

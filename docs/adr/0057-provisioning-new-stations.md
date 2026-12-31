@@ -259,21 +259,22 @@ Days of audio at 70 % (Housekeeping) and at 90 % (Panic). **The minimum is 64 GB
 
 ### 2.8 The interface to updating a hundred stations
 
-Updating is not designed here. What a medium carries from its first day, so that no device is touched for it:
+**AS-IS (amended 2026-12-30, package `up2`):** The autonomous two-half pull-update client (`silvasonic-update`, [ADR-0044 §6 D10–D15](0044-rollout-and-updates.md#61-decisions)) now ships in every slot image and reads `identity/update.env` directly. What a medium carries from its first day:
 
 | Carried | Where | Read by |
 | --- | --- | --- |
-| The update address, default the update domain of [ADR-0044 §2.4](0044-rollout-and-updates.md) | `identity/update.env`, `SILVASONIC_UPDATE_URL` | the pull client, when it exists |
+| The update address, default the update domain of [ADR-0044 §2.4](0044-rollout-and-updates.md) | `identity/update.env`, `SILVASONIC_UPDATE_URL` | `silvasonic-update` (Fetch & Apply) |
 | The channel | `SILVASONIC_UPDATE_CHANNEL` | the same |
 | The station's group | `SILVASONIC_UPDATE_GROUP`; the same label as on the server | the same, for a wave |
-| The mode | `SILVASONIC_UPDATE_MODE=manual` until an image brings the client | the same |
-| The keyring | a file of the slot, with room for several certificates (`bundle.py:259-260`) | the switcher |
+| The mode | `SILVASONIC_UPDATE_MODE` (`auto` by default for new media with `fleet_url` or explicit `update_url`, else `manual`; missing/unknown on a station defaults to `manual`) | the same |
+| The activation window and time zone | `SILVASONIC_UPDATE_WINDOW` (default `11:00-14:00`) and `SILVASONIC_UPDATE_TIMEZONE` (from the station's `timezone`, default `UTC`) | `silvasonic-update` (Apply) |
+| The keyring | a file of the slot, with room for several certificates (`bundle.py:259-260`) | `silvasonic-slot` and `silvasonic-update` |
 
-No unit reads `update.env` today. It is an operator setting and survives every slot switch ([ADR-0056 §2.1](0056-station-state-layout-for-ab-updates.md)).
+`update.env` is an operator setting and survives every slot switch ([ADR-0056 §2.1](0056-station-state-layout-for-ab-updates.md)).
 
-**The order of the packages that follow,** amended 2026-12-29 ([ADR-0044 §6](0044-rollout-and-updates.md#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca)): (1) signed update channels (`update-channel` `1.0.0`, static HTTPS tree, deterministic wave rule), the publisher CLI, and the offline root CA (`pathlen:1`), with the root CA keyring delivered in a bundle signed with today's key (D9); (2) the pull client on the station: a timer that fetches and verifies the channel envelope, checks `sequence`, `expires_at`, and `rollout`, downloads the bundle, and hands it to `silvasonic-slot install`; (3) the modes (`auto` / `notify` / `manual`), the reboot window, and network anti-downgrade enforcement; (4) rollout visibility in the Console. The project's own switcher and slot bundle stay permanently; RAUC and `.raucb` are not used (D8).
+**Package status** ([ADR-0044 §6](0044-rollout-and-updates.md#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca)): (1) signed update channels (`update-channel` `1.0.0`), the publisher CLI, and the offline root CA (`pathlen:1`) — **AS-IS**; (2) and (3) the station pull client, update modes (`auto` / `notify` / `manual`), network anti-downgrade, content-addressed model downloads, reboot window, capture protection, and 24 h `--repair` recovery — **AS-IS** (`up2`); (4) rollout visibility in the Station API, fleet report, and Fleet Console — **TO-BE**. The project's own switcher and slot bundle stay permanently; RAUC and `.raucb` are not used (D8).
 
-**One limit, stated plainly.** A device delivered before (2) has no client. It takes its first update by `silvasonic-slot install` over SSH, which is a command and not a visit, and that update brings the client. A device nobody can reach over SSH must not be delivered before (2). §5, question 2.
+**One limit, stated plainly.** A device delivered with an older image before `up2` has no pull client yet. It takes its first update by `silvasonic-slot install` over SSH, which is a command and not a visit, and that update brings `silvasonic-update`. Every new medium written with an `up2` or newer bundle carries the pull client from day one. §5, question 2.
 
 ### 2.9 Security
 

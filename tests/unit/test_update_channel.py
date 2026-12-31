@@ -1460,7 +1460,8 @@ class TestUpdateChannelPublisher:
         )
         assert _read_rollout("stable") == {"groups": [], "percent": 50, "paused": True}
 
-        # Publishing a brand-new release b2 starts fresh (percent=0, paused=False).
+        # Publishing a brand-new release b2 onto a paused channel starts with fresh
+        # groups/percent (0) but keeps the emergency-brake pause until `resume` (up2 R15a).
         assert (
             update_channel.main(
                 [
@@ -1481,7 +1482,7 @@ class TestUpdateChannelPublisher:
             )
             == 0
         )
-        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": False}
+        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": True}
 
     def test_expired_key_cannot_forge_previous_state_without_explicit_flag(
         self, tmp_path: Path
@@ -2702,3 +2703,802 @@ class TestUpdateTrustAndEndToEnd:
         v2["contract_version"] = 2
         with pytest.raises(update_channel.UpdateChannelError, match="unsupported"):
             update_channel._validate_channel_payload(v2, now_utc=now)
+
+    def test_publish_and_promote_new_release_onto_paused_channel_keeps_pause(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R15(a): publishing or promoting another release onto a paused channel keeps pause."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        b2 = _build_small_bundle(
+            tmp_path / "b2",
+            release="0.14.1+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            boot_tag=b"BOOT2",
+        )
+        b3 = _build_small_bundle(
+            tmp_path / "b3",
+            release="0.14.2+33333333",
+            key=pki["key"],
+            cert=pki["cert"],
+            boot_tag=b"BOOT3",
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        def _read_rollout(channel: str) -> dict[str, object]:
+            env = json.loads((tree / "v1" / "rpi5-arm64" / f"{channel}.json").read_text("utf-8"))
+            doc = json.loads(base64.b64decode(env["payload"]).decode("utf-8"))
+            rollout: dict[str, object] = doc["rollout"]
+            return rollout
+
+        # Publish b1 to stable, pause stable.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--percent",
+                    "50",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "pause",
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable")["paused"] is True
+
+        # Publishing another release b2 onto paused stable keeps pause and says so on stderr.
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b2),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        err_pub = capsys.readouterr().err.lower()
+        assert "paused" in err_pub and "resume" in err_pub
+        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": True}
+
+        # Publish b3 onto unpaused beta, then promote b3 onto paused stable: keeps pause + stderr.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b3),
+                    "--channel",
+                    "beta",
+                    "--percent",
+                    "100",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        capsys.readouterr()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "promote",
+                    "--from",
+                    "beta",
+                    "--to",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        err_prom = capsys.readouterr().err.lower()
+        assert "paused" in err_prom and "resume" in err_prom
+        assert _read_rollout("stable") == {"groups": [], "percent": 0, "paused": True}
+
+        # Only `resume` lifts the pause.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "resume",
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        assert _read_rollout("stable")["paused"] is False
+
+    def test_state_command_untrusted_previous_cert_names_transition_keyring(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R15(b): untrusted prior channel cert error names the transition keyring."""
+        import update_channel
+
+        pki_old = _make_ca_and_signer(tmp_path / "pki-old")
+        pki_new = _make_ca_and_signer(tmp_path / "pki-new")
+        b1 = _build_small_bundle(
+            tmp_path / "b1",
+            release="0.14.0+11111111",
+            key=pki_old["key"],
+            cert=pki_old["cert"],
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki_old["key"]),
+                    "--cert",
+                    str(pki_old["cert"]),
+                    "--keyring",
+                    str(pki_old["keyring"]),
+                ]
+            )
+            == 0
+        )
+
+        # Run a state command with only the new keyring (old cert no longer present).
+        capsys.readouterr()
+        rc = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "refresh",
+                "--channel",
+                "stable",
+                "--key",
+                str(pki_new["key"]),
+                "--cert",
+                str(pki_new["cert"]),
+                "--keyring",
+                str(pki_new["keyring"]),
+            ]
+        )
+        assert rc != 0
+        err = capsys.readouterr().err.lower()
+        assert "transition keyring" in err
+
+    def test_show_marks_expired_channel(self, tmp_path: Path) -> None:
+        """up2 R15(c): show marks a channel whose expires_at has passed."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki", signer_days=730)
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        now = dt.datetime.now(dt.UTC)
+        update_channel.publish_bundle(
+            tree=tree,
+            bundle_path=b1,
+            channel="stable",
+            days=10,
+            key_path=pki["key"],
+            cert_path=pki["cert"],
+            keyring_path=pki["keyring"],
+            now_utc=now,
+        )
+
+        # Before expiry: not marked expired.
+        live = update_channel.show_tree(tree=tree, keyring_path=pki["keyring"], now_utc=now)
+        assert len(live) == 1
+        assert live[0].expired is False
+        live_line = update_channel._format_show_entry(live[0])
+        assert "(expired)" not in live_line.lower()
+
+        # After channel expires_at (while signer cert is still valid): marked expired.
+        after_channel_expiry = now + dt.timedelta(days=15)
+        expired = update_channel.show_tree(
+            tree=tree, keyring_path=pki["keyring"], now_utc=after_channel_expiry
+        )
+        assert len(expired) == 1
+        assert expired[0].expired is True
+        exp_line = update_channel._format_show_entry(expired[0])
+        assert "(expired)" in exp_line.lower()
+
+    def test_verify_accepts_interrupted_first_publication_with_bundles_and_no_channel(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R15(d): verify accepts a tree with verified bundles and no channel, and says so."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        # Simulate a first publish interrupted right after the bundle was placed.
+        def _abort_after_bundle(step: str) -> None:
+            if step == "after_bundle_replace":
+                raise RuntimeError("simulated kill before channel write")
+
+        with pytest.raises(RuntimeError, match="simulated kill"):
+            update_channel.publish_bundle(
+                tree=tree,
+                bundle_path=b1,
+                channel="stable",
+                key_path=pki["key"],
+                cert_path=pki["cert"],
+                keyring_path=pki["keyring"],
+                _step_hook=_abort_after_bundle,
+            )
+
+        assert not (tree / "v1" / "rpi5-arm64" / "stable.json").exists()
+        bundles = list((tree / "v1" / "rpi5-arm64" / "bundles").glob("*.slot.tar"))
+        assert len(bundles) == 1
+
+        # verify accepts the tree and says there are bundles and no channel yet.
+        capsys.readouterr()
+        rc = update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+        assert rc == 0
+        out = capsys.readouterr().out.lower()
+        assert "no channel" in out and "bundle" in out
+
+        # A corrupted bundle in a channel-less tree is still refused.
+        bundles[0].write_bytes(b"corrupt")
+        rc_bad = update_channel.main(
+            ["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])]
+        )
+        assert rc_bad != 0
+
+    def test_signing_cert_warning_silent_when_more_than_180_days_remain(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R15(e): 180-day warning stays silent for a signer that lives longer."""
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki", signer_days=365)
+        b1 = _build_small_bundle(
+            tmp_path / "b1", release="0.14.0+11111111", key=pki["key"], cert=pki["cert"]
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+
+        capsys.readouterr()
+        rc = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "publish",
+                "--bundle",
+                str(b1),
+                "--channel",
+                "stable",
+                "--key",
+                str(pki["key"]),
+                "--cert",
+                str(pki["cert"]),
+                "--keyring",
+                str(pki["keyring"]),
+            ]
+        )
+        assert rc == 0
+        err = capsys.readouterr().err.lower()
+        assert "warning:" not in err
+        assert "expires in" not in err
+
+    @staticmethod
+    def _make_root_img_with_release_manifest(
+        work: Path, release_models: list[dict[str, object]]
+    ) -> Path:
+        root_tree = work / "root-tree"
+        mf_path = root_tree / "opt" / "silvasonic" / "current" / "manifest.json"
+        mf_path.parent.mkdir(parents=True, exist_ok=True)
+        mf_path.write_text(
+            json.dumps(
+                {
+                    "contract_version": 1,
+                    "version": "0.14.0",
+                    "commit": "a" * 40,
+                    "built_at": "2026-12-29T12:00:00Z",
+                    "target_arch": "aarch64",
+                    "contracts": {"slot-bundle": "1.1.0"},
+                    "artifacts": [
+                        {
+                            "path": "bin/silvasonic-recorder",
+                            "kind": "binary",
+                            "size_bytes": 1,
+                            "sha256": "0" * 64,
+                        }
+                    ],
+                    "models": release_models,
+                }
+            ),
+            encoding="utf-8",
+        )
+        img = work / "root.img"
+        subprocess.run(
+            ["mke2fs", "-q", "-t", "ext4", "-d", str(root_tree), str(img), "2M"],
+            check=True,
+            capture_output=True,
+        )
+        return img
+
+    @classmethod
+    def _build_bundle_with_models(
+        cls,
+        work: Path,
+        *,
+        release: str,
+        key: Path,
+        cert: Path,
+        release_models: list[dict[str, object]],
+    ) -> Path:
+        import build_slot_bundle
+
+        work.mkdir(parents=True, exist_ok=True)
+        boot_img = work / "boot.img"
+        boot_img.write_bytes(b"BOOT-M-" * 512)
+        root_img = cls._make_root_img_with_release_manifest(work, release_models)
+        bundle_models = [
+            {
+                "id": m["id"],
+                "path": m["path"],
+                "sha256": m["sha256"],
+                "size_bytes": m["size_bytes"],
+            }
+            for m in release_models
+        ]
+        mf_models = work / "bundle-models.json"
+        mf_models.write_text(json.dumps(bundle_models), encoding="utf-8")
+        out = work / f"silvasonic-{release}.slot.tar"
+        build_slot_bundle.build_slot_bundle(
+            boot_image=boot_img,
+            root_image=root_img,
+            release=release,
+            platform="rpi5-arm64",
+            schema_head=9,
+            key_path=key,
+            cert_path=cert,
+            output_path=out,
+            models_path=mf_models,
+        )
+        return out
+
+    def test_r5_publish_verify_prune_models_and_license_gate(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """up2 R5: publish copies verified models + notices to v1/models/, verifies, and prunes."""
+        import hashlib
+
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        cache = tmp_path / "model-cache"
+        (cache / "birdnet").mkdir(parents=True)
+        (cache / "bats").mkdir(parents=True)
+
+        m_bird_bytes = b"BIRDNET-ONNX-WEIGHTS-V1"
+        m_bird_sha = hashlib.sha256(m_bird_bytes).hexdigest()
+        (cache / "birdnet" / "model.onnx").write_bytes(m_bird_bytes)
+        (cache / "birdnet" / "MODEL_LICENSE.txt").write_text(
+            "Apache License 2.0\n", encoding="utf-8"
+        )
+
+        m_bat_bytes = b"BSG-BAT-ONNX-WEIGHTS-V1"
+        m_bat_sha = hashlib.sha256(m_bat_bytes).hexdigest()
+        (cache / "bats" / "bat.onnx").write_bytes(m_bat_bytes)
+        (cache / "bats" / "LICENSE.txt").write_text("CC BY 4.0 License Text\n", encoding="utf-8")
+        (cache / "bats" / "ATTRIBUTION.md").write_text("BSG-BAT Attribution\n", encoding="utf-8")
+
+        rel_models_v1: list[dict[str, object]] = [
+            {
+                "id": "birdnet-v1",
+                "path": "birdnet/model.onnx",
+                "source_url": "https://example.invalid/birdnet.onnx",
+                "size_bytes": len(m_bird_bytes),
+                "sha256": m_bird_sha,
+                "license": "Apache-2.0",
+            },
+            {
+                "id": "bats-v1",
+                "path": "bats/bat.onnx",
+                "source_url": "https://example.invalid/bat.onnx",
+                "size_bytes": len(m_bat_bytes),
+                "sha256": m_bat_sha,
+                "license": "CC-BY-4.0",
+            },
+        ]
+        b1 = self._build_bundle_with_models(
+            tmp_path / "b1",
+            release="0.14.0+11111111",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=rel_models_v1,
+        )
+
+        # 1. Non-permissive licence (e.g. CC-BY-NC-4.0) is refused.
+        b_nc = self._build_bundle_with_models(
+            tmp_path / "b-nc",
+            release="0.14.0+nc000001",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=[{**rel_models_v1[0], "license": "CC-BY-NC-4.0"}],
+        )
+        tree = tmp_path / "tree"
+        tree.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b_nc),
+                    "--model-cache",
+                    str(cache),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+        err_nc = capsys.readouterr().err
+        assert "CC-BY-NC-4.0" in err_nc and "permissive" in err_nc.lower(), err_nc
+
+        # 2. Missing model in --model-cache is refused.
+        empty_cache = tmp_path / "empty-cache"
+        empty_cache.mkdir()
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--model-cache",
+                    str(empty_cache),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            != 0
+        )
+        err_missing = capsys.readouterr().err
+        assert "missing" in err_missing.lower(), err_missing
+
+        # 3. Valid publish places v1/models/<sha256> + licence + CC-BY attribution.
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b1),
+                    "--model-cache",
+                    str(cache),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        models_dir = tree / "v1" / "models"
+        assert (models_dir / m_bird_sha).read_bytes() == m_bird_bytes
+        assert (models_dir / f"{m_bird_sha}.license.txt").is_file()
+        assert (models_dir / m_bat_sha).read_bytes() == m_bat_bytes
+        assert (models_dir / f"{m_bat_sha}.license.txt").is_file()
+        assert (models_dir / f"{m_bat_sha}.attribution.txt").is_file()
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            == 0
+        )
+
+        # Removing CC-BY attribution makes verify fail.
+        attr_bytes = (models_dir / f"{m_bat_sha}.attribution.txt").read_bytes()
+        (models_dir / f"{m_bat_sha}.attribution.txt").unlink()
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            != 0
+        )
+        (models_dir / f"{m_bat_sha}.attribution.txt").write_bytes(attr_bytes)
+
+        # 4. Publish v2 without bat model -> prune removes bat model + sidecars, keeps birdnet.
+        b2 = self._build_bundle_with_models(
+            tmp_path / "b2",
+            release="0.14.1+22222222",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=[rel_models_v1[0]],
+        )
+        assert (
+            update_channel.main(
+                [
+                    "--tree",
+                    str(tree),
+                    "publish",
+                    "--bundle",
+                    str(b2),
+                    "--model-cache",
+                    str(cache),
+                    "--channel",
+                    "stable",
+                    "--key",
+                    str(pki["key"]),
+                    "--cert",
+                    str(pki["cert"]),
+                    "--keyring",
+                    str(pki["keyring"]),
+                ]
+            )
+            == 0
+        )
+        pruned = update_channel.prune_tree(tree=tree, yes=True)
+        pruned_names = {p.name for p in pruned}
+        assert m_bat_sha in pruned_names
+        assert f"{m_bat_sha}.license.txt" in pruned_names
+        assert f"{m_bat_sha}.attribution.txt" in pruned_names
+        assert (models_dir / m_bird_sha).is_file()
+        assert not (models_dir / m_bat_sha).exists()
+        assert (
+            update_channel.main(["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])])
+            == 0
+        )
+
+    def test_m5_l13_m4_real_model_cache_prune_missing_bundle_and_refusal_reasons(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """M5/L13/M4: publish from model_assets.fetch layout, fail-closed prune, exact errors."""
+        import hashlib
+        import shutil
+
+        import model_assets
+        import update_channel
+
+        pki = _make_ca_and_signer(tmp_path / "pki")
+        raw_cache = tmp_path / "raw-dl-cache"
+        raw_cache.mkdir()
+        bird_bytes = b"BIRDNET-REAL-SHAPE"
+        bird_sha = hashlib.sha256(bird_bytes).hexdigest()
+        bird_lic_bytes = b"Apache License, Version 2.0\n"
+        bird_lic_sha = hashlib.sha256(bird_lic_bytes).hexdigest()
+        bat_bytes = b"BSG-BAT-REAL-SHAPE"
+        bat_sha = hashlib.sha256(bat_bytes).hexdigest()
+
+        (raw_cache / "BirdNET+_V3.0_Global_12K_FP32.onnx").write_bytes(bird_bytes)
+        (raw_cache / "MODEL_LICENSE.txt").write_bytes(bird_lic_bytes)
+        (raw_cache / "bsgbat_v0.21_r1.onnx").write_bytes(bat_bytes)
+
+        assets = [
+            model_assets.AssetSpec(
+                id="birdnet-v3.0-12k-fp32",
+                path="birdnet/BirdNET+_V3.0_Global_12K_FP32.onnx",
+                source_url="https://example.invalid/BirdNET+_V3.0_Global_12K_FP32.onnx",
+                size_bytes=len(bird_bytes),
+                sha256=bird_sha,
+                license="Apache-2.0",
+            ),
+            model_assets.AssetSpec(
+                id="birdnet-v3.0-license",
+                path="birdnet/MODEL_LICENSE.txt",
+                source_url="https://example.invalid/MODEL_LICENSE.txt",
+                size_bytes=len(bird_lic_bytes),
+                sha256=bird_lic_sha,
+                license="Apache-2.0",
+            ),
+            model_assets.AssetSpec(
+                id="bats-bsg-bat-0.21-weights",
+                path="bats/bsgbat_v0.21_r1.onnx",
+                source_url="https://example.invalid/bsgbat_v0.21_r1.onnx",
+                size_bytes=len(bat_bytes),
+                sha256=bat_sha,
+                license="CC-BY-4.0",
+            ),
+        ]
+        # Populate cache strictly via model_assets.fetch_assets (no hand-placed LICENSE.txt!).
+        fetched_cache = tmp_path / "fetched-models"
+        model_assets.fetch_assets(assets, fetched_cache, cache_dir=raw_cache)
+
+        rel_models = [a.to_dict() for a in assets]
+        b_real = self._build_bundle_with_models(
+            tmp_path / "b-real",
+            release="0.14.0+a1b2c3d4",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=rel_models,
+        )
+        tree = tmp_path / "tree-m5"
+        tree.mkdir()
+
+        # M5: publishing real catalogue layout from model_assets.fetch output MUST succeed!
+        rc_ok = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "publish",
+                "--bundle",
+                str(b_real),
+                "--model-cache",
+                str(fetched_cache),
+                "--channel",
+                "stable",
+                "--key",
+                str(pki["key"]),
+                "--cert",
+                str(pki["cert"]),
+                "--keyring",
+                str(pki["keyring"]),
+            ]
+        )
+        out_err = capsys.readouterr()
+        assert rc_ok == 0, out_err.err
+        models_dir = tree / "v1" / "models"
+        assert (models_dir / bat_sha).read_bytes() == bat_bytes
+        assert (models_dir / f"{bat_sha}.license.txt").is_file()
+        assert (models_dir / f"{bat_sha}.attribution.txt").is_file()
+
+        # M4: corrupted model file (same length) fails verify with exact hash mismatch diagnostic.
+        (models_dir / bat_sha).write_bytes(b"X" * len(bat_bytes))
+        rc_corrupt = update_channel.main(
+            ["--tree", str(tree), "verify", "--keyring", str(pki["keyring"])]
+        )
+        err_corrupt = capsys.readouterr().err
+        assert rc_corrupt != 0
+        assert "hash" in err_corrupt.lower() or "sha-256" in err_corrupt.lower(), err_corrupt
+        (models_dir / bat_sha).write_bytes(bat_bytes)
+
+        # M4: wrong-hash file in cache refused with explicit message.
+        bad_cache = tmp_path / "bad-hash-cache"
+        shutil.copytree(fetched_cache, bad_cache)
+        (bad_cache / "bats" / "bsgbat_v0.21_r1.onnx").write_bytes(b"Y" * len(bat_bytes))
+        rc_bad_hash = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "publish",
+                "--bundle",
+                str(b_real),
+                "--model-cache",
+                str(bad_cache),
+                "--channel",
+                "beta",
+                "--key",
+                str(pki["key"]),
+                "--cert",
+                str(pki["cert"]),
+                "--keyring",
+                str(pki["keyring"]),
+            ]
+        )
+        err_bad_hash = capsys.readouterr().err
+        assert rc_bad_hash != 0
+        assert "sha-256" in err_bad_hash.lower() or "hash" in err_bad_hash.lower(), err_bad_hash
+
+        # M4: missing license field in release manifest refused with explicit message.
+        no_lic_model = {k: v for k, v in rel_models[0].items() if k != "license"}
+        b_nolic = self._build_bundle_with_models(
+            tmp_path / "b-nolic",
+            release="0.14.0+b1b2c3d4",
+            key=pki["key"],
+            cert=pki["cert"],
+            release_models=[no_lic_model],
+        )
+        rc_nolic = update_channel.main(
+            [
+                "--tree",
+                str(tree),
+                "publish",
+                "--bundle",
+                str(b_nolic),
+                "--model-cache",
+                str(fetched_cache),
+                "--channel",
+                "beta",
+                "--key",
+                str(pki["key"]),
+                "--cert",
+                str(pki["cert"]),
+                "--keyring",
+                str(pki["keyring"]),
+            ]
+        )
+        err_nolic = capsys.readouterr().err
+        assert rc_nolic != 0
+        assert "licen" in err_nolic.lower(), err_nolic
+
+        # L13: prune --yes MUST fail closed (leaving v1/models intact) when a live channel's
+        #      bundle file is absent locally (channel-only workstation).
+        for bundle_f in (tree / "v1" / "rpi5-arm64" / "bundles").glob("*.slot.tar"):
+            bundle_f.unlink()
+        with pytest.raises(update_channel.UpdateChannelError, match="missing"):
+            update_channel.prune_tree(tree=tree, yes=True)
+        assert (models_dir / bat_sha).read_bytes() == bat_bytes
+        assert (models_dir / bird_sha).read_bytes() == bird_bytes

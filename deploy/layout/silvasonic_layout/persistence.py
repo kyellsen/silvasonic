@@ -116,6 +116,7 @@ DEFAULT_ACCOUNTS: AccountMap = AccountMap(
         "silvasonic": 450,
         "caddy": 451,
         "systemd-timesync": 452,
+        "silvasonic-update-fetch": 454,
         "station": 1000,
     },
     gids={
@@ -124,6 +125,7 @@ DEFAULT_ACCOUNTS: AccountMap = AccountMap(
         "caddy": 451,
         "systemd-timesync": 452,
         "systemd-journal": 453,
+        "silvasonic-update-fetch": 454,
         "station": 1000,
     },
 )

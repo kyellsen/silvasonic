@@ -316,3 +316,93 @@ class TestSigningCaCliAndHierarchy:
         assert no_tty.returncode != 0
         assert "terminal" in no_tty.stderr.lower()
         assert not signer_dir.exists()
+
+    def test_issue_signer_from_encrypted_root_via_pty(self, tmp_path: Path) -> None:
+        """up2 R15(e): issue-signer from an encrypted root through a PTY succeeds cleanly."""
+        import pty
+        import re
+        import select
+        import sys
+        import termios
+
+        script_path = Path(__file__).resolve().parents[2] / "scripts" / "signing_ca.py"
+        passphrase = "test-only-ephemeral-passphrase"
+        prompt_re = re.compile(r"pass\s*phrase[^:\n]*:", re.IGNORECASE)
+
+        def _run_via_pty(cli_args: list[str]) -> tuple[int, bytes, int]:
+            master_fd, slave_fd = pty.openpty()
+            attrs = termios.tcgetattr(slave_fd)
+            attrs[3] &= ~termios.ECHO
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+            launcher = (
+                "import fcntl, os, sys, termios; "
+                "os.setsid(); "
+                "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+                "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", launcher, str(script_path), *cli_args],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            captured = bytearray()
+            sent = 0
+            try:
+                while True:
+                    ready, _, _ = select.select([master_fd], [], [], 1.0)
+                    if not ready:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+                    text = captured.decode("utf-8", errors="replace")
+                    prompts = len(prompt_re.findall(text))
+                    while sent < prompts:
+                        os.write(master_fd, (passphrase + "\n").encode("utf-8"))
+                        sent += 1
+            finally:
+                os.close(master_fd)
+            return proc.wait(), bytes(captured), sent
+
+        root_dir = tmp_path / "encrypted-root"
+        rc_root, out_root, prompts_root = _run_via_pty(["create-root", "--out", str(root_dir)])
+        assert rc_root == 0, out_root.decode("utf-8", errors="replace")
+        assert prompts_root >= 2
+        assert passphrase.encode("utf-8") not in out_root
+
+        signer_dir = tmp_path / "issued-signer"
+        rc_sign, out_sign, prompts_sign = _run_via_pty(
+            ["issue-signer", "--root", str(root_dir), "--out", str(signer_dir), "--days", "365"]
+        )
+        assert rc_sign == 0, out_sign.decode("utf-8", errors="replace")
+        assert prompts_sign >= 1, f"expected openssl passphrase prompt, got: {out_sign!r}"
+        assert passphrase.encode("utf-8") not in out_sign
+
+        assert (signer_dir / "signer.key.pem").is_file()
+        assert (signer_dir / "signer.cert.pem").is_file()
+        assert stat.S_IMODE(signer_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((signer_dir / "signer.key.pem").stat().st_mode) == 0o600
+        assert sorted(p.name for p in root_dir.iterdir()) == ["root.cert.pem", "root.key.pem"]
+
+        verify_proc = subprocess.run(
+            [
+                "openssl",
+                "verify",
+                "-CAfile",
+                str(root_dir / "root.cert.pem"),
+                str(signer_dir / "signer.cert.pem"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert verify_proc.returncode == 0, verify_proc.stderr

@@ -336,6 +336,7 @@ def _make_station_and_slot_b_fixture(
         "silvasonic:x:450:450:Silvasonic:/var/lib/silvasonic:/usr/sbin/nologin\n"
         "caddy:x:451:451:Caddy:/var/lib/caddy:/usr/sbin/nologin\n"
         "systemd-timesync:x:452:452:Timesync:/var/lib/systemd/timesync:/usr/sbin/nologin\n"
+        "silvasonic-update-fetch:x:454:454:Update Fetcher:/data/update-spool:/usr/sbin/nologin\n"
         "station:x:1000:1000:Silvasonic Station Operator:/home/station:/bin/bash\n",
         encoding="utf-8",
     )
@@ -345,6 +346,7 @@ def _make_station_and_slot_b_fixture(
         "caddy:x:451:\n"
         "systemd-timesync:x:452:\n"
         "systemd-journal:x:453:\n"
+        "silvasonic-update-fetch:x:454:\n"
         "station:x:1000:\n",
         encoding="utf-8",
     )

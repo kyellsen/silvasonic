@@ -30,6 +30,9 @@ from typing import IO, Any
 #: Highest ``slot-bundle`` contract major version supported by this switcher.
 SUPPORTED_CONTRACT_VERSION = 1
 
+#: Optional ``kind`` value inside a ``slot-bundle`` manifest (slot-bundle 1.1.0, ADR-0044 §6 D3).
+SLOT_BUNDLE_KIND = "silvasonic-slot-bundle"
+
 REQUIRED_BUNDLE_MEMBERS: tuple[str, ...] = (
     "manifest.json",
     "manifest.json.cms",
@@ -331,6 +334,13 @@ def _validate_manifest_doc(
             "contract_version_unsupported",
             f"unsupported slot-bundle contract_version {raw_cv} "
             f"(max supported: {SUPPORTED_CONTRACT_VERSION})",
+        )
+
+    kind = doc.get("kind")
+    if kind is not None and kind != SLOT_BUNDLE_KIND:
+        raise BundleVerificationError(
+            "manifest_invalid",
+            f"unexpected slot-bundle kind {kind!r} (expected {SLOT_BUNDLE_KIND!r})",
         )
 
     release = doc.get("release")
