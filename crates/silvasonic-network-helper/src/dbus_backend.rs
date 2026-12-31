@@ -49,6 +49,18 @@ const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 pub const DEFAULT_DBUS_CALL_TIMEOUT_S: f64 = 10.0;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a gateway has to stand in `IP4Config` before it counts as the new network's. The
+/// object belongs to the device and shows the network before for up to 0.3 s after `ACTIVATED`.
+const IP4_CONFIG_SETTLE: Duration = Duration::from_secs(1);
+
+/// What shows a default route of a Wi-Fi connection in one look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WifiRoute {
+    /// `ActiveConnection.Default`, which belongs to the connection itself.
+    Default,
+    /// Only a gateway in `IP4Config`, which belongs to the device.
+    Gateway,
+}
 
 #[derive(Debug)]
 enum BusCallError {
@@ -557,18 +569,40 @@ impl DBusNetworkManagerBackend {
         Ok((String::new(), None, None, None))
     }
 
+    /// Whether Wi-Fi is activated on `network_id` with an IPv4 address and a default route.
+    ///
+    /// `ActiveConnection.Default` counts at once. A gateway alone counts when a second look
+    /// after `IP4_CONFIG_SETTLE` still finds a route.
     async fn check_wifi_connected(
         &self,
         network_id: &str,
+        wifi_dev: &str,
         dev_props: &HashMap<String, OwnedValue>,
     ) -> Result<bool, DomainError> {
+        match self.wifi_route(network_id, dev_props).await? {
+            None => return Ok(false),
+            Some(WifiRoute::Default) => return Ok(true),
+            Some(WifiRoute::Gateway) => {}
+        }
+        tokio::time::sleep(IP4_CONFIG_SETTLE).await;
+        let settled = self
+            .get_all_properties_raw(wifi_dev, NM_DEVICE_IFACE)
+            .await?;
+        Ok(self.wifi_route(network_id, &settled).await?.is_some())
+    }
+
+    async fn wifi_route(
+        &self,
+        network_id: &str,
+        dev_props: &HashMap<String, OwnedValue>,
+    ) -> Result<Option<WifiRoute>, DomainError> {
         if prop_opt_u32(dev_props, "State")? != Some(NM_DEVICE_STATE_ACTIVATED) {
-            return Ok(false);
+            return Ok(None);
         }
         let Some((_uuid, is_default, active_ip4_path)) =
             self.active_wifi_connection(Some(network_id)).await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let dev_ip4 =
             prop_opt_object_path(dev_props, "Ip4Config")?.unwrap_or_else(|| "/".to_string());
@@ -578,7 +612,11 @@ impl DBusNetworkManagerBackend {
             active_ip4_path
         };
         let (ipv4, has_gateway) = self.read_ipv4_and_gateway(&ip4_path).await?;
-        Ok(ipv4.is_some() && (is_default || has_gateway))
+        Ok(match (ipv4, is_default, has_gateway) {
+            (None, _, _) | (_, false, false) => None,
+            (Some(_), true, _) => Some(WifiRoute::Default),
+            (Some(_), false, true) => Some(WifiRoute::Gateway),
+        })
     }
 
     async fn pop_failed_signal(&self) -> Option<TrialResult> {
@@ -1272,7 +1310,8 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
             let props = self
                 .get_all_properties_raw(&wifi_dev, NM_DEVICE_IFACE)
                 .await?;
-            self.check_wifi_connected(&network_id, &props).await
+            self.check_wifi_connected(&network_id, &wifi_dev, &props)
+                .await
         })
     }
 
@@ -1456,7 +1495,7 @@ impl NetworkManagerBackend for DBusNetworkManagerBackend {
                             .map_err(DomainError::from)?;
                         let state = prop_opt_u32(&props, "State")?.unwrap_or(0);
                         if state == NM_DEVICE_STATE_ACTIVATED
-                            && self.check_wifi_connected(&network_id, &props).await?
+                            && self.check_wifi_connected(&network_id, dev, &props).await?
                         {
                             return Ok::<Option<TrialResult>, DomainError>(Some(TrialResult {
                                 connected: true,

@@ -3337,6 +3337,36 @@ class TestOperationsAndSafetyThroughProcess:
         finally:
             assert (await helper.stop()).returncode == 0
 
+    async def test_router_of_the_network_before_does_not_count_for_the_new_one(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """Right after a switch ``IP4Config`` still shows the address and router left behind."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = False
+        target_id = standin.seed_wifi_profile(ssid="no-router-net", password="example-password")
+        standin.state.next_activation = ActivationPlan(
+            succeed=True,
+            delay_s=0.05,
+            ipv4_address="192.0.2.64",
+            has_default_route=False,
+            previous_ip4_config=("198.51.100.64", "198.51.100.1"),
+        )
+
+        helper = HelperProcess(
+            work_dir=work_dir,
+            dbus_address=daemon.address,
+            extra_env={"SILVASONIC_NETWORK_HELPER_TRIAL_TIMEOUT_S": "3"},
+        )
+        await helper.start()
+        try:
+            conn = await helper.call_op("connect", {"network_id": target_id})
+            assert conn["ok"] is True
+            final = await _poll_trial_finished(helper, timeout_s=10.0)
+            assert (final["outcome"], final["reason"]) == ("rolled_back", "timeout")
+        finally:
+            assert (await helper.stop()).returncode == 0
+
     async def test_trial_with_ethernet_up_succeeds_when_wifi_has_gateway(
         self,
         nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
