@@ -7037,7 +7037,7 @@
 </table>
 <p><strong>Not read:</strong> RAUC's documentation beyond [F]; the source of <code>rpi-image-gen</code>; the documentation of the firmware beyond [F], in particular on a boot partition named by the reboot argument and on a table that changes from MBR to GPT; <code>scripts/build_release.py</code> beyond its constants and the start of <code>package_release</code>; <code>install.py</code> beyond the lines cited here and in ADR-0056; <code>janitor.py</code> beyond the names of its functions. The size of the operating system on the station, the time a check or a shrink of its file system takes, how its file system is filled towards its end, and the board's memory size are not in [S]; the memory class is taken from <code>deploy/native/README.md</code>.</p>
 <h2 id="6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca">6. Amendment 2026-12-29: Signed Update Channels and Offline Root CA<a class="headerlink" href="#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca" title="Permanent link">&para;</a></h2>
-<p><strong>AS-IS (decision) / TO-BE (pull client and server rollout).</strong> On 2026-12-29 the owner pulled the offline root CA and pull updates forward so that both are in place before the next device is set up, with a target scale of several hundred stations. §2.4 is no longer deferred. This amendment settles the publisher side — what a channel says, who may sign it, how trust transitions, and how waves are computed — so that the pull client in the next package reads a frozen contract.</p>
+<p><strong>AS-IS (publisher, offline root CA, and station pull client) / TO-BE (live server rollout and API/Console visibility).</strong> On 2026-12-29 the owner pulled the offline root CA and pull updates forward so that both are in place before the next device is set up, with a target scale of several hundred stations. §2.4 is no longer deferred. D1–D9 settle the publisher side and offline root CA; D10–D15 (package <code>up2</code>) settle the station pull client, content-addressed model serving, and non-recording recovery.</p>
 <h3 id="61-decisions">6.1 Decisions<a class="headerlink" href="#61-decisions" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -7093,15 +7093,43 @@
 <td><strong>Two-step trust transition:</strong> existing stations trust only today's self-signed certificate (<code>deploy/image/keyring/slot-keyring.pem</code>). The first bundle whose keyring carries the new offline root CA is still signed with today's key; for a transition window both certificates remain in the keyring; once deployed stations hold the root, today's certificate leaves the keyring.</td>
 <td>Allows existing field stations to adopt the offline root CA over the normal verified update path without physical access or reflashing, and without breaking bundles signed during the overlap window.</td>
 </tr>
+<tr>
+<td><strong>D10</strong></td>
+<td><strong>Two-half privilege-separated pull client (<code>silvasonic-update</code>):</strong> Fetch runs unprivileged as fixed account <code>silvasonic-update-fetch</code> (UID/GID <code>454</code>), talks to the network, and writes only to <code>/data/update-spool</code> (<code>0750</code>); Apply runs as <code>root</code> with <code>PrivateNetwork=yes</code>, trusts nothing Fetch wrote (opening spooled files with <code>O_NOFOLLOW</code> and <code>st_nlink == 1</code>, copying into a root-only <code>0700</code> staging directory, re-verifying CMS signatures and hashes), and delegates every slot write and trial strictly to <code>silvasonic-slot</code>.</td>
+<td>Keeps the network parser unprivileged and prevents any compromised Fetch process or swapped spool file from influencing privileged slot operations, while keeping all slot state transitions in one audited switcher.</td>
+</tr>
+<tr>
+<td><strong>D11</strong></td>
+<td><strong>Modes, activation window, and capture-safe guards:</strong> <code>SILVASONIC_UPDATE_MODE</code> supports <code>auto</code>, <code>notify</code>, and <code>manual</code> (missing/unknown on the station defaults to <code>manual</code>; newly provisioned media default to <code>auto</code> when <code>fleet_url</code> or explicit <code>update_url</code> is set, else <code>manual</code>). Downloads run at lowest weight (<code>CPUWeight=10</code>, <code>IOWeight=10</code>, <code>Nice=19</code>, <code>IOSchedulingClass=idle</code>), refuse metered links (<code>yes</code>/<code>guess-yes</code>), and require <code>&gt;= 3 GiB</code> and <code>&gt;= 5 %</code> free on <code>data</code> afterwards; <code>install</code> runs anytime under Apply's worker weight (<code>CPUWeight=20</code>, <code>IOWeight=50</code>), while <code>activate</code> runs only inside <code>SILVASONIC_UPDATE_WINDOW</code> (default <code>11:00-14:00</code>, minimum 30 min in batch files) in <code>SILVASONIC_UPDATE_TIMEZONE</code> (default <code>UTC</code>) with <code>&gt;= 20 min</code> left.</td>
+<td>Prevents silent automatic updates on unconfigured media, avoids interrupting prime acoustic hours or starving recording on metered/nearly-full links, and keeps updates flowing on 85 %-full disks.</td>
+</tr>
+<tr>
+<td><strong>D12</strong></td>
+<td><strong>Content-addressed model serving with permissive-licence gate (<code>v1/models/&lt;sha256&gt;</code>):</strong> <code>update_channel.py publish</code> gates bundle models to permissive SPDX licences (<code>Apache-2.0</code>, <code>MIT</code>, <code>BSD-2-Clause</code>, <code>BSD-3-Clause</code>, <code>CC0-1.0</code>, <code>CC-BY-4.0</code>) and publishes <code>v1/models/&lt;sha256&gt;</code> with <code>.license.txt</code> (and <code>.attribution.txt</code> for <code>CC-BY-*</code>); Fetch downloads missing models and Apply verifies and places them under <code>/data/silvasonic/models/&lt;path&gt;</code> (<code>silvasonic:silvasonic</code>, <code>0755</code>/<code>0644</code>), never overwriting a different hash and never removing models of the running release.</td>
+<td>Allows stations to receive new or updated models autonomously without shipping unredistributable weights or breaking rollback to the running release's models.</td>
+</tr>
+<tr>
+<td><strong>D13</strong></td>
+<td><strong>24 h <code>--repair</code> recovery and replaced-microphone clearing:</strong> <code>silvasonic-slot install</code>/<code>activate</code> gain <code>--repair</code>, used by Apply only after the switcher's recording check has been unmet for 24 h uninterrupted (synced clock only, persisted across reboots) and inside the update window; a <code>--repair</code> trial demands every pre-switch recording Recorder plus at least one recording if any was switched on. A <code>--repair</code> failure caused solely by zero recording (<code>check1_no_recorder_recording</code>) clears after 24 h of uninterrupted healthy recording on the old release; other failures stay.</td>
+<td>Lets a release fix a broken Recorder autonomously after a full day of silence without masking regressions on healthy stations or looping on a dead microphone (which gets one attempt per release).</td>
+</tr>
+<tr>
+<td><strong>D14</strong></td>
+<td><strong>Single-attempt failure list including trial power cuts:</strong> any fallback, unconfirmed trial, or power cut during trial puts the release on <code>failed_releases</code> until a higher release appears, D13 clears a dead-mic repair failure, or an operator runs <code>silvasonic-update retry</code>. A confirmed operator rollback puts the release it left on the same list (<code>operator_rollback</code>). A refusal before the trial is remembered only when it lies in the bundle itself (signature, content, platform, schema); a passing one (busy lock, failed mount, certificate not valid yet) is tried again on the next run.</td>
+<td>Stops a broken or power-interrupted release from causing repeated reboots across timer ticks or rising channel <code>sequence</code> numbers, keeps the station from undoing an operator's rollback, and keeps a passing fault from blocking a release for good on a station nobody reaches.</td>
+</tr>
+<tr>
+<td><strong>D15</strong></td>
+<td><strong>Runtime status projection and operator CLI:</strong> Apply atomically writes <code>/run/silvasonic-update/status.json</code> (<code>schema_version: 1</code>, <code>0644</code>, closed phases/reasons, no URL credentials, no <code>station_id</code>), paired with <code>silvasonic-update status|check|retry|apply --now</code>.</td>
+<td>Gives unprivileged readers (later the Station API, fleet report, and Console) and SSH operators one clean, secret-free view and override surface without exposing <code>/data/update/</code>.</td>
+</tr>
 </tbody>
 </table>
 <h3 id="62-what-stays-open-to-be">6.2 What Stays Open (TO-BE)<a class="headerlink" href="#62-what-stays-open-to-be" title="Permanent link">&para;</a></h3>
-<p>The publisher contract (<code>update-channel</code> <code>1.0.0</code>), the additive <code>slot-bundle</code> <code>1.1.0</code> <code>kind</code> tag, the publisher CLI (<code>scripts/update_channel.py</code>), the offline CA CLI (<code>scripts/signing_ca.py</code>), and the static server / CA runbook belong to the publisher package. The following stay open for subsequent packages:</p>
+<p>The publisher contract (<code>update-channel</code> <code>1.0.0</code>), the additive <code>slot-bundle</code> <code>1.1.0</code> <code>kind</code> tag (enforced in <code>silvasonic_slot/bundle.py</code>), the publisher CLI (<code>scripts/update_channel.py</code> with content-addressed model serving), the offline CA CLI (<code>scripts/signing_ca.py</code>), the static server / CA runbook, and the two-half station pull client (<code>silvasonic-update</code>, package <code>up2</code>) are <strong>AS-IS</strong>. The following stay open for subsequent packages:</p>
 <ul>
-<li><strong>Pull client on the station:</strong> periodic HTTPS fetcher reading <code>identity/update.env</code>, verifying channel envelopes, persisting last-seen <code>sequence</code> per channel, evaluating <code>rollout</code> and <code>expires_at</code>, downloading bundles with range/resume support, and handing verified bundles to <code>silvasonic-slot install</code>.</li>
-<li><strong>Update modes and network anti-downgrade:</strong> implementing <code>auto</code>, <code>notify</code>, and <code>manual</code> behaviour (§2.5) and enforcing non-downgrade for automatic pulls.</li>
-<li><strong>Reboot window and capture protection:</strong> scheduling activation inside the configured reboot window while keeping off metered links, a full disk and anything the Recorder could feel (§2.5).</li>
-<li><strong>UI and Console visibility:</strong> update status and controls in the Station UI (§2.5) and fleet-wide rollout visibility in the Fleet Console.</li>
+<li><strong>Live update host and offline root CA ceremony:</strong> deploying the static HTTPS tree and minting/transitioning the production offline root CA keyring.</li>
+<li><strong>UI, Station API, fleet report, and Console visibility:</strong> surfacing <code>/run/silvasonic-update/status.json</code> (including failed/dead-microphone states) and update controls in the Station API, fleet report, Station UI (§2.5), and Fleet Console.</li>
 </ul>
 
 

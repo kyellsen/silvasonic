@@ -6083,7 +6083,7 @@
 <li><strong>What needs ADR-0050 first:</strong> accounts and roles for who may provision; organisations; a station set up by somebody outside the tailnet, which is where a claim code belongs; an operator's key on a third party's station (§2.9).</li>
 </ul>
 <h3 id="28-the-interface-to-updating-a-hundred-stations">2.8 The interface to updating a hundred stations<a class="headerlink" href="#28-the-interface-to-updating-a-hundred-stations" title="Permanent link">&para;</a></h3>
-<p>Updating is not designed here. What a medium carries from its first day, so that no device is touched for it:</p>
+<p><strong>AS-IS (amended 2026-12-30, package <code>up2</code>):</strong> The autonomous two-half pull-update client (<code>silvasonic-update</code>, <a href="../0044-rollout-and-updates/#61-decisions">ADR-0044 §6 D10–D15</a>) now ships in every slot image and reads <code>identity/update.env</code> directly. What a medium carries from its first day:</p>
 <table>
 <thead>
 <tr>
@@ -6096,7 +6096,7 @@
 <tr>
 <td>The update address, default the update domain of <a href="../0044-rollout-and-updates/">ADR-0044 §2.4</a></td>
 <td><code>identity/update.env</code>, <code>SILVASONIC_UPDATE_URL</code></td>
-<td>the pull client, when it exists</td>
+<td><code>silvasonic-update</code> (Fetch &amp; Apply)</td>
 </tr>
 <tr>
 <td>The channel</td>
@@ -6110,19 +6110,24 @@
 </tr>
 <tr>
 <td>The mode</td>
-<td><code>SILVASONIC_UPDATE_MODE=manual</code> until an image brings the client</td>
+<td><code>SILVASONIC_UPDATE_MODE</code> (<code>auto</code> by default for new media with <code>fleet_url</code> or explicit <code>update_url</code>, else <code>manual</code>; missing/unknown on a station defaults to <code>manual</code>)</td>
 <td>the same</td>
+</tr>
+<tr>
+<td>The activation window and time zone</td>
+<td><code>SILVASONIC_UPDATE_WINDOW</code> (default <code>11:00-14:00</code>) and <code>SILVASONIC_UPDATE_TIMEZONE</code> (from the station's <code>timezone</code>, default <code>UTC</code>)</td>
+<td><code>silvasonic-update</code> (Apply)</td>
 </tr>
 <tr>
 <td>The keyring</td>
 <td>a file of the slot, with room for several certificates (<code>bundle.py:259-260</code>)</td>
-<td>the switcher</td>
+<td><code>silvasonic-slot</code> and <code>silvasonic-update</code></td>
 </tr>
 </tbody>
 </table>
-<p>No unit reads <code>update.env</code> today. It is an operator setting and survives every slot switch (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.1</a>).</p>
-<p><strong>The order of the packages that follow,</strong> amended 2026-12-29 (<a href="../0044-rollout-and-updates/#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca">ADR-0044 §6</a>): (1) signed update channels (<code>update-channel</code> <code>1.0.0</code>, static HTTPS tree, deterministic wave rule), the publisher CLI, and the offline root CA (<code>pathlen:1</code>), with the root CA keyring delivered in a bundle signed with today's key (D9); (2) the pull client on the station: a timer that fetches and verifies the channel envelope, checks <code>sequence</code>, <code>expires_at</code>, and <code>rollout</code>, downloads the bundle, and hands it to <code>silvasonic-slot install</code>; (3) the modes (<code>auto</code> / <code>notify</code> / <code>manual</code>), the reboot window, and network anti-downgrade enforcement; (4) rollout visibility in the Console. The project's own switcher and slot bundle stay permanently; RAUC and <code>.raucb</code> are not used (D8).</p>
-<p><strong>One limit, stated plainly.</strong> A device delivered before (2) has no client. It takes its first update by <code>silvasonic-slot install</code> over SSH, which is a command and not a visit, and that update brings the client. A device nobody can reach over SSH must not be delivered before (2). §5, question 2.</p>
+<p><code>update.env</code> is an operator setting and survives every slot switch (<a href="../0056-station-state-layout-for-ab-updates/">ADR-0056 §2.1</a>).</p>
+<p><strong>Package status</strong> (<a href="../0044-rollout-and-updates/#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca">ADR-0044 §6</a>): (1) signed update channels (<code>update-channel</code> <code>1.0.0</code>), the publisher CLI, and the offline root CA (<code>pathlen:1</code>) — <strong>AS-IS</strong>; (2) and (3) the station pull client, update modes (<code>auto</code> / <code>notify</code> / <code>manual</code>), network anti-downgrade, content-addressed model downloads, reboot window, capture protection, and 24 h <code>--repair</code> recovery — <strong>AS-IS</strong> (<code>up2</code>); (4) rollout visibility in the Station API, fleet report, and Fleet Console — <strong>TO-BE</strong>. The project's own switcher and slot bundle stay permanently; RAUC and <code>.raucb</code> are not used (D8).</p>
+<p><strong>One limit, stated plainly.</strong> A device delivered with an older image before <code>up2</code> has no pull client yet. It takes its first update by <code>silvasonic-slot install</code> over SSH, which is a command and not a visit, and that update brings <code>silvasonic-update</code>. Every new medium written with an <code>up2</code> or newer bundle carries the pull client from day one. §5, question 2.</p>
 <h3 id="29-security">2.9 Security<a class="headerlink" href="#29-security" title="Permanent link">&para;</a></h3>
 <table>
 <thead>

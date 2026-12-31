@@ -5230,41 +5230,48 @@
 <a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">fleet_url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"https://fleet.example.invalid"</span>
 <a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">group</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"field-north"</span>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="n">update_channel</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"stable"</span>
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="k">[defaults]</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="n">latitude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">54.0</span>
-<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="n">longitude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">10.0</span>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="n">timezone</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Europe/Berlin"</span>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="n">language</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"en"</span>
-<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="n">microphone_profile</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"generic_usb"</span>
-<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="n">microphones_expected</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span>
-<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="n">wifi</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"bench-wifi"</span>
-<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="n">wifi_country</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"DE"</span>
-<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="n">gateway_login</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"bench-gateway"</span>
-<a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="n">ssh_keys</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"keys/operator.pub"</span><span class="p">]</span>
-<a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>
-<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="k">[defaults.hardware]</span>
-<a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a><span class="n">ram_gib_min</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">4</span>
-<a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a><span class="n">fan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
-<a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="n">medium</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"any"</span>
-<a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a><span class="n">power</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"supply"</span>
-<a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a>
-<a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a><span class="k">[[stations]]</span>
-<a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Meadow North"</span>
-<a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a>
-<a id="__codelineno-0-29" name="__codelineno-0-29" href="#__codelineno-0-29"></a><span class="k">[[stations]]</span>
-<a id="__codelineno-0-30" name="__codelineno-0-30" href="#__codelineno-0-30"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Brook West"</span>
-<a id="__codelineno-0-31" name="__codelineno-0-31" href="#__codelineno-0-31"></a><span class="n">host</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"silvasonic-brook-west"</span>
-<a id="__codelineno-0-32" name="__codelineno-0-32" href="#__codelineno-0-32"></a><span class="n">latitude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">54.05</span>
-<a id="__codelineno-0-33" name="__codelineno-0-33" href="#__codelineno-0-33"></a><span class="n">longitude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">10.12</span>
-<a id="__codelineno-0-34" name="__codelineno-0-34" href="#__codelineno-0-34"></a><span class="n">microphones_expected</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">2</span>
-<a id="__codelineno-0-35" name="__codelineno-0-35" href="#__codelineno-0-35"></a>
-<a id="__codelineno-0-36" name="__codelineno-0-36" href="#__codelineno-0-36"></a><span class="k">[stations.hardware]</span>
-<a id="__codelineno-0-37" name="__codelineno-0-37" href="#__codelineno-0-37"></a><span class="n">ram_gib_min</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">8</span>
-<a id="__codelineno-0-38" name="__codelineno-0-38" href="#__codelineno-0-38"></a><span class="n">medium</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"nvme"</span>
-<a id="__codelineno-0-39" name="__codelineno-0-39" href="#__codelineno-0-39"></a><span class="n">power</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"poe"</span>
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="n">update_mode</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"auto"</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">update_window</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"11:00-14:00"</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="k">[defaults]</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="n">latitude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">54.0</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="n">longitude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">10.0</span>
+<a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a><span class="n">timezone</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Europe/Berlin"</span>
+<a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a><span class="n">language</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"en"</span>
+<a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="n">microphone_profile</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"generic_usb"</span>
+<a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="n">microphones_expected</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span>
+<a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="n">wifi</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"bench-wifi"</span>
+<a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="n">wifi_country</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"DE"</span>
+<a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a><span class="n">gateway_login</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"bench-gateway"</span>
+<a id="__codelineno-0-20" name="__codelineno-0-20" href="#__codelineno-0-20"></a><span class="n">ssh_keys</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">"keys/operator.pub"</span><span class="p">]</span>
+<a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>
+<a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a><span class="k">[defaults.hardware]</span>
+<a id="__codelineno-0-23" name="__codelineno-0-23" href="#__codelineno-0-23"></a><span class="n">ram_gib_min</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">4</span>
+<a id="__codelineno-0-24" name="__codelineno-0-24" href="#__codelineno-0-24"></a><span class="n">fan</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span>
+<a id="__codelineno-0-25" name="__codelineno-0-25" href="#__codelineno-0-25"></a><span class="n">medium</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"any"</span>
+<a id="__codelineno-0-26" name="__codelineno-0-26" href="#__codelineno-0-26"></a><span class="n">power</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"supply"</span>
+<a id="__codelineno-0-27" name="__codelineno-0-27" href="#__codelineno-0-27"></a>
+<a id="__codelineno-0-28" name="__codelineno-0-28" href="#__codelineno-0-28"></a><span class="k">[[stations]]</span>
+<a id="__codelineno-0-29" name="__codelineno-0-29" href="#__codelineno-0-29"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Meadow North"</span>
+<a id="__codelineno-0-30" name="__codelineno-0-30" href="#__codelineno-0-30"></a>
+<a id="__codelineno-0-31" name="__codelineno-0-31" href="#__codelineno-0-31"></a><span class="k">[[stations]]</span>
+<a id="__codelineno-0-32" name="__codelineno-0-32" href="#__codelineno-0-32"></a><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"Brook West"</span>
+<a id="__codelineno-0-33" name="__codelineno-0-33" href="#__codelineno-0-33"></a><span class="n">host</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"silvasonic-brook-west"</span>
+<a id="__codelineno-0-34" name="__codelineno-0-34" href="#__codelineno-0-34"></a><span class="n">latitude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">54.05</span>
+<a id="__codelineno-0-35" name="__codelineno-0-35" href="#__codelineno-0-35"></a><span class="n">longitude</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mf">10.12</span>
+<a id="__codelineno-0-36" name="__codelineno-0-36" href="#__codelineno-0-36"></a><span class="n">microphones_expected</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">2</span>
+<a id="__codelineno-0-37" name="__codelineno-0-37" href="#__codelineno-0-37"></a>
+<a id="__codelineno-0-38" name="__codelineno-0-38" href="#__codelineno-0-38"></a><span class="k">[stations.hardware]</span>
+<a id="__codelineno-0-39" name="__codelineno-0-39" href="#__codelineno-0-39"></a><span class="n">ram_gib_min</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">8</span>
+<a id="__codelineno-0-40" name="__codelineno-0-40" href="#__codelineno-0-40"></a><span class="n">medium</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"nvme"</span>
+<a id="__codelineno-0-41" name="__codelineno-0-41" href="#__codelineno-0-41"></a><span class="n">power</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">"poe"</span>
 </code></pre></div>
 <ul>
+<li><strong>Pull-update settings (<code>update_mode</code>, <code>update_window</code>, and <code>timezone</code>):</strong></li>
+<li><code>update_mode</code> (optional under <code>[batch]</code>, <code>[defaults]</code>, or <code>[[stations]]</code>; <code>"auto"</code>, <code>"notify"</code>, or <code>"manual"</code>): defaults to <code>"auto"</code> when <code>fleet_url</code> or an explicit <code>update_url</code> is set, and <code>"manual"</code> when neither is set; station entries override <code>[defaults]</code> which override <code>[batch]</code>.</li>
+<li><code>update_window</code> (optional under <code>[batch]</code>, <code>[defaults]</code>, or <code>[[stations]]</code>; <code>HH:MM-HH:MM</code>, default <code>"11:00-14:00"</code>): must be at least <strong>30 minutes</strong> wide (leaving at least 10 minutes of entry time before the client's 20-minute remaining margin; wider windows such as the 3-hour default are hit faster by the 6–7 h timer); supports midnight-crossing spans such as <code>"22:00-04:00"</code> and refuses malformed or overly narrow spans with the exact line number.</li>
+<li><code>write</code> writes <code>SILVASONIC_UPDATE_URL</code>, <code>SILVASONIC_UPDATE_CHANNEL</code>, <code>SILVASONIC_UPDATE_GROUP</code>, <code>SILVASONIC_UPDATE_MODE</code>, <code>SILVASONIC_UPDATE_WINDOW</code>, and <code>SILVASONIC_UPDATE_TIMEZONE</code> (from each station's resolved <code>timezone</code>) into <code>identity/update.env</code>.</li>
+<li><strong>Bundle compatibility:</strong> Because <code>deploy/image/persistence.tsv</code> now includes <code>/data/update-spool</code> owned by fixed account <code>silvasonic-update-fetch</code> (UID/GID <code>454</code>), provisioning or converting requires a <code>up2</code> or newer slot bundle whose <code>/etc/passwd</code> and <code>/etc/group</code> declare UID/GID <code>454</code> (older bundles are refused with <code>unknown owner 'silvasonic-update-fetch'</code>).</li>
 <li><strong>Hardware expectations (<code>[defaults.hardware]</code> and <code>[stations.hardware]</code>):</strong> Optional tables declaring what the board's first-boot hardware bench check expects:</li>
 <li><code>ram_gib_min</code> (integer <code>1..64</code>, default <code>4</code>; compared against installed RAM with kernel/firmware tolerance, since a 4 GB board exposes slightly under 4 GiB to Linux).</li>
 <li><code>fan</code> (boolean, default <code>true</code>; set <code>false</code> on fanless boards to skip the fan ramp check).</li>

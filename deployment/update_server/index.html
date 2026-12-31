@@ -1816,6 +1816,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#5-what-a-station-does-and-when-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. What a Station Does and When (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -5192,6 +5203,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#5-what-a-station-does-and-when-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. What a Station Does and When (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -5214,18 +5236,22 @@
 
 <h1 id="update-server-deployment-offline-root-ca-runbook">Update Server Deployment &amp; Offline Root CA Runbook<a class="headerlink" href="#update-server-deployment-offline-root-ca-runbook" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> <strong>AS-IS (publisher tools &amp; contracts built):</strong> <code>contracts/update-channel/</code> (<code>1.0.0</code>), <code>contracts/slot-bundle/</code> (<code>1.1.0</code>), <code>scripts/signing_ca.py</code>, and <code>scripts/update_channel.py</code> are implemented (<a href="../../adr/0044-rollout-and-updates/#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca">ADR-0044 §6</a>). <strong>TO-BE (not yet deployed live):</strong> the production static host, the station pull client, and the live offline root CA ceremony follow in the next packages.</p>
+<p><strong>Status:</strong> <strong>AS-IS (publisher tools, contracts, and station pull client built):</strong> <code>contracts/update-channel/</code> (<code>1.0.0</code>), <code>contracts/slot-bundle/</code> (<code>1.1.0</code>), <code>scripts/signing_ca.py</code>, <code>scripts/update_channel.py</code> (including content-addressed model serving), and the station pull client <code>silvasonic-update</code> (<code>deploy/slot/usr/local/libexec/silvasonic_update/</code>) are implemented (<a href="../../adr/0044-rollout-and-updates/#6-amendment-2026-12-29-signed-update-channels-and-offline-root-ca">ADR-0044 §6</a>). <strong>TO-BE (not yet deployed live):</strong> the production static host, the live offline root CA ceremony, and Station API / fleet report / Console rollout visibility follow in the next packages.</p>
 </blockquote>
 <p>Silvasonic stations pull updates from a plain static HTTPS file tree (<a href="../../adr/0044-rollout-and-updates/#61-decisions">ADR-0044 §6 D1</a>). No server program, database, or private key runs on the update host: every channel file and every slot bundle is cryptographically signed offline and verified by the station against its keyring.</p>
 <h2 id="1-served-tree-layout-as-is">1. Served Tree Layout (AS-IS)<a class="headerlink" href="#1-served-tree-layout-as-is" title="Permanent link">&para;</a></h2>
 <p><code>scripts/update_channel.py --tree &lt;local-tree&gt;</code> maintains a local copy of the served directory:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>&lt;tree&gt;/
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>└── v1/
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    └── &lt;platform&gt;/                     # e.g. rpi5-arm64
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>        ├── beta.json                   # signed UpdateChannelEnvelope (D2)
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>        ├── stable.json                 # signed UpdateChannelEnvelope (D2)
-<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>        └── bundles/
-<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>            └── silvasonic-&lt;release&gt;-&lt;platform&gt;-&lt;sha256[:12]&gt;.slot.tar
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    ├── models/                         # content-addressed ML model files (permissive licences only)
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    │   ├── &lt;sha256&gt;                    # immutable model bytes referenced by bundle manifests
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    │   ├── &lt;sha256&gt;.license.txt        # bundled SPDX licence text
+<a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    │   └── &lt;sha256&gt;.attribution.txt    # required attribution text for CC-BY-* models
+<a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    └── &lt;platform&gt;/                     # e.g. rpi5-arm64
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>        ├── beta.json                   # signed UpdateChannelEnvelope (D2)
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>        ├── stable.json                 # signed UpdateChannelEnvelope (D2)
+<a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>        └── bundles/
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>            └── silvasonic-&lt;release&gt;-&lt;platform&gt;-&lt;sha256[:12]&gt;.slot.tar
 </code></pre></div>
 <p>Dotfiles in <code>&lt;tree&gt;</code> (such as <code>.update-channel.lock</code>, atomic <code>.tmp.*</code> staging files, and <code>.uc-sign-*</code> / <code>.uc-verify-*</code> work directories) are local publisher artefacts and MUST NOT be uploaded or served.</p>
 <h2 id="2-static-file-server-requirements-as-is">2. Static File Server Requirements (AS-IS)<a class="headerlink" href="#2-static-file-server-requirements-as-is" title="Permanent link">&para;</a></h2>
@@ -5250,9 +5276,9 @@
 <td>Stations and intermediate caches must revalidate every check so a <code>pause</code> or new wave (<code>sequence</code>) is seen immediately</td>
 </tr>
 <tr>
-<td><strong>Bundle caching</strong></td>
-<td><code>Cache-Control: public, max-age=31536000, immutable</code> on <code>/v1/*/bundles/*</code></td>
-<td>Bundle filenames embed both the release and the SHA-256 prefix; bytes at a bundle URL never change</td>
+<td><strong>Bundle &amp; model caching</strong></td>
+<td><code>Cache-Control: public, max-age=31536000, immutable</code> on <code>/v1/*/bundles/*</code> and <code>/v1/models/*</code></td>
+<td>Bundle filenames embed release + SHA-256 prefix and model paths are content-addressed by full SHA-256; bytes at these URLs never change</td>
 </tr>
 <tr>
 <td><strong>HTTP Range requests</strong></td>
@@ -5279,13 +5305,16 @@
 <a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="w">    </span><span class="nd">@channels</span><span class="w"> </span>path_regexp<span class="w"> </span>channels<span class="w"> </span>^/v1/[a-z0-9_-]+/[a-z0-9-]+\.json$
 <a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="w">    </span><span class="k">header</span><span class="w"> </span><span class="nd">@channels</span><span class="w"> </span>Cache-Control<span class="w"> </span><span class="s2">"no-cache"</span>
 <a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>
-<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">    </span><span class="c1"># Content-addressed slot bundles are immutable and cacheable.</span>
+<a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="w">    </span><span class="c1"># Content-addressed slot bundles and models are immutable and cacheable.</span>
 <a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a><span class="w">    </span><span class="nd">@bundles</span><span class="w"> </span>path_regexp<span class="w"> </span>bundles<span class="w"> </span>^/v1/[a-z0-9_-]+/bundles/[^/]+$
 <a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="w">    </span><span class="k">header</span><span class="w"> </span><span class="nd">@bundles</span><span class="w"> </span>Cache-Control<span class="w"> </span><span class="s2">"public, max-age=31536000, immutable"</span>
 <a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>
-<a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a><span class="w">    </span><span class="c1"># Serve static files with HTTP Range support and no directory listing (browse omitted).</span>
-<a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a><span class="w">    </span><span class="k">file_server</span>
-<a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a><span class="p">}</span>
+<a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a><span class="w">    </span><span class="nd">@models</span><span class="w"> </span>path_regexp<span class="w"> </span>models<span class="w"> </span>^/v1/models/[0-9a-f]<span class="nv">{64}</span><span class="p">(</span>\.<span class="p">(</span>license|attribution<span class="p">)</span>\.txt<span class="p">)</span>?$
+<a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a><span class="w">    </span><span class="k">header</span><span class="w"> </span><span class="nd">@models</span><span class="w"> </span>Cache-Control<span class="w"> </span><span class="s2">"public, max-age=31536000, immutable"</span>
+<a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a>
+<a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a><span class="w">    </span><span class="c1"># Serve static files with HTTP Range support and no directory listing (browse omitted).</span>
+<a id="__codelineno-1-20" name="__codelineno-1-20" href="#__codelineno-1-20"></a><span class="w">    </span><span class="k">file_server</span>
+<a id="__codelineno-1-21" name="__codelineno-1-21" href="#__codelineno-1-21"></a><span class="p">}</span>
 </code></pre></div>
 <p>Caddy terminates HTTPS automatically via ACME/Let's Encrypt, handles HTTP <code>Range</code> requests in <code>file_server</code> by default, and disables directory listings whenever <code>browse</code> is omitted.</p>
 <h2 id="3-publishing-upload-order-as-is">3. Publishing &amp; Upload Order (AS-IS)<a class="headerlink" href="#3-publishing-upload-order-as-is" title="Permanent link">&para;</a></h2>
@@ -5299,37 +5328,38 @@
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="w">  </span>--bundle<span class="w"> </span>./silvasonic-0.14.0+a1b2c3d4-rpi5-arm64.slot.tar<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span>--channel<span class="w"> </span>beta<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="w">  </span>--group<span class="w"> </span>canary<span class="w"> </span>--percent<span class="w"> </span><span class="m">0</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">  </span>--key<span class="w"> </span>/path/to/signer.key.pem<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="w">  </span>--cert<span class="w"> </span>/path/to/signer.cert.pem<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="w">  </span>--keyring<span class="w"> </span>./slot-keyring.pem
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>python3<span class="w"> </span>scripts/update_channel.py<span class="w"> </span>--tree<span class="w"> </span>./update-tree<span class="w"> </span>verify<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="w">  </span>--keyring<span class="w"> </span>./slot-keyring.pem
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="w">  </span>--model-cache<span class="w"> </span>./model-cache<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="w">  </span>--key<span class="w"> </span>/path/to/signer.key.pem<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="w">  </span>--cert<span class="w"> </span>/path/to/signer.cert.pem<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="w">  </span>--keyring<span class="w"> </span>./slot-keyring.pem
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>python3<span class="w"> </span>scripts/update_channel.py<span class="w"> </span>--tree<span class="w"> </span>./update-tree<span class="w"> </span>verify<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="w">  </span>--keyring<span class="w"> </span>./slot-keyring.pem
 </code></pre></div>
-   Check the active channels, expiries, channel signer end date (<code>signer_expires</code>), referenced bundle signer end date (<code>bundle_signer_expires</code>), and signature status (<code>status=verified</code> or <code>status=signer_expired</code>) with:
+   When a bundle's manifest lists ML models, populate <code>--model-cache</code> with <code>python3 scripts/model_assets.py fetch --models-dir ./model-cache</code> (which lays out <code>&lt;subdir&gt;/&lt;file&gt;</code>, <code>birdnet/MODEL_LICENSE.txt</code>, <code>bats/LICENSE.txt</code>, and <code>bats/ATTRIBUTION.md</code>). For <code>CC-BY-4.0</code> models, CC BY 4.0 permits providing the licence URI (as in <code>services/bats/models/LICENSE.txt</code>) rather than duplicating the full legal code. <code>publish</code> reads each model's declared SPDX licence from the verified <code>root.img</code> release manifest and accepts only permissive licences (<code>Apache-2.0</code>, <code>MIT</code>, <code>BSD-2-Clause</code>, <code>BSD-3-Clause</code>, <code>CC0-1.0</code>, <code>CC-BY-4.0</code>), refusing any missing, unknown, or non-permissive licence. With <code>--model-cache</code>, <code>publish</code> copies and hash-verifies each model into <code>v1/models/&lt;sha256&gt;</code> alongside <code>&lt;sha256&gt;.license.txt</code> (resolved from <code>&lt;path&gt;.license.txt</code>, <code>&lt;sha256&gt;.license.txt</code>, <code>&lt;subdir&gt;/{MODEL_LICENSE.txt,LICENSE.txt,LICENSE}</code>, <code>licenses/&lt;spdx&gt;.txt</code>, or <code>services/&lt;subdir&gt;/models/</code>) and <code>&lt;sha256&gt;.attribution.txt</code> for <code>CC-BY-*</code> models (resolved from <code>&lt;path&gt;.attribution.txt</code>, <code>&lt;sha256&gt;.attribution.txt</code>, or <code>&lt;subdir&gt;/{ATTRIBUTION.md,ATTRIBUTION.txt,NOTICE.txt,NOTICE}</code>). Check the active channels, expiries (<code>(expired)</code> marker once <code>expires_at</code> has passed), channel signer end date (<code>signer_expires</code>), referenced bundle signer end date (<code>bundle_signer_expires</code>), and signature status (<code>status=verified</code> or <code>status=signer_expired</code>) with:
    <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>python3<span class="w"> </span>scripts/update_channel.py<span class="w"> </span>--tree<span class="w"> </span>./update-tree<span class="w"> </span>show<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">  </span>--keyring<span class="w"> </span>./slot-keyring.pem
 </code></pre></div>
-   (Without <code>--keyring</code>, <code>show</code> prints <code>status=unverified</code> and notes this on stderr. <code>verify</code> fails with a non-zero exit code if zero channels match or if any channel signer has expired.)</li>
-<li><strong>Upload bundles FIRST</strong> (excluding dotfiles and lock files, without <code>--delete</code>):
+   (Without <code>--keyring</code>, <code>show</code> prints <code>status=unverified</code> and notes this on stderr. <code>verify</code> verifies all channels, bundles, and referenced <code>v1/models/&lt;sha256&gt;</code> files; a tree containing verified bundles before its first channel is published exits <code>0</code> noting <code>0 channel(s)</code>, while an expired channel signer fails with a non-zero exit code.)</li>
+<li><strong>Upload bundles and models FIRST</strong> (excluding dotfiles and lock files, without <code>--delete</code>):
    <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>rsync<span class="w"> </span>-av<span class="w"> </span>--exclude<span class="o">=</span><span class="s1">'.*'</span><span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span>./update-tree/v1/<span class="w"> </span>user@updates.example.org:/srv/updates/v1/<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span>--include<span class="o">=</span><span class="s1">'*/'</span><span class="w"> </span>--include<span class="o">=</span><span class="s1">'bundles/*'</span><span class="w"> </span>--exclude<span class="o">=</span><span class="s1">'*'</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="w">  </span>--include<span class="o">=</span><span class="s1">'*/'</span><span class="w"> </span>--include<span class="o">=</span><span class="s1">'bundles/*'</span><span class="w"> </span>--include<span class="o">=</span><span class="s1">'models/*'</span><span class="w"> </span>--exclude<span class="o">=</span><span class="s1">'*'</span>
 </code></pre></div></li>
 <li><strong>Upload channel files SECOND</strong> (only after step 2 finishes cleanly):
    <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>rsync<span class="w"> </span>-av<span class="w"> </span>--exclude<span class="o">=</span><span class="s1">'.*'</span><span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span>./update-tree/v1/<span class="w"> </span>user@updates.example.org:/srv/updates/v1/<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span>--include<span class="o">=</span><span class="s1">'*/'</span><span class="w"> </span>--include<span class="o">=</span><span class="s1">'*.json'</span><span class="w"> </span>--exclude<span class="o">=</span><span class="s1">'*'</span>
 </code></pre></div></li>
-<li><strong>Promote without rebuilding</strong> (<code>promote --from beta --to stable</code>) or <strong>advance a wave</strong> (<code>wave --channel stable --percent 25</code>) updates only the channel <code>.json</code> file; upload step 3 alone is sufficient because the bundle is already live. Re-publishing or promoting the same release onto an existing channel keeps its current <code>groups</code>, <code>percent</code>, and <code>paused</code> state unless changed explicitly. Emergency <code>pause</code> works even on a workstation that holds only the channel <code>.json</code> files without the local multi-GB bundle files, and all state-changing commands (<code>publish</code>, <code>promote</code>, <code>wave</code>, <code>pause</code>, <code>resume</code>, <code>refresh</code>) accept <code>--min-sequence</code>.</li>
-<li><strong>Prune old bundles and orphaned temp artefacts after a grace period:</strong>
-   <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1"># Inspect unreferenced bundles and orphaned staging/work artefacts first (dry run)</span>
+<li><strong>Promote without rebuilding</strong> (<code>promote --from beta --to stable</code>) or <strong>advance a wave</strong> (<code>wave --channel stable --percent 25</code>) updates only the channel <code>.json</code> file; upload step 3 alone is sufficient because the bundle and models are already live. Publishing or promoting a new release onto a <strong>paused</strong> channel preserves <code>paused: true</code> and prints a note on stderr — only <code>resume</code> lifts the emergency brake. Re-publishing or promoting the same release onto an existing channel keeps its current <code>groups</code>, <code>percent</code>, and <code>paused</code> state unless changed explicitly. Emergency <code>pause</code> works even on a workstation that holds only the channel <code>.json</code> files without the local multi-GB bundle files, and all state-changing commands (<code>publish</code>, <code>promote</code>, <code>wave</code>, <code>pause</code>, <code>resume</code>, <code>refresh</code>) accept <code>--min-sequence</code>.</li>
+<li><strong>Prune old bundles, models, and orphaned temp artefacts after a grace period:</strong>
+   <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="c1"># Inspect unreferenced bundles, models, and orphaned staging/work artefacts first (dry run)</span>
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>python3<span class="w"> </span>scripts/update_channel.py<span class="w"> </span>--tree<span class="w"> </span>./update-tree<span class="w"> </span>prune
 <a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
 <a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a><span class="c1"># Delete locally only once in-flight downloads have finished</span>
 <a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>python3<span class="w"> </span>scripts/update_channel.py<span class="w"> </span>--tree<span class="w"> </span>./update-tree<span class="w"> </span>prune<span class="w"> </span>--yes
 </code></pre></div>
-   <code>prune --yes</code> removes unreferenced bundles as well as orphaned <code>.tmp.*</code> files and <code>.uc-sign-*</code> / <code>.uc-verify-*</code> work directories left by an interrupted publisher run. Remove the pruned bundle files from the remote host only after the updated channel files have been live long enough for in-flight station downloads to complete.</li>
+   <code>prune --yes</code> removes unreferenced bundles, unreferenced <code>v1/models/&lt;sha256&gt;</code> files (and their <code>.license.txt</code>/<code>.attribution.txt</code> sidecars) no longer referenced by any live bundle across any platform, and orphaned <code>.tmp.*</code> / <code>.uc-sign-*</code> / <code>.uc-verify-*</code> publisher artefacts. Remove pruned files from the remote host only after the updated channel files have been live long enough for in-flight station downloads to complete.</li>
 </ol>
 <h2 id="4-offline-root-ca-runbook-as-is-to-be">4. Offline Root CA Runbook (AS-IS / TO-BE)<a class="headerlink" href="#4-offline-root-ca-runbook-as-is-to-be" title="Permanent link">&para;</a></h2>
 <p>Trust is anchored in a 20-year offline ECDSA P-384 root CA (<code>CA:TRUE, pathlen:1</code>, <code>keyCertSign</code>) that directly signs 2-year ECDSA P-256 signing certificates (<code>CA:FALSE</code>, <code>digitalSignature</code>, <code>codeSigning</code>; <a href="../../adr/0044-rollout-and-updates/#61-decisions">ADR-0044 §6 D6</a>). <code>pathlen:1</code> leaves room for an intermediate CA later without replacing the root.</p>
@@ -5353,7 +5383,7 @@
 <a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="w">  </span>--out<span class="w"> </span>./deploy/image/keyring/slot-keyring.pem
 </code></pre></div></li>
 <li><strong>Ship the transition bundle signed with today's key:</strong> Existing stations accept it because they trust today's certificate; after installing it, they trust both today's certificate and any signer issued by the offline root CA.</li>
-<li><strong>Switch to the root-issued signer and later drop today's certificate:</strong> Issue a signing certificate (<code>issue-signer</code>) and sign subsequent bundles and channels with it. Once every deployed station has adopted the transition keyring, rebuild the keyring with <code>--replace --add ./root.cert.pem</code> and ship it in a bundle signed by the root-issued signer.</li>
+<li><strong>Switch to the root-issued signer and later drop today's certificate:</strong> Issue a signing certificate (<code>issue-signer</code>) and sign subsequent bundles and channels with it. Before dropping today's certificate from the keyring, run <code>update_channel.py refresh</code> on every active channel with the new signer while still passing the transition keyring (containing both certificates) so no channel file stays signed by the retiring certificate. Once every deployed station has adopted the transition keyring and every active channel has been refreshed with the new signer, rebuild the keyring with <code>--replace --add ./root.cert.pem</code> and ship it in a bundle signed by the root-issued signer. If a state command ever fails because an existing channel is still signed by a retired certificate that already left <code>--keyring</code>, pass the transition keyring once to <code>refresh</code> it with the new signer.</li>
 </ol>
 <h3 id="43-routine-signing-certificate-rotation">4.3 Routine Signing Certificate Rotation<a class="headerlink" href="#43-routine-signing-certificate-rotation" title="Permanent link">&para;</a></h3>
 <p>Issue a fresh 2-year signing certificate from the offline root CA before the current signer enters its final 180 days:</p>
@@ -5393,6 +5423,54 @@
 <li><strong>Channel <code>expires_at</code> passed (without cert expiry):</strong> Stations treat an expired channel as "no update" and report it without interrupting recording (<a href="../../adr/0044-rollout-and-updates/#61-decisions">ADR-0044 §6 D4</a>). Run <code>update_channel.py refresh</code> with a valid signer and upload the refreshed channel file.</li>
 <li><strong>Offline root CA approaching expiry (well before year 20):</strong> Create a replacement offline root CA at least two years in advance, ship a transition keyring carrying both old and new root CAs signed under the old root (the D9 pattern), then drop the old root once the fleet has migrated. A station that misses a root CA expiry altogether cannot verify signed updates after that date and must be recovered by hand.</li>
 </ul>
+<h2 id="5-what-a-station-does-and-when-as-is">5. What a Station Does and When (AS-IS)<a class="headerlink" href="#5-what-a-station-does-and-when-as-is" title="Permanent link">&para;</a></h2>
+<p>Every slot image ships <code>silvasonic-update</code> (<code>deploy/slot/README.md</code>) as two privilege-separated systemd services triggered by <code>silvasonic-update.timer</code> (<code>OnBootSec=15min</code> for catch-up after downtime, <code>OnUnitActiveSec=6h</code>, <code>RandomizedDelaySec=1h</code>; <code>Persistent=true</code> is included per R1 and is a no-op without <code>OnCalendar=</code>):</p>
+<table>
+<thead>
+<tr>
+<th>Condition / Stage</th>
+<th>What the station does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Mode <code>manual</code></strong> (or missing/unknown)</td>
+<td>Makes zero network requests, touches no slot, reports <code>phase: "disabled"</code> (<code>mode_manual</code>).</td>
+</tr>
+<tr>
+<td><strong>Mode <code>notify</code></strong></td>
+<td>Fetches and verifies <code>&lt;url&gt;/v1/&lt;platform&gt;/&lt;channel&gt;.json</code> (<code>&lt;= 64 KiB</code>, HTTPS only, redirects only to HTTPS, <code>User-Agent: silvasonic-update/&lt;release&gt;</code>, no <code>station_id</code> sent), reports <code>offered_release</code> (<code>notify_only</code>), downloads no bundle, touches no slot.</td>
+</tr>
+<tr>
+<td><strong>Clock unsynced / expired channel / server down</strong></td>
+<td>Treated as "no update" (exit <code>0</code>, unit stays healthy, recording untouched). Repeated network/server failures back off exponentially (<code>6 h -&gt; 12 h -&gt; 24 h</code>, never faster than the 6 h timer).</td>
+</tr>
+<tr>
+<td><strong>Metered link or low disk space</strong></td>
+<td>Refuses bundle/model downloads on metered NetworkManager links (<code>yes</code> or <code>guess-yes</code>) or when <code>/data</code> would have <code>&lt; 3 GiB</code> or <code>&lt; 5 %</code> free afterwards (<code>85 %</code>-full disks still update).</td>
+</tr>
+<tr>
+<td><strong>Bundle &amp; model download (<code>Fetch</code>, UID <code>454</code>)</strong></td>
+<td>Streams into <code>/data/update-spool</code> at lowest CPU/I/O weight and <code>4 MiB/s</code> default rate limit (<code>SILVASONIC_UPDATE_RATE_LIMIT_KIB</code>), resumes via HTTP <code>Range</code> across reboots, caps bytes strictly at signed size, verifies SHA-256, fetches missing <code>v1/models/&lt;sha256&gt;</code> assets, and removes stale spool files.</td>
+</tr>
+<tr>
+<td><strong>Install (<code>Apply</code>, root, <code>PrivateNetwork=yes</code>)</strong></td>
+<td>Refuses while <code>/data/update/provisioned.json</code>, a <code>pending_trial</code>, or an unconfirmed running slot exists. Re-verifies channel, bundle, and model signatures/hashes into a root-only <code>0700</code> staging directory (rejecting symlinks and hard links), places missing models into <code>/data/silvasonic/models/&lt;path&gt;</code> (never overwriting a different hash or deleting running-release models), and runs <code>silvasonic-slot install</code> anytime outside the window.</td>
+</tr>
+<tr>
+<td><strong>Activate (<code>Apply</code>)</strong></td>
+<td>Arms the one-shot <code>tryboot</code> only when a timer tick lands inside <code>SILVASONIC_UPDATE_WINDOW</code> (default <code>11:00-14:00</code>) in <code>SILVASONIC_UPDATE_TIMEZONE</code> (default <code>UTC</code>) with <code>&gt;= 20 min</code> remaining (supports midnight-crossing windows; default 3 h window hits in ~1 day median, narrower windows take proportionally longer; invalid window/timezone means "never" and is reported). Operators can override only the window with <code>silvasonic-update apply --now</code>.</td>
+</tr>
+<tr>
+<td><strong>24 h <code>--repair</code> &amp; replaced microphone</strong></td>
+<td>If <code>silvasonic-slot</code>'s recording check has been unmet for <code>24 h</code> uninterrupted (synced clock only, persisted across reboots), Apply passes <code>--repair</code> to <code>install</code> and <code>activate</code> inside the window. If a <code>--repair</code> trial fails solely because no Recorder recorded (<code>check1_no_recorder_recording</code>), <code>24 h</code> of uninterrupted healthy recording on the old release clears that failure so the release takes the normal path. <strong>Limit:</strong> a station whose only microphone stays dead gets one attempt per release and no new release until a higher release appears, the microphone recovers, or an operator runs <code>silvasonic-update retry</code> (a later package shows this in the Console).</td>
+</tr>
+<tr>
+<td><strong>Trial fallback or power cut</strong></td>
+<td>After fallback or an unconfirmed trial (including a power cut during trial), Apply records the release in <code>failed_releases</code> and refuses to re-arm it regardless of timer ticks or rising <code>sequence</code>, until a higher release is published or an operator runs <code>silvasonic-update retry</code>.</td>
+</tr>
+</tbody>
+</table>
 
 
 
