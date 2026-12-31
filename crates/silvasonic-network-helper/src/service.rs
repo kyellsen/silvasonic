@@ -24,6 +24,11 @@ const RETURN_LIMIT_S: f64 = 30.0;
 const RETURN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const RETURN_ATTEMPTS: u32 = 3;
 
+/// After a switch of the radio NetworkManager shows the old state until its rfkill monitor has
+/// caught up; a radio that has not followed by then (a hardware switch) is reported as it is.
+const RADIO_SETTLE_LIMIT: Duration = Duration::from_secs(2);
+const RADIO_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Last-resort guard inside the panic-recovery task: ensures a double-panic cannot
 /// leave `last_trial` stuck in `running`.
 struct ForceReleaseGuard {
@@ -201,8 +206,21 @@ impl<B: NetworkManagerBackend + 'static> NetworkHelperService<B> {
         }
         if let Some(enabled) = args.enabled {
             self.backend.set_wifi_enabled(enabled).await?;
+            return self.settled_radio(enabled).await;
         }
         Ok(self.backend.get_radio_state().await?.wifi)
+    }
+
+    /// The radio once it shows `enabled`, or as it is after the settle limit.
+    async fn settled_radio(&self, enabled: bool) -> Result<WifiRadio, DomainError> {
+        let deadline = Instant::now() + RADIO_SETTLE_LIMIT;
+        loop {
+            let radio = self.backend.get_radio_state().await?.wifi;
+            if radio.enabled == enabled || Instant::now() >= deadline {
+                return Ok(radio);
+            }
+            tokio::time::sleep(RADIO_SETTLE_POLL_INTERVAL).await;
+        }
     }
 
     pub async fn scan(&self) -> Result<ScanResult, DomainError> {
