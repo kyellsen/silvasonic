@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 import structlog
 from pydantic import SecretStr
@@ -83,6 +83,9 @@ NM_802_11_AP_SEC_KEY_MGMT_SAE: Final = 0x400
 
 _COUNTRY_RE: Final = re.compile(r"^[A-Z]{2}$")
 _POLL_INTERVAL_S: Final = 0.5
+#: How long a gateway has to stand in ``IP4Config`` before it counts as the new network's. The
+#: object belongs to the device and shows the network before for up to 0.3 s after ``ACTIVATED``.
+_IP4_CONFIG_SETTLE_S: Final = 1.0
 #: Maximum time to wait for any single NetworkManager D-Bus call (seconds).
 DEFAULT_DBUS_CALL_TIMEOUT_S: Final[float] = 10.0
 
@@ -1319,18 +1322,39 @@ class DBusNetworkManagerBackend:
                 wifi_checkpoints.append(cp_path)
         return wifi_checkpoints
 
-    async def _check_wifi_connected(self, network_id: str, dev_props: Mapping[str, Any]) -> bool:
-        """Return True iff Wi-Fi is activated on ``network_id`` with IPv4 and a default route."""
+    async def _check_wifi_connected(
+        self, network_id: str, wifi_dev: str, dev_props: Mapping[str, Any]
+    ) -> bool:
+        """Return True iff Wi-Fi is activated on ``network_id`` with IPv4 and a default route.
+
+        ``ActiveConnection.Default`` belongs to the connection and counts at once. A gateway
+        alone counts when a second look after ``_IP4_CONFIG_SETTLE_S`` still finds a route.
+        """
+        route = await self._wifi_route(network_id, dev_props)
+        if route != "gateway":
+            return route == "default"
+        await asyncio.sleep(_IP4_CONFIG_SETTLE_S)
+        settled = await self._dbus.get_all_properties(NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE)
+        return await self._wifi_route(network_id, settled) is not None
+
+    async def _wifi_route(
+        self, network_id: str, dev_props: Mapping[str, Any]
+    ) -> Literal["default", "gateway"] | None:
+        """Return what shows a default route of ``network_id`` in one look, or None."""
         if int(dev_props.get("State", 0)) != NM_DEVICE_STATE_ACTIVATED:
-            return False
+            return None
         active = await self._active_wifi_connection(network_id)
         if active is None:
-            return False
+            return None
         _conn_uuid, is_default, active_ip4_path = active
         dev_ip4_path = str(dev_props.get("Ip4Config", "/"))
         ip4_path = dev_ip4_path if dev_ip4_path and dev_ip4_path != "/" else active_ip4_path
         ipv4, has_gateway = await self._read_ipv4_and_gateway(ip4_path)
-        return ipv4 is not None and (is_default or has_gateway)
+        if ipv4 is None:
+            return None
+        if is_default:
+            return "default"
+        return "gateway" if has_gateway else None
 
     async def is_wifi_profile_connected(self, network_id: str) -> bool:
         """Return True iff Wi-Fi is ``ACTIVATED`` on ``network_id`` with IPv4 and default route."""
@@ -1338,7 +1362,7 @@ class DBusNetworkManagerBackend:
         if wifi_dev is None:
             return False
         props = await self._dbus.get_all_properties(NM_BUS_NAME, wifi_dev, NM_DEVICE_IFACE)
-        return await self._check_wifi_connected(network_id, props)
+        return await self._check_wifi_connected(network_id, wifi_dev, props)
 
     async def is_wifi_profile_active_or_activating(self, network_id: str) -> bool:
         """Return True iff ``network_id`` is currently activating (1) or activated (2)."""
@@ -1448,7 +1472,7 @@ class DBusNetworkManagerBackend:
                             )
                             state = int(props.get("State", 0))
                             if state == NM_DEVICE_STATE_ACTIVATED and (
-                                await self._check_wifi_connected(network_id, props)
+                                await self._check_wifi_connected(network_id, wifi_dev, props)
                             ):
                                 return TrialResult(connected=True, reason=None)
                             if state == NM_DEVICE_STATE_FAILED:
