@@ -295,7 +295,7 @@ class TestMassReview4Findings:
                 # Simulate another provisioning process writing the last station concurrently!
                 lp = ledger.ledger_path_for_batch(batch_file)
                 sid = ledger.generate_uuid7()
-                ledger.record_started(
+                ledger.record_write_started(
                     lp,
                     batch_id="series-2027",
                     station_id=sid,
@@ -304,7 +304,7 @@ class TestMassReview4Findings:
                     bundle_release=built.release,
                     bundle_sha256=built.bundle_sha256,
                 )
-                ledger.record_written(
+                ledger.record_write_completed(
                     lp,
                     batch_id="series-2027",
                     station_id=sid,

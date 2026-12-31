@@ -655,7 +655,8 @@ class SeriesDisplay:
 
 def format_series_summary_table(result: SeriesWriteResult) -> str:
     """Format the R5 end-of-series table (written, failed, left over, speeds, throughput)."""
-    lines: list[str] = [f"Series summary ({result.batch_id}, source={result.source}):"]
+    clean_batch_id = sanitize_terminal_text(result.batch_id)
+    lines: list[str] = [f"Series summary ({clean_batch_id}, source={result.source}):"]
     lines.append("")
 
     # Written table
@@ -664,8 +665,11 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
         lines.append("  SLOT          STATION                   ID       TIME     MB/s")
         lines.append("  ------------  ------------------------  -------  -------  ------")
         for rec in result.written:
+            clean_slot = sanitize_terminal_text(rec.slot)
+            clean_station = sanitize_terminal_text(rec.station_name)
+            clean_short = sanitize_terminal_text(rec.short_id)
             lines.append(
-                f"  {rec.slot:<12}  {rec.station_name:<24}  …{rec.short_id:<6}  "
+                f"  {clean_slot:<12}  {clean_station:<24}  …{clean_short:<6}  "
                 f"{rec.seconds:6.1f}s  {rec.mb_per_s:6.1f}"
             )
     else:
@@ -678,8 +682,10 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
         lines.append("  SLOT          STATION                   REASON")
         lines.append("  ------------  ------------------------  ------------------------------")
         for fail in result.failed:
-            st_lbl = fail.station_name or "-"
-            lines.append(f"  {fail.slot:<12}  {st_lbl:<24}  {fail.reason}")
+            clean_slot = sanitize_terminal_text(fail.slot)
+            st_lbl = sanitize_terminal_text(fail.station_name or "-")
+            clean_reason = sanitize_terminal_text(fail.reason)
+            lines.append(f"  {clean_slot:<12}  {st_lbl:<24}  {clean_reason}")
     else:
         lines.append("  (none)")
 
@@ -688,12 +694,15 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
         lines.append("")
         lines.append(f"Left untouched (not eligible under D3, {len(result.rejected)}):")
         for rej in result.rejected:
-            lines.append(f"  {rej.slot:<12}  {rej.device_path}  {rej.reason}")
+            clean_slot = sanitize_terminal_text(rej.slot)
+            clean_dev = sanitize_terminal_text(rej.device_path)
+            clean_reason = sanitize_terminal_text(rej.reason)
+            lines.append(f"  {clean_slot:<12}  {clean_dev}  {clean_reason}")
 
     # Left over
     lines.append("")
     if result.left_over:
-        preview = ", ".join(result.left_over[:10])
+        preview = ", ".join(sanitize_terminal_text(n) for n in result.left_over[:10])
         more = f" (+{len(result.left_over) - 10} more)" if len(result.left_over) > 10 else ""
         lines.append(f"Left over ({len(result.left_over)}): {preview}{more}")
     else:
@@ -710,12 +719,13 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
     if result.mb_per_s_by_reader:
         lines.append("  MB/s per reader:")
         for slot_name, speed in sorted(result.mb_per_s_by_reader.items()):
-            lines.append(f"    {slot_name:<12}  {speed:6.1f} MB/s")
+            clean_slot = sanitize_terminal_text(slot_name)
+            lines.append(f"    {clean_slot:<12}  {speed:6.1f} MB/s")
     else:
         lines.append("  MB/s per reader: N/A")
 
     if result.labels_path is not None:
-        lines.append(f"  Labels CSV:     {result.labels_path}")
+        lines.append(f"  Labels CSV:     {sanitize_terminal_text(result.labels_path)}")
     if result.deadline_reached:
         lines.append("  Status:         ended at series time limit (deadline reached)")
     return "\n".join(lines)
@@ -770,6 +780,29 @@ def _reader_identity(disk: disks.DiskInfo, *, by_path_dir: Path) -> str:
     return disk.real_path
 
 
+def _inspect_bundle_bootloader_for_prompt(
+    root_img: Path,
+    *,
+    bootloader_config_path: Path,
+    python_runner: disks.SubprocessRunner,
+    redactor: SecretRedactor,
+) -> tuple[tuple[str, str] | None, str | None]:
+    """Return ``((date, sha256), None)`` or ``(None, reason)`` for the readers prompt."""
+    try:
+        payload = bootloader.extract_bootloader_from_root_img(root_img, redactor=redactor)
+        with staging.private_staging_dir(prefix="silvasonic-bootloader-") as priv_root:
+            built = bootloader.build_bootloader_staging_dir(
+                payload,
+                priv_root,
+                config_path=bootloader_config_path,
+                runner=python_runner,
+                redactor=redactor,
+            )
+            return (built.date, built.sha256), None
+    except bootloader.BootloaderError as exc:
+        return None, sanitize_terminal_text(redactor.redact(str(exc)))
+
+
 def _compute_bundle_bootloader_sha(
     root_img: Path,
     *,
@@ -778,19 +811,13 @@ def _compute_bundle_bootloader_sha(
     redactor: SecretRedactor,
 ) -> tuple[str, str] | None:
     """Return ``(date, sha256)`` of the bundle's configured bootloader, or ``None`` if absent."""
-    try:
-        payload = bootloader.extract_bootloader_from_root_img(root_img, redactor=redactor)
-    except bootloader.BootloaderError:
-        return None
-    with staging.private_staging_dir(prefix="silvasonic-bootloader-") as priv_root:
-        built = bootloader.build_bootloader_staging_dir(
-            payload,
-            priv_root,
-            config_path=bootloader_config_path,
-            runner=python_runner,
-            redactor=redactor,
-        )
-        return built.date, built.sha256
+    bl_meta, _err = _inspect_bundle_bootloader_for_prompt(
+        root_img,
+        bootloader_config_path=bootloader_config_path,
+        python_runner=python_runner,
+        redactor=redactor,
+    )
+    return bl_meta
 
 
 def _build_series_confirmation_prompt(
@@ -804,6 +831,7 @@ def _build_series_confirmation_prompt(
     bootloader_mode: bootloader.BootloaderMode | None = None,
     readers_bl_info: tuple[int, str, str] | None = None,
     readers_bundle_has_bl: bool = True,
+    readers_bl_error: str | None = None,
     batch_path: Path,
 ) -> str:
     """Build the single initial confirmation prompt for ``write-many`` (D2, D3, D3a)."""
@@ -838,7 +866,16 @@ def _build_series_confirmation_prompt(
                 f"bundle's bootloader ({bl_date}, sha256={bl_sha[:12]}...)."
             )
         elif not readers_bundle_has_bl:
-            lines.append("Bootloaders:   0 board(s) verified (bundle does not contain rpi-eeprom).")
+            if (
+                readers_bl_error
+                and "does not contain the Raspberry Pi 5 bootloader files (rpi-eeprom)"
+                not in readers_bl_error
+            ):
+                lines.append(f"Bootloaders:   0 board(s) verified ({readers_bl_error}).")
+            else:
+                lines.append(
+                    "Bootloaders:   0 board(s) verified (bundle does not contain rpi-eeprom)."
+                )
         lines.append(
             "WARNING:       A Raspberry Pi 5 without this bundle's bootloader may not start. "
             "write-many --source readers cannot check more because a card does not know its "
@@ -1044,6 +1081,7 @@ def write_many(
     )
     readers_bl_info: tuple[int, str, str] | None = None
     readers_bundle_has_bl = True
+    readers_bl_error: str | None = None
 
     if source == "usb":
         rpiboot_bin = shutil.which("rpiboot")
@@ -1055,7 +1093,7 @@ def write_many(
                 prepared.root_img_path, redactor=redactor
             )
     else:
-        bl_meta = _compute_bundle_bootloader_sha(
+        bl_meta, readers_bl_error = _inspect_bundle_bootloader_for_prompt(
             prepared.root_img_path,
             bootloader_config_path=bootloader_config_path,
             python_runner=python_runner,
@@ -1084,6 +1122,7 @@ def write_many(
         bootloader_mode=effective_bl_mode if source == "usb" else None,
         readers_bl_info=readers_bl_info,
         readers_bundle_has_bl=readers_bundle_has_bl,
+        readers_bl_error=readers_bl_error,
         batch_path=batch_path,
     )
     answer = ask(prompt).strip().lower()
@@ -1285,6 +1324,7 @@ def write_many(
                     sys_usb_root=sys_usb_root,
                     sys_block_root=sys_block_root,
                     by_path_dir=by_path_dir,
+                    settle_s=settle_s,
                     poll_interval_s=poll_interval_s,
                     monotonic=monotonic,
                     sleep_fn=sleep_fn,
@@ -1538,6 +1578,7 @@ def _run_readers_loop(
     sys_usb_root: Path,
     sys_block_root: Path,
     by_path_dir: Path,
+    settle_s: float,
     poll_interval_s: float,
     monotonic: Callable[[], float],
     sleep_fn: Callable[[float], None],
@@ -1578,6 +1619,8 @@ def _run_readers_loop(
     reader_numbers: dict[str, int] = {}
     next_reader_num = 1
     active_threads: dict[str, threading.Thread] = {}
+    pending_settle: dict[str, tuple[float, str, int]] = {}
+    batch_exhausted = [False]
     idle_polls = 0
     last_poll_warning: str | None = None
 
@@ -1607,12 +1650,13 @@ def _run_readers_loop(
             continue
         slot_lbl = _slot_label(rid)
         reason = "present before confirmation; remove and re-insert to write"
+        clean_dev = sanitize_terminal_text(redactor.redact(d.path))
         reader_state[rid] = "baseline_occupied"
         rejected_records.append(
             SeriesRejectedRecord(
                 slot=slot_lbl,
                 reader_id=rid,
-                device_path=d.path,
+                device_path=clean_dev,
                 reason=reason,
             )
         )
@@ -1624,7 +1668,7 @@ def _run_readers_loop(
             percent=None,
             detail=f"left untouched: {reason}",
             event_kind="rejected",
-            extra_json={"device": d.path, "reason": reason},
+            extra_json={"device": clean_dev, "reason": reason},
         )
 
     def _worker_inspect_and_write_reader(
@@ -1690,13 +1734,15 @@ def _run_readers_loop(
             inspection.disk, blank_probe, source="readers"
         )
         if ineligible_reason is not None:
+            clean_reason = sanitize_terminal_text(redactor.redact(ineligible_reason))
+            clean_dev = sanitize_terminal_text(redactor.redact(inspection.disk.path))
             with state_lock:
                 rejected_records.append(
                     SeriesRejectedRecord(
                         slot=slot_lbl,
                         reader_id=rid,
-                        device_path=inspection.disk.path,
-                        reason=ineligible_reason,
+                        device_path=clean_dev,
+                        reason=clean_reason,
                     )
                 )
                 reader_state[rid] = "awaiting_removal"
@@ -1706,9 +1752,9 @@ def _run_readers_loop(
                 station="-",
                 step="rejected",
                 percent=None,
-                detail=f"left untouched: {ineligible_reason}",
+                detail=f"left untouched: {clean_reason}",
                 event_kind="rejected",
-                extra_json={"device": inspection.disk.path, "reason": ineligible_reason},
+                extra_json={"device": clean_dev, "reason": clean_reason},
             )
             return
 
@@ -1724,6 +1770,7 @@ def _run_readers_loop(
             return
 
         # R2: claim station under ledger lock BEFORE a byte is written.
+        exhausted_here = False
         with state_lock:
             if (len(written_records) + len(in_flight_station_names)) >= target_count:
                 reader_state[rid] = "idle"
@@ -1735,10 +1782,24 @@ def _run_readers_loop(
                 in_flight_names=tuple(in_flight_station_names),
             )
             if reservation is None:
+                batch_exhausted[0] = True
                 reader_state[rid] = "idle"
-                return
-            in_flight_station_names.add(reservation.name)
-            reader_state[rid] = "writing"
+                exhausted_here = True
+            else:
+                in_flight_station_names.add(reservation.name)
+                reader_state[rid] = "writing"
+        if exhausted_here:
+            display.update_slot(
+                slot=slot_lbl,
+                reader_id=rid,
+                station="-",
+                step="exhausted",
+                percent=None,
+                detail="no unclaimed stations left in batch; card left untouched",
+                event_kind="exhausted",
+            )
+            return
+        assert reservation is not None
 
         display.update_slot(
             slot=slot_lbl,
@@ -1845,6 +1906,7 @@ def _run_readers_loop(
         except writer.SudoAuthRequiredError:
             active_sudo.mark_reauth_needed()
             with state_lock:
+                batch_exhausted[0] = False
                 reader_state[rid] = "idle"
             display.update_slot(
                 slot=slot_lbl,
@@ -1860,6 +1922,7 @@ def _run_readers_loop(
             if isinstance(exc, KeyboardInterrupt):
                 reason = reason or "interrupted"
             with state_lock:
+                batch_exhausted[0] = False
                 failed_records.append(
                     SeriesFailedRecord(
                         slot=slot_lbl,
@@ -1898,6 +1961,7 @@ def _run_readers_loop(
 
         with state_lock:
             done_so_far = len(written_records)
+            is_exhausted = batch_exhausted[0]
 
         if budget.expired():
             deadline_reached_flag[0] = True
@@ -1923,6 +1987,28 @@ def _run_readers_loop(
         # password is never requested after Ctrl-C or after the last station finishes.
         if (soft_stop or done_so_far >= target_count) and not active_threads:
             return
+        if is_exhausted and not active_threads:
+            rem_now, _ = ledger.count_remaining_stations(
+                lp, batch_id=spec.batch_id, candidates=candidates
+            )
+            if rem_now == 0:
+                display.emit_event(
+                    {
+                        "event": "exhausted",
+                        "message": (
+                            "No unclaimed stations remain in batch (all stations written or "
+                            "claimed by another process); ending series."
+                        ),
+                    },
+                    plain_message=(
+                        "No unclaimed stations remain in batch (all stations written or "
+                        "claimed by another process); ending series."
+                    ),
+                )
+                return
+            with state_lock:
+                batch_exhausted[0] = False
+                is_exhausted = False
 
         if not handle_sudo_reauth(active_threads):
             for thr in list(active_threads.values()):
@@ -1994,9 +2080,16 @@ def _run_readers_loop(
                             detail="insert next card",
                         )
 
+        # Drop settle timers for removed or no-longer-idle readers.
+        with state_lock:
+            for s_rid in list(pending_settle):
+                if s_rid not in present_media or reader_state.get(s_rid, "idle") != "idle":
+                    del pending_settle[s_rid]
+
         started_any = False
         if (
             not soft_stop
+            and not is_exhausted
             and not active_sudo.reauth_needed
             and (done_so_far + len(active_threads)) < target_count
             and len(active_threads) < parallel
@@ -2015,7 +2108,19 @@ def _run_readers_loop(
                 if disk.has_swap() or disk.has_dm_crypt_lvm_holder() or disk.system_mountpoints():
                     with state_lock:
                         reader_state[rid] = "baseline_occupied"
+                    pending_settle.pop(rid, None)
                     continue
+
+                # D1/R10: let udev and desktop automounters settle before inspecting a card,
+                # matching `write` and `--source usb`, without blocking sibling readers.
+                if settle_s > 0.0:
+                    entry = pending_settle.get(rid)
+                    if entry is None or entry[1] != disk.real_path or entry[2] != disk.size_bytes:
+                        pending_settle[rid] = (monotonic(), disk.real_path, disk.size_bytes)
+                        continue
+                    if (monotonic() - entry[0]) < settle_s:
+                        continue
+                    del pending_settle[rid]
 
                 slot_lbl = _slot_label(rid)
                 with state_lock:
@@ -2030,7 +2135,7 @@ def _run_readers_loop(
                 thr.start()
                 started_any = True
 
-        if started_any or active_threads:
+        if started_any or active_threads or (pending_settle and not soft_stop and not is_exhausted):
             idle_polls = 0
         else:
             idle_polls += 1
@@ -2126,6 +2231,7 @@ def _run_usb_loop(
     paused_usb_disk_boards: list[
         tuple[bootloader.UsbBootBoard, bootloader.BootloaderOutcome | None, disks.DiskInfo]
     ] = []
+    batch_exhausted = [False]
     idle_polls = 0
     last_poll_warning: str | None = None
 
@@ -2412,13 +2518,16 @@ def _run_usb_loop(
                 inspection.disk, blank_probe, source="usb"
             )
             if ineligible_reason is not None:
-                reason = f"port {returned_board.usb_port}: {ineligible_reason}"
+                reason = sanitize_terminal_text(
+                    redactor.redact(f"port {returned_board.usb_port}: {ineligible_reason}")
+                )
+                clean_dev = sanitize_terminal_text(redactor.redact(inspection.disk.path))
                 with state_lock:
                     rejected_records.append(
                         SeriesRejectedRecord(
                             slot=slot_lbl,
                             reader_id=returned_board.usb_port,
-                            device_path=inspection.disk.path,
+                            device_path=clean_dev,
                             reason=reason,
                         )
                     )
@@ -2431,7 +2540,7 @@ def _run_usb_loop(
                     percent=None,
                     detail=f"left untouched: {reason}",
                     event_kind="rejected",
-                    extra_json={"device": inspection.disk.path, "reason": reason},
+                    extra_json={"device": clean_dev, "reason": reason},
                 )
                 return
 
@@ -2603,6 +2712,8 @@ def _run_usb_loop(
                 with contextlib.suppress(ledger.LedgerError):
                     ledger.release_station_reservation(lp, reservation.name)
             with state_lock:
+                if not handed_to_writer or serial_key not in finished_board_serials:
+                    batch_exhausted[0] = False
                 in_flight_station_names.discard(reservation.name)
                 active_board_serials.discard(serial_key)
 
@@ -2620,6 +2731,7 @@ def _run_usb_loop(
 
         with state_lock:
             done_so_far = len(written_records)
+            is_exhausted = batch_exhausted[0]
 
         if budget.expired():
             deadline_reached_flag[0] = True
@@ -2645,6 +2757,28 @@ def _run_usb_loop(
         # password is never requested after Ctrl-C or after the last station finishes.
         if (soft_stop or done_so_far >= target_count) and not active_threads:
             return
+        if is_exhausted and not active_threads:
+            rem_now, _ = ledger.count_remaining_stations(
+                lp, batch_id=spec.batch_id, candidates=candidates
+            )
+            if rem_now == 0:
+                display.emit_event(
+                    {
+                        "event": "exhausted",
+                        "message": (
+                            "No unclaimed stations remain in batch (all stations written or "
+                            "claimed by another process); ending series."
+                        ),
+                    },
+                    plain_message=(
+                        "No unclaimed stations remain in batch (all stations written or "
+                        "claimed by another process); ending series."
+                    ),
+                )
+                return
+            with state_lock:
+                batch_exhausted[0] = False
+                is_exhausted = False
 
         if not handle_sudo_reauth(active_threads):
             for thr in list(active_threads.values()):
@@ -2685,6 +2819,7 @@ def _run_usb_loop(
         started_any = False
         if (
             not soft_stop
+            and not is_exhausted
             and not active_sudo.reauth_needed
             and (done_so_far + len(active_threads)) < target_count
             and len(active_threads) < parallel
@@ -2710,6 +2845,7 @@ def _run_usb_loop(
                         in_flight_names=tuple(in_flight_station_names),
                     )
                     if reservation is None:
+                        batch_exhausted[0] = True
                         break
                     paused_usb_disk_boards.pop(0)
                     in_flight_station_names.add(reservation.name)
@@ -2732,6 +2868,8 @@ def _run_usb_loop(
                     break
                 skey = board.serial.strip().lower()
                 with state_lock:
+                    if batch_exhausted[0]:
+                        break
                     if skey in finished_board_serials or skey in active_board_serials:
                         continue
                     if any(b.serial.strip().lower() == skey for b, _, _ in paused_usb_disk_boards):
@@ -2745,6 +2883,7 @@ def _run_usb_loop(
                         in_flight_names=tuple(in_flight_station_names),
                     )
                     if reservation is None:
+                        batch_exhausted[0] = True
                         break
                     in_flight_station_names.add(reservation.name)
                     active_board_serials.add(skey)

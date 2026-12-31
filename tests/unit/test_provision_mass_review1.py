@@ -781,6 +781,7 @@ class TestMassReview1Findings:
                 child_runner=_hung_child,
                 output_stream=io.StringIO(),
                 is_tty=False,
+                settle_s=0.0,
                 poll_interval_s=1.0,
                 monotonic=lambda: now["t"],
                 sleep_fn=_sleep,

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import select
 import shutil
 import subprocess
@@ -486,11 +487,70 @@ def _run_sudo_child_json(
             if stop_check is not None and hasattr(popen.stderr, "fileno"):
                 with contextlib.suppress(OSError, ValueError):
                     err_fd = popen.stderr.fileno()
+            err_buf = bytearray()
+
+            def _flush_err_buf() -> None:
+                if err_buf:
+                    _consume_stderr_line(bytes(err_buf))
+                    err_buf.clear()
+
+            def _drain_err_fd_once(fd: int) -> bool:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    _flush_err_buf()
+                    return False
+                if not chunk:
+                    _flush_err_buf()
+                    return False
+                err_buf.extend(chunk)
+                while True:
+                    nl = err_buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    raw_line = bytes(err_buf[: nl + 1])
+                    del err_buf[: nl + 1]
+                    _consume_stderr_line(raw_line)
+                return True
+
+            def _drain_err_fd_until_eof(fd: int, *, timeout_s: float) -> None:
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
+                    remaining = max(0.01, deadline - time.monotonic())
+                    try:
+                        ready_tail, _, _ = select.select([fd], [], [], min(0.1, remaining))
+                    except OSError:
+                        break
+                    if ready_tail:
+                        if not _drain_err_fd_once(fd):
+                            return
+                    elif popen.poll() is not None:
+                        # Child exited; drain any bytes still sitting in the kernel pipe.
+                        while True:
+                            try:
+                                r_final, _, _ = select.select([fd], [], [], 0.0)
+                            except OSError:
+                                break
+                            if not r_final or not _drain_err_fd_once(fd):
+                                break
+                        _flush_err_buf()
+                        return
+                _flush_err_buf()
+
             try:
                 if err_fd is not None:
                     while True:
                         if stop_check is not None and stop_check():
                             stop_child_via_stdin_and_signal(popen)
+                            # Drain any buffered/in-flight stderr lines (including
+                            # CHILD_WRITE_STARTED_MARKER) before judging saw_write_started.
+                            _drain_err_fd_until_eof(err_fd, timeout_s=2.0)
+                            if popen.poll() is None:
+                                with contextlib.suppress(OSError):
+                                    popen.kill()
+                                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                                    popen.wait(timeout=1.0)
+                                _drain_err_fd_until_eof(err_fd, timeout_s=0.5)
                             break
                         try:
                             ready, _, _ = select.select([err_fd], [], [], 0.2)
@@ -498,14 +558,11 @@ def _run_sudo_child_json(
                             break
                         if not ready:
                             if popen.poll() is not None:
-                                for tail_line in popen.stderr:
-                                    _consume_stderr_line(tail_line)
+                                _drain_err_fd_until_eof(err_fd, timeout_s=0.5)
                                 break
                             continue
-                        raw_line = popen.stderr.readline()
-                        if not raw_line:
+                        if not _drain_err_fd_once(err_fd):
                             break
-                        _consume_stderr_line(raw_line)
                 else:
                     for raw_line in popen.stderr:
                         _consume_stderr_line(raw_line)
@@ -531,14 +588,19 @@ def _run_sudo_child_json(
                         raw_line = next(popen.stderr)
                         consecutive_kbi = 0
                     except StopIteration:
+                        _flush_err_buf()
                         break
                     except KeyboardInterrupt:
                         consecutive_kbi += 1
                         if popen.poll() is not None and consecutive_kbi >= 2:
+                            _flush_err_buf()
                             break
                         if popen.poll() is None and progress_fn is not None:
                             progress_fn(f"Still waiting for privileged {label} child to finish...")
                         continue
+                    if err_buf:
+                        raw_line = bytes(err_buf) + raw_line
+                        err_buf.clear()
                     _consume_stderr_line(raw_line)
                 wait_rounds = 0
                 while (
