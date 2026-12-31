@@ -16,8 +16,9 @@ import json
 import os
 import re
 import stat
+import threading
 import uuid
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -76,6 +77,9 @@ _ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
         "bundle_sha256",
         "medium",
         "previous_medium",
+        "way",
+        "board_serial_suffix",
+        "bootloader",
         "token_id",
         "token_prefix",
         "token_status",
@@ -87,6 +91,11 @@ _ALLOWED_EVENT_KEYS: frozenset[str] = frozenset(
         "attempt_id",
     }
 )
+
+ProvisionWay = Literal["usb", "reader"]
+_BOOTLOADER_DATE_RE: re.Pattern[str] = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_BOOTLOADER_SHA_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
+_BOARD_SUFFIX_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9]{1,12}$")
 
 
 class LedgerError(RuntimeError):
@@ -151,6 +160,63 @@ class MediumRecord:
 
 
 @dataclass(frozen=True)
+class BootloaderRecord:
+    """Non-secret bootloader update outcome recorded in the ledger (usb1, D3, R5)."""
+
+    status: Literal["written", "skipped"]
+    date: str | None = None
+    sha256: str | None = None
+    reason: Literal["already_current", "never"] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        out: dict[str, Any] = {"status": self.status}
+        if self.date is not None:
+            out["date"] = self.date
+        if self.sha256 is not None:
+            out["sha256"] = self.sha256
+        if self.reason is not None:
+            out["reason"] = self.reason
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BootloaderRecord:
+        """Validate and parse a :class:`BootloaderRecord`."""
+        extra = set(data) - {"status", "date", "sha256", "reason"}
+        if extra:
+            raise ValueError(f"unexpected bootloader keys: {sorted(extra)}")
+        raw_status = data.get("status")
+        if raw_status == "written":
+            status: Literal["written", "skipped"] = "written"
+        elif raw_status == "skipped":
+            status = "skipped"
+        else:
+            raise ValueError(f"invalid bootloader.status: {raw_status!r}")
+        raw_date = data.get("date")
+        date_val: str | None = None
+        if raw_date is not None:
+            if not isinstance(raw_date, str) or not _BOOTLOADER_DATE_RE.fullmatch(raw_date):
+                raise ValueError(f"invalid bootloader.date: {raw_date!r}")
+            date_val = raw_date
+        raw_sha = data.get("sha256")
+        sha_val: str | None = None
+        if raw_sha is not None:
+            if not isinstance(raw_sha, str) or not _BOOTLOADER_SHA_RE.fullmatch(raw_sha.lower()):
+                raise ValueError(f"invalid bootloader.sha256: {raw_sha!r}")
+            sha_val = raw_sha.lower()
+        raw_reason = data.get("reason")
+        reason_val: Literal["already_current", "never"] | None = None
+        if raw_reason is not None:
+            if raw_reason == "already_current":
+                reason_val = "already_current"
+            elif raw_reason == "never":
+                reason_val = "never"
+            else:
+                raise ValueError(f"invalid bootloader.reason: {raw_reason!r}")
+        return cls(status=status, date=date_val, sha256=sha_val, reason=reason_val)
+
+
+@dataclass(frozen=True)
 class LedgerEvent:
     """One append-only event line in ``<batch>.ledger.jsonl``."""
 
@@ -163,6 +229,9 @@ class LedgerEvent:
     bundle_sha256: str | None = None
     medium: MediumRecord | None = None
     previous_medium: MediumRecord | None = None
+    way: ProvisionWay | None = None
+    board_serial_suffix: str | None = None
+    bootloader: BootloaderRecord | None = None
     token_id: str | None = None
     token_prefix: str | None = None
     token_status: str | None = None
@@ -198,6 +267,12 @@ class LedgerEvent:
         }
         if self.previous_medium is not None:
             out["previous_medium"] = self.previous_medium.to_dict()
+        if self.way is not None:
+            out["way"] = self.way
+        if self.board_serial_suffix is not None:
+            out["board_serial_suffix"] = self.board_serial_suffix
+        if self.bootloader is not None:
+            out["bootloader"] = self.bootloader.to_dict()
         if self.attempt_id is not None:
             out["attempt_id"] = self.attempt_id
         if self.token_may_exist_on_server:
@@ -254,6 +329,32 @@ class LedgerEvent:
                 raise ValueError("previous_medium must be an object or null")
             previous_medium = MediumRecord.from_dict(raw_prev_medium)
 
+        raw_way = data.get("way")
+        way: ProvisionWay | None = None
+        if raw_way is not None:
+            if raw_way == "usb":
+                way = "usb"
+            elif raw_way == "reader":
+                way = "reader"
+            else:
+                raise ValueError(f"invalid ledger way: {raw_way!r}")
+
+        raw_board_suffix = data.get("board_serial_suffix")
+        board_serial_suffix: str | None = None
+        if raw_board_suffix is not None:
+            if not isinstance(raw_board_suffix, str) or not _BOARD_SUFFIX_RE.fullmatch(
+                raw_board_suffix
+            ):
+                raise ValueError(f"invalid ledger board_serial_suffix: {raw_board_suffix!r}")
+            board_serial_suffix = raw_board_suffix
+
+        raw_bootloader = data.get("bootloader")
+        bootloader: BootloaderRecord | None = None
+        if raw_bootloader is not None:
+            if not isinstance(raw_bootloader, Mapping):
+                raise ValueError("bootloader must be an object or null")
+            bootloader = BootloaderRecord.from_dict(raw_bootloader)
+
         raw_unrevoked = data.get("unrevoked_token_ids")
         unrevoked_token_ids: tuple[str, ...] = ()
         if raw_unrevoked is not None:
@@ -306,6 +407,9 @@ class LedgerEvent:
             ),
             medium=medium,
             previous_medium=previous_medium,
+            way=way,
+            board_serial_suffix=board_serial_suffix,
+            bootloader=bootloader,
             token_id=data.get("token_id") if isinstance(data.get("token_id"), str) else None,
             token_prefix=(
                 data.get("token_prefix") if isinstance(data.get("token_prefix"), str) else None
@@ -496,7 +600,9 @@ def _write_active_claims_unlocked(
     ledger_path: Path, claims: Mapping[str, Mapping[str, Any]]
 ) -> None:
     claims_path = _claims_path_for_ledger(ledger_path)
-    tmp_path = claims_path.with_name(f"{claims_path.name}.tmp.{os.getpid()}")
+    tmp_path = claims_path.with_name(
+        f"{claims_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    )
     payload = (json.dumps(dict(claims), sort_keys=True) + "\n").encode("utf-8")
     try:
         fd = os.open(
@@ -543,20 +649,24 @@ def _clear_active_claim_unlocked(ledger_path: Path, station_name: str) -> None:
         _write_active_claims_unlocked(ledger_path, claims)
 
 
+_LEDGER_THREAD_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def _exclusive_ledger_lock(ledger_path: Path) -> Generator[None]:
-    """Acquire an inter-process exclusive ``flock`` on the ledger's lock file."""
+    """Acquire an intra-process and inter-process exclusive lock on the ledger."""
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _lock_path_for_ledger(ledger_path)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with _LEDGER_THREAD_LOCK:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
-            yield
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+            os.close(fd)
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -1001,18 +1111,176 @@ def _prior_interrupted_medium_serials(
     return tuple(dict.fromkeys(serials))
 
 
+def peek_station_for_write(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str | None = None,
+    in_flight_names: Collection[str] = (),
+) -> tuple[str, str, str | None] | None:
+    """Read-only pre-check of station availability before touching any board (R11 L2).
+
+    Never creates or writes ``.claims.json`` or any lock file; the real atomic
+    reservation stays in :func:`reserve_station_for_write`.
+    """
+    events = _read_ledger_unlocked(ledger_path) if ledger_path.exists() else []
+    for ev in events:
+        if ev.batch_id != batch_id:
+            raise LedgerError(
+                f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+            )
+    claims = read_claims_readonly(ledger_path)
+    live_claims = {cname for cname, centry in claims.items() if _is_live_claim_entry(centry)}
+    live_claims.update(in_flight_names)
+
+    events_by_name: dict[str, list[LedgerEvent]] = {}
+    host_owner: dict[str, str] = {}
+    for ev in events:
+        events_by_name.setdefault(ev.name, []).append(ev)
+        host_owner[ev.host.lower()] = ev.name
+
+    if station_name is not None:
+        matched = [(n, h) for n, h in candidates if n == station_name]
+        if not matched:
+            raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+        name, host = matched[0]
+        if name in live_claims:
+            owner_pid = claims[name]["pid"]
+            raise LedgerError(
+                f"station {name!r} has an active claim held by live process {owner_pid}"
+            )
+        existing_host_owner = host_owner.get(host.lower())
+        if existing_host_owner is not None and existing_host_owner != name:
+            raise LedgerError(
+                f"host {host!r} already belongs to station {existing_host_owner!r} in ledger"
+            )
+        st_events = events_by_name.get(name, [])
+        if st_events:
+            last = st_events[-1]
+            if last.host.lower() != host.lower():
+                raise LedgerError(
+                    f"station {name!r} is recorded with host {last.host!r}, not {host!r}"
+                )
+            if last.event == "retired":
+                raise LedgerError(f"station {name!r} is retired and cannot be written")
+            last_completed = _last_completed_event(st_events)
+            if last_completed is not None:
+                raise LedgerError(
+                    f"station {name!r} is already {last_completed.event} in the ledger; "
+                    "use 'replace' to replace its medium"
+                )
+            if last.event != "started":
+                raise LedgerError(f"station {name!r} has unexpected ledger state {last.event!r}")
+            return name, host, last.station_id
+        claim_entry = claims.get(name)
+        claimed_sid = (
+            claim_entry.get("station_id")
+            if claim_entry is not None and isinstance(claim_entry.get("station_id"), str)
+            else None
+        )
+        return name, host, claimed_sid
+
+    # Auto-pick order mirrors reserve_station_for_write: interrupted started, claimed-sid, new.
+    for name, host in candidates:
+        if name in live_claims:
+            continue
+        st_events = events_by_name.get(name, [])
+        if (
+            st_events
+            and st_events[-1].event == "started"
+            and _last_completed_event(st_events) is None
+        ):
+            if st_events[-1].host.lower() != host.lower():
+                continue
+            return name, host, st_events[-1].station_id
+
+    for name, host in candidates:
+        if name in live_claims:
+            continue
+        if events_by_name.get(name):
+            continue
+        claim_entry = claims.get(name)
+        claimed_sid = (
+            claim_entry.get("station_id")
+            if claim_entry is not None and isinstance(claim_entry.get("station_id"), str)
+            else None
+        )
+        if claimed_sid is not None:
+            return name, host, claimed_sid
+
+    for name, host in candidates:
+        if name in live_claims:
+            continue
+        if events_by_name.get(name):
+            continue
+        existing_host_owner = host_owner.get(host.lower())
+        if existing_host_owner is not None and existing_host_owner != name:
+            continue
+        return name, host, None
+
+    return None
+
+
+def peek_station_for_replace(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    station_name: str,
+    allow_reported_started: bool = False,
+) -> tuple[str, str, str]:
+    """Read-only pre-check of station eligibility for ``replace`` before touching a board (L2)."""
+    completed_kinds = {"written", "enrolled", "delivered", "replaced"}
+    events = _read_ledger_unlocked(ledger_path) if ledger_path.exists() else []
+    for ev in events:
+        if ev.batch_id != batch_id:
+            raise LedgerError(
+                f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+            )
+    claims = read_claims_readonly(ledger_path)
+    matched = [(n, h) for n, h in candidates if n == station_name]
+    if not matched:
+        raise LedgerError(f"station {station_name!r} is not listed in batch {batch_id!r}")
+    name, host = matched[0]
+    active = claims.get(name)
+    if _is_live_claim_entry(active):
+        assert active is not None
+        raise LedgerError(
+            f"station {name!r} has an active claim held by live process {active['pid']}"
+        )
+    st_events = [ev for ev in events if ev.name == name]
+    if not st_events:
+        raise LedgerError(
+            f"station {name!r} has never been written in the ledger and cannot be replaced"
+        )
+    last = st_events[-1]
+    if last.host.lower() != host.lower():
+        raise LedgerError(f"station {name!r} is recorded with host {last.host!r}, not {host!r}")
+    if last.event == "retired":
+        raise LedgerError(f"station {name!r} is retired and cannot be replaced")
+    completed_indices = [idx for idx, ev in enumerate(st_events) if ev.event in completed_kinds]
+    if not completed_indices and not allow_reported_started:
+        raise LedgerError(
+            f"station {name!r} has never finished writing; resume with 'write' instead of 'replace'"
+        )
+    return name, host, last.station_id
+
+
 def reserve_station_for_write(
     ledger_path: Path,
     *,
     batch_id: str,
     candidates: Sequence[tuple[str, str]],
     station_name: str | None = None,
+    in_flight_names: Collection[str] = (),
 ) -> StationReservation | None:
     """Atomically reserve one station in ``.claims.json`` without appending ``started`` yet.
 
-    This prevents two parallel ``write`` processes from picking the same station while
-    ensuring an early refusal (disk safety, operator decline, or fleet 409 conflict)
-    leaves zero ledger lines behind.
+    This prevents two parallel ``write`` processes (or parallel ``write-many``
+    workers in the same process via *in_flight_names*) from picking the same
+    station while ensuring an early refusal (disk safety, operator decline, or
+    fleet 409 conflict) leaves zero ledger lines behind.
     """
     with _exclusive_ledger_lock(ledger_path):
         events = _read_ledger_unlocked(ledger_path)
@@ -1023,6 +1291,7 @@ def reserve_station_for_write(
                 )
         claims = _read_active_claims_unlocked(ledger_path)
         live_claims = {cname for cname, centry in claims.items() if _is_live_claim_entry(centry)}
+        live_claims.update(in_flight_names)
 
         events_by_name: dict[str, list[LedgerEvent]] = {}
         host_owner: dict[str, str] = {}
@@ -1233,6 +1502,9 @@ def record_write_started(
     bundle_release: str | None,
     bundle_sha256: str | None,
     medium: MediumRecord | None = None,
+    way: ProvisionWay | None = None,
+    board_serial_suffix: str | None = None,
+    bootloader: BootloaderRecord | None = None,
     token_id: str | None = None,
     token_prefix: str | None = None,
     token_status: str | None = None,
@@ -1252,6 +1524,9 @@ def record_write_started(
         bundle_release=bundle_release,
         bundle_sha256=bundle_sha256,
         medium=medium,
+        way=way,
+        board_serial_suffix=board_serial_suffix,
+        bootloader=bootloader,
         token_id=token_id,
         token_prefix=token_prefix,
         token_status=token_status,
@@ -1278,6 +1553,9 @@ def record_write_completed(
     bundle_release: str,
     bundle_sha256: str,
     medium: MediumRecord,
+    way: ProvisionWay | None = None,
+    board_serial_suffix: str | None = None,
+    bootloader: BootloaderRecord | None = None,
     token_id: str | None = None,
     token_prefix: str | None = None,
     token_status: str | None = None,
@@ -1296,6 +1574,9 @@ def record_write_completed(
         bundle_release=bundle_release,
         bundle_sha256=bundle_sha256,
         medium=medium,
+        way=way,
+        board_serial_suffix=board_serial_suffix,
+        bootloader=bootloader,
         token_id=token_id,
         token_prefix=token_prefix,
         token_status=token_status,
@@ -1449,6 +1730,8 @@ def record_enrolled(
     bundle_release: str | None,
     bundle_sha256: str | None,
     medium: MediumRecord,
+    way: ProvisionWay | None = None,
+    board_serial_suffix: str | None = None,
     token_id: str,
     token_prefix: str,
     ssh_host_key_fingerprints: Mapping[str, str] | None = None,
@@ -1466,6 +1749,8 @@ def record_enrolled(
         bundle_release=bundle_release,
         bundle_sha256=bundle_sha256,
         medium=medium,
+        way=way,
+        board_serial_suffix=board_serial_suffix,
         token_id=token_id,
         token_prefix=token_prefix,
         token_status="minted",
@@ -1641,6 +1926,9 @@ def record_replaced(
     bundle_sha256: str,
     medium: MediumRecord,
     previous_medium: MediumRecord | None,
+    way: ProvisionWay | None = None,
+    board_serial_suffix: str | None = None,
+    bootloader: BootloaderRecord | None = None,
     token_id: str | None = None,
     token_prefix: str | None = None,
     token_status: str | None = None,
@@ -1661,6 +1949,9 @@ def record_replaced(
         bundle_sha256=bundle_sha256,
         medium=medium,
         previous_medium=previous_medium,
+        way=way,
+        board_serial_suffix=board_serial_suffix,
+        bootloader=bootloader,
         token_id=token_id,
         token_prefix=token_prefix,
         token_status=token_status,
@@ -1871,6 +2162,152 @@ def record_delivered(
         _append_event_unlocked(ledger_path, event, redactor=redactor)
         _release_active_claim_unlocked(ledger_path, name)
         return event, True
+
+
+@dataclass(frozen=True)
+class StationLabelRow:
+    """Non-secret label fields for one written station (mass1 R6)."""
+
+    name: str
+    host: str
+    group: str
+    short_id: str
+    written_at: str
+
+
+def count_remaining_stations(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    in_flight_names: Collection[str] = (),
+) -> tuple[int, list[str]]:
+    """Return ``(count, station_names)`` still eligible for ``write`` / ``write-many``."""
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        live_claims = {cname for cname, centry in claims.items() if _is_live_claim_entry(centry)}
+        live_claims.update(in_flight_names)
+
+        events_by_name: dict[str, list[LedgerEvent]] = {}
+        host_owner: dict[str, str] = {}
+        for ev in events:
+            events_by_name.setdefault(ev.name, []).append(ev)
+            host_owner[ev.host.lower()] = ev.name
+
+        remaining: list[str] = []
+        for name, host in candidates:
+            if name in live_claims:
+                continue
+            st_events = events_by_name.get(name, [])
+            if st_events:
+                last = st_events[-1]
+                if (
+                    last.event == "started"
+                    and _last_completed_event(st_events) is None
+                    and last.host.lower() == host.lower()
+                ):
+                    remaining.append(name)
+            elif host.lower() not in host_owner:
+                remaining.append(name)
+        return len(remaining), remaining
+
+
+def list_externally_held_stations(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    in_flight_names: Collection[str] = (),
+) -> list[str]:
+    """Return unfinished station names currently claimed by another live process."""
+    my_pid = os.getpid()
+    in_flight = set(in_flight_names)
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        external_claims = {
+            cname
+            for cname, centry in claims.items()
+            if _is_live_claim_entry(centry)
+            and cname not in in_flight
+            and centry.get("pid") != my_pid
+        }
+        if not external_claims:
+            return []
+
+        events_by_name: dict[str, list[LedgerEvent]] = {}
+        for ev in events:
+            events_by_name.setdefault(ev.name, []).append(ev)
+
+        held: list[str] = []
+        for name, _host in candidates:
+            if name not in external_claims:
+                continue
+            st_events = events_by_name.get(name, [])
+            if st_events and (
+                st_events[-1].event == "retired" or _last_completed_event(st_events) is not None
+            ):
+                continue
+            held.append(name)
+        return held
+
+
+def collect_written_station_labels(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    group: str,
+    batch_stations: Sequence[tuple[str, str]],
+) -> list[StationLabelRow]:
+    """Collect label rows for all written (non-retired) stations in batch order (R6)."""
+    events = read_ledger(ledger_path)
+    for ev in events:
+        if ev.batch_id != batch_id:
+            raise LedgerError(
+                f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+            )
+    events_by_name: dict[str, list[LedgerEvent]] = {}
+    for ev in events:
+        events_by_name.setdefault(ev.name, []).append(ev)
+
+    rows: list[StationLabelRow] = []
+    for name, _host in batch_stations:
+        st_events = events_by_name.get(name, [])
+        if not st_events:
+            continue
+        if st_events[-1].event == "retired":
+            continue
+        last_completed = _last_completed_event(st_events)
+        if last_completed is None:
+            continue
+        written_ts: str | None = None
+        for ev in reversed(st_events):
+            if ev.event in {"written", "replaced"}:
+                written_ts = ev.timestamp
+                break
+        if written_ts is None:
+            written_ts = last_completed.timestamp
+        rows.append(
+            StationLabelRow(
+                name=name,
+                host=last_completed.host,
+                group=group,
+                short_id=last_completed.station_id[-6:],
+                written_at=written_ts,
+            )
+        )
+    return rows
 
 
 def record_retired(
