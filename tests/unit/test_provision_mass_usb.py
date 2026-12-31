@@ -249,7 +249,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
 
         def _sleep(_dt: float) -> None:
             time.sleep(0.02)
-            now["t"] += 0.1
+            now["t"] += 0.02
             # Only replug board 1 AFTER board 2 has COMPLETELY finished writing!
             # Proves board 1 kept its station across replug while board 2 went on!
             with lock:
@@ -409,7 +409,9 @@ class TestUsbSeriesR0AndBootloaderD3a:
         lock = threading.Lock()
         active_disks: list[Any] = []
         now = {"t": 0.0}
+        good_disk_appeared = threading.Event()
         good_done = threading.Event()
+        real_start = time.monotonic()
 
         def _rpiboot_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
             ser = cmd[cmd.index("-i") + 1]
@@ -429,6 +431,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
                     active_disks.append(
                         _disk_for_usb_port(sd_good, name="sde", serial="G1", usb_port="1-3.4")
                     )
+                    good_disk_appeared.set()
                 # ser_none appends nothing -> 0 media!
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
@@ -450,6 +453,13 @@ class TestUsbSeriesR0AndBootloaderD3a:
         reconnected = {"done": False}
 
         def _sleep(_dt: float) -> None:
+            if not good_disk_appeared.is_set():
+                if (time.monotonic() - real_start) > 30.0:
+                    raise AssertionError(
+                        "good USB board did not reach rpiboot within 30 s of real time"
+                    )
+                good_disk_appeared.wait(timeout=0.02)
+                return
             time.sleep(0.02)
             now["t"] += 0.25
             # Reconnect ser_good on another USB port after finishing -> MUST NOT be taken again!
@@ -549,7 +559,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             output_stream=json_buf,
             poll_interval_s=0.0,
             monotonic=lambda: now["t"],
-            sleep_fn=lambda _dt: None,
+            sleep_fn=lambda _dt: time.sleep(0.02),
             install_sigint_handler=False,
             max_polls=2000,
         )
@@ -574,7 +584,7 @@ class TestUsbSeriesR0AndBootloaderD3a:
             is_tty=False,
             poll_interval_s=0.0,
             monotonic=lambda: now["t"],
-            sleep_fn=lambda _dt: None,
+            sleep_fn=lambda _dt: time.sleep(0.02),
             install_sigint_handler=False,
             max_polls=2000,
         )

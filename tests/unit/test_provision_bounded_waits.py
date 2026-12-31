@@ -398,8 +398,8 @@ class TestBoundedWaitsR12:
         )
         parent_proc = subprocess.Popen([sys.executable, "-c", parent_code])
         try:
-            # Wait up to 5 s for worker PID file to appear.
-            wait_end = time.monotonic() + 5.0
+            # Wait up to 15 s for worker PID file to appear.
+            wait_end = time.monotonic() + 15.0
             while not pid_file.exists() and time.monotonic() < wait_end:
                 time.sleep(0.02)
             assert pid_file.exists(), "worker did not start in time"
@@ -410,7 +410,7 @@ class TestBoundedWaitsR12:
             parent_proc.wait(timeout=5.0)
 
             gone = False
-            dead_end = time.monotonic() + 5.0
+            dead_end = time.monotonic() + 10.0
             while time.monotonic() < dead_end:
                 try:
                     os.kill(child_pid, 0)

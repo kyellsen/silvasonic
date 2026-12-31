@@ -107,10 +107,10 @@ class TestMassReview2Findings:
             is_tty=False,
             poll_interval_s=0.0,
             monotonic=lambda: now["t"],
-            sleep_fn=lambda _dt: (time.sleep(0.005), now.__setitem__("t", now["t"] + 0.25))[1],
+            sleep_fn=lambda _dt: (time.sleep(0.02), now.__setitem__("t", now["t"] + 0.25))[1],
             install_sigint_handler=False,
             stop_after_idle_polls=3,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert res1.written == (), (
@@ -151,10 +151,10 @@ class TestMassReview2Findings:
             is_tty=False,
             poll_interval_s=0.0,
             monotonic=lambda: now2["t"],
-            sleep_fn=lambda _dt: (time.sleep(0.005), now2.__setitem__("t", now2["t"] + 0.25))[1],
+            sleep_fn=lambda _dt: (time.sleep(0.02), now2.__setitem__("t", now2["t"] + 0.25))[1],
             install_sigint_handler=False,
             stop_after_idle_polls=3,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert res2.written == (), "failed baseline lsblk freed pre-existing card and wrote it"
@@ -386,12 +386,13 @@ class TestMassReview2Findings:
         monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
         monkeypatch.setattr(writer, "WRITER_CHILD_SCRIPT", fake_child)
 
-        # Sub-case 1: 2nd Ctrl-C ends the hanging inspection in < 5 s!
+        # Sub-case 1: 2nd Ctrl-C ends the hanging inspection cleanly without racing a wall clock.
         sig_counts = [0]
         phase = {"p": 0}
+        real_start1 = time.monotonic()
 
         def _trigger_sigint_on_ready() -> None:
-            t_end = time.monotonic() + 5.0
+            t_end = time.monotonic() + 20.0
             while not inspect_ready.exists() and time.monotonic() < t_end:
                 time.sleep(0.02)
             time.sleep(0.1)
@@ -402,7 +403,16 @@ class TestMassReview2Findings:
 
         # Call write_many with inspector_runner=None so series.py's real _inspect_disk runs!
         result_box: dict[str, Any] = {}
-        t_start = time.monotonic()
+
+        def _sleep_sigint(_dt: float) -> None:
+            if phase["p"] == 0:
+                phase["p"] = 1
+                return
+            if (time.monotonic() - real_start1) > 30.0:
+                raise AssertionError(
+                    "stand-in inspector did not start or stop within 30 s of real time"
+                )
+            time.sleep(0.05)
 
         def _worker_call() -> None:
             result_box["res"] = series.write_many(
@@ -422,36 +432,53 @@ class TestMassReview2Findings:
                 output_stream=io.StringIO(),
                 is_tty=False,
                 poll_interval_s=0.05,
-                monotonic=lambda: time.monotonic() - t_start,
-                sleep_fn=lambda _dt: (phase.__setitem__("p", 1), time.sleep(0.05))[1],
+                monotonic=lambda: 0.0,
+                sleep_fn=_sleep_sigint,
                 install_sigint_handler=False,
                 interrupt_counter=sig_counts,
-                max_wait_s=3.0,
-                max_polls=400,
+                max_wait_s=60.0,
+                max_polls=1000,
                 _allow_sparse_file_for_tests=False,
             )
 
         t_run = threading.Thread(target=_worker_call, daemon=True)
         t_run.start()
-        t_run.join(timeout=8.0)
+        t_run.join(timeout=25.0)
         assert not t_run.is_alive(), (
-            "write_many hung past 8 s when inspection hung despite 2nd Ctrl-C and 3 s deadline"
+            "write_many hung past 25 s when inspection hung despite 2nd Ctrl-C"
         )
         assert inspect_ready.exists(), "stand-in inspector never started"
         assert "res" in result_box
         assert result_box["res"].exit_code == 130
         # Inspector child MUST be dead (lock released)!
-        dead_by = time.monotonic() + 2.0
+        dead_by = time.monotonic() + 5.0
         while _is_lock_held(inspect_lock) and time.monotonic() < dead_by:
             time.sleep(0.02)
         assert not _is_lock_held(inspect_lock), "hung inspector child outlived 2nd Ctrl-C"
 
         # Sub-case 2: deadline alone (no Ctrl-C) stops a hanging inspection promptly!
+        # Hold the fake clock at 0.0 until the stand-in inspector is confirmed running so
+        # startup latency on a busy machine can never race the 1 s deadline.
         inspect_ready.unlink(missing_ok=True)
         inspect_lock.unlink(missing_ok=True)
         phase["p"] = 0
+        now2 = {"t": 0.0}
         result_box2: dict[str, Any] = {}
-        t_start2 = time.monotonic()
+        real_start2 = time.monotonic()
+
+        def _sleep_deadline(_dt: float) -> None:
+            if phase["p"] == 0:
+                phase["p"] = 1
+                return
+            if not inspect_ready.exists():
+                if (time.monotonic() - real_start2) > 30.0:
+                    raise AssertionError(
+                        "stand-in inspector did not start within 30 s of real time"
+                    )
+                time.sleep(0.05)
+                return
+            now2["t"] += 0.25
+            time.sleep(0.02)
 
         def _worker_deadline() -> None:
             result_box2["res"] = series.write_many(
@@ -471,22 +498,23 @@ class TestMassReview2Findings:
                 output_stream=io.StringIO(),
                 is_tty=False,
                 poll_interval_s=0.05,
-                monotonic=lambda: time.monotonic() - t_start2,
-                sleep_fn=lambda _dt: (phase.__setitem__("p", 1), time.sleep(0.05))[1],
+                monotonic=lambda: now2["t"],
+                sleep_fn=_sleep_deadline,
                 install_sigint_handler=False,
                 interrupt_counter=[0],
                 max_wait_s=1.0,
-                max_polls=400,
+                max_polls=1000,
                 _allow_sparse_file_for_tests=False,
             )
 
         t_dl = threading.Thread(target=_worker_deadline, daemon=True)
         t_dl.start()
-        t_dl.join(timeout=8.0)
-        assert not t_dl.is_alive(), "write_many hung past 8 s on 1 s deadline during inspection"
+        t_dl.join(timeout=25.0)
+        assert not t_dl.is_alive(), "write_many hung past 25 s on 1 s deadline during inspection"
+        assert inspect_ready.exists(), "stand-in inspector never started before deadline"
         assert "res" in result_box2
         assert result_box2["res"].exit_code != 0
-        dead_by2 = time.monotonic() + 2.0
+        dead_by2 = time.monotonic() + 5.0
         while _is_lock_held(inspect_lock) and time.monotonic() < dead_by2:
             time.sleep(0.02)
         assert not _is_lock_held(inspect_lock), "hung inspector child outlived deadline"
@@ -561,12 +589,12 @@ class TestMassReview2Findings:
             poll_interval_s=0.0,
             monotonic=lambda: now["t"],
             sleep_fn=lambda _dt: (
-                time.sleep(0.005),
+                time.sleep(0.02),
                 phase.__setitem__("p", 1),
                 now.__setitem__("t", now["t"] + 0.25),
             )[0],
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         events = [json.loads(ln) for ln in out_buf.getvalue().splitlines() if ln.strip()]

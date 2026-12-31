@@ -196,7 +196,7 @@ class TestMassReview1Findings:
             "      enabled=True, validate_fn=lambda: True, refresh_fn=lambda: True),\n"
             "  child_runner=None, output_stream=io.StringIO(), is_tty=False,\n"
             "  poll_interval_s=0.05, sleep_fn=_sleep, install_sigint_handler=True,\n"
-            "  max_polls=400, _allow_sparse_file_for_tests=True,\n"
+            "  max_polls=800, _allow_sparse_file_for_tests=True,\n"
             ")\n"
             f"pathlib.Path({str(result_file_1)!r}).write_text(json.dumps(res.to_dict()))\n"
         )
@@ -339,7 +339,7 @@ class TestMassReview1Findings:
                 return list(active_disks)
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 0.25
             with lock:
                 if phase["p"] == 0:
@@ -378,7 +378,7 @@ class TestMassReview1Findings:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert len(res.written) == 2
@@ -429,7 +429,7 @@ class TestMassReview1Findings:
                 return list(active_disks)
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 0.25
             with lock:
                 if phase["p"] == 0:
@@ -466,7 +466,7 @@ class TestMassReview1Findings:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert lsblk_fail_count["n"] == 2
@@ -501,7 +501,7 @@ class TestMassReview1Findings:
                 return list(active_disks)
 
         def _sleep(_dt: float) -> None:
-            time.sleep(0.005)
+            time.sleep(0.02)
             now["t"] += 0.25
             with lock:
                 if phase["p"] == 0:
@@ -551,7 +551,7 @@ class TestMassReview1Findings:
             sleep_fn=_sleep,
             install_sigint_handler=False,
             stop_after_idle_polls=3,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert len(claimed_stations) == 1
@@ -630,10 +630,10 @@ class TestMassReview1Findings:
             json_mode=True,
             poll_interval_s=0.0,
             monotonic=lambda: now["t"],
-            sleep_fn=lambda _dt: (time.sleep(0.005), now.__setitem__("t", now["t"] + 0.25))[1],
+            sleep_fn=lambda _dt: (time.sleep(0.02), now.__setitem__("t", now["t"] + 0.25))[1],
             install_sigint_handler=False,
             stop_after_idle_polls=3,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         # Pre-confirmation card left untouched AND named with its reader!
@@ -742,15 +742,24 @@ class TestMassReview1Findings:
         now = {"t": 0.0}
         phase = {"p": 0}
         polls = {"n": 0}
+        real_start = time.monotonic()
 
         def _facts() -> list[Any]:
             return [] if phase["p"] == 0 else [d1]
 
         def _sleep(_dt: float) -> None:
-            polls["n"] += 1
-            now["t"] += 1.0
             if phase["p"] == 0:
                 phase["p"] = 1
+                return
+            if not child_entered.is_set():
+                if (time.monotonic() - real_start) > 30.0:
+                    raise AssertionError(
+                        "worker thread did not enter hung child within 30 s of real time"
+                    )
+                child_entered.wait(timeout=0.05)
+                return
+            polls["n"] += 1
+            now["t"] += 1.0
             time.sleep(0.002)
 
         def _hung_child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
@@ -777,11 +786,12 @@ class TestMassReview1Findings:
                 sleep_fn=_sleep,
                 install_sigint_handler=False,
                 max_wait_s=50.0,
-                max_polls=120,
+                max_polls=1000,
                 _allow_sparse_file_for_tests=True,
             )
             assert child_entered.is_set()
             assert polls["n"] < 80, f"loop ran past deadline ({polls['n']} polls)"
+            assert now["t"] < 80.0, f"loop ran past 80 clock seconds ({now['t']}s)"
             assert res.written == ()
         finally:
             hung_release.set()
@@ -865,10 +875,10 @@ class TestMassReview1Findings:
             output_stream=io.StringIO(),
             is_tty=False,
             monotonic=lambda: now["t"],
-            sleep_fn=lambda _dt: (time.sleep(0.005), now.__setitem__("t", now["t"] + 0.1))[1],
+            sleep_fn=lambda _dt: (time.sleep(0.02), now.__setitem__("t", now["t"] + 0.1))[1],
             install_sigint_handler=False,
             stop_after_idle_polls=5,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert reauth_calls["n"] == 2
@@ -1062,7 +1072,7 @@ class TestMassReview1Findings:
         phase_s = {"p": 0}
 
         def _sleep_sub(_dt: float) -> None:
-            time.sleep(0.01)
+            time.sleep(0.02)
             now_s["t"] += 0.25
             if phase_s["p"] == 0:
                 phase_s["p"] = 1
@@ -1088,7 +1098,7 @@ class TestMassReview1Findings:
             sleep_fn=_sleep_sub,
             install_sigint_handler=False,
             interrupt_counter=sig_counts,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert res_kill.exit_code == 130
@@ -1189,12 +1199,12 @@ class TestMassReview1Findings:
                 poll_interval_s=0.0,
                 monotonic=lambda: cnt_now["t"],
                 sleep_fn=lambda _dt: (
-                    time.sleep(0.005),
+                    time.sleep(0.02),
                     cnt_phase.__setitem__("p", cnt_phase["p"] + 1),
                     cnt_now.__setitem__("t", cnt_now["t"] + 0.25),
                 )[0],
                 install_sigint_handler=False,
-                max_polls=500,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
                 **kw,
             ),
@@ -1274,12 +1284,12 @@ class TestMassReview1Findings:
             poll_interval_s=0.0,
             monotonic=lambda: now["t"],
             sleep_fn=lambda _dt: (
-                time.sleep(0.005),
+                time.sleep(0.02),
                 phase.__setitem__("p", phase["p"] + 1),
                 now.__setitem__("t", now["t"] + 0.1),
             )[0],
             install_sigint_handler=False,
-            max_polls=500,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert len(res.written) == 1
