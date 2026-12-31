@@ -4940,22 +4940,22 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#3-write-each-card-or-nvme-ssd-provisionpy-write-as-is" class="md-nav__link">
+  <a href="#3-write-a-series-of-stations-provisionpy-write-many-as-is" class="md-nav__link">
     <span class="md-ellipsis">
       
-        3. Write Each Card or NVMe SSD (provision.py write, AS-IS)
+        3. Write a Series of Stations (provision.py write-many, AS-IS)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="3. Write Each Card or NVMe SSD (provision.py write, AS-IS)">
+    <nav class="md-nav" aria-label="3. Write a Series of Stations (provision.py write-many, AS-IS)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#sd-card-or-usb-nvme-enclosure" class="md-nav__link">
+  <a href="#main-procedure-series-over-usb-c-default-source-usb" class="md-nav__link">
     <span class="md-ellipsis">
       
-        SD card or USB NVMe enclosure
+        Main procedure: series over USB-C (default, --source usb)
       
     </span>
   </a>
@@ -4963,10 +4963,71 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#nvme-ssd-mounted-on-a-raspberry-pi-5-hat-rpiboot" class="md-nav__link">
+  <a href="#second-way-series-over-card-readers-source-readers" class="md-nav__link">
     <span class="md-ellipsis">
       
-        NVMe SSD mounted on a Raspberry Pi 5 HAT (--rpiboot)
+        Second way: series over card readers (--source readers)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-to-use-which-way-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When to use which way (AS-IS)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3a-write-a-single-medium-provisionpy-write-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3a. Write a Single Medium (provision.py write, AS-IS)
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="3a. Write a Single Medium (provision.py write, AS-IS)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#standard-way-over-one-usb-c-cable-usb-sd-card-or-nvme-ssd" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Standard way: over one USB-C cable (--usb, SD card or NVMe SSD)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#second-way-card-reader-or-usb-nvme-enclosure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Second way: card reader or USB NVMe enclosure
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#when-to-use-usb-c-vs-card-reader-enclosure" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        When to use USB-C vs. card reader / enclosure
       
     </span>
   </a>
@@ -4978,6 +5039,17 @@
     <span class="md-ellipsis">
       
         What write checks and does
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#troubleshooting-usb-c-provisioning-as-is" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Troubleshooting USB-C Provisioning (AS-IS)
       
     </span>
   </a>
@@ -5105,10 +5177,10 @@
 
 <h1 id="provisioning-new-stations">Provisioning New Stations<a class="headerlink" href="#provisioning-new-stations" title="Permanent link">&para;</a></h1>
 <blockquote>
-<p><strong>Status:</strong> <strong>AS-IS</strong> for all seven workstation provisioning commands (<code>check</code>, <code>write</code>, <code>enrol</code>, <code>replace</code>, <code>status</code>, <code>deliver</code>, <code>retire</code>), fleet pre-registration, bound token minting, first-boot slot A/B and hardware acceptance (<code>silvasonic-hardware</code>), and Fleet Console lifecycle views (ND7); <strong>TO-BE</strong> for displaying hardware inventory and bench results in the Station API, fleet report, and Console.
+<p><strong>Status:</strong> <strong>AS-IS</strong> for all twelve workstation provisioning commands (<code>check</code>, <code>write</code>, <code>write-many</code>, <code>bootloader</code>, <code>bootloader-card</code>, <code>labels</code>, <code>enrol</code>, <code>replace</code>, <code>status</code>, <code>deliver</code>, <code>retire</code>, <code>boards</code>), USB-C single-station and series provisioning (<code>write --usb</code>, <code>write-many</code>, <code>bootloader</code>, <code>bootloader-card</code>, and whole-batch first-boot following — <strong>not yet run on real Raspberry Pi 5 hardware or physical card readers</strong>), fleet pre-registration, bound token minting, first-boot slot A/B and hardware acceptance (<code>silvasonic-hardware</code>), and Fleet Console lifecycle views (ND7); <strong>TO-BE</strong> for displaying hardware inventory and bench results in the Station API, fleet report, and Console.
 <strong>Specification:</strong> <a href="../../adr/0057-provisioning-new-stations/">ADR-0057: Provisioning New Stations</a></p>
 </blockquote>
-<p>This page walks an operator from a blank SD card or NVMe SSD to a recording A/B station registered in the fleet and delivered to the field, using <code>deploy/provision/provision.py</code> on a Linux workstation (Python 3.12+, standard library only).</p>
+<p>This page walks an operator from a blank SD card or NVMe SSD (already installed inside the Raspberry Pi 5 over one USB-C cable, or in a card reader / USB enclosure) to a recording A/B station registered in the fleet and delivered to the field, using <code>deploy/provision/provision.py</code> on a Linux workstation (Python 3.12+, standard library only).</p>
 <h2 id="bench-flow-at-a-glance-as-is">Bench Flow at a Glance (AS-IS)<a class="headerlink" href="#bench-flow-at-a-glance-as-is" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -5126,28 +5198,28 @@
 </tr>
 <tr>
 <td>1</td>
-<td>Insert blank SD card / NVMe</td>
-<td>One card per reader (or <code>--rpiboot</code> for NVMe on a Pi 5 HAT)</td>
+<td>Medium in Pi 5 + USB-C</td>
+<td>Install the blank SD card <strong>or</strong> NVMe SSD (never both) in the Pi 5, hold its power button, connect USB-C</td>
 </tr>
 <tr>
 <td>2</td>
-<td><code>provision.py write &lt;batch&gt;</code></td>
-<td>Pre-register station, mint bound token, write &amp; read back both A/B slots and <code>data</code></td>
+<td><code>provision.py write-many &lt;batch&gt;</code> (or <code>write &lt;batch&gt; --usb</code>)</td>
+<td>Confirm once; for each Pi 5 connected over USB-C, update bootloader once per board (from the verified bundle), register station, write &amp; read back both A/B slots and <code>data</code>, print <code>unplug: &lt;station&gt;, …&lt;short-id&gt;</code>, refresh <code>--labels</code>, and follow first boots of the whole batch</td>
 </tr>
 <tr>
 <td>3</td>
-<td>Label &amp; power on Pi 5</td>
-<td>Stick printed label on enclosure, insert medium, attach microphone &amp; network, power on</td>
+<td>Unplug USB-C, label, connect network, mic &amp; real power</td>
+<td>Stick the label on the enclosure and move each Pi 5 to Ethernet/Wi-Fi, microphone, and its real power supply or PoE (first boot tests that supply)</td>
 </tr>
 <tr>
 <td>4</td>
-<td>First boot (~5 min)</td>
-<td>Slot A verifies recording, runs the active hardware bench check (<code>silvasonic-hardware bench</code>), runs one trial into slot B, commits slot B, reports as <code>prepared</code></td>
+<td>First boot (~5 min, followed live)</td>
+<td>Slot A verifies recording, runs the active hardware bench check (<code>silvasonic-hardware bench</code>), runs one trial into slot B, commits slot B, reports as <code>prepared</code> and <code>accepted</code></td>
 </tr>
 <tr>
 <td>5</td>
 <td><code>provision.py status &lt;batch&gt;</code></td>
-<td>Read-only batch table vs. fleet server (written, token, lifecycle, last seen, recording, version, slot)</td>
+<td>Read-only batch table vs. fleet server (or <code>--follow</code> for the whole batch / <code>--follow &lt;station&gt;</code> for one station)</td>
 </tr>
 <tr>
 <td>6</td>
@@ -5156,13 +5228,33 @@
 </tr>
 <tr>
 <td>—</td>
+<td><code>provision.py bootloader &lt;batch\|bundle&gt;</code></td>
+<td>Step 1 before card-reader series: flash Pi 5 bootloaders over USB-C for boards without media, recording finished boards in <code>bootloaders.json</code></td>
+</tr>
+<tr>
+<td>—</td>
+<td><code>provision.py bootloader-card &lt;bundle&gt; --device &lt;path&gt;</code></td>
+<td>Alternative without USB-C and remedy for a board that does not start: write a reusable FAT32 recovery card (<code>pieeprom.bin</code>, fast green LED; does not enter <code>bootloaders.json</code>)</td>
+</tr>
+<tr>
+<td>—</td>
+<td><code>provision.py labels &lt;batch&gt; --out &lt;file.csv&gt;</code></td>
+<td>Export <code>name,host,group,short_id,written_at</code> CSV for all written stations (no secrets)</td>
+</tr>
+<tr>
+<td>—</td>
+<td><code>provision.py boards</code></td>
+<td>List Raspberry Pi 5 boards currently in USB boot mode (<code>0a5c:2712</code>) with USB port and last serial characters</td>
+</tr>
+<tr>
+<td>—</td>
 <td><code>provision.py enrol &lt;batch&gt; --station &lt;name&gt;</code></td>
-<td>Register an offline-written (<code>token: pending</code>) medium and install its token without mounting</td>
+<td>Register an offline-written (<code>token: pending</code>) medium and install its token without mounting (reader or <code>--usb</code>)</td>
 </tr>
 <tr>
 <td>—</td>
 <td><code>provision.py replace &lt;batch&gt; --station &lt;name&gt;</code></td>
-<td>Write a replacement medium keeping <code>station-id</code>, rotating tokens and SSH host keys</td>
+<td>Write a replacement medium keeping <code>station-id</code>, rotating tokens and SSH host keys (reader or <code>--usb</code>)</td>
 </tr>
 <tr>
 <td>—</td>
@@ -5174,7 +5266,7 @@
 <hr />
 <h2 id="what-you-need-as-is">What You Need (AS-IS)<a class="headerlink" href="#what-you-need-as-is" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>Workstation tools:</strong> <code>python3</code> (3.12+), <code>mkfs.vfat</code>, <code>mcopy</code>, <code>mtype</code>, <code>mke2fs</code>, <code>e2fsck</code>, <code>debugfs</code>, <code>ssh-keygen</code>, <code>lsblk</code>, <code>openssl</code>, <code>zstd</code>, and <code>sudo</code>. For flashing an NVMe SSD inside a Raspberry Pi 5 over USB-C, also install <code>rpiboot</code> (with its <code>mass-storage-gadget64</code> boot image).</li>
+<li><strong>Workstation tools:</strong> <code>python3</code> (3.12+), <code>mkfs.vfat</code>, <code>mcopy</code>, <code>mdir</code>, <code>mtype</code>, <code>mke2fs</code>, <code>e2fsck</code>, <code>debugfs</code>, <code>ssh-keygen</code>, <code>lsblk</code>, <code>openssl</code>, <code>zstd</code>, <code>sudo</code>, and <code>rpiboot</code> (with its <code>mass-storage-gadget64</code> boot image) for the standard USB-C path. The Pi 5 bootloader recovery binaries (<code>pieeprom-*.bin</code>, <code>recovery.bin</code>, <code>recovery.dat</code>, and <code>rpi-eeprom-config</code>) come from the verified <code>root.img</code> of the bundle being written — no separate download is required.</li>
 <li><strong>Signed slot bundle:</strong> One <code>.slot.tar</code> release bundle for <code>rpi5-arm64</code> whose signing certificate is trusted by <code>deploy/image/keyring/slot-keyring.pem</code> and valid for at least 180 days.</li>
 <li><strong>No special host group required:</strong> You do <strong>not</strong> need <code>disk</code> group membership or custom udev rules. Before asking for confirmation, <code>write</code> runs the root helper in read-only inspection mode (<code>sudo ... writer_child.py --inspect &lt;dev&gt;</code>), which reads the disk's identity, size, mounts, contents, and any existing station data without writing a single byte. After you confirm, a second <code>sudo</code> call runs the writing child (using <code>sudo</code>'s cached credentials so you enter your password once).</li>
 <li><strong>Storage medium:</strong> Minimum <strong>64 GB</strong> SD card (for benching or one audible microphone); <strong>256 GB endurance card</strong> is the reference medium; <strong>1 TB NVMe SSD</strong> is recommended for ultrasonic stations. Every medium carries six partitions (<code>bootsel</code>, <code>data</code>, <code>boot-a</code>, <code>boot-b</code>, <code>root-a</code>, <code>root-b</code>), with 25.5 GiB reserved for both slots and <code>bootsel</code>, and at least 16 GiB required for <code>data</code>:</li>
@@ -5299,33 +5391,232 @@
 <li>Validates <code>&lt;batch&gt;.ledger.jsonl</code> beside the batch file if present: a torn last line or a ledger belonging to a different <code>batch.id</code> is refused, while stations of the same <code>batch.id</code> that are already written are reported as <code>done</code> so an in-progress batch still passes <code>check</code>.</li>
 </ol>
 <hr />
-<h2 id="3-write-each-card-or-nvme-ssd-provisionpy-write-as-is">3. Write Each Card or NVMe SSD (<code>provision.py write</code>, AS-IS)<a class="headerlink" href="#3-write-each-card-or-nvme-ssd-provisionpy-write-as-is" title="Permanent link">&para;</a></h2>
-<h3 id="sd-card-or-usb-nvme-enclosure">SD card or USB NVMe enclosure<a class="headerlink" href="#sd-card-or-usb-nvme-enclosure" title="Permanent link">&para;</a></h3>
-<p>Run <code>write</code> and insert a blank medium when prompted — including inserting a card into a USB card reader that is already plugged in (if the card or USB drive is already inserted before <code>write</code> starts, pass <code>--device /dev/sdX</code> directly):</p>
+<h2 id="3-write-a-series-of-stations-provisionpy-write-many-as-is">3. Write a Series of Stations (<code>provision.py write-many</code>, AS-IS)<a class="headerlink" href="#3-write-a-series-of-stations-provisionpy-write-many-as-is" title="Permanent link">&para;</a></h2>
+<blockquote>
+<p><strong>Hardware verification note:</strong> <code>write-many</code> (USB-C and card-reader series), <code>bootloader</code>, <code>bootloader-card</code>, <code>labels</code>, and batch <code>status --follow</code> are implemented and unit-tested on sparse files and injected disk/sysfs/<code>rpiboot</code>/<code>sudo</code> stand-ins, and have <strong>not yet been run on real Raspberry Pi 5 hardware or physical card readers</strong>.</p>
+</blockquote>
+<p>Use <code>provision.py write-many &lt;batch&gt;</code> whenever you are setting up more than one station. It asks for confirmation <strong>once</strong> at the start, resolves batch secrets <strong>once</strong> in memory, asks for <code>sudo</code> <strong>once</strong> at the start (keeping the <code>sudo</code> timestamp fresh in the background, and if <code>sudo</code> asks again, letting running media finish before showing the prompt alone), unpacks and reads the bundle images from the workstation cache <strong>once</strong> with bounded per-medium buffers, and runs <code>write</code>'s exact check, write, read-back, and ledger code for every station up to <code>--parallel</code> at once (default <code>4</code>).</p>
+<p><strong>Power rule for hubs:</strong> Whenever you connect <strong>more than two Raspberry Pi 5 boards or more than two card readers</strong> to the workstation at once, connect them through a <strong>powered USB hub</strong>. Unpowered hubs and weak laptop ports cause USB brownouts and mid-write disconnects, especially with NVMe SSD HATs.</p>
+<p><strong>Safety rule for unattended media (no <code>--wipe</code>):</strong> In <code>write-many</code>, a medium is taken without a further question <strong>only</strong> if it appeared <em>after</em> the initial confirmation, is either the single medium of a board in USB boot mode or a removable USB/MMC medium in a reader, has nominal size between <strong>64 GB and 2 TB</strong>, and is <strong>blank</strong> (no partition table) or <strong>factory-formatted</strong> (exactly one FAT or exFAT partition holding zero files; anything unreadable counts as not blank). Everything else — cards with files, multiple partitions, non-FAT/exFAT filesystems, existing Silvasonic media, or interrupted media of another batch — is left untouched, named with its port or reader, and the run continues. <code>--wipe</code> does not exist on <code>write-many</code>: handle any non-blank medium explicitly with <code>provision.py write</code>.</p>
+<h3 id="main-procedure-series-over-usb-c-default-source-usb">Main procedure: series over USB-C (default, <code>--source usb</code>)<a class="headerlink" href="#main-procedure-series-over-usb-c-default-source-usb" title="Permanent link">&para;</a></h3>
+<p>USB-C with the medium (SD card <strong>or</strong> NVMe SSD — never both) already installed inside each Pi 5 is the standard way for a series. Every new board gets its bootloader updated as step 1 automatically before its medium is written.</p>
+<ol>
+<li><strong>Prepare:</strong> Validate the batch and unpack the bundle once with <code>provision.py check &lt;batch&gt;</code>. Install one blank or factory-formatted SD card <strong>or</strong> NVMe SSD (never both) inside each Pi 5. Connect a <strong>powered USB hub</strong> if you plan to run more than two boards at a time.</li>
+<li><strong>Connect:</strong> Remove all power (including PoE) from the first batch of boards, hold each board's power button, connect its USB-C data cable to the workstation or powered hub, and release the button.</li>
+<li><strong>Bootloader and medium:</strong> Start one <code>write-many</code> command for the whole batch:</li>
+</ol>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>write<span class="w"> </span>path/to/spring-2027.toml
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>write-many<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="w">  </span>--parallel<span class="w"> </span><span class="m">4</span><span class="w"> </span>--labels<span class="w"> </span>path/to/spring-2027-labels.csv
 </code></pre></div>
-<h3 id="nvme-ssd-mounted-on-a-raspberry-pi-5-hat-rpiboot">NVMe SSD mounted on a Raspberry Pi 5 HAT (<code>--rpiboot</code>)<a class="headerlink" href="#nvme-ssd-mounted-on-a-raspberry-pi-5-hat-rpiboot" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>write<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--rpiboot
+<p>Confirm once (<code>y</code>) after reading the batch, bundle, remaining station count, and auto-take rule, then enter your <code>sudo</code> password once at the terminal. For each board that appears in USB boot mode (<code>0a5c:2712</code>):
+   - <code>write-many</code> updates the board's bootloader from the verified bundle (skipping it automatically if <code>(serial, hash)</code> is already in <code>bootloaders.json</code>; a damaged <code>bootloaders.json</code> is moved aside automatically so it never blocks flashing, and a bundle with a bootloader older than <code>2025-03-10</code> is refused), waits for the board to return into USB boot mode (keeping that board's claimed station while other boards continue in parallel), writes and reads back both slots and <code>data</code>, and prints <code>unplug: &lt;station&gt;, …&lt;last-six-id&gt;</code>.
+   - <strong>Bootloader version note:</strong> The bootloader step writes the bundle's bootloader even onto a board that came from the factory with a newer one: use a current bundle for new boards, or pass <code>--bootloader never</code>.
+   - A finished board is never taken again during the same run even if it stays connected or is reconnected. A board exposing two media, none, or a medium that fails the blank/size check is named with its port and left untouched, and its station returns to the queue.
+   - <strong>Ctrl-C handling:</strong> Press <strong>Ctrl-C once</strong> to stop starting new boards while running operations finish cleanly. Press <strong>Ctrl-C twice</strong> to stop running disk writes and inspections immediately — <strong>a running bootloader flash (<code>rpiboot</code>) is never cut off by Ctrl-C</strong>: it always finishes within its time limit (120 s by default; keep the board connected), records the board in <code>bootloaders.json</code>, and then exits (no new flash starts after the first Ctrl-C). Re-running <code>write-many</code> continues with whatever stations are left.
+   - <strong>Offline / unreachable fleet server:</strong> If the batch sets <code>fleet_url</code> without <code>SILVASONIC_FLEET_ADMIN_URL</code> / <code>--fleet-admin-url</code>, <code>write-many</code> states so before the initial confirmation and still allows writing. Whenever the fleet administration server is unconfigured or unreachable, every write notice is forwarded to the display and JSON events (with reader/port and station), the medium finishes without <code>fleet.env</code> (<code>token: pending</code>), the exit code remains <code>0</code> (offline writing is supported), the <code>finished</code> event and end table show <code>pending</code> and its reason, and a closing line names the stations that need <code>provision.py enrol &lt;batch&gt; --station &lt;name&gt;</code> once the server is reachable.
+   - <strong>Failed media and parallel sessions:</strong> If a medium fails <em>after</em> writing has started, <code>write-many</code> names its reader/port and station both on failure and in the end table with the warning that the medium may carry that station's identity and must be wiped or destroyed, or written again with <code>provision.py write</code>, before reuse (a series leaves such a medium untouched because it is no longer blank). Any unfinished station held by another live provisioning process is listed in the end table as <code>Held by another process</code> and yields exit code <code>3</code>.
+4. <strong>Label:</strong> When <code>write-many</code> finishes (or anytime in between), <code>--labels</code> refreshes the CSV — or run <code>provision.py labels &lt;batch&gt; --out labels.csv</code> directly. It writes <code>name,host,group,short_id,written_at</code> for every written station (never any secret). Attach each station's label to its enclosure as you unplug it.
+5. <strong>Connect network and supply:</strong> Unplug the USB-C cable, connect Ethernet (or ensure configured Wi-Fi is in range) and the microphone, and connect the <strong>real power supply or PoE</strong> the station will run on (first boot tests that supply; a workstation USB port is no measure for it).
+6. <strong>Follow the first boots:</strong> After the last station is written, <code>write-many</code> automatically follows the first boots of the whole batch using <code>status</code>'s fleet client (one line per station state change until all stations report <code>slot.accepted == true</code>, 30 minutes elapse, or you press Ctrl-C; pass <code>--no-follow</code> to skip, or pick it up anytime with <code>provision.py status &lt;batch&gt; --follow</code>).
+7. <strong>Look at the bench's results:</strong> Review the series summary table printed at the end of <code>write-many</code> (written stations, failed attempts with reason, stations left over, average time per card, cards per hour, and MB/s per reader/port). Run <code>provision.py status &lt;batch&gt;</code> to verify every station is seen, recording, and accepted on slot <code>b</code>, and inspect <code>silvasonic-slot status</code> on any board that reports a hardware bench warning or failure.
+8. <strong>Deliver:</strong> Power off the accepted stations, wait at least five minutes, and run <code>provision.py deliver &lt;batch&gt;</code>.</p>
+<h3 id="second-way-series-over-card-readers-source-readers">Second way: series over card readers (<code>--source readers</code>)<a class="headerlink" href="#second-way-series-over-card-readers-source-readers" title="Permanent link">&para;</a></h3>
+<p>Use card readers when preparing large numbers of SD cards at higher parallel throughput than the Pi 5's USB 2.0 gadget port. Because a card does not know which board it will boot in, <strong>updating every new board's bootloader is step 1</strong>.</p>
+<ol>
+<li><strong>Step 1 — Update Pi 5 bootloaders first (without media):</strong></li>
+<li>
+<p><strong>Preferred over USB-C (<code>provision.py bootloader</code>):</strong> Connect new Pi 5 boards (without SD cards/SSDs) in USB boot mode through a powered hub for more than two boards and run:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>bootloader<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--count<span class="w"> </span><span class="m">20</span>
 </code></pre></div>
-<p>Unplug the Pi's power (including PoE), hold its power button, connect its USB-C port to the workstation, and release. The tool runs <code>rpiboot</code> (<code>--gadget-dir</code> overrides <code>mass-storage-gadget64</code>), waits for the new USB disk, and then follows the exact same safety checks and write sequence.</p>
+<p>(Accepts either a batch file or a <code>.slot.tar</code> bundle directly.) It flashes several boards at a time using the exact same verified files, D2 configuration (<code>deploy/provision/bootloader-config.txt</code>), and <code>bootloaders.json</code> record as <code>write --usb</code>, naming each finished board to unplug. Press <strong>Ctrl-C</strong> to stop starting new boards; any bootloader flash already running finishes within its time limit and is recorded in <code>bootloaders.json</code> before the command exits.
+   - <strong>Alternative without USB-C — and remedy for a board that does not start (<code>provision.py bootloader-card</code>):</strong> Write one reusable small FAT32 recovery SD card from the same verified bundle and configuration:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>bootloader-card<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="w">  </span>path/to/silvasonic-0.14.0+12345678-rpi5-arm64.slot.tar<span class="w"> </span>--device<span class="w"> </span>/dev/sdX
+</code></pre></div>
+<p>Protected by the same target refusals as <code>write</code>, it formats a small FAT32 partition with <code>recovery.bin</code>, <code>recovery.dat</code> (when the image includes one — <code>rpi-eeprom</code> 28.41 has none), <code>pieeprom.bin</code> (named <code>.bin</code>, <strong>not</strong> <code>.upd</code>, so the card stays reusable for the next board), <code>pieeprom.sig</code>, and <code>config.txt</code> (<code>recovery_reboot=0</code>). Insert it into a Pi 5, power on, wait for the fast green LED, power off, and move the card to the next board. <strong>Note:</strong> boards updated with a bootloader card do <strong>not</strong> enter the workstation record of finished boards (<code>bootloaders.json</code>).
+2. <strong>Step 2 — Write cards in parallel (<code>write-many --source readers</code>):</strong> Connect your card readers (use a <strong>powered USB hub</strong> for more than two readers) and run:</p>
+</li>
+</ol>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>write-many<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span>--source<span class="w"> </span>readers<span class="w"> </span>--parallel<span class="w"> </span><span class="m">4</span><span class="w"> </span>--labels<span class="w"> </span>path/to/spring-2027-labels.csv
+</code></pre></div>
+<ul>
+<li>The single confirmation prints how many stations are left, how many boards in <code>bootloaders.json</code> carry this bundle's bootloader, and warns that a board without it may not start (and that <code>--source readers</code> cannot check more because a card does not know its board).</li>
+<li>Readers are identified by their stable <code>/dev/disk/by-path</code> path (including logical unit for multi-slot readers; empty slots are ignored), numbered <code>Reader 1</code>, <code>Reader 2</code>, ... in order of first use for the whole run.</li>
+<li>Insert blank or factory-formatted cards after confirmation. Each finished slot prints <code>take out: &lt;station&gt;, …&lt;last-six-id&gt;</code> and <strong>never reuses a reader until the card in it has been taken out</strong>. Pulling a card out mid-write counts as one failed medium and returns its station to the queue without disturbing other running readers.</li>
+<li><strong>Steps 3–6 — Label, boot, follow, check results, deliver:</strong> Export or read <code>--labels</code> CSV (<code>provision.py labels &lt;batch&gt; --out &lt;file.csv&gt;</code>), insert each labeled card into a Pi 5 with microphone, network, and real power/PoE, follow first boots with <code>provision.py status &lt;batch&gt; --follow</code> (or pass <code>--follow</code> to <code>write-many</code>), check <code>provision.py status &lt;batch&gt;</code> and bench results, power off for &gt;= 5 min, and run <code>provision.py deliver &lt;batch&gt;</code>.</li>
+</ul>
+<p>Useful flags for <code>write-many</code>: <code>--source usb|readers</code> (default <code>usb</code>), <code>--parallel N</code> (default <code>4</code>), <code>--count N</code>, <code>--labels &lt;file.csv&gt;</code>, <code>--bootloader auto|always|never</code> (<code>--source usb</code> only), <code>--follow</code>, <code>--no-follow</code>, <code>--gadget-dir &lt;dir&gt;</code>, <code>--rpiboot-timeout &lt;s&gt;</code>, <code>--fleet-admin-url &lt;url&gt;</code>, <code>--secret-cmd &lt;cmd&gt;</code>, <code>--cache-dir &lt;dir&gt;</code>, <code>--model-cache &lt;dir&gt;</code>, <code>--keyring &lt;pem&gt;</code>, <code>--json</code> (one NDJSON event per line; without a terminal prints plain lines).</p>
+<h3 id="when-to-use-which-way-as-is">When to use which way (AS-IS)<a class="headerlink" href="#when-to-use-which-way-as-is" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>Recommended command</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Series of new Pi 5 stations (SD card or NVMe SSD, default)</td>
+<td><code>write-many &lt;batch&gt;</code> (<code>--source usb</code>)</td>
+<td>One confirmation, updates each board's bootloader first, writes and reads back in parallel (powered hub for &gt; 2 boards), refreshes <code>--labels</code>, and follows first boots of the whole batch</td>
+</tr>
+<tr>
+<td>Large batch of SD cards where USB 3.0 reader speed matters</td>
+<td><code>bootloader &lt;batch&gt;</code> (or <code>bootloader-card</code>), then <code>write-many &lt;batch&gt; --source readers</code></td>
+<td>Updates bootloaders first, then writes cards in parallel across numbered <code>/dev/disk/by-path</code> readers (powered hub for &gt; 2 readers) with removal-before-reuse protection</td>
+</tr>
+<tr>
+<td>Single new station or overwriting a non-blank card (<code>--wipe</code>)</td>
+<td><code>write &lt;batch&gt; --usb</code> (or <code>write &lt;batch&gt;</code>)</td>
+<td>Interactive per-station confirmation; supports <code>--wipe</code> and explicit <code>--device</code> overrides that <code>write-many</code> forbids</td>
+</tr>
+<tr>
+<td>Updating bootloaders without USB-C, or recovering a board that does not start</td>
+<td><code>bootloader-card &lt;bundle&gt; --device &lt;path&gt;</code></td>
+<td>Reusable FAT32 recovery SD card (<code>pieeprom.bin</code>, fast green LED); does not enter <code>bootloaders.json</code></td>
+</tr>
+<tr>
+<td>Replacing a failed medium inside an assembled Pi 5</td>
+<td><code>replace &lt;batch&gt; --station &lt;name&gt; --usb</code></td>
+<td>Keeps <code>station-id</code>, rotates tokens and SSH host keys, skips already-current bootloader</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="3a-write-a-single-medium-provisionpy-write-as-is">3a. Write a Single Medium (<code>provision.py write</code>, AS-IS)<a class="headerlink" href="#3a-write-a-single-medium-provisionpy-write-as-is" title="Permanent link">&para;</a></h2>
+<blockquote>
+<p><strong>Hardware verification note:</strong> The USB-C bootloader update, <code>recovery_reboot=1</code> replug flow, single-disk-per-board enforcement, and live first-boot following are implemented and unit-tested against synthetic sysfs, ext4, and <code>rpiboot</code> stand-ins, and have <strong>not yet been run on real Raspberry Pi 5 hardware</strong>.</p>
+</blockquote>
+<h3 id="standard-way-over-one-usb-c-cable-usb-sd-card-or-nvme-ssd">Standard way: over one USB-C cable (<code>--usb</code>, SD card or NVMe SSD)<a class="headerlink" href="#standard-way-over-one-usb-c-cable-usb-sd-card-or-nvme-ssd" title="Permanent link">&para;</a></h3>
+<p>The standard setup installs the medium (SD card <strong>or</strong> NVMe SSD — never both at once) inside the Raspberry Pi 5 and writes everything over a single USB-C data cable, bootloader first:</p>
+<ol>
+<li><strong>Install one medium in the Pi 5:</strong> Insert either the blank SD card <strong>or</strong> the NVMe SSD on its HAT. Do not install both at once — the tool refuses a board exposing two media because two media with the same partition labels in one station are not safe.</li>
+<li><strong>Enter USB boot mode:</strong> Remove all power from the Pi 5 (including PoE), hold its power button, connect a USB-C data cable to the workstation, and release the button. The Pi 5 appears in Linux sysfs as USB device <code>0a5c:2712</code>.</li>
+<li><strong>Run <code>write --usb</code></strong> (note: <code>--rpiboot</code> stays as an alias for <code>write</code>, <code>enrol</code>, and <code>replace</code>):</li>
+</ol>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>write<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--usb
+</code></pre></div>
+<p>If more than one Pi 5 is in USB boot mode on the workstation, run <code>python3 deploy/provision/provision.py boards</code> and select one with <code>--usb-port &lt;port&gt;</code> or <code>--board &lt;last-serial-chars&gt;</code>.
+4. <strong>Consent before the board changes, then bootloader update (automatic once per board):</strong> Before any <code>sudo</code> or <code>rpiboot</code> call, <code>write --usb</code> validates the batch, station availability, and bundle (refusing an unknown <code>--station</code>, an exhausted batch, a failing bundle, or a bundle bootloader older than <code>2025-03-10</code> before touching any board), finds the board in sysfs (<code>0a5c:2712</code>), and asks for confirmation first — naming the station, the board's trailing serial characters, that its bootloader will be written (or skipped if already current/<code>never</code>), and that the medium in it will be overwritten. Declining leaves both the board and the medium completely untouched.
+   - Under the default <code>--bootloader auto</code>, <code>write --usb</code> extracts <code>pieeprom-*.bin</code>, <code>recovery.bin</code>, optional <code>recovery.dat</code>, and <code>rpi-eeprom-config</code> from the verified <code>root.img</code> via <code>debugfs</code>, embeds the single repository configuration (<code>deploy/provision/bootloader-config.txt</code>: <code>BOOT_ORDER=0xf461</code>, <code>PCIE_PROBE=1</code>, <code>POWER_OFF_ON_HALT=0</code>, <code>BOOT_UART=0</code>; RPIBOOT is never part of <code>BOOT_ORDER</code>) using <code>python3 -I</code>, verifies read-back, and checks the workstation bootloader cache beside the provisioning cache (<code>bootloaders.json</code>; if damaged, it is named, moved aside, and the board is flashed once more).
+   - <strong>Bootloader version note:</strong> This step writes the bundle's bootloader even onto a board that came with a newer one: use a current bundle for new boards, or pass <code>--bootloader never</code>.
+   - On a new board (or after a newer bootloader/config), it flashes the bootloader via <code>rpiboot -i &lt;serial&gt; -d &lt;staging&gt; -j &lt;meta&gt;</code>, verifies <code>EEPROM_UPDATE == "SUCCESS"</code> and <code>EEPROM_HASH</code>, records <code>(serial, hash)</code> in the workstation cache, and waits for the same board serial to re-enter USB boot mode (prompting you after 10 seconds to unplug USB-C, hold the power button, and reconnect if it has not reappeared on its own — whether holding the button after <code>recovery_reboot=1</code> suffices has <strong>not yet been verified on hardware</strong>).
+   - On a repeat run for the same board and bootloader hash, <code>--bootloader auto</code> skips flashing with no extra replug. Pass <code>--bootloader always</code> to force a re-flash, or <code>--bootloader never</code> as an explicit exception (recorded in the ledger and printed at the end; also lets you write a bundle that has no <code>rpi-eeprom</code> package).
+5. <strong>USB disk mode and second confirmation only if non-blank:</strong> The tool boots the board into USB mass-storage mode (<code>rpiboot -i &lt;serial&gt; -d mass-storage-gadget64</code>), waits for the single medium hanging on <strong>that exact USB port</strong> (disks appearing on other USB ports in the meantime are ignored), and inspects it read-only (<code>--inspect</code>). A medium that is blank or factory-formatted (no partition table, or one empty FAT/exFAT partition with no files) is written without a second question; any other medium (existing files, other partitions, Silvasonic data, <code>--wipe</code>, or a serial/size-model override) is named with what is on it and requires a second confirmation before anything is written. A retry asks a second time as well when the station's earlier interrupted write went onto another medium, because that medium may still carry the same identity. The same pre-board consent applies to <code>replace --usb</code> and <code>enrol --usb</code>.
+6. <strong>Write, read back, and note timings:</strong> After confirmation, it registers the station, writes and reads back all partitions, records <code>way: "usb"</code>, the board's last serial characters, and bootloader status/date/hash in <code>&lt;batch&gt;.ledger.jsonl</code>, and prints the station label, SSH fingerprints, step durations (<code>Bootloader</code>, <code>Images</code>, <code>Read-back</code>, <code>Total</code>), disk link speed (when readable from sysfs), and ordered next steps.
+7. <strong>Move to real power and network:</strong> Follow the printed steps in order:
+   1. Unplug the USB-C cable from the workstation.
+   2. Connect Ethernet (or ensure configured Wi-Fi is in range) and the microphone.
+   3. Connect the power supply or PoE the station will really run on (the first boot tests that supply; a workstation USB port is no measure for it).
+8. <strong>Follow the first boot:</strong> Unless <code>--no-follow</code> is passed, <code>write --usb</code> immediately polls the fleet server using <code>status</code>'s client and prints one line per state change (registered, first seen, recording, version and slot acceptance) until the station is accepted, 30 minutes elapse, or you press Ctrl-C. Ending follow is never a failure of <code>write</code> — pick it up later anytime with <code>provision.py status &lt;batch&gt; --follow &lt;station&gt;</code>. Without a fleet server (or with <code>token: pending</code>), it prints that it cannot follow and points to <code>http://&lt;host&gt;.local/</code>. If nothing is seen after 10 minutes, it prints the same causes <code>status</code> names (bootloader date &gt;= 2025-03-10, power, network, and microphone).</p>
+<h3 id="second-way-card-reader-or-usb-nvme-enclosure">Second way: card reader or USB NVMe enclosure<a class="headerlink" href="#second-way-card-reader-or-usb-nvme-enclosure" title="Permanent link">&para;</a></h3>
+<p>Run <code>write</code> without <code>--usb</code> and insert a blank medium when prompted — including inserting a card into a USB card reader that is already plugged in (if the card or USB drive is already inserted before <code>write</code> starts, pass <code>--device /dev/sdX</code> directly):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>write<span class="w"> </span>path/to/spring-2027.toml
+</code></pre></div>
+<p>This path does not update the Pi 5 bootloader (the ledger records <code>way: "reader"</code>).</p>
+<h3 id="when-to-use-usb-c-vs-card-reader-enclosure">When to use USB-C vs. card reader / enclosure<a class="headerlink" href="#when-to-use-usb-c-vs-card-reader-enclosure" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>Recommended way</th>
+<th>Why</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Setting up a new Raspberry Pi 5 (SD card or NVMe SSD)</td>
+<td><code>--usb</code></td>
+<td>Updates the bootloader (<code>BOOT_ORDER=0xf461</code>, <code>PCIE_PROBE=1</code>) as step 1, requires no card reader or NVMe enclosure, and follows the first boot</td>
+</tr>
+<tr>
+<td>Replacing a failed medium already inside an assembled Pi 5</td>
+<td><code>replace --usb</code></td>
+<td>No enclosure disassembly; bootloader cache skips re-flashing on a known board</td>
+</tr>
+<tr>
+<td>High-throughput batch writing of SD cards for boards whose bootloaders are already current</td>
+<td>Card reader (<code>--device</code> in parallel)</td>
+<td>USB 3.0 card readers run faster than the Pi 5's USB 2.0 gadget port (link speeds and real durations <strong>not yet measured on hardware</strong>)</td>
+</tr>
+<tr>
+<td>Re-writing a medium when the Pi 5 itself is not on the bench</td>
+<td>Card reader / USB enclosure</td>
+<td>Only the storage medium is needed at the workstation</td>
+</tr>
+<tr>
+<td>Using a bundle built without <code>rpi-eeprom</code></td>
+<td>Card reader, or <code>--usb --bootloader never</code></td>
+<td>Explicit exception when no bootloader binary is inside <code>root.img</code></td>
+</tr>
+</tbody>
+</table>
 <h3 id="what-write-checks-and-does">What <code>write</code> checks and does<a class="headerlink" href="#what-write-checks-and-does" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong>Disk safety refusals (the medium is never modified if any check fails):</strong></li>
 <li>Refuses partitions, loop devices, device-mapper nodes, media whose logical sector size is not 512 bytes, and symlinks whose target changes between check and open.</li>
-<li>Refuses system disks (system mounts, active swap, LUKS/LVM/DM/RAID holders) and any mounted disk; desktop automounts of the target under <code>/run/media/</code> or <code>/media/</code> are unmounted by the writing child only after you confirm, in every mode (default wait-for-new-disk, <code>--device</code>, and <code>--rpiboot</code>).</li>
+<li>Refuses system disks (system mounts, active swap, LUKS/LVM/DM/RAID holders) and any mounted disk; desktop automounts of the target under <code>/run/media/</code> or <code>/media/</code> are unmounted by the writing child only after you confirm, in every mode (default wait-for-new-disk, <code>--device</code>, and <code>--usb</code> / <code>--rpiboot</code>).</li>
 <li>Refuses fixed disks (non-USB/MMC and non-removable) unless <code>--device</code> names the disk and you type its serial number.</li>
 <li>Refuses disks with an empty or duplicated serial unless <code>--device</code> names the disk and you type its size and model.</li>
 <li>Refuses media where <code>data</code> would hold less than 16 GiB (such as 32 GB cards).</li>
+<li>In <code>--usb</code> mode, refuses a board exposing more than one medium at once (for example both an SD card and an NVMe SSD), naming both media, because two media with identical partition labels in one station are not safe.</li>
 <li>Refuses an existing Silvasonic station medium containing a <code>station-id</code>, recordings, or a damaged/unreadable <code>data</code> directory or reader probe error (inspected read-only via <code>--inspect</code> and <code>debugfs</code> without mounting, before confirmation) unless <code>--wipe</code> is passed and you type the disk serial. Whenever <code>--wipe</code> is passed, typing the exact disk serial is required on every target disk and any other answer aborts without modifying the medium. Because <code>--inspect</code> checks the medium before prompting, refusing an existing station medium never registers a station, mints a token, or appends a <code>started</code> line to the ledger.</li>
-<li><strong>Single confirmation:</strong> Prints the target disk, what is currently on the medium (from read-only <code>--inspect</code>), station name/host/short ID, bundle release, resolved hardware bench expectations (<code>RAM</code>, <code>fan</code>, <code>medium</code>, <code>network</code>, <code>power</code>, <code>mic</code>), and computed recording-day figures, then asks once before registering on the fleet or touching the disk (requiring <code>y</code>/<code>yes</code>, or the typed serial or size and model when an override or <code>--wipe</code> applies).</li>
+<li><strong>Single confirmation:</strong> Prints the target disk, board serial suffix and bootloader status (when <code>--usb</code>), what is currently on the medium (from read-only <code>--inspect</code>), station name/host/short ID, bundle release, resolved hardware bench expectations (<code>RAM</code>, <code>fan</code>, <code>medium</code>, <code>network</code>, <code>power</code>, <code>mic</code>), and computed recording-day figures, then asks once before registering on the fleet or touching the disk (requiring <code>y</code>/<code>yes</code>, or the typed serial or size and model when an override or <code>--wipe</code> applies).</li>
 <li><strong>Fleet registration and offline fallback:</strong> The administration URL is resolved and validated before disk confirmation and before any secret is requested. After confirmation, <code>write</code> registers the station (<code>PUT /api/v1/stations/{station_id}</code> with <code>X-Silvasonic-Csrf: 1</code>) and mints a token bound to that <code>station_id</code>. Once the registration request may have reached the server, the station keeps its reserved <code>station_id</code> across Ctrl-C, <code>5xx</code>, or a lost answer so the next run resumes cleanly; only a <code>409</code> conflict releases a fresh reservation before a single byte is written. If the fleet server cannot be reached, its TLS certificate is refused (distinct from other TLS protocol/handshake errors), or it lacks station registration (<code>404</code>/<code>405</code>), <code>write</code> finishes the medium without <code>identity/fleet.env</code> or <code>identity/credentials/fleet-token</code>, prints the redacted reason, and records <code>token_status: "pending"</code> in the ledger. If registration succeeded and the subsequent token request failed without an answer, both the notice and the ledger record that a token may exist on the server (<code>token_may_exist_on_server: true</code>), naming the station, the <code>token: pending</code> state, and the command that resolves it: <code>provision.py enrol &lt;batch&gt; --station &lt;name&gt;</code> once written (or retrying <code>provision.py write</code> if the write is interrupted before completion).</li>
-<li><strong>Least privilege and read-back:</strong> For SD cards and USB enclosures, the root helper (<code>sudo</code>) runs twice with no timeout on the <code>sudo</code> password prompt (one password prompt via <code>sudo</code>'s cache): first read-only (<code>--inspect</code>) before confirmation, then to write after confirmation. The writing child locks the disk with <code>flock</code>, attempts an exclusive open (<code>O_EXCL</code>), and re-reads the disk identity, kernel disk sequence number (<code>/sys/block/&lt;disk&gt;/diskseq</code>, where the kernel offers it), partitions (filesystem, label, size, and mount points), contents summary, and station probe before unmounting or writing anything, refusing if the medium changed since it was shown. On automounted media where the kernel answers <code>EBUSY</code> to <code>O_EXCL</code> while a partition is mounted, the child holds <code>flock</code> through the initial comparison, unmounts desktop automounts directly without a second <code>sudo</code>, then opens <code>O_EXCL</code> and re-compares <code>diskseq</code>, partitions (without their mount points), and the station probe before writing a single byte. (For <code>--rpiboot</code>, <code>rpiboot</code> itself also runs under <code>sudo</code> to put the Raspberry Pi 5 into USB mass-storage mode.) It clears sector 0 and both GPT copies, asks the kernel to drop old partitions (<code>BLKRRPART</code>), writes <code>bootsel</code> (starting at sector 2048), all four slot partitions (<code>boot-a</code>, <code>root-a</code>, <code>boot-b</code>, <code>root-b</code>), <code>/etc/machine-id</code> in both roots, and <code>data</code> (with numeric owners/groups/modes from the bundle's <code>/etc/passwd</code> and <code>/etc/group</code>) at byte offsets without mounting. Before every read-back — <code>bootsel</code>, every slot partition, <code>root-a</code>/<code>root-b</code> after <code>/etc/machine-id</code>, <code>data</code>, and both primary and backup GPT table areas — it flushes (<code>fsync</code>) and drops the page cache (<code>POSIX_FADV_DONTNEED</code>). It verifies every image hash, <code>e2fsck -fn</code>, every <code>data</code> inode's owner/group/mode, every identity file's bytes (including the SSH host keys and <code>authorized_keys</code>), and re-hashes all four slot partitions after <code>data</code>. The protective MBR at sector 0 is written <strong>strictly last</strong>, followed by <code>parse_gpt</code> verification.</li>
-<li><strong>Safe interrupt recovery:</strong> Every failure before the first byte is changed on the medium — including staging or key-generation failures, Ctrl-C before the child starts, a cancelled second <code>sudo</code>, a reader timeout, a busy device, a failed desktop unmount, a write-protected card, or a medium that changed since it was shown — is a refusal: the medium is untouched, the ledger does not name that medium as interrupted, and any token just minted is revoked. Once step 1 clears the partition table, a kill at any step before the final protective-MBR write leaves the medium with no partition table (blank to the Pi 5 firmware); a kill after step 6 leaves a valid table that resumes cleanly without <code>--wipe</code>. In every case, re-running <code>provision.py write &lt;batch&gt;</code> automatically resumes that station with the same <code>station-id</code>, revokes any prior tokens on the fleet server for that station, and leaves exactly one token on the server. If a retry runs after one or more interrupted writes on other media (excluding refused attempts where no byte was written), <code>write</code> warns before confirmation naming every distinct interrupted medium serial that may still carry the station's identity; note that a USB card reader reports its own serial number, which does not name the SD card inserted in it. If a retry runs while the fleet server is unreachable, it warns naming any prior token ID (or possible server token) and instructs running <code>provision.py enrol &lt;batch&gt; --station &lt;name&gt;</code> once the server is reachable.</li>
-<li><strong>Writing several media at once:</strong> Run multiple <code>provision.py write &lt;batch&gt; --device /dev/sdX</code> processes in parallel, passing a distinct <code>--device</code> to each process; each claims a distinct station under the ledger file lock and holds its own disk exclusively (if another process already holds a disk, it is refused as busy before any byte is written).</li>
-<li><strong>Physical label:</strong> At the end, <code>write</code> prints the station label (<code>name | host | last 6 chars of station-id</code>) and the three SSH host key SHA-256 fingerprints recorded in <code>&lt;batch&gt;.ledger.jsonl</code>.</li>
+<li><strong>Least privilege and read-back:</strong> For SD cards and USB enclosures, the root helper (<code>sudo</code>) runs twice with no timeout on the <code>sudo</code> password prompt (one password prompt via <code>sudo</code>'s cache): first read-only (<code>--inspect</code>) before confirmation, then to write after confirmation. The writing child locks the disk with <code>flock</code>, attempts an exclusive open (<code>O_EXCL</code>), and re-reads the disk identity, kernel disk sequence number (<code>/sys/block/&lt;disk&gt;/diskseq</code>, where the kernel offers it), partitions (filesystem, label, size, and mount points), contents summary, and station probe before unmounting or writing anything, refusing if the medium changed since it was shown. On automounted media where the kernel answers <code>EBUSY</code> to <code>O_EXCL</code> while a partition is mounted, the child holds <code>flock</code> through the initial comparison, unmounts desktop automounts directly without a second <code>sudo</code>, then opens <code>O_EXCL</code> and re-compares <code>diskseq</code>, partitions (without their mount points), and the station probe before writing a single byte. (For <code>--usb</code> / <code>--rpiboot</code>, <code>rpiboot</code> itself also runs under <code>sudo</code>, always targeted to the discovered board serial with <code>-i &lt;serial&gt;</code>.) It clears sector 0 and both GPT copies, asks the kernel to drop old partitions (<code>BLKRRPART</code>), writes <code>bootsel</code> (starting at sector 2048), all four slot partitions (<code>boot-a</code>, <code>root-a</code>, <code>boot-b</code>, <code>root-b</code>), <code>/etc/machine-id</code> in both roots, and <code>data</code> (with numeric owners/groups/modes from the bundle's <code>/etc/passwd</code> and <code>/etc/group</code>) at byte offsets without mounting. Before every read-back — <code>bootsel</code>, every slot partition, <code>root-a</code>/<code>root-b</code> after <code>/etc/machine-id</code>, <code>data</code>, and both primary and backup GPT table areas — it flushes (<code>fsync</code>) and drops the page cache (<code>POSIX_FADV_DONTNEED</code>). It verifies every image hash, <code>e2fsck -fn</code>, every <code>data</code> inode's owner/group/mode, every identity file's bytes (including the SSH host keys and <code>authorized_keys</code>), and re-hashes all four slot partitions after <code>data</code>. The protective MBR at sector 0 is written <strong>strictly last</strong>, followed by <code>parse_gpt</code> verification.</li>
+<li><strong>Safe interrupt recovery:</strong> Every failure before the first byte is changed on the medium — including bootloader failure, staging or key-generation failures, Ctrl-C before the child starts, a cancelled second <code>sudo</code>, a reader timeout, a busy device, a failed desktop unmount, a write-protected card, or a medium that changed since it was shown — is a refusal: the medium is untouched, the ledger does not name that medium as interrupted, and any token just minted is revoked. Once step 1 clears the partition table, a kill at any step before the final protective-MBR write leaves the medium with no partition table (blank to the Pi 5 firmware); a kill after step 6 leaves a valid table that resumes cleanly without <code>--wipe</code>. In every case, re-running <code>provision.py write &lt;batch&gt;</code> automatically resumes that station with the same <code>station-id</code>, revokes any prior tokens on the fleet server for that station, and leaves exactly one token on the server. If a retry runs after one or more interrupted writes on other media (excluding refused attempts where no byte was written), <code>write</code> warns before confirmation naming every distinct interrupted medium serial that may still carry the station's identity; note that a USB card reader reports its own serial number, which does not name the SD card inserted in it. If a retry runs while the fleet server is unreachable, it warns naming any prior token ID (or possible server token) and instructs running <code>provision.py enrol &lt;batch&gt; --station &lt;name&gt;</code> once the server is reachable.</li>
+<li><strong>Writing several media at once:</strong> Run multiple <code>provision.py write &lt;batch&gt; --usb --usb-port &lt;port&gt;</code> processes in parallel (after checking ports with <code>provision.py boards</code>), or multiple <code>provision.py write &lt;batch&gt; --device /dev/sdX</code> processes with card readers. Each process claims a distinct station under the ledger file lock, updates the bootloader cache under its own file lock, matches only its own USB port, and holds its own disk exclusively.</li>
+<li><strong>Physical label &amp; timings:</strong> At the end, <code>write</code> prints the station label (<code>name | host | last 6 chars of station-id</code>), the three SSH host key SHA-256 fingerprints recorded in <code>&lt;batch&gt;.ledger.jsonl</code>, step durations (<code>Bootloader</code>, <code>Images</code>, <code>Read-back</code>, <code>Total</code>), disk link speed if readable, and ordered next steps.</li>
 </ul>
-<p>Useful flags for <code>write</code>: <code>--station &lt;name&gt;</code>, <code>--device &lt;path&gt;</code>, <code>--wipe</code>, <code>--rpiboot</code>, <code>--gadget-dir &lt;dir&gt;</code>, <code>--rpiboot-timeout &lt;s&gt;</code>, <code>--fleet-admin-url &lt;url&gt;</code>, <code>--secret-cmd &lt;cmd&gt;</code>, <code>--cache-dir &lt;dir&gt;</code>, <code>--model-cache &lt;dir&gt;</code>, <code>--keyring &lt;pem&gt;</code>, <code>--json</code>.</p>
+<p>Useful flags for <code>write</code>: <code>--station &lt;name&gt;</code>, <code>--usb</code> (alias <code>--rpiboot</code>), <code>--usb-port &lt;port&gt;</code>, <code>--board &lt;suffix&gt;</code>, <code>--bootloader auto|always|never</code>, <code>--no-follow</code>, <code>--device &lt;path&gt;</code>, <code>--wipe</code>, <code>--gadget-dir &lt;dir&gt;</code>, <code>--rpiboot-timeout &lt;s&gt;</code>, <code>--fleet-admin-url &lt;url&gt;</code>, <code>--secret-cmd &lt;cmd&gt;</code>, <code>--cache-dir &lt;dir&gt;</code>, <code>--model-cache &lt;dir&gt;</code>, <code>--keyring &lt;pem&gt;</code>, <code>--json</code>.</p>
+<h3 id="troubleshooting-usb-c-provisioning-as-is">Troubleshooting USB-C Provisioning (AS-IS)<a class="headerlink" href="#troubleshooting-usb-c-provisioning-as-is" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>Likely cause</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>no Raspberry Pi 5 found in USB boot mode after 60 s</code></td>
+<td>Board was still powered (e.g. PoE or USB-C supply), or power button was not held while connecting USB-C</td>
+<td>Unplug <strong>all</strong> power (including PoE), hold the Pi 5 power button down, plug in the USB-C cable, then release. Run <code>provision.py boards</code> to confirm <code>0a5c:2712</code> appears</td>
+</tr>
+<tr>
+<td>Board gets power LEDs but never appears in <code>provision.py boards</code> or <code>lsusb</code></td>
+<td>Charge-only USB-C cable without data lines</td>
+<td>Replace with a known-good short USB-C <strong>data</strong> cable plugged directly into a host USB port or powered hub</td>
+</tr>
+<tr>
+<td><code>rpiboot</code> drops out mid-transfer, board resets repeatedly, or disk disappears while writing</td>
+<td>Undervoltage on a weak workstation USB port (especially with an NVMe SSD HAT attached)</td>
+<td>Connect through a <strong>powered USB hub</strong> (and disconnect microphones or other peripherals from the Pi while flashing). Always move the Pi 5 to its real power supply or PoE before first boot — a workstation port is no measure for it</td>
+</tr>
+<tr>
+<td><code>more than one Raspberry Pi 5 found in USB boot mode</code></td>
+<td>Multiple Pi 5 boards are attached in USB boot mode at once</td>
+<td>Run <code>provision.py boards</code> and pass <code>--usb-port &lt;port&gt;</code> or <code>--board &lt;last-serial-chars&gt;</code> to each <code>write</code> process</td>
+</tr>
+<tr>
+<td><code>more than one medium appeared on board ...</code></td>
+<td>Both an SD card and an NVMe SSD are installed in the Pi 5 at the same time</td>
+<td>Remove either the SD card or the NVMe SSD and re-run; two media with the same partition labels in one station are not safe</td>
+</tr>
+<tr>
+<td>Bootloader update fails or reports non-<code>SUCCESS</code> metadata</td>
+<td>Interrupted USB transfer or cable pull during EEPROM write</td>
+<td>Repeat <code>provision.py write &lt;batch&gt; --usb</code> (unplug USB-C, hold power button, reconnect): the Pi 5 boot ROM is read-only and can always be recovered</td>
+</tr>
+</tbody>
+</table>
 <hr />
 <h2 id="4-first-boot-at-the-bench-as-is">4. First Boot at the Bench (AS-IS)<a class="headerlink" href="#4-first-boot-at-the-bench-as-is" title="Permanent link">&para;</a></h2>
 <ol>
@@ -5344,8 +5635,8 @@
 <h2 id="5-enrolling-offline-media-and-replacing-media-as-is">5. Enrolling Offline Media and Replacing Media (AS-IS)<a class="headerlink" href="#5-enrolling-offline-media-and-replacing-media-as-is" title="Permanent link">&para;</a></h2>
 <h3 id="enrol-an-offline-written-medium-provisionpy-enrol-as-is">Enrol an offline-written medium (<code>provision.py enrol</code>, AS-IS)<a class="headerlink" href="#enrol-an-offline-written-medium-provisionpy-enrol-as-is" title="Permanent link">&para;</a></h3>
 <p>When a medium was written while the fleet server could not be reached (<code>token_status: "pending"</code>), enrol it later once the administration listener is reachable:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>enrol<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--station<span class="w"> </span><span class="s2">"Meadow North"</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>enrol<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--station<span class="w"> </span><span class="s2">"Meadow North"</span>
 </code></pre></div>
 <p>What <code>enrol</code> checks and does:</p>
 <ul>
@@ -5359,11 +5650,11 @@
 <li><strong>No-mount credential write and crash safety:</strong> Registers the station (or verifies an already-registered/already-reported station, refusing <code>retired</code> or name conflicts). If the unmounted medium already carries its active minted token (still valid on the server) and only older tokens from a failed <code>replace</code> revocation remain in the ledger, <code>enrol</code> revokes those older tokens on the server without modifying the medium and appends <code>enrolled</code>. Otherwise it mints one fresh token <strong>first</strong> (keeping any older server token valid until the medium holds the new one), and invokes the root child (<code>--enrol-plan</code>) which repeats every medium check on the opened device (after unmounting any desktop automount and dropping page cache). The child removes any stale <code>identity/fleet.env</code> from a prior interrupted <code>enrol</code> in its own <code>debugfs</code> call, writes <code>identity/credentials/fleet-token</code> (<code>0:0</code>, <code>0600</code>) <strong>first</strong>, drops the page cache and reads it back, and only then writes <code>identity/fleet.env</code> (<code>0:&lt;silvasonic-gid&gt;</code>, <code>0640</code>), followed by a page-cache-dropped <code>e2fsck -fn</code> and full stat + byte read-back of both files. No other file, inode owner, or partition changes. Only after read-back succeeds does <code>enrol</code> revoke every older token on the server for that station. At no point can the medium hold <code>fleet.env</code> without a usable token; any failure before <code>fleet.env</code> is written revokes the freshly minted token (or warns naming station, token ID, and <code>enrol</code>, and records it in the ledger if revocation fails) while leaving any older token valid, and re-running <code>enrol</code> finishes cleanly (including after a stop or read-back mismatch post-<code>fleet.env</code>) with one token on the server.</li>
 <li><strong>Ledger update:</strong> Appends <code>enrolled</code> to <code>&lt;batch&gt;.ledger.jsonl</code> only after read-back succeeds. The station then counts as written with a token for <code>check</code>, <code>write</code>, and <code>replace</code>.</li>
 </ul>
-<p>Useful flags for <code>enrol</code>: <code>--station &lt;name&gt;</code> (required), <code>--device &lt;path&gt;</code>, <code>--rpiboot</code>, <code>--gadget-dir &lt;dir&gt;</code>, <code>--rpiboot-timeout &lt;s&gt;</code>, <code>--fleet-admin-url &lt;url&gt;</code>, <code>--json</code>.</p>
+<p>Useful flags for <code>enrol</code>: <code>--station &lt;name&gt;</code> (required), <code>--usb</code> (alias <code>--rpiboot</code>), <code>--usb-port &lt;port&gt;</code>, <code>--board &lt;suffix&gt;</code>, <code>--device &lt;path&gt;</code>, <code>--gadget-dir &lt;dir&gt;</code>, <code>--rpiboot-timeout &lt;s&gt;</code>, <code>--fleet-admin-url &lt;url&gt;</code>, <code>--json</code>.</p>
 <h3 id="replace-a-stations-medium-provisionpy-replace-as-is">Replace a station's medium (<code>provision.py replace</code>, AS-IS)<a class="headerlink" href="#replace-a-stations-medium-provisionpy-replace-as-is" title="Permanent link">&para;</a></h3>
 <p>When a station's card or SSD has failed or must be re-imaged while keeping the station's identity and fleet history, write a replacement medium:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
-<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>replace<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--station<span class="w"> </span><span class="s2">"Meadow North"</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
+<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>replace<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--station<span class="w"> </span><span class="s2">"Meadow North"</span>
 </code></pre></div>
 <p>What <code>replace</code> checks and does:</p>
 <ul>
@@ -5372,12 +5663,12 @@
 <li><strong>Fleet server order and failure handling:</strong> Recognises <code>PUT /stations/{station_id}</code> answering <code>409 station_already_reported</code> for stations in <code>prepared</code>, <code>delivered</code>, or <code>reporting</code> as already registered, while still refusing <code>409 station_retired</code> and <code>409 station_name_taken</code>. Mints the <strong>new (second) token first</strong>, writes and reads back the replacement medium, and revokes every older token of the station <strong>only after read-back succeeds</strong>. A failed write before read-back completes leaves the old medium's token valid and revokes the newly minted token (or warns naming station, token ID, and command if revocation fails); once read-back has succeeded, a later ledger error or interrupt keeps the newly minted token valid on the finished replacement medium and reports that the medium is finished and verified along with what remains open (best-effort recording any remaining unrevoked older token IDs in the ledger). If revoking an older token fails after the medium is written, <code>replace</code> warns naming the token ID and records it in the ledger so the next <code>replace</code> or <code>enrol</code> of that station revokes it. If the fleet server cannot be reached, <code>replace</code> finishes the medium with <code>token_status: "pending"</code>, warns that the old medium's token is still valid, and <code>provision.py enrol &lt;batch&gt; --station &lt;name&gt;</code> later revokes the old token and installs a fresh one.</li>
 <li><strong>SSH <code>known_hosts</code> and ledger:</strong> Prints the <code>ssh-keygen -R &lt;host&gt;</code> command and the three new <code>&lt;host&gt; &lt;type&gt; &lt;pubkey&gt;</code> lines that replace the old SSH host keys in <code>~/.ssh/known_hosts</code> (and includes them in <code>--json</code> output), and appends a <code>replaced</code> event to <code>&lt;batch&gt;.ledger.jsonl</code> recording both <code>previous_medium</code> and the new <code>medium</code>.</li>
 </ul>
-<p>Useful flags for <code>replace</code>: <code>--station &lt;name&gt;</code> (required), <code>--device &lt;path&gt;</code>, <code>--wipe</code>, <code>--rpiboot</code>, <code>--gadget-dir &lt;dir&gt;</code>, <code>--rpiboot-timeout &lt;s&gt;</code>, <code>--fleet-admin-url &lt;url&gt;</code>, <code>--secret-cmd &lt;cmd&gt;</code>, <code>--cache-dir &lt;dir&gt;</code>, <code>--model-cache &lt;dir&gt;</code>, <code>--keyring &lt;pem&gt;</code>, <code>--json</code>.</p>
+<p>Useful flags for <code>replace</code>: <code>--station &lt;name&gt;</code> (required), <code>--usb</code> (alias <code>--rpiboot</code>), <code>--usb-port &lt;port&gt;</code>, <code>--board &lt;suffix&gt;</code>, <code>--bootloader auto|always|never</code>, <code>--device &lt;path&gt;</code>, <code>--wipe</code>, <code>--gadget-dir &lt;dir&gt;</code>, <code>--rpiboot-timeout &lt;s&gt;</code>, <code>--fleet-admin-url &lt;url&gt;</code>, <code>--secret-cmd &lt;cmd&gt;</code>, <code>--cache-dir &lt;dir&gt;</code>, <code>--model-cache &lt;dir&gt;</code>, <code>--keyring &lt;pem&gt;</code>, <code>--json</code>.</p>
 <hr />
 <h2 id="6-check-batch-status-provisionpy-status-as-is">6. Check Batch Status (<code>provision.py status</code>, AS-IS)<a class="headerlink" href="#6-check-batch-status-provisionpy-status-as-is" title="Permanent link">&para;</a></h2>
 <p>Compare the batch file and <code>&lt;batch&gt;.ledger.jsonl</code> against the fleet server without modifying any disk, ledger, or server state (no <code>sudo</code>, strictly <code>GET</code> requests):</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>status<span class="w"> </span>path/to/spring-2027.toml
+<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
+<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>status<span class="w"> </span>path/to/spring-2027.toml
 </code></pre></div>
 <p>What <code>status</code> shows and checks:</p>
 <ul>
@@ -5385,6 +5676,7 @@
 <li><strong>One action line per station needing a hand:</strong> names an existing command for every open condition — unwritten (<code>write</code>), unfinished or interrupted write (<code>write</code>), unfinished replacement (<code>replace</code>), written without a token (<code>enrol</code>), open token revocation (<code>enrol</code>), written or replaced more than 10 minutes ago and not seen (names the <strong>Raspberry Pi 5 bootloader</strong> date &gt;= 2025-03-10 first per ADR-0057 §2.6, then power, network, and microphone), seen but not recording, server/ledger lifecycle disagreement (<code>deliver</code>, <code>retire</code>, or <code>replace</code>), unaccepted slot, or an active <code>station.duplicate</code> alert.</li>
 <li><strong>Safe beside live writes:</strong> <code>status</code> does not wait for the ledger write lock, leaves the ledger file untouched byte-for-byte, and tolerates a half-written last line in <code>&lt;batch&gt;.ledger.jsonl</code> (printing a warning while still reporting all earlier complete lines).</li>
 <li><strong>Server unreachable or login refused (<code>401</code>/<code>403</code>):</strong> still prints the ledger columns and marks server columns <code>unavailable</code>; it never claims a station is "not seen" when it could not ask the server.</li>
+<li><strong>Follow first boots (<code>--follow</code>):</strong> Pass <code>--follow &lt;station&gt;</code> to follow one named station, or <code>--follow</code> with no station name to follow <strong>all written stations in the batch</strong> concurrently using the same fleet client. Polls and prints one line per state change (registered, first seen, recording, version and slot acceptance) until accepted, 30 minutes elapse, or you press Ctrl-C; names the station's own page (<code>http://&lt;host&gt;.local/</code>) when no fleet server is available, and names the same unseen causes after 10 minutes (<code>status</code> exit codes apply: <code>0</code> accepted, <code>3</code> timeout/interrupted, <code>4</code> no fleet server).</li>
 <li><strong>Exit codes and <code>--json</code>:</strong></li>
 <li><code>0</code>: every station is written, seen, recording, and needs no action.</li>
 <li><code>3</code>: one or more stations need attention (or the ledger has a half-written last line).</li>
@@ -5395,8 +5687,8 @@
 <hr />
 <h2 id="7-deliver-benched-stations-provisionpy-deliver-as-is">7. Deliver Benched Stations (<code>provision.py deliver</code>, AS-IS)<a class="headerlink" href="#7-deliver-benched-stations-provisionpy-deliver-as-is" title="Permanent link">&para;</a></h2>
 <p>After stations have passed first-boot acceptance at the bench, switch them off, wait at least five minutes, and mark them <code>delivered</code>:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
-<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>deliver<span class="w"> </span>path/to/spring-2027.toml
+<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
+<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>deliver<span class="w"> </span>path/to/spring-2027.toml
 </code></pre></div>
 <p>What <code>deliver</code> checks and does:</p>
 <ul>
@@ -5409,8 +5701,8 @@
 <hr />
 <h2 id="8-retire-a-station-provisionpy-retire-as-is">8. Retire a Station (<code>provision.py retire</code>, AS-IS)<a class="headerlink" href="#8-retire-a-station-provisionpy-retire-as-is" title="Permanent link">&para;</a></h2>
 <p>Permanently retire one station (for example, lost hardware or decommissioned unit) so its tokens are immediately revoked on the fleet server:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
-<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>retire<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--station<span class="w"> </span><span class="s2">"Meadow North"</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="nb">export</span><span class="w"> </span><span class="nv">SILVASONIC_FLEET_ADMIN_URL</span><span class="o">=</span><span class="s2">"https://fleet-admin.example.invalid"</span>
+<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>python3<span class="w"> </span>deploy/provision/provision.py<span class="w"> </span>retire<span class="w"> </span>path/to/spring-2027.toml<span class="w"> </span>--station<span class="w"> </span><span class="s2">"Meadow North"</span>
 </code></pre></div>
 <p>What <code>retire</code> checks and does:</p>
 <ul>
