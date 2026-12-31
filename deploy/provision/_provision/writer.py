@@ -149,6 +149,7 @@ class ProvisionedMediumResult:
     total_bytes: int
     total_seconds: float
     token_may_exist_on_server: bool = False
+    token_pending_reason: str | None = None
     known_hosts_remove_command: str | None = None
     known_hosts_lines: tuple[str, ...] = ()
     previous_medium: dict[str, Any] | None = None
@@ -218,6 +219,8 @@ class ProvisionedMediumResult:
             out["readback_seconds"] = round(self.readback_seconds, 4)
         if self.token_may_exist_on_server:
             out["token_may_exist_on_server"] = True
+        if self.token_pending_reason is not None:
+            out["token_pending_reason"] = self.token_pending_reason
         if self.known_hosts_remove_command is not None:
             out["known_hosts_remove_command"] = self.known_hosts_remove_command
         if self.known_hosts_lines:
@@ -991,6 +994,7 @@ def _discover_target_disk(
                     timeout_s=rpiboot_timeout_s,
                     redactor=redactor,
                     runner=rpiboot_runner,
+                    progress_fn=progress_fn,
                 )
             except disks.RpibootError as exc:
                 if bl_outcome is not None and bl_outcome.status == "written":
@@ -1410,12 +1414,17 @@ def _provision_full_medium(
     step_callback: StepCallback | None = None,
     shield_sigint: bool = False,
     child_stop_check: Callable[[], bool] | None = None,
+    shared_redactor: SecretRedactor | None = None,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
     """Shared full-medium writer for both ``write`` and ``replace`` (ADR-0057 §2.4-§2.7)."""
-    redactor = SecretRedactor()
-    emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    redactor = shared_redactor if shared_redactor is not None else SecretRedactor()
+    raw_emit = progress_fn if progress_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+
+    def emit(msg: str) -> None:
+        raw_emit(redactor.redact(msg))
+
     ask = confirm_fn if confirm_fn is not None else input
     is_replace = mode == "replace"
 
@@ -2439,6 +2448,7 @@ def _provision_full_medium(
                         total_bytes=write_res.total_bytes,
                         total_seconds=write_res.total_seconds,
                         token_may_exist_on_server=token_may_exist_on_server,
+                        token_pending_reason=token_pending_reason,
                         known_hosts_remove_command=known_hosts_remove,
                         known_hosts_lines=known_hosts_lines,
                         previous_medium=(
@@ -2530,6 +2540,7 @@ def _provision_full_medium(
                     total_bytes=write_res.total_bytes,
                     total_seconds=write_res.total_seconds,
                     token_may_exist_on_server=token_may_exist_on_server,
+                    token_pending_reason=token_pending_reason,
                     way=discovery_ctx.way,
                     board_serial_suffix=board_serial_suffix,
                     usb_port=(
@@ -2660,6 +2671,7 @@ def write_station(
     step_callback: StepCallback | None = None,
     shield_sigint: bool = False,
     child_stop_check: Callable[[], bool] | None = None,
+    shared_redactor: SecretRedactor | None = None,
     _allow_sparse_file_for_tests: bool = False,
     _skip_checks_for_tests: frozenset[str] = frozenset(),
 ) -> ProvisionedMediumResult:
@@ -2720,6 +2732,7 @@ def write_station(
         step_callback=step_callback,
         shield_sigint=shield_sigint,
         child_stop_check=child_stop_check,
+        shared_redactor=shared_redactor,
         _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
         _skip_checks_for_tests=_skip_checks_for_tests,
     )

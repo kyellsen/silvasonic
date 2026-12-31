@@ -2218,6 +2218,51 @@ def count_remaining_stations(
         return len(remaining), remaining
 
 
+def list_externally_held_stations(
+    ledger_path: Path,
+    *,
+    batch_id: str,
+    candidates: Sequence[tuple[str, str]],
+    in_flight_names: Collection[str] = (),
+) -> list[str]:
+    """Return unfinished station names currently claimed by another live process."""
+    my_pid = os.getpid()
+    in_flight = set(in_flight_names)
+    with _exclusive_ledger_lock(ledger_path):
+        events = _read_ledger_unlocked(ledger_path)
+        for ev in events:
+            if ev.batch_id != batch_id:
+                raise LedgerError(
+                    f"ledger {ledger_path.name} belongs to batch {ev.batch_id!r}, not {batch_id!r}"
+                )
+        claims = _read_active_claims_unlocked(ledger_path)
+        external_claims = {
+            cname
+            for cname, centry in claims.items()
+            if _is_live_claim_entry(centry)
+            and cname not in in_flight
+            and centry.get("pid") != my_pid
+        }
+        if not external_claims:
+            return []
+
+        events_by_name: dict[str, list[LedgerEvent]] = {}
+        for ev in events:
+            events_by_name.setdefault(ev.name, []).append(ev)
+
+        held: list[str] = []
+        for name, _host in candidates:
+            if name not in external_claims:
+                continue
+            st_events = events_by_name.get(name, [])
+            if st_events and (
+                st_events[-1].event == "retired" or _last_completed_event(st_events) is not None
+            ):
+                continue
+            held.append(name)
+        return held
+
+
 def collect_written_station_labels(
     ledger_path: Path,
     *,

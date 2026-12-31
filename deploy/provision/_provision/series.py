@@ -345,6 +345,9 @@ class SeriesWrittenRecord:
     total_bytes: int
     mb_per_s: float
     board_serial_suffix: str | None = None
+    token_status: str | None = None
+    token_pending_reason: str | None = None
+    token_may_exist_on_server: bool = False
 
     @property
     def short_id(self) -> str:
@@ -367,6 +370,12 @@ class SeriesWrittenRecord:
         }
         if self.board_serial_suffix is not None:
             out["board_serial_suffix"] = self.board_serial_suffix
+        if self.token_status is not None:
+            out["token_status"] = self.token_status
+        if self.token_pending_reason is not None:
+            out["token_pending_reason"] = self.token_pending_reason
+        if self.token_may_exist_on_server:
+            out["token_may_exist_on_server"] = True
         return out
 
 
@@ -378,15 +387,19 @@ class SeriesFailedRecord:
     reader_id: str
     station_name: str | None
     reason: str
+    may_carry_identity: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to JSON-compatible dict."""
-        return {
+        out: dict[str, Any] = {
             "slot": self.slot,
             "reader_id": self.reader_id,
             "station": self.station_name,
             "reason": self.reason,
         }
+        if self.may_carry_identity:
+            out["may_carry_identity"] = True
+        return out
 
 
 @dataclass(frozen=True)
@@ -427,9 +440,12 @@ class SeriesWriteResult:
     labels_path: str | None = None
     follow_result: lifecycle.BatchFollowResult | None = None
     deadline_reached: bool = False
+    held_by_other: tuple[str, ...] = ()
+    batch_path: str | None = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         """Serialize the end summary event for ``--json`` (R5)."""
+        pending_enrol = [w.station_name for w in self.written if w.token_status == "pending"]
         out: dict[str, Any] = {
             "event": "summary",
             "batch_id": self.batch_id,
@@ -438,6 +454,8 @@ class SeriesWriteResult:
             "failed": [f.to_dict() for f in self.failed],
             "rejected": [r.to_dict() for r in self.rejected],
             "left_over": list(self.left_over),
+            "held_by_other": list(self.held_by_other),
+            "pending_enrol": pending_enrol,
             "interrupted": self.interrupted,
             "exit_code": self.exit_code,
             "stats": {
@@ -445,6 +463,8 @@ class SeriesWriteResult:
                 "failed_count": len(self.failed),
                 "rejected_count": len(self.rejected),
                 "left_over_count": len(self.left_over),
+                "held_by_other_count": len(self.held_by_other),
+                "pending_enrol_count": len(pending_enrol),
                 "elapsed_seconds": round(self.elapsed_seconds, 3),
                 "avg_seconds_per_card": (
                     round(self.avg_seconds_per_card, 2)
@@ -662,16 +682,39 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
     # Written table
     lines.append(f"Written ({len(result.written)}):")
     if result.written:
-        lines.append("  SLOT          STATION                   ID       TIME     MB/s")
-        lines.append("  ------------  ------------------------  -------  -------  ------")
+        has_token_col = any(rec.token_status is not None for rec in result.written)
+        if has_token_col:
+            lines.append(
+                "  SLOT          STATION                   ID       TIME     MB/s    TOKEN"
+            )
+            lines.append(
+                "  ------------  ------------------------  -------  -------  ------  --------------"
+            )
+        else:
+            lines.append("  SLOT          STATION                   ID       TIME     MB/s")
+            lines.append("  ------------  ------------------------  -------  -------  ------")
         for rec in result.written:
             clean_slot = sanitize_terminal_text(rec.slot)
             clean_station = sanitize_terminal_text(rec.station_name)
             clean_short = sanitize_terminal_text(rec.short_id)
-            lines.append(
+            row = (
                 f"  {clean_slot:<12}  {clean_station:<24}  …{clean_short:<6}  "
                 f"{rec.seconds:6.1f}s  {rec.mb_per_s:6.1f}"
             )
+            if has_token_col:
+                if rec.token_status == "pending":
+                    reason_lbl = (
+                        f" ({sanitize_terminal_text(rec.token_pending_reason)})"
+                        if rec.token_pending_reason
+                        else ""
+                    )
+                    tok_lbl = f"pending{reason_lbl}"
+                elif rec.token_status is not None:
+                    tok_lbl = sanitize_terminal_text(rec.token_status)
+                else:
+                    tok_lbl = "-"
+                row = f"{row}  {tok_lbl}"
+            lines.append(row)
     else:
         lines.append("  (none)")
 
@@ -686,6 +729,14 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
             st_lbl = sanitize_terminal_text(fail.station_name or "-")
             clean_reason = sanitize_terminal_text(fail.reason)
             lines.append(f"  {clean_slot:<12}  {st_lbl:<24}  {clean_reason}")
+        identity_risks = [f for f in result.failed if f.may_carry_identity]
+        for fail in identity_risks:
+            clean_slot = sanitize_terminal_text(fail.slot)
+            st_lbl = sanitize_terminal_text(fail.station_name or "-")
+            lines.append(
+                f"  WARNING: {clean_slot} ({st_lbl}) failed after writing began — that medium "
+                "may carry this station's identity and must be wiped or destroyed before reuse."
+            )
     else:
         lines.append("  (none)")
 
@@ -699,7 +750,7 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
             clean_reason = sanitize_terminal_text(rej.reason)
             lines.append(f"  {clean_slot:<12}  {clean_dev}  {clean_reason}")
 
-    # Left over
+    # Left over & stations held by another process
     lines.append("")
     if result.left_over:
         preview = ", ".join(sanitize_terminal_text(n) for n in result.left_over[:10])
@@ -707,6 +758,15 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
         lines.append(f"Left over ({len(result.left_over)}): {preview}{more}")
     else:
         lines.append("Left over (0): none")
+
+    if result.held_by_other:
+        held_preview = ", ".join(sanitize_terminal_text(n) for n in result.held_by_other[:10])
+        held_more = (
+            f" (+{len(result.held_by_other) - 10} more)" if len(result.held_by_other) > 10 else ""
+        )
+        lines.append(
+            f"Held by another process ({len(result.held_by_other)}): {held_preview}{held_more}"
+        )
 
     # Throughput / timing metrics (R5)
     lines.append("")
@@ -728,6 +788,21 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
         lines.append(f"  Labels CSV:     {sanitize_terminal_text(result.labels_path)}")
     if result.deadline_reached:
         lines.append("  Status:         ended at series time limit (deadline reached)")
+
+    pending_stations = [rec for rec in result.written if rec.token_status == "pending"]
+    if pending_stations:
+        st_names = ", ".join(sanitize_terminal_text(rec.station_name) for rec in pending_stations)
+        batch_arg = (
+            sanitize_terminal_text(result.batch_path)
+            if result.batch_path is not None
+            else "<batch.toml>"
+        )
+        lines.append("")
+        lines.append(
+            f"Fleet token pending ({len(pending_stations)}): {st_names} — run "
+            f"'provision.py enrol {batch_arg} --station <name>' for each medium once the "
+            "fleet administration server is reachable."
+        )
     return "\n".join(lines)
 
 
@@ -832,6 +907,7 @@ def _build_series_confirmation_prompt(
     readers_bl_info: tuple[int, str, str] | None = None,
     readers_bundle_has_bl: bool = True,
     readers_bl_error: str | None = None,
+    fleet_admin_url_missing: bool = False,
     batch_path: Path,
 ) -> str:
     """Build the single initial confirmation prompt for ``write-many`` (D2, D3, D3a)."""
@@ -846,6 +922,13 @@ def _build_series_confirmation_prompt(
         f"Stations left: {count_desc}",
         f"Source:        {source} (up to {parallel} in parallel)",
     ]
+    if fleet_admin_url_missing:
+        lines.append(
+            "Fleet token:   SILVASONIC_FLEET_ADMIN_URL / --fleet-admin-url is not set "
+            "(batch sets fleet_url); media will be written without fleet.env "
+            f"(token: pending) and will need 'provision.py enrol {batch_path} --station <name>' "
+            "afterwards."
+        )
     if source == "usb":
         bl_label = bootloader_mode or "auto"
         lines.append(f"Bootloader:    {bl_label} (first step per board before its medium)")
@@ -1035,8 +1118,10 @@ def write_many(
         raise SeriesError(f"batch failed release-aware validation: {formatted}")
 
     # Validate fleet admin URL before confirmation (matching write).
+    resolved_admin_url: str | None = None
     if spec.fleet_url is not None or fleet_admin_url is not None:
-        fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+        resolved_admin_url = fleet_client.resolve_fleet_admin_url(fleet_admin_url)
+    fleet_admin_url_missing = spec.fleet_url is not None and resolved_admin_url is None
 
     lp = ledger.ledger_path_for_batch(batch_path)
     candidates = [(st.name, st.host) for st in spec.stations]
@@ -1044,6 +1129,9 @@ def write_many(
         lp, batch_id=spec.batch_id, candidates=candidates
     )
     if remaining_count == 0:
+        held_at_start = ledger.list_externally_held_stations(
+            lp, batch_id=spec.batch_id, candidates=candidates
+        )
         if labels_out is not None:
             write_labels_csv(batch_path, labels_out, redactor=redactor)
         empty_res = SeriesWriteResult(
@@ -1058,8 +1146,10 @@ def write_many(
             cards_per_hour=0.0,
             mb_per_s_by_reader={},
             interrupted=False,
-            exit_code=0,
+            exit_code=3 if held_at_start else 0,
             labels_path=str(labels_out) if labels_out is not None else None,
+            held_by_other=tuple(held_at_start),
+            batch_path=str(batch_path),
         )
         display.emit_summary(empty_res)
         return empty_res
@@ -1123,6 +1213,7 @@ def write_many(
         readers_bl_info=readers_bl_info,
         readers_bundle_has_bl=readers_bundle_has_bl,
         readers_bl_error=readers_bl_error,
+        fleet_admin_url_missing=fleet_admin_url_missing,
         batch_path=batch_path,
     )
     answer = ask(prompt).strip().lower()
@@ -1186,6 +1277,7 @@ def write_many(
     state_lock = threading.Lock()
     in_flight_station_names: set[str] = set()
     active_popens: set[subprocess.Popen[bytes]] = set()
+    rpiboot_active_keys: set[str] = set()
     written_records: list[SeriesWrittenRecord] = []
     failed_records: list[SeriesFailedRecord] = []
     rejected_records: list[SeriesRejectedRecord] = []
@@ -1227,24 +1319,41 @@ def write_many(
             if not hard_stop_announced:
                 hard_stop_announced = True
                 hard_stop_event.set()
+                with state_lock:
+                    has_rpiboot = bool(rpiboot_active_keys)
+                if has_rpiboot:
+                    msg2 = (
+                        "Second interrupt received: stopping other writes immediately, "
+                        "but letting running bootloader flash/rpiboot finish within its "
+                        "time limit before exiting."
+                    )
+                else:
+                    msg2 = "Second interrupt received: stopping running writes immediately."
                 display.emit_event(
-                    {"event": "interrupt", "count": 2},
-                    plain_message=(
-                        "Second interrupt received: stopping running writes immediately."
-                    ),
+                    {"event": "interrupt", "count": 2, "waiting_rpiboot": has_rpiboot},
+                    plain_message=msg2,
                 )
                 _terminate_running_popens()
             return True, True
         if cnt == 1:
             if not soft_stop_announced:
                 soft_stop_announced = True
-                display.emit_event(
-                    {"event": "interrupt", "count": 1, "running": active_count},
-                    plain_message=(
+                if source == "usb":
+                    msg1 = (
+                        f"Interrupt received: no new board will start; waiting for "
+                        f"{active_count} running operation(s) to finish (a running bootloader "
+                        "flash always finishes within its time limit; press Ctrl-C again to "
+                        "stop other running writes)."
+                    )
+                else:
+                    msg1 = (
                         f"Interrupt received: no new medium will start; waiting for "
                         f"{active_count} running medium(s) to finish "
                         "(press Ctrl-C again to stop immediately)."
-                    ),
+                    )
+                display.emit_event(
+                    {"event": "interrupt", "count": 1, "running": active_count},
+                    plain_message=msg1,
                 )
             return True, False
         return False, False
@@ -1398,6 +1507,7 @@ def write_many(
                     rejected_records=rejected_records,
                     reader_bytes_and_seconds=reader_bytes_and_seconds,
                     register_popen=_register_popen,
+                    rpiboot_active_keys=rpiboot_active_keys,
                     check_interrupts=_check_interrupts,
                     handle_sudo_reauth=_handle_sudo_reauth_if_needed,
                     hard_stop_event=hard_stop_event,
@@ -1420,6 +1530,9 @@ def write_many(
     _rem_cnt, left_over_names = ledger.count_remaining_stations(
         lp, batch_id=spec.batch_id, candidates=candidates
     )
+    held_by_other_names = ledger.list_externally_held_stations(
+        lp, batch_id=spec.batch_id, candidates=candidates
+    )
 
     avg_s = (
         sum(r.seconds for r in written_records) / len(written_records) if written_records else None
@@ -1438,8 +1551,9 @@ def write_many(
     deadline_reached = deadline_reached_flag[0]
     if was_interrupted:
         exit_code = 130
-    elif len(written_records) < target_count and (
-        deadline_reached or sudo_reauth_failed_flag[0] or failed_records
+    elif held_by_other_names or (
+        len(written_records) < target_count
+        and (deadline_reached or sudo_reauth_failed_flag[0] or failed_records)
     ):
         exit_code = 3
     else:
@@ -1449,7 +1563,12 @@ def write_many(
     should_follow = (
         follow
         if follow is not None
-        else (source == "usb" and len(left_over_names) == 0 and len(written_records) > 0)
+        else (
+            source == "usb"
+            and len(left_over_names) == 0
+            and len(held_by_other_names) == 0
+            and len(written_records) > 0
+        )
     )
     follow_res: lifecycle.BatchFollowResult | None = None
 
@@ -1469,6 +1588,8 @@ def write_many(
         labels_path=str(labels_out) if labels_out is not None else None,
         follow_result=None,
         deadline_reached=deadline_reached,
+        held_by_other=tuple(held_by_other_names),
+        batch_path=str(batch_path),
     )
     # L-A: emit the end summary BEFORE writing labels so an unexpected late labels I/O error
     # never loses the summary table, MB/s figures, or JSON summary event.
@@ -1502,6 +1623,8 @@ def write_many(
                 labels_path=None,
                 follow_result=result.follow_result,
                 deadline_reached=result.deadline_reached,
+                held_by_other=result.held_by_other,
+                batch_path=result.batch_path,
             )
 
     if should_follow and not was_interrupted:
@@ -1549,6 +1672,8 @@ def write_many(
             labels_path=result.labels_path,
             follow_result=follow_res,
             deadline_reached=result.deadline_reached,
+            held_by_other=result.held_by_other,
+            batch_path=result.batch_path,
         )
 
     return result
@@ -1812,6 +1937,20 @@ def _run_readers_loop(
         gw = gw_secrets[st_spec.gateway_login]
         wifi = wifi_secrets[st_spec.wifi] if st_spec.wifi is not None else None
         t0 = monotonic()
+        medium_touched = [False]
+        _write_steps = {
+            "writing",
+            "clear-table",
+            "bootsel",
+            "boot-a",
+            "root-a",
+            "boot-b",
+            "root-b",
+            "machine-id-a",
+            "machine-id-b",
+            "data",
+            "gpt",
+        }
         try:
             link_speed = disks.resolve_disk_usb_speed(
                 inspection.disk, sys_block_root=sys_block_root, sys_usb_root=sys_usb_root
@@ -1819,12 +1958,32 @@ def _run_readers_loop(
             discovery_ctx = writer._DiscoveryContext(way="reader", disk_link_speed=link_speed)
 
             def _on_step(step_name: str, pct: int) -> None:
+                if step_name in _write_steps:
+                    medium_touched[0] = True
                 display.update_slot(
                     slot=slot_lbl,
                     reader_id=rid,
                     station=reservation.name,
                     step=step_name,
                     percent=pct,
+                )
+
+            def _on_notice(raw_msg: str) -> None:
+                text = raw_msg.strip()
+                if not text or writer._parse_child_step_progress(text) is not None:
+                    return
+                clean_msg = sanitize_terminal_text(redactor.redact(text))
+                if not clean_msg:
+                    return
+                display.emit_event(
+                    {
+                        "event": "notice",
+                        "slot": slot_lbl,
+                        "reader_id": rid,
+                        "station": reservation.name,
+                        "message": clean_msg,
+                    },
+                    plain_message=f"{slot_lbl} ({reservation.name}): {clean_msg}",
                 )
 
             res = writer.write_station(
@@ -1840,7 +1999,7 @@ def _run_readers_loop(
                 sys_block_root=sys_block_root,
                 monotonic=monotonic,
                 sleep_fn=sleep_fn,
-                progress_fn=lambda _msg: None,
+                progress_fn=_on_notice,
                 pre_validated_spec=spec,
                 pre_prepared_bundle=prepared,
                 pre_discovered=(inspection, discovery_ctx),
@@ -1856,6 +2015,7 @@ def _run_readers_loop(
                 step_callback=_on_step,
                 shield_sigint=True,
                 child_stop_check=hard_stop_event.is_set,
+                shared_redactor=redactor,
                 _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             )
             elapsed_s = max(res.total_seconds, monotonic() - t0)
@@ -1880,12 +2040,32 @@ def _run_readers_loop(
                 seconds=elapsed_s,
                 total_bytes=res.total_bytes,
                 mb_per_s=mb_s,
+                token_status=res.token_status,
+                token_pending_reason=res.token_pending_reason,
+                token_may_exist_on_server=res.token_may_exist_on_server,
             )
             with state_lock:
                 written_records.append(rec)
                 reader_bytes_and_seconds.setdefault(slot_lbl, []).append((write_bytes, write_s))
                 reader_state[rid] = "awaiting_removal"
             msg = f"take out: {res.station_name}, …{res.short_id}"
+            if res.token_status == "pending":
+                reason_tag = f": {res.token_pending_reason}" if res.token_pending_reason else ""
+                msg = f"{msg} (token pending{reason_tag})"
+            extra_done: dict[str, Any] = {
+                "station_id": res.station_id,
+                "short_id": res.short_id,
+                "host": res.host,
+                "action": "take out",
+                "seconds": round(elapsed_s, 3),
+                "mb_per_s": round(mb_s, 2),
+            }
+            if res.token_status is not None:
+                extra_done["token_status"] = res.token_status
+            if res.token_pending_reason is not None:
+                extra_done["token_pending_reason"] = res.token_pending_reason
+            if res.token_may_exist_on_server:
+                extra_done["token_may_exist_on_server"] = True
             display.update_slot(
                 slot=slot_lbl,
                 reader_id=rid,
@@ -1894,14 +2074,7 @@ def _run_readers_loop(
                 percent=100,
                 detail=msg,
                 event_kind="finished",
-                extra_json={
-                    "station_id": res.station_id,
-                    "short_id": res.short_id,
-                    "host": res.host,
-                    "action": "take out",
-                    "seconds": round(elapsed_s, 3),
-                    "mb_per_s": round(mb_s, 2),
-                },
+                extra_json=extra_done,
             )
         except writer.SudoAuthRequiredError:
             active_sudo.mark_reauth_needed()
@@ -1921,6 +2094,24 @@ def _run_readers_loop(
             reason = sanitize_terminal_text(redactor.redact(str(exc)))
             if isinstance(exc, KeyboardInterrupt):
                 reason = reason or "interrupted"
+            may_carry_identity = not isinstance(
+                exc,
+                (
+                    disks.DiskRefusalError,
+                    writer.PreWriteInterruptError,
+                    writer.SudoAuthRequiredError,
+                ),
+            ) and (
+                medium_touched[0]
+                or isinstance(
+                    exc,
+                    (
+                        writer.PostWriteInterruptError,
+                        writer_child.WriterChildError,
+                        writer.WriteError,
+                    ),
+                )
+            )
             with state_lock:
                 batch_exhausted[0] = False
                 failed_records.append(
@@ -1929,18 +2120,27 @@ def _run_readers_loop(
                         reader_id=rid,
                         station_name=reservation.name,
                         reason=reason,
+                        may_carry_identity=may_carry_identity,
                     )
                 )
                 reader_state[rid] = "awaiting_removal"
+            fail_detail = f"{reason} (station returned to queue)"
+            fail_extra: dict[str, Any] = {"reason": reason}
+            if may_carry_identity:
+                fail_detail = (
+                    f"{fail_detail}; {slot_lbl} ({reservation.name}) medium may carry this "
+                    "station's identity and must be wiped or destroyed before reuse"
+                )
+                fail_extra["may_carry_identity"] = True
             display.update_slot(
                 slot=slot_lbl,
                 reader_id=rid,
                 station=reservation.name,
                 step="failed",
                 percent=None,
-                detail=f"{reason} (station returned to queue)",
+                detail=fail_detail,
                 event_kind="failed",
-                extra_json={"reason": reason},
+                extra_json=fail_extra,
             )
         finally:
             with state_lock:
@@ -2202,6 +2402,7 @@ def _run_usb_loop(
     rejected_records: list[SeriesRejectedRecord],
     reader_bytes_and_seconds: dict[str, list[tuple[int, float]]],
     register_popen: writer.PopenRegisterFn,
+    rpiboot_active_keys: set[str],
     check_interrupts: Callable[[int], tuple[bool, bool]],
     handle_sudo_reauth: Callable[[Mapping[str, threading.Thread]], bool],
     hard_stop_event: threading.Event,
@@ -2333,32 +2534,41 @@ def _run_usb_loop(
                         detail=msg,
                     )
 
-                returned_board, bl_outcome = bootloader.ensure_board_bootloader(
-                    board,
-                    root_img=prepared.root_img_path,
-                    mode=bootloader_mode,
-                    rpiboot_bin=rpiboot_bin,
-                    cache_path=bootloader_cache_path,
-                    pinned_usb_port=None,
-                    config_path=bootloader_config_path,
-                    sys_usb_root=sys_usb_root,
-                    rpiboot_timeout_s=rpiboot_timeout_s,
-                    replug_prompt_after_s=replug_prompt_after_s,
-                    replug_timeout_s=replug_timeout_s,
-                    rpiboot_runner=rpiboot_runner,
-                    python_runner=python_runner,
-                    progress_fn=_bl_progress,
-                    redactor=redactor,
-                    monotonic=monotonic,
-                    sleep_fn=sleep_fn,
-                    sudo_non_interactive=True,
-                    wait_for_replug=True,
-                    # F2: first Ctrl-C lets an already-claimed board finish replug & write;
-                    # only the second Ctrl-C or deadline aborts the wait.
-                    stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
-                    pre_extracted_payload=pre_bl_payload,
-                )
+                with state_lock:
+                    rpiboot_active_keys.add(serial_key)
+                try:
+                    returned_board, bl_outcome = bootloader.ensure_board_bootloader(
+                        board,
+                        root_img=prepared.root_img_path,
+                        mode=bootloader_mode,
+                        rpiboot_bin=rpiboot_bin,
+                        cache_path=bootloader_cache_path,
+                        pinned_usb_port=None,
+                        config_path=bootloader_config_path,
+                        sys_usb_root=sys_usb_root,
+                        rpiboot_timeout_s=rpiboot_timeout_s,
+                        replug_prompt_after_s=replug_prompt_after_s,
+                        replug_timeout_s=replug_timeout_s,
+                        rpiboot_runner=rpiboot_runner,
+                        python_runner=python_runner,
+                        progress_fn=_bl_progress,
+                        redactor=redactor,
+                        monotonic=monotonic,
+                        sleep_fn=sleep_fn,
+                        sudo_non_interactive=True,
+                        wait_for_replug=True,
+                        # F2: first Ctrl-C lets an already-claimed board finish replug & write;
+                        # only the second Ctrl-C or deadline aborts the wait.
+                        stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
+                        pre_extracted_payload=pre_bl_payload,
+                    )
+                finally:
+                    with state_lock:
+                        rpiboot_active_keys.discard(serial_key)
                 slot_lbl = f"port {returned_board.usb_port}"
+
+                if hard_stop_event.is_set() or sigint_counts[0] >= 2:
+                    return
 
                 # Step 2: Boot into USB mass-storage mode and find the single medium on this port.
                 display.update_slot(
@@ -2370,15 +2580,25 @@ def _run_usb_loop(
                     detail=f"board …{returned_board.serial_suffix}",
                 )
                 before_disks = _read_disks_with_retry(facts_reader, sleep_fn=sleep_fn)
-                disks.boot_rpiboot_usb_disk_mode(
-                    rpiboot_bin,
-                    resolved_gadget,
-                    serial=returned_board.serial,
-                    timeout_s=rpiboot_timeout_s,
-                    sudo_non_interactive=True,
-                    redactor=redactor,
-                    runner=rpiboot_runner,
-                )
+                with state_lock:
+                    rpiboot_active_keys.add(serial_key)
+                try:
+                    disks.boot_rpiboot_usb_disk_mode(
+                        rpiboot_bin,
+                        resolved_gadget,
+                        serial=returned_board.serial,
+                        timeout_s=rpiboot_timeout_s,
+                        sudo_non_interactive=True,
+                        redactor=redactor,
+                        runner=rpiboot_runner,
+                        progress_fn=_bl_progress,
+                    )
+                finally:
+                    with state_lock:
+                        rpiboot_active_keys.discard(serial_key)
+
+                if hard_stop_event.is_set() or sigint_counts[0] >= 2:
+                    return
 
                 def _on_this_port(candidate: disks.DiskInfo) -> bool:
                     return (
@@ -2555,13 +2775,48 @@ def _run_usb_loop(
                 disk_link_speed=link_speed,
             )
 
+            medium_touched = [False]
+            _write_steps = {
+                "writing",
+                "clear-table",
+                "bootsel",
+                "boot-a",
+                "root-a",
+                "boot-b",
+                "root-b",
+                "machine-id-a",
+                "machine-id-b",
+                "data",
+                "gpt",
+            }
+
             def _on_step(step_name: str, pct: int) -> None:
+                if step_name in _write_steps:
+                    medium_touched[0] = True
                 display.update_slot(
                     slot=slot_lbl,
                     reader_id=returned_board.usb_port,
                     station=reservation.name,
                     step=step_name,
                     percent=pct,
+                )
+
+            def _on_notice(raw_msg: str) -> None:
+                text = raw_msg.strip()
+                if not text or writer._parse_child_step_progress(text) is not None:
+                    return
+                clean_msg = sanitize_terminal_text(redactor.redact(text))
+                if not clean_msg:
+                    return
+                display.emit_event(
+                    {
+                        "event": "notice",
+                        "slot": slot_lbl,
+                        "reader_id": returned_board.usb_port,
+                        "station": reservation.name,
+                        "message": clean_msg,
+                    },
+                    plain_message=f"{slot_lbl} ({reservation.name}): {clean_msg}",
                 )
 
             handed_to_writer = True
@@ -2579,7 +2834,7 @@ def _run_usb_loop(
                 sys_block_root=sys_block_root,
                 monotonic=monotonic,
                 sleep_fn=sleep_fn,
-                progress_fn=lambda _msg: None,
+                progress_fn=_on_notice,
                 pre_validated_spec=spec,
                 pre_prepared_bundle=prepared,
                 pre_discovered=(inspection, discovery_ctx),
@@ -2595,6 +2850,7 @@ def _run_usb_loop(
                 step_callback=_on_step,
                 shield_sigint=True,
                 child_stop_check=hard_stop_event.is_set,
+                shared_redactor=redactor,
                 _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
             )
             elapsed_s = max(res.total_seconds, monotonic() - t0)
@@ -2620,12 +2876,33 @@ def _run_usb_loop(
                 total_bytes=res.total_bytes,
                 mb_per_s=mb_s,
                 board_serial_suffix=returned_board.serial_suffix,
+                token_status=res.token_status,
+                token_pending_reason=res.token_pending_reason,
+                token_may_exist_on_server=res.token_may_exist_on_server,
             )
             with state_lock:
                 written_records.append(rec)
                 finished_board_serials.add(serial_key)
                 reader_bytes_and_seconds.setdefault(slot_lbl, []).append((write_bytes, write_s))
             msg = f"unplug: {res.station_name}, …{res.short_id}"
+            if res.token_status == "pending":
+                reason_tag = f": {res.token_pending_reason}" if res.token_pending_reason else ""
+                msg = f"{msg} (token pending{reason_tag})"
+            extra_done_u: dict[str, Any] = {
+                "station_id": res.station_id,
+                "short_id": res.short_id,
+                "host": res.host,
+                "board_serial_suffix": returned_board.serial_suffix,
+                "action": "unplug",
+                "seconds": round(elapsed_s, 3),
+                "mb_per_s": round(mb_s, 2),
+            }
+            if res.token_status is not None:
+                extra_done_u["token_status"] = res.token_status
+            if res.token_pending_reason is not None:
+                extra_done_u["token_pending_reason"] = res.token_pending_reason
+            if res.token_may_exist_on_server:
+                extra_done_u["token_may_exist_on_server"] = True
             display.update_slot(
                 slot=slot_lbl,
                 reader_id=returned_board.usb_port,
@@ -2634,15 +2911,7 @@ def _run_usb_loop(
                 percent=100,
                 detail=msg,
                 event_kind="finished",
-                extra_json={
-                    "station_id": res.station_id,
-                    "short_id": res.short_id,
-                    "host": res.host,
-                    "board_serial_suffix": returned_board.serial_suffix,
-                    "action": "unplug",
-                    "seconds": round(elapsed_s, 3),
-                    "mb_per_s": round(mb_s, 2),
-                },
+                extra_json=extra_done_u,
             )
         except (writer.SudoAuthRequiredError, bootloader.BootloaderSudoRequiredError):
             if in_disk_mode_target is not None:
@@ -2687,6 +2956,31 @@ def _run_usb_loop(
             reason = sanitize_terminal_text(redactor.redact(str(exc)))
             if isinstance(exc, KeyboardInterrupt):
                 reason = reason or "interrupted"
+            may_carry_identity = (
+                handed_to_writer
+                and not isinstance(
+                    exc,
+                    (
+                        disks.DiskRefusalError,
+                        writer.PreWriteInterruptError,
+                        writer.SudoAuthRequiredError,
+                        bootloader.BootloaderError,
+                        bootloader.BootloaderInterruptedError,
+                        disks.RpibootError,
+                    ),
+                )
+                and (
+                    (locals().get("medium_touched", [False])[0])
+                    or isinstance(
+                        exc,
+                        (
+                            writer.PostWriteInterruptError,
+                            writer_child.WriterChildError,
+                            writer.WriteError,
+                        ),
+                    )
+                )
+            )
             with state_lock:
                 failed_records.append(
                     SeriesFailedRecord(
@@ -2694,18 +2988,27 @@ def _run_usb_loop(
                         reader_id=board.usb_port,
                         station_name=reservation.name,
                         reason=reason,
+                        may_carry_identity=may_carry_identity,
                     )
                 )
                 rejected_ports_waiting_unplug[board.usb_port] = serial_key
+            fail_detail_u = f"{reason} (station returned to queue)"
+            fail_extra_u: dict[str, Any] = {"reason": reason}
+            if may_carry_identity:
+                fail_detail_u = (
+                    f"{fail_detail_u}; {slot_lbl} ({reservation.name}) medium may carry this "
+                    "station's identity and must be wiped or destroyed before reuse"
+                )
+                fail_extra_u["may_carry_identity"] = True
             display.update_slot(
                 slot=slot_lbl,
                 reader_id=board.usb_port,
                 station=reservation.name,
                 step="failed",
                 percent=None,
-                detail=f"{reason} (station returned to queue)",
+                detail=fail_detail_u,
                 event_kind="failed",
-                extra_json={"reason": reason},
+                extra_json=fail_extra_u,
             )
         finally:
             if not handed_to_writer:
@@ -2725,8 +3028,12 @@ def _run_usb_loop(
 
         soft_stop, hard_stop = check_interrupts(len(active_threads))
         if hard_stop:
-            for thr in list(active_threads.values()):
-                thr.join(timeout=5.0)
+            # Never cut off a running bootloader flash / rpiboot; wait for it to finish
+            # within its time limit and record its result before exiting.
+            for skey, thr in list(active_threads.items()):
+                with state_lock:
+                    in_rpiboot = skey in rpiboot_active_keys
+                thr.join(timeout=float(rpiboot_timeout_s) + 20.0 if in_rpiboot else 5.0)
             return
 
         with state_lock:
@@ -3106,6 +3413,7 @@ def flash_bootloaders_many(
     results: list[BootloaderBoardResult] = []
     idle_polls = 0
     soft_announced = False
+    hard_announced = False
     hard_stop_event = threading.Event()
     deadline_reached = False
     sudo_reauth_failed = False
@@ -3128,6 +3436,22 @@ def flash_bootloaders_many(
             percent=20,
         )
         t0 = monotonic()
+
+        def _on_bl_notice(raw_msg: str) -> None:
+            clean = sanitize_terminal_text(redactor.redact(raw_msg.strip()))
+            if not clean:
+                return
+            display.emit_event(
+                {
+                    "event": "notice",
+                    "slot": slot_lbl,
+                    "reader_id": board.usb_port,
+                    "station": f"…{board.serial_suffix}",
+                    "message": clean,
+                },
+                plain_message=f"{slot_lbl} (…{board.serial_suffix}): {clean}",
+            )
+
         try:
             _b, outcome = bootloader.ensure_board_bootloader(
                 board,
@@ -3140,6 +3464,7 @@ def flash_bootloaders_many(
                 rpiboot_timeout_s=rpiboot_timeout_s,
                 rpiboot_runner=rpiboot_runner,
                 python_runner=python_runner,
+                progress_fn=_on_bl_notice,
                 redactor=redactor,
                 monotonic=monotonic,
                 sleep_fn=sleep_fn,
@@ -3224,10 +3549,23 @@ def flash_bootloaders_many(
                         del active_threads[skey]
 
                 if sigint_counts[0] >= 2:
-                    hard_stop_event.set()
-                    for thr in list(active_threads.values()):
-                        thr.join(timeout=2.0)
-                    break
+                    if not hard_announced:
+                        hard_announced = True
+                        display.emit_event(
+                            {"event": "interrupt", "count": 2},
+                            plain_message=(
+                                "Second interrupt received: a running bootloader flash is never "
+                                "cut off; waiting for running flash(es) to finish within their "
+                                "time limit before exiting."
+                            ),
+                        )
+                    if not active_threads:
+                        break
+                    # Wait for running bootloader flashes to finish cleanly within their time limit.
+                    budget.sleep_and_track(
+                        sleep_fn, poll_interval_s, active_workers=bool(active_threads)
+                    )
+                    continue
                 if sigint_counts[0] == 1:
                     if not soft_announced:
                         soft_announced = True
@@ -3235,11 +3573,16 @@ def flash_bootloaders_many(
                             {"event": "interrupt", "count": 1},
                             plain_message=(
                                 "Interrupt received: no new board will start; waiting for running "
-                                "bootloader update(s) to finish..."
+                                "bootloader flash(es) to finish within their time limit before "
+                                "exiting."
                             ),
                         )
                     if not active_threads:
                         break
+                    budget.sleep_and_track(
+                        sleep_fn, poll_interval_s, active_workers=bool(active_threads)
+                    )
+                    continue
 
                 with state_lock:
                     done_ok = sum(1 for r in results if r.status in {"written", "already_current"})

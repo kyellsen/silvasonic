@@ -13,8 +13,10 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import threading
+import time
 import unicodedata
 from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
@@ -34,7 +36,9 @@ BCRYPT_HASH_RE: re.Pattern[str] = load_abp4_install_module()._BCRYPT_HASH_RE
 #: Inline secret patterns scrubbed as defense-in-depth even if unregistered.
 BCRYPT_INLINE_RE: re.Pattern[str] = re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")
 _BCRYPT_INLINE_RE: re.Pattern[str] = BCRYPT_INLINE_RE
-_FLEET_TOKEN_INLINE_RE: re.Pattern[str] = re.compile(r"\bsft_[A-Za-z0-9._-]{8,}\b")
+_FLEET_TOKEN_INLINE_RE: re.Pattern[str] = re.compile(
+    r"\b(?:sft|silvasonic_st)_[A-Za-z0-9._-]{8,}\b"
+)
 _PEM_PRIVATE_KEY_RE: re.Pattern[str] = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.DOTALL,
@@ -113,6 +117,7 @@ class SecretRedactor:
 
     def __init__(self) -> None:
         """Initialize an empty secret registry."""
+        self._lock = threading.Lock()
         self._literals: set[str] = set()
 
     def register(self, value: str | None) -> None:
@@ -120,16 +125,20 @@ class SecretRedactor:
         if not value:
             return
         candidates = (value, value.strip())
+        to_add: list[str] = []
         for cand in candidates:
             if len(cand) < 4:
                 continue
-            self._literals.add(cand)
+            to_add.append(cand)
             escaped_ascii = json.dumps(cand, ensure_ascii=True)[1:-1]
             escaped_utf8 = json.dumps(cand, ensure_ascii=False)[1:-1]
             if len(escaped_ascii) >= 4:
-                self._literals.add(escaped_ascii)
+                to_add.append(escaped_ascii)
             if len(escaped_utf8) >= 4:
-                self._literals.add(escaped_utf8)
+                to_add.append(escaped_utf8)
+        if to_add:
+            with self._lock:
+                self._literals.update(to_add)
 
     def register_many(self, values: Sequence[str | None]) -> None:
         """Register multiple secret literals at once."""
@@ -138,7 +147,9 @@ class SecretRedactor:
 
     def explain_match(self, text: str) -> str | None:
         """Describe why *text* was flagged as carrying a secret without revealing any secret."""
-        if any(secret in text for secret in self._literals):
+        with self._lock:
+            snapshot = tuple(self._literals)
+        if any(secret in text for secret in snapshot):
             return "cause: value contains a registered secret literal as a substring"
         if _PEM_PRIVATE_KEY_RE.search(text):
             return "cause: value contains a PEM private key block"
@@ -154,8 +165,10 @@ class SecretRedactor:
 
     def redact(self, text: str) -> str:
         """Replace every registered secret literal and inline secret pattern with ``[REDACTED]``."""
+        with self._lock:
+            snapshot = sorted(self._literals, key=len, reverse=True)
         scrubbed = text
-        for literal in sorted(self._literals, key=len, reverse=True):
+        for literal in snapshot:
             if literal in scrubbed:
                 scrubbed = scrubbed.replace(literal, "[REDACTED]")
         scrubbed = _PEM_PRIVATE_KEY_RE.sub("[REDACTED]", scrubbed)
@@ -302,6 +315,98 @@ def run_clean_subprocess(
         cwd=cwd,
         check=False,
         process_group=0 if shielded else None,
+    )
+
+
+def run_uninterruptible_subprocess(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    redactor: SecretRedactor | None = None,
+    timeout: float | None = 135.0,
+    cwd: Path | None = None,
+    on_interrupt: Callable[[int], None] | None = None,
+) -> tuple[subprocess.CompletedProcess[bytes], bool]:
+    """Run *cmd* in its own process group and wait for it to finish even on Ctrl-C.
+
+    Used by ``rpiboot`` callers (bootloader flash and USB mass-storage boot) so a
+    running flash is never cut off by Ctrl-C, always finishes within its time
+    limit, and never outlives the tool. Returns ``(completed_process, was_interrupted)``.
+    """
+    clean_env = assert_clean_subprocess_args(cmd, env=env, redactor=redactor)
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    popen = subprocess.Popen(
+        list(cmd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=clean_env,
+        cwd=cwd,
+        process_group=0,
+    )
+    assert popen.stdout is not None and popen.stderr is not None
+
+    def _drain(stream: object, target: list[bytes]) -> None:
+        read_fn = getattr(stream, "read", None)
+        if callable(read_fn):
+            with contextlib.suppress(OSError, ValueError):
+                data = read_fn()
+                if isinstance(data, bytes):
+                    target.append(data)
+
+    out_thr = threading.Thread(target=_drain, args=(popen.stdout, stdout_chunks), daemon=True)
+    err_thr = threading.Thread(target=_drain, args=(popen.stderr, stderr_chunks), daemon=True)
+    out_thr.start()
+    err_thr.start()
+
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    interrupted_count = 0
+    timed_out = False
+    try:
+        while popen.poll() is None:
+            wait_slice = 0.25
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                wait_slice = min(wait_slice, remaining)
+            try:
+                popen.wait(timeout=wait_slice)
+            except subprocess.TimeoutExpired:
+                continue
+            except KeyboardInterrupt:
+                interrupted_count += 1
+                if on_interrupt is not None:
+                    with contextlib.suppress(KeyboardInterrupt):
+                        on_interrupt(interrupted_count)
+                continue
+        if timed_out and popen.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(popen.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                popen.kill()
+            reap_end = time.monotonic() + 5.0
+            while popen.poll() is None and time.monotonic() < reap_end:
+                with contextlib.suppress(subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
+                    popen.wait(timeout=0.5)
+            raise subprocess.TimeoutExpired(list(cmd), timeout if timeout is not None else 0.0)
+        returncode = popen.wait()
+    finally:
+        for thr in (out_thr, err_thr):
+            join_end = time.monotonic() + 5.0
+            while thr.is_alive() and time.monotonic() < join_end:
+                with contextlib.suppress(KeyboardInterrupt):
+                    thr.join(timeout=0.5)
+        for stream in (popen.stdout, popen.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+
+    return (
+        subprocess.CompletedProcess(
+            list(cmd), returncode, b"".join(stdout_chunks), b"".join(stderr_chunks)
+        ),
+        interrupted_count > 0,
     )
 
 

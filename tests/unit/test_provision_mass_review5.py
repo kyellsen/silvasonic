@@ -476,33 +476,40 @@ class TestMassReview5Findings:
             tmp_path, station_names=("Secret Check",)
         )
         _enable_fleet_url(batch_file)
-        c1 = _make_sparse(tmp_path / "c1.raw")
-        d1 = _disk_for_reader(c1, name="sdb", serial="F1C-1", by_path="pci-f1c-lun0")
-        leaked_token = "silvasonic_st_0123456789abcdef0123456789abcdef"
-        phase = {"p": 0}
+        leaked_token = "sft_0123456789abcdef0123456789abcdef"
+        leaked_token_alt = "silvasonic_st_0123456789abcdef0123456789abcdef"
         now = {"t": 0.0}
 
-        def _facts() -> list[Any]:
-            return [] if phase["p"] == 0 else [d1]
-
-        def _leaky_transport(*_a: Any, **_k: Any) -> Any:
-            raise OSError(f"upstream error exposing {TEST_BCRYPT_HASH} {_WIFI_PSK} {leaked_token}")
-
-        def _child(plan_path: Path, **kw: Any) -> writer_child.WriteResult:
-            pfn = kw.get("progress_fn")
-            if pfn is not None:
-                pfn(f"Notice leaking {TEST_BCRYPT_HASH} and {_WIFI_PSK} and {leaked_token}")
-            plan = writer_child.load_write_plan(plan_path)
-            return writer_child.execute_write_plan(
-                plan,
-                facts_reader=_facts,
-                progress_fn=pfn,
-                _allow_sparse_file_for_tests=True,
-            )
-
         for json_mode in (False, True):
+            c1 = _make_sparse(tmp_path / f"c1_{json_mode}.raw")
+            d1 = _disk_for_reader(c1, name="sdb", serial=f"F1C-{json_mode}", by_path="pci-f1c-lun0")
+            phase = {"p": 0}
+
+            def _facts(disk: Any = d1, ph: dict[str, int] = phase) -> list[Any]:
+                return [] if ph["p"] == 0 else [disk]
+
+            def _leaky_transport(*_a: Any, **_k: Any) -> Any:
+                raise OSError(
+                    f"upstream error exposing {TEST_BCRYPT_HASH} {_WIFI_PSK} "
+                    f"{leaked_token} {leaked_token_alt}"
+                )
+
+            def _child(plan_path: Path, _f: Any = _facts, **kw: Any) -> writer_child.WriteResult:
+                pfn = kw.get("progress_fn")
+                if pfn is not None:
+                    pfn(
+                        f"Notice leaking {TEST_BCRYPT_HASH} and {_WIFI_PSK} and "
+                        f"{leaked_token} and {leaked_token_alt}"
+                    )
+                plan = writer_child.load_write_plan(plan_path)
+                return writer_child.execute_write_plan(
+                    plan,
+                    facts_reader=_f,
+                    progress_fn=pfn,
+                    _allow_sparse_file_for_tests=True,
+                )
+
             out_buf = io.StringIO()
-            phase["p"] = 0
             # Use a fresh ledger copy per mode by removing ledger before second run.
             ledger_p = batch_file.with_suffix(".ledger.jsonl")
             ledger_p.unlink(missing_ok=True)
@@ -528,9 +535,9 @@ class TestMassReview5Findings:
                 json_mode=json_mode,
                 is_tty=False,
                 monotonic=lambda: now["t"],
-                sleep_fn=lambda _dt: (
+                sleep_fn=lambda _dt, ph=phase: (
                     time.sleep(0.01),
-                    phase.__setitem__("p", 1),
+                    ph.__setitem__("p", 1),
                     now.__setitem__("t", now["t"] + 0.5),
                 )[0],
                 install_sigint_handler=False,
@@ -542,6 +549,7 @@ class TestMassReview5Findings:
             assert TEST_BCRYPT_HASH not in text
             assert _WIFI_PSK not in text
             assert leaked_token not in text
+            assert leaked_token_alt not in text
             assert "[REDACTED]" in text
 
     @pytest.mark.parametrize("cmd", ["bootloader", "write-many", "write-usb", "usb-disk-mode"])
@@ -555,7 +563,11 @@ class TestMassReview5Findings:
             )
         usb_root = tmp_path / "sys_usb"
         serial1 = "10000000f2aa0001"
+        serial2 = "10000000f2aa0002"
         _make_usb_board(usb_root, "1-2.1", serial=serial1, devnum="4")
+        if cmd in {"bootloader", "write-many"}:
+            # Second board waiting in USB boot mode must NOT start flashing after 1st Ctrl-C.
+            _make_usb_board(usb_root, "1-2.2", serial=serial2, devnum="5")
 
         fake_bin = tmp_path / "fakebin"
         pid_file = tmp_path / "rpiboot.pid"
@@ -680,6 +692,10 @@ class TestMassReview5Findings:
             assert serial1 in doc.get("boards", {}), (
                 f"board {serial1} missing from bootloaders.json: {doc!r}"
             )
+            if cmd in {"bootloader", "write-many"}:
+                assert serial2 not in doc.get("boards", {}), (
+                    f"second board {serial2} started flashing after Ctrl-C: {doc!r}"
+                )
 
     @pytest.mark.parametrize("source", ["readers", "usb"])
     def test_r5_f3_station_held_by_another_process_listed_and_exits_3(

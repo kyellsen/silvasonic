@@ -23,7 +23,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from _provision import ensure_repo_import_paths, poll
-from _provision.secrets import SecretRedactor, run_clean_subprocess
+from _provision.secrets import (
+    SecretRedactor,
+    run_clean_subprocess,
+    run_uninterruptible_subprocess,
+)
 
 ensure_repo_import_paths()
 
@@ -2436,6 +2440,7 @@ def boot_rpiboot_usb_disk_mode(
     sudo_non_interactive: bool = False,
     redactor: SecretRedactor | None = None,
     runner: SubprocessRunner = run_clean_subprocess,
+    progress_fn: Callable[[str], None] | None = None,
 ) -> None:
     """Put a connected Raspberry Pi 5 into USB mass-storage mode via ``rpiboot``."""
     if not gadget_dir.is_dir():
@@ -2448,8 +2453,39 @@ def boot_rpiboot_usb_disk_mode(
     if serial is not None:
         cmd.extend(["-i", serial])
     cmd.extend(["-d", str(gadget_dir)])
+
+    def _emit_rpiboot_notice(msg: str) -> None:
+        if progress_fn is not None:
+            progress_fn(msg)
+        else:
+            import sys
+
+            print(msg, file=sys.stderr, flush=True)
+
+    was_interrupted = False
     try:
-        proc = runner(cmd, redactor=redactor, timeout=None)
+        if runner is run_clean_subprocess:
+
+            def _on_ctrl_c(count: int) -> None:
+                if count == 1:
+                    _emit_rpiboot_notice(
+                        "Interrupt received: letting the running rpiboot command finish within "
+                        "its time limit before exiting."
+                    )
+                else:
+                    _emit_rpiboot_notice(
+                        "Second interrupt received: a running rpiboot command is never cut off; "
+                        "waiting for it to finish within its time limit before exiting."
+                    )
+
+            proc, was_interrupted = run_uninterruptible_subprocess(
+                cmd,
+                redactor=redactor,
+                timeout=float(timeout_s) + 15.0,
+                on_interrupt=_on_ctrl_c,
+            )
+        else:
+            proc = runner(cmd, redactor=redactor, timeout=None)
     except FileNotFoundError as exc:
         raise RpibootError(f"required tool not found for rpiboot: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
@@ -2467,3 +2503,5 @@ def boot_rpiboot_usb_disk_mode(
             err = redactor.redact(err)
         detail = f": {err}" if err else ""
         raise RpibootError(f"rpiboot failed with exit code {proc.returncode}{detail}")
+    if was_interrupted:
+        raise KeyboardInterrupt("cancelled after running rpiboot command finished")

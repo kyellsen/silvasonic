@@ -25,7 +25,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from _provision import ledger, poll, staging
-from _provision.secrets import SecretRedactor, run_clean_subprocess
+from _provision.secrets import (
+    SecretRedactor,
+    run_clean_subprocess,
+    run_uninterruptible_subprocess,
+)
 
 #: Broadcom BCM2712 (Raspberry Pi 5) USB boot ROM vendor and product IDs (hex, lowercase).
 RPI5_USB_VENDOR_ID: str = "0a5c"
@@ -1041,6 +1045,8 @@ def flash_bootloader_rpiboot(
     sudo_non_interactive: bool = False,
     runner: SubprocessRunner = run_clean_subprocess,
     redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn | None = None,
+    interrupted_flag: list[bool] | None = None,
 ) -> dict[str, Any]:
     """Flash *built* bootloader to *board* via ``rpiboot -i <serial> -d <dir> -j <meta>`` (R3)."""
     if timeout_s <= 0:
@@ -1059,14 +1065,47 @@ def flash_bootloader_rpiboot(
         "-j",
         str(meta_dir),
     ]
+
+    def _emit_flash_notice(msg: str) -> None:
+        if progress_fn is not None:
+            progress_fn(msg)
+        else:
+            print(msg, file=sys.stderr, flush=True)
+
+    was_interrupted = False
     try:
-        proc = runner(cmd, redactor=redactor, timeout=None)
+        if runner is run_clean_subprocess:
+
+            def _on_ctrl_c(count: int) -> None:
+                if count == 1:
+                    _emit_flash_notice(
+                        f"Interrupt received: letting the running bootloader flash on board "
+                        f"...{board.serial_suffix} finish within its time limit before exiting."
+                    )
+                else:
+                    _emit_flash_notice(
+                        f"Second interrupt received: a running bootloader flash on board "
+                        f"...{board.serial_suffix} is never cut off; waiting for it to finish "
+                        "within its time limit before exiting."
+                    )
+
+            proc, was_interrupted = run_uninterruptible_subprocess(
+                cmd,
+                redactor=redactor,
+                timeout=float(timeout_s) + 15.0,
+                on_interrupt=_on_ctrl_c,
+            )
+        else:
+            proc = runner(cmd, redactor=redactor, timeout=None)
     except FileNotFoundError as exc:
         raise BootloaderError(f"required tool not found for rpiboot: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
         raise BootloaderError(
             f"rpiboot bootloader flash timed out after {timeout_s} s; {_recovery_hint(board)}"
         ) from exc
+
+    if was_interrupted and interrupted_flag is not None:
+        interrupted_flag[0] = True
 
     if proc.returncode == _TIMEOUT_EXIT_CODE:
         raise BootloaderError(
@@ -1197,6 +1236,7 @@ def ensure_board_bootloader(
         # M1: invalidate any prior cache entry BEFORE flashing so a failed or interrupted
         # re-flash can never be mistaken for an up-to-date bootloader on the next auto run.
         invalidate_board_bootloader(cache_path, serial=board.serial, progress_fn=progress_fn)
+        flash_interrupted = [False]
         try:
             flash_bootloader_rpiboot(
                 rpiboot_bin,
@@ -1207,6 +1247,8 @@ def ensure_board_bootloader(
                 sudo_non_interactive=sudo_non_interactive,
                 runner=rpiboot_runner,
                 redactor=redactor,
+                progress_fn=progress_fn,
+                interrupted_flag=flash_interrupted,
             )
         except KeyboardInterrupt as exc:
             msg = (
@@ -1224,6 +1266,12 @@ def ensure_board_bootloader(
             date=built.date,
             progress_fn=progress_fn,
         )
+        if flash_interrupted[0]:
+            raise BootloaderInterruptedError(
+                f"cancelled after bootloader update finished on board ...{board.serial_suffix} "
+                f"(medium untouched; Raspberry Pi 5 bootloader ({built.date}) was updated and "
+                "recorded in bootloaders.json)"
+            )
 
     elapsed = max(0.0, monotonic() - t0)
     if not wait_for_replug:
