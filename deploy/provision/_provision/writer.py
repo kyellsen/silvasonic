@@ -44,6 +44,7 @@ from _provision.secrets import (
     SecretResolver,
     WifiSecret,
     assert_clean_subprocess_args,
+    ensure_foreground_sudo_auth,
     run_clean_subprocess,
 )
 from _provision.writer_child import (
@@ -955,6 +956,15 @@ def _discover_target_disk(
                 bl_desc = "unchanged (enrol enters USB disk mode only)"
             pre_board_confirm_fn(board, bl_desc)
 
+        # Authenticate sudo once in the foreground process group before running rpiboot
+        # in its own process group (process_group=0), so sudo can prompt on /dev/tty
+        # without SIGTTOU while rpiboot stays shielded from Ctrl-C.
+        usb_sudo_non_interactive = False
+        if rpiboot_runner is run_clean_subprocess:
+            if not ensure_foreground_sudo_auth(redactor=redactor):
+                raise disks.RpibootError("sudo authentication failed; refusing to run rpiboot")
+            usb_sudo_non_interactive = True
+
         # D1-D4 & R3: bootloader step comes FIRST, then the medium.
         bl_outcome: bootloader.BootloaderOutcome | None = None
         if run_bootloader:
@@ -977,6 +987,7 @@ def _discover_target_disk(
                 redactor=redactor,
                 monotonic=monotonic,
                 sleep_fn=sleep_fn,
+                sudo_non_interactive=usb_sudo_non_interactive,
                 pre_extracted_payload=pre_bl_payload,
             )
 
@@ -992,6 +1003,7 @@ def _discover_target_disk(
                     resolved_gadget,
                     serial=board.serial,
                     timeout_s=rpiboot_timeout_s,
+                    sudo_non_interactive=usb_sudo_non_interactive,
                     redactor=redactor,
                     runner=rpiboot_runner,
                     progress_fn=progress_fn,

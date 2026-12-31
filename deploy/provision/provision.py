@@ -551,7 +551,7 @@ def _cmd_status(args: argparse.Namespace, *, redactor: SecretRedactor) -> int:
                 return EXIT_OK
             if bres.outcome in {"no_fleet", "auth_refused"}:
                 return EXIT_SERVER_UNAVAILABLE
-            if bres.outcome in {"timeout", "interrupted"}:
+            if bres.outcome in {"partial", "timeout", "interrupted"}:
                 return EXIT_ATTENTION
             return EXIT_ERROR
 

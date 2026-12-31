@@ -2184,7 +2184,9 @@ def format_retire_result(result: RetireStationResult) -> str:
 
 # ── First-boot following (usb1, R7a) ─────────────────────────────────────────
 
-FollowOutcome = Literal["accepted", "timeout", "interrupted", "no_fleet", "auth_refused", "error"]
+FollowOutcome = Literal[
+    "accepted", "partial", "timeout", "interrupted", "no_fleet", "auth_refused", "error"
+]
 
 
 @dataclass(frozen=True)
@@ -3020,7 +3022,14 @@ def follow_batch_first_boots(
                                 )
 
             if all(tr.done for tr in tracks):
-                return _finish("accepted")
+                if all(tr.outcome == "accepted" for tr in tracks):
+                    return _finish("accepted")
+                unfollowed = [tr.clean_name for tr in tracks if tr.outcome != "accepted"]
+                _emit(
+                    f"Batch {spec.batch_id}: followed station(s) accepted, but "
+                    f"{len(unfollowed)} station(s) were not followed ({', '.join(unfollowed)})."
+                )
+                return _finish("partial")
 
             if ever_queried_server and (monotonic() - start) >= unseen_warn_s:
                 for tr in tracks:

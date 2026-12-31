@@ -3020,6 +3020,20 @@ def _run_usb_loop(
                 in_flight_station_names.discard(reservation.name)
                 active_board_serials.discard(serial_key)
 
+    def _join_usb_threads(*, non_rpiboot_timeout_s: float) -> None:
+        # Never cut off a real running bootloader flash / rpiboot: wait for it to finish
+        # within its time limit and record its result before exiting (even at max_wait_s).
+        real_rpiboot = rpiboot_runner is run_clean_subprocess
+        for skey, thr in list(active_threads.items()):
+            with state_lock:
+                in_rpiboot = skey in rpiboot_active_keys
+            join_s = (
+                float(rpiboot_timeout_s) + 20.0
+                if (in_rpiboot and real_rpiboot)
+                else non_rpiboot_timeout_s
+            )
+            thr.join(timeout=join_s)
+
     while True:
         for skey, thr in list(active_threads.items()):
             if not thr.is_alive():
@@ -3028,12 +3042,7 @@ def _run_usb_loop(
 
         soft_stop, hard_stop = check_interrupts(len(active_threads))
         if hard_stop:
-            # Never cut off a running bootloader flash / rpiboot; wait for it to finish
-            # within its time limit and record its result before exiting.
-            for skey, thr in list(active_threads.items()):
-                with state_lock:
-                    in_rpiboot = skey in rpiboot_active_keys
-                thr.join(timeout=float(rpiboot_timeout_s) + 20.0 if in_rpiboot else 5.0)
+            _join_usb_threads(non_rpiboot_timeout_s=5.0)
             return
 
         with state_lock:
@@ -3051,14 +3060,12 @@ def _run_usb_loop(
             )
             hard_stop_event.set()
             terminate_popens()
-            for thr in list(active_threads.values()):
-                thr.join(timeout=0.5)
+            _join_usb_threads(non_rpiboot_timeout_s=0.5)
             return
         if budget.should_stop():
             hard_stop_event.set()
             terminate_popens()
-            for thr in list(active_threads.values()):
-                thr.join(timeout=0.5)
+            _join_usb_threads(non_rpiboot_timeout_s=0.5)
             return
         # F5: check exit conditions BEFORE prompting for sudo re-authentication so a
         # password is never requested after Ctrl-C or after the last station finishes.
@@ -3108,8 +3115,7 @@ def _run_usb_loop(
             except poll.PollCapExceededError:
                 hard_stop_event.set()
                 terminate_popens()
-                for thr in list(active_threads.values()):
-                    thr.join(timeout=0.5)
+                _join_usb_threads(non_rpiboot_timeout_s=0.5)
                 raise
             budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
             continue
@@ -3219,8 +3225,7 @@ def _run_usb_loop(
         except poll.PollCapExceededError:
             hard_stop_event.set()
             terminate_popens()
-            for thr in list(active_threads.values()):
-                thr.join(timeout=0.5)
+            _join_usb_threads(non_rpiboot_timeout_s=0.5)
             raise
         budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
 
@@ -3540,6 +3545,18 @@ def flash_bootloaders_many(
             with state_lock:
                 active_serials.discard(skey)
 
+    def _join_flash_threads(*, mock_timeout_s: float = 0.5) -> None:
+        # When running real rpiboot subprocesses, wait within rpiboot's own timeout so a
+        # running bootloader flash finishes and records in bootloaders.json before exit.
+        join_s = (
+            float(rpiboot_timeout_s) + 20.0
+            if rpiboot_runner is run_clean_subprocess
+            else mock_timeout_s
+        )
+        for thr in list(active_threads.values()):
+            thr.join(timeout=join_s)
+
+    interrupt_wait_deadline: float | None = None
     try:
         with shield_helper_subprocesses_from_sigint():
             while True:
@@ -3547,42 +3564,6 @@ def flash_bootloaders_many(
                     if not thr.is_alive():
                         thr.join()
                         del active_threads[skey]
-
-                if sigint_counts[0] >= 2:
-                    if not hard_announced:
-                        hard_announced = True
-                        display.emit_event(
-                            {"event": "interrupt", "count": 2},
-                            plain_message=(
-                                "Second interrupt received: a running bootloader flash is never "
-                                "cut off; waiting for running flash(es) to finish within their "
-                                "time limit before exiting."
-                            ),
-                        )
-                    if not active_threads:
-                        break
-                    # Wait for running bootloader flashes to finish cleanly within their time limit.
-                    budget.sleep_and_track(
-                        sleep_fn, poll_interval_s, active_workers=bool(active_threads)
-                    )
-                    continue
-                if sigint_counts[0] == 1:
-                    if not soft_announced:
-                        soft_announced = True
-                        display.emit_event(
-                            {"event": "interrupt", "count": 1},
-                            plain_message=(
-                                "Interrupt received: no new board will start; waiting for running "
-                                "bootloader flash(es) to finish within their time limit before "
-                                "exiting."
-                            ),
-                        )
-                    if not active_threads:
-                        break
-                    budget.sleep_and_track(
-                        sleep_fn, poll_interval_s, active_workers=bool(active_threads)
-                    )
-                    continue
 
                 with state_lock:
                     done_ok = sum(1 for r in results if r.status in {"written", "already_current"})
@@ -3597,14 +3578,52 @@ def flash_bootloaders_many(
                         ),
                     )
                     hard_stop_event.set()
-                    for thr in list(active_threads.values()):
-                        thr.join(timeout=0.5)
+                    _join_flash_threads(mock_timeout_s=0.5)
                     break
                 if budget.should_stop():
                     hard_stop_event.set()
-                    for thr in list(active_threads.values()):
-                        thr.join(timeout=0.5)
+                    _join_flash_threads(mock_timeout_s=0.5)
                     break
+
+                if sigint_counts[0] >= 1:
+                    if sigint_counts[0] >= 2 and not hard_announced:
+                        hard_announced = True
+                        display.emit_event(
+                            {"event": "interrupt", "count": 2},
+                            plain_message=(
+                                "Second interrupt received: a running bootloader flash is never "
+                                "cut off; waiting for running flash(es) to finish within their "
+                                "time limit before exiting."
+                            ),
+                        )
+                    elif sigint_counts[0] == 1 and not soft_announced:
+                        soft_announced = True
+                        display.emit_event(
+                            {"event": "interrupt", "count": 1},
+                            plain_message=(
+                                "Interrupt received: no new board will start; waiting for running "
+                                "bootloader flash(es) to finish within their time limit before "
+                                "exiting."
+                            ),
+                        )
+                    if not active_threads:
+                        break
+                    if interrupt_wait_deadline is None:
+                        interrupt_wait_deadline = monotonic() + float(rpiboot_timeout_s) + 20.0
+                    elif monotonic() >= interrupt_wait_deadline:
+                        hard_stop_event.set()
+                        _join_flash_threads(mock_timeout_s=0.5)
+                        break
+                    try:
+                        budget.record_poll("flash_bootloaders_many")
+                    except poll.PollCapExceededError:
+                        hard_stop_event.set()
+                        _join_flash_threads(mock_timeout_s=0.5)
+                        raise
+                    budget.sleep_and_track(
+                        sleep_fn, poll_interval_s, active_workers=bool(active_threads)
+                    )
+                    continue
                 # F5: exit before prompting for sudo re-auth once target count is done.
                 if count is not None and done_ok >= count and not active_threads:
                     break
@@ -3633,8 +3652,7 @@ def flash_bootloaders_many(
                         budget.record_poll("flash_bootloaders_many")
                     except poll.PollCapExceededError:
                         hard_stop_event.set()
-                        for thr in list(active_threads.values()):
-                            thr.join(timeout=0.5)
+                        _join_flash_threads(mock_timeout_s=0.5)
                         raise
                     budget.sleep_and_track(
                         sleep_fn, poll_interval_s, active_workers=bool(active_threads)
@@ -3687,8 +3705,7 @@ def flash_bootloaders_many(
                     budget.record_poll("flash_bootloaders_many")
                 except poll.PollCapExceededError:
                     hard_stop_event.set()
-                    for thr in list(active_threads.values()):
-                        thr.join(timeout=0.5)
+                    _join_flash_threads(mock_timeout_s=0.5)
                     raise
                 budget.sleep_and_track(
                     sleep_fn, poll_interval_s, active_workers=bool(active_threads)

@@ -27,6 +27,7 @@ from typing import Any, Literal
 from _provision import ledger, poll, staging
 from _provision.secrets import (
     SecretRedactor,
+    ensure_foreground_sudo_auth,
     run_clean_subprocess,
     run_uninterruptible_subprocess,
 )
@@ -1052,7 +1053,17 @@ def flash_bootloader_rpiboot(
     if timeout_s <= 0:
         raise BootloaderError(f"rpiboot timeout must be positive, got {timeout_s}")
 
-    sudo_prefix = ["sudo", "-n"] if sudo_non_interactive else ["sudo"]
+    use_uninterruptible = runner is run_clean_subprocess
+    effective_non_interactive = sudo_non_interactive
+    if use_uninterruptible and not sudo_non_interactive:
+        if not ensure_foreground_sudo_auth(redactor=redactor):
+            raise BootloaderError(
+                f"sudo authentication failed; refusing to flash bootloader on board "
+                f"...{board.serial_suffix}"
+            )
+        effective_non_interactive = True
+
+    sudo_prefix = ["sudo", "-n"] if effective_non_interactive else ["sudo"]
     cmd = [
         *sudo_prefix,
         "timeout",
@@ -1074,7 +1085,7 @@ def flash_bootloader_rpiboot(
 
     was_interrupted = False
     try:
-        if runner is run_clean_subprocess:
+        if use_uninterruptible:
 
             def _on_ctrl_c(count: int) -> None:
                 if count == 1:
@@ -1233,6 +1244,17 @@ def ensure_board_bootloader(
                 f"Updating Raspberry Pi 5 bootloader on board ...{board.serial_suffix} "
                 f"(port {board.usb_port}, release {built.date})..."
             )
+        # Validate sudo in the foreground BEFORE invalidating bootloaders.json so a failed
+        # or cancelled password prompt never drops the board's cached record (review_1 F1).
+        effective_sudo_non_interactive = sudo_non_interactive
+        if rpiboot_runner is run_clean_subprocess and not sudo_non_interactive:
+            if not ensure_foreground_sudo_auth(redactor=redactor):
+                raise BootloaderError(
+                    f"sudo authentication failed; refusing to flash bootloader on board "
+                    f"...{board.serial_suffix}"
+                )
+            effective_sudo_non_interactive = True
+
         # M1: invalidate any prior cache entry BEFORE flashing so a failed or interrupted
         # re-flash can never be mistaken for an up-to-date bootloader on the next auto run.
         invalidate_board_bootloader(cache_path, serial=board.serial, progress_fn=progress_fn)
@@ -1244,7 +1266,7 @@ def ensure_board_bootloader(
                 board=board,
                 meta_dir=meta_dir,
                 timeout_s=rpiboot_timeout_s,
-                sudo_non_interactive=sudo_non_interactive,
+                sudo_non_interactive=effective_sudo_non_interactive,
                 runner=rpiboot_runner,
                 redactor=redactor,
                 progress_fn=progress_fn,

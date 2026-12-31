@@ -25,6 +25,7 @@ from typing import Any, Literal
 from _provision import ensure_repo_import_paths, poll
 from _provision.secrets import (
     SecretRedactor,
+    ensure_foreground_sudo_auth,
     run_clean_subprocess,
     run_uninterruptible_subprocess,
 )
@@ -2448,7 +2449,14 @@ def boot_rpiboot_usb_disk_mode(
     if timeout_s <= 0:
         raise RpibootError(f"rpiboot timeout must be positive, got {timeout_s}")
 
-    sudo_prefix = ["sudo", "-n"] if sudo_non_interactive else ["sudo"]
+    use_uninterruptible = runner is run_clean_subprocess
+    effective_non_interactive = sudo_non_interactive
+    if use_uninterruptible and not sudo_non_interactive:
+        if not ensure_foreground_sudo_auth(redactor=redactor):
+            raise RpibootError("sudo authentication failed; refusing to run rpiboot")
+        effective_non_interactive = True
+
+    sudo_prefix = ["sudo", "-n"] if effective_non_interactive else ["sudo"]
     cmd = [*sudo_prefix, "timeout", str(timeout_s), rpiboot_bin]
     if serial is not None:
         cmd.extend(["-i", serial])
@@ -2464,7 +2472,7 @@ def boot_rpiboot_usb_disk_mode(
 
     was_interrupted = False
     try:
-        if runner is run_clean_subprocess:
+        if use_uninterruptible:
 
             def _on_ctrl_c(count: int) -> None:
                 if count == 1:

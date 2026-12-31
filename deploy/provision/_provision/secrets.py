@@ -318,6 +318,22 @@ def run_clean_subprocess(
     )
 
 
+def ensure_foreground_sudo_auth(*, redactor: SecretRedactor | None = None) -> bool:
+    """Validate or prompt ``sudo -v`` in the foreground process group (controlling TTY).
+
+    Running ``sudo`` directly inside a background ``process_group=0`` stops on
+    ``SIGTTOU`` when ``sudo`` turns off echo on ``/dev/tty`` to ask for a
+    password. Validating in the foreground first lets ``sudo`` prompt cleanly,
+    and the shielded ``rpiboot`` child can then run with ``sudo -n``.
+    """
+    clean_env = assert_clean_subprocess_args(["sudo", "-v"], redactor=redactor)
+    try:
+        proc = subprocess.run(["sudo", "-v"], env=clean_env, check=False)
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
 def run_uninterruptible_subprocess(
     cmd: Sequence[str],
     *,
