@@ -285,6 +285,10 @@ class StandinState:
     """Mutable state of the NetworkManager 1.52 stand-in, inspectable by tests."""
 
     wireless_enabled: bool = True
+    #: Reads of ``WirelessEnabled`` that still show the old value after a write, as the real
+    #: NetworkManager does until its rfkill monitor has caught up.
+    wireless_lag_reads: int = 0
+    wireless_stale_reads_left: int = 0
     metered: int = NM_METERED_NO
     has_wifi_device: bool = True
     ethernet_up: bool = False
@@ -879,10 +883,15 @@ class NetworkManagerStandin:
                 access=prop_access.READWRITE,
             )
             def wireless_enabled(self) -> Any:
+                if st.wireless_stale_reads_left > 0:
+                    st.wireless_stale_reads_left -= 1
+                    return not st.wireless_enabled
                 return st.wireless_enabled
 
             @wireless_enabled.setter
             def wireless_enabled(self, value: Any) -> None:
+                if bool(value) != st.wireless_enabled:
+                    st.wireless_stale_reads_left = st.wireless_lag_reads
                 st.wireless_enabled = bool(value)
                 if not st.wireless_enabled:
                     st.active_wifi_uuid = None

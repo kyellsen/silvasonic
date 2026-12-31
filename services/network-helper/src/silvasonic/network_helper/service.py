@@ -96,6 +96,11 @@ _RETURN_LIMIT_S = 30.0
 _RETURN_POLL_INTERVAL_S = 0.5
 _RETURN_ATTEMPTS = 3
 
+#: After a switch of the radio NetworkManager shows the old state until its rfkill monitor has
+#: caught up; a radio that has not followed by then (a hardware switch) is reported as it is.
+_RADIO_SETTLE_LIMIT_S = 2.0
+_RADIO_SETTLE_POLL_INTERVAL_S = 0.05
+
 
 class NetworkHelperService:
     """Implements all eight network helper operations and ADR-0048 safety rules."""
@@ -386,7 +391,17 @@ class NetworkHelperService:
                 await self.backend.set_wifi_country(args.country)
             if "enabled" in args.model_fields_set and args.enabled is not None:
                 await self.backend.set_wifi_enabled(args.enabled)
+                return await self._settled_radio(args.enabled)
             return (await self.backend.get_radio_state()).wifi
+
+    async def _settled_radio(self, enabled: bool) -> network.WifiRadio:
+        """Return the radio once it shows *enabled*, or as it is after the settle limit."""
+        deadline = time.monotonic() + _RADIO_SETTLE_LIMIT_S
+        while True:
+            radio = (await self.backend.get_radio_state()).wifi
+            if radio.enabled is enabled or time.monotonic() >= deadline:
+                return radio
+            await asyncio.sleep(_RADIO_SETTLE_POLL_INTERVAL_S)
 
     async def scan(self) -> network.ScanResult:
         """Scan for visible Wi-Fi networks (allowed while a trial runs)."""

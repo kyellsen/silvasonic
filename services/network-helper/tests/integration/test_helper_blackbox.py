@@ -2342,6 +2342,31 @@ class TestOperationsAndSafetyThroughProcess:
             result = await helper.stop()
             assert result.returncode == 0
 
+    async def test_update_wifi_answers_the_state_networkmanager_settles_on(
+        self,
+        nm_env: tuple[Path, PrivateDBusDaemon, NetworkManagerStandin],
+    ) -> None:
+        """NetworkManager shows the old radio state for a few reads after a write."""
+        work_dir, daemon, standin = nm_env
+        standin.state.ethernet_up = True
+        standin.state.wireless_lag_reads = 3
+        helper = HelperProcess(work_dir=work_dir, dbus_address=daemon.address)
+        await helper.start()
+        client = NetworkHelper(helper.socket_path, timeout_s=5.0, scan_timeout_s=5.0)
+        try:
+            off = await client.update_wifi(network.UpdateWifiArgs(enabled=False))
+            assert off.enabled is False
+            on = await client.update_wifi(network.UpdateWifiArgs(enabled=True))
+            assert on.enabled is True
+
+            # A radio that never follows (a hardware switch) is reported as it is, in time.
+            standin.state.wireless_lag_reads = 1_000_000
+            stuck = await client.update_wifi(network.UpdateWifiArgs(enabled=False))
+            assert stuck.enabled is True
+        finally:
+            result = await helper.stop()
+            assert result.returncode == 0
+
     @pytest.mark.parametrize(
         ("nm_reason", "expected_reason"),
         [

@@ -91,6 +91,7 @@ def _disk_info_for_sparse(
     disk_type: str = "disk",
     children: tuple[Any, ...] = (),
     mountpoints: tuple[str, ...] = (),
+    usb_port: str | None = None,
 ) -> Any:
     from _provision import disks
 
@@ -113,6 +114,7 @@ def _disk_info_for_sparse(
         st_ino=st.st_ino,
         is_block_device=False,
         is_regular_file=True,
+        usb_port=usb_port,
     )
 
 
@@ -1521,8 +1523,19 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         )
         nvme_path = _make_sparse_disk(tmp_path / "pi_nvme.raw")
         pi_disk = _disk_info_for_sparse(
-            nvme_path, name="sdb", tran="usb", removable=True, serial="PI-NVME-1"
+            nvme_path,
+            name="sdb",
+            tran="usb",
+            removable=True,
+            serial="PI-NVME-1",
+            usb_port="1-2.1",
         )
+        usb_root = tmp_path / "sys_usb"
+        board_dir = usb_root / "1-2.1"
+        board_dir.mkdir(parents=True)
+        (board_dir / "idVendor").write_text("0a5c\n", encoding="ascii")
+        (board_dir / "idProduct").write_text("2712\n", encoding="ascii")
+        (board_dir / "serial").write_text("10000000abcde001\n", encoding="ascii")
 
         fake_bin = tmp_path / "prefix" / "bin" / "rpiboot"
         fake_bin.parent.mkdir(parents=True)
@@ -1557,6 +1570,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         res = writer.write_station(
             batch_file,
             rpiboot=True,
+            bootloader_mode="never",
             gadget_dir=gadget,
             keyring_path=built.keyring_path,
             cache_dir=cache_dir,
@@ -1565,11 +1579,14 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             rpiboot_runner=_fake_rpiboot_runner,
             confirm_fn=lambda _p: "y",
             child_runner=_ok_child,
+            sys_usb_root=usb_root,
             settle_s=0.0,
             poll_interval_s=0.01,
             _allow_sparse_file_for_tests=True,
         )
-        assert rpiboot_called == [["sudo", "timeout", "120", str(fake_bin), "-d", str(gadget)]]
+        assert rpiboot_called == [
+            ["sudo", "timeout", "120", str(fake_bin), "-i", "10000000abcde001", "-d", str(gadget)]
+        ]
         assert res.station_name == "NVMe Station"
         nvme_path.unlink(missing_ok=True)
         (tmp_path / "host_nvme.raw").unlink(missing_ok=True)
@@ -3746,8 +3763,22 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         assert _sparse_disk_fingerprint(d1_path) == before_d1
         assert _sparse_disk_fingerprint(d2_path) == before_d2
 
-        # W18: --rpiboot + --device <d2> when [d1, d2] appear -> writes d2, leaves d1 untouched.
+        # W18: --rpiboot + --device <d2> when [d1 (other port), d2 (board port)] appear
+        # -> writes d2, leaves d1 untouched.
         import shutil
+
+        d1_other_port = _disk_info_for_sparse(
+            d1_path, name="sdb", serial="SER-DISK-1", usb_port="1-9"
+        )
+        d2_board_port = _disk_info_for_sparse(
+            d2_path, name="sdc", serial="SER-DISK-2", usb_port="1-2.1"
+        )
+        usb_root = tmp_path / "sys_usb"
+        board_dir = usb_root / "1-2.1"
+        board_dir.mkdir(parents=True)
+        (board_dir / "idVendor").write_text("0a5c\n", encoding="ascii")
+        (board_dir / "idProduct").write_text("2712\n", encoding="ascii")
+        (board_dir / "serial").write_text("10000000abcde002\n", encoding="ascii")
 
         gadget_dir = tmp_path / "mass-storage-gadget64"
         gadget_dir.mkdir()
@@ -3765,7 +3796,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
 
         def _rpiboot_facts() -> list[disks.DiskInfo]:
             rpiboot_polls["n"] += 1
-            return [] if rpiboot_polls["n"] == 1 else [d1, d2]
+            return [] if rpiboot_polls["n"] == 1 else [d1_other_port, d2_board_port]
 
         def _fake_rpiboot(cmd: Any, **_kw: Any) -> subprocess.CompletedProcess[bytes]:
             return subprocess.CompletedProcess(list(cmd), 0, b"ok", b"")
@@ -3773,13 +3804,16 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
         def _child(plan_path: Path, **_kw: Any) -> writer_child.WriteResult:
             plan = writer_child.load_write_plan(plan_path)
             return writer_child.execute_write_plan(
-                plan, facts_reader=lambda: [d1, d2], _allow_sparse_file_for_tests=True
+                plan,
+                facts_reader=lambda: [d1_other_port, d2_board_port],
+                _allow_sparse_file_for_tests=True,
             )
 
         res = writer.write_station(
             batch_file,
             device=d2_path,
             rpiboot=True,
+            bootloader_mode="never",
             gadget_dir=gadget_dir,
             keyring_path=built.keyring_path,
             cache_dir=cache_dir,
@@ -3788,6 +3822,7 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             rpiboot_runner=_fake_rpiboot,
             confirm_fn=lambda _p: "y",
             child_runner=_child,
+            sys_usb_root=usb_root,
             settle_s=0.0,
             poll_interval_s=0.0,
             _allow_sparse_file_for_tests=True,
