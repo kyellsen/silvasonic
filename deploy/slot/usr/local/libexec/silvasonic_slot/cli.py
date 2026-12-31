@@ -110,9 +110,19 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow installing a bundle older than the running release.",
     )
+    p_inst.add_argument(
+        "--repair",
+        action="store_true",
+        help="Bypass the pre-install active-recording check to deliver a repair release.",
+    )
 
-    sub.add_parser(
+    p_act = sub.add_parser(
         "activate", help="Re-hash boot, validate target units, and arm tryboot (step 6)."
+    )
+    p_act.add_argument(
+        "--repair",
+        action="store_true",
+        help="Bypass the pre-activation active-recording check to arm a repair trial.",
     )
     sub.add_parser("rollback", help="Arm a trial boot of the previously confirmed slot.")
 
@@ -261,9 +271,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "status":
             result = switcher.status()
         elif args.command == "install":
-            result = switcher.install(args.bundle, allow_downgrade=args.allow_downgrade)
+            result = switcher.install(
+                args.bundle,
+                allow_downgrade=args.allow_downgrade,
+                repair=args.repair,
+            )
         elif args.command == "activate":
-            result = switcher.activate()
+            result = switcher.activate(repair=args.repair)
         elif args.command == "rollback":
             result = switcher.rollback()
         elif args.command == "log":

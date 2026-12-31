@@ -97,6 +97,15 @@ NOTICE_FILES: dict[str, tuple[str, str]] = {
     ),
 }
 
+#: Additional licence notice files copied beside fetched model files (up2 M5).
+EXTRA_NOTICE_FILES: tuple[tuple[str, str, str], ...] = (
+    (
+        "bats",
+        "services/bats/models/LICENSE.txt",
+        "bats/LICENSE.txt",
+    ),
+)
+
 
 class ModelAssetError(RuntimeError):
     """Raised when a model catalog entry, archive, or target file fails validation."""
@@ -618,7 +627,11 @@ def _copy_notice_files(
         return []
     top_dirs = {asset.path.split("/", 1)[0] for asset in assets}
     copied: list[str] = []
-    for top_dir, (src_rel, dst_rel) in NOTICE_FILES.items():
+    notice_pairs: list[tuple[str, str, str]] = [
+        (top_dir, src_rel, dst_rel) for top_dir, (src_rel, dst_rel) in NOTICE_FILES.items()
+    ]
+    notice_pairs.extend(EXTRA_NOTICE_FILES)
+    for top_dir, src_rel, dst_rel in notice_pairs:
         if top_dir not in top_dirs:
             continue
         src_path = repo_root / src_rel

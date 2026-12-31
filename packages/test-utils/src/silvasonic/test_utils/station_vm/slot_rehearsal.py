@@ -54,7 +54,12 @@ from typing import Any, Literal
 from silvasonic.test_utils.station_box.bundle import (
     BundleInfo,
     compute_bundle_content_key,
+    derive_higher_version,
+    derive_second_commit,
+    find_derived_bundles,
     host_arch,
+    read_bundle_info,
+    repack_bundle,
 )
 from silvasonic.test_utils.station_vm.audio import (
     DEFAULT_SIGNAL_AMPLITUDE,
@@ -123,6 +128,7 @@ FIXED_UIDS: dict[str, int] = {
     "silvasonic": 450,
     "caddy": 451,
     "systemd-timesync": 452,
+    "silvasonic-update-fetch": 454,
     "station": 1000,
 }
 FIXED_GIDS: dict[str, int] = {
@@ -131,6 +137,7 @@ FIXED_GIDS: dict[str, int] = {
     "caddy": 451,
     "systemd-timesync": 452,
     "systemd-journal": 453,
+    "silvasonic-update-fetch": 454,
     "station": 1000,
 }
 
@@ -148,6 +155,7 @@ CASE1_REQUIRED_ENABLED_UNITS: dict[str, str] = {
     "silvasonic-slot-confirm.service": "multi-user.target.wants",
     "silvasonic-slot-deadline.timer": "timers.target.wants",
     "silvasonic-slot-outer-deadline.timer": "sysinit.target.wants",
+    "silvasonic-update.timer": "timers.target.wants",
 }
 
 #: Complete set of non-``image``/non-``absent`` rows from ``deploy/image/persistence.tsv`` (R4).
@@ -157,6 +165,7 @@ KNOWN_PERSISTENCE_ROWS: frozenset[tuple[str, str, str]] = frozenset(
     {
         ("bind", "silvasonic", "/var/lib/silvasonic"),
         ("data_only", "update", ""),
+        ("data_only", "update-spool", ""),
         (
             "bind",
             "host/NetworkManager/system-connections",
@@ -2058,6 +2067,11 @@ def evaluate_case2_persistence(
                 "update_marker"
             ):
                 findings.append("/data/update marker missing in slot B")
+        elif key == ("data_only", "update-spool", ""):
+            if slot_a.get("update_spool_marker") != slot_b.get(
+                "update_spool_marker"
+            ) or not slot_b.get("update_spool_marker"):
+                findings.append("/data/update-spool marker missing in slot B")
         elif key == (
             "bind",
             "host/NetworkManager/system-connections",
@@ -3782,8 +3796,6 @@ def prepare_slot_rehearsal(
 
     # 1. Reuse Stage 2 bundles from station_box (base, same-schema B, higher-schema B).
     base_tarball, derived_manifest, _slow = ensure_vm_bundles(repo_root, arch=target_arch)
-    from silvasonic.test_utils.station_box.bundle import find_derived_bundles
-
     box_set = find_derived_bundles(
         base_tarball,
         derived_base=repo_root / ".tmp" / "box-derived",
@@ -3824,6 +3836,20 @@ def prepare_slot_rehearsal(
             shutil.copy2(manifest_file, current_link)
             return prepared
 
+    # Slot B's releases are higher than slot A's, as on a station: a pull never offers an equal one.
+    higher_dir = derived_manifest.parent / "higher-releases"
+    higher_b, higher_b_schema = (
+        read_bundle_info(
+            repack_bundle(
+                info.tarball_path,
+                higher_dir / tag,
+                new_commit=derive_second_commit(info.commit),
+                new_version=derive_higher_version(info.version),
+            )
+        )
+        for tag, info in (("same", box_set.release_b), ("schema", box_set.release_b_schema))
+    )
+
     apt_cache = repo_root / ".tmp" / "image-cache"
     raw_a = _build_one_slot_image(
         repo_root,
@@ -3837,7 +3863,7 @@ def prepare_slot_rehearsal(
     raw_b_same = _build_one_slot_image(
         repo_root,
         arch=target_arch,
-        bundle=box_set.release_b,
+        bundle=higher_b,
         signing_cert=trusted_pair.cert_path,
         cache_dir=apt_cache,
         out_dir=keyed_dir / "raw-b-same",
@@ -3846,7 +3872,7 @@ def prepare_slot_rehearsal(
     raw_b_schema = _build_one_slot_image(
         repo_root,
         arch=target_arch,
-        bundle=box_set.release_b_schema,
+        bundle=higher_b_schema,
         signing_cert=trusted_pair.cert_path,
         cache_dir=apt_cache,
         out_dir=keyed_dir / "raw-b-schema",

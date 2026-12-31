@@ -784,6 +784,71 @@ class SlotSwitcher:
             )
         return snapshot
 
+    def check_recording_health(self) -> tuple[bool, str]:
+        """Run the switcher's own recording check without mutating state (up2 R6a).
+
+        Returns ``(True, "ok")`` when every switched-on Recorder is healthy and at
+        least one is recording on the running release; otherwise ``(False, reason)``.
+        """
+        meta_release, _ = self._running_metadata()
+        state = read_state(self._cfg.state_path) if self._env.is_data_mounted() else None
+        running_release: str | None = None
+        if state is not None:
+            try:
+                booted = self._boot.booted_slot()
+                running_release = state.slots[booted.slot].release or meta_release
+            except BootBackendError:
+                running_release = meta_release
+        else:
+            running_release = meta_release
+        if not running_release:
+            return False, "running_release_unknown"
+        try:
+            self._check_recorders_for_step1(running_release)
+        except SlotRefusalError as exc:
+            return False, str(exc)
+        return True, "ok"
+
+    def _capture_recorders_for_repair_trial(
+        self, expected_release: str | None
+    ) -> tuple[dict[str, dict[str, Any]], bool]:
+        """Snapshot healthy Recorders for a ``--repair`` trial without refusing 0 recording.
+
+        Returns ``(snapshot, switched_on_before)`` where ``failed`` Recorder units
+        count as switched on (matching ``confirm.py``).
+        """
+        rc = load_recorder_check()
+        snapshot: dict[str, dict[str, Any]] = {}
+        switched_on_before = False
+        for inst in self._env.list_recorder_instances():
+            unit = f"silvasonic-recorder@{inst}.service"
+            is_active = self._env.is_unit_active(unit)
+            is_failed = self._env.unit_status(unit)[0] == "failed"
+            if not is_active and not is_failed:
+                continue
+            switched_on_before = True
+            if not is_active:
+                continue
+            doc, _st, _err = self._env.read_and_validate_status(
+                self._env.recorder_status_path(inst), inst
+            )
+            pre = rc.capture_pre_switch_state(doc)
+            if pre.state == "recording" and doc is not None:
+                if expected_release is not None:
+                    pid = self._env.unit_main_pid(unit)
+                    exe = self._env.read_proc_exe(pid)
+                    if not self._env.exe_in_release(exe, expected_release):
+                        continue
+                    ok, _reason, _obs = rc.evaluate_recorder_status(
+                        doc, expected_release=expected_release, switch_wall_s=None, before=None
+                    )
+                    if not ok:
+                        continue
+                snapshot[inst] = {"state": "recording", "reason": None}
+            elif pre.state == "standby" and pre.reason:
+                snapshot[inst] = {"state": "standby", "reason": pre.reason}
+        return snapshot, switched_on_before
+
     def _capture_recorders_for_trial(
         self, expected_release: str | None
     ) -> dict[str, dict[str, Any]]:
@@ -1191,6 +1256,11 @@ class SlotSwitcher:
         if not self._has_installed_log_entry(
             timestamp=ts, to_slot=pend.to_slot, bundle_sha256=pend.bundle_sha256
         ):
+            reason = (
+                f"slot {pend.to_slot} written and verified (not armed, repair)"
+                if pend.repair
+                else f"slot {pend.to_slot} written and verified (not armed)"
+            )
             append_audit_log(
                 self._cfg.log_path,
                 timestamp=ts,
@@ -1201,7 +1271,8 @@ class SlotSwitcher:
                 bundle_name=pend.bundle_name,
                 bundle_sha256=pend.bundle_sha256,
                 result="installed",
-                reason=f"slot {pend.to_slot} written and verified (not armed)",
+                reason=reason,
+                repair=pend.repair,
             )
         before_pt = (
             "guard.install_log.after_append_before_state"
@@ -1256,6 +1327,8 @@ class SlotSwitcher:
                 )
                 if fin.reason_note:
                     reason = f"{reason} ({fin.reason_note})"
+                elif fin.repair:
+                    reason = f"{reason} (repair)"
                 append_audit_log(
                     self._cfg.log_path,
                     timestamp=ts,
@@ -1267,6 +1340,7 @@ class SlotSwitcher:
                     bundle_sha256=fin.bundle_sha256,
                     result="confirmed",
                     reason=reason,
+                    repair=fin.repair,
                 )
             self._hit_kill_hook(f"{prefix}.after_log_append_before_state")
             fin.log_written = True
@@ -1304,16 +1378,20 @@ class SlotSwitcher:
         write_state_durable(self._cfg.state_path, state)
         self._hit_kill_hook(f"{prefix}.after_prune_set_aside")
 
-    def install(self, bundle_path: Path, *, allow_downgrade: bool = False) -> dict[str, Any]:
+    def install(
+        self, bundle_path: Path, *, allow_downgrade: bool = False, repair: bool = False
+    ) -> dict[str, Any]:
         """Execute steps 1 to 5 of ADR-0044 §5.4: check, mark writing, stream, machine-id, mark."""
         # Absolutize without following a trailing symlink so Step 1 still rejects symlink bundles
         # while transient systemd-run units (cwd="/") always receive an absolute path (F2).
         bundle_path = Path(os.path.abspath(bundle_path))
 
         with self._acquire_lock(wait_timeout_s=None):
-            return self._install_locked(bundle_path, allow_downgrade=allow_downgrade)
+            return self._install_locked(bundle_path, allow_downgrade=allow_downgrade, repair=repair)
 
-    def _install_locked(self, bundle_path: Path, *, allow_downgrade: bool) -> dict[str, Any]:
+    def _install_locked(
+        self, bundle_path: Path, *, allow_downgrade: bool, repair: bool = False
+    ) -> dict[str, Any]:
         # --- STEP 1: All checks before ANY write ---
         running_slot, state = self._require_confirmed_running_slot()
         self._require_no_provisioned_mark(op="install")
@@ -1373,7 +1451,8 @@ class SlotSwitcher:
 
         self._check_models_on_data(manifest.models)
         self._check_migration_backup_space()
-        self._check_recorders_for_step1(running_release)
+        if not repair:
+            self._check_recorders_for_step1(running_release)
 
         boot_label = SLOT_BOOT_PARTLABEL[target_slot]
         root_label = SLOT_ROOT_PARTLABEL[target_slot]
@@ -1531,6 +1610,7 @@ class SlotSwitcher:
             bundle_name=manifest.bundle_name,
             bundle_sha256=manifest.bundle_sha256,
             timestamp=now_step5,
+            repair=repair,
         )
         state.last_updated_at = now_step5
         write_state_durable(
@@ -1542,13 +1622,16 @@ class SlotSwitcher:
         )
         self._finalize_step5_install_log(state, now_iso=now_step5, by_guard=False)
 
-        return {
+        res: dict[str, Any] = {
             "target_slot": target_slot,
             "release": manifest.release,
             "schema_head": manifest.schema_head,
             "bundle_name": manifest.bundle_name,
             "bundle_sha256": manifest.bundle_sha256,
         }
+        if repair:
+            res["repair"] = True
+        return res
 
     def _arm_trial(
         self,
@@ -1558,6 +1641,7 @@ class SlotSwitcher:
         state: SlotState,
         trial_kind: Literal["update", "rollback"],
         provisioned_mark: ProvisionedMark | None = None,
+        repair: bool = False,
     ) -> dict[str, Any]:
         target_rec = state.slots[target_slot]
         running_rec = state.slots[running_slot]
@@ -1616,7 +1700,13 @@ class SlotSwitcher:
 
         meta_release, _meta_built_at = self._running_metadata()
         running_release = running_rec.release or meta_release
-        recorders = self._capture_recorders_for_trial(running_release)
+        repair_switched_on_before = False
+        if repair and provisioned_mark is None:
+            recorders, repair_switched_on_before = self._capture_recorders_for_repair_trial(
+                running_release
+            )
+        else:
+            recorders = self._capture_recorders_for_trial(running_release)
         if provisioned_mark is not None and provisioned_mark.microphones_expected > 0:
             rec_count = sum(1 for v in recorders.values() if v.get("state") == "recording")
             if rec_count < provisioned_mark.microphones_expected:
@@ -1645,6 +1735,8 @@ class SlotSwitcher:
             recorders=recorders,
             recorders_known=True,
             trial_id=trial_id,
+            repair=repair and provisioned_mark is None,
+            repair_switched_on_before=repair_switched_on_before,
         )
         state.last_updated_at = now_iso
         write_state_durable(
@@ -1679,15 +1771,18 @@ class SlotSwitcher:
         except BootBackendError as exc:
             raise SlotRefusalError("boot_arm_failed", str(exc)) from exc
 
-        return {
+        out: dict[str, Any] = {
             "kind": trial_kind,
             "from_slot": running_slot,
             "target_slot": target_slot,
             "release": target_rec.release,
             "notices": notices,
         }
+        if repair and provisioned_mark is None:
+            out["repair"] = True
+        return out
 
-    def activate(self) -> dict[str, Any]:
+    def activate(self, *, repair: bool = False) -> dict[str, Any]:
         """Execute step 6: validate target root, re-hash boot, record trial, arm tryboot."""
         with self._acquire_lock(wait_timeout_s=None):
             running_slot, state = self._require_confirmed_running_slot()
@@ -1743,6 +1838,7 @@ class SlotSwitcher:
                     state=state,
                     trial_kind="update",
                     provisioned_mark=mark,
+                    repair=repair,
                 )
             except SlotRefusalError as exc:
                 if mark is not None:
@@ -2215,6 +2311,7 @@ class SlotSwitcher:
                         timestamp=now_iso,
                         log_written=False,
                         pruned=False,
+                        repair=old_pending.repair if old_pending is not None else False,
                     )
                     state.last_updated_at = now_iso
                     write_state_durable(
@@ -2248,6 +2345,7 @@ class SlotSwitcher:
                                 result=decision.action,
                                 reason=decision.reason,
                                 trial_id=log_trial_id,
+                                repair=old_pending.repair if old_pending is not None else False,
                             )
                         self._hit_kill_hook("guard.after_recovery_log_before_state")
                     if decision.action in (
@@ -2415,6 +2513,10 @@ class SlotSwitcher:
         pre_recorders = pending.recorders if pending is not None else {}
         recorders_known = pending.recorders_known if pending is not None else False
         refused_reason = pending.confirm_refused_reason if pending is not None else None
+        is_repair = pending.repair if pending is not None else False
+        repair_switched_on_before = (
+            pending.repair_switched_on_before if pending is not None else False
+        )
 
         outcome = run_confirmation(
             env=self._env,
@@ -2426,6 +2528,8 @@ class SlotSwitcher:
             confirm_refused_reason=refused_reason,
             recording_timeout_s=self._cfg.recording_timeout_s,
             confirm_timeout_s=self._cfg.confirm_timeout_s,
+            repair=is_repair,
+            repair_switched_on_before=repair_switched_on_before,
         )
 
         if not outcome.ok:
@@ -2442,6 +2546,11 @@ class SlotSwitcher:
                         bundle_sha256=pending.bundle_sha256 if pending is not None else None,
                         result="confirm_failed",
                         reason=outcome.reason,
+                        trial_id=(
+                            (pending.trial_id or pending.armed_at) if pending is not None else None
+                        ),
+                        repair=is_repair,
+                        failed_check=outcome.failed_check,
                     )
             self._boot.reboot_plain(force=False)
             return {
@@ -2491,6 +2600,7 @@ class SlotSwitcher:
             log_written=False,
             pruned=False,
             reason_note=outcome.check1_note,
+            repair=is_repair,
         )
         state.last_updated_at = now_iso
 

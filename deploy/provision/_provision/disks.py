@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -21,8 +22,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from _provision import ensure_repo_import_paths
-from _provision.secrets import SecretRedactor, run_clean_subprocess
+from _provision import ensure_repo_import_paths, poll
+from _provision.secrets import (
+    SecretRedactor,
+    ensure_foreground_sudo_auth,
+    run_clean_subprocess,
+    run_uninterruptible_subprocess,
+)
 
 ensure_repo_import_paths()
 
@@ -40,6 +46,20 @@ RULE_BUSY: str = "busy"
 RULE_READ_ONLY: str = "read_only"
 RULE_PRE_WRITE: str = "pre_write"
 RULE_DIRTY_FS: str = "dirty_filesystem"
+RULE_SERIES_ELIGIBILITY: str = "series_eligibility"
+
+#: Nominal size bounds for ``write-many`` automatic selection (mass1 D3: 64 GB nominal .. 2 TB).
+#: Real 64 GB cards can be up to ~9% below 64e9 bytes; 2 TB SSDs can be up to 2 TiB.
+SERIES_MIN_DISK_BYTES: int = 58 * 1000**3
+SERIES_MAX_DISK_BYTES: int = 2 * 1024**4
+
+#: Default Linux stable disk-path directory (mass1 R1).
+DEFAULT_BY_PATH_DIR: Path = Path("/dev/disk/by-path")
+
+#: MBR partition type bytes recognised as FAT or exFAT (mass1 D3).
+_MBR_FAT_TYPES: frozenset[int] = frozenset({0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E})
+_MBR_EXFAT_CANDIDATE_TYPES: frozenset[int] = frozenset({0x07})
+_MBR_EXTENDED_TYPES: frozenset[int] = frozenset({0x05, 0x0F, 0x85})
 
 #: Transport strings accepted as removable/external media without override (ADR-0057 §2.4).
 ALLOWED_REMOVABLE_TRANSPORTS: frozenset[str] = frozenset({"usb", "mmc"})
@@ -177,10 +197,13 @@ class DiskInfo:
     is_regular_file: bool = False
     logical_sector_size: int = table.SECTOR_SIZE
     diskseq: int | None = None
+    usb_port: str | None = None
+    usb_speed: str | None = None
+    by_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-compatible dictionary."""
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "path": self.path,
             "real_path": self.real_path,
@@ -202,6 +225,13 @@ class DiskInfo:
             "logical_sector_size": self.logical_sector_size,
             "diskseq": self.diskseq,
         }
+        if self.usb_port is not None:
+            out["usb_port"] = self.usb_port
+        if self.usb_speed is not None:
+            out["usb_speed"] = self.usb_speed
+        if self.by_path is not None:
+            out["by_path"] = self.by_path
+        return out
 
     @classmethod
     def from_dict(cls, doc: Mapping[str, Any]) -> DiskInfo:
@@ -210,6 +240,9 @@ class DiskInfo:
         diskseq: int | None = None
         if raw_diskseq is not None and not isinstance(raw_diskseq, bool):
             diskseq = int(raw_diskseq)
+        raw_usb_port = doc.get("usb_port")
+        raw_usb_speed = doc.get("usb_speed")
+        raw_by_path = doc.get("by_path")
         return cls(
             name=str(doc["name"]),
             path=str(doc["path"]),
@@ -231,6 +264,9 @@ class DiskInfo:
             is_regular_file=bool(doc.get("is_regular_file", False)),
             logical_sector_size=int(doc.get("logical_sector_size", table.SECTOR_SIZE)),
             diskseq=diskseq,
+            usb_port=str(raw_usb_port) if isinstance(raw_usb_port, str) else None,
+            usb_speed=str(raw_usb_speed) if isinstance(raw_usb_speed, str) else None,
+            by_path=str(raw_by_path) if isinstance(raw_by_path, str) else None,
         )
 
     def _walk_children(self) -> list[DiskChild]:
@@ -370,6 +406,64 @@ class ExistingStationProbe:
 
 
 @dataclass(frozen=True)
+class BlankMediumProbe:
+    """Result of checking whether a disk is blank or factory-formatted empty FAT/exFAT (D3)."""
+
+    status: Literal["blank", "empty_fat", "empty_exfat", "not_blank"]
+    reason: str
+    partition_kind: str | None = None
+    partition_offset_bytes: int | None = None
+    partition_size_bytes: int | None = None
+
+    @property
+    def is_eligible(self) -> bool:
+        """Return True iff the medium is blank or holds one empty FAT/exFAT partition (D3)."""
+        return self.status in {"blank", "empty_fat", "empty_exfat"}
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-compatible dictionary."""
+        out: dict[str, Any] = {
+            "status": self.status,
+            "reason": self.reason,
+        }
+        if self.partition_kind is not None:
+            out["partition_kind"] = self.partition_kind
+        if self.partition_offset_bytes is not None:
+            out["partition_offset_bytes"] = self.partition_offset_bytes
+        if self.partition_size_bytes is not None:
+            out["partition_size_bytes"] = self.partition_size_bytes
+        return out
+
+    @classmethod
+    def from_dict(cls, doc: Mapping[str, Any]) -> BlankMediumProbe:
+        """Deserialize from a JSON dictionary."""
+        raw_status = doc.get("status")
+        status: Literal["blank", "empty_fat", "empty_exfat", "not_blank"]
+        if raw_status == "blank":
+            status = "blank"
+        elif raw_status == "empty_fat":
+            status = "empty_fat"
+        elif raw_status == "empty_exfat":
+            status = "empty_exfat"
+        else:
+            status = "not_blank"
+        pk = doc.get("partition_kind")
+        poff = doc.get("partition_offset_bytes")
+        psize = doc.get("partition_size_bytes")
+        return cls(
+            status=status,
+            reason=str(doc.get("reason", "")),
+            partition_kind=str(pk) if isinstance(pk, str) else None,
+            partition_offset_bytes=(
+                int(poff) if isinstance(poff, int) and not isinstance(poff, bool) else None
+            ),
+            partition_size_bytes=(
+                int(psize) if isinstance(psize, int) and not isinstance(psize, bool) else None
+            ),
+        )
+
+
+@dataclass(frozen=True)
 class AudioDaysEstimate:
     """Estimated ring-buffer capacity in days at 70 % (Housekeeping) and 90 % (Panic)."""
 
@@ -424,6 +518,19 @@ def _clean_mountpoints(raw: Any) -> tuple[str, ...]:
     return ()
 
 
+_USB_IFACE_PORT_RE: re.Pattern[str] = re.compile(r"^(\d+-\d+(?:\.\d+)*):")
+_USB_PORT_SEGMENT_RE: re.Pattern[str] = re.compile(r"^\d+-\d+(?:\.\d+)*$")
+
+_USB_SPEED_LABELS: Mapping[str, str] = {
+    "1.5": "1.5 Mb/s (USB 1.0)",
+    "12": "12 Mb/s (USB 1.1)",
+    "480": "480 Mb/s (USB 2.0)",
+    "5000": "5000 Mb/s (USB 3.0)",
+    "10000": "10000 Mb/s (USB 3.1)",
+    "20000": "20000 Mb/s (USB 3.2)",
+}
+
+
 def read_sysfs_diskseq(disk_name: str, *, sys_block_root: Path = Path("/sys/block")) -> int | None:
     """Read the kernel's ``/sys/block/<disk>/diskseq`` sequence number if offered (R1)."""
     base = Path(disk_name).name
@@ -440,6 +547,155 @@ def read_sysfs_diskseq(disk_name: str, *, sys_block_root: Path = Path("/sys/bloc
         return int(raw)
     except ValueError:
         return None
+
+
+def read_disk_usb_port(
+    disk_name: str,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+) -> str | None:
+    """Resolve the sysfs USB port path (e.g. ``1-2.3``) backing block device *disk_name* (R2)."""
+    base = Path(disk_name).name
+    if not base:
+        return None
+    dev_link = sys_block_root / base / "device"
+    candidate = dev_link if (dev_link.exists() or dev_link.is_symlink()) else sys_block_root / base
+    if not candidate.exists() and not candidate.is_symlink():
+        return None
+    try:
+        resolved = Path(os.path.realpath(str(candidate)))
+    except OSError:
+        return None
+
+    # Prefer the deepest USB interface segment (<port>:<cfg>.<iface>) so a port behind a hub
+    # (1-2.3) never matches its parent hub port (1-2).
+    parts = resolved.parts
+    for seg in reversed(parts):
+        m = _USB_IFACE_PORT_RE.match(seg)
+        if m is not None:
+            return m.group(1)
+    for seg in reversed(parts):
+        if _USB_PORT_SEGMENT_RE.match(seg):
+            return seg
+    return None
+
+
+def _format_usb_speed_mbps(raw_speed: str) -> str | None:
+    cleaned = raw_speed.strip()
+    if not cleaned:
+        return None
+    if cleaned in _USB_SPEED_LABELS:
+        return _USB_SPEED_LABELS[cleaned]
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return None
+    if val <= 0:
+        return None
+    return f"{cleaned} Mb/s"
+
+
+def read_disk_usb_speed(
+    disk_name: str,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+    sys_usb_root: Path = Path("/sys/bus/usb/devices"),
+) -> str | None:
+    """Read the negotiated USB link speed for *disk_name* from sysfs if available (R7)."""
+    port = read_disk_usb_port(disk_name, sys_block_root=sys_block_root)
+    if port is not None:
+        speed_file = sys_usb_root / port / "speed"
+        try:
+            raw = speed_file.read_text(encoding="ascii").strip()
+            formatted = _format_usb_speed_mbps(raw)
+            if formatted is not None:
+                return formatted
+        except OSError:
+            pass
+    # Fallback: walk up from resolved /sys/block/<disk>/device to find a USB device speed file.
+    base = Path(disk_name).name
+    if not base:
+        return None
+    dev_link = sys_block_root / base / "device"
+    if not dev_link.exists() and not dev_link.is_symlink():
+        return None
+    try:
+        cur = Path(os.path.realpath(str(dev_link)))
+    except OSError:
+        return None
+    for ancestor in (cur, *cur.parents):
+        if port is not None and ancestor.name == port:
+            try:
+                raw = (ancestor / "speed").read_text(encoding="ascii").strip()
+                formatted = _format_usb_speed_mbps(raw)
+                if formatted is not None:
+                    return formatted
+            except OSError:
+                break
+    return None
+
+
+def resolve_disk_usb_port(
+    disk: DiskInfo,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+) -> str | None:
+    """Return ``disk.usb_port`` if populated, else look it up in *sys_block_root* (R2)."""
+    if disk.usb_port is not None:
+        return disk.usb_port
+    return read_disk_usb_port(disk.name, sys_block_root=sys_block_root)
+
+
+def resolve_disk_usb_speed(
+    disk: DiskInfo,
+    *,
+    sys_block_root: Path = Path("/sys/block"),
+    sys_usb_root: Path = Path("/sys/bus/usb/devices"),
+) -> str | None:
+    """Return ``disk.usb_speed`` if populated, else read it from sysfs (R7)."""
+    if disk.usb_speed is not None:
+        return disk.usb_speed
+    return read_disk_usb_speed(disk.name, sys_block_root=sys_block_root, sys_usb_root=sys_usb_root)
+
+
+def read_disk_by_path_map(
+    *,
+    by_path_dir: Path = DEFAULT_BY_PATH_DIR,
+) -> dict[str, str]:
+    """Map resolved whole-disk device paths to stable ``/dev/disk/by-path`` names (R1).
+
+    Skips partition entries (``-partN``) and preserves the full SCSI logical unit
+    suffix (e.g. ``...-scsi-0:0:0:1``) for multi-slot card readers.
+    """
+    if not by_path_dir.is_dir():
+        return {}
+    mapping: dict[str, str] = {}
+    try:
+        entries = sorted(by_path_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return {}
+    for entry in entries:
+        name = entry.name
+        if "-part" in name:
+            continue
+        try:
+            target = os.path.realpath(str(entry))
+        except OSError:
+            continue
+        mapping.setdefault(target, name)
+    return mapping
+
+
+def resolve_disk_by_path(
+    disk: DiskInfo,
+    *,
+    by_path_dir: Path = DEFAULT_BY_PATH_DIR,
+) -> str | None:
+    """Return ``disk.by_path`` if set, else resolve it from *by_path_dir* (R1)."""
+    if disk.by_path:
+        return disk.by_path
+    mapping = read_disk_by_path_map(by_path_dir=by_path_dir)
+    return mapping.get(disk.real_path) or mapping.get(disk.path)
 
 
 def _parse_child_node(entry: Mapping[str, Any], swaps: Collection[str]) -> DiskChild:
@@ -475,6 +731,9 @@ def parse_lsblk_disks(
     swaps: Collection[str] = (),
     stat_fn: Callable[[str], os.stat_result | None] | None = None,
     diskseq_fn: Callable[[str], int | None] | None = None,
+    usb_port_fn: Callable[[str], str | None] | None = None,
+    usb_speed_fn: Callable[[str], str | None] | None = None,
+    by_path_map: Mapping[str, str] | None = None,
 ) -> list[DiskInfo]:
     """Parse ``lsblk --json --bytes --paths`` output into :class:`DiskInfo` objects."""
     try:
@@ -533,6 +792,13 @@ def parse_lsblk_disks(
             logical_sector_size = table.SECTOR_SIZE
 
         diskseq = diskseq_fn(name) if diskseq_fn is not None and disk_type == "disk" else None
+        usb_port = usb_port_fn(name) if usb_port_fn is not None and disk_type == "disk" else None
+        usb_speed = usb_speed_fn(name) if usb_speed_fn is not None and disk_type == "disk" else None
+        by_path = (
+            (by_path_map.get(real_path) or by_path_map.get(path))
+            if by_path_map is not None and disk_type == "disk"
+            else None
+        )
 
         disks.append(
             DiskInfo(
@@ -556,6 +822,9 @@ def parse_lsblk_disks(
                 is_regular_file=is_reg,
                 logical_sector_size=logical_sector_size,
                 diskseq=diskseq,
+                usb_port=usb_port,
+                usb_speed=usb_speed,
+                by_path=by_path,
             )
         )
     return disks
@@ -594,6 +863,9 @@ def read_disk_facts(*, redactor: SecretRedactor | None = None) -> list[DiskInfo]
         swaps=swaps,
         stat_fn=_safe_stat,
         diskseq_fn=read_sysfs_diskseq,
+        usb_port_fn=read_disk_usb_port,
+        usb_speed_fn=read_disk_usb_speed,
+        by_path_map=read_disk_by_path_map(),
     )
 
 
@@ -646,6 +918,9 @@ def resolve_device_disk(
                     else disk.is_regular_file,
                     logical_sector_size=disk.logical_sector_size,
                     diskseq=disk.diskseq,
+                    usb_port=disk.usb_port,
+                    usb_speed=disk.usb_speed,
+                    by_path=disk.by_path,
                 )
             return disk
 
@@ -728,20 +1003,38 @@ def wait_for_new_disk(
     before: Sequence[DiskInfo],
     *,
     facts_reader: DiskFactsReader = read_disk_facts,
+    disk_filter: Callable[[DiskInfo], bool] | None = None,
     timeout_s: float = APPEAR_TIMEOUT_S,
     settle_s: float = SETTLE_S,
     poll_interval_s: float = 0.5,
     monotonic: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
+    stop_check: Callable[[], bool] | None = None,
+    max_polls: int | None = None,
 ) -> list[DiskInfo]:
     """Poll *facts_reader* until newly inserted disk(s) appear and stabilize; return latest poll."""
-    deadline = monotonic() + timeout_s
+    budget = poll.PollBudget(
+        monotonic=monotonic,
+        timeout_s=timeout_s,
+        max_polls=max_polls,
+        stop_check=stop_check,
+    )
     seen_names: list[str] = []
     seen_disks: list[DiskInfo] = []
-    stable_since = monotonic()
+    stable_since = budget.start
 
-    while monotonic() < deadline:
-        current = find_new_disks(before, facts_reader())
+    while not budget.expired():
+        if budget.should_stop():
+            return seen_disks
+        try:
+            polled_disks = facts_reader()
+        except DiskError:
+            budget.record_poll("wait_for_new_disk")
+            budget.sleep_and_track(sleep_fn, poll_interval_s)
+            continue
+        current = find_new_disks(before, polled_disks)
+        if disk_filter is not None:
+            current = [d for d in current if disk_filter(d)]
         current_names = [d.name for d in current]
         if current_names != seen_names:
             seen_names = current_names
@@ -751,7 +1044,8 @@ def wait_for_new_disk(
             seen_disks = current
             if seen_disks and (monotonic() - stable_since) >= settle_s:
                 return seen_disks
-        sleep_fn(poll_interval_s)
+        budget.record_poll("wait_for_new_disk")
+        budget.sleep_and_track(sleep_fn, poll_interval_s)
     return seen_disks
 
 
@@ -1042,6 +1336,560 @@ def probe_existing_station_data(
         data_silvasonic_gid=data_silvasonic_gid,
         gpt_guid=gpt_guid,
     )
+
+
+def _bytes_all_blank(buf: bytes) -> bool:
+    """Return True iff every byte in *buf* is ``0x00`` or every byte is ``0xFF``."""
+    if not buf:
+        return True
+    return all(b == 0 for b in buf) or all(b == 0xFF for b in buf)
+
+
+def _check_exfat_empty_root(
+    fd: int,
+    part_offset: int,
+    part_size: int,
+) -> BlankMediumProbe:
+    """Verify an exFAT volume's root directory contains no user files or directories (D3)."""
+    try:
+        vbr = os.pread(fd, table.SECTOR_SIZE, part_offset)
+    except OSError as exc:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=f"cannot read exFAT boot sector ({exc.strerror or exc})",
+            partition_kind="exfat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    if len(vbr) < table.SECTOR_SIZE or vbr[3:11] != b"EXFAT   " or vbr[510:512] != b"\x55\xaa":
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="invalid exFAT volume boot record",
+            partition_kind="exfat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+
+    fat_offset_sec = struct.unpack_from("<I", vbr, 80)[0]
+    fat_length_sec = struct.unpack_from("<I", vbr, 84)[0]
+    heap_offset_sec = struct.unpack_from("<I", vbr, 88)[0]
+    cluster_count = struct.unpack_from("<I", vbr, 92)[0]
+    root_cluster = struct.unpack_from("<I", vbr, 96)[0]
+    bps_shift = vbr[108]
+    spc_shift = vbr[109]
+    num_fats = vbr[110]
+
+    if not (9 <= bps_shift <= 12) or spc_shift > (25 - bps_shift) or num_fats not in {1, 2}:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="exFAT geometry parameters are invalid or unreadable",
+            partition_kind="exfat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    bps = 1 << bps_shift
+    cluster_size = bps << spc_shift
+    if (
+        cluster_count < 1
+        or root_cluster < 2
+        or root_cluster >= cluster_count + 2
+        or fat_offset_sec == 0
+        or fat_length_sec == 0
+        or heap_offset_sec < fat_offset_sec + fat_length_sec * num_fats
+        or heap_offset_sec * bps >= part_size
+    ):
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="exFAT layout bounds are invalid or unreadable",
+            partition_kind="exfat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+
+    fat_byte_off = part_offset + fat_offset_sec * bps
+    heap_byte_off = part_offset + heap_offset_sec * bps
+    visited: set[int] = set()
+    cur_cluster = root_cluster
+    saw_bitmap = False
+    saw_upcase = False
+    read_chunk_bytes = 64 * 1024
+    max_root_clusters = 1024
+
+    while len(visited) < max_root_clusters:
+        if cur_cluster in visited or cur_cluster < 2 or cur_cluster >= cluster_count + 2:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="exFAT root directory cluster chain is corrupt or unreadable",
+                partition_kind="exfat",
+                partition_offset_bytes=part_offset,
+                partition_size_bytes=part_size,
+            )
+        visited.add(cur_cluster)
+        cl_off = heap_byte_off + (cur_cluster - 2) * cluster_size
+        if cl_off + cluster_size > part_offset + part_size:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="exFAT root directory cluster extends past partition end",
+                partition_kind="exfat",
+                partition_offset_bytes=part_offset,
+                partition_size_bytes=part_size,
+            )
+
+        end_of_dir = False
+        pos = 0
+        while pos < cluster_size:
+            step = min(read_chunk_bytes, cluster_size - pos)
+            try:
+                chunk = os.pread(fd, step, cl_off + pos)
+            except OSError as exc:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason=f"cannot read exFAT root directory ({exc.strerror or exc})",
+                    partition_kind="exfat",
+                    partition_offset_bytes=part_offset,
+                    partition_size_bytes=part_size,
+                )
+            if len(chunk) != step:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason="short read while inspecting exFAT root directory",
+                    partition_kind="exfat",
+                    partition_offset_bytes=part_offset,
+                    partition_size_bytes=part_size,
+                )
+            for off in range(0, len(chunk), 32):
+                etype = chunk[off]
+                if etype == 0x00:
+                    end_of_dir = True
+                    break
+                if (etype & 0x80) == 0:
+                    # Deleted/unused entry (or empty volume label 0x03).
+                    continue
+                if etype == 0x81:
+                    saw_bitmap = True
+                elif etype == 0x82:
+                    saw_upcase = True
+                elif etype in {0x83, 0xA0}:
+                    # Volume label or volume GUID metadata entry.
+                    continue
+                elif etype == 0x85:
+                    return BlankMediumProbe(
+                        status="not_blank",
+                        reason="exFAT partition holds files or directories",
+                        partition_kind="exfat",
+                        partition_offset_bytes=part_offset,
+                        partition_size_bytes=part_size,
+                    )
+                else:
+                    return BlankMediumProbe(
+                        status="not_blank",
+                        reason=f"exFAT partition contains unexpected active entry 0x{etype:02x}",
+                        partition_kind="exfat",
+                        partition_offset_bytes=part_offset,
+                        partition_size_bytes=part_size,
+                    )
+            if end_of_dir:
+                break
+            pos += step
+
+        if end_of_dir:
+            break
+
+        fat_entry_off = fat_byte_off + cur_cluster * 4
+        if fat_entry_off + 4 > fat_byte_off + fat_length_sec * bps:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="exFAT FAT lookup out of bounds",
+                partition_kind="exfat",
+                partition_offset_bytes=part_offset,
+                partition_size_bytes=part_size,
+            )
+        try:
+            raw_next = os.pread(fd, 4, fat_entry_off)
+        except OSError as exc:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason=f"cannot read exFAT FAT table ({exc.strerror or exc})",
+                partition_kind="exfat",
+                partition_offset_bytes=part_offset,
+                partition_size_bytes=part_size,
+            )
+        if len(raw_next) != 4:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="short read in exFAT FAT table",
+                partition_kind="exfat",
+                partition_offset_bytes=part_offset,
+                partition_size_bytes=part_size,
+            )
+        next_cluster = struct.unpack("<I", raw_next)[0]
+        if next_cluster >= 0xFFFFFFF8:
+            break
+        cur_cluster = next_cluster
+    else:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="exFAT root directory exceeds safe scan limit",
+            partition_kind="exfat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+
+    if not (saw_bitmap and saw_upcase):
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="exFAT root directory is missing required allocation bitmap or up-case table",
+            partition_kind="exfat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    return BlankMediumProbe(
+        status="empty_exfat",
+        reason="factory-formatted empty exFAT partition",
+        partition_kind="exfat",
+        partition_offset_bytes=part_offset,
+        partition_size_bytes=part_size,
+    )
+
+
+def _check_single_fat_or_exfat_partition(
+    fd: int,
+    disk_path: Path,
+    *,
+    part_offset: int,
+    part_size: int,
+    redactor: SecretRedactor | None = None,
+) -> BlankMediumProbe:
+    """Verify one partition at *part_offset* is readable FAT or exFAT with zero files (D3)."""
+    try:
+        vbr = os.pread(fd, table.SECTOR_SIZE, part_offset)
+    except OSError as exc:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=f"cannot read partition boot sector ({exc.strerror or exc})",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    if len(vbr) < table.SECTOR_SIZE or vbr[510:512] != b"\x55\xaa":
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="partition does not carry a readable FAT or exFAT boot sector",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    if vbr[3:11] == b"EXFAT   ":
+        return _check_exfat_empty_root(fd, part_offset, part_size)
+
+    # Check FAT BPB sanity and list root directory with mdir -a -b (read-only, no mount).
+    bps = struct.unpack_from("<H", vbr, 11)[0]
+    if bps not in {512, 1024, 2048, 4096} or vbr[13] == 0:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="partition filesystem is not FAT or exFAT",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+
+    mdir_bin = shutil.which("mdir")
+    if mdir_bin is None:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="mdir (mtools) is unavailable; cannot verify FAT partition is empty",
+            partition_kind="fat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    target = filesystems.mcopy_target(disk_path, offset_bytes=part_offset)
+    try:
+        proc = run_clean_subprocess(
+            [mdir_bin, "-a", "-b", "-i", target, "::/"],
+            redactor=redactor,
+            timeout=30.0,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=f"FAT filesystem cannot be read ({exc})",
+            partition_kind="fat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
+    stdout_lines = [
+        ln.strip()
+        for ln in proc.stdout.decode("utf-8", errors="replace").splitlines()
+        if ln.strip()
+    ]
+    if proc.returncode != 0 or stderr_text:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=f"FAT filesystem cannot be read ({stderr_text or f'exit {proc.returncode}'})",
+            partition_kind="fat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    if stdout_lines:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=f"FAT partition holds files ({stdout_lines[0]})",
+            partition_kind="fat",
+            partition_offset_bytes=part_offset,
+            partition_size_bytes=part_size,
+        )
+    return BlankMediumProbe(
+        status="empty_fat",
+        reason="factory-formatted empty FAT partition",
+        partition_kind="fat",
+        partition_offset_bytes=part_offset,
+        partition_size_bytes=part_size,
+    )
+
+
+def probe_blank_or_factory_formatted(
+    disk_path: Path,
+    disk: DiskInfo,
+    station_probe: ExistingStationProbe,
+    *,
+    redactor: SecretRedactor | None = None,
+) -> BlankMediumProbe:
+    """Classify *disk_path* under mass1 D3 without mounting (fail closed on any read error).
+
+    Eligible only when the medium has no partition table and no leftover
+    filesystem/BOOTSEL data, OR has exactly one FAT or exFAT partition whose
+    root directory holds no files.
+    """
+    if station_probe.unreadable_io_error:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=station_probe.probe_error or "medium cannot be read",
+        )
+    if station_probe.has_six_labels:
+        sid_note = f" (station-id={station_probe.station_id})" if station_probe.station_id else ""
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=f"existing Silvasonic station medium{sid_note}",
+        )
+    if len(disk.children) > 1:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=f"multiple partitions present ({len(disk.children)})",
+        )
+    if len(disk.children) == 1:
+        child = disk.children[0]
+        if child.children:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="partition has nested volume holders",
+            )
+        child_fs = child.fstype.strip().lower()
+        if child_fs and child_fs not in {"vfat", "fat", "fat16", "fat32", "exfat"}:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason=f"partition filesystem is {child_fs}, not FAT or exFAT",
+            )
+
+    sector_size = disk.logical_sector_size
+    if (
+        sector_size != table.SECTOR_SIZE
+        or disk.size_bytes < table.BOOTSEL_START_BYTES + sector_size
+    ):
+        return BlankMediumProbe(
+            status="not_blank",
+            reason="unsupported sector size or disk smaller than minimum inspection bounds",
+        )
+
+    try:
+        fd = os.open(str(disk_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        return BlankMediumProbe(
+            status="not_blank",
+            reason=f"cannot open medium to verify blankness ({exc.strerror or exc})",
+        )
+    try:
+        try:
+            sector0 = os.pread(fd, sector_size, 0)
+            lba1 = os.pread(fd, sector_size, sector_size)
+            ext4_sb = os.pread(fd, 1024, 1024)
+            bootsel_sec = os.pread(fd, sector_size, table.BOOTSEL_START_BYTES)
+            backup_lba_off = disk.size_bytes - sector_size
+            backup_hdr = os.pread(fd, sector_size, backup_lba_off)
+        except OSError as exc:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason=f"cannot read medium headers ({exc.strerror or exc})",
+            )
+
+        if len(sector0) < sector_size or len(lba1) < sector_size:
+            return BlankMediumProbe(status="not_blank", reason="short read on medium headers")
+
+        has_mbr_sig = sector0[510:512] == b"\x55\xaa"
+        mbr_entries: list[tuple[int, int, int]] = []
+        has_protective_gpt = False
+        if has_mbr_sig:
+            for idx in range(4):
+                ent = sector0[446 + idx * 16 : 446 + (idx + 1) * 16]
+                ptype = ent[4]
+                start_lba, sec_count = struct.unpack_from("<II", ent, 8)
+                if ptype == 0 and start_lba == 0 and sec_count == 0:
+                    continue
+                if ptype == table.MBR_TYPE_PROTECTIVE_GPT:
+                    has_protective_gpt = True
+                mbr_entries.append((ptype, start_lba, sec_count))
+
+        # Case 1: GPT partition table (protective MBR or EFI PART header).
+        if has_protective_gpt or lba1[:8] == table.GPT_SIGNATURE:
+            try:
+                parsed_gpt = table.parse_gpt(disk_path, sector_size=sector_size)
+            except (table.TableParseError, table.InvalidLayoutError, OSError) as exc:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason=f"GPT partition table cannot be read ({exc})",
+                )
+            if len(parsed_gpt.partitions) == 0:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason="empty GPT partition table present (not blank or factory-formatted)",
+                )
+            if len(parsed_gpt.partitions) != 1:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason=f"GPT has {len(parsed_gpt.partitions)} partitions (expected 1)",
+                )
+            part = parsed_gpt.partitions[0]
+            part_off = part.start_lba * sector_size
+            part_size = part.size_sectors * sector_size
+            if part_off <= 0 or part_size <= 0 or part_off + part_size > disk.size_bytes:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason="GPT partition geometry out of bounds",
+                )
+            return _check_single_fat_or_exfat_partition(
+                fd, disk_path, part_offset=part_off, part_size=part_size, redactor=redactor
+            )
+
+        # Case 2: MBR partition table with non-empty entries.
+        if has_mbr_sig and mbr_entries:
+            if len(mbr_entries) != 1:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason=f"MBR has {len(mbr_entries)} partitions (expected 1)",
+                )
+            ptype, start_lba, sec_count = mbr_entries[0]
+            if ptype in _MBR_EXTENDED_TYPES:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason="MBR contains an extended partition",
+                )
+            if ptype not in (_MBR_FAT_TYPES | _MBR_EXFAT_CANDIDATE_TYPES):
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason=f"MBR partition type 0x{ptype:02x} is not FAT or exFAT",
+                )
+            part_off = start_lba * sector_size
+            part_size = sec_count * sector_size
+            if start_lba == 0 or sec_count == 0 or part_off + part_size > disk.size_bytes:
+                return BlankMediumProbe(
+                    status="not_blank",
+                    reason="MBR partition bounds are invalid",
+                )
+            return _check_single_fat_or_exfat_partition(
+                fd, disk_path, part_offset=part_off, part_size=part_size, redactor=redactor
+            )
+
+        # Case 3: No partition table -> must be truly blank (no raw FS, no backup GPT,
+        # and no leftover BOOTSEL signature at 1 MiB from an interrupted Silvasonic write).
+        if disk.children:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="kernel reports partitions without a readable FAT/exFAT partition table",
+            )
+        if disk.fstype or disk.mountpoints:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason=f"unpartitioned filesystem present ({disk.fstype or 'mounted'})",
+            )
+        if not _bytes_all_blank(sector0):
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="sector 0 contains non-blank data without a valid FAT/exFAT partition table",
+            )
+        if backup_hdr[:8] == table.GPT_SIGNATURE or not _bytes_all_blank(lba1):
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="GPT metadata present on disk",
+            )
+        if len(ext4_sb) >= 58 and struct.unpack_from("<H", ext4_sb, 56)[0] == 0xEF53:
+            return BlankMediumProbe(
+                status="not_blank",
+                reason="unpartitioned ext2/ext3/ext4 filesystem present",
+            )
+        if not _bytes_all_blank(bootsel_sec):
+            return BlankMediumProbe(
+                status="not_blank",
+                reason=(
+                    "existing data at 1 MiB (possible interrupted Silvasonic medium; "
+                    "use 'provision.py write' to inspect or overwrite)"
+                ),
+            )
+        return BlankMediumProbe(
+            status="blank",
+            reason="blank (no partition table)",
+        )
+    finally:
+        os.close(fd)
+
+
+def check_series_medium_eligibility(
+    disk: DiskInfo,
+    blank_probe: BlankMediumProbe,
+    *,
+    source: Literal["usb", "readers"],
+) -> str | None:
+    """Return ``None`` if *disk* satisfies mass1 D3 for automatic series writing, else a reason."""
+    if disk.disk_type != "disk":
+        return f"not a whole disk ({disk.disk_type})"
+    if disk.size_bytes <= 0:
+        return "no medium inserted"
+    if disk.logical_sector_size != table.SECTOR_SIZE:
+        return f"unsupported logical sector size ({disk.logical_sector_size} bytes)"
+    if disk.has_swap():
+        return "holds active swap"
+    if disk.has_dm_crypt_lvm_holder():
+        return "held by encrypted, LVM, device-mapper, or RAID volume"
+    if disk.system_mountpoints():
+        return f"has system mount(s): {', '.join(disk.system_mountpoints())}"
+
+    if source == "readers":
+        is_usb_or_mmc = disk.tran in ALLOWED_REMOVABLE_TRANSPORTS or disk.name.startswith("mmcblk")
+        if not (disk.removable and is_usb_or_mmc):
+            return (
+                f"not a removable USB/MMC medium "
+                f"(tran={disk.tran or 'unknown'}, removable={disk.removable})"
+            )
+    else:
+        if disk.tran not in ALLOWED_REMOVABLE_TRANSPORTS and not disk.removable:
+            return (
+                f"not a removable or USB medium "
+                f"(tran={disk.tran or 'unknown'}, removable={disk.removable})"
+            )
+
+    if disk.size_bytes < SERIES_MIN_DISK_BYTES:
+        return (
+            f"medium too small ({disk.size_bytes / table.GIB:.1f} GiB; "
+            "series requires at least 64 GB nominal)"
+        )
+    if disk.size_bytes > SERIES_MAX_DISK_BYTES:
+        return (
+            f"medium too large ({disk.size_bytes / (1000**4):.2f} TB; series allows at most 2 TB)"
+        )
+    try:
+        table.compute_layout(disk.size_bytes)
+    except table.InvalidLayoutError as exc:
+        return f"medium layout invalid ({exc})"
+
+    if not blank_probe.is_eligible:
+        return f"not blank or empty FAT/exFAT ({blank_probe.reason})"
+    return None
 
 
 def check_enrol_target_medium(
@@ -1567,7 +2415,7 @@ def format_size_figures_table(figures: SizeFigures) -> str:
     return "\n".join(lines)
 
 
-# ── rpiboot for NVMe (R9, ADR-0057 §2.4 & §2.11) ────────────────────────────
+# ── rpiboot for USB-C medium writing (R1, R2, ADR-0057 §2.4 & §2.11) ─────────
 
 
 def find_rpiboot_gadget(rpiboot_path: Path, *, gadget_dir: Path | None = None) -> Path:
@@ -1588,9 +2436,12 @@ def boot_rpiboot_usb_disk_mode(
     rpiboot_bin: str,
     gadget_dir: Path,
     *,
+    serial: str | None = None,
     timeout_s: int = RPIBOOT_TIMEOUT_S,
+    sudo_non_interactive: bool = False,
     redactor: SecretRedactor | None = None,
     runner: SubprocessRunner = run_clean_subprocess,
+    progress_fn: Callable[[str], None] | None = None,
 ) -> None:
     """Put a connected Raspberry Pi 5 into USB mass-storage mode via ``rpiboot``."""
     if not gadget_dir.is_dir():
@@ -1598,9 +2449,55 @@ def boot_rpiboot_usb_disk_mode(
     if timeout_s <= 0:
         raise RpibootError(f"rpiboot timeout must be positive, got {timeout_s}")
 
-    cmd = ["sudo", "timeout", str(timeout_s), rpiboot_bin, "-d", str(gadget_dir)]
+    use_uninterruptible = runner is run_clean_subprocess
+    effective_non_interactive = sudo_non_interactive
+    foreground_sudo_validated = False
+    if use_uninterruptible and not sudo_non_interactive:
+        if not ensure_foreground_sudo_auth(redactor=redactor):
+            raise RpibootError("sudo authentication failed; refusing to run rpiboot")
+        effective_non_interactive = True
+        foreground_sudo_validated = True
+
+    sudo_prefix = ["sudo", "-n"] if effective_non_interactive else ["sudo"]
+    cmd = [*sudo_prefix, "timeout", str(timeout_s), rpiboot_bin]
+    if serial is not None:
+        cmd.extend(["-i", serial])
+    cmd.extend(["-d", str(gadget_dir)])
+
+    def _emit_rpiboot_notice(msg: str) -> None:
+        if progress_fn is not None:
+            progress_fn(msg)
+        else:
+            import sys
+
+            print(msg, file=sys.stderr, flush=True)
+
+    was_interrupted = False
     try:
-        proc = runner(cmd, redactor=redactor, timeout=None)
+        if use_uninterruptible:
+
+            def _on_ctrl_c(count: int) -> None:
+                if count == 1:
+                    _emit_rpiboot_notice(
+                        "Interrupt received: letting the running rpiboot command finish within "
+                        f"its time limit (at most {timeout_s} s) before exiting. Keep the board "
+                        "connected."
+                    )
+                else:
+                    _emit_rpiboot_notice(
+                        "Second interrupt received: a running rpiboot command is never cut off; "
+                        f"waiting for it to finish within its time limit (at most {timeout_s} s) "
+                        "before exiting. Keep the board connected."
+                    )
+
+            proc, was_interrupted = run_uninterruptible_subprocess(
+                cmd,
+                redactor=redactor,
+                timeout=float(timeout_s) + 15.0,
+                on_interrupt=_on_ctrl_c,
+            )
+        else:
+            proc = runner(cmd, redactor=redactor, timeout=None)
     except FileNotFoundError as exc:
         raise RpibootError(f"required tool not found for rpiboot: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
@@ -1617,4 +2514,19 @@ def boot_rpiboot_usb_disk_mode(
         if redactor is not None:
             err = redactor.redact(err)
         detail = f": {err}" if err else ""
-        raise RpibootError(f"rpiboot failed with exit code {proc.returncode}{detail}")
+        is_sudo_pw_err = (
+            "a password is required" in err.lower()
+            or "password is required" in err.lower()
+            or "no tty present" in err.lower()
+        )
+        timeout_zero_hint = (
+            "; sudo rejected non-interactive authentication immediately after 'sudo -v' — "
+            "check whether sudoers sets timestamp_timeout=0"
+            if (foreground_sudo_validated and is_sudo_pw_err)
+            else ""
+        )
+        raise RpibootError(
+            f"rpiboot failed with exit code {proc.returncode}{detail}{timeout_zero_hint}"
+        )
+    if was_interrupted:
+        raise KeyboardInterrupt("cancelled after running rpiboot command finished")

@@ -30,6 +30,16 @@ SUPPORTED_LANGUAGES: frozenset[str] = frozenset({"en"})
 #: Allowed update channels (ADR-0057 §2.3, §2.8).
 VALID_UPDATE_CHANNELS: frozenset[str] = frozenset({"stable", "beta"})
 
+#: Allowed update modes (ADR-0044 §6, up2 D5, R11).
+VALID_UPDATE_MODES: frozenset[str] = frozenset({"auto", "notify", "manual"})
+
+#: Default local update window when omitted (up2 R6, R11).
+DEFAULT_UPDATE_WINDOW: str = "11:00-14:00"
+
+_UPDATE_WINDOW_RE: re.Pattern[str] = re.compile(
+    r"^(?P<sh>\d{2}):(?P<sm>\d{2})-(?P<eh>\d{2}):(?P<em>\d{2})$"
+)
+
 #: Allowed identifier format for ``batch.id`` and ``batch.group`` (ADR-0057 §2.3).
 _SLUG_ID_RE: re.Pattern[str] = re.compile(r"^[a-z0-9-]{1,40}$")
 
@@ -96,6 +106,8 @@ _BATCH_KEYS: frozenset[str] = frozenset(
         "group",
         "update_channel",
         "update_url",
+        "update_mode",
+        "update_window",
     }
 )
 
@@ -114,6 +126,8 @@ _DEFAULTS_KEYS: frozenset[str] = frozenset(
         "network_helper",
         "station_env",
         "hardware",
+        "update_mode",
+        "update_window",
     }
 )
 
@@ -191,6 +205,8 @@ class StationSpec:
     network_helper: bool
     station_env: tuple[tuple[str, str], ...]
     hardware: HardwareExpectation = HardwareExpectation()
+    update_mode: Literal["auto", "notify", "manual"] | None = None
+    update_window: str | None = None
 
 
 @dataclass(frozen=True)
@@ -206,6 +222,8 @@ class BatchSpec:
     update_channel: str
     update_url: str
     stations: tuple[StationSpec, ...]
+    update_mode: Literal["auto", "notify", "manual"] = "manual"
+    update_window: str = DEFAULT_UPDATE_WINDOW
 
 
 def _strip_toml_comment(line: str) -> str:
@@ -866,6 +884,97 @@ def _extract_toml_error_line(exc: tomllib.TOMLDecodeError) -> int:
     return int(match.group(1)) if match else 1
 
 
+def _validate_update_mode(
+    raw: Any,
+    *,
+    field: str,
+    line: int,
+    issues: list[ValidationIssue],
+) -> Literal["auto", "notify", "manual"] | None:
+    if not isinstance(raw, str) or raw not in VALID_UPDATE_MODES:
+        issues.append(
+            ValidationIssue(
+                line,
+                field,
+                "invalid_value",
+                f"update_mode must be one of {sorted(VALID_UPDATE_MODES)}",
+            )
+        )
+        return None
+    if raw == "auto":
+        return "auto"
+    if raw == "notify":
+        return "notify"
+    return "manual"
+
+
+def _validate_update_window(
+    raw: Any,
+    *,
+    field: str,
+    line: int,
+    issues: list[ValidationIssue],
+) -> str | None:
+    if not isinstance(raw, str):
+        issues.append(
+            ValidationIssue(
+                line, field, "invalid_type", "update_window must be an 'HH:MM-HH:MM' string"
+            )
+        )
+        return None
+    cleaned = raw.strip()
+    match = _UPDATE_WINDOW_RE.fullmatch(cleaned)
+    if match is None:
+        issues.append(
+            ValidationIssue(
+                line,
+                field,
+                "invalid_value",
+                f"invalid update_window {raw!r} (expected HH:MM-HH:MM)",
+            )
+        )
+        return None
+    sh = int(match.group("sh"))
+    sm = int(match.group("sm"))
+    eh = int(match.group("eh"))
+    em = int(match.group("em"))
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        issues.append(
+            ValidationIssue(
+                line,
+                field,
+                "invalid_value",
+                f"out-of-range time in update_window {raw!r}",
+            )
+        )
+        return None
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m == end_m:
+        issues.append(
+            ValidationIssue(
+                line,
+                field,
+                "invalid_value",
+                f"update_window {raw!r} must have non-zero length",
+            )
+        )
+        return None
+    duration = (24 * 60 - start_m + end_m) if end_m < start_m else (end_m - start_m)
+    if duration < 30:
+        issues.append(
+            ValidationIssue(
+                line,
+                field,
+                "invalid_value",
+                f"update_window {raw!r} must be at least 30 minutes long "
+                "(client requires >= 20 minutes remaining)",
+            )
+        )
+        return None
+    return cleaned
+
+
 def _validate_shared_fields(
     source: Mapping[str, Any],
     *,
@@ -1095,6 +1204,22 @@ def _validate_shared_fields(
             issues=issues,
         )
 
+    if "update_mode" in source:
+        ln = line_map.get(f"{prefix}.update_mode", table_line)
+        parsed_mode = _validate_update_mode(
+            source["update_mode"], field=f"{prefix}.update_mode", line=ln, issues=issues
+        )
+        if parsed_mode is not None:
+            out["update_mode"] = parsed_mode
+
+    if "update_window" in source:
+        ln = line_map.get(f"{prefix}.update_window", table_line)
+        parsed_win = _validate_update_window(
+            source["update_window"], field=f"{prefix}.update_window", line=ln, issues=issues
+        )
+        if parsed_win is not None:
+            out["update_window"] = parsed_win
+
     return out
 
 
@@ -1207,6 +1332,9 @@ def parse_and_validate_batch(
     group = "default"
     update_channel = "stable"
     update_url = DEFAULT_UPDATE_URL
+    explicit_update_url = False
+    explicit_update_mode: Literal["auto", "notify", "manual"] | None = None
+    update_window = DEFAULT_UPDATE_WINDOW
 
     raw_batch = raw_doc.get("batch")
     batch_line = line_map.get("batch", 1)
@@ -1318,6 +1446,7 @@ def parse_and_validate_batch(
                 update_channel = raw_ch
 
         if "update_url" in raw_batch:
+            explicit_update_url = True
             parsed_update = _validate_https_url(
                 raw_batch["update_url"],
                 field="batch.update_url",
@@ -1326,6 +1455,24 @@ def parse_and_validate_batch(
             )
             if parsed_update is not None:
                 update_url = parsed_update
+
+        if "update_mode" in raw_batch:
+            explicit_update_mode = _validate_update_mode(
+                raw_batch["update_mode"],
+                field="batch.update_mode",
+                line=line_map.get("batch.update_mode", batch_line),
+                issues=issues,
+            )
+
+        if "update_window" in raw_batch:
+            parsed_window = _validate_update_window(
+                raw_batch["update_window"],
+                field="batch.update_window",
+                line=line_map.get("batch.update_window", batch_line),
+                issues=issues,
+            )
+            if parsed_window is not None:
+                update_window = parsed_window
 
     # ── [defaults] ───────────────────────────────────────────────────────────
     defaults_vals: dict[str, Any] = {}
@@ -1631,12 +1778,21 @@ def parse_and_validate_batch(
                         network_helper=merged.get("network_helper", False),
                         station_env=merged.get("station_env", ()),
                         hardware=hw_spec,
+                        update_mode=merged.get("update_mode"),
+                        update_window=merged.get("update_window"),
                     )
                 )
 
     issues.sort(key=lambda item: (item.line, item.field, item.code))
     if issues or batch_id is None or bundle_path is None:
         return None, issues
+
+    # R11: update_mode defaults to 'auto' with fleet_url or explicit update_url, else 'manual'.
+    effective_update_mode: Literal["auto", "notify", "manual"] = (
+        explicit_update_mode
+        if explicit_update_mode is not None
+        else ("auto" if (fleet_url is not None or explicit_update_url) else "manual")
+    )
 
     return (
         BatchSpec(
@@ -1649,6 +1805,8 @@ def parse_and_validate_batch(
             update_channel=update_channel,
             update_url=update_url,
             stations=tuple(stations_out),
+            update_mode=effective_update_mode,
+            update_window=update_window,
         ),
         [],
     )

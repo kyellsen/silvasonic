@@ -23,6 +23,7 @@ DEFAULT_PASSWD_TEXT = (
     "silvasonic:x:450:450:Silvasonic:/var/lib/silvasonic:/usr/sbin/nologin\n"
     "caddy:x:451:451:Caddy:/var/lib/caddy:/usr/sbin/nologin\n"
     "systemd-timesync:x:452:452:systemd Time Synchronization:/:/usr/sbin/nologin\n"
+    "silvasonic-update-fetch:x:454:454:Update Fetcher:/data/update-spool:/usr/sbin/nologin\n"
     "station:x:1000:1000:Station Operator:/home/station:/bin/bash\n"
 )
 
@@ -32,6 +33,7 @@ DEFAULT_GROUP_TEXT = (
     "caddy:x:451:\n"
     "systemd-timesync:x:452:\n"
     "systemd-journal:x:453:\n"
+    "silvasonic-update-fetch:x:454:\n"
     "station:x:1000:\n"
 )
 
@@ -118,6 +120,9 @@ def build_test_slot_bundle(
     passwd_text: str = DEFAULT_PASSWD_TEXT,
     group_text: str = DEFAULT_GROUP_TEXT,
     include_release_manifest: bool = True,
+    include_rpi_eeprom: bool = False,
+    rpi_eeprom_date: str = "2026-01-15",
+    include_recovery_dat: bool = True,
 ) -> BuiltTestBundle:
     """Create a real CMS-signed slot bundle with an ext4 ``root.img``."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -212,6 +217,41 @@ def build_test_slot_bundle(
     if current_link.exists() or current_link.is_symlink():
         current_link.unlink()
     os.symlink(f"releases/{release}", current_link)
+
+    if include_rpi_eeprom:
+        fw_base = rootfs / "usr" / "lib" / "firmware" / "raspberrypi" / "bootloader-2712"
+        fw_latest = fw_base / "latest"
+        fw_latest.mkdir(parents=True, exist_ok=True)
+        (fw_latest / f"pieeprom-{rpi_eeprom_date}.bin").write_bytes(
+            f"BASE-PI5-EEPROM-{rpi_eeprom_date}".encode("ascii")
+        )
+        (fw_latest / "recovery.bin").write_bytes(b"RECOVERY-BIN-2712")
+        if include_recovery_dat:
+            (fw_latest / "recovery.dat").write_bytes(b"RECOVERY-DAT-2712")
+        os.symlink("latest", fw_base / "default")
+        usr_bin = rootfs / "usr" / "bin"
+        usr_bin.mkdir(parents=True, exist_ok=True)
+        cfg_script = usr_bin / "rpi-eeprom-config"
+        cfg_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import argparse, sys\n"
+            "from pathlib import Path\n"
+            "MAGIC = b'PI5EEPROM\\x00CONF:'\n"
+            "END = b'\\x00ENDCONF\\x00'\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--config', default=None)\n"
+            "p.add_argument('--out', default=None)\n"
+            "p.add_argument('image')\n"
+            "a = p.parse_args()\n"
+            "raw = Path(a.image).read_bytes()\n"
+            "if a.config:\n"
+            "    cfg_bytes = Path(a.config).read_bytes()\n"
+            "    Path(a.out).write_bytes(raw.split(MAGIC, 1)[0] + MAGIC + cfg_bytes + END)\n"
+            "elif MAGIC in raw:\n"
+            "    sys.stdout.buffer.write(raw.split(MAGIC, 1)[1].split(END, 1)[0])\n",
+            encoding="utf-8",
+        )
+        os.chmod(cfg_script, 0o755)
 
     root_img = work_dir / "root.img"
     with root_img.open("wb") as fh:
