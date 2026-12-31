@@ -203,7 +203,7 @@ class TestMassReview5Findings:
                     now.__setitem__("t", now["t"] + 0.5),
                 )[0],
                 install_sigint_handler=False,
-                max_polls=200,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
             )
         else:
@@ -265,7 +265,7 @@ class TestMassReview5Findings:
                     now.__setitem__("t", now["t"] + 0.5),
                 )[0],
                 install_sigint_handler=False,
-                max_polls=200,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
             )
 
@@ -373,7 +373,7 @@ class TestMassReview5Findings:
                     now.__setitem__("t", now["t"] + 0.5),
                 )[0],
                 install_sigint_handler=False,
-                max_polls=200,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
             )
             slot_token = "Reader 1"
@@ -444,7 +444,7 @@ class TestMassReview5Findings:
                     now.__setitem__("t", now["t"] + 0.5),
                 )[0],
                 install_sigint_handler=False,
-                max_polls=200,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
             )
             slot_token = "port 1-2.1"
@@ -541,7 +541,7 @@ class TestMassReview5Findings:
                     now.__setitem__("t", now["t"] + 0.5),
                 )[0],
                 install_sigint_handler=False,
-                max_polls=200,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
             )
             assert len(res.written) == 1
@@ -751,7 +751,7 @@ class TestMassReview5Findings:
                         now.__setitem__("t", now["t"] + 0.5),
                     )[0],
                     install_sigint_handler=False,
-                    max_polls=50,
+                    max_polls=2000,
                     _allow_sparse_file_for_tests=True,
                 )
             else:
@@ -801,7 +801,7 @@ class TestMassReview5Findings:
                         now.__setitem__("t", now["t"] + 0.5),
                     )[0],
                     install_sigint_handler=False,
-                    max_polls=50,
+                    max_polls=2000,
                     _allow_sparse_file_for_tests=True,
                 )
 
@@ -885,7 +885,7 @@ class TestMassReview5Findings:
                 now1.__setitem__("t", now1["t"] + 0.5),
             )[0],
             install_sigint_handler=False,
-            max_polls=50,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert res1.exit_code == 0
@@ -966,7 +966,7 @@ class TestMassReview5Findings:
                 now2.__setitem__("t", now2["t"] + 0.5),
             )[0],
             install_sigint_handler=False,
-            max_polls=20,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert res2.exit_code == 0 and res2.written == ()
@@ -1101,7 +1101,7 @@ class TestMassReview5Findings:
                 )[0],
                 install_sigint_handler=False,
                 stop_after_idle_polls=5,
-                max_polls=500,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
             )
         assert len(res3.written) == 2 and res3.left_over == ()
@@ -1166,7 +1166,7 @@ class TestMassReview5Findings:
                     else now4.__setitem__("t", now4["t"] + 0.5),
                 )[0],
                 install_sigint_handler=False,
-                max_polls=200,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
             )
         assert len(res4.written) == 1

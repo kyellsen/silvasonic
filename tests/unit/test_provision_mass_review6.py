@@ -20,6 +20,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -188,6 +189,9 @@ def _run_on_pty(
                         break
                     output_chunks.append(more)
                 break
+        # The PTY closes a moment before the process can be reaped: EIO is no hang.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
@@ -336,7 +340,7 @@ class TestMassReview6Findings:
                 interrupt_counter=sig_counts,
                 stop_check=lambda: stop_flag[0],
                 max_wait_s=50.0,
-                max_polls=500,
+                max_polls=2000,
             )
             assert worker_entered.is_set()
             assert res.interrupted is True

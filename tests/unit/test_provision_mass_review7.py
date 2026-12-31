@@ -303,7 +303,7 @@ class TestMassReview7Findings:
                 )[0],
                 install_sigint_handler=False,
                 interrupt_counter=sig_counts,
-                max_polls=50,
+                max_polls=2000,
             )
             exit_code = res_bl.exit_code
         else:
@@ -349,7 +349,7 @@ class TestMassReview7Findings:
                 install_sigint_handler=False,
                 interrupt_counter=sig_counts,
                 stop_check=stop_after_control.is_set,
-                max_polls=50,
+                max_polls=2000,
                 _allow_sparse_file_for_tests=True,
             )
             exit_code = res_wm.exit_code

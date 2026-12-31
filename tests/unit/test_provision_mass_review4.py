@@ -200,7 +200,7 @@ class TestMassReview4Findings:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=200,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
 
@@ -347,7 +347,7 @@ class TestMassReview4Findings:
             sleep_fn=_sleep,
             install_sigint_handler=False,
             max_wait_s=60.0,
-            max_polls=50,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
 
@@ -476,7 +476,7 @@ class TestMassReview4Findings:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=50,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
 

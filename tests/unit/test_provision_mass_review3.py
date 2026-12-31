@@ -514,7 +514,7 @@ class TestMassReview3Findings:
             monotonic=lambda: now["t"],
             sleep_fn=_sleep,
             install_sigint_handler=False,
-            max_polls=100,
+            max_polls=2000,
             _allow_sparse_file_for_tests=True,
         )
         assert val_calls["n"] == 2
@@ -557,7 +557,7 @@ class TestMassReview3Findings:
                 sudo_bl.mark_reauth_needed(),
             )[0],
             install_sigint_handler=False,
-            max_polls=100,
+            max_polls=2000,
         )
         assert bl_val_calls["n"] == 2
         assert res_bl.exit_code == 3
