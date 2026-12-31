@@ -7,14 +7,16 @@ staged tree, and scrubbed from all diagnostics and exceptions.
 
 from __future__ import annotations
 
+import contextlib
 import getpass
 import json
 import os
 import re
 import shlex
 import subprocess
+import threading
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -256,6 +258,28 @@ def assert_clean_subprocess_args(
     return clean_env
 
 
+_SIGINT_SHIELD_LOCK = threading.Lock()
+_SIGINT_SHIELD_DEPTH: int = 0
+
+
+@contextlib.contextmanager
+def shield_helper_subprocesses_from_sigint() -> Generator[None]:
+    """Place ``run_clean_subprocess`` children in their own process group (F2).
+
+    Keeps helper tools (``ssh-keygen``, ``debugfs``, ``lsblk``, ``mdir``,
+    ``sudo -n -v``, ``rpi-eeprom-config``) in the same session while shielding
+    them from a terminal's first Ctrl-C during series runs.
+    """
+    global _SIGINT_SHIELD_DEPTH
+    with _SIGINT_SHIELD_LOCK:
+        _SIGINT_SHIELD_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _SIGINT_SHIELD_LOCK:
+            _SIGINT_SHIELD_DEPTH = max(0, _SIGINT_SHIELD_DEPTH - 1)
+
+
 def run_clean_subprocess(
     cmd: Sequence[str],
     *,
@@ -267,6 +291,8 @@ def run_clean_subprocess(
 ) -> subprocess.CompletedProcess[bytes]:
     """Execute *cmd* after verifying no secret appears in argv or the child environment."""
     clean_env = assert_clean_subprocess_args(cmd, env=env, redactor=redactor)
+    with _SIGINT_SHIELD_LOCK:
+        shielded = _SIGINT_SHIELD_DEPTH > 0
     return subprocess.run(
         list(cmd),
         input=stdin_bytes,
@@ -275,6 +301,7 @@ def run_clean_subprocess(
         timeout=timeout,
         cwd=cwd,
         check=False,
+        process_group=0 if shielded else None,
     )
 
 

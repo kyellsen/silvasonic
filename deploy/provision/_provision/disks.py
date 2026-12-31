@@ -1021,7 +1021,13 @@ def wait_for_new_disk(
     while not budget.expired():
         if budget.should_stop():
             return seen_disks
-        current = find_new_disks(before, facts_reader())
+        try:
+            polled_disks = facts_reader()
+        except DiskError:
+            budget.record_poll("wait_for_new_disk")
+            budget.sleep_and_track(sleep_fn, poll_interval_s)
+            continue
+        current = find_new_disks(before, polled_disks)
         if disk_filter is not None:
             current = [d for d in current if disk_filter(d)]
         current_names = [d.name for d in current]

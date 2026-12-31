@@ -50,6 +50,7 @@ from _provision.secrets import (
     WifiSecret,
     run_clean_subprocess,
     sanitize_terminal_text,
+    shield_helper_subprocesses_from_sigint,
 )
 
 SeriesSource = Literal["usb", "readers"]
@@ -214,6 +215,33 @@ def _validate_labels_out_path(out_path: Path) -> None:
     finally:
         with contextlib.suppress(OSError):
             probe.unlink(missing_ok=True)
+
+
+def _read_disks_with_retry(
+    facts_reader: disks.DiskFactsReader,
+    *,
+    sleep_fn: Callable[[float], None],
+    max_attempts: int = 3,
+) -> list[disks.DiskInfo]:
+    """Read disks with bounded retry on transient ``DiskError`` (F3)."""
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            return list(facts_reader())
+        except disks.DiskError as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts:
+                sleep_fn(0.1)
+    assert last_exc is not None
+    raise last_exc
+
+
+def _is_removable_reader_candidate(disk: disks.DiskInfo) -> bool:
+    """Return True iff *disk* is a removable USB/MMC medium (F6: excludes internal data disks)."""
+    is_usb_or_mmc = disk.tran in disks.ALLOWED_REMOVABLE_TRANSPORTS or disk.name.startswith(
+        "mmcblk"
+    )
+    return bool(disk.removable and is_usb_or_mmc)
 
 
 def _snapshot_reader_baseline(
@@ -1125,6 +1153,7 @@ def write_many(
     reader_bytes_and_seconds: dict[str, list[tuple[int, float]]] = {}
     hard_stop_event = threading.Event()
     deadline_reached_flag = [False]
+    sudo_reauth_failed_flag = [False]
     soft_stop_announced = False
     hard_stop_announced = False
 
@@ -1230,115 +1259,117 @@ def write_many(
             {"event": "sudo_reauth", "state": "failed"},
             plain_message="sudo re-authentication failed; ending series.",
         )
+        sudo_reauth_failed_flag[0] = True
         return False
 
     try:
-        if source == "readers":
-            _run_readers_loop(
-                batch_path=batch_path,
-                spec=spec,
-                prepared=prepared,
-                lp=lp,
-                candidates=candidates,
-                target_count=target_count,
-                parallel=parallel,
-                gw_secrets=gw_secrets,
-                wifi_secrets=wifi_secrets,
-                fleet_admin_url=fleet_admin_url,
-                fleet_transport=fleet_transport,
-                facts_reader=facts_reader,
-                inspect_disk_fn=_inspect_disk,
-                child_runner=child_runner,
-                persistence_tsv=persistence_tsv,
-                required_platform=required_platform,
-                sys_usb_root=sys_usb_root,
-                sys_block_root=sys_block_root,
-                by_path_dir=by_path_dir,
-                poll_interval_s=poll_interval_s,
-                monotonic=monotonic,
-                sleep_fn=sleep_fn,
-                display=display,
-                redactor=redactor,
-                active_sudo=active_sudo,
-                state_lock=state_lock,
-                in_flight_station_names=in_flight_station_names,
-                written_records=written_records,
-                failed_records=failed_records,
-                rejected_records=rejected_records,
-                reader_bytes_and_seconds=reader_bytes_and_seconds,
-                register_popen=_register_popen,
-                check_interrupts=_check_interrupts,
-                handle_sudo_reauth=_handle_sudo_reauth_if_needed,
-                hard_stop_event=hard_stop_event,
-                sigint_counts=sigint_counts,
-                deadline_reached_flag=deadline_reached_flag,
-                pre_confirm_disks=pre_confirm_disks,
-                stop_check=stop_check,
-                max_wait_s=max_wait_s,
-                max_polls=max_polls,
-                terminate_popens=_terminate_running_popens,
-                stop_after_idle_polls=stop_after_idle_polls,
-                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            )
-        else:
-            assert rpiboot_bin is not None and resolved_gadget is not None
-            _run_usb_loop(
-                batch_path=batch_path,
-                spec=spec,
-                prepared=prepared,
-                lp=lp,
-                candidates=candidates,
-                target_count=target_count,
-                parallel=parallel,
-                rpiboot_bin=rpiboot_bin,
-                resolved_gadget=resolved_gadget,
-                rpiboot_timeout_s=rpiboot_timeout_s,
-                bootloader_mode=effective_bl_mode,
-                pre_bl_payload=pre_bl_payload,
-                bootloader_cache_path=effective_bl_cache,
-                bootloader_config_path=bootloader_config_path,
-                gw_secrets=gw_secrets,
-                wifi_secrets=wifi_secrets,
-                fleet_admin_url=fleet_admin_url,
-                fleet_transport=fleet_transport,
-                facts_reader=facts_reader,
-                inspect_disk_fn=_inspect_disk,
-                child_runner=child_runner,
-                rpiboot_runner=rpiboot_runner,
-                python_runner=python_runner,
-                persistence_tsv=persistence_tsv,
-                required_platform=required_platform,
-                sys_usb_root=sys_usb_root,
-                sys_block_root=sys_block_root,
-                replug_prompt_after_s=replug_prompt_after_s,
-                replug_timeout_s=replug_timeout_s,
-                usb_disk_timeout_s=usb_disk_timeout_s,
-                settle_s=settle_s,
-                poll_interval_s=poll_interval_s,
-                monotonic=monotonic,
-                sleep_fn=sleep_fn,
-                display=display,
-                redactor=redactor,
-                active_sudo=active_sudo,
-                state_lock=state_lock,
-                in_flight_station_names=in_flight_station_names,
-                written_records=written_records,
-                failed_records=failed_records,
-                rejected_records=rejected_records,
-                reader_bytes_and_seconds=reader_bytes_and_seconds,
-                register_popen=_register_popen,
-                check_interrupts=_check_interrupts,
-                handle_sudo_reauth=_handle_sudo_reauth_if_needed,
-                hard_stop_event=hard_stop_event,
-                sigint_counts=sigint_counts,
-                deadline_reached_flag=deadline_reached_flag,
-                stop_check=stop_check,
-                max_wait_s=max_wait_s,
-                max_polls=max_polls,
-                terminate_popens=_terminate_running_popens,
-                stop_after_idle_polls=stop_after_idle_polls,
-                _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
-            )
+        with shield_helper_subprocesses_from_sigint():
+            if source == "readers":
+                _run_readers_loop(
+                    batch_path=batch_path,
+                    spec=spec,
+                    prepared=prepared,
+                    lp=lp,
+                    candidates=candidates,
+                    target_count=target_count,
+                    parallel=parallel,
+                    gw_secrets=gw_secrets,
+                    wifi_secrets=wifi_secrets,
+                    fleet_admin_url=fleet_admin_url,
+                    fleet_transport=fleet_transport,
+                    facts_reader=facts_reader,
+                    inspect_disk_fn=_inspect_disk,
+                    child_runner=child_runner,
+                    persistence_tsv=persistence_tsv,
+                    required_platform=required_platform,
+                    sys_usb_root=sys_usb_root,
+                    sys_block_root=sys_block_root,
+                    by_path_dir=by_path_dir,
+                    poll_interval_s=poll_interval_s,
+                    monotonic=monotonic,
+                    sleep_fn=sleep_fn,
+                    display=display,
+                    redactor=redactor,
+                    active_sudo=active_sudo,
+                    state_lock=state_lock,
+                    in_flight_station_names=in_flight_station_names,
+                    written_records=written_records,
+                    failed_records=failed_records,
+                    rejected_records=rejected_records,
+                    reader_bytes_and_seconds=reader_bytes_and_seconds,
+                    register_popen=_register_popen,
+                    check_interrupts=_check_interrupts,
+                    handle_sudo_reauth=_handle_sudo_reauth_if_needed,
+                    hard_stop_event=hard_stop_event,
+                    sigint_counts=sigint_counts,
+                    deadline_reached_flag=deadline_reached_flag,
+                    pre_confirm_disks=pre_confirm_disks,
+                    stop_check=stop_check,
+                    max_wait_s=max_wait_s,
+                    max_polls=max_polls,
+                    terminate_popens=_terminate_running_popens,
+                    stop_after_idle_polls=stop_after_idle_polls,
+                    _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+                )
+            else:
+                assert rpiboot_bin is not None and resolved_gadget is not None
+                _run_usb_loop(
+                    batch_path=batch_path,
+                    spec=spec,
+                    prepared=prepared,
+                    lp=lp,
+                    candidates=candidates,
+                    target_count=target_count,
+                    parallel=parallel,
+                    rpiboot_bin=rpiboot_bin,
+                    resolved_gadget=resolved_gadget,
+                    rpiboot_timeout_s=rpiboot_timeout_s,
+                    bootloader_mode=effective_bl_mode,
+                    pre_bl_payload=pre_bl_payload,
+                    bootloader_cache_path=effective_bl_cache,
+                    bootloader_config_path=bootloader_config_path,
+                    gw_secrets=gw_secrets,
+                    wifi_secrets=wifi_secrets,
+                    fleet_admin_url=fleet_admin_url,
+                    fleet_transport=fleet_transport,
+                    facts_reader=facts_reader,
+                    inspect_disk_fn=_inspect_disk,
+                    child_runner=child_runner,
+                    rpiboot_runner=rpiboot_runner,
+                    python_runner=python_runner,
+                    persistence_tsv=persistence_tsv,
+                    required_platform=required_platform,
+                    sys_usb_root=sys_usb_root,
+                    sys_block_root=sys_block_root,
+                    replug_prompt_after_s=replug_prompt_after_s,
+                    replug_timeout_s=replug_timeout_s,
+                    usb_disk_timeout_s=usb_disk_timeout_s,
+                    settle_s=settle_s,
+                    poll_interval_s=poll_interval_s,
+                    monotonic=monotonic,
+                    sleep_fn=sleep_fn,
+                    display=display,
+                    redactor=redactor,
+                    active_sudo=active_sudo,
+                    state_lock=state_lock,
+                    in_flight_station_names=in_flight_station_names,
+                    written_records=written_records,
+                    failed_records=failed_records,
+                    rejected_records=rejected_records,
+                    reader_bytes_and_seconds=reader_bytes_and_seconds,
+                    register_popen=_register_popen,
+                    check_interrupts=_check_interrupts,
+                    handle_sudo_reauth=_handle_sudo_reauth_if_needed,
+                    hard_stop_event=hard_stop_event,
+                    sigint_counts=sigint_counts,
+                    deadline_reached_flag=deadline_reached_flag,
+                    stop_check=stop_check,
+                    max_wait_s=max_wait_s,
+                    max_polls=max_polls,
+                    terminate_popens=_terminate_running_popens,
+                    stop_after_idle_polls=stop_after_idle_polls,
+                    _allow_sparse_file_for_tests=_allow_sparse_file_for_tests,
+                )
     finally:
         _terminate_running_popens()
         atexit.unregister(_terminate_running_popens)
@@ -1367,7 +1398,9 @@ def write_many(
     deadline_reached = deadline_reached_flag[0]
     if was_interrupted:
         exit_code = 130
-    elif len(written_records) < target_count and (deadline_reached or failed_records):
+    elif len(written_records) < target_count and (
+        deadline_reached or sudo_reauth_failed_flag[0] or failed_records
+    ):
         exit_code = 3
     else:
         exit_code = 0
@@ -1555,15 +1588,21 @@ def _run_readers_loop(
             next_reader_num += 1
         return f"Reader {reader_numbers[rid]}"
 
-    # D3 / M4: baseline snapshot taken BEFORE confirmation.
-    # Host system disks stay completely silent; non-system cards already present in a
-    # reader before confirmation are left untouched AND named with their reader.
+    # D3 / M4 / F6: baseline snapshot taken before and right after confirmation.
+    # Host system disks and internal non-removable data disks stay silent; removable
+    # USB/MMC cards already present in a reader before confirmation are left untouched
+    # and named with their reader.
     for d in pre_confirm_disks:
         if d.disk_type != "disk" or d.size_bytes <= 0:
             continue
         rid = _reader_identity(d, by_path_dir=by_path_dir)
         device_to_rid[d.real_path] = rid
-        if d.has_swap() or d.has_dm_crypt_lvm_holder() or d.system_mountpoints():
+        if (
+            d.has_swap()
+            or d.has_dm_crypt_lvm_holder()
+            or d.system_mountpoints()
+            or not _is_removable_reader_candidate(d)
+        ):
             reader_state[rid] = "baseline_occupied"
             continue
         slot_lbl = _slot_label(rid)
@@ -1857,11 +1896,6 @@ def _run_readers_loop(
                 thr.join(timeout=5.0)
             return
 
-        if not handle_sudo_reauth(active_threads):
-            for thr in list(active_threads.values()):
-                thr.join(timeout=5.0)
-            return
-
         with state_lock:
             done_so_far = len(written_records)
 
@@ -1885,7 +1919,14 @@ def _run_readers_loop(
             for thr in list(active_threads.values()):
                 thr.join(timeout=0.5)
             return
+        # F5: check exit conditions BEFORE prompting for sudo re-authentication so a
+        # password is never requested after Ctrl-C or after the last station finishes.
         if (soft_stop or done_so_far >= target_count) and not active_threads:
+            return
+
+        if not handle_sudo_reauth(active_threads):
+            for thr in list(active_threads.values()):
+                thr.join(timeout=5.0)
             return
 
         # Poll current disks (R1: empty multi-slot disks have size_bytes == 0 -> not media).
@@ -2110,8 +2151,55 @@ def _run_usb_loop(
         ) = resume_disk_mode
         try:
             if resume_disk_mode is not None:
-                returned_board, bl_outcome, chosen_disk = resume_disk_mode
+                returned_board, bl_outcome, expected_disk = resume_disk_mode
                 slot_lbl = f"port {returned_board.usb_port}"
+                # F1: re-read disks after sudo pause and require the exact same disk on
+                # the board's USB port (same port, serial, size, diskseq) before touching it!
+                resumed_disks = _read_disks_with_retry(facts_reader, sleep_fn=sleep_fn)
+                on_board_now = [
+                    d
+                    for d in resumed_disks
+                    if d.disk_type == "disk"
+                    and d.size_bytes > 0
+                    and disks.resolve_disk_usb_port(d, sys_block_root=sys_block_root)
+                    == returned_board.usb_port
+                ]
+                matched = [
+                    d
+                    for d in on_board_now
+                    if d.serial == expected_disk.serial
+                    and d.size_bytes == expected_disk.size_bytes
+                    and (expected_disk.diskseq is None or d.diskseq == expected_disk.diskseq)
+                ]
+                if len(on_board_now) != 1 or len(matched) != 1:
+                    reason = (
+                        f"board …{returned_board.serial_suffix} (port {returned_board.usb_port}) "
+                        "medium changed or disconnected during sudo pause; unplug and reconnect "
+                        "the board in USB boot mode to retry"
+                    )
+                    with state_lock:
+                        failed_records.append(
+                            SeriesFailedRecord(
+                                slot=slot_lbl,
+                                reader_id=returned_board.usb_port,
+                                station_name=reservation.name,
+                                reason=reason,
+                            )
+                        )
+                        rejected_ports_waiting_unplug[returned_board.usb_port] = serial_key
+                    display.update_slot(
+                        slot=slot_lbl,
+                        reader_id=returned_board.usb_port,
+                        station=reservation.name,
+                        step="failed",
+                        percent=None,
+                        detail=f"{reason} (station returned to queue)",
+                        event_kind="failed",
+                        extra_json={"reason": reason},
+                    )
+                    return
+                chosen_disk = matched[0]
+                in_disk_mode_target = (returned_board, bl_outcome, chosen_disk)
             else:
                 # Step 1: Bootloader (skipped if already current in bootloaders.json or never).
                 display.update_slot(
@@ -2159,7 +2247,9 @@ def _run_usb_loop(
                     sleep_fn=sleep_fn,
                     sudo_non_interactive=True,
                     wait_for_replug=True,
-                    stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 1,
+                    # F2: first Ctrl-C lets an already-claimed board finish replug & write;
+                    # only the second Ctrl-C or deadline aborts the wait.
+                    stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
                     pre_extracted_payload=pre_bl_payload,
                 )
                 slot_lbl = f"port {returned_board.usb_port}"
@@ -2173,7 +2263,7 @@ def _run_usb_loop(
                     percent=12,
                     detail=f"board …{returned_board.serial_suffix}",
                 )
-                before_disks = facts_reader()
+                before_disks = _read_disks_with_retry(facts_reader, sleep_fn=sleep_fn)
                 disks.boot_rpiboot_usb_disk_mode(
                     rpiboot_bin,
                     resolved_gadget,
@@ -2228,7 +2318,7 @@ def _run_usb_loop(
                     )
                     return
 
-                all_after = facts_reader()
+                all_after = _read_disks_with_retry(facts_reader, sleep_fn=sleep_fn)
                 on_port_all = [
                     d
                     for d in all_after
@@ -2269,6 +2359,45 @@ def _run_usb_loop(
                 chosen_disk = appeared[0]
                 in_disk_mode_target = (returned_board, bl_outcome, chosen_disk)
             inspection = inspect_disk_fn(Path(chosen_disk.path))
+            # F1 defense-in-depth: confirm inspected disk still belongs to returned_board's port
+            # and matches chosen_disk's identity even if hot-swapped between poll and inspect.
+            inspected_port = disks.resolve_disk_usb_port(
+                inspection.disk, sys_block_root=sys_block_root
+            )
+            if (
+                inspected_port != returned_board.usb_port
+                or inspection.disk.serial != chosen_disk.serial
+                or inspection.disk.size_bytes != chosen_disk.size_bytes
+                or (
+                    chosen_disk.diskseq is not None
+                    and inspection.disk.diskseq != chosen_disk.diskseq
+                )
+            ):
+                reason = (
+                    f"board …{returned_board.serial_suffix} (port {returned_board.usb_port}) "
+                    "medium identity changed before write; unplug and reconnect board to retry"
+                )
+                with state_lock:
+                    failed_records.append(
+                        SeriesFailedRecord(
+                            slot=slot_lbl,
+                            reader_id=returned_board.usb_port,
+                            station_name=reservation.name,
+                            reason=reason,
+                        )
+                    )
+                    rejected_ports_waiting_unplug[returned_board.usb_port] = serial_key
+                display.update_slot(
+                    slot=slot_lbl,
+                    reader_id=returned_board.usb_port,
+                    station=reservation.name,
+                    step="failed",
+                    percent=None,
+                    detail=f"{reason} (station returned to queue)",
+                    event_kind="failed",
+                    extra_json={"reason": reason},
+                )
+                return
             blank_probe = (
                 inspection.blank_probe
                 if inspection.blank_probe is not None
@@ -2489,11 +2618,6 @@ def _run_usb_loop(
                 thr.join(timeout=5.0)
             return
 
-        if not handle_sudo_reauth(active_threads):
-            for thr in list(active_threads.values()):
-                thr.join(timeout=5.0)
-            return
-
         with state_lock:
             done_so_far = len(written_records)
 
@@ -2517,7 +2641,14 @@ def _run_usb_loop(
             for thr in list(active_threads.values()):
                 thr.join(timeout=0.5)
             return
+        # F5: check exit conditions BEFORE prompting for sudo re-authentication so a
+        # password is never requested after Ctrl-C or after the last station finishes.
         if (soft_stop or done_so_far >= target_count) and not active_threads:
+            return
+
+        if not handle_sudo_reauth(active_threads):
+            for thr in list(active_threads.values()):
+                thr.join(timeout=5.0)
             return
 
         # M2: transient sysfs poll failure must never abort running sibling writes.
@@ -2838,6 +2969,7 @@ def flash_bootloaders_many(
     soft_announced = False
     hard_stop_event = threading.Event()
     deadline_reached = False
+    sudo_reauth_failed = False
     last_poll_warning: str | None = None
     budget = poll.PollBudget(
         monotonic=monotonic,
@@ -2945,71 +3077,130 @@ def flash_bootloaders_many(
                 active_serials.discard(skey)
 
     try:
-        while True:
-            for skey, thr in list(active_threads.items()):
-                if not thr.is_alive():
-                    thr.join()
-                    del active_threads[skey]
+        with shield_helper_subprocesses_from_sigint():
+            while True:
+                for skey, thr in list(active_threads.items()):
+                    if not thr.is_alive():
+                        thr.join()
+                        del active_threads[skey]
 
-            if sigint_counts[0] >= 2:
-                hard_stop_event.set()
-                for thr in list(active_threads.values()):
-                    thr.join(timeout=2.0)
-                break
-            if sigint_counts[0] == 1:
-                if not soft_announced:
-                    soft_announced = True
+                if sigint_counts[0] >= 2:
+                    hard_stop_event.set()
+                    for thr in list(active_threads.values()):
+                        thr.join(timeout=2.0)
+                    break
+                if sigint_counts[0] == 1:
+                    if not soft_announced:
+                        soft_announced = True
+                        display.emit_event(
+                            {"event": "interrupt", "count": 1},
+                            plain_message=(
+                                "Interrupt received: no new board will start; waiting for running "
+                                "bootloader update(s) to finish..."
+                            ),
+                        )
+                    if not active_threads:
+                        break
+
+                with state_lock:
+                    done_ok = sum(1 for r in results if r.status in {"written", "already_current"})
+
+                if budget.expired():
+                    deadline_reached = True
                     display.emit_event(
-                        {"event": "interrupt", "count": 1},
+                        {"event": "deadline", "max_wait_s": max_wait_s},
                         plain_message=(
-                            "Interrupt received: no new board will start; waiting for running "
-                            "bootloader update(s) to finish..."
+                            f"Bootloader series time limit reached ({max_wait_s:.0f}s): stopping "
+                            "running updates and ending series."
                         ),
                     )
-                if not active_threads:
+                    hard_stop_event.set()
+                    for thr in list(active_threads.values()):
+                        thr.join(timeout=0.5)
+                    break
+                if budget.should_stop():
+                    hard_stop_event.set()
+                    for thr in list(active_threads.values()):
+                        thr.join(timeout=0.5)
+                    break
+                # F5: exit before prompting for sudo re-auth once target count is done.
+                if count is not None and done_ok >= count and not active_threads:
                     break
 
-            if active_sudo.reauth_needed and not active_threads:
-                display.pause_for_prompt()
-                ok = active_sudo.reauthenticate()
-                display.resume_after_prompt()
-                if not ok:
-                    break
+                if active_sudo.reauth_needed and not active_threads:
+                    display.pause_for_prompt()
+                    ok = active_sudo.reauthenticate()
+                    display.resume_after_prompt()
+                    if not ok:
+                        sudo_reauth_failed = True
+                        break
 
-            with state_lock:
-                done_ok = sum(1 for r in results if r.status in {"written", "already_current"})
-
-            if budget.expired():
-                deadline_reached = True
-                display.emit_event(
-                    {"event": "deadline", "max_wait_s": max_wait_s},
-                    plain_message=(
-                        f"Bootloader series time limit reached ({max_wait_s:.0f}s): stopping "
-                        "running updates and ending series."
-                    ),
-                )
-                hard_stop_event.set()
-                for thr in list(active_threads.values()):
-                    thr.join(timeout=0.5)
-                break
-            if budget.should_stop():
-                hard_stop_event.set()
-                for thr in list(active_threads.values()):
-                    thr.join(timeout=0.5)
-                break
-            if count is not None and done_ok >= count and not active_threads:
-                break
-
-            try:
-                boards_now = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
-            except Exception as exc:
-                warn = sanitize_terminal_text(redactor.redact(str(exc)))
-                if warn != last_poll_warning:
-                    last_poll_warning = warn
-                    display.emit_event(
-                        {"event": "poll_warning", "message": warn},
-                        plain_message=f"USB poll warning (keeping running updates alive): {warn}",
+                try:
+                    boards_now = bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
+                except Exception as exc:
+                    warn = sanitize_terminal_text(redactor.redact(str(exc)))
+                    if warn != last_poll_warning:
+                        last_poll_warning = warn
+                        display.emit_event(
+                            {"event": "poll_warning", "message": warn},
+                            plain_message=(
+                                f"USB poll warning (keeping running updates alive): {warn}"
+                            ),
+                        )
+                    try:
+                        budget.record_poll("flash_bootloaders_many")
+                    except poll.PollCapExceededError:
+                        hard_stop_event.set()
+                        for thr in list(active_threads.values()):
+                            thr.join(timeout=0.5)
+                        raise
+                    budget.sleep_and_track(
+                        sleep_fn, poll_interval_s, active_workers=bool(active_threads)
                     )
+                    continue
+                last_poll_warning = None
+                present_by_port = {b.usb_port: b.serial.strip().lower() for b in boards_now}
+                with state_lock:
+                    for port_k, bad_s in list(failed_ports_waiting_unplug.items()):
+                        if present_by_port.get(port_k) != bad_s:
+                            del failed_ports_waiting_unplug[port_k]
+
+                started_any = False
+                if (
+                    sigint_counts[0] == 0
+                    and not active_sudo.reauth_needed
+                    and len(active_threads) < parallel
+                    and (count is None or (done_ok + len(active_threads)) < count)
+                ):
+                    for board in boards_now:
+                        if len(active_threads) >= parallel:
+                            break
+                        if count is not None and (done_ok + len(active_threads)) >= count:
+                            break
+                        skey = board.serial.strip().lower()
+                        with state_lock:
+                            if skey in finished_serials or skey in active_serials:
+                                continue
+                            if failed_ports_waiting_unplug.get(board.usb_port) == skey:
+                                continue
+                            active_serials.add(skey)
+                        thr = threading.Thread(
+                            target=_worker_flash,
+                            args=(board,),
+                            name=f"silvasonic-bl-{board.usb_port}",
+                            daemon=True,
+                        )
+                        active_threads[skey] = thr
+                        thr.start()
+                        started_any = True
+
+                if started_any or active_threads:
+                    idle_polls = 0
+                else:
+                    idle_polls += 1
+                    if stop_after_idle_polls is not None and idle_polls >= stop_after_idle_polls:
+                        break
+
                 try:
                     budget.record_poll("flash_bootloaders_many")
                 except poll.PollCapExceededError:
@@ -3020,58 +3211,6 @@ def flash_bootloaders_many(
                 budget.sleep_and_track(
                     sleep_fn, poll_interval_s, active_workers=bool(active_threads)
                 )
-                continue
-            last_poll_warning = None
-            present_by_port = {b.usb_port: b.serial.strip().lower() for b in boards_now}
-            with state_lock:
-                for port_k, bad_s in list(failed_ports_waiting_unplug.items()):
-                    if present_by_port.get(port_k) != bad_s:
-                        del failed_ports_waiting_unplug[port_k]
-
-            started_any = False
-            if (
-                sigint_counts[0] == 0
-                and not active_sudo.reauth_needed
-                and len(active_threads) < parallel
-                and (count is None or (done_ok + len(active_threads)) < count)
-            ):
-                for board in boards_now:
-                    if len(active_threads) >= parallel:
-                        break
-                    if count is not None and (done_ok + len(active_threads)) >= count:
-                        break
-                    skey = board.serial.strip().lower()
-                    with state_lock:
-                        if skey in finished_serials or skey in active_serials:
-                            continue
-                        if failed_ports_waiting_unplug.get(board.usb_port) == skey:
-                            continue
-                        active_serials.add(skey)
-                    thr = threading.Thread(
-                        target=_worker_flash,
-                        args=(board,),
-                        name=f"silvasonic-bl-{board.usb_port}",
-                        daemon=True,
-                    )
-                    active_threads[skey] = thr
-                    thr.start()
-                    started_any = True
-
-            if started_any or active_threads:
-                idle_polls = 0
-            else:
-                idle_polls += 1
-                if stop_after_idle_polls is not None and idle_polls >= stop_after_idle_polls:
-                    break
-
-            try:
-                budget.record_poll("flash_bootloaders_many")
-            except poll.PollCapExceededError:
-                hard_stop_event.set()
-                for thr in list(active_threads.values()):
-                    thr.join(timeout=0.5)
-                raise
-            budget.sleep_and_track(sleep_fn, poll_interval_s, active_workers=bool(active_threads))
     finally:
         active_sudo.stop_keepalive()
         _restore_sigint(prev_sigint, installed_sigint)
@@ -3083,7 +3222,12 @@ def flash_bootloaders_many(
     failed_any = any(r.status == "failed" for r in results)
     done_ok_total = sum(1 for r in results if r.status in {"written", "already_current"})
     deadline_incomplete = deadline_reached and (count is None or done_ok_total < count)
-    exit_code = 130 if was_interrupted else (3 if (failed_any or deadline_incomplete) else 0)
+    reauth_incomplete = sudo_reauth_failed and (count is None or done_ok_total < count)
+    exit_code = (
+        130
+        if was_interrupted
+        else (3 if (failed_any or deadline_incomplete or reauth_incomplete) else 0)
+    )
     summary = BootloaderSeriesResult(
         bundle_release=verified.bundle_manifest.release,
         bootloader_date=expected_bl_date,
