@@ -1171,7 +1171,9 @@ class TestEndToEndPullUpdateAndControls:
         )
         tree = tmp_path / "tree"
         tree.mkdir()
-        now = dt.datetime.now(dt.UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+        now = (dt.datetime.now(dt.UTC) + dt.timedelta(days=1)).replace(
+            hour=12, minute=0, second=0, microsecond=0
+        )
         update_channel.publish_bundle(
             tree=tree,
             bundle_path=b2,
