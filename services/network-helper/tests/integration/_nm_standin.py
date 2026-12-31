@@ -18,6 +18,7 @@ import importlib
 import os
 import shutil
 import subprocess
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -278,6 +279,11 @@ class ActivationPlan:
     ipv4_address: str = "192.0.2.55"
     has_default_route: bool = True
     gateway: str | None = None
+    #: Address and gateway of the network before, which ``IP4Config`` still shows for
+    #: ``ip4_config_lag_s`` after ``ACTIVATED``: the object belongs to the device, and
+    #: NetworkManager brings its properties up to date up to 0.3 s later.
+    previous_ip4_config: tuple[str, str] | None = None
+    ip4_config_lag_s: float = 0.35
 
 
 @dataclass
@@ -289,6 +295,8 @@ class StandinState:
     #: NetworkManager does until its rfkill monitor has caught up.
     wireless_lag_reads: int = 0
     wireless_stale_reads_left: int = 0
+    #: Address and gateway ``IP4Config`` shows until the monotonic time beside them.
+    stale_ip4_config: tuple[str, str, float] | None = None
     metered: int = NM_METERED_NO
     has_wifi_device: bool = True
     ethernet_up: bool = False
@@ -1348,6 +1356,9 @@ class NetworkManagerStandin:
                 if self._kind == "wifi":
                     standin._maybe_fail_property(NM_IP4_CONFIG_IFACE, "AddressData")
                 addr = st.ethernet_ipv4 if self._kind == "eth" else st.wifi_ipv4
+                stale = st.stale_ip4_config
+                if self._kind == "wifi" and stale is not None and time.monotonic() < stale[2]:
+                    addr = stale[0]
                 if not addr:
                     return []
                 return [{"address": variant("s", addr), "prefix": variant("u", 24)}]
@@ -1357,6 +1368,9 @@ class NetworkManagerStandin:
                 if self._kind == "eth":
                     return st.ethernet_gateway
                 standin._maybe_fail_property(NM_IP4_CONFIG_IFACE, "Gateway")
+                stale = st.stale_ip4_config
+                if stale is not None and time.monotonic() < stale[2]:
+                    return stale[1]
                 if st.wifi_gateway is not None:
                     return st.wifi_gateway
                 return "192.0.2.1" if st.wifi_has_default_route else ""
@@ -1529,6 +1543,11 @@ class NetworkManagerStandin:
             self.state.wifi_ipv4 = plan.ipv4_address or None
             self.state.wifi_has_default_route = plan.has_default_route
             self.state.wifi_gateway = plan.gateway
+            if plan.previous_ip4_config is not None:
+                self.state.stale_ip4_config = (
+                    *plan.previous_ip4_config,
+                    time.monotonic() + plan.ip4_config_lag_s,
+                )
             self.state.wifi_state = NM_DEVICE_STATE_ACTIVATED
             self.state.wifi_state_reason = (NM_DEVICE_STATE_ACTIVATED, 0)
             if self._wifi_dev_iface is not None:
