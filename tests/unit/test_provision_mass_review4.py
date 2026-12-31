@@ -356,7 +356,7 @@ class TestMassReview4Findings:
         assert res.left_over == ()
         assert res.exit_code == 0
         output = out_buf.getvalue().lower()
-        assert "no unclaimed stations" in output or "claimed" in output or "written" in output
+        assert "no unclaimed stations remain in batch" in output
 
     def test_r4_f4_old_bootloader_in_readers_prompt_names_age_not_missing_package(
         self, tmp_path: Path
