@@ -44,7 +44,6 @@ from _provision.secrets import (
     SecretResolver,
     WifiSecret,
     assert_clean_subprocess_args,
-    ensure_foreground_sudo_auth,
     run_clean_subprocess,
 )
 from _provision.writer_child import (
@@ -956,16 +955,9 @@ def _discover_target_disk(
                 bl_desc = "unchanged (enrol enters USB disk mode only)"
             pre_board_confirm_fn(board, bl_desc)
 
-        # Authenticate sudo once in the foreground process group before running rpiboot
-        # in its own process group (process_group=0), so sudo can prompt on /dev/tty
-        # without SIGTTOU while rpiboot stays shielded from Ctrl-C.
-        usb_sudo_non_interactive = False
-        if rpiboot_runner is run_clean_subprocess:
-            if not ensure_foreground_sudo_auth(redactor=redactor):
-                raise disks.RpibootError("sudo authentication failed; refusing to run rpiboot")
-            usb_sudo_non_interactive = True
-
-        # D1-D4 & R3: bootloader step comes FIRST, then the medium.
+        # D1-D4 & R3: bootloader step comes FIRST, then the medium. Each rpiboot step
+        # refreshes foreground sudo (`sudo -v`) right before invoking `sudo -n ... rpiboot`
+        # so a timestamp that lapses during flash or replug prompts cleanly on /dev/tty.
         bl_outcome: bootloader.BootloaderOutcome | None = None
         if run_bootloader:
             assert root_img_path is not None
@@ -987,7 +979,7 @@ def _discover_target_disk(
                 redactor=redactor,
                 monotonic=monotonic,
                 sleep_fn=sleep_fn,
-                sudo_non_interactive=usb_sudo_non_interactive,
+                sudo_non_interactive=False,
                 pre_extracted_payload=pre_bl_payload,
             )
 
@@ -1003,7 +995,7 @@ def _discover_target_disk(
                     resolved_gadget,
                     serial=board.serial,
                     timeout_s=rpiboot_timeout_s,
-                    sudo_non_interactive=usb_sudo_non_interactive,
+                    sudo_non_interactive=False,
                     redactor=redactor,
                     runner=rpiboot_runner,
                     progress_fn=progress_fn,
@@ -1662,13 +1654,54 @@ def _provision_full_medium(
                 allow_reported_started=allow_reported_started,
             )
         else:
-            reservation = ledger.reserve_station_for_write(
-                ledger_path,
-                batch_id=spec.batch_id,
-                candidates=candidates,
-                station_name=station_name,
-                in_flight_names=in_flight_names,
-            )
+            if usb_pre_confirmed and prospective_station is not None and station_name is None:
+                # Review 2 F1: reserve the exact station the operator confirmed before the
+                # board step. If another process claimed or wrote it in the meantime, fall back
+                # to the next free station and force a new confirmation naming that station.
+                confirmed_name = prospective_station[0]
+                confirmed_sid = prospective_station[2]
+                try:
+                    reservation = ledger.reserve_station_for_write(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        candidates=candidates,
+                        station_name=confirmed_name,
+                        in_flight_names=in_flight_names,
+                    )
+                except ledger.LedgerError:
+                    reservation = ledger.reserve_station_for_write(
+                        ledger_path,
+                        batch_id=spec.batch_id,
+                        candidates=candidates,
+                        station_name=None,
+                        in_flight_names=in_flight_names,
+                    )
+                    if reservation is not None:
+                        usb_pre_confirmed = False
+                        emit(
+                            f"Notice: station {confirmed_name!r} was taken by another process "
+                            f"after confirmation; next available station is "
+                            f"{reservation.name!r} — asking for confirmation again before writing."
+                        )
+                else:
+                    if reservation is not None and (
+                        reservation.name != confirmed_name
+                        or (confirmed_sid is None and reservation.is_retry)
+                        or (confirmed_sid is not None and reservation.station_id != confirmed_sid)
+                    ):
+                        usb_pre_confirmed = False
+                        emit(
+                            f"Notice: station {confirmed_name!r} changed state after "
+                            "confirmation — asking for confirmation again before writing."
+                        )
+            else:
+                reservation = ledger.reserve_station_for_write(
+                    ledger_path,
+                    batch_id=spec.batch_id,
+                    candidates=candidates,
+                    station_name=station_name,
+                    in_flight_names=in_flight_names,
+                )
         if reservation is None:
             raise WriteError(
                 f"every station in batch {spec.batch_id!r} is already claimed or written"

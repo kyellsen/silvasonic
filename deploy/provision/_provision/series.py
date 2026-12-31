@@ -2560,6 +2560,10 @@ def _run_usb_loop(
                         # F2: first Ctrl-C lets an already-claimed board finish replug & write;
                         # only the second Ctrl-C or deadline aborts the wait.
                         stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
+                        # Review 2 F2: no new bootloader flash may start after the 1st Ctrl-C.
+                        pre_flash_stop_check=(
+                            lambda: hard_stop_event.is_set() or sigint_counts[0] >= 1
+                        ),
                         pre_extracted_payload=pre_bl_payload,
                     )
                 finally:
@@ -2952,6 +2956,38 @@ def _run_usb_loop(
                     event_kind="failed",
                     extra_json={"reason": reason},
                 )
+        except bootloader.BootloaderInterruptedError as exc:
+            reason = sanitize_terminal_text(redactor.redact(str(exc)))
+            if not handed_to_writer and (hard_stop_event.is_set() or sigint_counts[0] >= 1):
+                display.update_slot(
+                    slot=slot_lbl,
+                    reader_id=board.usb_port,
+                    station=reservation.name,
+                    step="cancelled",
+                    percent=None,
+                    detail=reason,
+                )
+                return
+            with state_lock:
+                failed_records.append(
+                    SeriesFailedRecord(
+                        slot=slot_lbl,
+                        reader_id=board.usb_port,
+                        station_name=reservation.name,
+                        reason=reason,
+                    )
+                )
+                rejected_ports_waiting_unplug[board.usb_port] = serial_key
+            display.update_slot(
+                slot=slot_lbl,
+                reader_id=board.usb_port,
+                station=reservation.name,
+                step="failed",
+                percent=None,
+                detail=f"{reason} (station returned to queue)",
+                event_kind="failed",
+                extra_json={"reason": reason},
+            )
         except BaseException as exc:
             reason = sanitize_terminal_text(redactor.redact(str(exc)))
             if isinstance(exc, KeyboardInterrupt):
@@ -3476,6 +3512,7 @@ def flash_bootloaders_many(
                 sudo_non_interactive=True,
                 wait_for_replug=False,
                 stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
+                pre_flash_stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 1,
                 pre_extracted_payload=payload,
             )
             elapsed = max(outcome.seconds, monotonic() - t0)
@@ -3518,6 +3555,38 @@ def flash_bootloaders_many(
                 percent=None,
                 detail="sudo re-authentication required",
                 event_kind="sudo_reauth",
+            )
+        except bootloader.BootloaderInterruptedError as exc:
+            reason = sanitize_terminal_text(redactor.redact(str(exc)))
+            if hard_stop_event.is_set() or sigint_counts[0] >= 1:
+                display.update_slot(
+                    slot=slot_lbl,
+                    reader_id=board.usb_port,
+                    station=f"…{board.serial_suffix}",
+                    step="cancelled",
+                    percent=None,
+                    detail=reason,
+                )
+                return
+            rec = BootloaderBoardResult(
+                usb_port=board.usb_port,
+                serial_suffix=board.serial_suffix,
+                status="failed",
+                seconds=max(0.0, monotonic() - t0),
+                reason=reason,
+            )
+            with state_lock:
+                results.append(rec)
+                failed_ports_waiting_unplug[board.usb_port] = skey
+            display.update_slot(
+                slot=slot_lbl,
+                reader_id=board.usb_port,
+                station=f"…{board.serial_suffix}",
+                step="failed",
+                percent=None,
+                detail=reason,
+                event_kind="failed",
+                extra_json=rec.to_dict(),
             )
         except BaseException as exc:
             reason = sanitize_terminal_text(redactor.redact(str(exc)))

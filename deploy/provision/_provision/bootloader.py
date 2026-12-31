@@ -1048,6 +1048,7 @@ def flash_bootloader_rpiboot(
     redactor: SecretRedactor | None = None,
     progress_fn: ProgressFn | None = None,
     interrupted_flag: list[bool] | None = None,
+    _foreground_sudo_validated: bool = False,
 ) -> dict[str, Any]:
     """Flash *built* bootloader to *board* via ``rpiboot -i <serial> -d <dir> -j <meta>`` (R3)."""
     if timeout_s <= 0:
@@ -1055,13 +1056,15 @@ def flash_bootloader_rpiboot(
 
     use_uninterruptible = runner is run_clean_subprocess
     effective_non_interactive = sudo_non_interactive
+    foreground_sudo_validated = False
     if use_uninterruptible and not sudo_non_interactive:
-        if not ensure_foreground_sudo_auth(redactor=redactor):
+        if not _foreground_sudo_validated and not ensure_foreground_sudo_auth(redactor=redactor):
             raise BootloaderError(
                 f"sudo authentication failed; refusing to flash bootloader on board "
                 f"...{board.serial_suffix}"
             )
         effective_non_interactive = True
+        foreground_sudo_validated = True
 
     sudo_prefix = ["sudo", "-n"] if effective_non_interactive else ["sudo"]
     cmd = [
@@ -1126,16 +1129,23 @@ def flash_bootloader_rpiboot(
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         if redactor is not None:
             err = redactor.redact(err)
-        if sudo_non_interactive and (
+        is_sudo_pw_err = (
             "a password is required" in err.lower()
             or "password is required" in err.lower()
             or "no tty present" in err.lower()
-        ):
+        )
+        if sudo_non_interactive and is_sudo_pw_err:
             raise BootloaderSudoRequiredError(f"sudo re-authentication required: {err}")
         detail = f": {err}" if err else ""
+        timeout_zero_hint = (
+            "; sudo rejected non-interactive authentication immediately after 'sudo -v' — "
+            "check whether sudoers sets timestamp_timeout=0"
+            if (foreground_sudo_validated and is_sudo_pw_err)
+            else ""
+        )
         raise BootloaderError(
-            f"rpiboot bootloader flash failed (exit {proc.returncode}{detail}); "
-            f"{_recovery_hint(board)}"
+            f"rpiboot bootloader flash failed (exit {proc.returncode}{detail})"
+            f"{timeout_zero_hint}; {_recovery_hint(board)}"
         )
 
     meta = _read_rpiboot_metadata(meta_dir, board=board)
@@ -1185,6 +1195,7 @@ def ensure_board_bootloader(
     sudo_non_interactive: bool = False,
     wait_for_replug: bool = True,
     stop_check: Callable[[], bool] | None = None,
+    pre_flash_stop_check: Callable[[], bool] | None = None,
     pre_extracted_payload: BootloaderPayload | None = None,
 ) -> tuple[UsbBootBoard, BootloaderOutcome]:
     """Ensure *board* has the verified bundle's bootloader + D2 config, then wait for replug."""
@@ -1239,6 +1250,17 @@ def ensure_board_bootloader(
                 seconds=max(0.0, monotonic() - t0),
             )
 
+        # Review 2 F2: never start a new bootloader flash (or invalidate the cache) if
+        # an interrupt / stop arrived while building or signing the EEPROM image.
+        active_pre_flash_stop = (
+            pre_flash_stop_check if pre_flash_stop_check is not None else stop_check
+        )
+        if active_pre_flash_stop is not None and active_pre_flash_stop():
+            raise BootloaderInterruptedError(
+                f"stopped before flashing bootloader on board ...{board.serial_suffix} "
+                "(board and medium untouched)"
+            )
+
         if progress_fn is not None:
             progress_fn(
                 f"Updating Raspberry Pi 5 bootloader on board ...{board.serial_suffix} "
@@ -1246,14 +1268,14 @@ def ensure_board_bootloader(
             )
         # Validate sudo in the foreground BEFORE invalidating bootloaders.json so a failed
         # or cancelled password prompt never drops the board's cached record (review_1 F1).
-        effective_sudo_non_interactive = sudo_non_interactive
+        foreground_sudo_validated = False
         if rpiboot_runner is run_clean_subprocess and not sudo_non_interactive:
             if not ensure_foreground_sudo_auth(redactor=redactor):
                 raise BootloaderError(
                     f"sudo authentication failed; refusing to flash bootloader on board "
                     f"...{board.serial_suffix}"
                 )
-            effective_sudo_non_interactive = True
+            foreground_sudo_validated = True
 
         # M1: invalidate any prior cache entry BEFORE flashing so a failed or interrupted
         # re-flash can never be mistaken for an up-to-date bootloader on the next auto run.
@@ -1266,11 +1288,12 @@ def ensure_board_bootloader(
                 board=board,
                 meta_dir=meta_dir,
                 timeout_s=rpiboot_timeout_s,
-                sudo_non_interactive=effective_sudo_non_interactive,
+                sudo_non_interactive=sudo_non_interactive,
                 runner=rpiboot_runner,
                 redactor=redactor,
                 progress_fn=progress_fn,
                 interrupted_flag=flash_interrupted,
+                _foreground_sudo_validated=foreground_sudo_validated,
             )
         except KeyboardInterrupt as exc:
             msg = (

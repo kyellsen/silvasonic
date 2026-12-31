@@ -2451,10 +2451,12 @@ def boot_rpiboot_usb_disk_mode(
 
     use_uninterruptible = runner is run_clean_subprocess
     effective_non_interactive = sudo_non_interactive
+    foreground_sudo_validated = False
     if use_uninterruptible and not sudo_non_interactive:
         if not ensure_foreground_sudo_auth(redactor=redactor):
             raise RpibootError("sudo authentication failed; refusing to run rpiboot")
         effective_non_interactive = True
+        foreground_sudo_validated = True
 
     sudo_prefix = ["sudo", "-n"] if effective_non_interactive else ["sudo"]
     cmd = [*sudo_prefix, "timeout", str(timeout_s), rpiboot_bin]
@@ -2510,6 +2512,19 @@ def boot_rpiboot_usb_disk_mode(
         if redactor is not None:
             err = redactor.redact(err)
         detail = f": {err}" if err else ""
-        raise RpibootError(f"rpiboot failed with exit code {proc.returncode}{detail}")
+        is_sudo_pw_err = (
+            "a password is required" in err.lower()
+            or "password is required" in err.lower()
+            or "no tty present" in err.lower()
+        )
+        timeout_zero_hint = (
+            "; sudo rejected non-interactive authentication immediately after 'sudo -v' — "
+            "check whether sudoers sets timestamp_timeout=0"
+            if (foreground_sudo_validated and is_sudo_pw_err)
+            else ""
+        )
+        raise RpibootError(
+            f"rpiboot failed with exit code {proc.returncode}{detail}{timeout_zero_hint}"
+        )
     if was_interrupted:
         raise KeyboardInterrupt("cancelled after running rpiboot command finished")
