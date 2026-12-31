@@ -55,6 +55,11 @@ from _provision.secrets import (
 
 SeriesSource = Literal["usb", "readers"]
 
+#: What the operator does with a medium whose write broke off after it began.
+_IDENTITY_MEDIUM_REMEDY = (
+    "must be wiped or destroyed, or written again with 'provision.py write', before reuse"
+)
+
 #: Default parallel workers in ``write-many`` and ``bootloader`` (mass1 R2).
 DEFAULT_PARALLEL: int = 4
 
@@ -735,7 +740,7 @@ def format_series_summary_table(result: SeriesWriteResult) -> str:
             st_lbl = sanitize_terminal_text(fail.station_name or "-")
             lines.append(
                 f"  WARNING: {clean_slot} ({st_lbl}) failed after writing began — that medium "
-                "may carry this station's identity and must be wiped or destroyed before reuse."
+                f"may carry this station's identity and {_IDENTITY_MEDIUM_REMEDY}."
             )
     else:
         lines.append("  (none)")
@@ -1325,7 +1330,8 @@ def write_many(
                     msg2 = (
                         "Second interrupt received: stopping other writes immediately, "
                         "but letting running bootloader flash/rpiboot finish within its "
-                        "time limit before exiting."
+                        f"time limit (at most {rpiboot_timeout_s} s) before exiting; keep the "
+                        "board connected."
                     )
                 else:
                     msg2 = "Second interrupt received: stopping running writes immediately."
@@ -1342,8 +1348,9 @@ def write_many(
                     msg1 = (
                         f"Interrupt received: no new board will start; waiting for "
                         f"{active_count} running operation(s) to finish (a running bootloader "
-                        "flash always finishes within its time limit; press Ctrl-C again to "
-                        "stop other running writes)."
+                        f"flash always finishes within its time limit of {rpiboot_timeout_s} s, "
+                        "keep the board connected; press Ctrl-C again to stop other running "
+                        "writes)."
                     )
                 else:
                     msg1 = (
@@ -2129,7 +2136,7 @@ def _run_readers_loop(
             if may_carry_identity:
                 fail_detail = (
                     f"{fail_detail}; {slot_lbl} ({reservation.name}) medium may carry this "
-                    "station's identity and must be wiped or destroyed before reuse"
+                    f"station's identity and {_IDENTITY_MEDIUM_REMEDY}"
                 )
                 fail_extra["may_carry_identity"] = True
             display.update_slot(
@@ -3033,7 +3040,7 @@ def _run_usb_loop(
             if may_carry_identity:
                 fail_detail_u = (
                     f"{fail_detail_u}; {slot_lbl} ({reservation.name}) medium may carry this "
-                    "station's identity and must be wiped or destroyed before reuse"
+                    f"station's identity and {_IDENTITY_MEDIUM_REMEDY}"
                 )
                 fail_extra_u["may_carry_identity"] = True
             display.update_slot(
@@ -3662,7 +3669,8 @@ def flash_bootloaders_many(
                             plain_message=(
                                 "Second interrupt received: a running bootloader flash is never "
                                 "cut off; waiting for running flash(es) to finish within their "
-                                "time limit before exiting."
+                                f"time limit (at most {rpiboot_timeout_s} s) before exiting. "
+                                "Keep the board(s) connected."
                             ),
                         )
                     elif sigint_counts[0] == 1 and not soft_announced:
@@ -3671,8 +3679,9 @@ def flash_bootloaders_many(
                             {"event": "interrupt", "count": 1},
                             plain_message=(
                                 "Interrupt received: no new board will start; waiting for running "
-                                "bootloader flash(es) to finish within their time limit before "
-                                "exiting."
+                                "bootloader flash(es) to finish within their time limit (at "
+                                f"most {rpiboot_timeout_s} s) before exiting. Keep the board(s) "
+                                "connected."
                             ),
                         )
                     if not active_threads:

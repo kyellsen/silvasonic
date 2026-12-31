@@ -1094,13 +1094,15 @@ def flash_bootloader_rpiboot(
                 if count == 1:
                     _emit_flash_notice(
                         f"Interrupt received: letting the running bootloader flash on board "
-                        f"...{board.serial_suffix} finish within its time limit before exiting."
+                        f"...{board.serial_suffix} finish within its time limit "
+                        f"(at most {timeout_s} s) before exiting. Keep the board connected."
                     )
                 else:
                     _emit_flash_notice(
                         f"Second interrupt received: a running bootloader flash on board "
                         f"...{board.serial_suffix} is never cut off; waiting for it to finish "
-                        "within its time limit before exiting."
+                        f"within its time limit (at most {timeout_s} s) before exiting. Keep the "
+                        "board connected."
                     )
 
             proc, was_interrupted = run_uninterruptible_subprocess(

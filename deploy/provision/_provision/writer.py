@@ -1839,12 +1839,17 @@ def _provision_full_medium(
         # Under R11 L1, once the operator already confirmed on --usb before touching the board,
         # a D3 blank or factory-formatted medium (with no override prompt needed) proceeds without
         # a second question; any other medium is named with what is on it and confirmed again.
+        # So is a retry whose earlier medium is another one: that warning needs an answer.
         usb_blank_skip_second = False
-        if usb_pre_confirmed and not (
-            overrides.needs_fixed_serial
-            or overrides.needs_size_model
-            or overrides.needs_wipe_serial
-            or overrides.needs_replace_own_serial
+        if (
+            usb_pre_confirmed
+            and prior_medium_warning is None
+            and not (
+                overrides.needs_fixed_serial
+                or overrides.needs_size_model
+                or overrides.needs_wipe_serial
+                or overrides.needs_replace_own_serial
+            )
         ):
             usb_blank_probe = (
                 inspection.blank_probe

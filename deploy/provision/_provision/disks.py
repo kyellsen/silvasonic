@@ -2480,12 +2480,14 @@ def boot_rpiboot_usb_disk_mode(
                 if count == 1:
                     _emit_rpiboot_notice(
                         "Interrupt received: letting the running rpiboot command finish within "
-                        "its time limit before exiting."
+                        f"its time limit (at most {timeout_s} s) before exiting. Keep the board "
+                        "connected."
                     )
                 else:
                     _emit_rpiboot_notice(
                         "Second interrupt received: a running rpiboot command is never cut off; "
-                        "waiting for it to finish within its time limit before exiting."
+                        f"waiting for it to finish within its time limit (at most {timeout_s} s) "
+                        "before exiting. Keep the board connected."
                     )
 
             proc, was_interrupted = run_uninterruptible_subprocess(
