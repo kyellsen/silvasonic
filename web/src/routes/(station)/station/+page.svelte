@@ -16,6 +16,7 @@ import {
   enrollmentLabel,
   missingMicrophoneAction,
   missingMicrophoneLabel,
+  reportedLabel,
 } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
@@ -47,6 +48,7 @@ let connectionFilter = $derived(connectionFilterOf(page.url.searchParams));
 let enrollmentFilter = $derived(enrollmentFilterOf(page.url.searchParams));
 let allMicrophones = $derived(station.microphones.data?.items ?? []);
 let missingCount = $derived(station.status.data?.recording.missing_count ?? 0);
+let statusPast = $derived(station.status.stale !== null);
 let showConnection = $derived(shouldShowConnectionFilter(allMicrophones.length, connectionFilter));
 let showEnrollment = $derived(shouldShowEnrollmentFilter(allMicrophones, enrollmentFilter));
 let hasFilter = $derived(connectionFilter !== "all" || enrollmentFilter !== "all");
@@ -155,11 +157,13 @@ function editMicrophone(microphone: Schemas["Microphone"]): void {
     {#if listed.items.length === 0}
       {#if !hasFilter && missingCount > 0}
         <div
-          class="rounded-lg bg-warning-soft px-3.5 py-2.5 text-sm text-warning-text"
+          class="rounded-lg px-3.5 py-2.5 text-sm {statusPast
+            ? 'bg-muted text-muted-foreground'
+            : 'bg-warning-soft text-warning-text'}"
           data-testid="microphones-none"
           data-microphone-missing={missingCount}
         >
-          <p class="font-medium">{missingMicrophoneLabel(missingCount)}</p>
+          <p class="font-medium">{reportedLabel(missingMicrophoneLabel(missingCount), statusPast)}</p>
           <p class="mt-0.5">{missingMicrophoneAction(missingCount)}</p>
         </div>
       {:else}
@@ -170,11 +174,13 @@ function editMicrophone(microphone: Schemas["Microphone"]): void {
     {:else}
       {#if missingCount > 0}
         <div
-          class="mb-4 rounded-lg bg-warning-soft px-3.5 py-2.5 text-sm text-warning-text"
+          class="mb-4 rounded-lg px-3.5 py-2.5 text-sm {statusPast
+            ? 'bg-muted text-muted-foreground'
+            : 'bg-warning-soft text-warning-text'}"
           data-testid="microphone-missing-notice"
           data-microphone-missing={missingCount}
         >
-          <p class="font-medium">{missingMicrophoneLabel(missingCount)}</p>
+          <p class="font-medium">{reportedLabel(missingMicrophoneLabel(missingCount), statusPast)}</p>
           <p class="mt-0.5">{missingMicrophoneAction(missingCount)}</p>
         </div>
       {/if}
