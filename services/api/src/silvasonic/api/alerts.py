@@ -15,9 +15,8 @@ history).  The codes and their severities are
     station expects (severity ``warning``, subject ``None``;
     ``params.expected_count``, ``params.missing_count``; shared core rule
     :func:`~silvasonic.core.schemas.microphone_judgement.judge_missing_microphones`).
-    Suppressed during startup grace (within :data:`START_GRACE` of boot or
-    while the Controller heartbeat reports ``starting``) and cleared once the
-    expected microphones are accounted for.
+    Suppressed during startup grace (within :data:`START_GRACE` of boot) and
+    cleared once the expected microphones are accounted for.
 *   ``storage.warning`` / ``storage.critical`` — the retention level is
     ``warning``, or ``critical`` or worse.
 *   ``clock.unsynced`` — a Recorder reports a clock without a time source.
@@ -97,7 +96,7 @@ from typing import Any
 from silvasonic.api.activity import activity_of, expected_to_record
 from silvasonic.api.heartbeats import Heartbeats
 from silvasonic.api.modules import START_GRACE
-from silvasonic.api.station_status import MicrophoneRow, controller_component
+from silvasonic.api.station_status import MicrophoneRow
 from silvasonic.apikit.pagination import SortOrder
 from silvasonic.core.archive import BudgetPhase
 from silvasonic.core.database.types import to_epoch_us
@@ -238,12 +237,8 @@ class StationFacts:
 
 
 def _station_starting(facts: StationFacts, now: datetime) -> bool:
-    """Whether the station is still starting up (suppresses ``microphone.missing``)."""
-    if facts.booted_at is not None and now - facts.booted_at < START_GRACE:
-        return True
-    if facts.heartbeats.available and facts.heartbeats.of_service("controller"):
-        return controller_component(facts.heartbeats, now).state == "starting"
-    return False
+    """Whether the station is still within :data:`START_GRACE` of boot."""
+    return facts.booted_at is not None and now - facts.booted_at < START_GRACE
 
 
 def conditions(facts: StationFacts) -> list[Condition]:
