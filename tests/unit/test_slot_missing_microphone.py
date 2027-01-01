@@ -1221,11 +1221,11 @@ class TestReview2SlotFindings:
         if extra_kind == "starting":
             h.set_recorder("mic_old", state="starting", segments_promoted=0)
         else:
-            # Active unit whose status file is unreadable / missing.
+            # Active unit whose status file is invalid (missing recorder contract fields).
             h.recorder_active["silvasonic-recorder@mic_old.service"] = True
             h.recorder_pids["silvasonic-recorder@mic_old.service"] = 2099
             h.recorder_exes[2099] = f"/opt/silvasonic/releases/{h.release}/bin/silvasonic-recorder"
-            h.recorder_docs["mic_old"] = None
+            h.recorder_docs["mic_old"] = {"broken": True}
 
         sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
         clock = _FakeClock(step=30.0)
