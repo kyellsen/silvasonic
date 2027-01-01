@@ -367,6 +367,7 @@
   "fc_deliver_warn_microphones": "Nur {recording} von {expected} erwarteten Mikrofonen nehmen auf.",
   "fc_deliver_warn_microphones_unknown": "Der letzte Bericht sagt nicht, ob die erwarteten Mikrofone aufnehmen.",
   "fc_deliver_warn_never_reported": "Diese Station hat vom Arbeitsplatz noch nicht berichtet.",
+  "fc_deliver_warn_none_recording": "Auf dieser Station nimmt kein Mikrofon auf.",
   "fc_delivered_alarms_note": "Alarme beginnen mit dem ersten Bericht aus dem Einsatz.",
   "fc_delivered_last_bench": "Zuletzt am Arbeitsplatz gesehen: {time}",
   "fc_delivered_never_reported": "Hat am Arbeitsplatz nicht berichtet",

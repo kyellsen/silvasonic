@@ -367,6 +367,7 @@
   "fc_deliver_warn_microphones": "Only {recording} of {expected} expected microphones are recording.",
   "fc_deliver_warn_microphones_unknown": "Its last report does not say whether the expected microphones are recording.",
   "fc_deliver_warn_never_reported": "This station has never reported from the bench.",
+  "fc_deliver_warn_none_recording": "No microphone is recording on this station.",
   "fc_delivered_alarms_note": "Alarms begin with the first report from the field.",
   "fc_delivered_last_bench": "Last seen on the bench: {time}",
   "fc_delivered_never_reported": "Did not report on the bench",

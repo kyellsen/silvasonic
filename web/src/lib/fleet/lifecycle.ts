@@ -15,6 +15,7 @@ export type DeliveryWarning =
   | { kind: "never_reported" }
   | { kind: "microphone_missing"; count: number }
   | { kind: "microphones_not_recording"; recording: number; expected: number }
+  | { kind: "none_recording" }
   | { kind: "microphones_unknown" }
   | { kind: "open_critical_alert"; count: number };
 
@@ -52,12 +53,20 @@ export function deliveryWarnings(station: FleetStation): DeliveryWarning[] {
     }
     const rec = station.report.status?.recording;
     if (rec) {
-      if (rec.recording_count < rec.expected_count) {
+      const enrolledTotal = station.report.microphones
+        ? station.report.microphones.filter(
+            (mic) => mic.enrollment_state === "enrolled" && mic.enabled,
+          ).length
+        : 0;
+      const effectiveExpected = Math.max(rec.expected_count, enrolledTotal);
+      if (rec.recording_count < effectiveExpected) {
         warnings.push({
           kind: "microphones_not_recording",
           recording: rec.recording_count,
-          expected: rec.expected_count,
+          expected: effectiveExpected,
         });
+      } else if (rec.recording_count === 0 && effectiveExpected === 0 && missing === 0) {
+        warnings.push({ kind: "none_recording" });
       }
     } else if (station.report.microphones) {
       const expected = station.report.microphones.filter(
@@ -95,6 +104,8 @@ export function deliveryWarningText(warning: DeliveryWarning): string {
         recording: warning.recording,
         expected: warning.expected,
       });
+    case "none_recording":
+      return m.fc_deliver_warn_none_recording();
     case "microphones_unknown":
       return m.fc_deliver_warn_microphones_unknown();
     case "open_critical_alert":

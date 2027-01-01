@@ -323,6 +323,29 @@ def _summarize_ledger_station(
     )
 
 
+def _count_disconnected_enrolled_mics(server_doc: Mapping[str, Any] | None) -> int:
+    """Count enabled, enrolled microphones reported as ``disconnected``."""
+    if server_doc is None or server_doc.get("last_report_at") is None:
+        return 0
+    report = server_doc.get("report")
+    if not isinstance(report, Mapping):
+        return 0
+    raw_mics = report.get("microphones")
+    if not isinstance(raw_mics, list):
+        return 0
+    count = 0
+    for mic in raw_mics:
+        if not isinstance(mic, Mapping):
+            continue
+        if (
+            mic.get("enabled") is True
+            and mic.get("enrollment_state") == "enrolled"
+            and mic.get("connection_state") == "disconnected"
+        ):
+            count += 1
+    return count
+
+
 def _extract_missing_count(server_doc: Mapping[str, Any] | None) -> int | None:
     """Return ``report.status.recording.missing_count`` when reported, else ``None``."""
     if server_doc is None or server_doc.get("last_report_at") is None:
@@ -826,7 +849,7 @@ def _decide_station_actions(
                 )
             )
 
-        # Seen but not recording (R2 & R3; mic2 R6 distinguishes missing microphones).
+        # Seen but not recording (R2 & R3; mic2 R6 distinguishes missing/disconnected mics).
         if last_seen_at is not None and recording is False:
             if missing_count is not None and missing_count > 0:
                 missing_phrase = _format_missing_microphone_phrase(
@@ -864,22 +887,77 @@ def _decide_station_actions(
                         )
                     )
             else:
-                count_note = (
-                    f"{rec_count}/{exp_count}"
-                    if rec_count is not None and exp_count is not None
-                    else "0"
+                disconnected_count = (
+                    _count_disconnected_enrolled_mics(server_doc)
+                    if missing_count is not None
+                    else 0
                 )
-                actions.append(
-                    _StationAction(
-                        kind="not_recording",
-                        command="status",
-                        reason=f"seen but not recording ({count_note})",
-                        prefix=(
-                            "check microphone and recorder, wait for the next report, "
-                            "then re-check with"
-                        ),
+                if (
+                    missing_count is not None
+                    and disconnected_count > 0
+                    and (rec_count is None or exp_count is None or rec_count >= exp_count)
+                ):
+                    rec = rec_count if rec_count is not None else 0
+                    total = max((exp_count or 0) + disconnected_count, min_expected)
+                    noun = "microphone" if disconnected_count == 1 else "microphones"
+                    label = (
+                        f"microphone not connected ({rec} of {total})"
+                        if disconnected_count == 1
+                        else f"{disconnected_count} microphones not connected ({rec} of {total})"
                     )
-                )
+                    actions.append(
+                        _StationAction(
+                            kind="not_recording",
+                            command="status",
+                            reason=label,
+                            prefix=(
+                                f"reconnect the {noun}, wait for the next report, "
+                                "then re-check with"
+                            ),
+                        )
+                    )
+                elif (
+                    missing_count is not None
+                    and rec_count is not None
+                    and exp_count is not None
+                    and rec_count >= exp_count
+                    and rec_count < min_expected
+                ):
+                    shortfall = min_expected - rec_count
+                    noun = "microphone" if shortfall == 1 else "microphones"
+                    phrase = _format_missing_microphone_phrase(
+                        missing_count=shortfall,
+                        rec_count=rec_count,
+                        exp_count=exp_count,
+                        min_expected=min_expected,
+                    )
+                    actions.append(
+                        _StationAction(
+                            kind="not_recording",
+                            command="status",
+                            reason=phrase,
+                            prefix=(
+                                f"connect the {noun}, wait for the next report, then re-check with"
+                            ),
+                        )
+                    )
+                else:
+                    count_note = (
+                        f"{rec_count}/{exp_count}"
+                        if rec_count is not None and exp_count is not None
+                        else "0"
+                    )
+                    actions.append(
+                        _StationAction(
+                            kind="not_recording",
+                            command="status",
+                            reason=f"seen but not recording ({count_note})",
+                            prefix=(
+                                "check microphone and recorder, wait for the next report, "
+                                "then re-check with"
+                            ),
+                        )
+                    )
 
         # Unaccepted A/B slot (when reported by the station).
         if slot_accepted is False:
