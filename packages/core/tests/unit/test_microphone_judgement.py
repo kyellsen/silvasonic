@@ -8,14 +8,18 @@ Exhaustively covers every combination of:
 from __future__ import annotations
 
 import itertools
+from dataclasses import dataclass
 from typing import Literal, get_args
 
 import pytest
 from silvasonic.core.schemas.api import ActivityState, ConnectionState, EnrollmentState
 from silvasonic.core.schemas.microphone_judgement import (
+    MICROPHONE_MISSING,
     MICROPHONE_NOT_CONNECTED,
     MicrophoneJudgement,
+    MissingMicrophonesJudgement,
     judge_microphone,
+    judge_missing_microphones,
 )
 
 # Exhaustive 60-row truth table:
@@ -144,3 +148,244 @@ class TestMicrophoneJudgementTable:
             recording_state=recording_state,
         )
         assert result == MicrophoneJudgement(expected=expected, state=state, reason=reason)
+
+
+@dataclass(frozen=True)
+class _Mic:
+    enabled: bool = True
+    enrollment_state: EnrollmentState = "enrolled"
+    connection_state: ConnectionState = "connected"
+
+
+MISSING_TABLE: list[
+    tuple[
+        str,
+        tuple[_Mic, ...],
+        int | None,
+        int,
+        int,
+        int,
+        Literal["ok", "degraded"],
+        str | None,
+    ]
+] = [
+    # --- New station without any known microphone ---
+    ("new-station-unknown-expected", (), None, 1, 0, 1, "degraded", MICROPHONE_MISSING),
+    ("new-station-expected-1", (), 1, 1, 0, 1, "degraded", MICROPHONE_MISSING),
+    ("new-station-expected-2", (), 2, 2, 0, 2, "degraded", MICROPHONE_MISSING),
+    ("new-station-expected-0", (), 0, 0, 0, 0, "ok", None),
+    # --- One of two ---
+    (
+        "one-of-two-connected",
+        (_Mic(True, "enrolled", "connected"),),
+        2,
+        2,
+        1,
+        1,
+        "degraded",
+        MICROPHONE_MISSING,
+    ),
+    (
+        "two-of-two-connected",
+        (_Mic(True, "enrolled", "connected"), _Mic(True, "enrolled", "connected")),
+        2,
+        2,
+        2,
+        0,
+        "ok",
+        None,
+    ),
+    # --- Known but unplugged (carries microphone_not_connected; never reported twice) ---
+    (
+        "known-unplugged-expected-1",
+        (_Mic(True, "enrolled", "disconnected"),),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "known-unplugged-unknown-expected",
+        (_Mic(True, "enrolled", "disconnected"),),
+        None,
+        0,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "known-unplugged-one-of-two",
+        (_Mic(True, "enrolled", "disconnected"),),
+        2,
+        2,
+        1,
+        1,
+        "degraded",
+        MICROPHONE_MISSING,
+    ),
+    # --- Connected but pending (or ignored) ---
+    (
+        "connected-pending-expected-1",
+        (_Mic(True, "pending", "connected"),),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "connected-pending-unknown-expected",
+        (_Mic(True, "pending", "connected"),),
+        None,
+        0,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "connected-ignored-expected-1",
+        (_Mic(True, "ignored", "connected"),),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    # --- Replaced by another device ---
+    (
+        "replaced-old-ignored-disconnected-new-connected",
+        (_Mic(True, "ignored", "disconnected"), _Mic(True, "enrolled", "connected")),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "replaced-old-pending-disconnected-new-pending-connected",
+        (_Mic(True, "pending", "disconnected"), _Mic(True, "pending", "connected")),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "only-ignored-disconnected-expected-1",
+        (_Mic(True, "ignored", "disconnected"),),
+        1,
+        1,
+        0,
+        1,
+        "degraded",
+        MICROPHONE_MISSING,
+    ),
+    (
+        "only-ignored-disconnected-unknown-expected",
+        (_Mic(True, "ignored", "disconnected"),),
+        None,
+        0,
+        0,
+        0,
+        "ok",
+        None,
+    ),
+    # --- Switched off on purpose (none of these three is missing) ---
+    (
+        "switched-off-and-plugged-in",
+        (_Mic(False, "enrolled", "connected"),),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "switched-off-and-unplugged",
+        (_Mic(False, "enrolled", "disconnected"),),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "old-switched-off-and-new-connected",
+        (_Mic(False, "enrolled", "disconnected"), _Mic(True, "enrolled", "connected")),
+        1,
+        1,
+        2,
+        0,
+        "ok",
+        None,
+    ),
+    # --- Expectation of 0 never yields a missing microphone ---
+    (
+        "expected-0-with-ignored-disconnected",
+        (_Mic(True, "ignored", "disconnected"),),
+        0,
+        0,
+        0,
+        0,
+        "ok",
+        None,
+    ),
+]
+
+
+@pytest.mark.unit
+class TestMissingMicrophonesJudgement:
+    """Table tests for the shared missing-microphone judgement rule (mic2 R1)."""
+
+    @pytest.mark.parametrize(
+        ("case", "mics", "expected", "target", "accounted", "missing", "state", "reason"),
+        MISSING_TABLE,
+        ids=[row[0] for row in MISSING_TABLE],
+    )
+    def test_table(
+        self,
+        case: str,
+        mics: tuple[_Mic, ...],
+        expected: int | None,
+        target: int,
+        accounted: int,
+        missing: int,
+        state: Literal["ok", "degraded"],
+        reason: str | None,
+    ) -> None:
+        del case
+        result = judge_missing_microphones(mics, expected=expected)
+        assert result == MissingMicrophonesJudgement(
+            target=target,
+            accounted=accounted,
+            missing_count=missing,
+            state=state,
+            reason=reason,
+        )
+
+    def test_reported_missing_count_for_fleet_server(self) -> None:
+        assert judge_missing_microphones(reported_missing=0) == MissingMicrophonesJudgement(
+            target=None, accounted=0, missing_count=0, state="ok", reason=None
+        )
+        assert judge_missing_microphones(reported_missing=2) == MissingMicrophonesJudgement(
+            target=None,
+            accounted=0,
+            missing_count=2,
+            state="degraded",
+            reason=MICROPHONE_MISSING,
+        )
+        assert judge_missing_microphones(reported_missing=-3) == MissingMicrophonesJudgement(
+            target=None, accounted=0, missing_count=0, state="ok", reason=None
+        )
+        with pytest.raises(ValueError, match="either"):
+            judge_missing_microphones(expected=1, reported_missing=1)

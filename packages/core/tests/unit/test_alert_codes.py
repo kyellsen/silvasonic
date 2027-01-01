@@ -27,6 +27,11 @@ class TestAlertCodes:
         assert ALERT_SEVERITY[AlertCode("station.silent")] == "critical"
         assert ALERT_SEVERITY[AlertCode("station.duplicate")] == "critical"
 
+    def test_microphone_missing_code_is_warning(self) -> None:
+        """``microphone.missing`` is a warning alert, never critical (mic2 D1)."""
+        assert AlertCode.MICROPHONE_MISSING == "microphone.missing"
+        assert ALERT_SEVERITY[AlertCode.MICROPHONE_MISSING] == "warning"
+
     def test_alert_id(self) -> None:
         """A fixed namespace: the same condition gets the same id everywhere."""
         station = uuid.UUID(int=1)
