@@ -132,7 +132,7 @@ def read_slot_status(path: Path) -> v1.StationSlot | None:
         return None
     try:
         doc = json.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError, json.JSONDecodeError:
+    except ValueError, RecursionError:
         return None
     if not isinstance(doc, dict):
         return None
@@ -188,7 +188,7 @@ def read_expected_microphones(path: Path) -> int | None:
         return None
     try:
         doc = json.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError, json.JSONDecodeError:
+    except ValueError, RecursionError:
         return None
     if not isinstance(doc, dict):
         return None
