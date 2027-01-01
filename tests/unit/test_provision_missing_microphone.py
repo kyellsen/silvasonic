@@ -1,0 +1,420 @@
+"""Unit tests for missing-microphone visibility in provisioning lifecycle commands (mic2 R6)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.unit._provision_fixtures import build_test_slot_bundle, write_test_ssh_pubkey
+
+_PROVISION_DIR = Path(__file__).resolve().parents[2] / "deploy" / "provision"
+if str(_PROVISION_DIR) not in sys.path:
+    sys.path.insert(0, str(_PROVISION_DIR))
+
+
+def _station_doc(
+    station_id: str,
+    *,
+    name: str = "Meadow North",
+    lifecycle: str = "prepared",
+    state: str = "degraded",
+    last_report_at: str = "2027-01-02T00:05:00Z",
+    recording_count: int = 0,
+    expected_count: int = 0,
+    missing_count: int | None = 1,
+    version: str = "0.14.0+12345678",
+    slot: str = "b",
+    slot_accepted: bool = True,
+) -> dict[str, Any]:
+    recording: dict[str, Any] = {
+        "recording_count": recording_count,
+        "expected_count": expected_count,
+        "last_segment_at": None,
+    }
+    if missing_count is not None:
+        recording["missing_count"] = missing_count
+    return {
+        "id": station_id,
+        "name": name,
+        "state": state,
+        "lifecycle": lifecycle,
+        "last_report_at": last_report_at,
+        "first_report_at": last_report_at,
+        "report": {
+            "station": {
+                "software": {
+                    "version": version,
+                    "api_version": "1.0.0-draft.1",
+                    "slot": {"booted": slot, "accepted": slot_accepted},
+                }
+            },
+            "status": {"state": state, "recording": recording},
+            "microphones": [],
+        },
+    }
+
+
+def _setup_batch(
+    tmp_path: Path,
+    stations: list[tuple[str, int]],
+) -> tuple[Path, dict[str, str]]:
+    from _provision import ledger
+
+    built = build_test_slot_bundle(tmp_path / "bsrc")
+    ssh_pub = write_test_ssh_pubkey(tmp_path / "op.pub")
+    batch_file = tmp_path / "batch.toml"
+    st_blocks = "\n".join(
+        f'[[stations]]\nname = "{name}"\nmicrophones_expected = {mics}\n' for name, mics in stations
+    )
+    batch_file.write_text(
+        f'[batch]\nid = "b-mic2"\nbundle = "{built.bundle_path}"\n'
+        f'fleet_url = "https://fleet.example.invalid"\n\n'
+        "[defaults]\n"
+        'gateway_login = "gw"\n'
+        f'ssh_keys = ["{ssh_pub}"]\n\n'
+        f"{st_blocks}",
+        encoding="utf-8",
+    )
+    lp = ledger.ledger_path_for_batch(batch_file)
+    sids: dict[str, str] = {}
+    for name, _mics in stations:
+        sid = ledger.generate_uuid7()
+        sids[name] = sid
+        host = f"silvasonic-{name.lower().replace(' ', '-')}"
+        ledger.record_write_completed(
+            lp,
+            batch_id="b-mic2",
+            station_id=sid,
+            name=name,
+            host=host,
+            bundle_release=built.release,
+            bundle_sha256=built.bundle_sha256,
+            medium=ledger.MediumRecord(
+                model="SD", size_bytes=64_000_000_000, serial="S1", gpt_guid=f"g-{name}"
+            ),
+            way="usb",
+            board_serial_suffix="aa1111",
+            token_id=ledger.generate_uuid7(),
+            token_prefix="sft_abcd",
+            token_status="minted",
+        )
+    return batch_file, sids
+
+
+@pytest.mark.unit
+class TestProvisionMissingMicrophoneR6:
+    """R6: status, status --follow, write --follow, and deliver name missing microphones."""
+
+    def test_status_and_deliver_name_missing_microphone_and_preserve_legacy_text(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(
+            tmp_path,
+            [
+                ("Missing One", 1),
+                ("Missing Two", 2),
+                ("One Of Two", 2),
+                ("Legacy Station", 1),
+            ],
+        )
+        docs = [
+            _station_doc(
+                sids["Missing One"],
+                name="Missing One",
+                recording_count=0,
+                expected_count=0,
+                missing_count=1,
+            ),
+            _station_doc(
+                sids["Missing Two"],
+                name="Missing Two",
+                recording_count=0,
+                expected_count=0,
+                missing_count=2,
+            ),
+            _station_doc(
+                sids["One Of Two"],
+                name="One Of Two",
+                recording_count=1,
+                expected_count=1,
+                missing_count=1,
+            ),
+            _station_doc(
+                sids["Legacy Station"],
+                name="Legacy Station",
+                recording_count=0,
+                expected_count=0,
+                missing_count=None,
+            ),
+        ]
+
+        def _transport(
+            method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            assert method == "GET"
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            return 200, {}, json.dumps({"items": docs, "next_cursor": None}).encode("utf-8")
+
+        now_dt = dt.datetime(2027, 1, 2, 0, 12, 0, tzinfo=dt.UTC)
+        report = lifecycle.inspect_batch_status(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            now=now_dt,
+        )
+        by_name = {row.name: row for row in report.stations}
+        assert report.exit_code == lifecycle.EXIT_ATTENTION
+
+        assert by_name["Missing One"].recording is False
+        assert by_name["Missing One"].missing_count == 1
+        assert "microphone missing (0 of 1)" in (by_name["Missing One"].action or "")
+        assert "check microphone and recorder" not in (by_name["Missing One"].action or "")
+
+        assert by_name["Missing Two"].missing_count == 2
+        assert "2 microphones missing (0 of 2)" in (by_name["Missing Two"].action or "")
+
+        assert by_name["One Of Two"].recording is False
+        assert by_name["One Of Two"].missing_count == 1
+        assert "microphone missing (1 of 2)" in (by_name["One Of Two"].action or "")
+
+        # Legacy station without missing_count keeps the text of today.
+        assert by_name["Legacy Station"].missing_count is None
+        assert "seen but not recording (0/0)" in (by_name["Legacy Station"].action or "")
+        assert "check microphone and recorder" in (by_name["Legacy Station"].action or "")
+
+        formatted = lifecycle.format_status_report(report)
+        assert "no, missing (0/1)" in formatted
+        assert "microphone missing (0 of 1)" in formatted
+
+        # deliver refuses every one of them; missing-mic stations name the missing mic instead
+        # of "check microphone and recorder", while legacy keeps today's text.
+        deliver_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            confirm_fn=lambda _p: "y",
+            now=now_dt,
+        )
+        assert deliver_res.exit_code == lifecycle.EXIT_ATTENTION
+        outcomes = {o.name: o for o in deliver_res.outcomes}
+        assert outcomes["Missing One"].status == "stayed_behind"
+        assert "microphone missing (0 of 1)" in (outcomes["Missing One"].reason or "")
+        assert "check microphone and recorder" not in (outcomes["Missing One"].reason or "")
+
+        assert outcomes["Missing Two"].status == "stayed_behind"
+        assert "2 microphones missing (0 of 2)" in (outcomes["Missing Two"].reason or "")
+        assert "check microphone and recorder" not in (outcomes["Missing Two"].reason or "")
+
+        assert outcomes["One Of Two"].status == "stayed_behind"
+        assert "microphone missing (1 of 2)" in (outcomes["One Of Two"].reason or "")
+        assert "check microphone and recorder" not in (outcomes["One Of Two"].reason or "")
+
+        assert outcomes["Legacy Station"].status == "stayed_behind"
+        assert "check microphone and recorder" in (outcomes["Legacy Station"].reason or "")
+
+    def test_follow_ends_accepted_with_exact_missing_microphone_message(self) -> None:
+        from _provision import ledger, lifecycle
+
+        sid = ledger.generate_uuid7()
+        doc = _station_doc(
+            sid,
+            name="Bench Alpha",
+            recording_count=0,
+            expected_count=0,
+            missing_count=1,
+            slot="b",
+            slot_accepted=True,
+        )
+
+        def _transport(
+            _method: str,
+            _url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            return 200, {}, json.dumps(doc).encode("utf-8")
+
+        emitted: list[str] = []
+        res = lifecycle.follow_station_first_boot(
+            station_name="Bench Alpha",
+            station_id=sid,
+            host="silvasonic-bench-alpha",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=1,
+            fleet_transport=_transport,
+            progress_fn=emitted.append,
+            install_sigint_handler=False,
+        )
+        assert res.outcome == "accepted"
+        assert res.recording is False
+        assert res.missing_count == 1
+        assert any(
+            "accepted, microphone missing (0 of 1); connect it before delivery" in line
+            for line in emitted
+        ), emitted
+
+    def test_follow_legacy_station_without_missing_count_keeps_existing_text(self) -> None:
+        from _provision import ledger, lifecycle
+
+        sid = ledger.generate_uuid7()
+        doc = _station_doc(
+            sid,
+            name="Old Bench",
+            recording_count=0,
+            expected_count=0,
+            missing_count=None,
+            slot="b",
+            slot_accepted=True,
+        )
+
+        def _transport(
+            _method: str,
+            _url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            return 200, {}, json.dumps(doc).encode("utf-8")
+
+        emitted: list[str] = []
+        res = lifecycle.follow_station_first_boot(
+            station_name="Old Bench",
+            station_id=sid,
+            host="silvasonic-old-bench",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=1,
+            fleet_transport=_transport,
+            progress_fn=emitted.append,
+            install_sigint_handler=False,
+        )
+        assert res.outcome == "accepted"
+        assert res.missing_count is None
+        assert any("not recording (0/0)" in line for line in emitted), emitted
+        assert any("accepted (version 0.14.0+12345678, slot b)" in line for line in emitted), (
+            emitted
+        )
+        assert not any("microphone missing" in line for line in emitted)
+
+    def test_follow_plural_missing_microphones_message(self) -> None:
+        from _provision import ledger, lifecycle
+
+        sid = ledger.generate_uuid7()
+        doc = _station_doc(
+            sid,
+            name="Bench Dual",
+            recording_count=0,
+            expected_count=0,
+            missing_count=2,
+            slot="a",
+            slot_accepted=True,
+        )
+
+        def _transport(
+            _method: str,
+            _url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            return 200, {}, json.dumps(doc).encode("utf-8")
+
+        emitted: list[str] = []
+        res = lifecycle.follow_station_first_boot(
+            station_name="Bench Dual",
+            station_id=sid,
+            host="silvasonic-bench-dual",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=2,
+            fleet_transport=_transport,
+            progress_fn=emitted.append,
+            install_sigint_handler=False,
+        )
+        assert res.outcome == "accepted"
+        assert res.missing_count == 2
+        assert any(
+            "accepted, 2 microphones missing (0 of 2); connect them before delivery" in line
+            for line in emitted
+        ), emitted
+
+    def test_batch_follow_summary_lists_stations_with_missing_microphone(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [("Ready One", 1), ("No Mic Yet", 1)])
+        docs = [
+            _station_doc(
+                sids["Ready One"],
+                name="Ready One",
+                state="ok",
+                recording_count=1,
+                expected_count=1,
+                missing_count=0,
+                slot="a",
+                slot_accepted=True,
+            ),
+            _station_doc(
+                sids["No Mic Yet"],
+                name="No Mic Yet",
+                state="degraded",
+                recording_count=0,
+                expected_count=0,
+                missing_count=1,
+                slot="a",
+                slot_accepted=True,
+            ),
+        ]
+
+        def _transport(
+            _method: str,
+            _url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            return 200, {}, json.dumps({"items": docs, "next_cursor": None}).encode("utf-8")
+
+        emitted: list[str] = []
+        bres = lifecycle.follow_batch_first_boots(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            progress_fn=emitted.append,
+            install_sigint_handler=False,
+        )
+        assert bres.outcome == "accepted"
+        assert any(
+            "No Mic Yet: accepted, microphone missing (0 of 1); connect it before delivery" in line
+            for line in emitted
+        ), emitted
+        assert any(
+            "microphone missing" in line.lower()
+            and "No Mic Yet" in line
+            and "Ready One" not in line
+            and "Batch b-mic2:" in line
+            for line in emitted
+        ), emitted
+        assert bres.to_dict()["microphone_missing"] == ["No Mic Yet"]

@@ -323,6 +323,82 @@ def _summarize_ledger_station(
     )
 
 
+def _extract_missing_count(server_doc: Mapping[str, Any] | None) -> int | None:
+    """Return ``report.status.recording.missing_count`` when reported, else ``None``."""
+    if server_doc is None or server_doc.get("last_report_at") is None:
+        return None
+    report = server_doc.get("report")
+    if not isinstance(report, Mapping):
+        return None
+    status = report.get("status")
+    rec = status.get("recording") if isinstance(status, Mapping) else None
+    if not isinstance(rec, Mapping):
+        return None
+    raw_missing = rec.get("missing_count")
+    if isinstance(raw_missing, int) and not isinstance(raw_missing, bool) and raw_missing >= 0:
+        return raw_missing
+    return None
+
+
+def _missing_microphone_total(
+    *,
+    missing_count: int,
+    rec_count: int | None,
+    exp_count: int | None,
+    min_expected: int = 0,
+) -> tuple[int, int]:
+    """Return ``(recording_count, total_expected)`` for missing-microphone messages."""
+    rec = rec_count if rec_count is not None else 0
+    exp = exp_count if exp_count is not None else 0
+    total = max(exp + missing_count, rec + missing_count, min_expected)
+    return rec, total
+
+
+def _format_missing_microphone_phrase(
+    *,
+    missing_count: int,
+    rec_count: int | None,
+    exp_count: int | None,
+    min_expected: int = 0,
+) -> str:
+    """Render ``microphone missing (r of t)`` or ``N microphones missing (r of t)``."""
+    rec, total = _missing_microphone_total(
+        missing_count=missing_count,
+        rec_count=rec_count,
+        exp_count=exp_count,
+        min_expected=min_expected,
+    )
+    if missing_count == 1:
+        return f"microphone missing ({rec} of {total})"
+    return f"{missing_count} microphones missing ({rec} of {total})"
+
+
+def _format_accepted_follow_text(
+    *,
+    version: str | None,
+    slot: str,
+    missing_count: int | None,
+    rec_count: int | None,
+    exp_count: int | None,
+    min_expected: int = 0,
+) -> str:
+    """Render the terminal accepted follow status line (preserving legacy text when absent)."""
+    ver_label = version or "unknown"
+    if missing_count is not None and missing_count > 0:
+        phrase = _format_missing_microphone_phrase(
+            missing_count=missing_count,
+            rec_count=rec_count,
+            exp_count=exp_count,
+            min_expected=min_expected,
+        )
+        pronoun = "it" if missing_count == 1 else "them"
+        return (
+            f"accepted, {phrase}; connect {pronoun} before delivery "
+            f"(version {ver_label}, slot {slot})"
+        )
+    return f"accepted (version {ver_label}, slot {slot})"
+
+
 def _extract_recording_info(
     server_doc: Mapping[str, Any] | None, *, min_expected: int
 ) -> tuple[bool | None, int | None, int | None]:
@@ -343,6 +419,8 @@ def _extract_recording_info(
     if rec_count is None or exp_count is None:
         return False, rec_count, exp_count
 
+    missing_count = _extract_missing_count(server_doc)
+
     any_bad_mic = False
     raw_mics = report.get("microphones")
     if isinstance(raw_mics, list):
@@ -360,7 +438,9 @@ def _extract_recording_info(
                     break
 
     target = max(exp_count, min_expected)
-    if target == 0:
+    if missing_count is not None and missing_count > 0:
+        is_rec = False
+    elif target == 0:
         is_rec = not any_bad_mic
     else:
         is_rec = rec_count >= target and rec_count > 0 and not any_bad_mic
@@ -417,6 +497,7 @@ class StationStatusRow:
     action: str | None
     silent: bool = False
     silent_since: str | None = None
+    missing_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to stable JSON keys with UTC RFC 3339 timestamps."""
@@ -434,6 +515,7 @@ class StationStatusRow:
             "recording": self.recording,
             "recording_count": self.recording_count,
             "expected_count": self.expected_count,
+            "missing_count": self.missing_count,
             "version": self.version,
             "slot": self.slot,
             "slot_accepted": self.slot_accepted,
@@ -534,6 +616,8 @@ def _decide_station_actions(
     recording: bool | None = None,
     rec_count: int | None = None,
     exp_count: int | None = None,
+    missing_count: int | None = None,
+    min_expected: int = 0,
     slot: str | None = None,
     slot_accepted: bool | None = None,
     duplicate_alert: Mapping[str, Any] | None = None,
@@ -741,24 +825,60 @@ def _decide_station_actions(
                 )
             )
 
-        # Seen but not recording (R2 & R3).
+        # Seen but not recording (R2 & R3; mic2 R6 distinguishes missing microphones).
         if last_seen_at is not None and recording is False:
-            count_note = (
-                f"{rec_count}/{exp_count}"
-                if rec_count is not None and exp_count is not None
-                else "0"
-            )
-            actions.append(
-                _StationAction(
-                    kind="not_recording",
-                    command="status",
-                    reason=f"seen but not recording ({count_note})",
-                    prefix=(
-                        "check microphone and recorder, wait for the next report, "
-                        "then re-check with"
-                    ),
+            if missing_count is not None and missing_count > 0:
+                missing_phrase = _format_missing_microphone_phrase(
+                    missing_count=missing_count,
+                    rec_count=rec_count,
+                    exp_count=exp_count,
+                    min_expected=min_expected,
                 )
-            )
+                if rec_count is not None and exp_count is not None and rec_count < exp_count:
+                    stopped_count = exp_count - rec_count
+                    actions.append(
+                        _StationAction(
+                            kind="not_recording",
+                            command="status",
+                            reason=(
+                                f"{missing_phrase} and {stopped_count} connected/enrolled "
+                                "not recording"
+                            ),
+                            prefix=(
+                                "connect the missing microphone(s) and check the recorder, "
+                                "wait for the next report, then re-check with"
+                            ),
+                        )
+                    )
+                else:
+                    noun = "microphone" if missing_count == 1 else "microphones"
+                    actions.append(
+                        _StationAction(
+                            kind="not_recording",
+                            command="status",
+                            reason=missing_phrase,
+                            prefix=(
+                                f"connect the {noun}, wait for the next report, then re-check with"
+                            ),
+                        )
+                    )
+            else:
+                count_note = (
+                    f"{rec_count}/{exp_count}"
+                    if rec_count is not None and exp_count is not None
+                    else "0"
+                )
+                actions.append(
+                    _StationAction(
+                        kind="not_recording",
+                        command="status",
+                        reason=f"seen but not recording ({count_note})",
+                        prefix=(
+                            "check microphone and recorder, wait for the next report, "
+                            "then re-check with"
+                        ),
+                    )
+                )
 
         # Unaccepted A/B slot (when reported by the station).
         if slot_accepted is False:
@@ -825,18 +945,19 @@ def _build_station_status_row(
         )
         silent_since = raw_silent_since if is_silent else None
         if is_silent:
-            recording, rec_count, exp_count = None, None, None
+            recording, rec_count, exp_count, missing_count = None, None, None, None
         else:
             recording, rec_count, exp_count = _extract_recording_info(
                 server_doc, min_expected=min_expected_mics
             )
+            missing_count = _extract_missing_count(server_doc)
         version, slot, slot_accepted = _extract_version_and_slot(server_doc, redactor=redactor)
     else:
         lifecycle = None
         last_seen_at = None
         is_silent = False
         silent_since = None
-        recording, rec_count, exp_count = None, None, None
+        recording, rec_count, exp_count, missing_count = None, None, None, None
         version, slot, slot_accepted = None, None, None
 
     duplicate_active = server_queried and duplicate_alert is not None
@@ -853,6 +974,8 @@ def _build_station_status_row(
         recording=recording,
         rec_count=rec_count,
         exp_count=exp_count,
+        missing_count=missing_count,
+        min_expected=min_expected_mics,
         slot=slot,
         slot_accepted=slot_accepted,
         duplicate_alert=duplicate_alert if duplicate_active else None,
@@ -896,6 +1019,7 @@ def _build_station_status_row(
         action=action_line,
         silent=is_silent,
         silent_since=silent_since,
+        missing_count=missing_count,
     )
 
 
@@ -1137,7 +1261,14 @@ def _format_status_cells(row: StationStatusRow, *, server_queried: bool) -> tupl
             else:
                 records_cell = "yes"
         elif row.recording is False:
-            if row.recording_count is not None and row.expected_count is not None:
+            if row.missing_count is not None and row.missing_count > 0:
+                rec, total = _missing_microphone_total(
+                    missing_count=row.missing_count,
+                    rec_count=row.recording_count,
+                    exp_count=row.expected_count,
+                )
+                records_cell = f"no, missing ({rec}/{total})"
+            elif row.recording_count is not None and row.expected_count is not None:
                 records_cell = f"no ({row.recording_count}/{row.expected_count})"
             else:
                 records_cell = "no"
@@ -1303,6 +1434,7 @@ def _classify_station_for_deliver(
     recording, rec_count, exp_count = _extract_recording_info(
         server_doc, min_expected=st_spec.microphones_expected
     )
+    missing_count = _extract_missing_count(server_doc)
 
     shared_actions = _decide_station_actions(
         summary=summary,
@@ -1315,6 +1447,8 @@ def _classify_station_for_deliver(
         recording=recording,
         rec_count=rec_count,
         exp_count=exp_count,
+        missing_count=missing_count,
+        min_expected=st_spec.microphones_expected,
         redactor=redactor,
     )
     actions_by_kind = {action.kind: action for action in shared_actions}
@@ -2204,6 +2338,7 @@ class FollowResult:
     recording: bool | None
     elapsed_seconds: float
     lines: tuple[str, ...]
+    missing_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to stable JSON keys."""
@@ -2217,6 +2352,7 @@ class FollowResult:
             "slot": self.slot,
             "slot_accepted": self.slot_accepted,
             "recording": self.recording,
+            "missing_count": self.missing_count,
             "elapsed_seconds": round(self.elapsed_seconds, 4),
             "lines": list(self.lines),
         }
@@ -2338,13 +2474,14 @@ def follow_station_first_boot(
     emitted_registered = False
     emitted_seen = False
     emitted_unseen_10m = False
-    last_recording_key: tuple[bool | None, int | None, int | None] | None = None
+    last_recording_key: tuple[bool | None, int | None, int | None, int | None] | None = None
     last_slot_key: tuple[str | None, str | None, bool | None] | None = None
 
     cur_version: str | None = None
     cur_slot: str | None = None
     cur_slot_accepted: bool | None = None
     cur_recording: bool | None = None
+    cur_missing_count: int | None = None
 
     pickup_hint = (
         f"provision.py status {shlex.quote(str(batch_path))} --follow {shlex.quote(clean_name)}"
@@ -2369,6 +2506,7 @@ def follow_station_first_boot(
                     slot=cur_slot,
                     slot_accepted=cur_slot_accepted,
                     recording=cur_recording,
+                    missing_count=cur_missing_count,
                     elapsed_seconds=max(0.0, monotonic() - start),
                     lines=tuple(emitted),
                 )
@@ -2392,6 +2530,7 @@ def follow_station_first_boot(
                     slot=cur_slot,
                     slot_accepted=cur_slot_accepted,
                     recording=cur_recording,
+                    missing_count=cur_missing_count,
                     elapsed_seconds=max(0.0, monotonic() - start),
                     lines=tuple(emitted),
                 )
@@ -2433,8 +2572,10 @@ def follow_station_first_boot(
                     rec, rec_count, exp_count = _extract_recording_info(
                         sdoc, min_expected=min_expected_mics
                     )
+                    missing_count = _extract_missing_count(sdoc)
                     cur_recording = rec
-                    rec_key = (rec, rec_count, exp_count)
+                    cur_missing_count = missing_count
+                    rec_key = (rec, rec_count, exp_count, missing_count)
                     if rec is not None and rec_key != last_recording_key:
                         counts = (
                             f" ({rec_count}/{exp_count})"
@@ -2444,6 +2585,15 @@ def follow_station_first_boot(
                         if rec:
                             last_state = f"recording{counts}"
                             _emit(f"{clean_name}: recording{counts}")
+                        elif missing_count is not None and missing_count > 0:
+                            phrase = _format_missing_microphone_phrase(
+                                missing_count=missing_count,
+                                rec_count=rec_count,
+                                exp_count=exp_count,
+                                min_expected=min_expected_mics,
+                            )
+                            last_state = phrase
+                            _emit(f"{clean_name}: {phrase}")
                         else:
                             last_state = f"not recording{counts}"
                             _emit(f"{clean_name}: not recording{counts}")
@@ -2455,8 +2605,16 @@ def follow_station_first_boot(
                     if (ver is not None or sl is not None) and slot_key != last_slot_key:
                         last_slot_key = slot_key
                         if sl is not None and sl_acc is True:
-                            last_state = f"accepted (version {ver or 'unknown'}, slot {sl})"
-                            _emit(f"{clean_name}: accepted (version {ver or 'unknown'}, slot {sl})")
+                            accepted_text = _format_accepted_follow_text(
+                                version=ver,
+                                slot=sl,
+                                missing_count=missing_count,
+                                rec_count=rec_count,
+                                exp_count=exp_count,
+                                min_expected=min_expected_mics,
+                            )
+                            last_state = accepted_text
+                            _emit(f"{clean_name}: {accepted_text}")
                             return FollowResult(
                                 station_name=clean_name,
                                 station_id=station_id,
@@ -2467,6 +2625,7 @@ def follow_station_first_boot(
                                 slot=cur_slot,
                                 slot_accepted=cur_slot_accepted,
                                 recording=cur_recording,
+                                missing_count=cur_missing_count,
                                 elapsed_seconds=max(0.0, monotonic() - start),
                                 lines=tuple(emitted),
                             )
@@ -2511,6 +2670,7 @@ def follow_station_first_boot(
                     slot=cur_slot,
                     slot_accepted=cur_slot_accepted,
                     recording=cur_recording,
+                    missing_count=cur_missing_count,
                     elapsed_seconds=max(0.0, monotonic() - start),
                     lines=tuple(emitted),
                 )
@@ -2531,6 +2691,7 @@ def follow_station_first_boot(
                     slot=cur_slot,
                     slot_accepted=cur_slot_accepted,
                     recording=cur_recording,
+                    missing_count=cur_missing_count,
                     elapsed_seconds=max(0.0, now_t - start),
                     lines=tuple(emitted),
                 )
@@ -2645,6 +2806,11 @@ class BatchFollowResult:
             "batch_id": self.batch_id,
             "outcome": self.outcome,
             "stations": [s.to_dict() for s in self.stations],
+            "microphone_missing": [
+                s.station_name
+                for s in self.stations
+                if s.missing_count is not None and s.missing_count > 0
+            ],
             "elapsed_seconds": round(self.elapsed_seconds, 4),
             "lines": list(self.lines),
         }
@@ -2798,12 +2964,13 @@ def follow_batch_first_boots(
         emitted_registered: bool = False
         emitted_seen: bool = False
         emitted_unseen_10m: bool = False
-        last_recording_key: tuple[bool | None, int | None, int | None] | None = None
+        last_recording_key: tuple[bool | None, int | None, int | None, int | None] | None = None
         last_slot_key: tuple[str | None, str | None, bool | None] | None = None
         version: str | None = None
         slot: str | None = None
         slot_accepted: bool | None = None
         recording: bool | None = None
+        missing_count: int | None = None
         lines: list[str] | None = None
 
     tracks: list[_Track] = []
@@ -2874,6 +3041,16 @@ def follow_batch_first_boots(
 
     def _finish(overall: FollowOutcome) -> BatchFollowResult:
         elapsed = max(0.0, monotonic() - start)
+        missing_tracks = [
+            tr for tr in tracks if tr.missing_count is not None and tr.missing_count > 0
+        ]
+        if missing_tracks:
+            names = ", ".join(tr.clean_name for tr in missing_tracks)
+            noun = "station" if len(missing_tracks) == 1 else "stations"
+            _emit(
+                f"Batch {spec.batch_id}: microphone missing on {len(missing_tracks)} "
+                f"{noun} ({names}); connect before delivery."
+            )
         st_results: list[FollowResult] = []
         for tr in tracks:
             st_outcome = tr.outcome if tr.done else overall
@@ -2888,6 +3065,7 @@ def follow_batch_first_boots(
                     slot=tr.slot,
                     slot_accepted=tr.slot_accepted,
                     recording=tr.recording,
+                    missing_count=tr.missing_count,
                     elapsed_seconds=elapsed,
                     lines=tuple(tr.lines or ()),
                 )
@@ -2972,8 +3150,10 @@ def follow_batch_first_boots(
                         rec, rec_count, exp_count = _extract_recording_info(
                             sdoc, min_expected=tr.st.microphones_expected
                         )
+                        missing_count = _extract_missing_count(sdoc)
                         tr.recording = rec
-                        rec_key = (rec, rec_count, exp_count)
+                        tr.missing_count = missing_count
+                        rec_key = (rec, rec_count, exp_count, missing_count)
                         if rec is not None and rec_key != tr.last_recording_key:
                             counts = (
                                 f" ({rec_count}/{exp_count})"
@@ -2983,6 +3163,15 @@ def follow_batch_first_boots(
                             if rec:
                                 tr.last_state = f"recording{counts}"
                                 _track_emit(tr, f"{tr.clean_name}: recording{counts}")
+                            elif missing_count is not None and missing_count > 0:
+                                phrase = _format_missing_microphone_phrase(
+                                    missing_count=missing_count,
+                                    rec_count=rec_count,
+                                    exp_count=exp_count,
+                                    min_expected=tr.st.microphones_expected,
+                                )
+                                tr.last_state = phrase
+                                _track_emit(tr, f"{tr.clean_name}: {phrase}")
                             else:
                                 tr.last_state = f"not recording{counts}"
                                 _track_emit(tr, f"{tr.clean_name}: not recording{counts}")
@@ -2994,12 +3183,16 @@ def follow_batch_first_boots(
                         if (ver is not None or sl is not None) and slot_key != tr.last_slot_key:
                             tr.last_slot_key = slot_key
                             if sl is not None and sl_acc is True:
-                                tr.last_state = f"accepted (version {ver or 'unknown'}, slot {sl})"
-                                _track_emit(
-                                    tr,
-                                    f"{tr.clean_name}: accepted "
-                                    f"(version {ver or 'unknown'}, slot {sl})",
+                                accepted_text = _format_accepted_follow_text(
+                                    version=ver,
+                                    slot=sl,
+                                    missing_count=missing_count,
+                                    rec_count=rec_count,
+                                    exp_count=exp_count,
+                                    min_expected=tr.st.microphones_expected,
                                 )
+                                tr.last_state = accepted_text
+                                _track_emit(tr, f"{tr.clean_name}: {accepted_text}")
                                 tr.done = True
                                 tr.outcome = "accepted"
                             elif sl is not None and sl_acc is False:
