@@ -538,3 +538,136 @@ class TestProvisionMissingMicrophoneR6:
         assert outcomes["Shortfall Bench"].status == "stayed_behind"
         assert "microphone missing (1 of 2)" in (outcomes["Shortfall Bench"].reason or "")
         assert "check microphone and recorder" not in (outcomes["Shortfall Bench"].reason or "")
+
+    def test_follow_and_series_summary_name_unplugged_known_mic_and_batch_shortfall(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(
+            tmp_path,
+            [("Unplugged Bench", 1), ("Shortfall Bench", 2)],
+        )
+        unplugged_doc = _station_doc(
+            sids["Unplugged Bench"],
+            name="Unplugged Bench",
+            recording_count=0,
+            expected_count=0,
+            missing_count=0,
+            slot="b",
+            slot_accepted=True,
+            microphones=[
+                {
+                    "id": "01900000-0000-7000-8000-000000000001",
+                    "name": "Mic A",
+                    "enabled": True,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "disconnected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                }
+            ],
+        )
+        shortfall_doc = _station_doc(
+            sids["Shortfall Bench"],
+            name="Shortfall Bench",
+            state="ok",
+            recording_count=1,
+            expected_count=1,
+            missing_count=0,
+            slot="b",
+            slot_accepted=True,
+            microphones=[
+                {
+                    "id": "01900000-0000-7000-8000-000000000002",
+                    "name": "Mic B",
+                    "enabled": True,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "connected",
+                    "recording": {
+                        "state": "recording",
+                        "last_segment_at": "2027-01-02T00:04:50Z",
+                    },
+                }
+            ],
+        )
+
+        # Single-station follow for each case.
+        unplugged_lines: list[str] = []
+        res_unplugged = lifecycle.follow_station_first_boot(
+            station_name="Unplugged Bench",
+            station_id=sids["Unplugged Bench"],
+            host="silvasonic-unplugged-bench",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=1,
+            fleet_transport=lambda _m, _u, _h, _b, _t: (
+                200,
+                {},
+                json.dumps(unplugged_doc).encode("utf-8"),
+            ),
+            progress_fn=unplugged_lines.append,
+            install_sigint_handler=False,
+        )
+        assert res_unplugged.outcome == "accepted"
+        assert any(
+            "accepted, microphone not connected (0 of 1); reconnect it before delivery" in line
+            for line in unplugged_lines
+        ), unplugged_lines
+
+        shortfall_lines: list[str] = []
+        res_shortfall = lifecycle.follow_station_first_boot(
+            station_name="Shortfall Bench",
+            station_id=sids["Shortfall Bench"],
+            host="silvasonic-shortfall-bench",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=2,
+            fleet_transport=lambda _m, _u, _h, _b, _t: (
+                200,
+                {},
+                json.dumps(shortfall_doc).encode("utf-8"),
+            ),
+            progress_fn=shortfall_lines.append,
+            install_sigint_handler=False,
+        )
+        assert res_shortfall.outcome == "accepted"
+        assert any(
+            "accepted, microphone missing (1 of 2); connect it before delivery" in line
+            for line in shortfall_lines
+        ), shortfall_lines
+
+        # Series follow names both in accepted lines, summary line, and JSON.
+        batch_lines: list[str] = []
+        bres = lifecycle.follow_batch_first_boots(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=lambda _m, _u, _h, _b, _t: (
+                200,
+                {},
+                json.dumps({"items": [unplugged_doc, shortfall_doc], "next_cursor": None}).encode(
+                    "utf-8"
+                ),
+            ),
+            progress_fn=batch_lines.append,
+            install_sigint_handler=False,
+        )
+        assert bres.outcome == "accepted"
+        assert any(
+            "Unplugged Bench: accepted, microphone not connected (0 of 1); "
+            "reconnect it before delivery" in line
+            for line in batch_lines
+        ), batch_lines
+        assert any(
+            "Shortfall Bench: accepted, microphone missing (1 of 2); connect it before delivery"
+            in line
+            for line in batch_lines
+        ), batch_lines
+        assert any(
+            "Batch b-mic2:" in line and "Unplugged Bench" in line and "Shortfall Bench" in line
+            for line in batch_lines
+        ), batch_lines
+        assert bres.to_dict()["microphone_missing"] == ["Unplugged Bench", "Shortfall Bench"]
