@@ -498,6 +498,7 @@ class StationStatusRow:
     silent: bool = False
     silent_since: str | None = None
     missing_count: int | None = None
+    min_expected_mics: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to stable JSON keys with UTC RFC 3339 timestamps."""
@@ -1020,6 +1021,7 @@ def _build_station_status_row(
         silent=is_silent,
         silent_since=silent_since,
         missing_count=missing_count,
+        min_expected_mics=min_expected_mics,
     )
 
 
@@ -1266,6 +1268,7 @@ def _format_status_cells(row: StationStatusRow, *, server_queried: bool) -> tupl
                     missing_count=row.missing_count,
                     rec_count=row.recording_count,
                     exp_count=row.expected_count,
+                    min_expected=row.min_expected_mics,
                 )
                 records_cell = f"no, missing ({rec}/{total})"
             elif row.recording_count is not None and row.expected_count is not None:
