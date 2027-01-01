@@ -393,9 +393,18 @@ class TestNoSoundCardAtAllR9:
         loop.set_health(health)
 
         session = AsyncMock()
-        res_empty = MagicMock()
-        res_empty.scalars.return_value.all.return_value = []
-        session.execute = AsyncMock(return_value=res_empty)
+
+        async def fake_execute(stmt: Any) -> MagicMock:
+            res = MagicMock()
+            if "modules" in str(stmt):
+                res.scalars.return_value.all.return_value = [
+                    Module(id=w, enabled=False) for w in WORKER_MODULES
+                ]
+            else:
+                res.scalars.return_value.all.return_value = []
+            return res
+
+        session.execute = AsyncMock(side_effect=fake_execute)
         with (
             patch("silvasonic.controller.native_reconciler.get_session") as get_session,
             capture_logs() as logs,
@@ -507,9 +516,18 @@ class TestNoSoundCardAtAllR9:
             sys_sound_path=sys_sound,
         )
         session = AsyncMock()
-        res_empty = MagicMock()
-        res_empty.scalars.return_value.all.return_value = []
-        session.execute = AsyncMock(return_value=res_empty)
+
+        async def fake_execute(stmt: Any) -> MagicMock:
+            res = MagicMock()
+            if "modules" in str(stmt):
+                res.scalars.return_value.all.return_value = [
+                    Module(id=w, enabled=False) for w in WORKER_MODULES
+                ]
+            else:
+                res.scalars.return_value.all.return_value = []
+            return res
+
+        session.execute = AsyncMock(side_effect=fake_execute)
 
         with (
             patch(
@@ -544,5 +562,6 @@ class TestNoSoundCardAtAllR9:
         warn_or_err = [e for e in logs if e.get("log_level") in ("warning", "error", "critical")]
         assert warn_or_err == [], f"unexpected warnings/errors: {warn_or_err}"
         assert any(
-            e.get("event") == "controller.initial_scan" and e.get("devices_found") == 0 for e in logs
+            e.get("event") == "controller.initial_scan" and e.get("devices_found") == 0
+            for e in logs
         )
