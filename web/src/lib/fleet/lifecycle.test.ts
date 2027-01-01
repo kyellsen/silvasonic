@@ -290,8 +290,20 @@ describe("deliveryWarnings", () => {
       },
     });
     const zeroWarnings = deliveryWarnings(silentZero);
-    expect(zeroWarnings.length).toBeGreaterThan(0);
-    expect(deliveryWarningText(zeroWarnings[0] as never)).toBeTruthy();
+    expect(zeroWarnings).toEqual([{ kind: "none_recording" }]);
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(deliveryWarningText({ kind: "none_recording" })).toBe(
+        "No microphone is recording on this station.",
+      );
+      i18n.locale = "de";
+      expect(deliveryWarningText({ kind: "none_recording" })).toBe(
+        "Auf dieser Station nimmt kein Mikrofon auf.",
+      );
+    } finally {
+      i18n.locale = previous;
+    }
   });
 });
 
