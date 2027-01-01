@@ -703,3 +703,403 @@ class TestR11UnitsBuildImageAndCompatibility:
         assert (
             "usr/local/libexec/silvasonic_slot/usb_audio.py" in build_image._REQUIRED_SLOT_LIB_FILES
         )
+
+
+# ── Review 1 Findings 3, 5, 7 & R8 udev hotplug evaluation ───────────────────
+
+
+def _evaluate_run_udev_rules(
+    rule_text: str,
+    *,
+    action: str,
+    chain: list[tuple[str, str]],
+    env: dict[str, str],
+) -> list[str]:
+    """Evaluate udev rule lines matching ACTION/SUBSYSTEM/KERNEL/SUBSYSTEMS/ENV -> RUN+=."""
+    import fnmatch
+    import re
+
+    token_re = re.compile(
+        r'(?P<key>[A-Z]+)(?:\{(?P<attr>[^}]+)\})?(?P<op>==|!=|\+=|=)"(?P<value>(?:\\.|[^"\\])*)"'
+    )
+    rules: list[list[tuple[str, str | None, str, str]]] = []
+    labels: dict[str, int] = {}
+    for raw_line in rule_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        toks = [
+            (m.group("key"), m.group("attr"), m.group("op"), m.group("value"))
+            for m in token_re.finditer(line)
+        ]
+        assert toks, f"unparsed rule line: {line!r}"
+        if len(toks) == 1 and toks[0][0] == "LABEL":
+            labels[toks[0][3]] = len(rules)
+        rules.append(toks)
+
+    def _match_pat(actual: str, pat: str) -> bool:
+        return any(fnmatch.fnmatchcase(actual, branch) for branch in pat.split("|"))
+
+    dev_subsys, dev_kernel = chain[0]
+    runs: list[str] = []
+    idx = 0
+    while idx < len(rules):
+        toks = rules[idx]
+        if len(toks) == 1 and toks[0][0] == "LABEL":
+            idx += 1
+            continue
+        matched = True
+        for key, attr, op, val in toks:
+            if key == "ACTION":
+                ok = _match_pat(action, val)
+            elif key == "SUBSYSTEM":
+                ok = _match_pat(dev_subsys, val)
+            elif key == "KERNEL":
+                ok = _match_pat(dev_kernel, val)
+            elif key == "SUBSYSTEMS":
+                ok = any(_match_pat(sub, val) for sub, _k in chain)
+            elif key == "ENV" and op in ("==", "!="):
+                ok = _match_pat(env.get(attr or "", ""), val)
+            else:
+                continue
+            if op == "!=":
+                ok = not ok
+            if not ok:
+                matched = False
+                break
+        if not matched:
+            idx += 1
+            continue
+        goto_label: str | None = None
+        for key, _attr, op, val in toks:
+            if key == "RUN" and op == "+=":
+                runs.append(val)
+            elif key == "GOTO" and op == "=":
+                goto_label = val
+        idx = labels[goto_label] if goto_label is not None else idx + 1
+    return runs
+
+
+class TestReview1HardwareFindings:
+    """Tests for review_1 Findings 3, 5, 7, systemd timer condition, and R8 udev behaviour."""
+
+    def test_sigterm_during_decode_does_not_record_fail_and_keeps_timer(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 3: SIGTERM during verify_microphone decode leaves file untouched and timer on."""
+        import os
+        import signal
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "f3-sigterm")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_path)
+        before_bytes = hw_path.read_bytes()
+
+        cmds_seen: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            cmds_seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+        env = fx.build_env()
+
+        def _killed_analyzer(_seg: Path) -> dict[str, object]:
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise RuntimeError("corrupt or unreadable audio segment (decoder exited -15)")
+
+        env.signal_analyzer = _killed_analyzer
+        outcome = verify_microphone(env, hardware_check_path=hw_path, install_signal_handlers=True)
+        assert outcome["action"] == "interrupted", outcome
+        assert hw_path.read_bytes() == before_bytes
+        assert not any(
+            cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in cmds_seen
+        ), cmds_seen
+
+    def test_verify_microphone_budget_shorter_than_unit_timeout_and_no_condition_stall(
+        self,
+    ) -> None:
+        """Finding 3 & timer: internal budget < TimeoutStartSec and no ConditionPathExists."""
+        import re
+
+        from silvasonic_hardware import bench
+
+        svc = (
+            ROOT
+            / "deploy"
+            / "slot"
+            / "etc"
+            / "systemd"
+            / "system"
+            / "silvasonic-hardware-mic-verify.service"
+        )
+        svc_text = svc.read_text(encoding="utf-8")
+        m = re.search(r"^TimeoutStartSec=(\d+)s?$", svc_text, re.MULTILINE)
+        assert m is not None, svc_text
+        timeout_s = float(m.group(1))
+        assert hasattr(bench, "MIC_VERIFY_BUDGET_SECONDS")
+        assert 0.0 < bench.MIC_VERIFY_BUDGET_SECONDS < timeout_s
+        # Without ConditionPathExists=, OnUnitActiveSec=1min keeps re-arming before bench writes.
+        active_lines = [
+            ln.strip()
+            for ln in svc_text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        assert not any(ln.startswith("ConditionPathExists=") for ln in active_lines)
+
+    def test_failed_mic_unplugged_then_replaced_with_good_mic_verifies_automatically(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 5: durable fail -> unplug resets to missing + starts timer -> good mic -> ok."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "f5-replace")
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        doc = _seed_missing_hardware_check(hw_path)
+        raw_checks = doc["checks"]
+        assert isinstance(raw_checks, list)
+        checks = list(raw_checks)
+        for idx, item in enumerate(checks):
+            if isinstance(item, dict) and item.get("name") == "microphone":
+                checks[idx] = {
+                    "name": "microphone",
+                    "status": "fail",
+                    "summary": "constant/stuck signal",
+                    "remedy": "replace the microphone",
+                    "details": {"expected_count": 1, "found_count": 1},
+                }
+        doc["checks"] = checks
+        doc["overall"] = "fail"
+        hw_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+        cmds_seen: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            cmds_seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+
+        # 1. While the bad microphone is STILL connected (1 USB audio device), do not loop/reset.
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        env = fx.build_env()
+        still_plugged = verify_microphone(env, hardware_check_path=hw_path)
+        assert still_plugged["action"] == "not_missing"
+        assert json.loads(hw_path.read_text(encoding="utf-8"))["overall"] == "fail"
+
+        # 2. Bad microphone is unplugged (0 USB audio devices) -> transitions back to missing.
+        cmds_seen.clear()
+        _add_usb_root_hub(fx, audio_devices=())
+        unplugged = verify_microphone(env, hardware_check_path=hw_path)
+        assert unplugged["action"] == "reset_to_missing", unplugged
+        mid_doc = json.loads(hw_path.read_text(encoding="utf-8"))
+        assert mid_doc["overall"] == "warn"
+        mid_mic = next(c for c in mid_doc["checks"] if c["name"] == "microphone")
+        assert mid_mic["status"] == "warn"
+        assert mid_mic["details"]["code"] == "microphone_missing"
+        assert any(
+            cmd[:2] == ["systemctl", "start"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in cmds_seen
+        ), cmds_seen
+
+        # 3. Good replacement microphone plugged in and recording -> proves ok and stops timer.
+        cmds_seen.clear()
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        verified = verify_microphone(env, hardware_check_path=hw_path)
+        assert verified["action"] == "verified", verified
+        assert verified["microphone_status"] == "ok"
+        assert verified["overall"] == "ok"
+        status_doc = json.loads((fx.run_dir / "status.json").read_text(encoding="utf-8"))
+        assert status_doc["microphones"]["verified"] is True
+
+    def test_validate_slot_root_units_and_check_root_static_catch_every_mic1_regression(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 7: behavioral mutation tests proving R11 unit, limit, udev, and lib checks."""
+        import shutil
+
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import build_image
+        from silvasonic_slot import units
+
+        from tests.unit.test_build_image import _make_clean_fabricated_root
+
+        base = _make_clean_fabricated_root(tmp_path / "r11-clean", arch="amd64")
+        assert build_image.check_root_static(base, arch="amd64", check_fstab_generator=False) == []
+        assert units.validate_slot_root_units(base) == []
+
+        def _clone(name: str) -> Path:
+            dest = tmp_path / name
+            shutil.copytree(base, dest, symlinks=True)
+            return dest
+
+        svc_rel = Path("etc/systemd/system/silvasonic-hardware-mic-verify.service")
+
+        # 1. Drop MemoryMax=
+        r_mem = _clone("no-mem")
+        (r_mem / svc_rel).write_text(
+            "\n".join(
+                ln
+                for ln in (r_mem / svc_rel).read_text(encoding="utf-8").splitlines()
+                if not ln.startswith("MemoryMax=")
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        assert any("MemoryMax" in f for f in units.validate_slot_root_units(r_mem))
+        assert any(
+            "MemoryMax" in f
+            for f in build_image.check_root_static(r_mem, arch="amd64", check_fstab_generator=False)
+        )
+
+        # 2. Drop CPUQuota= and CPUWeight=
+        r_cpu = _clone("no-cpu")
+        (r_cpu / svc_rel).write_text(
+            "\n".join(
+                ln
+                for ln in (r_cpu / svc_rel).read_text(encoding="utf-8").splitlines()
+                if not ln.startswith(("CPUQuota=", "CPUWeight="))
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        assert any("CPU" in f for f in units.validate_slot_root_units(r_cpu))
+        assert any(
+            "CPU" in f
+            for f in build_image.check_root_static(r_cpu, arch="amd64", check_fstab_generator=False)
+        )
+
+        # 3. Lower OOMScoreAdjust below 400
+        r_oom = _clone("low-oom")
+        (r_oom / svc_rel).write_text(
+            (r_oom / svc_rel)
+            .read_text(encoding="utf-8")
+            .replace("OOMScoreAdjust=500", "OOMScoreAdjust=100"),
+            encoding="utf-8",
+        )
+        assert any("OOMScoreAdjust" in f for f in units.validate_slot_root_units(r_oom))
+
+        # 4. Add FailureAction=reboot
+        r_fa = _clone("with-fa")
+        (r_fa / svc_rel).write_text(
+            (r_fa / svc_rel)
+            .read_text(encoding="utf-8")
+            .replace("[Unit]\n", "[Unit]\nFailureAction=reboot\n"),
+            encoding="utf-8",
+        )
+        assert any("FailureAction" in f for f in units.validate_slot_root_units(r_fa))
+
+        # 5. Add Before=silvasonic-recorder@.service
+        r_bef = _clone("with-before")
+        (r_bef / svc_rel).write_text(
+            (r_bef / svc_rel)
+            .read_text(encoding="utf-8")
+            .replace("[Unit]\n", "[Unit]\nBefore=silvasonic-recorder@.service\n"),
+            encoding="utf-8",
+        )
+        assert any("Before=" in f for f in units.validate_slot_root_units(r_bef))
+
+        # 6. Remove timer unit
+        r_tmr = _clone("no-timer")
+        (r_tmr / "etc/systemd/system/silvasonic-hardware-mic-verify.timer").unlink()
+        assert any(
+            "silvasonic-hardware-mic-verify.timer" in f
+            for f in build_image.check_root_static(r_tmr, arch="amd64", check_fstab_generator=False)
+        )
+
+        # 7. Remove timer enablement symlink
+        r_lnk = _clone("no-timer-link")
+        (
+            r_lnk / "etc/systemd/system/timers.target.wants/silvasonic-hardware-mic-verify.timer"
+        ).unlink()
+        assert any(
+            "silvasonic-hardware-mic-verify.timer" in f
+            for f in build_image.check_root_static(r_lnk, arch="amd64", check_fstab_generator=False)
+        )
+
+        # 8. Remove udev rule
+        r_udev = _clone("no-udev")
+        (r_udev / "etc/udev/rules.d/95-silvasonic-hardware-inventory.rules").unlink()
+        assert any(
+            "95-silvasonic-hardware-inventory.rules" in f
+            for f in build_image.check_root_static(
+                r_udev, arch="amd64", check_fstab_generator=False
+            )
+        )
+
+        # 9. Remove usb_audio.py
+        r_lib = _clone("no-usb-lib")
+        (r_lib / "usr/local/libexec/silvasonic_slot/usb_audio.py").unlink()
+        assert any(
+            "usb_audio.py" in f
+            for f in build_image.check_root_static(r_lib, arch="amd64", check_fstab_generator=False)
+        )
+
+    def test_hotplug_udev_rule_matches_usb_audio_and_sound_cards_only(self) -> None:
+        """R8 & Finding 5: udev rule triggers inventory (and mic-verify on remove) cleanly."""
+        rule_path = (
+            ROOT
+            / "deploy"
+            / "slot"
+            / "etc"
+            / "udev"
+            / "rules.d"
+            / "95-silvasonic-hardware-inventory.rules"
+        )
+        text = rule_path.read_text(encoding="utf-8")
+
+        # 1. USB audio interface add -> inventory refresh only.
+        runs_add = _evaluate_run_udev_rules(
+            text,
+            action="add",
+            chain=[("usb", "1-1:1.0"), ("usb", "1-1"), ("usb", "usb1")],
+            env={"DEVTYPE": "usb_interface", "INTERFACE": "1/1/0"},
+        )
+        assert any("silvasonic-hardware-inventory.service" in r for r in runs_add), runs_add
+
+        # 2. USB audio interface remove -> inventory refresh AND mic-verify (for Finding 5 reset).
+        runs_rem = _evaluate_run_udev_rules(
+            text,
+            action="remove",
+            chain=[("usb", "1-1:1.0"), ("usb", "1-1"), ("usb", "usb1")],
+            env={"DEVTYPE": "usb_interface", "INTERFACE": "1/1/0"},
+        )
+        assert any("silvasonic-hardware-inventory.service" in r for r in runs_rem), runs_rem
+        assert any("silvasonic-hardware-mic-verify.service" in r for r in runs_rem), runs_rem
+
+        # 3. Non-audio USB interface (HID class 3) -> ignored.
+        runs_hid = _evaluate_run_udev_rules(
+            text,
+            action="add",
+            chain=[("usb", "1-2:1.0"), ("usb", "1-2"), ("usb", "usb1")],
+            env={"DEVTYPE": "usb_interface", "INTERFACE": "3/1/1"},
+        )
+        assert runs_hid == []
+
+        # 4. USB sound card initialized -> inventory refresh.
+        runs_snd = _evaluate_run_udev_rules(
+            text,
+            action="change",
+            chain=[("sound", "card0"), ("usb", "1-1:1.0"), ("usb", "1-1"), ("usb", "usb1")],
+            env={"SOUND_INITIALIZED": "1"},
+        )
+        assert any("silvasonic-hardware-inventory.service" in r for r in runs_snd), runs_snd
+
+        # 5. Platform HDMI sound card -> ignored on add/change.
+        runs_hdmi = _evaluate_run_udev_rules(
+            text,
+            action="change",
+            chain=[("sound", "card1"), ("platform", "vc4-hdmi-0")],
+            env={"SOUND_INITIALIZED": "1"},
+        )
+        assert runs_hdmi == []
+
+        # 6. Sound card remove -> inventory refresh.
+        runs_snd_rem = _evaluate_run_udev_rules(
+            text,
+            action="remove",
+            chain=[("sound", "card0"), ("usb", "1-1:1.0")],
+            env={},
+        )
+        assert any("silvasonic-hardware-inventory.service" in r for r in runs_snd_rem), runs_snd_rem
