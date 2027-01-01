@@ -418,3 +418,42 @@ class TestProvisionMissingMicrophoneR6:
             for line in emitted
         ), emitted
         assert bres.to_dict()["microphone_missing"] == ["No Mic Yet"]
+
+    def test_status_table_and_action_use_same_total_when_batch_expects_two(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [("Two Expected", 2)])
+        docs = [
+            _station_doc(
+                sids["Two Expected"],
+                name="Two Expected",
+                recording_count=0,
+                expected_count=0,
+                missing_count=1,
+            ),
+        ]
+
+        def _transport(
+            method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            assert method == "GET"
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            return 200, {}, json.dumps({"items": docs, "next_cursor": None}).encode("utf-8")
+
+        report = lifecycle.inspect_batch_status(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            now=dt.datetime(2027, 1, 2, 0, 12, 0, tzinfo=dt.UTC),
+        )
+        formatted = lifecycle.format_status_report(report)
+        assert "no, missing (0/2)" in formatted
+        assert "microphone missing (0 of 2)" in formatted
+        assert "no, missing (0/1)" not in formatted
