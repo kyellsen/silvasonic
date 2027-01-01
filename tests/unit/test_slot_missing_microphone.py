@@ -1187,3 +1187,191 @@ class TestReview1SlotFindings:
         st = read_state(h.state_path)
         assert st is not None and st.pending_trial is not None
         assert set(st.pending_trial.recorders.keys()) == {"mic0"}
+
+
+# ── Review 2 Findings 2, 3, 4, 5 ─────────────────────────────────────────────
+
+
+class TestReview2SlotFindings:
+    """Tests reproducing review_2 Findings 2, 3, 4, and 5."""
+
+    @pytest.mark.parametrize("extra_kind", ["starting", "invalid_status"])
+    def test_extra_nonrecording_unit_does_not_block_arming_when_expected_count_records(
+        self, tmp_path: Path, extra_kind: str
+    ) -> None:
+        """Finding 2: expected 1, mic_new records, leftover mic_old non-recording -> arms."""
+        from silvasonic_slot.state import read_state
+
+        h = _make_provisioned_harness(
+            tmp_path / f"r2-f2-{extra_kind}", microphones_expected=1, with_recorder=False
+        )
+        h.set_recorder("mic_new", state="recording")
+        if extra_kind == "starting":
+            h.set_recorder("mic_old", state="starting", segments_promoted=0)
+        else:
+            # Active unit whose status file is unreadable / missing.
+            h.recorder_active["silvasonic-recorder@mic_old.service"] = True
+            h.recorder_pids["silvasonic-recorder@mic_old.service"] = 2099
+            h.recorder_exes[2099] = f"/opt/silvasonic/releases/{h.release}/bin/silvasonic-recorder"
+            h.recorder_docs["mic_old"] = None
+
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=30.0)
+        _attach_usb_probe(sw, readable=True, usb_audio_count=1, alsa_capture_count=1, clock=clock)
+
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+        assert fb.get("missing_microphones", 0) == 0
+        st = read_state(h.state_path)
+        assert st is not None and st.pending_trial is not None
+        assert set(st.pending_trial.recorders.keys()) == {"mic_new"}
+
+    def test_late_connected_mic_that_never_records_shows_connected_not_missing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Finding 3: connected late mic that hasn't verified must not say 'connect the mic'."""
+        from silvasonic_slot.cli import _emit
+
+        h = _make_provisioned_harness(
+            tmp_path / "r2-f3-late-broken", microphones_expected=1, with_recorder=False
+        )
+        # Station was accepted without a microphone: mark removed, hardware-check says missing.
+        h.provisioned_path.unlink()
+        hw_path = h.data_dir / "update" / "hardware-check.json"
+        hw_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "overall": "warn",
+                    "expected": {"microphones_expected": 1},
+                    "checks": [
+                        {
+                            "name": "microphone",
+                            "status": "warn",
+                            "summary": "missing (0 of 1 connected)",
+                            "remedy": "connect the microphone; recording starts by itself",
+                            "details": {
+                                "code": "microphone_missing",
+                                "expected_count": 1,
+                                "found_count": 0,
+                                "missing_count": 1,
+                            },
+                        }
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Now a broken microphone is connected (USB audio present=1, ALSA=0, not recording).
+        sw = h.make_switcher()
+        _attach_usb_probe(sw, readable=True, usb_audio_count=1, alsa_capture_count=0)
+        st = sw.status()
+        assert st["microphone"]["state"] == "unverified"
+        assert st["microphone"]["present"] == 1
+        assert st["microphone"]["expected"] == 1
+
+        _emit(st, as_json=False)
+        out = capsys.readouterr().out
+        assert "connect the microphone" not in out.lower(), out
+        assert "missing (0 of 1" not in out.lower(), out
+        mic_lines = [ln for ln in out.splitlines() if ln.startswith("microphone:")]
+        assert len(mic_lines) == 1, out
+        assert "connected (1 of 1" in mic_lines[0].lower(), mic_lines[0]
+        assert "not yet" in mic_lines[0].lower() or "unverified" in mic_lines[0].lower()
+
+    def test_mic_plugged_in_last_seconds_of_check1_gets_bounded_grace_and_passes(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 4: mic plugged in near Check 1 deadline gets bounded grace; broken fails."""
+        from silvasonic_slot.usb_audio import UsbAudioProbe
+
+        # 1. Healthy mic arrives right before Check 1's 60 s limit and records 15 s later -> pass.
+        h = _make_provisioned_harness(
+            tmp_path / "r2-f4-late-ok", microphones_expected=1, with_recorder=False
+        )
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=10.0)
+        usb_state = {"usb": 0, "alsa": 0}
+
+        def _poll_sleep() -> None:
+            clock.sleep()
+            if clock.now == 60.0:
+                # Plugged in right at the end of Check 1: USB visible, Recorder still starting.
+                usb_state["usb"] = 1
+                usb_state["alsa"] = 1
+                h.set_recorder("mic0", state="starting", segments_promoted=0)
+            elif clock.now == 80.0:
+                # 20 s after plug-in: Recorder promotes its first segment.
+                h.set_recorder("mic0", state="recording", segments_promoted=1)
+
+        sw._env.monotonic = clock.monotonic
+        sw._env.poll_sleep = _poll_sleep
+        sw._env.probe_usb_audio = lambda: UsbAudioProbe(
+            readable=True, audio_device_count=usb_state["usb"], root_hub_count=1
+        )
+        sw._env.count_alsa_capture_cards = lambda: (usb_state["alsa"], "ok")
+
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+        assert fb.get("missing_microphones", 0) == 0
+
+        # 2. Control: broken mic plugged in right before limit that NEVER records -> still fails.
+        h_bad = _make_provisioned_harness(
+            tmp_path / "r2-f4-late-broken", microphones_expected=1, with_recorder=False
+        )
+        sw_bad = h_bad.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock_bad = _FakeClock(step=10.0)
+        usb_bad = {"usb": 0, "alsa": 0}
+
+        def _poll_sleep_bad() -> None:
+            clock_bad.sleep()
+            if clock_bad.now == 60.0:
+                usb_bad["usb"] = 1
+                usb_bad["alsa"] = 1
+                h_bad.set_recorder("mic0", state="starting", segments_promoted=0)
+
+        sw_bad._env.monotonic = clock_bad.monotonic
+        sw_bad._env.poll_sleep = _poll_sleep_bad
+        sw_bad._env.probe_usb_audio = lambda: UsbAudioProbe(
+            readable=True, audio_device_count=usb_bad["usb"], root_hub_count=1
+        )
+        sw_bad._env.count_alsa_capture_cards = lambda: (usb_bad["alsa"], "ok")
+
+        fb_bad = sw_bad.first_boot()
+        assert fb_bad["result"] == "failed", fb_bad
+        assert fb_bad["failed_check"] == "check1_recorder"
+        assert clock_bad.now <= 130.0
+
+    def test_missing_microphone_journal_notice_emitted_before_boot_arm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 5: missing-microphone notice MUST be emitted BEFORE self._boot.arm()."""
+        h = _make_provisioned_harness(
+            tmp_path / "r2-f5-notice-order", microphones_expected=1, with_recorder=False
+        )
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=30.0)
+        _attach_usb_probe(sw, readable=True, usb_audio_count=0, alsa_capture_count=0, clock=clock)
+
+        events: list[tuple[str, str]] = []
+        sw._cfg.notice_sink = lambda msg: events.append(("notice", msg))
+        orig_arm = h.boot_backend.arm
+
+        def _recording_arm(slot: Any) -> None:
+            events.append(("arm", str(slot)))
+            orig_arm(slot)
+
+        monkeypatch.setattr(h.boot_backend, "arm", _recording_arm)
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+
+        arm_idx = next(i for i, ev in enumerate(events) if ev[0] == "arm")
+        mic_notice_indices = [
+            i
+            for i, (kind, msg) in enumerate(events)
+            if kind == "notice" and "missing microphone" in msg.lower()
+        ]
+        assert mic_notice_indices, f"missing-mic notice not emitted: {events}"
+        assert all(idx < arm_idx for idx in mic_notice_indices), events
