@@ -1,4 +1,4 @@
-"""VM rehearsal cases N1 and N9 for first-boot acceptance and slot-B trial (ADR-0057 §2.10, ND5).
+"""VM rehearsal cases for first-boot acceptance, slot-B trial, and missing mic (ADR-0057 §2.10).
 
 Exercises ``silvasonic-slot-first-boot.service`` and ``/data/update/provisioned.json``
 on the Pi 5 firmware stand-in VM rig (`tests/vm/`):
@@ -11,15 +11,23 @@ on the Pi 5 firmware stand-in VM rig (`tests/vm/`):
   Control (mark omitted): no first-boot acceptance runs and slot B is never
   tried. *(Blank-disk layout across the four card/SSD sizes from ND3 and fleet
   server ``prepared`` / ``software.slot`` checks join in ND8.)*
-- **N9 (ND5 scope):** On a provisioned disk whose Recorder unit is masked,
-  ``silvasonic-slot-first-boot.service`` fails cleanly and the guest does NOT
-  reboot within both acceptance limits plus 60 s, the mark records failure,
-  ``silvasonic-slot status`` reports it in one line, and unmasking the Recorder
-  followed by ``silvasonic-slot activate`` completes the slot-B trial and
-  removes the mark. Seeded-fault control: giving
+- **N9 (ND5 + mic1 R6/R13 scope):** On a provisioned disk whose virtual USB
+  microphone IS present under D2 (``bInterfaceClass == 01``) while the Recorder
+  unit is masked, ``silvasonic-slot-first-boot.service`` fails cleanly and the
+  guest does NOT reboot within both acceptance limits plus 60 s, the mark
+  records failure, ``silvasonic-slot status`` reports it in one line, and
+  unmasking the Recorder lets the next plain boot retry automatically (R6),
+  arm and confirm slot B, and remove the mark. Seeded-fault control: giving
   ``silvasonic-slot-first-boot.service`` ``FailureAction=reboot`` causes the
   guest to reboot once on first-boot failure instead of staying up on slot A.
-  *(Console display joins in ND7/ND8.)*
+- **MIC1 (mic1 R13 scope):** A provisioned disk with ``microphones_expected: 1``
+  and no microphone attached (``vhci_hcd`` root hub present, ``vm-usb-mic.service``
+  masked) ends accepted on slot B with both slots confirmed, mark removed,
+  ``hardware-check.json`` warning ``microphone_missing``, runtime ``status.json``
+  showing ``audio_devices: []`` and ``microphones.missing == 1``, and
+  ``silvasonic-slot status`` surfacing the missing microphone. Control: when the
+  virtual USB microphone is present but its Recorder fails to record, acceptance
+  still fails on ``check1_recorder`` without arming slot B or rebooting.
 
 Requires KVM and prepared slot rehearsal images (``just build-vm-slots``).
 """
@@ -114,10 +122,31 @@ def _render_first_boot_vm_dropin(
 
 
 def _render_hardware_inventory_vm_dropin(*, arch: str) -> bytes | None:
-    """Render ``90-vm.conf`` for ``silvasonic-hardware-inventory.service`` on non-arm64 VMs."""
+    """Render ``90-vm.conf`` for hardware inventory/verify services on non-arm64 VMs."""
     if arch == "arm64":
         return None
     return b"[Service]\nEnvironment=SILVASONIC_HARDWARE_DT_ROOT=/run/silvasonic-dt\n"
+
+
+def _assert_guest_has_usb_audio_class(vm: SlotRehearsalVm) -> None:
+    """Assert the guest sysfs exposes >= 1 USB root hub and >= 1 audio-class (01) interface."""
+    res = vm.exec(
+        [
+            "python3",
+            "-c",
+            (
+                "import pathlib, sys; "
+                "root = pathlib.Path('/sys/bus/usb/devices'); "
+                "hubs = [p.name for p in root.iterdir() if p.name.startswith('usb')]; "
+                "audio = [p.parent.name for p in root.glob('*/bInterfaceClass') "
+                "if p.read_text().strip().lower() == '01']; "
+                "print(f'hubs={hubs} audio={audio}'); "
+                "sys.exit(0 if hubs and audio else 1)"
+            ),
+        ],
+        check=True,
+    )
+    assert "audio=[" in res.stdout and "audio=[]" not in res.stdout, res.stdout
 
 
 def _build_provisioned_vm_disk(
@@ -131,6 +160,8 @@ def _build_provisioned_vm_disk(
     recording_timeout_s: int | None = None,
     confirm_timeout_s: int | None = None,
     mask_recorder_on_slot_a: bool = False,
+    mask_vm_usb_mic: bool = False,
+    recorder_dropin_on_slot_a: bytes | None = None,
     first_boot_failure_action: str | None = None,
 ) -> Path:
     """Assemble a two-slot VM disk matching ADR-0057 §2.5 (slot A confirmed, slot B written)."""
@@ -169,14 +200,27 @@ def _build_provisioned_vm_disk(
     dropin_path = "/etc/systemd/system/silvasonic-slot-first-boot.service.d/90-vm.conf"
     inv_dropin_bytes = _render_hardware_inventory_vm_dropin(arch=slot_rehearsal.arch)
     inv_dropin_path = "/etc/systemd/system/silvasonic-hardware-inventory.service.d/90-vm.conf"
+    verify_dropin_path = "/etc/systemd/system/silvasonic-hardware-mic-verify.service.d/90-vm.conf"
     for root_part in ("root-a", "root-b"):
         extra_files: dict[str, bytes] = {dropin_path: dropin_bytes}
+        extra_symlinks: list[tuple[str, str]] = []
         if inv_dropin_bytes is not None:
             extra_files[inv_dropin_path] = inv_dropin_bytes
+            extra_files[verify_dropin_path] = inv_dropin_bytes
+        if mask_vm_usb_mic:
+            # Keep vhci_hcd loaded so /sys/bus/usb/devices exposes a readable USB root hub
+            # (usb1) with zero audio-class devices, matching a Pi 5 without a microphone (D2).
+            extra_files["/etc/modules-load.d/99-vm-usb-hub.conf"] = b"vhci_hcd\n"
+            extra_symlinks.append(("/etc/systemd/system/vm-usb-mic.service", "/dev/null"))
+        if recorder_dropin_on_slot_a is not None and root_part == "root-a":
+            extra_files["/etc/systemd/system/silvasonic-recorder@.service.d/99-vm-fault.conf"] = (
+                recorder_dropin_on_slot_a
+            )
         inject_root_files(
             disk,
             root_part,
             files=extra_files,
+            symlinks=extra_symlinks,
         )
     if mask_recorder_on_slot_a:
         mask_recorder_unit_on_disk(disk, "root-a")
@@ -317,6 +361,10 @@ def test_case_n9_masked_recorder_fails_without_reboot_loop_and_seeded_fault(
     boot_id_after = vm.exec(["cat", "/proc/sys/kernel/random/boot_id"], check=True).stdout.strip()
     assert boot_id_after == boot_id_before, "guest rebooted after failed first-boot acceptance"
 
+    # R13 / D2: confirm the VM rig actually presents a USB audio-class device so the masked
+    # Recorder is judged as a defect (not a missing microphone).
+    _assert_guest_has_usb_audio_class(vm)
+
     # Mark records failure, log names check1_recorder, and status says it in one line.
     mark_doc = json.loads(vm.exec(["cat", "/data/update/provisioned.json"], check=True).stdout)
     assert mark_doc["state"] == "failed"
@@ -328,15 +376,13 @@ def test_case_n9_masked_recorder_fails_without_reboot_loop_and_seeded_fault(
     assert "failed" in fb_lines[0] and "check1_recorder" in fb_lines[0]
 
     # Shut down, unmask the Recorder on root-a by restoring its saved unit file, boot plainly:
-    # first-boot MUST NOT re-arm by itself; operator `silvasonic-slot activate` completes slot B.
+    # under mic1 R6, `check1_recorder` retries automatically on the next plain boot, passes
+    # acceptance on slot A, and reboots into the slot-B trial without manual SSH activation.
     vm.shutdown(timeout=60.0)
     unmask_recorder_unit_on_disk(disk_n9, "root-a", saved_recorder_unit)
-    plan_a2 = vm.start(boot_timeout=180.0, wait_systemd=True)
+    plan_a2 = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
     assert (plan_a2.partition_index, plan_a2.tryboot) == (3, False)
-    vm.wait_for_recorder_segment_after_boot(timeout=120.0)
-    assert vm.slot_status()["booted_slot"] == "a"
-    vm.slot_cmd("activate", timeout=180.0, check=True)
-    assert vm.wait_for_exit(timeout=120.0).exit_kind == "guest_reset"
+    assert vm.wait_for_exit(timeout=240.0).exit_kind == "guest_reset"
 
     plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
     assert (plan_b.partition_index, plan_b.tryboot) == (4, True)
@@ -475,3 +521,140 @@ def test_case_hw1_first_boot_hardware_bench_passes_and_seeded_fail_blocks_trial(
     plain_fail = vm_fail.slot_cmd("status", json_output=False, check=True).stdout
     assert "fan:" in plain_fail and "fan header" in plain_fail
     vm_fail.shutdown(timeout=60.0)
+
+
+@pytest.mark.timeout(600)
+def test_case_mic1_missing_microphone_accepted_and_shown(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case MIC1a (ADR-0057 §2.6, mic1 R13): missing mic still confirms slot B and shows state."""
+    disk_missing = _build_provisioned_vm_disk(
+        slot_rehearsal,
+        tmp_path / "mic1-missing",
+        disk_name="mic1-missing",
+        with_mark=True,
+        microphones_expected=1,
+        hardware_expected=_VM_DEFAULT_HARDWARE_EXPECTED,
+        recording_timeout_s=20,
+        confirm_timeout_s=60,
+        mask_vm_usb_mic=True,
+    )
+    vm = open_rehearsal_vm(disk_missing, case_name="case-mic1-missing")
+    plan_a = vm.start(boot_timeout=180.0, wait_ssh=False, wait_systemd=False)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+
+    # Slot A accepts with 1 missing microphone, runs bench (microphone warn), and reboots to B.
+    rec_a = vm.wait_for_exit(timeout=300.0)
+    assert rec_a.exit_kind == "guest_reset", rec_a
+
+    plan_b = vm.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_b.partition_index, plan_b.tryboot) == (4, True)
+
+    status_b = vm.wait_for_trial_confirmation(timeout=180.0)
+    assert status_b["confirmed_slot"] == "b"
+    assert status_b["autoboot_default_slot"] == "b"
+    assert status_b["slots"]["a"]["confirmed_once"] is True
+    assert status_b["slots"]["b"]["confirmed_once"] is True
+    assert "first_boot" not in status_b
+
+    # R10: status JSON and plain output both show the missing microphone clearly.
+    assert status_b["microphone"] == {
+        "state": "missing",
+        "expected": 1,
+        "present": 0,
+        "missing": 1,
+        "verified": False,
+        "remedy": "connect it, recording starts by itself",
+    }
+    plain_status = vm.slot_cmd("status", json_output=False, check=True).stdout
+    mic_lines = [ln for ln in plain_status.splitlines() if ln.startswith("microphone:")]
+    assert len(mic_lines) == 1, plain_status
+    assert "missing" in mic_lines[0] and "0 of 1" in mic_lines[0]
+
+    # R8: runtime hardware inventory reports audio_devices == [] (not null) and microphones object.
+    vm.exec(["systemctl", "start", "silvasonic-hardware-inventory.service"], check=True)
+    inv_doc = json.loads(
+        vm.exec(["cat", "/run/silvasonic-hardware/status.json"], check=True).stdout
+    )
+    assert inv_doc["schema_version"] == 1
+    assert inv_doc["audio_devices"] == []
+    assert inv_doc["microphones"] == {
+        "expected": 1,
+        "present": 0,
+        "missing": 1,
+        "verified": False,
+    }
+
+    # R4: durable bench result records microphone warn (microphone_missing) and recording skipped.
+    bench_doc = json.loads(vm.exec(["cat", "/data/update/hardware-check.json"], check=True).stdout)
+    assert bench_doc["overall"] == "warn"
+    by_name = {c["name"]: c for c in bench_doc["checks"]}
+    assert by_name["microphone"]["status"] == "warn"
+    assert by_name["microphone"]["details"]["code"] == "microphone_missing"
+    assert by_name["recording"]["status"] == "skipped"
+
+    # R10: update-log.jsonl records the acceptance with the missing-microphone note.
+    log_text = vm.exec(["cat", "/data/update/update-log.jsonl"], check=True).stdout
+    log_entries = [json.loads(ln) for ln in log_text.splitlines() if ln.strip()]
+    assert any(
+        entry.get("result") == "confirmed"
+        and "missing microphone" in str(entry.get("reason") or "").lower()
+        for entry in log_entries
+    ), log_entries
+
+    vm.shutdown(timeout=60.0)
+    assert read_ext4_file_optional(disk_missing, "data", "/update/provisioned.json") is None
+
+
+@pytest.mark.timeout(600)
+def test_case_mic1_present_non_recording_microphone_still_fails(
+    slot_rehearsal: PreparedSlotRehearsal,
+    open_rehearsal_vm: Callable[..., SlotRehearsalVm],
+    tmp_path: Path,
+) -> None:
+    """Case MIC1b (ADR-0057 §2.6, mic1 R13): present USB mic whose Recorder fails still fails."""
+    rec_limit_s = 20
+    confirm_limit_s = 30
+    disk_defect = _build_provisioned_vm_disk(
+        slot_rehearsal,
+        tmp_path / "mic1-present-defect",
+        disk_name="mic1-present-defect",
+        with_mark=True,
+        microphones_expected=1,
+        hardware_expected=_VM_DEFAULT_HARDWARE_EXPECTED,
+        recording_timeout_s=rec_limit_s,
+        confirm_timeout_s=confirm_limit_s,
+        mask_vm_usb_mic=False,
+        recorder_dropin_on_slot_a=b"[Service]\nExecStart=\nExecStart=/bin/false\n",
+    )
+    vm = open_rehearsal_vm(disk_defect, case_name="case-mic1-present-defect")
+    plan_a = vm.start(boot_timeout=180.0, wait_systemd=False)
+    assert (plan_a.partition_index, plan_a.tryboot) == (3, False)
+
+    deadline = time.monotonic() + rec_limit_s + confirm_limit_s + 60.0
+    unit_state = ""
+    while time.monotonic() < deadline:
+        proc = vm.exec(
+            ["systemctl", "show", "silvasonic-slot-first-boot.service", "--property=ActiveState"],
+            check=False,
+        )
+        unit_state = proc.stdout.strip()
+        if unit_state == "ActiveState=failed":
+            break
+        time.sleep(2.0)
+    assert unit_state == "ActiveState=failed", unit_state
+
+    # Prove the stand-in USB audio device IS present under D2.
+    _assert_guest_has_usb_audio_class(vm)
+
+    mark_doc = json.loads(vm.exec(["cat", "/data/update/provisioned.json"], check=True).stdout)
+    assert mark_doc["state"] == "failed"
+    assert mark_doc["failed_check"] == "check1_recorder"
+
+    st = vm.slot_status()
+    assert st["booted_slot"] == "a"
+    assert st["autoboot_default_slot"] == "a"
+    assert st["slots"]["b"]["confirmed_once"] is False
+    vm.shutdown(timeout=60.0)
