@@ -201,3 +201,11 @@ class TestHardwareExpectedMicrophonesReader:
             encoding="utf-8",
         )
         assert station_route.read_expected_microphones(huge) is None
+
+    def test_huge_integer_returns_none_without_raising(self, tmp_path: Path) -> None:
+        status_path = tmp_path / "status.json"
+        status_path.write_text(
+            '{"schema_version": 1, "microphones": {"expected": ' + "9" * 5000 + "}}",
+            encoding="utf-8",
+        )
+        assert station_route.read_expected_microphones(status_path) is None
