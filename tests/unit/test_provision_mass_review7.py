@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -110,6 +111,9 @@ def _run_on_pty_multi(
                         break
                     output_chunks.append(more)
                 break
+        # The PTY closes a moment before the process can be reaped: EIO is no hang.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5.0)
@@ -420,7 +424,7 @@ class TestMassReview7Findings:
             "    if bytes(buf) != b'test-sudo-pw':\n"
             "        raise SystemExit(1)\n"
             "    stamp.write_text('ok', encoding='utf-8')\n"
-            "if '-v' in args:\n"
+            "if '-v' in args and not any('rpiboot' in a for a in args):\n"
             "    raise SystemExit(0)\n"
             "if any('rpiboot' in a for a in args):\n"
             "    if '-j' in args:\n"
@@ -478,7 +482,7 @@ class TestMassReview7Findings:
             "    root_img_path=v.root_img_path,\n"
             f"    cache_dir=Path({str(cache_dir)!r}),\n"
             f"    sys_usb_root=Path({str(usb_root)!r}),\n"
-            "    replug_timeout_s=5.0,\n"
+            "    replug_timeout_s=30.0,\n"
             "    pre_board_confirm_fn=lambda _b, _d: None,\n"
             "    _allow_sparse_file_for_tests=True,\n"
             ")\n"

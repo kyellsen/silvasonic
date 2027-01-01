@@ -854,6 +854,86 @@ def _assert_single_board_medium(
     return on_board
 
 
+#: Tries to bring one board into USB disk mode before the command gives up.
+USB_DISK_MODE_TRIES: int = 3
+
+
+def enter_usb_disk_mode(
+    board: bootloader.UsbBootBoard,
+    *,
+    rpiboot_bin: str,
+    gadget_dir: Path,
+    rpiboot_timeout_s: int = disks.RPIBOOT_TIMEOUT_S,
+    pinned_usb_port: str | None = None,
+    sys_usb_root: Path = bootloader.DEFAULT_SYS_USB_ROOT,
+    replug_timeout_s: float = bootloader.REPLUG_WAIT_TIMEOUT_S,
+    sudo_non_interactive: bool = False,
+    runner: disks.SubprocessRunner = run_clean_subprocess,
+    redactor: SecretRedactor | None = None,
+    progress_fn: ProgressFn,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    stop_check: Callable[[], bool] | None = None,
+) -> bootloader.UsbBootBoard:
+    """Bring *board* into USB disk mode and return it as last seen on its USB port.
+
+    ``rpiboot`` can hang while the board loads its files, and only a reconnect helps then.
+    Every try but the last has a short limit; after it the operator reconnects the board and
+    the next try starts by itself. Nothing is written to the board or its medium here.
+    """
+    for attempt in range(1, USB_DISK_MODE_TRIES + 1):
+        last = attempt == USB_DISK_MODE_TRIES
+        limit_s = (
+            rpiboot_timeout_s if last else min(rpiboot_timeout_s, disks.RPIBOOT_DISK_MODE_TRY_S)
+        )
+        try:
+            disks.boot_rpiboot_usb_disk_mode(
+                rpiboot_bin,
+                gadget_dir,
+                serial=board.serial,
+                timeout_s=limit_s,
+                sudo_non_interactive=sudo_non_interactive,
+                redactor=redactor,
+                runner=runner,
+                progress_fn=progress_fn,
+            )
+            return board
+        except disks.RpibootTransferError as exc:
+            if last or (stop_check is not None and stop_check()):
+                raise
+            # The stuck second stage carries a newer devnum than *board*: take it as the
+            # one to leave, so that it does not count as the reconnected board.
+            want_serial = board.serial.strip().lower()
+            stuck = next(
+                (
+                    b
+                    for b in bootloader.list_rpiboot_boards(sys_usb_root=sys_usb_root)
+                    if b.serial.strip().lower() == want_serial
+                ),
+                board,
+            )
+            progress_fn(
+                f"Board ...{board.serial_suffix} did not enter USB disk mode (try {attempt} of "
+                f"{USB_DISK_MODE_TRIES}; its medium is untouched): {bootloader.REPLUG_STEPS}. "
+                "The next try starts by itself."
+            )
+            try:
+                board = bootloader.wait_for_board_replug(
+                    stuck,
+                    pinned_usb_port=pinned_usb_port,
+                    sys_usb_root=sys_usb_root,
+                    prompt_after_s=replug_timeout_s + 1.0,
+                    timeout_s=replug_timeout_s,
+                    monotonic=monotonic,
+                    sleep_fn=sleep_fn,
+                    progress_fn=progress_fn,
+                    stop_check=stop_check,
+                )
+            except bootloader.BootloaderError:
+                raise exc from None
+    raise AssertionError("unreachable: the last try returns or raises")
+
+
 def _discover_target_disk(
     *,
     device: Path | None,
@@ -990,15 +1070,20 @@ def _discover_target_disk(
                 "mode..."
             )
             try:
-                disks.boot_rpiboot_usb_disk_mode(
-                    rpiboot_bin,
-                    resolved_gadget,
-                    serial=board.serial,
-                    timeout_s=rpiboot_timeout_s,
+                board = enter_usb_disk_mode(
+                    board,
+                    rpiboot_bin=rpiboot_bin,
+                    gadget_dir=resolved_gadget,
+                    rpiboot_timeout_s=rpiboot_timeout_s,
+                    pinned_usb_port=usb_port,
+                    sys_usb_root=sys_usb_root,
+                    replug_timeout_s=replug_timeout_s,
                     sudo_non_interactive=False,
                     redactor=redactor,
                     runner=rpiboot_runner,
                     progress_fn=progress_fn,
+                    monotonic=monotonic,
+                    sleep_fn=sleep_fn,
                 )
             except disks.RpibootError as exc:
                 if bl_outcome is not None and bl_outcome.status == "written":

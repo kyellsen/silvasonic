@@ -587,6 +587,7 @@ class TestDiskUsbPortSpeedAndLedgerR2R5R7:
                 "/usr/bin/rpiboot",
                 "-i",
                 "10000000aaaa1111",
+                "-v",
                 "-d",
                 str(gadget),
             ]
