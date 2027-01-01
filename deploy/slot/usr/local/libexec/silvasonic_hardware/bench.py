@@ -37,11 +37,13 @@ from .inventory import (
     read_temperature_c,
     read_throttled_raw,
     read_throttled_raw_fresh,
+    run_inventory,
 )
 from .io_utils import (
     DEFAULT_BENCH_OUTPUT_PATH,
     HARDWARE_SCHEMA_VERSION,
     HardwareEnvironment,
+    probe_usb_audio,
     read_int_opt,
     read_text_opt,
     sanitize_interface_name,
@@ -1443,7 +1445,7 @@ def check_microphone(
     stop_flag: StopFlag | None = None,
     deadline_m: float | None = None,
 ) -> dict[str, Any]:
-    """Verify capture count, profile USB match, and promoted segment audio signal (R2, D5)."""
+    """Verify capture count, profile USB match, and promoted segment audio signal (R2, D5, R4)."""
     if expected.microphones_expected == 0:
         return _make_check(
             "microphone",
@@ -1452,19 +1454,83 @@ def check_microphone(
             details={"expected_count": 0},
         )
 
-    devices = list(inventory.get("audio_devices") or [])
-    if len(devices) != expected.microphones_expected:
+    raw_devices = inventory.get("audio_devices")
+    if raw_devices is None:
         return _make_check(
             "microphone",
             "fail",
-            f"found {len(devices)} capture USB audio device(s), expected "
+            f"ALSA capture audio device list unreadable (expected {expected.microphones_expected})",
+            remedy="check ALSA /proc/asound and sound driver status",
+            details={
+                "expected_count": expected.microphones_expected,
+                "found_count": None,
+            },
+        )
+
+    devices = list(raw_devices)
+    found_count = len(devices)
+    usb_probe = probe_usb_audio(env.sys_root)
+
+    if found_count > expected.microphones_expected:
+        return _make_check(
+            "microphone",
+            "fail",
+            f"found {found_count} capture USB audio device(s), expected "
             f"{expected.microphones_expected}",
             remedy="check the USB microphone connection and hub power",
             details={
                 "expected_count": expected.microphones_expected,
-                "found_count": len(devices),
+                "found_count": found_count,
             },
         )
+
+    if (
+        usb_probe.readable
+        and usb_probe.audio_device_count is not None
+        and usb_probe.audio_device_count > found_count
+    ):
+        return _make_check(
+            "microphone",
+            "fail",
+            f"found {usb_probe.audio_device_count} USB audio device(s) but only {found_count} "
+            f"ALSA capture card(s) (expected {expected.microphones_expected})",
+            remedy="check the USB audio driver and microphone connection",
+            details={
+                "expected_count": expected.microphones_expected,
+                "found_count": found_count,
+                "usb_audio_count": usb_probe.audio_device_count,
+            },
+        )
+
+    missing_count = 0
+    if found_count < expected.microphones_expected:
+        if not usb_probe.readable or usb_probe.audio_device_count is None:
+            return _make_check(
+                "microphone",
+                "fail",
+                f"found {found_count} capture USB audio device(s), expected "
+                f"{expected.microphones_expected} ({usb_probe.reason})",
+                remedy="check the USB microphone connection and hub power",
+                details={
+                    "expected_count": expected.microphones_expected,
+                    "found_count": found_count,
+                    "usb_readable": False,
+                },
+            )
+        missing_count = expected.microphones_expected - found_count
+        if found_count == 0:
+            return _make_check(
+                "microphone",
+                "warn",
+                f"missing (0 of {expected.microphones_expected} connected)",
+                remedy="connect the microphone; recording starts by itself",
+                details={
+                    "code": "microphone_missing",
+                    "expected_count": expected.microphones_expected,
+                    "found_count": 0,
+                    "missing_count": missing_count,
+                },
+            )
 
     profile_slug = expected.microphone_profile
     name_only_match = False
@@ -1501,7 +1567,7 @@ def check_microphone(
 
     active_workspaces = _active_recording_workspaces(env)
     required_segments = max(
-        expected.microphones_expected,
+        found_count,
         len(active_workspaces) if active_workspaces else 0,
     )
     segments = _find_promoted_segments_since_boot(env, allowed_workspaces=active_workspaces)
@@ -1526,7 +1592,7 @@ def check_microphone(
             env.sleep(min(1.0, remaining))
             active_workspaces = _active_recording_workspaces(env)
             required_segments = max(
-                expected.microphones_expected,
+                found_count,
                 len(active_workspaces) if active_workspaces else 0,
             )
             segments = _find_promoted_segments_since_boot(env, allowed_workspaces=active_workspaces)
@@ -1537,17 +1603,22 @@ def check_microphone(
             "fail",
             "no promoted audio segment found since this boot",
             remedy="check that silvasonic-recorder is running and writing segments to /data",
-            details={"expected_count": expected.microphones_expected, "segments_checked": 0},
+            details={
+                "expected_count": expected.microphones_expected,
+                "found_count": found_count,
+                "segments_checked": 0,
+            },
         )
     if len(segments) < required_segments:
         return _make_check(
             "microphone",
             "fail",
             f"found promoted audio segments for only {len(segments)} of "
-            f"{required_segments} expected recording microphone(s) since this boot",
+            f"{required_segments} present recording microphone(s) since this boot",
             remedy="check that every expected Recorder is running and writing segments to /data",
             details={
                 "expected_count": expected.microphones_expected,
+                "found_count": found_count,
                 "segments_found": len(segments),
             },
         )
@@ -1596,6 +1667,43 @@ def check_microphone(
         clip_ratio = float(metrics.get("clip_ratio", 0.0))
         if peak >= CLIP_PEAK_THRESHOLD and clip_ratio >= CLIP_RATIO_THRESHOLD:
             clipped_any = True
+
+    if missing_count > 0:
+        extra_warnings: list[str] = []
+        remedies: list[str] = ["connect the microphone; recording starts by itself"]
+        if name_only_match:
+            extra_warnings.append(
+                f"matched profile {profile_slug!r} by ALSA name only "
+                f"(found: {', '.join(found_ids)})"
+            )
+            remedies.append("verify the microphone USB IDs against the profile match rules")
+        if clipped_any:
+            extra_warnings.append("promoted segment is clipped")
+            remedies.append("check microphone gain, placement, or loud bench noise")
+        summary = (
+            f"missing ({found_count} of {expected.microphones_expected} connected); "
+            f"{found_count} present device(s) verified"
+        )
+        if extra_warnings:
+            summary += f"; {'; '.join(extra_warnings)}"
+        details_partial: dict[str, Any] = {
+            "code": "microphone_missing",
+            "expected_count": expected.microphones_expected,
+            "found_count": found_count,
+            "missing_count": missing_count,
+            "expected_profile": profile_slug,
+            "found_devices": found_ids,
+            "segments": analyzed,
+        }
+        if extra_warnings:
+            details_partial["extra_warnings"] = extra_warnings
+        return _make_check(
+            "microphone",
+            "warn",
+            summary,
+            remedy="; ".join(remedies),
+            details=details_partial,
+        )
 
     if name_only_match or clipped_any:
         warn_parts: list[str] = []
@@ -1770,6 +1878,7 @@ def check_recording_continuity(
     expected: HardwareExpected,
     elapsed_s: float = 0.0,
     active_end_wall_s: float | None = None,
+    all_microphones_missing: bool = False,
 ) -> dict[str, Any]:
     """Fail if any recording Recorder dropped frames, stalled, restarted, or went stale (D5, M2)."""
     active_before = {inst: st for inst, st in before.items() if st.get("state") == "recording"}
@@ -1779,6 +1888,13 @@ def check_recording_continuity(
                 "recording",
                 "skipped",
                 "no active Recorders before bench (microphones_expected=0)",
+            )
+        if all_microphones_missing:
+            return _make_check(
+                "recording",
+                "skipped",
+                "no active Recorders before bench (all expected microphones missing)",
+                details={"code": "microphone_missing"},
             )
         return _make_check(
             "recording",
@@ -1933,16 +2049,22 @@ def run_bench(
         checks.append(check_network(env, expected, stop_flag=stop))
 
         t0 = env.monotonic()
-        checks.append(
-            check_microphone(
-                env,
-                inventory,
-                expected,
-                stop_flag=stop,
-                deadline_m=_active_deadline(),
-            )
+        mic_check = check_microphone(
+            env,
+            inventory,
+            expected,
+            stop_flag=stop,
+            deadline_m=_active_deadline(),
         )
+        checks.append(mic_check)
         active_used_s += max(0.0, env.monotonic() - t0)
+
+        mic_details = mic_check.get("details") if isinstance(mic_check.get("details"), dict) else {}
+        all_mics_missing = (
+            mic_check.get("status") == "warn"
+            and mic_details.get("code") == "microphone_missing"
+            and mic_details.get("found_count") == 0
+        )
 
         active_elapsed_s = max(0.0, env.monotonic() - active_start_m)
         active_end_wall_s = env.now_utc().timestamp()
@@ -1960,6 +2082,7 @@ def run_bench(
                 expected=expected,
                 elapsed_s=active_elapsed_s,
                 active_end_wall_s=active_end_wall_s,
+                all_microphones_missing=all_mics_missing,
             )
         )
     finally:
@@ -1988,6 +2111,9 @@ def run_bench(
     }
     if output_path is not None:
         write_json_atomic_0644(output_path, result)
+        # R8: refresh runtime status.json immediately when durable bench result changes.
+        with contextlib.suppress(OSError):
+            run_inventory(env, output_path=env.run_dir / "status.json")
     return result
 
 
