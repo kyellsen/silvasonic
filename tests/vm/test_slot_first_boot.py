@@ -522,6 +522,33 @@ def test_case_hw1_first_boot_hardware_bench_passes_and_seeded_fail_blocks_trial(
     assert "fan:" in plain_fail and "fan header" in plain_fail
     vm_fail.shutdown(timeout=60.0)
 
+    # Finding 6 / R6: a non-retryable failure (hardware_fan) stays stopped on the next plain boot,
+    # and operator `silvasonic-slot activate` recovers it once the expectation is fixed.
+    fixed_mark = dict(mark_fail)
+    fixed_mark["hardware_expected"] = dict(_VM_DEFAULT_HARDWARE_EXPECTED)
+    inject_root_files(
+        disk_fail,
+        "data",
+        files={"/update/provisioned.json": (json.dumps(fixed_mark, indent=2) + "\n").encode()},
+        modes={"/update/provisioned.json": 0o600},
+    )
+    plan_fa2 = vm_fail.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_fa2.partition_index, plan_fa2.tryboot) == (3, False)
+    assert vm_fail.slot_status()["booted_slot"] == "a"
+    assert vm_fail.slot_status()["slots"]["b"]["confirmed_once"] is False
+
+    vm_fail.slot_cmd("activate", timeout=300.0, check=True)
+    assert vm_fail.wait_for_exit(timeout=180.0).exit_kind == "guest_reset"
+
+    plan_fb = vm_fail.start(boot_timeout=180.0, wait_systemd=True)
+    assert (plan_fb.partition_index, plan_fb.tryboot) == (4, True)
+    status_fb = vm_fail.wait_for_trial_confirmation(timeout=180.0)
+    assert status_fb["confirmed_slot"] == "b"
+    assert status_fb["slots"]["a"]["confirmed_once"] is True
+    assert status_fb["slots"]["b"]["confirmed_once"] is True
+    vm_fail.shutdown(timeout=60.0)
+    assert read_ext4_file_optional(disk_fail, "data", "/update/provisioned.json") is None
+
 
 @pytest.mark.timeout(600)
 def test_case_mic1_missing_microphone_accepted_and_shown(
