@@ -77,6 +77,12 @@ def _make_station_report(
     report["station"]["id"] = station_id
     report["station"]["name"] = station_name
     report["status"]["time"] = now_iso
+    # The example's segments are of 2027-01-01: the fleet server calls a microphone stalled
+    # when its last segment is too old for the report's `sent_at`.
+    report["status"]["recording"]["last_segment_at"] = now_iso
+    for microphone in report["microphones"]:
+        if microphone["recording"]["last_segment_at"] is not None:
+            microphone["recording"]["last_segment_at"] = now_iso
     report["detection_timeline"] = {
         "bucket": "day",
         "timezone": "UTC",
