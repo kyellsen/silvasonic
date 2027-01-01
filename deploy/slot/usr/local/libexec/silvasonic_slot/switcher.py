@@ -51,6 +51,7 @@ from .confirm import (
     DatabaseReadError,
     compute_recording_timeout_s,
     evaluate_missing_microphones_d2,
+    is_unplugged_standby_status,
     load_recorder_check,
     run_confirmation,
 )
@@ -888,6 +889,9 @@ class SlotSwitcher:
         Stopped Recorders are omitted so the trial does not demand them. If at least
         one microphone unit is switched on (active) and zero Recorders are recording,
         refuses with ``recorders_not_recording`` just as ``install`` does.
+        When no unit is loaded, refuses unless the station never knew a microphone and
+        D2 sees zero audio devices (R7). Rollback with zero loaded units is handled in
+        ``_arm_trial`` so returning to a known-good slot is never blocked (D3).
         """
         rc = load_recorder_check()
         instances = self._env.list_recorder_instances()
@@ -993,6 +997,11 @@ class SlotSwitcher:
                             continue
                     recording_instances.append(inst)
                     snapshot[inst] = {"state": "recording", "reason": None}
+                elif is_unplugged_standby_status(rc, doc, expected_release=expected_release):
+                    # Active Recorder in standby(device_missing|no_config) stays out of defects
+                    # and out of the trial snapshot; D2 USB/ALSA counts still fail any present
+                    # non-recording device.
+                    continue
                 else:
                     defects[inst] = f"state={pre.state!r}"
 
@@ -1903,10 +1912,9 @@ class SlotSwitcher:
                 running_release, expected_count=provisioned_mark.microphones_expected
             )
         elif (
-            provisioned_mark is not None
-            and provisioned_mark.microphones_expected == 0
-            and not self._env.list_recorder_instances()
-        ):
+            (provisioned_mark is not None and provisioned_mark.microphones_expected == 0)
+            or trial_kind == "rollback"
+        ) and not self._env.list_recorder_instances():
             recorders = {}
         else:
             recorders = self._capture_recorders_for_trial(running_release)

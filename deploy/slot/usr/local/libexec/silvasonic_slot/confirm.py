@@ -711,6 +711,23 @@ def _wait_for_at_least_one_recording(
         env.poll_sleep()
 
 
+#: Recorder standby reasons indicating an unplugged microphone (ADR-0042 §2, lifecycle.rs).
+UNPLUGGED_STANDBY_REASONS: frozenset[str] = frozenset({"device_missing", "no_config"})
+
+
+def is_unplugged_standby_status(
+    rc: Any,
+    doc: dict[str, Any],
+    *,
+    expected_release: str | None,
+) -> bool:
+    """Return True iff ``doc`` is a healthy in-release Recorder in unplugged standby."""
+    if expected_release is not None and doc.get("version") != expected_release:
+        return False
+    pre = rc.capture_pre_switch_state(doc)
+    return bool(pre.state == "standby" and pre.reason in UNPLUGGED_STANDBY_REASONS)
+
+
 def evaluate_missing_microphones_d2(
     *,
     env: ConfirmationEnvironment,
@@ -823,6 +840,7 @@ def run_confirmation(
                 recording_instances: list[str] = []
                 defects: dict[str, str] = {}
                 inactive_instances: dict[str, str] = {}
+                unplugged_standby: dict[str, str] = {}
                 for inst in instances:
                     unit = f"silvasonic-recorder@{inst}.service"
                     if not env.is_unit_active(unit):
@@ -855,6 +873,8 @@ def run_confirmation(
                     )
                     if ok:
                         recording_instances.append(inst)
+                    elif is_unplugged_standby_status(rc, doc, expected_release=expected_release):
+                        unplugged_standby[inst] = rec_reason
                     else:
                         defects[inst] = rec_reason
 
@@ -881,7 +901,15 @@ def run_confirmation(
                         )
                         break
                     detail = d2_detail
-                    if not defects and not instances and detail == "USB sysfs probe unavailable":
+                    if not defects and unplugged_standby:
+                        standby_detail = "; ".join(
+                            f"{inst}={reason}" for inst, reason in sorted(unplugged_standby.items())
+                        )
+                        if detail == "USB sysfs probe unavailable":
+                            detail = standby_detail
+                        else:
+                            detail = f"{detail}; {standby_detail}"
+                    elif not defects and not instances and detail == "USB sysfs probe unavailable":
                         detail = "no recorder instances"
                     return ConfirmationOutcome(
                         ok=False,

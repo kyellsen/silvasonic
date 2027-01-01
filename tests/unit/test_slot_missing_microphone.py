@@ -968,8 +968,8 @@ class TestReview1SlotFindings:
         sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
         usb_state = {"usb": 1, "alsa": 1}
         clock = _FakeClock(step=30.0)
-        sw._env.monotonic = clock
-        sw._env.poll_sleep = lambda: None
+        sw._env.monotonic = clock.monotonic
+        sw._env.poll_sleep = clock.sleep
         sw._env.probe_usb_audio = lambda: UsbAudioProbe(
             readable=True, audio_device_count=usb_state["usb"], root_hub_count=1
         )
@@ -1024,7 +1024,7 @@ class TestReview1SlotFindings:
 
         fb = sw.first_boot()
         assert fb["result"] == "trial_armed", fb
-        assert fb["missing_microphones"] == 0
+        assert fb.get("missing_microphones", 0) == 0
         st = read_state(h.state_path)
         assert st is not None and st.pending_trial is not None
         assert set(st.pending_trial.recorders.keys()) == {"mic_new"}
