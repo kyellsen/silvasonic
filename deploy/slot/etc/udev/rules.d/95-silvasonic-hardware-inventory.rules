@@ -7,6 +7,7 @@
 # blocks udev or Recorder startup.
 
 ACTION=="add|remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ENV{INTERFACE}=="1/*", RUN+="/usr/bin/systemctl start --no-block silvasonic-hardware-inventory.service"
+ACTION=="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ENV{INTERFACE}=="1/*", RUN+="/usr/bin/systemctl start --no-block silvasonic-hardware-mic-verify.service"
 
 ACTION=="remove", SUBSYSTEM=="sound", KERNEL=="card[0-9]*", RUN+="/usr/bin/systemctl start --no-block silvasonic-hardware-inventory.service"
 

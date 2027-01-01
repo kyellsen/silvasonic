@@ -13,7 +13,6 @@
 Description=Silvasonic Delayed Microphone Verification
 Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0057-provisioning-new-stations.md
 After=local-fs.target
-ConditionPathExists=/data/update/hardware-check.json
 
 [Service]
 Type=oneshot

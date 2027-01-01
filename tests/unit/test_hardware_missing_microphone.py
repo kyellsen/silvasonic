@@ -889,7 +889,10 @@ class TestReview1HardwareFindings:
         assert json.loads(hw_path.read_text(encoding="utf-8"))["overall"] == "fail"
 
         # 2. Bad microphone is unplugged (0 USB audio devices) -> transitions back to missing.
+        import shutil
+
         cmds_seen.clear()
+        shutil.rmtree(fx.sys_root / "bus" / "usb" / "devices")
         _add_usb_root_hub(fx, audio_devices=())
         unplugged = verify_microphone(env, hardware_check_path=hw_path)
         assert unplugged["action"] == "reset_to_missing", unplugged

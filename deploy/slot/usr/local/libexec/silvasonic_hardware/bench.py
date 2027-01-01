@@ -95,6 +95,9 @@ CLIP_PEAK_THRESHOLD = 0.999
 #: Delayed microphone verification timer unit (ADR-0057 §2.6, mic1 R5).
 MIC_VERIFY_TIMER_UNIT = "silvasonic-hardware-mic-verify.timer"
 
+#: Internal budget for delayed microphone verification (< TimeoutStartSec=120s, Finding 3).
+MIC_VERIFY_BUDGET_SECONDS = 90.0
+
 
 class _HardwareCheckLockBusyError(RuntimeError):
     """Raised when a non-blocking hardware-check writer lock is already held."""
@@ -2256,17 +2259,78 @@ def verify_microphone(
     if doc is None:
         return {"action": "no_hardware_check"}
 
-    found_mic = _find_microphone_check(doc)
-    if found_mic is None or not _is_microphone_missing_check(found_mic[1]):
-        env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
-        return {"action": "not_missing"}
-
     exp_raw = doc.get("expected")
     expected = (
         HardwareExpected.from_expected_dict(exp_raw)
         if isinstance(exp_raw, dict)
         else HardwareExpected()
     )
+
+    found_mic = _find_microphone_check(doc)
+    if found_mic is None or not _is_microphone_missing_check(found_mic[1]):
+        # Finding 5: if a previously failed microphone is unplugged, transition back to
+        # microphone_missing and re-arm the timer so a working replacement proves itself.
+        if (
+            found_mic is not None
+            and found_mic[1].get("status") == "fail"
+            and expected.microphones_expected > 0
+        ):
+            usb_probe = probe_usb_audio(env.sys_root)
+            if (
+                usb_probe.readable
+                and usb_probe.audio_device_count is not None
+                and usb_probe.audio_device_count < expected.microphones_expected
+            ):
+                try:
+                    lock_cm = _acquire_hardware_check_lock(hardware_check_path, blocking=False)
+                    with lock_cm:
+                        fresh_doc = read_hardware_check(hardware_check_path)
+                        if fresh_doc is None:
+                            return {"action": "no_hardware_check"}
+                        fresh_mic = _find_microphone_check(fresh_doc)
+                        if fresh_mic is None or fresh_mic[1].get("status") != "fail":
+                            return {"action": "not_missing"}
+                        fresh_usb = probe_usb_audio(env.sys_root)
+                        if (
+                            not fresh_usb.readable
+                            or fresh_usb.audio_device_count is None
+                            or fresh_usb.audio_device_count >= expected.microphones_expected
+                        ):
+                            env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+                            return {"action": "not_missing"}
+                        found_cnt = fresh_usb.audio_device_count
+                        missing_cnt = expected.microphones_expected - found_cnt
+                        missing_check = _make_check(
+                            "microphone",
+                            "warn",
+                            f"missing ({found_cnt} of {expected.microphones_expected} connected)",
+                            remedy="connect the microphone; recording starts by itself",
+                            details={
+                                "code": "microphone_missing",
+                                "expected_count": expected.microphones_expected,
+                                "found_count": found_cnt,
+                                "missing_count": missing_cnt,
+                            },
+                        )
+                        updated_checks = list(fresh_doc["checks"])
+                        updated_checks[fresh_mic[0]] = missing_check
+                        updated_doc = dict(fresh_doc)
+                        updated_doc["checks"] = updated_checks
+                        updated_doc["overall"] = _overall_from_checks(updated_checks)
+                        write_json_atomic_0644(hardware_check_path, updated_doc)
+                        with contextlib.suppress(OSError):
+                            run_inventory(env, output_path=env.run_dir / "status.json")
+                        env.cmd_runner(["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT])
+                        return {
+                            "action": "reset_to_missing",
+                            "overall": updated_doc["overall"],
+                            "check": missing_check,
+                        }
+                except _HardwareCheckLockBusyError:
+                    return {"action": "lock_busy"}
+        env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+        return {"action": "not_missing"}
+
     if expected.microphones_expected <= 0:
         env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
         return {"action": "not_missing"}
@@ -2322,12 +2386,16 @@ def verify_microphone(
                     inv,
                     fresh_expected,
                     stop_flag=stop,
-                    deadline_m=env.monotonic() + ACTIVE_CHECKS_BUDGET_SECONDS,
+                    deadline_m=env.monotonic() + MIC_VERIFY_BUDGET_SECONDS,
                 )
             finally:
                 for sig, prev in prev_handlers.items():
                     with contextlib.suppress(OSError, ValueError):
                         signal.signal(sig, prev)
+
+            # Finding 3: never persist a false failure caused by shutdown/SIGTERM interruption.
+            if stop.requested:
+                return {"action": "interrupted"}
 
             if _is_microphone_missing_check(new_mic):
                 _refresh_runtime_inventory_if_mic_changed(env)
