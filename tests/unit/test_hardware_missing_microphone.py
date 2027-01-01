@@ -1177,7 +1177,7 @@ class TestReview2BenchMidRunHotplug:
 
         def _load_plugs_second_mic(dur: float, stop: object) -> None:
             _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
-            fx.add_usb_mic(card=1)
+            fx.add_usb_mic(card=2)
             fx.set_recorder_status(
                 "0869-0389-TEST0002",
                 state="recording",

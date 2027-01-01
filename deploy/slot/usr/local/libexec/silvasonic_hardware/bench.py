@@ -35,6 +35,7 @@ from .inventory import (
     collect_silvasonic_media_labels,
     find_fan_cooling_device,
     has_global_ip_address,
+    read_audio_devices,
     read_fan_rpm,
     read_meminfo_mib,
     read_temperature_c,
@@ -97,6 +98,9 @@ MIC_VERIFY_TIMER_UNIT = "silvasonic-hardware-mic-verify.timer"
 
 #: Internal budget for delayed microphone verification (< TimeoutStartSec=120s, Finding 3).
 MIC_VERIFY_BUDGET_SECONDS = 90.0
+
+#: Bounded wait for ALSA capture card registration after a USB audio device appears (Finding 1).
+MIC_ALSA_SETTLE_MAX_SECONDS = 15.0
 
 
 class _HardwareCheckLockBusyError(RuntimeError):
@@ -1544,6 +1548,7 @@ def check_microphone(
     *,
     stop_flag: StopFlag | None = None,
     deadline_m: float | None = None,
+    initial_usb_audio_count: int | None = None,
 ) -> dict[str, Any]:
     """Verify capture count, profile USB match, and promoted segment audio signal (R2, D5, R4)."""
     if expected.microphones_expected == 0:
@@ -1570,6 +1575,61 @@ def check_microphone(
     devices = list(raw_devices)
     found_count = len(devices)
     usb_probe = probe_usb_audio(env.sys_root)
+
+    # Finding 1: if a USB audio device has just arrived and ALSA capture enumeration is still
+    # catching up, wait bounded before declaring a driver defect (or defer if bench budget ran out).
+    if (
+        usb_probe.readable
+        and usb_probe.audio_device_count is not None
+        and usb_probe.audio_device_count > found_count
+    ):
+        alsa_wait_start = env.monotonic()
+        alsa_deadline = alsa_wait_start + MIC_ALSA_SETTLE_MAX_SECONDS
+        if deadline_m is not None:
+            alsa_deadline = min(alsa_deadline, deadline_m)
+        alsa_budget_cut_short = (
+            deadline_m is not None
+            and (alsa_deadline - alsa_wait_start) < MIC_ALSA_SETTLE_MAX_SECONDS
+        )
+        while (
+            usb_probe.readable
+            and usb_probe.audio_device_count is not None
+            and usb_probe.audio_device_count > found_count
+        ):
+            if stop_flag is not None and stop_flag.requested:
+                break
+            remaining = alsa_deadline - env.monotonic()
+            if remaining <= 0:
+                break
+            env.sleep(min(1.0, remaining))
+            fresh_raw = read_audio_devices(env)
+            if fresh_raw is not None:
+                devices = list(fresh_raw)
+                found_count = len(devices)
+            usb_probe = probe_usb_audio(env.sys_root)
+
+        if (
+            usb_probe.readable
+            and usb_probe.audio_device_count is not None
+            and usb_probe.audio_device_count > found_count
+            and initial_usb_audio_count is not None
+            and usb_probe.audio_device_count > initial_usb_audio_count
+            and alsa_budget_cut_short
+        ):
+            missing_cnt = max(1, expected.microphones_expected - found_count)
+            return _make_check(
+                "microphone",
+                "warn",
+                "microphone arrived late during bench; verification deferred",
+                remedy="connect the microphone; recording starts by itself",
+                details={
+                    "code": "microphone_missing",
+                    "expected_count": expected.microphones_expected,
+                    "found_count": found_count,
+                    "missing_count": missing_cnt,
+                    "deferred_late_arrival": True,
+                },
+            )
 
     if found_count > expected.microphones_expected:
         return _make_check(
@@ -1671,6 +1731,7 @@ def check_microphone(
         len(active_workspaces) if active_workspaces else 0,
     )
     segments = _find_promoted_segments_since_boot(env, allowed_workspaces=active_workspaces)
+    seg_budget_cut_short = False
     if len(segments) < required_segments:
         # On stations without an RTC battery, an NTP clock step during network wait moves
         # /proc/stat btime forward past already-promoted segments' mtime (L3). Wait bounded
@@ -1680,9 +1741,14 @@ def check_microphone(
             (float(st.get("segment_duration_s") or 10.0) for st in rec_snaps.values()),
             default=10.0,
         )
-        wait_deadline = env.monotonic() + min(max_seg_s + 5.0, 20.0)
+        desired_seg_wait = min(max_seg_s + 5.0, 20.0)
+        seg_wait_start = env.monotonic()
+        wait_deadline = seg_wait_start + desired_seg_wait
         if deadline_m is not None:
             wait_deadline = min(wait_deadline, deadline_m)
+        seg_budget_cut_short = (
+            deadline_m is not None and (wait_deadline - seg_wait_start) < desired_seg_wait
+        )
         while len(segments) < required_segments:
             if stop_flag is not None and stop_flag.requested:
                 break
@@ -1696,6 +1762,27 @@ def check_microphone(
                 len(active_workspaces) if active_workspaces else 0,
             )
             segments = _find_promoted_segments_since_boot(env, allowed_workspaces=active_workspaces)
+
+    if (
+        len(segments) < required_segments
+        and initial_usb_audio_count is not None
+        and found_count > initial_usb_audio_count
+        and seg_budget_cut_short
+    ):
+        missing_cnt = max(1, expected.microphones_expected - len(segments))
+        return _make_check(
+            "microphone",
+            "warn",
+            "microphone arrived late during bench; verification deferred",
+            remedy="connect the microphone; recording starts by itself",
+            details={
+                "code": "microphone_missing",
+                "expected_count": expected.microphones_expected,
+                "found_count": len(segments),
+                "missing_count": missing_cnt,
+                "deferred_late_arrival": True,
+            },
+        )
 
     if not segments:
         return _make_check(
@@ -1979,6 +2066,7 @@ def check_recording_continuity(
     elapsed_s: float = 0.0,
     active_end_wall_s: float | None = None,
     all_microphones_missing: bool = False,
+    microphone_arrived_during_bench: bool = False,
 ) -> dict[str, Any]:
     """Fail if any recording Recorder dropped frames, stalled, restarted, or went stale (D5, M2)."""
     active_before = {inst: st for inst, st in before.items() if st.get("state") == "recording"}
@@ -1995,6 +2083,12 @@ def check_recording_continuity(
                 "skipped",
                 "no active Recorders before bench (all expected microphones missing)",
                 details={"code": "microphone_missing"},
+            )
+        if microphone_arrived_during_bench:
+            return _make_check(
+                "recording",
+                "skipped",
+                "no active Recorders before bench (microphone arrived during bench)",
             )
         return _make_check(
             "recording",
@@ -2107,6 +2201,10 @@ def _run_bench_unlocked(
 
     try:
         inventory = collect_inventory(env)
+        initial_usb_probe = probe_usb_audio(env.sys_root)
+        initial_usb_audio_count = (
+            initial_usb_probe.audio_device_count if initial_usb_probe.readable else None
+        )
         recorders_before = _snapshot_recorders(env)
         observed_throttled: list[int] = []
         _sample_throttled(observed_throttled)
@@ -2173,13 +2271,19 @@ def _run_bench_unlocked(
         checks.append(check_network(env, expected, stop_flag=stop))
 
         t0 = env.monotonic()
+        # Finding 1: take a fresh ALSA audio device list right before check_microphone so a
+        # microphone plugged in during earlier checks is never mixed with an old device list.
+        fresh_audio = read_audio_devices(env)
+        mic_inventory = {**inventory, "audio_devices": fresh_audio}
         mic_check = check_microphone(
             env,
-            inventory,
+            mic_inventory,
             expected,
             stop_flag=stop,
             deadline_m=_active_deadline(),
+            initial_usb_audio_count=initial_usb_audio_count,
         )
+        inventory["audio_devices"] = read_audio_devices(env)
         checks.append(mic_check)
         active_used_s += max(0.0, env.monotonic() - t0)
 
@@ -2190,6 +2294,7 @@ def _run_bench_unlocked(
             and mic_details.get("code") == "microphone_missing"
             and mic_details.get("found_count") == 0
         )
+        mic_arrived_during_bench = initial_usb_audio_count == 0 and not recorders_before
 
         active_elapsed_s = max(0.0, env.monotonic() - active_start_m)
         active_end_wall_s = env.now_utc().timestamp()
@@ -2208,6 +2313,7 @@ def _run_bench_unlocked(
                 elapsed_s=active_elapsed_s,
                 active_end_wall_s=active_end_wall_s,
                 all_microphones_missing=all_mics_missing,
+                microphone_arrived_during_bench=mic_arrived_during_bench,
             )
         )
     finally:

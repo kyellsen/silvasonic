@@ -531,6 +531,11 @@ def _read_throttling(env: HardwareEnvironment) -> dict[str, Any]:
     }
 
 
+def read_audio_devices(env: HardwareEnvironment) -> list[dict[str, Any]] | None:
+    """Read capture-capable ALSA USB audio devices (``[]`` when none exist, ``None`` unreadable)."""
+    return _read_audio_devices(env)
+
+
 def _read_audio_devices(env: HardwareEnvironment) -> list[dict[str, Any]] | None:
     asound_root = env.proc_root / "asound"
     try:
