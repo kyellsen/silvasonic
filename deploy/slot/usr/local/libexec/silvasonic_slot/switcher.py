@@ -1005,7 +1005,7 @@ class SlotSwitcher:
                 else:
                     defects[inst] = f"state={pre.state!r}"
 
-            if len(recording_instances) >= expected_count and not defects:
+            if len(recording_instances) >= expected_count:
                 return snapshot, 0
 
             is_missing, missing_cnt, d2_detail = evaluate_missing_microphones_d2(
@@ -1338,6 +1338,16 @@ class SlotSwitcher:
         }
         if state_str == "missing":
             info["remedy"] = "connect it, recording starts by itself"
+        elif (
+            state_str == "unverified"
+            and present is not None
+            and present >= expected
+            and mic_check is not None
+            and mic_check.get("status") == "warn"
+            and isinstance(mic_check.get("details"), dict)
+            and mic_check["details"].get("code") == "microphone_missing"
+        ):
+            info["remedy"] = "wait for first segment or check driver/profile"
         return info
 
     def status(self) -> dict[str, Any]:
@@ -1967,6 +1977,13 @@ class SlotSwitcher:
                 after_point="first_boot.after_mark_trial_armed",
             )
 
+        if provisioned_mark is not None and missing_microphones > 0:
+            connected = max(0, provisioned_mark.microphones_expected - missing_microphones)
+            notices.append(
+                f"first-boot acceptance continued without {missing_microphones} missing "
+                f"microphone(s) ({connected} of {provisioned_mark.microphones_expected} connected)"
+            )
+
         for note in notices:
             self._emit_notice(note)
 
@@ -2271,13 +2288,6 @@ class SlotSwitcher:
                 "reason": str(exc),
             }
 
-        missing_cnt = int(arm_res.get("missing_microphones") or 0)
-        if missing_cnt > 0:
-            connected = max(0, mark.microphones_expected - missing_cnt)
-            self._emit_notice(
-                f"first-boot acceptance continued without {missing_cnt} missing microphone(s) "
-                f"({connected} of {mark.microphones_expected} connected)"
-            )
         return {"result": "trial_armed", **arm_res}
 
     def rollback(self) -> dict[str, Any]:

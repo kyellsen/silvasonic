@@ -831,6 +831,12 @@ def run_confirmation(
         if expected_recording_count == 0:
             check1_note = "microphones_expected=0; Check 1 skipped"
         else:
+            baseline_usb_count: int | None = None
+            if env.probe_usb_audio is not None:
+                init_usb = env.probe_usb_audio()
+                if init_usb.readable and init_usb.audio_device_count is not None:
+                    baseline_usb_count = init_usb.audio_device_count
+            late_arrival_deadline: float | None = None
             while True:
                 instances = sorted(env.list_recorder_instances())
                 eff_timeout = compute_recording_timeout_s(
@@ -885,7 +891,34 @@ def run_confirmation(
                     )
                     break
 
-                if now_monotonic() >= start_monotonic + eff_timeout:
+                now_m = now_monotonic()
+                eff_deadline = (
+                    late_arrival_deadline
+                    if late_arrival_deadline is not None
+                    else start_monotonic + eff_timeout
+                )
+                if now_m >= eff_deadline:
+                    # Finding 4: if a USB audio device arrived during Check 1, grant one bounded
+                    # grace window (at most eff_timeout from arrival, capped at 2 * eff_timeout)
+                    # so plugging in during the last seconds of Check 1 does not fail immediately.
+                    if (
+                        late_arrival_deadline is None
+                        and baseline_usb_count is not None
+                        and env.probe_usb_audio is not None
+                    ):
+                        cur_usb = env.probe_usb_audio()
+                        if (
+                            cur_usb.readable
+                            and cur_usb.audio_device_count is not None
+                            and cur_usb.audio_device_count > baseline_usb_count
+                        ):
+                            late_arrival_deadline = min(
+                                start_monotonic + 2.0 * eff_timeout,
+                                now_m + eff_timeout,
+                            )
+                            baseline_usb_count = cur_usb.audio_device_count
+                            env.poll_sleep()
+                            continue
                     is_missing, missing_cnt, d2_detail = evaluate_missing_microphones_d2(
                         env=env,
                         expected_count=expected_recording_count,

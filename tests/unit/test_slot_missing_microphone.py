@@ -702,10 +702,22 @@ class TestR10OperatorStatusOutput:
         assert json_after["microphone"]["missing"] == 1
         assert json_after["microphone"]["verified"] is False
 
-        # Once microphone is plugged in (present=1), missing line disappears.
+        # Once microphone is plugged in (present=1) while still unverified, shows connected (not
+        # missing); once hardware-check.json records ok, the microphone: line disappears.
         _attach_usb_probe(sw, readable=True, usb_audio_count=1, alsa_capture_count=1, clock=clock)
         plain_plugged = self._run_cli_status(sw, as_json=False)
-        assert not any(ln.startswith("microphone:") for ln in plain_plugged.splitlines())
+        assert any(
+            ln.startswith("microphone: connected (1 of 1 connected)")
+            for ln in plain_plugged.splitlines()
+        ), plain_plugged
+        assert "missing (0 of 1" not in plain_plugged
+
+        hw_doc["overall"] = "ok"
+        hw_doc["checks"][0]["status"] = "ok"
+        hw_doc["checks"][0]["details"] = {"expected_count": 1, "found_count": 1}
+        sw._cfg.hardware_check_path.write_text(json.dumps(hw_doc), encoding="utf-8")
+        plain_verified = self._run_cli_status(sw, as_json=False)
+        assert not any(ln.startswith("microphone:") for ln in plain_verified.splitlines())
 
 
 # ── R7: Updates on a station that never had a microphone vs ever knew one ────
@@ -1292,7 +1304,7 @@ class TestReview2SlotFindings:
             tmp_path / "r2-f4-late-ok", microphones_expected=1, with_recorder=False
         )
         sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
-        clock = _FakeClock(step=10.0)
+        clock = _FakeClock(start=0.0, step=10.0)
         usb_state = {"usb": 0, "alsa": 0}
 
         def _poll_sleep() -> None:
@@ -1322,7 +1334,7 @@ class TestReview2SlotFindings:
             tmp_path / "r2-f4-late-broken", microphones_expected=1, with_recorder=False
         )
         sw_bad = h_bad.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
-        clock_bad = _FakeClock(step=10.0)
+        clock_bad = _FakeClock(start=0.0, step=10.0)
         usb_bad = {"usb": 0, "alsa": 0}
 
         def _poll_sleep_bad() -> None:
