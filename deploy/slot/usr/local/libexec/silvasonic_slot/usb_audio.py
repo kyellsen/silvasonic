@@ -7,8 +7,11 @@ only Linux sysfs (``/sys/bus/usb/devices``, ``/sys/class/sound``) and procfs
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -231,3 +234,87 @@ def count_alsa_capture_cards(
             capture_cards.add(card_idx)
 
     return len(capture_cards), "ok"
+
+
+def station_ever_knew_microphone(
+    data_dir: Path,
+    *,
+    list_recorder_instances: Callable[[], list[str]] | None = None,
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` if durable ``/data`` state shows this station ever knew a mic.
+
+    Fail-closed (mic1 R7): inspects persistent paths on ``/data`` that outlive a
+    slot switch and reboot — Controller's ``config/recorder/.revisions`` (and
+    any ``*.json`` config file) plus Recorder workspaces under
+    ``silvasonic/recorder/`` — as well as loaded Recorder units if supplied.
+    Any trace, or any existing source that cannot be read or parsed, returns
+    ``(True, reason)``.
+    """
+    if list_recorder_instances is not None:
+        try:
+            loaded = list_recorder_instances()
+        except Exception as exc:
+            return True, f"cannot list recorder instances: {exc}"
+        if loaded:
+            return True, f"loaded recorder unit(s): {', '.join(sorted(loaded))}"
+
+    data_root = data_dir / "silvasonic"
+    cfg_dir = data_root / "config" / "recorder"
+    try:
+        st_cfg = os.lstat(cfg_dir)
+    except FileNotFoundError:
+        st_cfg = None
+    except OSError as exc:
+        return True, f"recorder config dir unreadable ({cfg_dir}): {exc}"
+
+    if st_cfg is not None:
+        if stat.S_ISLNK(st_cfg.st_mode) or not stat.S_ISDIR(st_cfg.st_mode):
+            return True, f"recorder config dir is not a real directory ({cfg_dir})"
+
+        rev_path = cfg_dir / ".revisions"
+        try:
+            st_rev = os.lstat(rev_path)
+        except FileNotFoundError:
+            st_rev = None
+        except OSError as exc:
+            return True, f"revisions file unreadable ({rev_path}): {exc}"
+
+        if st_rev is not None:
+            if stat.S_ISLNK(st_rev.st_mode) or not stat.S_ISREG(st_rev.st_mode):
+                return True, f"revisions file is symlink or non-regular ({rev_path})"
+            try:
+                raw_rev = json.loads(rev_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return True, f"revisions file cannot be parsed ({rev_path}): {exc}"
+            if not isinstance(raw_rev, dict):
+                return True, f"revisions file is not a JSON object ({rev_path})"
+            if len(raw_rev) > 0:
+                return True, f"revisions records {len(raw_rev)} known recorder instance(s)"
+
+        try:
+            cfg_entries = sorted(cfg_dir.iterdir())
+        except OSError as exc:
+            return True, f"cannot list recorder config dir ({cfg_dir}): {exc}"
+        for entry in cfg_entries:
+            if entry.name.endswith(".json"):
+                return True, f"recorder config present: {entry.name}"
+
+    rec_dir = data_root / "recorder"
+    try:
+        st_rec = os.lstat(rec_dir)
+    except FileNotFoundError:
+        st_rec = None
+    except OSError as exc:
+        return True, f"recorder data dir unreadable ({rec_dir}): {exc}"
+
+    if st_rec is not None:
+        if stat.S_ISLNK(st_rec.st_mode) or not stat.S_ISDIR(st_rec.st_mode):
+            return True, f"recorder data dir is not a real directory ({rec_dir})"
+        try:
+            rec_entries = sorted(rec_dir.iterdir())
+        except OSError as exc:
+            return True, f"cannot list recorder data dir ({rec_dir}): {exc}"
+        if rec_entries:
+            return True, f"recorder workspace(s) present: {rec_entries[0].name}"
+
+    return False, "no recorder history on data"

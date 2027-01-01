@@ -799,7 +799,7 @@ class TestR7UpdatesWithoutMicrophone:
     def test_known_mic_unplugged_slot_switched_and_rebooted_refuses_then_24h_repair_opens(
         self, tmp_path: Path, trace_kind: str
     ) -> None:
-        """Required R7 test: known mic unplugged + slot switched + rebooted -> refuses, then 24h --repair."""
+        """R7: known mic unplugged, switched, rebooted refuses until 24 h --repair opens."""
         import datetime as dt
 
         from silvasonic_slot.switcher import SlotRefusalError

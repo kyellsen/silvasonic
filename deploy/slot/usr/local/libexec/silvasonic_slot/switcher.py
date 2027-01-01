@@ -84,6 +84,7 @@ from .state import (
 )
 from .status_file import write_slot_status
 from .units import validate_slot_root_units
+from .usb_audio import station_ever_knew_microphone
 
 #: Free-space factor matching ``silvasonic.core.database.migrate.SPACE_FACTOR`` (ADR-0039 §3).
 MIGRATION_SPACE_FACTOR = 3
@@ -729,11 +730,38 @@ class SlotSwitcher:
             )
         return booted.slot, state
 
+    def _never_knew_mic_and_none_present(self) -> tuple[bool, str]:
+        """Return True iff the station never knew a mic and D2 sees 0 audio devices (mic1 R7)."""
+        knew, knew_reason = station_ever_knew_microphone(
+            self._cfg.data_dir,
+            list_recorder_instances=self._env.list_recorder_instances,
+        )
+        if knew:
+            return False, knew_reason
+        if self._env.probe_usb_audio is None:
+            return False, "USB sysfs probe unavailable"
+        usb_probe = self._env.probe_usb_audio()
+        if not usb_probe.readable or usb_probe.audio_device_count is None:
+            return False, f"USB sysfs unreadable: {usb_probe.reason}"
+        if usb_probe.audio_device_count != 0:
+            return False, f"{usb_probe.audio_device_count} USB audio device(s) present"
+        if self._env.count_alsa_capture_cards is None:
+            return False, "ALSA capture probe unavailable"
+        alsa_count, alsa_reason = self._env.count_alsa_capture_cards()
+        if alsa_count is None:
+            return False, f"ALSA capture devices unreadable: {alsa_reason}"
+        if alsa_count != 0:
+            return False, f"{alsa_count} ALSA capture card(s) present"
+        return True, "station never knew a microphone and no audio device is present"
+
     def _check_recorders_for_step1(self, expected_release: str) -> dict[str, dict[str, Any]]:
         """Verify Recorders are healthy and recording using ``recorder_check.py``."""
         rc = load_recorder_check()
         instances = self._env.list_recorder_instances()
         if not instances:
+            ok_empty, _reason = self._never_knew_mic_and_none_present()
+            if ok_empty:
+                return {}
             raise SlotRefusalError(
                 "recorders_not_recording",
                 "no Recorder instance found; refusing update without active recording",
@@ -862,10 +890,19 @@ class SlotSwitcher:
         refuses with ``recorders_not_recording`` just as ``install`` does.
         """
         rc = load_recorder_check()
+        instances = self._env.list_recorder_instances()
+        if not instances:
+            ok_empty, reason = self._never_knew_mic_and_none_present()
+            if not ok_empty:
+                raise SlotRefusalError(
+                    "recorders_not_recording",
+                    f"no Recorder instance found ({reason}); refusing activation",
+                )
+            return {}
         snapshot: dict[str, dict[str, Any]] = {}
         switched_on_count = 0
         recording_count = 0
-        for inst in self._env.list_recorder_instances():
+        for inst in instances:
             unit = f"silvasonic-recorder@{inst}.service"
             if not self._env.is_unit_active(unit):
                 continue
