@@ -6,8 +6,10 @@
     ``controller``; an analyzer is named after its module.  A component that
     is expected but has no heartbeat is ``failed`` (``no_heartbeat``); one
     that is switched off is ``stopped``; while the heartbeats cannot be read
-    every one of them is ``unknown``.  The database and the API itself are
-    ``running``: the answer was read through them.
+    every one of them is ``unknown``.  When fewer microphones are accounted
+    for than expected (``missing_count > 0``), ``capture:missing`` is added
+    as ``stopped`` with message ``microphone_missing``.  The database and
+    the API itself are ``running``: the answer was read through them.
 *   **Missing location.**  BirdNET narrows its species by place and season;
     without the station's latitude and longitude it considers every species
     it knows.  While it is switched on, its component then says
@@ -15,13 +17,16 @@
     has a failure of its own to report.
 *   **The overall state** follows the contract's ``ok`` — every expected
     (connected, enrolled, enabled) microphone records and no degraded
-    condition holds — and shares its per-microphone judgement with the fleet
-    server (:func:`~silvasonic.core.schemas.microphone_judgement.judge_microphone`).
+    condition holds — and shares its per-microphone and missing-microphone
+    judgements with the fleet server
+    (:func:`~silvasonic.core.schemas.microphone_judgement.judge_microphone`,
+    :func:`~silvasonic.core.schemas.microphone_judgement.judge_missing_microphones`).
     It is ``error`` when heartbeats are available and any connected, enrolled,
     enabled microphone is ``stopped`` or ``failed`` (or, when no per-microphone
     judgements are passed, when microphones are expected and none records).
     It is ``degraded`` for an enabled, enrolled microphone that is disconnected
-    (``microphone_not_connected``), a connected expected microphone still in
+    (``microphone_not_connected``), a missing microphone
+    (``microphone_missing``), a connected expected microphone still in
     ``starting`` or ``unknown``, a station with no microphone to record with,
     an unreadable status, a failed component, a storage level of ``critical``
     or worse, or an unsynchronised clock.

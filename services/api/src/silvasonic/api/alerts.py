@@ -11,6 +11,13 @@ history).  The codes and their severities are
     (subject: the microphone; ``params.reason`` as in its recording state).
     A Recorder still ``starting`` is not stalled, and nothing is judged while
     the heartbeats cannot be read.
+*   ``microphone.missing`` — fewer microphones are accounted for than the
+    station expects (severity ``warning``, subject ``None``;
+    ``params.expected_count``, ``params.missing_count``; shared core rule
+    :func:`~silvasonic.core.schemas.microphone_judgement.judge_missing_microphones`).
+    Suppressed during startup grace (within :data:`START_GRACE` of boot or
+    while the Controller heartbeat reports ``starting``) and cleared once the
+    expected microphones are accounted for.
 *   ``storage.warning`` / ``storage.critical`` — the retention level is
     ``warning``, or ``critical`` or worse.
 *   ``clock.unsynced`` — a Recorder reports a clock without a time source.
@@ -72,7 +79,8 @@ oldest failure of a failing analyzer in the window, the latest of a stalled
 analyzer's last finished analysis, its switching on and the station's boot,
 the moment the oldest recording waiting for a lagging analyzer passed
 the lag.
-Where the station knows no such time — the budget alerts among them, since
+Where the station knows no such time — ``microphone.missing`` and the budget
+alerts among them, since
 ``exhausted_on`` is a forecast, not a start — it is when this API process
 first saw the condition; that resets when the API restarts.
 """
