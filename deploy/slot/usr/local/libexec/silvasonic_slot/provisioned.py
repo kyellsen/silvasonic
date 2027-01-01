@@ -21,6 +21,15 @@ from .state import KillHook
 #: Current major schema version of ``update/provisioned.json``.
 PROVISIONED_SCHEMA_VERSION = 1
 
+#: First-boot ``failed_check`` values retried automatically on the next plain boot (mic1 R6).
+RETRYABLE_FIRST_BOOT_FAILURES: frozenset[str] = frozenset(
+    {
+        "check1_recorder",
+        "hardware_microphone",
+        "recorders_not_recording",
+    }
+)
+
 ProvisionedState = Literal[
     "pending",
     "slot_a_passed",
