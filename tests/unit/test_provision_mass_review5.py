@@ -91,7 +91,7 @@ def _make_fake_rpiboot_sudo(
         f"#!{sys.executable}\n"
         "import hashlib, json, os, pathlib, sys, time\n"
         "args = sys.argv[1:]\n"
-        "if '-v' in args:\n"
+        "if '-v' in args and not any('rpiboot' in a for a in args):\n"
         "    raise SystemExit(0)\n"
         "if any('rpiboot' in a for a in args):\n"
         f"    pf = pathlib.Path({str(pid_file)!r})\n"
