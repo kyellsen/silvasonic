@@ -121,4 +121,52 @@ describe("Station › Microphones page missing-microphone notice (mic2 R5)", () 
     expect(de).toContain("Mikrofon fehlt");
     expect(de).toContain("Schließe das Mikrofon an. Die Aufnahme startet dann von selbst.");
   });
+
+  it("marks missing-microphone notice as last reported and muted when live status is stale (L4)", () => {
+    const stale = {
+      asOf: new Date("2027-01-01T06:25:00Z"),
+      reason: { kind: "unreachable" as const },
+    };
+    station.status.state = { kind: "ok", data: missingStatus(1), stale };
+    station.microphones.state = { kind: "ok", data: { items: [], next_cursor: null } };
+
+    i18n.locale = "en";
+    const enEmpty = render(StationMicrophonesPage).body;
+    expect(enEmpty).toContain("Last reported: Microphone missing");
+    expect(enEmpty).toContain("bg-muted");
+    expect(enEmpty).not.toContain("bg-warning-soft");
+
+    i18n.locale = "de";
+    const deEmpty = render(StationMicrophonesPage).body;
+    expect(deEmpty).toContain("Zuletzt gemeldet: Mikrofon fehlt");
+
+    // Also with one connected microphone present.
+    station.microphones.state = {
+      kind: "ok",
+      data: {
+        items: [
+          {
+            id: "01900000-0000-7000-8000-000000000088",
+            hardware_id: "0869-0389-TEST0002",
+            name: "West Mic",
+            model: "UltraMic",
+            enabled: true,
+            enrollment_state: "enrolled",
+            connection_state: "connected",
+            profile_slug: "default",
+            recording: { state: "recording", last_segment_at: "2027-01-01T06:29:50Z" },
+            first_seen_at: "2027-01-01T06:00:00Z",
+            last_seen_at: "2027-01-01T06:30:00Z",
+          } as unknown as Schemas["Microphone"],
+        ],
+        next_cursor: null,
+      },
+    };
+    i18n.locale = "en";
+    const enPartial = render(StationMicrophonesPage).body;
+    expect(enPartial).toContain('data-testid="microphone-missing-notice"');
+    expect(enPartial).toContain("Last reported: Microphone missing");
+    expect(enPartial).toContain("bg-muted");
+    expect(enPartial).not.toContain("bg-warning-soft");
+  });
 });
