@@ -728,3 +728,69 @@ class TestWhatTheServerDoesNotHold:
         assert response.status_code == 404
         assert response.headers["content-type"] == "application/problem+json"
         assert response.json()["code"] == "module_unavailable"
+
+    async def test_missing_microphone_report_degrades_with_reason_and_no_push_alert(
+        self,
+        client: httpx.AsyncClient,
+        fleet: Fleet,
+        sessions: Sessions,
+        clock: FakeClock,
+        example: dict[str, Any],
+        contract: Contract,
+    ) -> None:
+        """mic2 R4: missing_count degrades with microphone_missing and triggers no push alert."""
+        from silvasonic.fleet.alerting import judge
+        from silvasonic.fleet.judgement import SilenceRule
+
+        status_doc = copy.deepcopy(example["status"])
+        status_doc["state"] = "degraded"
+        status_doc["recording"] = {
+            "recording_count": 0,
+            "expected_count": 0,
+            "missing_count": 1,
+            "last_segment_at": None,
+        }
+        status_doc["alerts"] = {"critical_count": 0, "warning_count": 1}
+        warning_alert = {
+            "id": str(uuid.uuid4()),
+            "code": "microphone.missing",
+            "severity": "warning",
+            "state": "active",
+            "subject": None,
+            "params": {"expected_count": 1, "missing_count": 1},
+            "raised_at": iso(clock()),
+            "acknowledged_at": None,
+            "acknowledged_by": None,
+            "resolved_at": None,
+        }
+        station = await fleet.add(
+            "Bench One",
+            status=status_doc,
+            microphones=[],
+            alerts=[warning_alert],
+        )
+
+        response = await client.get(f"{STATIONS}/{station.id}")
+        assert response.status_code == 200
+        contract.assert_conforms(response)
+        body = response.json()
+        assert body["state"] == "degraded"
+        assert body["degraded_reasons"] == ["microphone_missing"]
+        assert body["report"]["status"]["recording"]["missing_count"] == 1
+
+        # Warning-only missing microphone raises no fleet alert row and sends no push.
+        rule = SilenceRule.at(
+            clock(),
+            listening_since=clock() - timedelta(hours=1),
+            silent_after=timedelta(minutes=15),
+        )
+        async with sessions() as session:
+            changes = await judge(
+                session,
+                now=clock(),
+                rule=rule,
+                stalled_after=timedelta(minutes=15),
+            )
+            await session.commit()
+        assert changes.raised == 0
+        assert (await client.get(PREFIX + "/alerts")).json()["items"] == []

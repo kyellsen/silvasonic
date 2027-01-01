@@ -100,6 +100,20 @@ class TestParts:
         assert parts is not None
         assert parts["station"]["software"]["slot"] == {"booted": "b", "accepted": True}
 
+    async def test_missing_count_passes_through_collector(self, station_api: StationApi) -> None:
+        """mic2 R4: status.recording.missing_count travels intact and stays optional."""
+        station_api.documents["status"]["recording"]["missing_count"] = 2
+
+        parts = await _collect(station_api)
+
+        assert parts is not None
+        assert parts["status"]["recording"]["missing_count"] == 2
+
+        station_api.documents["status"]["recording"].pop("missing_count", None)
+        legacy_parts = await _collect(station_api)
+        assert legacy_parts is not None
+        assert "missing_count" not in legacy_parts["status"]["recording"]
+
     async def test_microphones_on_several_pages_are_read_whole(
         self, station_api: StationApi, example: dict[str, Any]
     ) -> None:

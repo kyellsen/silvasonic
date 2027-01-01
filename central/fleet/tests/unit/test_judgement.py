@@ -194,6 +194,57 @@ class TestDegradedReasons:
 
         assert self._reasons(example) == ["microphone_not_connected"]
 
+    def test_missing_microphone_reports_microphone_missing_reason(
+        self, example: dict[str, Any]
+    ) -> None:
+        """mic2 R4: missing_count > 0 degrades with microphone_missing; absent field stays as is."""
+        example["status"]["state"] = "degraded"
+        example["status"]["recording"]["recording_count"] = 0
+        example["status"]["recording"]["expected_count"] = 0
+        example["status"]["recording"]["missing_count"] = 1
+        example["microphones"] = []
+
+        assert self._reasons(example) == ["microphone_missing"]
+        assert _state(example) == "degraded"
+
+        # Even if status.state were "ok", missing_count > 0 still degrades via shared core rule.
+        example["status"]["state"] = "ok"
+        assert self._reasons(example) == ["microphone_missing"]
+        assert _state(example) == "degraded"
+
+        # missing_count == 0 produces no microphone_missing reason.
+        example["status"]["recording"]["missing_count"] = 0
+        assert self._reasons(example) == []
+        assert _state(example) == "ok"
+
+    def test_older_report_without_missing_count_is_judged_as_before(
+        self, example: dict[str, Any]
+    ) -> None:
+        """mic2 R4/D4: reports omitting missing_count keep existing judgement."""
+        example["status"]["recording"].pop("missing_count", None)
+        example["status"]["recording"]["recording_count"] = 0
+        example["status"]["recording"]["expected_count"] = 0
+        example["microphones"] = []
+        example["status"]["state"] = "ok"
+        assert self._reasons(example) == []
+        assert _state(example) == "ok"
+
+        example["status"]["state"] = "degraded"
+        assert self._reasons(example) == ["station_degraded"]
+        assert _state(example) == "degraded"
+
+    def test_missing_microphone_combines_with_disconnected_and_is_outranked_by_error(
+        self, example: dict[str, Any]
+    ) -> None:
+        example["status"]["recording"]["missing_count"] = 1
+        example["microphones"][1]["connection_state"] = "disconnected"
+        example["microphones"][1]["recording"]["state"] = "stopped"
+        assert self._reasons(example) == ["microphone_not_connected", "microphone_missing"]
+        assert _state(example) == "degraded"
+
+        example["microphones"][0]["recording"]["state"] = "failed"
+        assert _state(example) == "error"
+
 
 @pytest.mark.unit
 class TestStalledMicrophones:
