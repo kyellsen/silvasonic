@@ -49,7 +49,11 @@ MIN_BOOTLOADER_DATE: str = "2025-03-10"
 BOARD_WAIT_TIMEOUT_S: float = 60.0
 REPLUG_PROMPT_AFTER_S: float = 10.0
 REPLUG_WAIT_TIMEOUT_S: float = 120.0
-REPLUG_STABLE_S: float = 3.0
+#: How long a board must stay in USB boot mode before the next ``rpiboot`` starts. On the
+#: first real board ``rpiboot`` hung when it started one second after the reconnect.
+REPLUG_STABLE_S: float = 5.0
+#: Operator step after which the tool goes on by itself.
+REPLUG_STEPS: str = "unplug USB-C, hold the power button, reconnect USB-C, and release the button"
 BOOTLOADER_RPIBOOT_TIMEOUT_S: int = 120
 _TIMEOUT_EXIT_CODE: int = 124
 
@@ -346,7 +350,10 @@ def wait_for_board_replug(
     stop_check: Callable[[], bool] | None = None,
     max_polls: int | None = None,
 ) -> UsbBootBoard:
-    """Wait for *board*'s serial to re-enter USB boot mode after flashing bootloader (D4)."""
+    """Wait for *board*'s serial to re-enter USB boot mode after flashing bootloader (D4).
+
+    The board counts as returned once it has stayed present for *stable_s* seconds.
+    """
     budget = poll.PollBudget(
         monotonic=monotonic,
         timeout_s=timeout_s,
@@ -377,13 +384,11 @@ def wait_for_board_replug(
             stable_since = None
         else:
             current = candidates[0]
-            if saw_absent:
-                return current
             # M2: do not accept a lingering stage-2 recovery USB enumeration that is about
-            # to disconnect on recovery_reboot=1. Without seeing the board disappear first,
-            # require a different devnum (or unknown devnum) to remain present continuously
-            # for at least `stable_s` seconds.
-            if board.devnum is None or current.devnum != board.devnum:
+            # to disconnect on recovery_reboot=1. The board must have disappeared or carry a
+            # different (or unknown) devnum, and then remain present continuously for at
+            # least `stable_s` seconds.
+            if saw_absent or board.devnum is None or current.devnum != board.devnum:
                 now_present = monotonic()
                 if stable_since is None or current.devnum != stable_devnum:
                     stable_devnum = current.devnum
@@ -397,8 +402,7 @@ def wait_for_board_replug(
         elapsed = budget.elapsed()
         if not prompted_replug and elapsed >= prompt_after_s and progress_fn is not None:
             progress_fn(
-                f"Board ...{board.serial_suffix} not back in USB boot mode yet: "
-                "unplug USB-C, hold the power button, and reconnect USB-C."
+                f"Board ...{board.serial_suffix} not back in USB boot mode yet: {REPLUG_STEPS}."
             )
             prompted_replug = True
 
@@ -456,6 +460,23 @@ def validate_bootloader_config(text: str) -> dict[str, str]:
                 f"bootloader config mismatch for {key}: expected {want_val!r}, got {got_val!r}"
             )
     return settings
+
+
+def recovery_config_text(eeprom_config_text: str) -> str:
+    """Return ``recovery.bin``'s ``config.txt`` that brings the board back into USB boot mode.
+
+    ``set_reboot_order`` holds for one reboot only. It tries RPIBOOT (``3``) first and then
+    the configured ``BOOT_ORDER``, so a board whose firmware declines RPIBOOT boots as before
+    and the operator is asked to reconnect it.
+    """
+    boot_order = parse_bootloader_config(eeprom_config_text).get("BOOT_ORDER", "")
+    try:
+        reboot_order = (int(boot_order, 16) << 4) | 0x3
+    except ValueError as exc:
+        raise BootloaderError(f"invalid BOOT_ORDER in bootloader config: {boot_order!r}") from exc
+    if reboot_order > 0xFFFFFFFF:
+        raise BootloaderError(f"BOOT_ORDER {boot_order!r} leaves no room for one USB boot first")
+    return f"recovery_reboot=1\nset_reboot_order=0x{reboot_order:x}\n"
 
 
 # ── debugfs extraction from verified root.img (D1) ───────────────────────────
@@ -674,8 +695,12 @@ def build_bootloader_staging_dir(
     runner: SubprocessRunner = run_clean_subprocess,
     now_ts: int | None = None,
     redactor: SecretRedactor | None = None,
+    return_to_usb_boot: bool = False,
 ) -> BuiltBootloader:
-    """Populate private *staging_dir* for ``rpiboot``, embed D2 config, and sign (D2, R3)."""
+    """Populate private *staging_dir* for ``rpiboot``, embed D2 config, and sign (D2, R3).
+
+    With *return_to_usb_boot* the board reboots into USB boot mode once after the flash.
+    """
     bootcode5_path = staging_dir / "bootcode5.bin"
     recovery_cfg_path = staging_dir / "config.txt"
 
@@ -683,7 +708,12 @@ def build_bootloader_staging_dir(
     has_recovery_dat = payload.recovery_dat_bytes is not None
     if payload.recovery_dat_bytes is not None:
         (staging_dir / "recovery.dat").write_bytes(payload.recovery_dat_bytes)
-    recovery_cfg_path.write_text("recovery_reboot=1\n", encoding="ascii")
+    recovery_cfg = "recovery_reboot=1\n"
+    if return_to_usb_boot:
+        recovery_cfg = recovery_config_text(
+            config_text if config_text is not None else load_bootloader_config(config_path)
+        )
+    recovery_cfg_path.write_text(recovery_cfg, encoding="ascii")
 
     pieeprom_out, sig_path, pieeprom_sha256 = _build_signed_pieeprom(
         payload,
@@ -1233,6 +1263,7 @@ def ensure_board_bootloader(
             config_path=config_path,
             runner=python_runner,
             redactor=redactor,
+            return_to_usb_boot=wait_for_replug,
         )
 
         if mode == "auto" and is_board_bootloader_current(

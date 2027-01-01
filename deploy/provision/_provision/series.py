@@ -2594,16 +2594,22 @@ def _run_usb_loop(
                 with state_lock:
                     rpiboot_active_keys.add(serial_key)
                 try:
-                    disks.boot_rpiboot_usb_disk_mode(
-                        rpiboot_bin,
-                        resolved_gadget,
-                        serial=returned_board.serial,
-                        timeout_s=rpiboot_timeout_s,
+                    returned_board = writer.enter_usb_disk_mode(
+                        returned_board,
+                        rpiboot_bin=rpiboot_bin,
+                        gadget_dir=resolved_gadget,
+                        rpiboot_timeout_s=rpiboot_timeout_s,
+                        sys_usb_root=sys_usb_root,
+                        replug_timeout_s=replug_timeout_s,
                         sudo_non_interactive=True,
                         redactor=redactor,
                         runner=rpiboot_runner,
                         progress_fn=_bl_progress,
+                        monotonic=monotonic,
+                        sleep_fn=sleep_fn,
+                        stop_check=lambda: hard_stop_event.is_set() or sigint_counts[0] >= 2,
                     )
+                    slot_lbl = f"port {returned_board.usb_port}"
                 finally:
                     with state_lock:
                         rpiboot_active_keys.discard(serial_key)

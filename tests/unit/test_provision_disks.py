@@ -810,7 +810,7 @@ class TestSizeFiguresAndRpiboot:
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
         disks.boot_rpiboot_usb_disk_mode(str(fake_bin), gadget, timeout_s=90, runner=_ok_runner)
-        assert seen_cmds == [["sudo", "timeout", "90", str(fake_bin), "-d", str(gadget)]]
+        assert seen_cmds == [["sudo", "timeout", "90", str(fake_bin), "-v", "-d", str(gadget)]]
 
         # Timeout (exit 124) raises clear RpibootError
         def _timeout_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
