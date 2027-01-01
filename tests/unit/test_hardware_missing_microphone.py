@@ -1106,3 +1106,189 @@ class TestReview1HardwareFindings:
             env={},
         )
         assert any("silvasonic-hardware-inventory.service" in r for r in runs_snd_rem), runs_snd_rem
+
+
+# ── Review 2 Finding 1: Microphone plugged in while bench runs ───────────────
+
+
+class TestReview2BenchMidRunHotplug:
+    """Finding 1: a healthy microphone plugged in while run_bench executes must not fail."""
+
+    @pytest.mark.parametrize("plugged_during_bench", [True, False])
+    def test_mic_plugged_during_bench_passes_with_fresh_inventory(
+        self, tmp_path: Path, plugged_during_bench: bool
+    ) -> None:
+        from silvasonic_hardware.bench import HardwareExpected, run_bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / f"r2-f1-{plugged_during_bench}")
+        if plugged_during_bench:
+            # Start bench with ZERO microphones connected (no /proc/asound, 0 USB audio).
+            import shutil
+
+            shutil.rmtree(fx.proc_root / "asound")
+            shutil.rmtree(fx.recorder_run_dir)
+            shutil.rmtree(fx.recorder_data_dir)
+            _add_usb_root_hub(fx, audio_devices=())
+        else:
+            _add_usb_root_hub(fx, audio_devices=("1-1",))
+
+        env = fx.build_env()
+        orig_load = env.load_runner
+
+        def _load_plugs_mic_in(dur: float, stop: object) -> None:
+            if plugged_during_bench:
+                # Plug the microphone in during the 30 s thermal load step!
+                _add_usb_root_hub(fx, audio_devices=("1-1",))
+                fx.add_usb_mic(card=0)
+                fx.set_recorder_status(
+                    DEFAULT_TEST_INSTANCE_ID,
+                    state="recording",
+                    segments_promoted=1,
+                )
+                fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="sine")
+            if orig_load is not None:
+                orig_load(dur, stop)
+
+        env.load_runner = _load_plugs_mic_in
+        result = run_bench(
+            env,
+            HardwareExpected(
+                ram_gib_min=4,
+                fan=True,
+                medium="sd",
+                network=("ethernet",),
+                power="supply",
+                microphone_profile="ultramic_384_evo",
+                microphones_expected=1,
+            ),
+            output_path=fx.data_dir / "update" / "hardware-check.json",
+        )
+        by_name = {c["name"]: c for c in result["checks"]}
+        assert by_name["microphone"]["status"] == "ok", by_name["microphone"]
+        assert result["overall"] == "ok", result
+
+    def test_one_of_two_mics_plugged_during_bench_passes(self, tmp_path: Path) -> None:
+        from silvasonic_hardware.bench import HardwareExpected, run_bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-f1-one-of-two")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        env = fx.build_env()
+        orig_load = env.load_runner
+
+        def _load_plugs_second_mic(dur: float, stop: object) -> None:
+            _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
+            fx.add_usb_mic(card=1)
+            fx.set_recorder_status(
+                "0869-0389-TEST0002",
+                state="recording",
+                segments_promoted=1,
+            )
+            fx.write_segment("0869-0389-TEST0002", kind="sine")
+            if orig_load is not None:
+                orig_load(dur, stop)
+
+        env.load_runner = _load_plugs_second_mic
+        result = run_bench(
+            env,
+            HardwareExpected(
+                ram_gib_min=4,
+                fan=True,
+                medium="sd",
+                network=("ethernet",),
+                power="supply",
+                microphone_profile="ultramic_384_evo",
+                microphones_expected=2,
+            ),
+            output_path=fx.data_dir / "update" / "hardware-check.json",
+        )
+        by_name = {c["name"]: c for c in result["checks"]}
+        assert by_name["microphone"]["status"] == "ok", by_name["microphone"]
+        assert result["overall"] == "ok", result
+
+    def test_mic_plugged_right_before_check_microphone_waits_for_alsa_and_segment(
+        self, tmp_path: Path
+    ) -> None:
+        """USB arrives first, ALSA card appears 2 s later, segment promotes 4 s later -> ok."""
+        import shutil
+
+        from silvasonic_hardware.bench import HardwareExpected, check_microphone
+        from silvasonic_hardware.inventory import collect_inventory
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-f1-wait-alsa")
+        shutil.rmtree(fx.proc_root / "asound")
+        shutil.rmtree(fx.recorder_run_dir)
+        shutil.rmtree(fx.recorder_data_dir)
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+
+        env = fx.build_env()
+        ticks = {"n": 0}
+        orig_sleep = env.sleep
+
+        def _sleep_advances_arrival(sec: float) -> None:
+            orig_sleep(sec)
+            ticks["n"] += 1
+            if ticks["n"] == 2:
+                fx.add_usb_mic(card=0)
+            elif ticks["n"] == 4:
+                fx.set_recorder_status(
+                    DEFAULT_TEST_INSTANCE_ID,
+                    state="recording",
+                    segments_promoted=1,
+                )
+                fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="sine")
+
+        env.sleep = _sleep_advances_arrival
+        inv = collect_inventory(env)
+        assert inv["audio_devices"] == []
+        res = check_microphone(
+            env,
+            inv,
+            HardwareExpected(
+                microphone_profile="ultramic_384_evo",
+                microphones_expected=1,
+            ),
+            deadline_m=env.monotonic() + 60.0,
+        )
+        assert res["status"] == "ok", res
+
+    def test_mic_arriving_with_too_little_bench_budget_defers_instead_of_false_fail(
+        self, tmp_path: Path
+    ) -> None:
+        """Mic arriving during bench with < settle budget left warns (deferred) instead of fail."""
+        import shutil
+
+        from silvasonic_hardware.bench import HardwareExpected, run_bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-f1-low-budget")
+        shutil.rmtree(fx.proc_root / "asound")
+        shutil.rmtree(fx.recorder_run_dir)
+        shutil.rmtree(fx.recorder_data_dir)
+        _add_usb_root_hub(fx, audio_devices=())
+
+        env = fx.build_env()
+        # Consume 144 s during thermal load (leaving only ~2 s of the 150 s active budget),
+        # and plug the USB microphone in right then before ALSA/Recorder has settled.
+        env.load_duration_s = 144.0
+
+        def _slow_load_plugs_mic_late(dur: float, _stop: object) -> None:
+            fx.clock.sleep(dur)
+            _add_usb_root_hub(fx, audio_devices=("1-1",))
+
+        env.load_runner = _slow_load_plugs_mic_late
+        result = run_bench(
+            env,
+            HardwareExpected(
+                ram_gib_min=4,
+                fan=True,
+                medium="sd",
+                network=("ethernet",),
+                power="supply",
+                microphone_profile="ultramic_384_evo",
+                microphones_expected=1,
+            ),
+            output_path=fx.data_dir / "update" / "hardware-check.json",
+        )
+        by_name = {c["name"]: c for c in result["checks"]}
+        assert by_name["microphone"]["status"] == "warn", by_name["microphone"]
+        assert by_name["microphone"]["details"]["code"] == "microphone_missing"
+        assert result["overall"] == "warn", result

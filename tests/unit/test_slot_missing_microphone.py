@@ -1097,3 +1097,93 @@ class TestReview1SlotFindings:
         confirmed = [e for e in entries if e.get("result") == "confirmed"]
         assert len(confirmed) == 1
         assert "missing microphone" in str(confirmed[0].get("reason") or "").lower()
+
+    def test_first_boot_with_real_run_bench_and_mic_plugged_during_bench_arms_slot_b(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Review 2 Finding 1: first_boot using real run_bench succeeds when mic plugs mid-bench."""
+        import shutil
+
+        from silvasonic_hardware.bench import HardwareExpected, run_bench
+        from silvasonic_slot.confirm import ConfirmationOutcome
+        from silvasonic_slot.state import read_state
+        from silvasonic_slot.usb_audio import UsbAudioProbe
+
+        from tests.unit.test_hardware_check import (
+            DEFAULT_TEST_INSTANCE_ID,
+            _make_pi5_4gb_sd_with_fan,
+        )
+        from tests.unit.test_hardware_missing_microphone import _add_usb_root_hub
+
+        h = _make_provisioned_harness(
+            tmp_path / "r2-f1-real-bench", microphones_expected=1, with_recorder=False
+        )
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-f1-board")
+        shutil.rmtree(fx.proc_root / "asound")
+        shutil.rmtree(fx.recorder_run_dir)
+        shutil.rmtree(fx.recorder_data_dir)
+        _add_usb_root_hub(fx, audio_devices=())
+
+        usb_state = {"usb": 0, "alsa": 0}
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=30.0)
+        sw._env.monotonic = clock.monotonic
+        sw._env.poll_sleep = clock.sleep
+        sw._env.probe_usb_audio = lambda: UsbAudioProbe(
+            readable=True, audio_device_count=usb_state["usb"], root_hub_count=1
+        )
+        sw._env.count_alsa_capture_cards = lambda: (usb_state["alsa"], "ok")
+
+        def _real_bench_runner() -> ConfirmationOutcome:
+            hw_env = fx.build_env()
+            orig_load = hw_env.load_runner
+
+            def _load_plugs_mic(dur: float, stop: Any) -> None:
+                _add_usb_root_hub(fx, audio_devices=("1-1",))
+                fx.add_usb_mic(card=0)
+                fx.set_recorder_status(
+                    DEFAULT_TEST_INSTANCE_ID,
+                    state="recording",
+                    segments_promoted=1,
+                )
+                fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="sine")
+                # Also mirror the arriving microphone in the slot harness for R2 arming.
+                h.set_recorder("mic0", state="recording")
+                usb_state["usb"] = 1
+                usb_state["alsa"] = 1
+                if orig_load is not None:
+                    orig_load(dur, stop)
+
+            hw_env.load_runner = _load_plugs_mic
+            bench_doc = run_bench(
+                hw_env,
+                HardwareExpected(
+                    ram_gib_min=4,
+                    fan=True,
+                    medium="sd",
+                    network=("ethernet",),
+                    power="supply",
+                    microphone_profile="ultramic_384_evo",
+                    microphones_expected=1,
+                ),
+                output_path=h.data_dir / "update" / "hardware-check.json",
+            )
+            if bench_doc["overall"] == "fail":
+                failing = next(
+                    (c for c in bench_doc["checks"] if c["status"] == "fail"),
+                    {"name": "check", "summary": "failed"},
+                )
+                return ConfirmationOutcome(
+                    ok=False,
+                    reason=str(failing["summary"]),
+                    failed_check=f"hardware_{failing['name']}",
+                )
+            return ConfirmationOutcome(ok=True, reason="ok")
+
+        monkeypatch.setattr(sw, "_run_hardware_bench", _real_bench_runner)
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+        assert fb.get("missing_microphones", 0) == 0
+        st = read_state(h.state_path)
+        assert st is not None and st.pending_trial is not None
+        assert set(st.pending_trial.recorders.keys()) == {"mic0"}
