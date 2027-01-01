@@ -10,15 +10,25 @@ import type { Schemas } from "#lib/api/client.ts";
 export type Dot = "ok" | "degraded" | "error" | "unknown" | "stale";
 
 /**
- * The dot for a live status: green while every expected microphone records
- * and the clock is synchronised, amber when a microphone does not record or
- * the clock is not synchronised, red when no microphone records. A station
- * that expects no microphone records nothing either: red, never green.
+ * The dot for a live status: green while every expected microphone records,
+ * none is missing and the clock is synchronised; amber when a microphone is
+ * missing, fewer record than expected, or the clock is not synchronised; red
+ * when expected microphones do not record (or an older station without
+ * `missing_count` expects none and records nothing).
  */
 export function dotOf(status: Schemas["StationStatus"] | null): Dot {
   if (!status) return "unknown";
-  const { recording_count, expected_count } = status.recording;
-  if (recording_count === 0) return "error";
-  if (recording_count < expected_count || status.clock.synced === false) return "degraded";
+  const { recording_count, expected_count, missing_count } = status.recording;
+  if (recording_count === 0 && (expected_count > 0 || missing_count === undefined)) {
+    return "error";
+  }
+  if (
+    recording_count < expected_count ||
+    (missing_count ?? 0) > 0 ||
+    status.clock.synced === false ||
+    (expected_count === 0 && recording_count === 0)
+  ) {
+    return "degraded";
+  }
   return "ok";
 }

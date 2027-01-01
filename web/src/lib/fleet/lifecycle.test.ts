@@ -198,6 +198,43 @@ describe("deliveryWarnings", () => {
     if (!first) throw new Error("expected warning");
     expect(deliveryWarningText(first).toLowerCase()).toContain("microphones");
   });
+
+  it("warns before handover when a bench station is missing a microphone (mic2 R5)", () => {
+    const base = makeStation();
+    if (!base.report?.status) throw new Error("expected report and status");
+    const missingOne = makeStation({
+      state: "degraded",
+      degraded_reasons: ["microphone_missing"],
+      report: {
+        ...base.report,
+        status: {
+          ...base.report.status,
+          state: "degraded",
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            missing_count: 1,
+            last_segment_at: null,
+          },
+        },
+      },
+    });
+    const warnings = deliveryWarnings(missingOne);
+    expect(warnings).toEqual([{ kind: "microphone_missing", count: 1 }]);
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(deliveryWarningText(warnings[0] as never)).toContain("Microphone missing");
+      i18n.locale = "de";
+      expect(deliveryWarningText(warnings[0] as never)).toContain("Mikrofon fehlt");
+      i18n.locale = "en";
+      expect(deliveryWarningText({ kind: "microphone_missing", count: 2 })).toContain(
+        "2 microphones missing",
+      );
+    } finally {
+      i18n.locale = previous;
+    }
+  });
 });
 
 describe("unreportedDetailNotice (L2/R8) and canCreateStationToken (R12)", () => {

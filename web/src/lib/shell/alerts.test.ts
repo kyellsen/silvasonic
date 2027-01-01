@@ -38,6 +38,42 @@ describe("alertDetail", () => {
     expect(alertDetail(stalled, names, "en")).toBe("Garten Süd");
   });
 
+  it("words microphone.missing detail, remedy, and path in English and German (mic2 R5)", () => {
+    const oneOfOne = alert({
+      code: "microphone.missing",
+      params: { expected_count: 1, missing_count: 1 },
+    });
+    const oneOfTwo = alert({
+      code: "microphone.missing",
+      params: { expected_count: 2, missing_count: 1 },
+    });
+    const twoOfTwo = alert({
+      code: "microphone.missing",
+      params: { expected_count: 2, missing_count: 2 },
+    });
+    expect(alertPath("microphone.missing")).toBe("/station");
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(alertDetail(oneOfOne, names, "en")).toBeNull();
+      expect(alertDetail(oneOfTwo, names, "en")).toBe("1 of 2 microphones missing");
+      expect(alertDetail(twoOfTwo, names, "en")).toBe("2 of 2 microphones missing");
+      expect(alertRemedy("microphone.missing")).toBe(
+        "Connect the microphone. Recording then starts by itself.",
+      );
+
+      i18n.locale = "de";
+      expect(alertDetail(oneOfOne, names, "de")).toBeNull();
+      expect(alertDetail(oneOfTwo, names, "de")).toBe("1 von 2 Mikrofonen fehlt");
+      expect(alertDetail(twoOfTwo, names, "de")).toBe("2 von 2 Mikrofonen fehlen");
+      expect(alertRemedy("microphone.missing")).toBe(
+        "Schließe das Mikrofon an. Die Aufnahme startet dann von selbst.",
+      );
+    } finally {
+      i18n.locale = previous;
+    }
+  });
+
   it("says when a silent station last reported", () => {
     const silent = alert({
       code: "station.silent",
