@@ -520,7 +520,7 @@ class TestR5DelayedMicrophoneProof:
         again = verify_microphone(env, hardware_check_path=hw_path)
         assert again["action"] == "not_missing"
 
-    def test_failed_delayed_verification_updates_overall_to_fail_stops_timer_and_touches_nothing_else(
+    def test_failed_delayed_verification_sets_overall_fail_stops_timer_and_keeps_other_files(
         self, tmp_path: Path
     ) -> None:
         import subprocess
@@ -621,7 +621,7 @@ class TestR5DelayedMicrophoneProof:
 
 
 class TestR11UnitsBuildImageAndCompatibility:
-    """R11: build_image knows new units/timer/lib, limits enforced, REQUIRED_SLOT_UNITS unchanged."""
+    """R11: build_image knows new units/timer/lib; limits checked; REQUIRED_SLOT_UNITS intact."""
 
     def test_required_slot_units_not_extended_and_older_image_remains_armable(
         self, tmp_path: Path

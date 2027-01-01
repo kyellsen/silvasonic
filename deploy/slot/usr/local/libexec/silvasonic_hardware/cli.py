@@ -21,6 +21,7 @@ from .bench import (
     format_hardware_check_lines,
     read_hardware_check,
     run_bench,
+    verify_microphone,
 )
 from .inventory import run_inventory
 from .io_utils import (
@@ -206,6 +207,20 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=argparse.SUPPRESS,
     )
+
+    p_verify = sub.add_parser(
+        "verify-microphone",
+        help=(
+            "Delayed microphone check once a missing microphone connects and promotes a "
+            "segment (updates only the microphone check in hardware-check.json)."
+        ),
+    )
+    p_verify.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help=f"hardware-check.json path (default: {DEFAULT_BENCH_OUTPUT_PATH}).",
+    )
     return parser
 
 
@@ -294,6 +309,45 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             _emit_plain_bench(doc)
         return EXIT_FAIL if doc.get("overall") == "fail" else EXIT_OK
+
+    if args.command == "verify-microphone":
+        out_path = (
+            args.output
+            if args.output is not None
+            else (env.data_dir / "update" / "hardware-check.json")
+        )
+        try:
+            outcome = verify_microphone(
+                env,
+                hardware_check_path=out_path,
+                install_signal_handlers=True,
+            )
+        except OSError as exc:
+            print(f"error: delayed microphone verification failed: {exc}", file=sys.stderr)
+            return EXIT_FAIL
+        if args.json:
+            print(json.dumps(outcome, indent=2, ensure_ascii=False))
+        else:
+            action = str(outcome.get("action") or "")
+            if action == "verified":
+                raw_check = outcome.get("check")
+                check: dict[str, Any] = raw_check if isinstance(raw_check, dict) else {}
+                st = str(outcome.get("microphone_status") or "").upper()
+                summary = str(check.get("summary") or "")
+                remedy = check.get("remedy")
+                msg = f"microphone verification {st}: {summary}"
+                if remedy and st in ("FAIL", "WARN"):
+                    msg += f"; {remedy}"
+                stream = sys.stderr if st == "FAIL" else sys.stdout
+                print(msg, file=stream)
+            elif action == "unreadable":
+                print(
+                    f"warning: cannot read {out_path}: {outcome.get('detail')}",
+                    file=sys.stderr,
+                )
+        if outcome.get("microphone_status") == "fail" or outcome.get("action") == "unreadable":
+            return EXIT_FAIL
+        return EXIT_OK
 
     parser.error(f"unknown command: {args.command}")
     return EXIT_FAIL

@@ -10,6 +10,8 @@ never modifies ``provisioned.json`` or any A/B slot state.
 from __future__ import annotations
 
 import contextlib
+import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -22,6 +24,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -88,6 +91,100 @@ MIN_SUPPLY_CURRENT_MA = 5000
 
 #: Audio sample peak amplitude threshold counted as clipped (full scale = 1.0, L9).
 CLIP_PEAK_THRESHOLD = 0.999
+
+#: Delayed microphone verification timer unit (ADR-0057 §2.6, mic1 R5).
+MIC_VERIFY_TIMER_UNIT = "silvasonic-hardware-mic-verify.timer"
+
+
+class _HardwareCheckLockBusyError(RuntimeError):
+    """Raised when a non-blocking hardware-check writer lock is already held."""
+
+
+def hardware_check_lock_path(output_path: Path) -> Path:
+    """Return the advisory flock sidecar path serializing writers to ``output_path`` (R5)."""
+    return output_path.with_name(f".{output_path.name}.lock")
+
+
+@contextlib.contextmanager
+def _acquire_hardware_check_lock(output_path: Path, *, blocking: bool) -> Generator[None]:
+    """Acquire an advisory ``flock`` serializing ``bench`` and ``verify-microphone`` (R5)."""
+    parent = output_path.parent
+    try:
+        st_parent = os.lstat(parent)
+    except FileNotFoundError:
+        parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(parent, 0o755)
+        st_parent = os.lstat(parent)
+    if stat.S_ISLNK(st_parent.st_mode) or not stat.S_ISDIR(st_parent.st_mode):
+        raise OSError(errno.ELOOP, f"refusing symlink or non-directory parent: {parent}")
+
+    lock_path = hardware_check_lock_path(output_path)
+    fd = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o644,
+    )
+    locked = False
+    try:
+        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(fd, flags)
+            locked = True
+        except OSError as exc:
+            if not blocking and exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                raise _HardwareCheckLockBusyError(
+                    f"hardware-check lock busy at {lock_path}"
+                ) from exc
+            raise
+        yield
+    finally:
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _overall_from_checks(checks: list[dict[str, Any]]) -> Literal["ok", "warn", "fail"]:
+    statuses = {str(c.get("status")) for c in checks if isinstance(c, dict)}
+    if "fail" in statuses:
+        return "fail"
+    if "warn" in statuses:
+        return "warn"
+    return "ok"
+
+
+def _is_microphone_missing_check(check: dict[str, Any] | None) -> bool:
+    if not isinstance(check, dict):
+        return False
+    if check.get("status") != "warn":
+        return False
+    details = check.get("details")
+    return isinstance(details, dict) and details.get("code") == "microphone_missing"
+
+
+def _find_microphone_check(doc: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    checks = doc.get("checks")
+    if not isinstance(checks, list):
+        return None
+    for idx, item in enumerate(checks):
+        if isinstance(item, dict) and item.get("name") == "microphone":
+            return idx, item
+    return None
+
+
+def _refresh_runtime_inventory_if_mic_changed(env: HardwareEnvironment) -> None:
+    """Refresh ``status.json`` best-effort when live ``microphones`` differs from cached (R8)."""
+    from .inventory import _read_microphones_status, _read_regular_json_dict_opt
+
+    status_path = env.run_dir / "status.json"
+    live_mics = _read_microphones_status(env)
+    cached = _read_regular_json_dict_opt(status_path)
+    if cached is not None and cached.get("microphones") == live_mics:
+        return
+    with contextlib.suppress(OSError):
+        run_inventory(env, output_path=status_path)
+
 
 #: Minimum fraction of clipped samples (>= 0.1 %) required to trigger a clip warning (L9).
 CLIP_RATIO_THRESHOLD = 0.001
@@ -1962,6 +2059,30 @@ def run_bench(
     expected_source: str = "defaults",
 ) -> dict[str, Any]:
     """Run all active R2 + D5 bench checks and write ``hardware-check.json`` (mode ``0644``)."""
+    lock_cm = (
+        _acquire_hardware_check_lock(output_path, blocking=True)
+        if output_path is not None
+        else contextlib.nullcontext()
+    )
+    with lock_cm:
+        return _run_bench_unlocked(
+            env,
+            expected,
+            output_path=output_path,
+            install_signal_handlers=install_signal_handlers,
+            expected_source=expected_source,
+        )
+
+
+def _run_bench_unlocked(
+    env: HardwareEnvironment,
+    expected: HardwareExpected,
+    *,
+    output_path: Path | None = DEFAULT_BENCH_OUTPUT_PATH,
+    install_signal_handlers: bool = False,
+    expected_source: str = "defaults",
+) -> dict[str, Any]:
+    """Inner implementation of :func:`run_bench` called under the writer lock."""
     stop = StopFlag()
     prev_handlers: dict[signal.Signals, Any] = {}
     if install_signal_handlers:
@@ -2059,7 +2180,8 @@ def run_bench(
         checks.append(mic_check)
         active_used_s += max(0.0, env.monotonic() - t0)
 
-        mic_details = mic_check.get("details") if isinstance(mic_check.get("details"), dict) else {}
+        raw_mic_details = mic_check.get("details")
+        mic_details: dict[str, Any] = raw_mic_details if isinstance(raw_mic_details, dict) else {}
         all_mics_missing = (
             mic_check.get("status") == "warn"
             and mic_details.get("code") == "microphone_missing"
@@ -2090,14 +2212,7 @@ def run_bench(
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(sig, prev)
 
-    statuses = {c["status"] for c in checks}
-    overall: Literal["ok", "warn", "fail"]
-    if "fail" in statuses:
-        overall = "fail"
-    elif "warn" in statuses:
-        overall = "warn"
-    else:
-        overall = "ok"
+    overall = _overall_from_checks(checks)
 
     result: dict[str, Any] = {
         "schema_version": HARDWARE_SCHEMA_VERSION,
@@ -2114,7 +2229,132 @@ def run_bench(
         # R8: refresh runtime status.json immediately when durable bench result changes.
         with contextlib.suppress(OSError):
             run_inventory(env, output_path=env.run_dir / "status.json")
+        # R5: ensure delayed verification timer is active when a microphone is missing.
+        if _is_microphone_missing_check(mic_check):
+            env.cmd_runner(["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT])
     return result
+
+
+def verify_microphone(
+    env: HardwareEnvironment,
+    *,
+    hardware_check_path: Path = DEFAULT_BENCH_OUTPUT_PATH,
+    install_signal_handlers: bool = False,
+) -> dict[str, Any]:
+    """Delayed R5 microphone proof: cheap check while missing, single mic check on arrival.
+
+    Never touches A/B slots or ``provisioned.json``, never decodes audio or invokes the
+    release Python while no Recorder has promoted a segment, serializes with manual
+    ``silvasonic-hardware bench`` via an advisory ``flock``, rewrites only the
+    ``microphone`` check and ``overall`` atomically, refreshes ``status.json``, and
+    stops ``silvasonic-hardware-mic-verify.timer`` once a non-missing verdict is recorded.
+    """
+    try:
+        doc = read_hardware_check(hardware_check_path)
+    except HardwareCheckReadError as exc:
+        return {"action": "unreadable", "detail": str(exc)}
+    if doc is None:
+        return {"action": "no_hardware_check"}
+
+    found_mic = _find_microphone_check(doc)
+    if found_mic is None or not _is_microphone_missing_check(found_mic[1]):
+        env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+        return {"action": "not_missing"}
+
+    exp_raw = doc.get("expected")
+    expected = (
+        HardwareExpected.from_expected_dict(exp_raw)
+        if isinstance(exp_raw, dict)
+        else HardwareExpected()
+    )
+    if expected.microphones_expected <= 0:
+        env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+        return {"action": "not_missing"}
+
+    # R8: keep /run/silvasonic-hardware/status.json current whenever mic presence changes.
+    _refresh_runtime_inventory_if_mic_changed(env)
+
+    # R5 cheap check: inspect Recorder runtime status JSON only (zero decode, zero release Python).
+    snaps = _snapshot_recorders(env)
+    ready_count = sum(
+        1
+        for st in snaps.values()
+        if st.get("state") == "recording" and int(st.get("segments_promoted") or 0) >= 1
+    )
+    if ready_count < expected.microphones_expected:
+        return {
+            "action": "waiting",
+            "expected_count": expected.microphones_expected,
+            "recording_ready": ready_count,
+        }
+
+    # Acquire non-blocking lock so we never race with or overwrite a manual `bench` run.
+    try:
+        lock_cm = _acquire_hardware_check_lock(hardware_check_path, blocking=False)
+        with lock_cm:
+            # Re-read under lock in case a concurrent manual bench just finished.
+            fresh_doc = read_hardware_check(hardware_check_path)
+            if fresh_doc is None:
+                return {"action": "no_hardware_check"}
+            fresh_mic = _find_microphone_check(fresh_doc)
+            if fresh_mic is None or not _is_microphone_missing_check(fresh_mic[1]):
+                env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+                return {"action": "not_missing"}
+
+            fresh_exp_raw = fresh_doc.get("expected")
+            fresh_expected = (
+                HardwareExpected.from_expected_dict(fresh_exp_raw)
+                if isinstance(fresh_exp_raw, dict)
+                else expected
+            )
+
+            stop = StopFlag()
+            prev_handlers: dict[signal.Signals, Any] = {}
+            if install_signal_handlers:
+                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                    with contextlib.suppress(OSError, ValueError):
+                        prev_handlers[sig] = signal.getsignal(sig)
+                        signal.signal(sig, stop.handle_signal)
+            try:
+                inv = collect_inventory(env)
+                new_mic = check_microphone(
+                    env,
+                    inv,
+                    fresh_expected,
+                    stop_flag=stop,
+                    deadline_m=env.monotonic() + ACTIVE_CHECKS_BUDGET_SECONDS,
+                )
+            finally:
+                for sig, prev in prev_handlers.items():
+                    with contextlib.suppress(OSError, ValueError):
+                        signal.signal(sig, prev)
+
+            if _is_microphone_missing_check(new_mic):
+                _refresh_runtime_inventory_if_mic_changed(env)
+                return {
+                    "action": "waiting",
+                    "expected_count": fresh_expected.microphones_expected,
+                    "recording_ready": ready_count,
+                }
+
+            updated_checks = list(fresh_doc["checks"])
+            updated_checks[fresh_mic[0]] = new_mic
+            updated_doc = dict(fresh_doc)
+            updated_doc["checks"] = updated_checks
+            updated_doc["overall"] = _overall_from_checks(updated_checks)
+            write_json_atomic_0644(hardware_check_path, updated_doc)
+
+            with contextlib.suppress(OSError):
+                run_inventory(env, output_path=env.run_dir / "status.json")
+            env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+            return {
+                "action": "verified",
+                "microphone_status": new_mic["status"],
+                "overall": updated_doc["overall"],
+                "check": new_mic,
+            }
+    except _HardwareCheckLockBusyError:
+        return {"action": "lock_busy"}
 
 
 def read_hardware_check(path: Path) -> dict[str, Any] | None:

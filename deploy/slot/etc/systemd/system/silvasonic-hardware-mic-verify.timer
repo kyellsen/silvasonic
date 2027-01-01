@@ -1,0 +1,19 @@
+# Timer for Silvasonic delayed microphone verification (ADR-0057 §2.6, mic1 R5).
+#
+# Fires at least once a minute while a microphone is missing. Once
+# /data/update/hardware-check.json holds a non-missing microphone verdict,
+# silvasonic-hardware verify-microphone stops this timer for the rest of the
+# boot so no periodic wakeups remain. Never ordered before a Recorder.
+
+[Unit]
+Description=Check for Newly Connected Silvasonic Microphones
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0057-provisioning-new-stations.md
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=silvasonic-hardware-mic-verify.service
+
+[Install]
+WantedBy=timers.target

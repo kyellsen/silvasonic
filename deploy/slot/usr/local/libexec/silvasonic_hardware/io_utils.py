@@ -39,6 +39,7 @@ SILVASONIC_PARTITION_LABELS: frozenset[str] = frozenset(
 EXTERNAL_TOOL_PACKAGES: dict[str, str] = {
     "ip": "iproute2",
     "nmcli": "network-manager",
+    "systemctl": "systemd",
     "timedatectl": "systemd",
     "systemd-run": "systemd",
     "blkid": "util-linux",

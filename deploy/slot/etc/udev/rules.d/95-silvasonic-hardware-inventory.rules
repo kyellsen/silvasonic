@@ -1,0 +1,20 @@
+# Silvasonic hardware inventory hotplug refresh (ADR-0057 §2.6, mic1 R8).
+#
+# Refreshes /run/silvasonic-hardware/status.json non-blockingly whenever a USB
+# audio interface or USB sound card arrives or leaves so the runtime status
+# reflects microphone state changes promptly without waiting for the 15-minute
+# inventory timer. Uses only positive parent-chain matches (udev(7)) and never
+# blocks udev or Recorder startup.
+
+ACTION=="add|remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ENV{INTERFACE}=="1/*", RUN+="/usr/bin/systemctl start --no-block silvasonic-hardware-inventory.service"
+
+ACTION=="remove", SUBSYSTEM=="sound", KERNEL=="card[0-9]*", RUN+="/usr/bin/systemctl start --no-block silvasonic-hardware-inventory.service"
+
+ACTION!="add|change", GOTO="silvasonic_hw_inv_end"
+SUBSYSTEM!="sound", GOTO="silvasonic_hw_inv_end"
+KERNEL!="card[0-9]*", GOTO="silvasonic_hw_inv_end"
+SUBSYSTEMS=="usb", GOTO="silvasonic_hw_inv_usb"
+GOTO="silvasonic_hw_inv_end"
+LABEL="silvasonic_hw_inv_usb"
+ENV{SOUND_INITIALIZED}=="1", RUN+="/usr/bin/systemctl start --no-block silvasonic-hardware-inventory.service"
+LABEL="silvasonic_hw_inv_end"

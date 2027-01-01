@@ -1902,6 +1902,12 @@ class SlotSwitcher:
             recorders, missing_microphones = self._capture_recorders_for_first_boot_arming(
                 running_release, expected_count=provisioned_mark.microphones_expected
             )
+        elif (
+            provisioned_mark is not None
+            and provisioned_mark.microphones_expected == 0
+            and not self._env.list_recorder_instances()
+        ):
+            recorders = {}
         else:
             recorders = self._capture_recorders_for_trial(running_release)
         now = self._now_utc()

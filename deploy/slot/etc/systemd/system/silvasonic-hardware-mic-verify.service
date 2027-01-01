@@ -1,0 +1,37 @@
+# Silvasonic delayed microphone verification (ADR-0057 §2.6, mic1 R5).
+#
+# Runs periodically from silvasonic-hardware-mic-verify.timer while
+# /data/update/hardware-check.json still records microphone as missing.
+# Performs a cheap status check without decoding audio or starting the release
+# Python while no Recorder has promoted a segment. Once the microphone arrives
+# and promotes a segment, verifies only the microphone check under ADR-0020
+# limits, rewrites hardware-check.json atomically, refreshes
+# /run/silvasonic-hardware/status.json, and stops its timer.
+# Never ordered before a Recorder (ADR-0056 rule 3) and never reboots.
+
+[Unit]
+Description=Silvasonic Delayed Microphone Verification
+Documentation=https://github.com/kyellsen/silvasonic/blob/main/docs/adr/0057-provisioning-new-stations.md
+After=local-fs.target
+ConditionPathExists=/data/update/hardware-check.json
+
+[Service]
+Type=oneshot
+TimeoutStartSec=120s
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Prefix '-' ensures a failed microphone check is recorded and logged without failing boot.
+ExecStart=-/usr/local/sbin/silvasonic-hardware verify-microphone
+
+# Resource Limits & QoS (ADR-0020): expendable background verification, strictly below Recorders.
+MemoryHigh=128M
+MemoryMax=192M
+CPUQuota=50%
+CPUWeight=1
+IOWeight=1
+Nice=19
+IOSchedulingClass=idle
+OOMScoreAdjust=500
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=silvasonic-hardware-mic-verify
