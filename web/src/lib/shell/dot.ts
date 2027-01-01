@@ -9,19 +9,30 @@ import type { Schemas } from "#lib/api/client.ts";
  */
 export type Dot = "ok" | "degraded" | "error" | "unknown" | "stale";
 
+/** Whether any capture component reports a known microphone as disconnected. */
+export function hasDisconnectedCapture(status: Schemas["StationStatus"] | null): boolean {
+  return (
+    status?.components?.some(
+      (component) =>
+        component.kind === "capture" && component.message === "microphone_not_connected",
+    ) ?? false
+  );
+}
+
 /**
  * The dot for a live status: green while every expected microphone records,
  * none is missing and the clock is synchronised; amber when a microphone is
- * missing (with none expected yet), fewer record than expected, or the clock is
- * not synchronised; red when no microphone is recording (including 0 of 0 when
- * no microphone is reported missing, e.g. the known microphone was unplugged or
- * switched off).
+ * missing (with none expected yet and no known microphone disconnected), fewer
+ * record than expected, or the clock is not synchronised; red when no
+ * microphone is recording (including 0 of 0 when no microphone is missing or
+ * when a known microphone was disconnected while another is missing).
  */
 export function dotOf(status: Schemas["StationStatus"] | null): Dot {
   if (!status) return "unknown";
   const { recording_count, expected_count, missing_count } = status.recording;
   const missing = missing_count ?? 0;
-  if (recording_count === 0 && !(expected_count === 0 && missing > 0)) {
+  const solelyMissing = expected_count === 0 && missing > 0 && !hasDisconnectedCapture(status);
+  if (recording_count === 0 && !solelyMissing) {
     return "error";
   }
   if (recording_count < expected_count || missing > 0 || status.clock.synced === false) {
