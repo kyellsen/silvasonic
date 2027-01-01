@@ -925,3 +925,175 @@ class TestR7UpdatesWithoutMicrophone:
         fb = sw.first_boot()
         assert fb["result"] == "trial_armed", fb
         assert fb["missing_microphones"] == 1
+
+
+# ── Review 1 Findings 1, 2, 4 & R10 guard power-cut note ─────────────────────
+
+
+class TestReview1SlotFindings:
+    """Tests reproducing review_1 Findings 1, 2, 4 and R10 guard power-cut audit note."""
+
+    @pytest.mark.parametrize("standby_reason", ["no_config", "device_missing"])
+    def test_unplugged_mic_recorder_active_in_standby_is_missing(
+        self, tmp_path: Path, standby_reason: str
+    ) -> None:
+        """Finding 1: active Recorder in standby(no_config|device_missing) with 0 USB is missing."""
+        h = _make_provisioned_harness(
+            tmp_path / f"f1-standby-{standby_reason}",
+            microphones_expected=1,
+            with_recorder=False,
+        )
+        h.set_recorder("mic0", state="standby", reason=standby_reason)
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=30.0)
+        _attach_usb_probe(sw, readable=True, usb_audio_count=0, alsa_capture_count=0, clock=clock)
+
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+        assert fb["missing_microphones"] == 1
+        assert h.boot_backend.tryboot_armed is True
+
+    @pytest.mark.parametrize("standby_reason", ["no_config", "device_missing"])
+    def test_unplugged_between_check1_and_arming_active_standby_arms_missing(
+        self, tmp_path: Path, standby_reason: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 1 (R2): mic unplugged during bench leaves active standby -> arms as missing."""
+        from silvasonic_slot.usb_audio import UsbAudioProbe
+
+        h = _make_provisioned_harness(
+            tmp_path / f"f1-arm-{standby_reason}",
+            microphones_expected=1,
+            with_recorder=True,
+        )
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        usb_state = {"usb": 1, "alsa": 1}
+        clock = _FakeClock(step=30.0)
+        sw._env.monotonic = clock
+        sw._env.poll_sleep = lambda: None
+        sw._env.probe_usb_audio = lambda: UsbAudioProbe(
+            readable=True, audio_device_count=usb_state["usb"], root_hub_count=1
+        )
+        sw._env.count_alsa_capture_cards = lambda: (usb_state["alsa"], "ok")
+
+        # Simulate mic0 unplugged right before bench finishes / arming starts.
+        orig_bench = sw._run_hardware_bench
+
+        def _bench_unplugs_mic() -> Any:
+            h.set_recorder("mic0", state="standby", reason=standby_reason)
+            usb_state["usb"] = 0
+            usb_state["alsa"] = 0
+            return orig_bench()
+
+        monkeypatch.setattr(sw, "_run_hardware_bench", _bench_unplugs_mic)
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+        assert fb["missing_microphones"] == 1
+
+    @pytest.mark.parametrize("standby_reason", ["no_config", "device_missing"])
+    def test_active_standby_with_usb_audio_device_present_still_fails(
+        self, tmp_path: Path, standby_reason: str
+    ) -> None:
+        """Finding 1 control: standby(no_config|device_missing) WITH USB audio present MUST fail."""
+        h = _make_provisioned_harness(
+            tmp_path / f"f1-present-{standby_reason}",
+            microphones_expected=1,
+            with_recorder=False,
+        )
+        h.set_recorder("mic0", state="standby", reason=standby_reason)
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=30.0)
+        _attach_usb_probe(sw, readable=True, usb_audio_count=1, alsa_capture_count=1, clock=clock)
+
+        fb = sw.first_boot()
+        assert fb["result"] == "failed", fb
+        assert fb["failed_check"] == "check1_recorder"
+        assert h.boot_backend.tryboot_armed is False
+
+    def test_expected1_recording_plus_extra_standby_instance_arms(self, tmp_path: Path) -> None:
+        """Finding 4: mic A swapped for B (A in standby no_config, B recording) arms with B."""
+        from silvasonic_slot.state import read_state
+
+        h = _make_provisioned_harness(
+            tmp_path / "f4-swap", microphones_expected=1, with_recorder=False
+        )
+        h.set_recorder("mic_old", state="standby", reason="no_config")
+        h.set_recorder("mic_new", state="recording")
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=30.0)
+        _attach_usb_probe(sw, readable=True, usb_audio_count=1, alsa_capture_count=1, clock=clock)
+
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+        assert fb["missing_microphones"] == 0
+        st = read_state(h.state_path)
+        assert st is not None and st.pending_trial is not None
+        assert set(st.pending_trial.recorders.keys()) == {"mic_new"}
+
+    @pytest.mark.parametrize("usb_audio_count", [0, 1])
+    def test_rollback_succeeds_with_no_loaded_recorder_even_when_mic_known_or_present(
+        self, tmp_path: Path, usb_audio_count: int
+    ) -> None:
+        """Finding 2: rollback must never refuse when no Recorder unit is loaded (D3)."""
+        from tests.unit.test_slot_switcher import _make_harness
+
+        h = _make_harness(tmp_path / f"f2-rollback-usb{usb_audio_count}")
+        # Confirm a second slot so rollback target (slot A) is confirmed_once=True.
+        bundle1 = h.build_bundle(release="0.14.0+22222222", name="b1.slot.tar")
+        sw = h.make_switcher()
+        sw.install(bundle1)
+        sw.activate()
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+        assert sw.confirm()["result"] == "confirmed"
+
+        # Leave durable trace on /data, unplug or break udev so zero units are loaded on reboot.
+        (h.data_dir / "silvasonic" / "recorder" / "ws0").mkdir(parents=True, exist_ok=True)
+        _clear_harness_recorders(h)
+        h.boot_backend.simulate_boot()
+        assert sw.guard()["action"] == "steady"
+        _attach_usb_probe(
+            sw,
+            readable=True,
+            usb_audio_count=usb_audio_count,
+            alsa_capture_count=usb_audio_count,
+        )
+
+        rb = sw.rollback()
+        assert rb["kind"] == "rollback"
+        assert rb["target_slot"] == "a"
+        assert h.boot_backend.tryboot_armed is True
+
+    def test_guard_power_cut_after_commit_records_missing_microphone_note_in_update_log(
+        self, tmp_path: Path
+    ) -> None:
+        """R10: guard completing step 10 after a power cut preserves missing-mic audit note."""
+        from silvasonic_slot.state import read_audit_log
+        from silvasonic_slot.switcher import SwitcherKilledError
+
+        h = _make_provisioned_harness(
+            tmp_path / "r10-guard-power-cut", microphones_expected=1, with_recorder=False
+        )
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=30.0)
+        _attach_usb_probe(sw, readable=True, usb_audio_count=0, alsa_capture_count=0, clock=clock)
+
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+        h.boot_backend.simulate_boot()
+        sw.guard()
+
+        # Kill confirm right after autoboot.txt commit, before step 10 writes confirmed audit log.
+        h.active_kill_point = "step9.after_autoboot_commit"
+        with pytest.raises(SwitcherKilledError):
+            sw.confirm()
+        h.active_kill_point = None
+
+        # Next plain boot lands on committed slot B; guard finalizes step 10 and writes audit log.
+        h.boot_backend.simulate_boot()
+        g = sw.guard()
+        assert g["action"] == "commit_completed_by_guard", g
+        entries = read_audit_log(h.log_path)
+        confirmed = [e for e in entries if e.get("result") == "confirmed"]
+        assert len(confirmed) == 1
+        assert "missing microphone" in str(confirmed[0].get("reason") or "").lower()
