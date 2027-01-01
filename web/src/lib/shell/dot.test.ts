@@ -29,6 +29,8 @@ describe("the header's status dot", () => {
 
   it("is red for a station that expects no microphone: it records nothing", () => {
     expect(dotOf(status(0, 0))).toBe("error");
+    expect(dotOf(status(0, 0, true, 0))).toBe("error");
+    expect(dotOf(status(0, 0, false, 0))).toBe("error");
   });
 
   it("is amber (degraded, not error) when a microphone is missing (mic2 R5)", () => {
