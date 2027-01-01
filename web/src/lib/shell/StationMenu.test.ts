@@ -101,4 +101,32 @@ describe("StationMenu missing-microphone branch (mic2 R5, L6)", () => {
     const enTwo = render(StationMenu).body;
     expect(enTwo).toContain("2 microphones missing");
   });
+
+  it("shows danger dot and names both disconnected and missing microphones when last mic is unplugged (M1)", () => {
+    vi.stubGlobal("location", { host: "station.local" });
+    const combined = menuStatus(0, 0, 1);
+    combined.components = [
+      {
+        id: "capture:mic-1",
+        kind: "capture",
+        state: "stopped",
+        message: "microphone_not_connected",
+        updated_at: "2027-01-01T06:30:00Z",
+      },
+      {
+        id: "capture:missing",
+        kind: "capture",
+        state: "stopped",
+        message: "microphone_missing",
+        updated_at: "2027-01-01T06:30:00Z",
+      },
+    ];
+    station.status.state = { kind: "ok", data: combined };
+
+    i18n.locale = "en";
+    const en = render(StationMenu).body;
+    expect(en).toContain('data-tone="danger"');
+    expect(en).toContain("Microphone not connected");
+    expect(en).toContain("Microphone missing");
+  });
 });
