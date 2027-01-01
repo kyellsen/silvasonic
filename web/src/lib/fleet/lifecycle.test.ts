@@ -235,6 +235,64 @@ describe("deliveryWarnings", () => {
       i18n.locale = previous;
     }
   });
+
+  it("warns when a known enrolled microphone is disconnected or nothing records at 0/0/0 (L4)", () => {
+    const base = makeStation();
+    if (!base.report?.status) throw new Error("expected report and status");
+
+    const unplugged = makeStation({
+      state: "degraded",
+      degraded_reasons: ["microphone_not_connected"],
+      report: {
+        ...base.report,
+        status: {
+          ...base.report.status,
+          state: "degraded",
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            missing_count: 0,
+            last_segment_at: null,
+          },
+        },
+        microphones: [
+          {
+            id: "01900000-0000-7000-8000-000000000011",
+            name: "Bench Mic",
+            enabled: true,
+            enrollment_state: "enrolled",
+            connection_state: "disconnected",
+            recording: { state: "stopped", last_segment_at: null },
+          } as never,
+        ],
+      },
+    });
+    const unpluggedWarnings = deliveryWarnings(unplugged);
+    expect(unpluggedWarnings).toEqual([
+      { kind: "microphones_not_recording", recording: 0, expected: 1 },
+    ]);
+
+    const silentZero = makeStation({
+      state: "degraded",
+      report: {
+        ...base.report,
+        status: {
+          ...base.report.status,
+          state: "degraded",
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            missing_count: 0,
+            last_segment_at: null,
+          },
+        },
+        microphones: [],
+      },
+    });
+    const zeroWarnings = deliveryWarnings(silentZero);
+    expect(zeroWarnings.length).toBeGreaterThan(0);
+    expect(deliveryWarningText(zeroWarnings[0] as never)).toBeTruthy();
+  });
 });
 
 describe("unreportedDetailNotice (L2/R8) and canCreateStationToken (R12)", () => {

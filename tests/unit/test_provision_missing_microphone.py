@@ -28,6 +28,7 @@ def _station_doc(
     recording_count: int = 0,
     expected_count: int = 0,
     missing_count: int | None = 1,
+    microphones: list[dict[str, Any]] | None = None,
     version: str = "0.14.0+12345678",
     slot: str = "b",
     slot_accepted: bool = True,
@@ -55,7 +56,7 @@ def _station_doc(
                 }
             },
             "status": {"state": state, "recording": recording},
-            "microphones": [],
+            "microphones": microphones if microphones is not None else [],
         },
     }
 
@@ -457,3 +458,83 @@ class TestProvisionMissingMicrophoneR6:
         assert "no, missing (0/2)" in formatted
         assert "microphone missing (0 of 2)" in formatted
         assert "no, missing (0/1)" not in formatted
+
+    def test_deliver_names_unplugged_known_mic_and_batch_shortfall_without_generic_hint(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(
+            tmp_path,
+            [("Unplugged Bench", 1), ("Shortfall Bench", 2)],
+        )
+        docs = [
+            _station_doc(
+                sids["Unplugged Bench"],
+                name="Unplugged Bench",
+                recording_count=0,
+                expected_count=0,
+                missing_count=0,
+                microphones=[
+                    {
+                        "id": "01900000-0000-7000-8000-000000000001",
+                        "name": "Mic A",
+                        "enabled": True,
+                        "enrollment_state": "enrolled",
+                        "connection_state": "disconnected",
+                        "recording": {"state": "stopped", "last_segment_at": None},
+                    }
+                ],
+            ),
+            _station_doc(
+                sids["Shortfall Bench"],
+                name="Shortfall Bench",
+                state="ok",
+                recording_count=1,
+                expected_count=1,
+                missing_count=0,
+                microphones=[
+                    {
+                        "id": "01900000-0000-7000-8000-000000000002",
+                        "name": "Mic B",
+                        "enabled": True,
+                        "enrollment_state": "enrolled",
+                        "connection_state": "connected",
+                        "recording": {
+                            "state": "recording",
+                            "last_segment_at": "2027-01-02T00:04:50Z",
+                        },
+                    }
+                ],
+            ),
+        ]
+
+        def _transport(
+            method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            assert method == "GET"
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            return 200, {}, json.dumps({"items": docs, "next_cursor": None}).encode("utf-8")
+
+        deliver_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            confirm_fn=lambda _p: "y",
+            now=dt.datetime(2027, 1, 2, 0, 12, 0, tzinfo=dt.UTC),
+        )
+        assert deliver_res.exit_code == lifecycle.EXIT_ATTENTION
+        outcomes = {o.name: o for o in deliver_res.outcomes}
+
+        assert outcomes["Unplugged Bench"].status == "stayed_behind"
+        assert "microphone not connected (0 of 1)" in (outcomes["Unplugged Bench"].reason or "")
+        assert "check microphone and recorder" not in (outcomes["Unplugged Bench"].reason or "")
+
+        assert outcomes["Shortfall Bench"].status == "stayed_behind"
+        assert "microphone missing (1 of 2)" in (outcomes["Shortfall Bench"].reason or "")
+        assert "check microphone and recorder" not in (outcomes["Shortfall Bench"].reason or "")
