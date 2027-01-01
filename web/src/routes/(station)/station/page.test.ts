@@ -80,4 +80,45 @@ describe("Station › Microphones page missing-microphone notice (mic2 R5)", () 
     expect(enTwo).toContain("2 microphones missing");
     expect(enTwo).toContain("Connect the microphones. Recording then starts by itself.");
   });
+
+  it("shows microphone-missing-notice alongside a connected microphone when one of two is missing (L6)", () => {
+    const partialStatus = missingStatus(1);
+    partialStatus.recording.recording_count = 1;
+    partialStatus.recording.expected_count = 1;
+    station.status.state = { kind: "ok", data: partialStatus };
+    station.microphones.state = {
+      kind: "ok",
+      data: {
+        items: [
+          {
+            id: "01900000-0000-7000-8000-000000000077",
+            hardware_id: "0869-0389-TEST0001",
+            name: "South Mic",
+            model: "UltraMic",
+            enabled: true,
+            enrollment_state: "enrolled",
+            connection_state: "connected",
+            profile_slug: "default",
+            recording: { state: "recording", last_segment_at: "2027-01-01T06:29:50Z" },
+            first_seen_at: "2027-01-01T06:00:00Z",
+            last_seen_at: "2027-01-01T06:30:00Z",
+          } as unknown as Schemas["Microphone"],
+        ],
+        next_cursor: null,
+      },
+    };
+
+    i18n.locale = "en";
+    const en = render(StationMicrophonesPage).body;
+    expect(en).toContain('data-testid="microphone-missing-notice"');
+    expect(en).toContain("South Mic");
+    expect(en).toContain("Microphone missing");
+    expect(en).toContain("Connect the microphone. Recording then starts by itself.");
+
+    i18n.locale = "de";
+    const de = render(StationMicrophonesPage).body;
+    expect(de).toContain('data-testid="microphone-missing-notice"');
+    expect(de).toContain("Mikrofon fehlt");
+    expect(de).toContain("Schließe das Mikrofon an. Die Aufnahme startet dann von selbst.");
+  });
 });
