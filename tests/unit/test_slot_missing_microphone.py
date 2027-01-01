@@ -706,3 +706,222 @@ class TestR10OperatorStatusOutput:
         _attach_usb_probe(sw, readable=True, usb_audio_count=1, alsa_capture_count=1, clock=clock)
         plain_plugged = self._run_cli_status(sw, as_json=False)
         assert not any(ln.startswith("microphone:") for ln in plain_plugged.splitlines())
+
+
+# ── R7: Updates on a station that never had a microphone vs ever knew one ────
+
+
+def _clear_harness_recorders(h: Any) -> None:
+    h.recorder_docs.clear()
+    h.recorder_active.clear()
+    h.recorder_pids.clear()
+    h.recorder_exes.clear()
+
+
+class TestR7UpdatesWithoutMicrophone:
+    """R7: never-knew stations update cleanly; ever-knew stations keep D3 + 24 h --repair."""
+
+    def test_station_that_never_knew_a_mic_installs_activates_and_stays_healthy_for_timers(
+        self, tmp_path: Path
+    ) -> None:
+        import datetime as dt
+
+        from silvasonic_slot.state import read_state
+        from silvasonic_update import apply as upd_apply
+        from silvasonic_update.state import ClientState
+
+        from tests.unit.test_slot_switcher import _make_harness
+
+        h = _make_harness(tmp_path / "never-knew")
+        _clear_harness_recorders(h)
+        sw = h.make_switcher()
+        _attach_usb_probe(sw, readable=True, usb_audio_count=0, alsa_capture_count=0)
+
+        # check_recording_health treats station as healthy.
+        rec_ok, _reason = sw.check_recording_health()
+        assert rec_ok is True
+
+        # Update client 24 h timers stay healthy and never trigger --repair.
+        cstate = ClientState()
+        t0 = dt.datetime(2027, 1, 1, 12, 0, tzinfo=dt.UTC)
+        ok0, _, rep0 = upd_apply.update_recording_timers(cstate, sw, now_utc=t0, clock_synced=True)
+        assert ok0 is True and rep0 is False
+        assert cstate.recording_unmet_since is None
+        ok1, _, rep1 = upd_apply.update_recording_timers(
+            cstate, sw, now_utc=t0 + dt.timedelta(hours=25), clock_synced=True
+        )
+        assert ok1 is True and rep1 is False
+
+        # install, activate, and slot B confirm succeed with an empty snapshot.
+        bundle = h.build_bundle(release="0.14.0+22222222")
+        inst = sw.install(bundle)
+        assert inst["target_slot"] == "b"
+        act = sw.activate()
+        assert act["target_slot"] == "b"
+        st = read_state(h.state_path)
+        assert st is not None and st.pending_trial is not None
+        assert st.pending_trial.recorders == {}
+        assert st.pending_trial.recorders_known is True
+
+        b_boot = h.boot_backend.simulate_boot()
+        assert b_boot.slot == "b" and b_boot.is_trial is True
+        assert sw.guard()["action"] == "trial_started"
+        assert sw.confirm()["result"] == "confirmed"
+
+    def test_never_knew_but_usb_audio_present_or_unreadable_still_refuses(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot.switcher import SlotRefusalError
+
+        from tests.unit.test_slot_switcher import _make_harness
+
+        for label, readable, usb_cnt in (
+            ("usb-present-not-recording", True, 1),
+            ("usb-unreadable", False, None),
+        ):
+            h = _make_harness(tmp_path / label)
+            _clear_harness_recorders(h)
+            sw = h.make_switcher()
+            _attach_usb_probe(
+                sw,
+                readable=readable,
+                usb_audio_count=usb_cnt,
+                alsa_capture_count=0,
+            )
+            ok, _ = sw.check_recording_health()
+            assert ok is False, label
+            bundle = h.build_bundle(release="0.14.0+22222222")
+            with pytest.raises(SlotRefusalError) as exc:
+                sw.install(bundle)
+            assert exc.value.code == "recorders_not_recording"
+
+    @pytest.mark.parametrize("trace_kind", ["revisions", "workspace", "corrupt_revisions"])
+    def test_known_mic_unplugged_slot_switched_and_rebooted_refuses_then_24h_repair_opens(
+        self, tmp_path: Path, trace_kind: str
+    ) -> None:
+        """Required R7 test: known mic unplugged + slot switched + rebooted -> refuses, then 24h --repair."""
+        import datetime as dt
+
+        from silvasonic_slot.switcher import SlotRefusalError
+        from silvasonic_update import apply as upd_apply
+        from silvasonic_update.state import ClientState
+
+        from tests.unit.test_slot_switcher import _make_harness
+
+        h = _make_harness(tmp_path / f"ever-knew-{trace_kind}")
+        # First install a bundle while mic0 is recording, then confirm slot B (slot switch!).
+        bundle1 = h.build_bundle(release="0.14.0+22222222", name="b1.slot.tar")
+        sw = h.make_switcher()
+        sw.install(bundle1)
+        sw.activate()
+        h.boot_backend.simulate_boot()
+        sw.guard()
+        h.set_recorder("mic0", release="0.14.0+22222222", state="recording")
+        assert sw.confirm()["result"] == "confirmed"
+
+        # Leave durable /data trace that outlives a slot switch and reboot (no <id>.json, no unit!).
+        cfg_dir = h.data_dir / "silvasonic" / "config" / "recorder"
+        rec_dir = h.data_dir / "silvasonic" / "recorder"
+        if trace_kind == "revisions":
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / ".revisions").write_text('{"0869-0389-VM000001": 1}\n', encoding="utf-8")
+        elif trace_kind == "workspace":
+            (rec_dir / "ultramic-384-evo-0001").mkdir(parents=True, exist_ok=True)
+        elif trace_kind == "corrupt_revisions":
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / ".revisions").write_text("{broken json", encoding="utf-8")
+
+        # Unplug microphone and reboot into confirmed slot B: zero units loaded, zero <id>.json.
+        _clear_harness_recorders(h)
+        h.boot_backend.simulate_boot()
+        assert sw.guard()["action"] == "steady"
+        _attach_usb_probe(sw, readable=True, usb_audio_count=0, alsa_capture_count=0)
+
+        # check_recording_health, install, and activate MUST refuse as today!
+        ok, _ = sw.check_recording_health()
+        assert ok is False
+
+        bundle2 = h.build_bundle(
+            release="0.15.0+33333333",
+            boot_bytes=b"BOOT-V3-" * 512,
+            name="b2.slot.tar",
+        )
+        with pytest.raises(SlotRefusalError) as exc_inst:
+            sw.install(bundle2)
+        assert exc_inst.value.code == "recorders_not_recording"
+
+        # Even if slot A is written (via --repair install), plain activate() MUST still refuse!
+        sw.install(bundle2, repair=True)
+        with pytest.raises(SlotRefusalError) as exc_act:
+            sw.activate(repair=False)
+        assert exc_act.value.code == "recorders_not_recording"
+
+        # After 24 h uninterrupted synced ticks, update client opens the --repair way!
+        cstate = ClientState()
+        t0 = dt.datetime(2027, 1, 1, 0, 0, tzinfo=dt.UTC)
+        for hours in (0, 6, 12, 18):
+            rec_ok, _, rep = upd_apply.update_recording_timers(
+                cstate, sw, now_utc=t0 + dt.timedelta(hours=hours), clock_synced=True
+            )
+            assert rec_ok is False and rep is False
+        rec_ok24, _, rep24 = upd_apply.update_recording_timers(
+            cstate, sw, now_utc=t0 + dt.timedelta(hours=24), clock_synced=True
+        )
+        assert rec_ok24 is False and rep24 is True
+        assert sw.activate(repair=True)["target_slot"] == "a"
+
+    def test_unreadable_revisions_or_recorder_dir_fails_closed_as_known(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot.usb_audio import station_ever_knew_microphone
+
+        # 1. Unreadable .revisions file
+        d1 = tmp_path / "unreadable-rev"
+        rev = d1 / "silvasonic" / "config" / "recorder" / ".revisions"
+        rev.parent.mkdir(parents=True)
+        rev.write_text("{}\n", encoding="utf-8")
+        rev.chmod(0o000)
+        try:
+            knew, _ = station_ever_knew_microphone(d1)
+            assert knew is True
+        finally:
+            rev.chmod(0o644)
+
+        # 2. Unreadable recorder data directory
+        d2 = tmp_path / "unreadable-rec-dir"
+        rdir = d2 / "silvasonic" / "recorder"
+        rdir.mkdir(parents=True)
+        rdir.chmod(0o000)
+        try:
+            knew2, _ = station_ever_knew_microphone(d2)
+            assert knew2 is True
+        finally:
+            rdir.chmod(0o755)
+
+        # 3. Clean empty station -> never knew
+        d3 = tmp_path / "clean-empty"
+        (d3 / "silvasonic" / "config" / "recorder").mkdir(parents=True)
+        (d3 / "silvasonic" / "recorder").mkdir(parents=True)
+        knew3, _ = station_ever_knew_microphone(d3)
+        assert knew3 is False
+
+    def test_first_boot_still_treats_known_but_unplugged_mic_as_missing(
+        self, tmp_path: Path
+    ) -> None:
+        """R7 last sentence: on first boot, a known-on-/data unplugged mic is still missing."""
+        h = _make_provisioned_harness(
+            tmp_path / "fb-known-unplugged", microphones_expected=1, with_recorder=False
+        )
+        cfg_dir = h.data_dir / "silvasonic" / "config" / "recorder"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / ".revisions").write_text('{"0869-0389-VM000001": 1}\n', encoding="utf-8")
+        (h.data_dir / "silvasonic" / "recorder" / "ultramic-384-evo-0001").mkdir(
+            parents=True, exist_ok=True
+        )
+        sw = h.make_switcher(recording_timeout_s=60.0, confirm_timeout_s=600.0)
+        clock = _FakeClock(step=30.0)
+        _attach_usb_probe(sw, readable=True, usb_audio_count=0, alsa_capture_count=0, clock=clock)
+
+        fb = sw.first_boot()
+        assert fb["result"] == "trial_armed", fb
+        assert fb["missing_microphones"] == 1
