@@ -525,6 +525,54 @@ class TestStationStatus:
         }
         assert station_status.overall_state(**(values | changes)) == state
 
+    def test_missing_microphone_capture_component_and_overall_state(self) -> None:
+        """Missing microphones yield one capture component and degrade without error (mic2 R2)."""
+        from silvasonic.core.schemas.microphone_judgement import (
+            MICROPHONE_MISSING,
+            MicrophoneJudgement,
+            judge_missing_microphones,
+        )
+
+        # One capture component for missing_count=1 and also for missing_count=2.
+        for count in (1, 2):
+            parts = station_status.capture_components([], beats(), NOW, missing_count=count)
+            assert len(parts) == 1
+            assert parts[0].id == "capture:missing"
+            assert parts[0].kind == "capture"
+            assert parts[0].state == "stopped"
+            assert parts[0].message == MICROPHONE_MISSING
+            assert parts[0].microphone_id is None
+
+        assert station_status.capture_components([], beats(), NOW, missing_count=0) == []
+
+        missing_one = judge_missing_microphones((), expected=1)
+        assert (
+            station_status.overall_state(
+                heartbeats_available=True,
+                recording_count=1,
+                expected_count=1,
+                components=[_component("running")],
+                retention_level="normal",
+                clock_synced=True,
+                missing_judgement=missing_one,
+            )
+            == "degraded"
+        )
+        # Error on a connected expected microphone still outranks missing_count > 0.
+        assert (
+            station_status.overall_state(
+                heartbeats_available=True,
+                recording_count=0,
+                expected_count=1,
+                components=[_component("running")],
+                retention_level="normal",
+                clock_synced=True,
+                microphone_judgements=[MicrophoneJudgement(expected=True, state="error")],
+                missing_judgement=missing_one,
+            )
+            == "error"
+        )
+
 
 @pytest.mark.unit
 class TestSyncReading:

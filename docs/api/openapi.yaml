@@ -2294,7 +2294,10 @@ components:
             has no latitude or longitude, so BirdNET considers every species it knows instead of
             those of the place and season; `state` and the overall state are unchanged.
             `microphone_not_connected`: on a `capture` component, an enabled, enrolled microphone
-            is disconnected; the station is `degraded` with no critical alert. New codes may appear.
+            is disconnected; the station is `degraded` with no critical alert.
+            `microphone_missing`: on `capture:missing`, fewer microphones are accounted for than
+            the station expects (`recording.missing_count > 0`); the station is `degraded` with
+            warning alert `microphone.missing`. New codes may appear.
         microphone_id: {anyOf: [{$ref: '#/components/schemas/Uuid'}, {type: 'null'}]}
         updated_at: {$ref: '#/components/schemas/Timestamp'}
     StationStatus:
@@ -2306,11 +2309,13 @@ components:
           enum: [ok, degraded, error]
           description: >-
             `ok`: every expected microphone records, no enabled enrolled microphone is
-            disconnected, and no critical alert is active. `error`: a connected, enrolled,
-            enabled microphone does not record (`stopped` or `failed`). `degraded`: an enabled,
-            enrolled microphone is disconnected (`microphone_not_connected`, raising no critical
-            alert), no microphone is expected, status is unreadable, a component failed, storage
-            is `critical` or worse, or the clock is unsynchronised.
+            disconnected, no expected microphone is missing, and no critical alert is active.
+            `error`: a connected, enrolled, enabled microphone does not record (`stopped` or
+            `failed`). `degraded`: an enabled, enrolled microphone is disconnected
+            (`microphone_not_connected`, raising no critical alert), an expected microphone is
+            missing (`microphone_missing`, raising warning alert `microphone.missing`), no
+            microphone is expected, status is unreadable, a component failed, storage is
+            `critical` or worse, or the clock is unsynchronised.
         time: {$ref: '#/components/schemas/Timestamp', description: The station clock}
         clock:
           type: object
@@ -2339,6 +2344,14 @@ components:
                 Microphones that are connected, enrolled and enabled. An enabled, enrolled
                 microphone that is disconnected is not counted as expected; it makes the station
                 `degraded` with reason `microphone_not_connected` and raises no critical alert.
+            missing_count:
+              type: integer
+              minimum: 0
+              description: >-
+                Expected microphones not accounted for by any known microphone (connected,
+                enabled and enrolled while disconnected, or switched off). Absent on older
+                stations predating this field. Above 0 makes the station `degraded` with reason
+                `microphone_missing`.
             last_segment_at: {$ref: '#/components/schemas/NullableTimestamp'}
         analysis:
           type: object
@@ -2418,7 +2431,10 @@ components:
           description: >-
             What is wrong; open enum. The client owns the wording. Raised by the station:
             `recording.stalled` (a microphone that should record has failed; subject: the
-            microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention
+            microphone; `params.reason`), `microphone.missing` (fewer microphones are accounted
+            for than the station expects; severity `warning`, subject `null`;
+            `params.expected_count`, `params.missing_count`; suppressed during startup grace),
+            `storage.warning` and `storage.critical` (the retention
             level; `params.used_percent`, `params.retention_level`), `clock.unsynced`,
             `station.location_missing` (BirdNET is on and the station has no location),
             `sync.failing` (an archive target is set and the upload fails, or the `sync` settings are
@@ -2444,7 +2460,7 @@ components:
             raised while the analyzer is `analysis.stalled`; subject: the module;
             `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server:
             `station.silent`, `station.duplicate`.
-          examples: [recording.stalled, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, sync.budget_ahead, sync.budget_exhausted, analysis.failing, analysis.stalled, analysis.lagging, microphone.disconnected, analysis.backlog, module.failed, update.available]
+          examples: [recording.stalled, microphone.missing, station.silent, clock.unsynced, storage.warning, storage.critical, station.location_missing, sync.failing, sync.budget_ahead, sync.budget_exhausted, analysis.failing, analysis.stalled, analysis.lagging, microphone.disconnected, analysis.backlog, module.failed, update.available]
         severity: {$ref: '#/components/schemas/Severity'}
         state: {$ref: '#/components/schemas/AlertState'}
         subject: {anyOf: [{$ref: '#/components/schemas/ResourceRef'}, {type: 'null'}]}

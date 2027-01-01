@@ -88,12 +88,14 @@ from typing import Any
 
 from silvasonic.api.activity import activity_of, expected_to_record
 from silvasonic.api.heartbeats import Heartbeats
-from silvasonic.api.station_status import MicrophoneRow
+from silvasonic.api.modules import START_GRACE
+from silvasonic.api.station_status import MicrophoneRow, controller_component
 from silvasonic.apikit.pagination import SortOrder
 from silvasonic.core.archive import BudgetPhase
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode, alert_id
+from silvasonic.core.schemas.microphone_judgement import judge_missing_microphones
 from silvasonic.core.schemas.settings import ArchiveSettings
 
 #: How far back ``analysis.failing`` looks at finished analyses.
@@ -223,11 +225,23 @@ class StationFacts:
     sync_failing_reason: str | None = None
     #: How long a recording may wait for a working analyzer (:func:`analysis_lag`).
     analysis_lag: timedelta = ANALYSIS_LAG
+    #: Expected microphones from ``/run/silvasonic-hardware/status.json``, if known.
+    expected_microphones: int | None = None
+
+
+def _station_starting(facts: StationFacts, now: datetime) -> bool:
+    """Whether the station is still starting up (suppresses ``microphone.missing``)."""
+    if facts.booted_at is not None and now - facts.booted_at < START_GRACE:
+        return True
+    if facts.heartbeats.available and facts.heartbeats.of_service("controller"):
+        return controller_component(facts.heartbeats, now).state == "starting"
+    return False
 
 
 def conditions(facts: StationFacts) -> list[Condition]:
     """Every condition that holds (see the module docstring)."""
     found: list[Condition] = []
+    now = facts.read_at or datetime.now(UTC)
     if facts.heartbeats.available:
         for row in facts.rows:
             microphone = row.microphone
@@ -244,6 +258,20 @@ def conditions(facts: StationFacts) -> list[Condition]:
                     row.last_segment_at or microphone.first_seen_at,
                 )
             )
+
+    missing = judge_missing_microphones(
+        (row.microphone for row in facts.rows), expected=facts.expected_microphones
+    )
+    if missing.missing_count > 0 and not _station_starting(facts, now):
+        found.append(
+            Condition(
+                AlertCode.MICROPHONE_MISSING,
+                params={
+                    "expected_count": missing.target,
+                    "missing_count": missing.missing_count,
+                },
+            )
+        )
 
     level = facts.storage.retention_level
     if level != "normal":

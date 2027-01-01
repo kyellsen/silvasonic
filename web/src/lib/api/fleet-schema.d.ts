@@ -336,7 +336,9 @@ export interface components {
          *     `error`: a connected, enrolled, enabled microphone does not record (or is
          *     stalled), or the station calls itself `error`. `degraded`: an enabled,
          *     enrolled microphone is disconnected (`microphone_not_connected`, raising
-         *     no critical alert), the station calls itself `degraded`, a part of the
+         *     no critical alert), an expected microphone is missing (`microphone_missing`,
+         *     when the report carries `status.recording.missing_count > 0`, raising no
+         *     critical alert), the station calls itself `degraded`, a part of the
          *     report is `null`, the clock is not synchronised or off by more than
          *     30 s, or the disk is at retention level `critical` or above.
          * @enum {string}
@@ -368,7 +370,7 @@ export interface components {
              */
             name: string;
             state: components["schemas"]["FleetStationState"];
-            /** @description Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise */
+            /** @description Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `microphone_missing`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise */
             degraded_reasons?: string[];
             /** @description Server clock; `null` until the first report */
             first_report_at: components["schemas"]["NullableTimestamp"];
@@ -678,14 +680,14 @@ export interface components {
             kind: "capture" | "indexing" | "retention" | "sync" | "analysis" | "orchestration" | "database" | "api" | "weather" | "live_audio";
             /** @enum {string} */
             state: "running" | "idle" | "starting" | "stopped" | "failed" | "unknown";
-            /** @description A stable code where the station has one, otherwise the component's own health detail; the client owns the wording. `no_heartbeat`: the component is expected but sends no heartbeat. `no_location`: on `birdnet` while it is switched on, the station has no latitude or longitude, so BirdNET considers every species it knows instead of those of the place and season; `state` and the overall state are unchanged. `microphone_not_connected`: on a `capture` component, an enabled, enrolled microphone is disconnected; the station is `degraded` with no critical alert. New codes may appear. */
+            /** @description A stable code where the station has one, otherwise the component's own health detail; the client owns the wording. `no_heartbeat`: the component is expected but sends no heartbeat. `no_location`: on `birdnet` while it is switched on, the station has no latitude or longitude, so BirdNET considers every species it knows instead of those of the place and season; `state` and the overall state are unchanged. `microphone_not_connected`: on a `capture` component, an enabled, enrolled microphone is disconnected; the station is `degraded` with no critical alert. `microphone_missing`: on `capture:missing`, fewer microphones are accounted for than the station expects (`recording.missing_count > 0`); the station is `degraded` with warning alert `microphone.missing`. New codes may appear. */
             message?: string | null;
             microphone_id?: components["schemas"]["Uuid"] | null;
             updated_at: components["schemas"]["Timestamp"];
         };
         StationStatus: {
             /**
-             * @description `ok`: every expected microphone records, no enabled enrolled microphone is disconnected, and no critical alert is active. `error`: a connected, enrolled, enabled microphone does not record (`stopped` or `failed`). `degraded`: an enabled, enrolled microphone is disconnected (`microphone_not_connected`, raising no critical alert), no microphone is expected, status is unreadable, a component failed, storage is `critical` or worse, or the clock is unsynchronised.
+             * @description `ok`: every expected microphone records, no enabled enrolled microphone is disconnected, no expected microphone is missing, and no critical alert is active. `error`: a connected, enrolled, enabled microphone does not record (`stopped` or `failed`). `degraded`: an enabled, enrolled microphone is disconnected (`microphone_not_connected`, raising no critical alert), an expected microphone is missing (`microphone_missing`, raising warning alert `microphone.missing`), no microphone is expected, status is unreadable, a component failed, storage is `critical` or worse, or the clock is unsynchronised.
              * @enum {string}
              */
             state: "ok" | "degraded" | "error";
@@ -711,6 +713,8 @@ export interface components {
                 recording_count: number;
                 /** @description Microphones that are connected, enrolled and enabled. An enabled, enrolled microphone that is disconnected is not counted as expected; it makes the station `degraded` with reason `microphone_not_connected` and raises no critical alert. */
                 expected_count: number;
+                /** @description Expected microphones not accounted for by any known microphone (connected, enabled and enrolled while disconnected, or switched off). Absent on older stations predating this field. Above 0 makes the station `degraded` with reason `microphone_missing`. */
+                missing_count?: number;
                 last_segment_at?: components["schemas"]["NullableTimestamp"];
             };
             analysis: {
@@ -877,8 +881,9 @@ export interface components {
             /** @description UUIDv5 of the station, the code and the subject: the same while the condition holds, and the same again when it returns. */
             id: components["schemas"]["Uuid"];
             /**
-             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (an archive target is set and the upload fails, or the `sync` settings are invalid, whether or not they name a target; `params.pending_count`, `null` without a target, `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak of refusals ended a batch), `upload_failed` (one upload failed for no known reason), `config_invalid` (the `sync` settings are invalid, so nothing is uploaded until they are corrected) or `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget faster than the pace of the period allows; `params.used_bytes`, `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive target is set and its budget is used up or its period has ended; the upload goes on; `params.used_bytes`, `params.budget_bytes`, `params.phase`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than half the archive's `analysis_wait_h` (12 hours by default, never less than 30 minutes), after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`, `station.duplicate`.
+             * @description What is wrong; open enum. The client owns the wording. Raised by the station: `recording.stalled` (a microphone that should record has failed; subject: the microphone; `params.reason`), `microphone.missing` (fewer microphones are accounted for than the station expects; severity `warning`, subject `null`; `params.expected_count`, `params.missing_count`; suppressed during startup grace), `storage.warning` and `storage.critical` (the retention level; `params.used_percent`, `params.retention_level`), `clock.unsynced`, `station.location_missing` (BirdNET is on and the station has no location), `sync.failing` (an archive target is set and the upload fails, or the `sync` settings are invalid, whether or not they name a target; `params.pending_count`, `null` without a target, `params.reason`: open enum, `connection_error`, `target_full`, `target_failing` (a streak of refusals ended a batch), `upload_failed` (one upload failed for no known reason), `config_invalid` (the `sync` settings are invalid, so nothing is uploaded until they are corrected) or `worker_failed`), `sync.budget_ahead` (an archive target is set and it uses its budget faster than the pace of the period allows; `params.used_bytes`, `params.allowance_bytes`, `params.exhausted_on`), `sync.budget_exhausted` (an archive target is set and its budget is used up or its period has ended; the upload goes on; `params.used_bytes`, `params.budget_bytes`, `params.phase`), `analysis.failing` (a switched-on analyzer finished at least 20 recordings as failed in the last 30 minutes and none as done; subject: the module; `params.failed_count`, `params.last_reason`), `analysis.stalled` (a switched-on analyzer has finished nothing — `done`, `skipped` or `failed` — for 30 minutes while a recording made in the last day, older than that, waits for it: a dead or stuck worker, to be restarted; subject: the module; `params.oldest_waiting_at`, `params.last_finished_at`), `analysis.lagging` (a switched-on analyzer works, but the oldest recording made since its last switching on that still waits for it is older than half the archive's `analysis_wait_h` (12 hours by default, never less than 30 minutes), after which recordings are archived without it: the worker does not keep up, a matter of resource limits or hardware; not raised while the analyzer is `analysis.stalled`; subject: the module; `params.oldest_waiting_at`, `params.lagging_count`). Raised by the fleet server: `station.silent`, `station.duplicate`.
              * @example recording.stalled
+             * @example microphone.missing
              * @example station.silent
              * @example clock.unsynced
              * @example storage.warning

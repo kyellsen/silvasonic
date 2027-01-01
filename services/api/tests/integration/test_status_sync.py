@@ -1,6 +1,7 @@
 """Integration tests: GET /station/status, /sync and /sync/uploads."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -83,6 +84,7 @@ class TestStationStatus:
         assert body["recording"] == {
             "recording_count": 1,
             "expected_count": 1,
+            "missing_count": 0,
             "last_segment_at": "2026-11-09T06:00:20Z",
         }
         assert body["analysis"] == {"pending_count": 2}
@@ -216,16 +218,71 @@ class TestStationStatus:
         assert body["recording"] == {
             "recording_count": 0,
             "expected_count": 0,
+            "missing_count": 1,
             "last_segment_at": None,
         }
+        assert _components(body)["capture:missing"] == ("stopped", "microphone_missing")
 
         await station.add(profile())
         await station.add(microphone(profile_slug="ultramic_384_evo"))
         status.available = False
         body = (await client.get("/api/v1/station/status")).json()
         assert body["state"] == "degraded"
+        assert body["recording"]["missing_count"] == 0
+        assert "capture:missing" not in _components(body)
         assert {state for state, _ in _components(body).values()} >= {"unknown"}
         assert _components(body)["controller"] == ("unknown", None)
+
+    async def test_hardware_expected_microphones_drives_missing_count_and_component(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        status: StaticStatus,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """``/run/silvasonic-hardware/status.json`` sets the missing-microphone count (mic2 R2)."""
+        import json
+
+        from silvasonic.api.host import HostProbe
+
+        monkeypatch.setattr(HostProbe, "uptime_s", staticmethod(lambda: 3600))
+        hw_status = tmp_path / "hardware-status.json"
+        await station.identity(latitude=53.55, longitude=9.99)
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        await station.modules(birdnet=False, cloud_sync=False)
+        await station.add(profile())
+        mic1 = microphone(hardware_id="0869-0389-ONE", profile_slug="ultramic_384_evo")
+        await station.add(mic1)
+        status.beats += [
+            recorder_heartbeat(mic1),
+            processor_heartbeat(indexer=(True, "idle"), janitor=(True, "idle")),
+            heartbeat("controller"),
+        ]
+
+        # 1 of 2 expected microphones -> degraded with capture:missing and warning alert.
+        hw_status.write_text(
+            json.dumps({"schema_version": 1, "microphones": {"expected": 2}}),
+            encoding="utf-8",
+        )
+        body = (await client.get("/api/v1/station/status")).json()
+        assert body["state"] == "degraded"
+        assert body["recording"]["recording_count"] == 1
+        assert body["recording"]["expected_count"] == 1
+        assert body["recording"]["missing_count"] == 1
+        assert _components(body)["capture:missing"] == ("stopped", "microphone_missing")
+        assert body["alerts"] == {"critical_count": 0, "warning_count": 1}
+
+        # Expectation of 0 never yields a missing microphone.
+        hw_status.write_text(
+            json.dumps({"schema_version": 1, "microphones": {"expected": 0}}),
+            encoding="utf-8",
+        )
+        body_zero = (await client.get("/api/v1/station/status")).json()
+        assert body_zero["state"] == "ok"
+        assert body_zero["recording"]["missing_count"] == 0
+        assert "capture:missing" not in _components(body_zero)
+        assert body_zero["alerts"] == {"critical_count": 0, "warning_count": 0}
 
     async def test_unsynchronised_clock_degrades(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus

@@ -72,7 +72,10 @@ from silvasonic.core.database.models import Microphone, Module, Recording, Setti
 from silvasonic.core.database.types import from_epoch_us, to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.analysis import ANALYZER_MODULES
-from silvasonic.core.schemas.microphone_judgement import judge_microphone
+from silvasonic.core.schemas.microphone_judgement import (
+    judge_microphone,
+    judge_missing_microphones,
+)
 from silvasonic.core.schemas.settings import StationSettings
 from sqlalchemy import ColumnElement, Integer, String, and_, case, func, or_, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -83,6 +86,8 @@ logger = structlog.get_logger()
 _DEVICE_TREE = Path("/proc/device-tree")
 _SLOT_STATUS_SCHEMA_VERSION = 1
 _SLOT_STATUS_MAX_BYTES = 4096
+_HARDWARE_STATUS_SCHEMA_VERSION = 1
+_HARDWARE_STATUS_MAX_BYTES = 65_536
 
 
 def _read_text(path: Path) -> str | None:
@@ -147,6 +152,59 @@ def read_slot_status(path: Path) -> v1.StationSlot | None:
     if not isinstance(accepted, bool):
         return None
     return v1.StationSlot(booted=booted, accepted=accepted)
+
+
+def read_expected_microphones(path: Path) -> int | None:
+    """Read ``microphones.expected`` from ``/run/silvasonic-hardware/status.json`` uncached.
+
+    Refuses symlinks, non-regular files, oversized files, malformed JSON,
+    unsupported ``schema_version`` values, missing ``microphones`` object, and
+    wrong field types, returning ``None`` (unknown expectation) without raising.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd: int | None = None
+    try:
+        fd = os.open(path, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _HARDWARE_STATUS_MAX_BYTES:
+            return None
+        chunks: list[bytes] = []
+        remaining = _HARDWARE_STATUS_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    raw = b"".join(chunks)
+    if len(raw) > _HARDWARE_STATUS_MAX_BYTES:
+        return None
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError, json.JSONDecodeError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+
+    version = doc.get("schema_version")
+    if isinstance(version, bool) or version != _HARDWARE_STATUS_SCHEMA_VERSION:
+        return None
+    microphones = doc.get("microphones")
+    if not isinstance(microphones, dict):
+        return None
+    expected = microphones.get("expected")
+    if expected is None:
+        return None
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected < 0:
+        return None
+    return expected
 
 
 @cache
@@ -515,9 +573,12 @@ async def read_station(
         location_missing=location_missing,
         location_missing_since=max(changes) if location_missing and changes else None,
         analysis=analysis.outcomes,
-        booted_at=now - timedelta(seconds=uptime) if (uptime := host.uptime_s()) else None,
+        booted_at=now - timedelta(seconds=uptime)
+        if (uptime := host.uptime_s()) is not None
+        else None,
         read_at=now,
         analysis_lag=lag,
+        expected_microphones=read_expected_microphones(settings.HARDWARE_STATUS_PATH),
     )
     return StationReading(station=station, enabled=enabled, facts=facts, analysis=analysis)
 
@@ -549,6 +610,9 @@ async def get_station_status(
         )
         for row, activity in activities
     ]
+    missing_judgement = judge_missing_microphones(
+        (row.microphone for row in rows), expected=facts.expected_microphones
+    )
     expected_count = sum(judgement.expected for judgement in judgements)
     recording_count = sum(
         judgement.expected and activity.state == "recording"
@@ -558,7 +622,7 @@ async def get_station_status(
         (row.last_segment_at for row in rows if row.last_segment_at is not None), default=None
     )
     components = [
-        *capture_components(rows, heartbeats, now),
+        *capture_components(rows, heartbeats, now, missing_count=missing_judgement.missing_count),
         *processor_components(heartbeats, sync.state, now),
         *analyzer_components(
             ANALYZER_MODULES,
@@ -580,6 +644,7 @@ async def get_station_status(
             retention_level=storage.retention_level,
             clock_synced=synced,
             microphone_judgements=judgements,
+            missing_judgement=missing_judgement,
         ),
         time=now,
         clock=v1.ClockStatus(synced=synced),
@@ -589,6 +654,7 @@ async def get_station_status(
         recording=v1.RecordingSummary(
             recording_count=recording_count,
             expected_count=expected_count,
+            missing_count=missing_judgement.missing_count,
             last_segment_at=last_segment_at,
         ),
         analysis=v1.AnalysisSummary(pending_count=reading.analysis.pending_count),

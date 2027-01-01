@@ -48,7 +48,9 @@ from silvasonic.core.database.models import Microphone
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.microphone_judgement import (
+    MICROPHONE_MISSING,
     MicrophoneJudgement,
+    MissingMicrophonesJudgement,
     judge_microphone,
 )
 from silvasonic.core.schemas.status import (
@@ -196,9 +198,13 @@ def service_component(
 
 
 def capture_components(
-    rows: Sequence[MicrophoneRow], heartbeats: Heartbeats, now: datetime
+    rows: Sequence[MicrophoneRow],
+    heartbeats: Heartbeats,
+    now: datetime,
+    *,
+    missing_count: int = 0,
 ) -> list[v1.ComponentStatus]:
-    """One ``capture`` component per expected, disconnected-enrolled, or reporting microphone."""
+    """One ``capture`` component per expected, disconnected-enrolled, reporting, or missing mic."""
     result: list[v1.ComponentStatus] = []
     known: set[str] = set()
     for row in rows:
@@ -239,6 +245,16 @@ def capture_components(
                 )
             else:
                 result.append(service_component(f"capture:{beat.instance_id}", "capture", beat))
+    if missing_count > 0:
+        result.append(
+            v1.ComponentStatus(
+                id="capture:missing",
+                kind="capture",
+                state="stopped",
+                message=MICROPHONE_MISSING,
+                updated_at=now,
+            )
+        )
     return result
 
 
@@ -340,6 +356,7 @@ def overall_state(
     retention_level: v1.RetentionLevel,
     clock_synced: bool | None,
     microphone_judgements: Sequence[MicrophoneJudgement] = (),
+    missing_judgement: MissingMicrophonesJudgement | None = None,
 ) -> v1.StationState:
     """``ok``, ``degraded`` or ``error`` (see the module docstring)."""
     if heartbeats_available:
@@ -352,6 +369,7 @@ def overall_state(
         or expected_count == 0
         or recording_count < expected_count
         or any(judgement.state == "degraded" for judgement in microphone_judgements)
+        or (missing_judgement is not None and missing_judgement.state == "degraded")
         or any(component.state == "failed" for component in components)
         or retention_level in ("critical", "emergency")
         or clock_synced is False

@@ -59,6 +59,7 @@ def facts(**values: Any) -> StationFacts:
         "sync_failing_since": None,
         "location_missing": False,
         "location_missing_since": None,
+        "expected_microphones": 0,
     }  # fmt: skip
     return StationFacts(**(defaults | values))
 
@@ -94,6 +95,87 @@ class TestConditions:
         """While the heartbeats cannot be read, no microphone counts as stalled."""
         rows = [MicrophoneRow(mic(1), None)]
         assert conditions(facts(rows=rows, heartbeats=Heartbeats(False))) == []
+
+    def test_microphone_missing_condition_and_grace(self) -> None:
+        """``microphone.missing`` warns with counts, honours startup grace, and clears (R2)."""
+        from silvasonic.api.modules import START_GRACE
+        from silvasonic.core.heartbeat import HeartbeatPayload
+
+        # New station without microphones and unknown expectation -> 1 missing of 1.
+        (cond,) = conditions(facts(expected_microphones=None, read_at=NOW))
+        assert cond.code == AlertCode.MICROPHONE_MISSING
+        assert cond.subject is None
+        assert cond.params == {"expected_count": 1, "missing_count": 1}
+        assert cond.since is None
+
+        # First-sighting timestamp is stamped and cleared when a microphone arrives.
+        seen = FirstSeen()
+        (raised,) = alerts_of([cond], STATION, seen, NOW)
+        assert raised.severity == "warning"
+        assert raised.raised_at == NOW
+        assert alerts_of([], STATION, seen, NOW + timedelta(seconds=10)) == []
+
+        # One of two expected microphones -> 1 missing of 2.
+        rows = [MicrophoneRow(mic(1), None)]
+        (one_of_two,) = conditions(
+            facts(
+                rows=rows,
+                heartbeats=Heartbeats(False),
+                expected_microphones=2,
+                read_at=NOW,
+            )
+        )
+        assert one_of_two.code == AlertCode.MICROPHONE_MISSING
+        assert one_of_two.params == {"expected_count": 2, "missing_count": 1}
+
+        # Suppressed while the station is still inside START_GRACE after boot.
+        assert (
+            conditions(
+                facts(
+                    expected_microphones=1,
+                    booted_at=NOW - START_GRACE + timedelta(seconds=1),
+                    read_at=NOW,
+                )
+            )
+            == []
+        )
+        # Raised once START_GRACE has elapsed.
+        assert codes(
+            conditions(
+                facts(
+                    expected_microphones=1,
+                    booted_at=NOW - START_GRACE,
+                    read_at=NOW,
+                )
+            )
+        ) == [AlertCode.MICROPHONE_MISSING]
+
+        # Suppressed while the Controller explicitly reports state "starting".
+        starting_controller = HeartbeatPayload(
+            service="controller",
+            instance_id="controller",
+            timestamp=NOW.timestamp(),
+            health={
+                "status": "ok",
+                "live": True,
+                "components": {
+                    "controller": {"healthy": True, "state": "starting", "required": True}
+                },
+            },
+            activity="idle",
+            meta={},
+        )
+        assert (
+            conditions(
+                facts(
+                    expected_microphones=1,
+                    heartbeats=Heartbeats(True, {"controller": starting_controller}),
+                    booted_at=NOW - timedelta(hours=1),
+                    read_at=NOW,
+                )
+            )
+            == []
+        )
 
     @pytest.mark.parametrize(
         ("level", "code"),
