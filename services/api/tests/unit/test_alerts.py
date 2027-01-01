@@ -150,7 +150,8 @@ class TestConditions:
             )
         ) == [AlertCode.MICROPHONE_MISSING]
 
-        # Suppressed while the Controller explicitly reports state "starting".
+        # Past START_GRACE, only boot grace governs suppression (the Controller never
+        # reports `controller: starting` in production, so a synthetic one must not suppress).
         starting_controller = HeartbeatPayload(
             service="controller",
             instance_id="controller",
@@ -165,7 +166,7 @@ class TestConditions:
             activity="idle",
             meta={},
         )
-        assert (
+        assert codes(
             conditions(
                 facts(
                     expected_microphones=1,
@@ -174,8 +175,7 @@ class TestConditions:
                     read_at=NOW,
                 )
             )
-            == []
-        )
+        ) == [AlertCode.MICROPHONE_MISSING]
 
     @pytest.mark.parametrize(
         ("level", "code"),
