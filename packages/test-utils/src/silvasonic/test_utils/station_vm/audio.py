@@ -110,11 +110,18 @@ def render_usb_mic_service_unit(
     signal_freq_hz: float = DEFAULT_SIGNAL_FREQ_HZ,
     amplitude: float = DEFAULT_SIGNAL_AMPLITUDE,
 ) -> str:
-    """Render the test-only systemd unit that is the virtual USB microphone."""
+    """Render the test-only systemd unit that is the virtual USB microphone.
+
+    Ordered before the Controller, so that it stops after it: a real microphone stays powered
+    until the station is off. Without the order the microphone vanished at the start of a
+    shutdown, and a Controller that ran on for more than its grace period took it for unplugged
+    and removed the Recorder's configuration.
+    """
     return (
         "[Unit]\n"
         "Description=Silvasonic VM Virtual USB Microphone (test-only)\n"
         "After=systemd-udevd.service\n"
+        "Before=silvasonic-controller.service\n"
         "\n"
         "[Service]\n"
         "Type=exec\n"

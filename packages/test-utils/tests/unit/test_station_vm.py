@@ -482,6 +482,13 @@ class TestVirtualSoundCardAndSignalVerification:
         with pytest.raises(VmError, match="vhci_hcd"):
             check_usb_mic_modules(["snd_usb_audio"])
 
+    def test_usb_mic_unit_outlives_the_controller_at_shutdown(self) -> None:
+        """Systemd stops units in reverse order: the microphone goes after the Controller."""
+        unit = render_usb_mic_service_unit(DEFAULT_USB_MIC)
+        section = unit.split("[Service]")[0]
+        before = [ln for ln in section.splitlines() if ln.startswith("Before=")]
+        assert before == ["Before=silvasonic-controller.service"]
+
     def test_usb_mic_unit_starts_the_guest_script_with_the_default_mic(self) -> None:
         spec = DEFAULT_USB_MIC
         assert isinstance(spec, UsbMicSpec)
