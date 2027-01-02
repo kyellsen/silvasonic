@@ -1,6 +1,8 @@
+import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
 import type { Schemas } from "#lib/api/client.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
+import AlertList from "./AlertList.svelte";
 import { alertDetail, alertPath, alertRemedy, minSeverityParam } from "./alerts.ts";
 
 const MICROPHONE = "01a24748-a3ed-7e11-8048-b9c8d01814e4";
@@ -58,17 +60,33 @@ describe("alertDetail", () => {
       expect(alertDetail(oneOfOne, names, "en")).toBeNull();
       expect(alertDetail(oneOfTwo, names, "en")).toBe("1 of 2 microphones missing");
       expect(alertDetail(twoOfTwo, names, "en")).toBe("2 of 2 microphones missing");
-      expect(alertRemedy("microphone.missing")).toBe(
+      expect(alertRemedy("microphone.missing", oneOfOne.params)).toBe(
         "Connect the microphone. Recording then starts by itself.",
       );
+      expect(alertRemedy("microphone.missing", twoOfTwo.params)).toBe(
+        "Connect the microphones. Recording then starts by itself.",
+      );
+      expect(
+        render(AlertList, {
+          props: { alerts: [twoOfTwo], microphoneName: names, now: new Date("2026-12-05T17:35:00Z") },
+        }).body,
+      ).toContain("Connect the microphones. Recording then starts by itself.");
 
       i18n.locale = "de";
       expect(alertDetail(oneOfOne, names, "de")).toBeNull();
       expect(alertDetail(oneOfTwo, names, "de")).toBe("1 von 2 Mikrofonen fehlt");
       expect(alertDetail(twoOfTwo, names, "de")).toBe("2 von 2 Mikrofonen fehlen");
-      expect(alertRemedy("microphone.missing")).toBe(
+      expect(alertRemedy("microphone.missing", oneOfOne.params)).toBe(
         "Schließe das Mikrofon an. Die Aufnahme startet dann von selbst.",
       );
+      expect(alertRemedy("microphone.missing", twoOfTwo.params)).toBe(
+        "Schließe die Mikrofone an. Die Aufnahme startet dann von selbst.",
+      );
+      expect(
+        render(AlertList, {
+          props: { alerts: [twoOfTwo], microphoneName: names, now: new Date("2026-12-05T17:35:00Z") },
+        }).body,
+      ).toContain("Schließe die Mikrofone an. Die Aufnahme startet dann von selbst.");
     } finally {
       i18n.locale = previous;
     }
