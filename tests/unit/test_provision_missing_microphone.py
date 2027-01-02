@@ -909,3 +909,110 @@ class TestProvisionMissingMicrophoneR6:
             core_result = judge_missing_microphones(mics, expected=expected)
             assert accounted == core_result.accounted, case_id
             assert bench_missing == core_result.missing_count, case_id
+
+    def test_disconnected_enrolled_mic_named_alongside_connected_failed_mic(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [("Mixed Fail", 2)])
+        doc = _station_doc(
+            sids["Mixed Fail"],
+            name="Mixed Fail",
+            state="error",
+            recording_count=0,
+            expected_count=1,
+            missing_count=0,
+            slot="b",
+            slot_accepted=True,
+            microphones=[
+                {
+                    "id": "01900000-0000-7000-8000-000000000001",
+                    "name": "Mic Unplugged",
+                    "enabled": True,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "disconnected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                },
+                {
+                    "id": "01900000-0000-7000-8000-000000000002",
+                    "name": "Mic Failed",
+                    "enabled": True,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "connected",
+                    "recording": {"state": "failed", "last_segment_at": None},
+                },
+            ],
+        )
+
+        def _transport(
+            _method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            if f"/stations/{sids['Mixed Fail']}" in url:
+                return 200, {}, json.dumps(doc).encode("utf-8")
+            return 200, {}, json.dumps({"items": [doc], "next_cursor": None}).encode("utf-8")
+
+        now_dt = dt.datetime(2099, 1, 2, 0, 12, tzinfo=dt.UTC)
+        status_rep = lifecycle.inspect_batch_status(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            now=now_dt,
+        )
+        status_action = (status_rep.stations[0].action or "").lower()
+        assert "not connected" in status_action
+        assert "not recording" in status_action
+
+        deliver_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            confirm_fn=lambda _p: "y",
+            now=now_dt,
+        )
+        assert deliver_res.outcomes[0].status == "stayed_behind"
+        deliver_reason = (deliver_res.outcomes[0].reason or "").lower()
+        assert "not connected" in deliver_reason
+        assert "not recording" in deliver_reason
+
+        single_lines: list[str] = []
+        single_res = lifecycle.follow_station_first_boot(
+            station_name="Mixed Fail",
+            station_id=sids["Mixed Fail"],
+            host="silvasonic-mixed-fail",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=2,
+            fleet_transport=_transport,
+            progress_fn=single_lines.append,
+            install_sigint_handler=False,
+        )
+        assert single_res.outcome == "accepted"
+        assert any(
+            "accepted," in line.lower()
+            and "not connected" in line.lower()
+            and "not recording" in line.lower()
+            for line in single_lines
+        ), single_lines
+
+        batch_lines: list[str] = []
+        bres = lifecycle.follow_batch_first_boots(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            progress_fn=batch_lines.append,
+            install_sigint_handler=False,
+        )
+        assert bres.outcome == "accepted"
+        assert bres.to_dict()["microphone_missing"] == ["Mixed Fail"]
+        assert any("Batch b-mic2:" in line and "Mixed Fail" in line for line in batch_lines), (
+            batch_lines
+        )
