@@ -1511,3 +1511,54 @@ class TestProvisionMissingMicrophoneR6:
         assert accepted_lines, single_lines
         for fragment in expected_fragments:
             assert fragment in accepted_lines[0], (case_id, fragment, accepted_lines[0])
+
+    def test_station_reported_missing_blocks_when_batch_expects_fewer(self, tmp_path: Path) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [("Two On Station", 1)])
+        doc = _station_doc(
+            sids["Two On Station"],
+            name="Two On Station",
+            state="degraded",
+            recording_count=1,
+            expected_count=1,
+            missing_count=1,
+            slot="b",
+            slot_accepted=True,
+            microphones=[
+                {
+                    "id": "01900000-0000-7000-8000-000000000001",
+                    "name": "Mic 1",
+                    "enabled": True,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "connected",
+                    "recording": {"state": "recording", "last_segment_at": "2099-01-02T00:04:50Z"},
+                }
+            ],
+        )
+
+        is_recording, rec_count, exp_count = lifecycle._extract_recording_info(doc, min_expected=1)
+        assert is_recording is False
+        assert (rec_count, exp_count) == (1, 1)
+
+        def _transport(
+            _method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            return 200, {}, json.dumps({"items": [doc], "next_cursor": None}).encode("utf-8")
+
+        deliver_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            confirm_fn=lambda _p: "y",
+            now=dt.datetime(2099, 1, 2, 0, 12, tzinfo=dt.UTC),
+        )
+        assert deliver_res.exit_code == lifecycle.EXIT_ATTENTION
+        assert deliver_res.outcomes[0].status == "stayed_behind"
+        assert "microphone missing (1 of 2)" in (deliver_res.outcomes[0].reason or "").lower()
