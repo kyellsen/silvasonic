@@ -1091,11 +1091,13 @@ class SlotSwitcher:
 
     def _stop_mic_verify_before_bench(self) -> None:
         """Stop the delayed microphone timer and service so they cannot race the bench."""
-        if self._env.stop_unit is None:
+        stop_unit = self._env.stop_unit
+        if stop_unit is None:
             return
-        for unit_name in _MIC_VERIFY_STOP_UNITS:
+
+        def _stop_one(unit_name: str) -> bool:
             try:
-                ok, detail = self._env.stop_unit(unit_name, _MIC_VERIFY_STOP_TIMEOUT_S)
+                ok, detail = stop_unit(unit_name, _MIC_VERIFY_STOP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 ok, detail = False, f"timed out after {_MIC_VERIFY_STOP_TIMEOUT_S:g} s"
             except OSError as exc:
@@ -1103,6 +1105,14 @@ class SlotSwitcher:
             if not ok:
                 clean = sanitize_single_line(detail) or "stop failed"
                 self._emit_notice(f"could not stop {unit_name} before hardware bench: {clean}")
+            return ok
+
+        timer_unit, service_unit = _MIC_VERIFY_STOP_UNITS
+        timer_ok = _stop_one(timer_unit)
+        _stop_one(service_unit)
+        if timer_ok:
+            # Stop the timer once more in case the stopping service restarted it on unplug reset.
+            _stop_one(timer_unit)
 
     def _run_hardware_bench(self) -> ConfirmationOutcome:
         """Execute the active hardware bench check as a bounded child process (R3, D3)."""

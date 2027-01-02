@@ -2988,6 +2988,8 @@ def verify_microphone(
                             updated_doc = dict(fresh_doc)
                             updated_doc["checks"] = updated_checks
                             updated_doc["overall"] = _overall_from_checks(updated_checks)
+                            if not _hardware_check_file_exists(hardware_check_path):
+                                return {"action": "no_hardware_check"}
                             write_json_atomic_0644(hardware_check_path, updated_doc)
                             # Start the timer before capturing the baseline so an interruption or
                             # OOM during baseline scan cannot leave the timer stopped.
@@ -3072,6 +3074,8 @@ def verify_microphone(
                     updated_doc = dict(fresh_doc)
                     updated_doc["checks"] = updated_checks
                     updated_doc["overall"] = _overall_from_checks(updated_checks)
+                    if not _hardware_check_file_exists(hardware_check_path):
+                        return {"action": "no_hardware_check"}
                     write_json_atomic_0644(hardware_check_path, updated_doc)
                     _write_mic_verify_baseline(
                         env, _capture_mic_verify_baseline(env, usb_audio_count=found_cnt)

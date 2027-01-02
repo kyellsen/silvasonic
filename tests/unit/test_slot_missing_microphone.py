@@ -1440,6 +1440,7 @@ class TestSwitcherStopsMicVerifyBeforeBench:
         assert events == [
             ("stop", "silvasonic-hardware-mic-verify.timer", "30.0", "hw_exists=True"),
             ("stop", "silvasonic-hardware-mic-verify.service", "30.0", "hw_exists=True"),
+            ("stop", "silvasonic-hardware-mic-verify.timer", "30.0", "hw_exists=True"),
             ("unlink", "hardware-check.json"),
             ("bench", "hw_exists=False"),
         ], events
