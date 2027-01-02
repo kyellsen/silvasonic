@@ -99,7 +99,7 @@ def _make_tty_sudo_standin(bin_dir: Path, *, stamp_file: Path) -> Path:
         "        sys.stderr.write('Sorry, try again.\\n')\n"
         "        raise SystemExit(1)\n"
         "    stamp.write_text('ok', encoding='utf-8')\n"
-        "if '-v' in args:\n"
+        "if '-v' in args and not any('rpiboot' in a for a in args):\n"
         "    raise SystemExit(0)\n"
         "if any('rpiboot' in a for a in args):\n"
         "    serial = ''\n"

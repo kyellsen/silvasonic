@@ -1585,7 +1585,17 @@ print(json.dumps({{"name": res.station_name, "id": res.station_id, "gpt": res.gp
             _allow_sparse_file_for_tests=True,
         )
         assert rpiboot_called == [
-            ["sudo", "timeout", "120", str(fake_bin), "-i", "10000000abcde001", "-d", str(gadget)]
+            [
+                "sudo",
+                "timeout",
+                str(disks.RPIBOOT_DISK_MODE_TRY_S),
+                str(fake_bin),
+                "-i",
+                "10000000abcde001",
+                "-v",
+                "-d",
+                str(gadget),
+            ]
         ]
         assert res.station_name == "NVMe Station"
         nvme_path.unlink(missing_ok=True)

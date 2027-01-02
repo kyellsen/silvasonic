@@ -78,6 +78,10 @@ _SYSTEM_HOLDER_FSTYPES: frozenset[str] = frozenset(
 #: ``rpiboot`` mass-storage boot image directory name and default timeout (ADR-0057 §2.4, §2.11).
 RPIBOOT_GADGET: str = "mass-storage-gadget64"
 RPIBOOT_TIMEOUT_S: int = 120
+#: Limit of every try but the last to enter USB disk mode. A try that works takes about 10 s.
+RPIBOOT_DISK_MODE_TRY_S: int = 45
+#: Number of trailing ``rpiboot`` output lines named in an error.
+RPIBOOT_ERROR_TAIL_LINES: int = 4
 _TIMEOUT_EXIT_CODE: int = 124
 
 #: Disk appearance wait defaults.
@@ -118,6 +122,10 @@ class DiskRefusalError(DiskError):
 
 class RpibootError(DiskError):
     """Raised when ``rpiboot`` cannot be found, times out, or fails."""
+
+
+class RpibootTransferError(RpibootError):
+    """Raised when ``rpiboot`` ran but the board did not take its boot files: worth a retry."""
 
 
 @dataclass(frozen=True)
@@ -2432,6 +2440,19 @@ def find_rpiboot_gadget(rpiboot_path: Path, *, gadget_dir: Path | None = None) -
     return candidate
 
 
+def _rpiboot_output_tail(stdout: bytes | None, *, redactor: SecretRedactor | None) -> str:
+    """Return the last lines ``rpiboot -v`` printed, so a stuck board names where it stopped."""
+    lines = [
+        line.strip()
+        for line in (stdout or b"").decode("utf-8", errors="replace").splitlines()
+        if line.strip()
+    ]
+    if not lines:
+        return ""
+    tail = " | ".join(lines[-RPIBOOT_ERROR_TAIL_LINES:])
+    return f" Last rpiboot output: {redactor.redact(tail) if redactor is not None else tail}"
+
+
 def boot_rpiboot_usb_disk_mode(
     rpiboot_bin: str,
     gadget_dir: Path,
@@ -2462,7 +2483,7 @@ def boot_rpiboot_usb_disk_mode(
     cmd = [*sudo_prefix, "timeout", str(timeout_s), rpiboot_bin]
     if serial is not None:
         cmd.extend(["-i", serial])
-    cmd.extend(["-d", str(gadget_dir)])
+    cmd.extend(["-v", "-d", str(gadget_dir)])
 
     def _emit_rpiboot_notice(msg: str) -> None:
         if progress_fn is not None:
@@ -2501,13 +2522,16 @@ def boot_rpiboot_usb_disk_mode(
     except FileNotFoundError as exc:
         raise RpibootError(f"required tool not found for rpiboot: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise RpibootError(f"rpiboot timed out after {timeout_s} s") from exc
+        raise RpibootTransferError(f"rpiboot timed out after {timeout_s} s") from exc
 
+    # After Ctrl-C the operator wants to leave: never offer another try then.
+    failure_type = RpibootError if was_interrupted else RpibootTransferError
     if proc.returncode == _TIMEOUT_EXIT_CODE:
-        raise RpibootError(
+        raise failure_type(
             f"rpiboot did not finish within {timeout_s} s. Either no Pi in USB boot "
             "mode was found, or it stopped while loading boot files (use a short USB-C "
             "cable directly on a host port and remove load from the Pi)."
+            f"{_rpiboot_output_tail(proc.stdout, redactor=redactor)}"
         )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -2525,8 +2549,9 @@ def boot_rpiboot_usb_disk_mode(
             if (foreground_sudo_validated and is_sudo_pw_err)
             else ""
         )
-        raise RpibootError(
+        raise (RpibootError if is_sudo_pw_err else failure_type)(
             f"rpiboot failed with exit code {proc.returncode}{detail}{timeout_zero_hint}"
+            f"{_rpiboot_output_tail(proc.stdout, redactor=redactor)}"
         )
     if was_interrupted:
         raise KeyboardInterrupt("cancelled after running rpiboot command finished")
