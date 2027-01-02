@@ -220,18 +220,20 @@ def _effective_last(sec: dict[str, list[str]], key: str) -> str | None:
     return vals[-1]
 
 
-def validate_update_unit_sections(
-    unit_name: str, sections: dict[str, dict[str, list[str]]]
+def _validate_non_blocking_unit_sections(
+    unit_name: str,
+    sections: dict[str, dict[str, list[str]]],
+    *,
+    unit_label: str = "unit",
 ) -> list[str]:
-    """Validate ADR-0020, ADR-0056 rule 3, and D1/R10 invariants on a parsed update unit."""
+    """Validate Recorder-isolation and non-rebooting ``[Unit]`` rules on parsed sections."""
     issues: list[str] = []
     unit_sec = sections.get("Unit", {})
-    svc_sec = sections.get("Service", {})
 
     for tok in _effective_list(unit_sec, "Before"):
         if tok != "shutdown.target":
             issues.append(
-                f"update unit {unit_name} orders Before={tok} "
+                f"{unit_label} {unit_name} orders Before={tok} "
                 "(only Before=shutdown.target is allowed)"
             )
 
@@ -239,17 +241,27 @@ def validate_update_unit_sections(
         for tok in _effective_list(unit_sec, dep_key):
             if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
                 issues.append(
-                    f"update unit {unit_name} binds to Recorder via {dep_key}={tok} (forbidden)"
+                    f"{unit_label} {unit_name} binds to Recorder via {dep_key}={tok} (forbidden)"
                 )
 
     req_tokens = _effective_list(unit_sec, "Requires")
     if req_tokens:
-        issues.append(f"update unit {unit_name} must not set Requires={' '.join(req_tokens)}")
+        issues.append(f"{unit_label} {unit_name} must not set Requires={' '.join(req_tokens)}")
 
     for act_key in ("FailureAction", "SuccessAction", "StartLimitAction"):
         act_val = _effective_last(unit_sec, act_key)
         if act_val is not None and act_val.lower() not in ("", "none"):
-            issues.append(f"update unit {unit_name} must not set {act_key}={act_val!r}")
+            issues.append(f"{unit_label} {unit_name} must not set {act_key}={act_val!r}")
+
+    return issues
+
+
+def validate_update_unit_sections(
+    unit_name: str, sections: dict[str, dict[str, list[str]]]
+) -> list[str]:
+    """Validate ADR-0020, ADR-0056 rule 3, and D1/R10 invariants on a parsed update unit."""
+    issues = _validate_non_blocking_unit_sections(unit_name, sections, unit_label="update unit")
+    svc_sec = sections.get("Service", {})
 
     if unit_name == UPDATE_FETCH_UNIT:
         eff_user = _effective_last(svc_sec, "User")
@@ -398,7 +410,7 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
                 f"{' or '.join(wants_dirs)})"
             )
 
-    # Optional non-rebooting units (ADR-0057 ND5, hw1, mic1): validated when present.
+    # Optional non-rebooting units: validated when present so older slot images remain armable.
     for opt_unit in (
         FIRST_BOOT_UNIT,
         HARDWARE_INVENTORY_UNIT,
@@ -421,13 +433,18 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
         opt_unit_sec = opt_sections.get("Unit", {})
         opt_svc_sec = opt_sections.get("Service", {})
 
-        for tok in _effective_list(opt_unit_sec, "Before"):
-            if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
-                issues.append(f"unit {opt_unit} orders Before={tok} (forbidden before Recorder)")
+        if opt_unit == FIRST_BOOT_UNIT:
+            for tok in _effective_list(opt_unit_sec, "Before"):
+                if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
+                    issues.append(
+                        f"unit {opt_unit} orders Before={tok} (forbidden before Recorder)"
+                    )
 
-        opt_fa = _effective_last(opt_unit_sec, "FailureAction")
-        if opt_fa is not None and opt_fa.lower() not in ("", "none"):
-            issues.append(f"unit {opt_unit} must not set FailureAction= (got {opt_fa!r})")
+            opt_fa = _effective_last(opt_unit_sec, "FailureAction")
+            if opt_fa is not None and opt_fa.lower() not in ("", "none"):
+                issues.append(f"unit {opt_unit} must not set FailureAction= (got {opt_fa!r})")
+        else:
+            issues.extend(_validate_non_blocking_unit_sections(opt_unit, opt_sections))
 
         if opt_unit == HARDWARE_MIC_VERIFY_UNIT:
             if not _effective_last(opt_svc_sec, "MemoryMax"):
