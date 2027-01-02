@@ -1345,3 +1345,168 @@ class TestProvisionMissingMicrophoneR6:
         )
         assert deliver_res.exit_code == lifecycle.EXIT_OK
         assert deliver_res.outcomes[0].status == "delivered"
+
+    @pytest.mark.parametrize(
+        (
+            "case_id",
+            "min_expected",
+            "rec_count",
+            "exp_count",
+            "missing_count",
+            "mics",
+            "expected_fragments",
+        ),
+        [
+            (
+                "replaced_pending",
+                1,
+                0,
+                0,
+                0,
+                [
+                    {
+                        "id": "01900000-0000-7000-8000-000000000001",
+                        "name": "Old Mic",
+                        "enabled": True,
+                        "enrollment_state": "enrolled",
+                        "connection_state": "disconnected",
+                        "recording": {"state": "stopped", "last_segment_at": None},
+                    },
+                    {
+                        "id": "01900000-0000-7000-8000-000000000002",
+                        "name": "Replacement Mic",
+                        "enabled": True,
+                        "enrollment_state": "pending",
+                        "connection_state": "connected",
+                        "recording": {"state": "stopped", "last_segment_at": None},
+                    },
+                ],
+                ("not connected", "not enrolled", "enrol"),
+            ),
+            (
+                "missing_and_pending",
+                2,
+                0,
+                0,
+                1,
+                [
+                    {
+                        "id": "01900000-0000-7000-8000-000000000001",
+                        "name": "Pending Mic",
+                        "enabled": True,
+                        "enrollment_state": "pending",
+                        "connection_state": "connected",
+                        "recording": {"state": "stopped", "last_segment_at": None},
+                    },
+                ],
+                ("microphone missing (0 of 2)", "not enrolled", "connect", "enrol"),
+            ),
+            (
+                "missing_and_switched_off",
+                2,
+                0,
+                0,
+                1,
+                [
+                    {
+                        "id": "01900000-0000-7000-8000-000000000001",
+                        "name": "Off Mic",
+                        "enabled": False,
+                        "enrollment_state": "enrolled",
+                        "connection_state": "connected",
+                        "recording": {"state": "stopped", "last_segment_at": None},
+                    },
+                ],
+                ("microphone missing (0 of 2)", "switched off", "connect", "switch"),
+            ),
+            (
+                "shortfall_and_failed",
+                2,
+                0,
+                1,
+                0,
+                [
+                    {
+                        "id": "01900000-0000-7000-8000-000000000001",
+                        "name": "Failed Mic",
+                        "enabled": True,
+                        "enrollment_state": "enrolled",
+                        "connection_state": "connected",
+                        "recording": {"state": "failed", "last_segment_at": None},
+                    },
+                ],
+                ("microphone missing (0 of 2)", "not recording", "connect", "check the recorder"),
+            ),
+        ],
+    )
+    def test_combined_bench_microphone_causes_name_all_steps(
+        self,
+        tmp_path: Path,
+        case_id: str,
+        min_expected: int,
+        rec_count: int,
+        exp_count: int,
+        missing_count: int,
+        mics: list[dict[str, Any]],
+        expected_fragments: tuple[str, ...],
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [(f"Bench {case_id}", min_expected)])
+        st_name = f"Bench {case_id}"
+        doc = _station_doc(
+            sids[st_name],
+            name=st_name,
+            state="degraded",
+            recording_count=rec_count,
+            expected_count=exp_count,
+            missing_count=missing_count,
+            slot="b",
+            slot_accepted=True,
+            microphones=mics,
+        )
+
+        def _transport(
+            _method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            if f"/stations/{sids[st_name]}" in url:
+                return 200, {}, json.dumps(doc).encode("utf-8")
+            return 200, {}, json.dumps({"items": [doc], "next_cursor": None}).encode("utf-8")
+
+        deliver_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            confirm_fn=lambda _p: "y",
+            now=dt.datetime(2099, 1, 2, 0, 12, tzinfo=dt.UTC),
+        )
+        assert deliver_res.outcomes[0].status == "stayed_behind"
+        reason = (deliver_res.outcomes[0].reason or "").lower()
+        for fragment in expected_fragments:
+            assert fragment in reason, (case_id, fragment, reason)
+
+        single_lines: list[str] = []
+        single_res = lifecycle.follow_station_first_boot(
+            station_name=st_name,
+            station_id=sids[st_name],
+            host=f"silvasonic-{case_id}",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=min_expected,
+            fleet_transport=_transport,
+            progress_fn=single_lines.append,
+            install_sigint_handler=False,
+        )
+        assert single_res.outcome == "accepted"
+        accepted_lines = [line.lower() for line in single_lines if "accepted," in line.lower()]
+        assert accepted_lines, single_lines
+        for fragment in expected_fragments:
+            assert fragment in accepted_lines[0], (case_id, fragment, accepted_lines[0])
