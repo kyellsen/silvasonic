@@ -329,7 +329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(outcome, indent=2, ensure_ascii=False))
         else:
             action = str(outcome.get("action") or "")
-            if action == "verified":
+            if action in ("verified", "verified_partial"):
                 raw_check = outcome.get("check")
                 check: dict[str, Any] = raw_check if isinstance(raw_check, dict) else {}
                 st = str(outcome.get("microphone_status") or "").upper()

@@ -1691,9 +1691,16 @@ class TestReview1PostRound4Findings:
         _add_usb_root_hub(fx, audio_devices=())
 
         seen: list[list[str]] = []
-        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
-
         env = fx.build_env()
+        orig_cmd_runner = env.cmd_runner
+
+        def _recording_cmd_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            seen.append(cmd)
+            if cmd and cmd[0] == "systemctl":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return orig_cmd_runner(cmd)
+
+        env.cmd_runner = _recording_cmd_runner
         orig_load = env.load_runner
 
         def _plug_mic_without_segment_yet(dur: float, stop: object) -> None:
