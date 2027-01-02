@@ -648,7 +648,7 @@ async def get_station_status(
         ),
         time=now,
         clock=v1.ClockStatus(synced=synced),
-        uptime_s=host.uptime_s(),
+        uptime_s=uptime if (uptime := host.uptime_s()) is not None else 0,
         resources=host.resources(),
         storage=storage,
         recording=v1.RecordingSummary(

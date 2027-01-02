@@ -114,7 +114,7 @@ class TestAlerts:
         status: StaticStatus,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Failing ``psutil.boot_time`` yields ``booted_at=None`` without suppressing alerts (L2)."""
+        """Failing ``psutil.boot_time`` yields ``booted_at=None`` and keeps alerts active (L2)."""
         import time as time_mod
 
         import psutil
