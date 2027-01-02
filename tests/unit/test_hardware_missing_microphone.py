@@ -2778,6 +2778,63 @@ class TestVerifyMicrophoneInterruptionAndRemoval:
             for cmd in cmds_seen
         ), cmds_seen
 
+    @pytest.mark.parametrize("mode", ["from_ok", "from_partial"])
+    def test_reset_to_missing_does_not_resurrect_unlinked_hardware_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        """Unlinking hardware-check.json during a reset_to_missing branch never resurrects it."""
+        import subprocess
+
+        from silvasonic_hardware import bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / f"reset-unlink-{mode}")
+        _add_usb_root_hub(fx, audio_devices=())
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        if mode == "from_ok":
+            _seed_missing_hardware_check(hw_path, expected_count=1)
+            doc = json.loads(hw_path.read_text(encoding="utf-8"))
+            doc["overall"] = "ok"
+            for item in doc["checks"]:
+                if item.get("name") == "microphone":
+                    item.update(
+                        status="ok",
+                        summary="1 capture device(s) verified",
+                        remedy=None,
+                        details={"expected_count": 1, "usb_audio_count": 1},
+                    )
+            hw_path.write_text(json.dumps(doc), encoding="utf-8")
+        else:
+            _seed_missing_hardware_check(hw_path, expected_count=2)
+            doc = json.loads(hw_path.read_text(encoding="utf-8"))
+            for item in doc["checks"]:
+                if item.get("name") == "microphone":
+                    item["details"]["found_count"] = 1
+                    item["details"]["missing_count"] = 1
+                    item["details"]["usb_audio_count"] = 1
+            hw_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        cmds_seen: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            cmds_seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+
+        real_probe = bench.probe_usb_audio
+        probe_calls = 0
+
+        def _unlink_on_locked_probe(sys_root: Path) -> object:
+            nonlocal probe_calls
+            probe_calls += 1
+            # Second probe runs inside the lock right before writing reset_to_missing.
+            if probe_calls == 2:
+                hw_path.unlink(missing_ok=True)
+            return real_probe(sys_root)
+
+        monkeypatch.setattr(bench, "probe_usb_audio", _unlink_on_locked_probe)
+        outcome = bench.verify_microphone(fx.build_env(), hardware_check_path=hw_path)
+        assert outcome["action"] == "no_hardware_check", outcome
+        assert not hw_path.exists()
+        assert not any("start" in cmd for cmd in cmds_seen), cmds_seen
+
 
 class TestVerifyMicrophoneLockedTimerStop:
     """Stopping the mic-verify timer for a non-missing result requires the writer lock."""

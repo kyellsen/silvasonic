@@ -1542,6 +1542,41 @@ class TestSwitcherStopsMicVerifyBeforeBench:
         assert ok_to is False
         assert "30" in detail_to
 
+    def test_timer_restarted_during_service_stop_is_stopped_again_before_bench(
+        self, tmp_path: Path
+    ) -> None:
+        """If the stopping service re-starts the timer on unplug reset, stop the timer again."""
+        import subprocess
+
+        h = _make_provisioned_harness(
+            tmp_path / "stop-timer-restarted", microphones_expected=1, with_recorder=True
+        )
+        sw = h.make_switcher()
+        timer_state = {"active": True}
+        timer_at_bench: list[bool] = []
+
+        def _stop_unit(unit: str, _timeout_s: float) -> tuple[bool, str]:
+            if unit == "silvasonic-hardware-mic-verify.timer":
+                timer_state["active"] = False
+            elif unit == "silvasonic-hardware-mic-verify.service":
+                # Simulate an in-flight reset_to_missing restarting the timer before exit.
+                timer_state["active"] = True
+            return True, "ok"
+
+        sw._env.stop_unit = _stop_unit
+        orig_runner = sw._cfg.hardware_bench_runner
+        assert orig_runner is not None
+
+        def _bench_runner(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            timer_at_bench.append(timer_state["active"])
+            return orig_runner(cmd, timeout_s)
+
+        sw._cfg.hardware_bench_runner = _bench_runner
+
+        outcome = sw._run_hardware_bench()
+        assert outcome.ok is True, outcome
+        assert timer_at_bench == [False], "timer remained active after service stop restarted it"
+
 
 class TestEvaluateMissingMicrophonesEveryPresentRecords:
     """Every present audio device must record before missing microphones are accepted."""
