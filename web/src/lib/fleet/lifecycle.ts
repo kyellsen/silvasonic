@@ -53,20 +53,36 @@ export function deliveryWarnings(station: FleetStation): DeliveryWarning[] {
     }
     const rec = station.report.status?.recording;
     if (rec) {
-      const enrolledTotal = station.report.microphones
-        ? station.report.microphones.filter(
-            (mic) => mic.enrollment_state === "enrolled" && mic.enabled,
-          ).length
-        : 0;
-      const effectiveExpected = Math.max(rec.expected_count, enrolledTotal);
-      if (rec.recording_count < effectiveExpected) {
-        warnings.push({
-          kind: "microphones_not_recording",
-          recording: rec.recording_count,
-          expected: effectiveExpected,
-        });
-      } else if (rec.recording_count === 0 && effectiveExpected === 0 && missing === 0) {
-        warnings.push({ kind: "none_recording" });
+      const hasMissingField =
+        typeof rec.missing_count === "number" && Number.isFinite(rec.missing_count);
+      if (!hasMissingField) {
+        if (rec.recording_count < rec.expected_count) {
+          warnings.push({
+            kind: "microphones_not_recording",
+            recording: rec.recording_count,
+            expected: rec.expected_count,
+          });
+        }
+      } else {
+        const enrolledTotal = station.report.microphones
+          ? station.report.microphones.filter(
+              (mic) => mic.enrollment_state === "enrolled" && mic.enabled,
+            ).length
+          : 0;
+        const effectiveExpected = Math.max(rec.expected_count, enrolledTotal);
+        if (rec.recording_count < effectiveExpected) {
+          warnings.push({
+            kind: "microphones_not_recording",
+            recording: rec.recording_count,
+            expected: effectiveExpected,
+          });
+        } else if (rec.recording_count === 0 && effectiveExpected === 0 && missing === 0) {
+          const listsNoMicrophones =
+            Array.isArray(station.report.microphones) && station.report.microphones.length === 0;
+          if (!listsNoMicrophones) {
+            warnings.push({ kind: "none_recording" });
+          }
+        }
       }
     } else if (station.report.microphones) {
       const expected = station.report.microphones.filter(
