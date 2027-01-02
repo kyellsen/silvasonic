@@ -1541,3 +1541,62 @@ class TestSwitcherStopsMicVerifyBeforeBench:
         ok_to, detail_to = env.stop_unit("silvasonic-hardware-mic-verify.service", 30.0)
         assert ok_to is False
         assert "30" in detail_to
+
+
+class TestEvaluateMissingMicrophonesEveryPresentRecords:
+    """Every present audio device must record before missing microphones are accepted."""
+
+    @staticmethod
+    def _env_with_counts(usb_count: int, alsa_count: int) -> Any:
+        from types import SimpleNamespace
+
+        from silvasonic_slot.usb_audio import UsbAudioProbe
+
+        return SimpleNamespace(
+            probe_usb_audio=lambda: UsbAudioProbe(
+                readable=True,
+                audio_device_count=usb_count,
+                root_hub_count=1,
+                reason="ok",
+            ),
+            count_alsa_capture_cards=lambda: (alsa_count, "ok"),
+        )
+
+    def test_three_expected_two_present_one_recording_is_defect(self) -> None:
+        from silvasonic_slot.confirm import evaluate_missing_microphones_d2
+
+        is_missing, missing_count, detail = evaluate_missing_microphones_d2(
+            env=self._env_with_counts(usb_count=2, alsa_count=2),
+            expected_count=3,
+            recording_instances=["mic-1"],
+            defects={},
+        )
+        assert is_missing is False
+        assert missing_count == 0
+        assert "1 of 2" in detail
+
+    def test_four_expected_three_present_two_recording_is_defect(self) -> None:
+        from silvasonic_slot.confirm import evaluate_missing_microphones_d2
+
+        is_missing, missing_count, detail = evaluate_missing_microphones_d2(
+            env=self._env_with_counts(usb_count=3, alsa_count=3),
+            expected_count=4,
+            recording_instances=["mic-1", "mic-2"],
+            defects={},
+        )
+        assert is_missing is False
+        assert missing_count == 0
+        assert "2 of 3" in detail
+
+    def test_three_expected_two_present_two_recording_passes_with_missing_one(self) -> None:
+        from silvasonic_slot.confirm import evaluate_missing_microphones_d2
+
+        is_missing, missing_count, detail = evaluate_missing_microphones_d2(
+            env=self._env_with_counts(usb_count=2, alsa_count=2),
+            expected_count=3,
+            recording_instances=["mic-1", "mic-2"],
+            defects={},
+        )
+        assert is_missing is True
+        assert missing_count == 1
+        assert "1 microphone(s) missing" in detail
