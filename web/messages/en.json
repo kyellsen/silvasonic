@@ -25,7 +25,6 @@
   "alert_recording_stalled": "A microphone is not recording",
   "alert_remedy_analysis_lagging": "Its worker runs but is too slow for the recordings; more resources or faster hardware help.",
   "alert_remedy_analysis_stalled": "Its worker is dead or stuck; restarting it helps.",
-  "alert_remedy_microphone_missing": "Connect the microphone. Recording then starts by itself.",
   "alert_remedy_station_duplicate": "Two devices are reporting with the same station identity, such as from a copied medium. Switch off the duplicate or replace its medium with a fresh identity.",
   "alert_remedy_sync_budget": "The upload goes on; the budget only warns. A new budget or period is set in the upload settings.",
   "alert_station_duplicate": "Two devices are using this station's identity",

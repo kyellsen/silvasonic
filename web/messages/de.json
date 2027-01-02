@@ -25,7 +25,6 @@
   "alert_recording_stalled": "Ein Mikrofon nimmt nicht auf",
   "alert_remedy_analysis_lagging": "Ihr Worker läuft, ist für die Aufnahmen aber zu langsam; mehr Ressourcen oder schnellere Hardware helfen.",
   "alert_remedy_analysis_stalled": "Ihr Worker ist ausgefallen oder hängt; ein Neustart hilft.",
-  "alert_remedy_microphone_missing": "Schließe das Mikrofon an. Die Aufnahme startet dann von selbst.",
   "alert_remedy_station_duplicate": "Zwei Geräte melden sich mit derselben Stationskennung, etwa durch ein kopiertes Medium. Das doppelte Gerät abschalten oder sein Medium mit einer neuen Kennung beschreiben.",
   "alert_remedy_sync_budget": "Der Upload läuft weiter; das Budget warnt nur. Ein neues Budget oder einen neuen Zeitraum setzen die Upload-Einstellungen.",
   "alert_station_duplicate": "Zwei Geräte nutzen die Kennung dieser Station",

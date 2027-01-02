@@ -68,7 +68,7 @@ let {
     {@const resolution = resolved ? alertResolutionLabel(alert.params.resolution) : null}
     {@const durationS = resolved ? alertDurationSeconds(alert) : null}
     {@const dropped = resolved ? alertDroppedCount(alert) : null}
-    {@const remedy = resolved ? null : alertRemedy(alert.code)}
+    {@const remedy = resolved ? null : alertRemedy(alert.code, alert.params)}
     {@const unsentNote = notSent?.(alert) ?? null}
     {#snippet body()}
       <StateDot tone={past && !resolved ? "unknown" : alertTone(alert)} class="mt-1.5" />
