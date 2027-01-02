@@ -542,3 +542,159 @@ class TestUnitsAndConfirmIsolation:
         assert captured[0][0] == "systemd-run"
         assert "CPUWeight=1" in captured[0]
         assert "IOWeight=1" in captured[0]
+
+
+class TestHardwareUnitSectionValidation:
+    """Hardware inventory and mic-verify units share the non-blocking unit section checks."""
+
+    @pytest.mark.parametrize(
+        "unit_name",
+        [
+            "silvasonic-hardware-inventory.service",
+            "silvasonic-hardware-inventory.timer",
+            "silvasonic-hardware-mic-verify.service",
+            "silvasonic-hardware-mic-verify.timer",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "directive",
+        [
+            "FailureAction=reboot",
+            "SuccessAction=reboot",
+            "StartLimitAction=reboot",
+            "Before=sysinit.target",
+            "Before=silvasonic-recorder@x.service",
+            "BindsTo=silvasonic-recorder@x.service",
+            "PartOf=silvasonic-capture.slice",
+            "Requires=silvasonic-recorder@x.service",
+            "Requires=local-fs.target",
+        ],
+    )
+    def test_hardware_units_refuse_forbidden_directives_without_update_label(
+        self, tmp_path: Path, unit_name: str, directive: str
+    ) -> None:
+        from silvasonic_slot import units
+
+        root = tmp_path / "r"
+        shutil.copytree(_SLOT_ROOT, root, symlinks=True)
+        dropin_dir = root / "etc" / "systemd" / "system" / f"{unit_name}.d"
+        dropin_dir.mkdir(parents=True, exist_ok=True)
+        (dropin_dir / "bad.conf").write_text(f"[Unit]\n{directive}\n", encoding="utf-8")
+
+        issues = units.validate_slot_root_units(root)
+        matching = [msg for msg in issues if unit_name in msg]
+        assert matching, f"expected violation for {unit_name} with {directive}, got {issues}"
+        assert all("update unit" not in msg.lower() for msg in matching), matching
+
+    @pytest.mark.parametrize(
+        "unit_name",
+        [
+            "silvasonic-hardware-inventory.service",
+            "silvasonic-hardware-mic-verify.service",
+        ],
+    )
+    def test_hardware_units_honor_dropin_empty_resets_and_shutdown_before(
+        self, tmp_path: Path, unit_name: str
+    ) -> None:
+        from silvasonic_slot import units
+
+        root = tmp_path / "r"
+        shutil.copytree(_SLOT_ROOT, root, symlinks=True)
+        dropin_dir = root / "etc" / "systemd" / "system" / f"{unit_name}.d"
+        dropin_dir.mkdir(parents=True, exist_ok=True)
+        (dropin_dir / "01-bad.conf").write_text(
+            "[Unit]\n"
+            "Before=sysinit.target\n"
+            "Requires=local-fs.target\n"
+            "BindsTo=silvasonic-recorder@x.service\n"
+            "PartOf=silvasonic-capture.slice\n"
+            "FailureAction=reboot\n"
+            "SuccessAction=reboot\n"
+            "StartLimitAction=reboot\n",
+            encoding="utf-8",
+        )
+        (dropin_dir / "02-reset.conf").write_text(
+            "[Unit]\n"
+            "Before=\n"
+            "Before=shutdown.target\n"
+            "Requires=\n"
+            "BindsTo=\n"
+            "PartOf=\n"
+            "FailureAction=none\n"
+            "SuccessAction=\n"
+            "StartLimitAction=none\n",
+            encoding="utf-8",
+        )
+
+        assert units.validate_slot_root_units(root) == []
+
+    def test_first_shipped_inventory_unit_and_current_tree_pass_for_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic_slot import units
+
+        assert units.validate_slot_root_units(_SLOT_ROOT) == []
+
+        # Simulate an older slot carrying the first-shipped inventory service (no timer yet).
+        old_root = tmp_path / "first-shipped-inv"
+        shutil.copytree(_SLOT_ROOT, old_root, symlinks=True)
+        (old_root / "etc/systemd/system/silvasonic-hardware-inventory.timer").unlink()
+        (
+            old_root / "etc/systemd/system/timers.target.wants/silvasonic-hardware-inventory.timer"
+        ).unlink()
+        (old_root / "etc/systemd/system/silvasonic-hardware-inventory.service").write_text(
+            "[Unit]\n"
+            "Description=Silvasonic Read-Only Hardware Inventory\n"
+            "After=local-fs.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "RemainAfterExit=yes\n"
+            "TimeoutStartSec=30s\n"
+            "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+            "ExecStart=-/usr/local/sbin/silvasonic-hardware inventory\n"
+            "MemoryHigh=64M\n"
+            "MemoryMax=96M\n"
+            "CPUQuota=25%\n"
+            "CPUWeight=10\n"
+            "IOWeight=10\n"
+            "OOMScoreAdjust=500\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n",
+            encoding="utf-8",
+        )
+        assert units.validate_slot_root_units(old_root) == []
+
+    def test_first_boot_unit_keeps_present_checks(self, tmp_path: Path) -> None:
+        from silvasonic_slot import units
+
+        root = tmp_path / "first-boot-before-other"
+        shutil.copytree(_SLOT_ROOT, root, symlinks=True)
+        dropin = root / "etc/systemd/system/silvasonic-slot-first-boot.service.d"
+        dropin.mkdir(parents=True, exist_ok=True)
+        (dropin / "10-order.conf").write_text(
+            "[Unit]\nBefore=multi-user.target\n", encoding="utf-8"
+        )
+        assert units.validate_slot_root_units(root) == []
+
+        (dropin / "20-rec.conf").write_text(
+            "[Unit]\nBefore=silvasonic-recorder@a.service\nFailureAction=reboot\n",
+            encoding="utf-8",
+        )
+        issues = units.validate_slot_root_units(root)
+        assert any("silvasonic-slot-first-boot.service" in m and "Before=" in m for m in issues)
+        assert any(
+            "silvasonic-slot-first-boot.service" in m and "FailureAction" in m for m in issues
+        )
+
+    def test_mic_verify_service_limits_still_enforced(self, tmp_path: Path) -> None:
+        from silvasonic_slot import units
+
+        root = tmp_path / "mic-verify-oom"
+        shutil.copytree(_SLOT_ROOT, root, symlinks=True)
+        dropin = root / "etc/systemd/system/silvasonic-hardware-mic-verify.service.d"
+        dropin.mkdir(parents=True, exist_ok=True)
+        (dropin / "10-oom.conf").write_text("[Service]\nOOMScoreAdjust=100\n", encoding="utf-8")
+        issues = units.validate_slot_root_units(root)
+        matching = [m for m in issues if "silvasonic-hardware-mic-verify.service" in m]
+        assert any("OOMScoreAdjust" in m for m in matching), matching
+        assert all("update unit" not in m.lower() for m in matching), matching
