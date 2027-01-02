@@ -2779,12 +2779,16 @@ def follow_station_first_boot(
                         sdoc, min_expected=min_expected_mics
                     )
                     missing_count = _extract_missing_count(sdoc)
-                    gap = _diagnose_bench_microphone_gap(
-                        sdoc,
-                        missing_count=missing_count,
-                        rec_count=rec_count,
-                        exp_count=exp_count,
-                        min_expected=min_expected_mics,
+                    gap = (
+                        _diagnose_bench_microphone_gap(
+                            sdoc,
+                            missing_count=missing_count,
+                            rec_count=rec_count,
+                            exp_count=exp_count,
+                            min_expected=min_expected_mics,
+                        )
+                        if rec is False
+                        else None
                     )
                     cur_recording = rec
                     cur_missing_count = missing_count
@@ -3401,12 +3405,16 @@ def follow_batch_first_boots(
                             sdoc, min_expected=tr.st.microphones_expected
                         )
                         missing_count = _extract_missing_count(sdoc)
-                        gap = _diagnose_bench_microphone_gap(
-                            sdoc,
-                            missing_count=missing_count,
-                            rec_count=rec_count,
-                            exp_count=exp_count,
-                            min_expected=tr.st.microphones_expected,
+                        gap = (
+                            _diagnose_bench_microphone_gap(
+                                sdoc,
+                                missing_count=missing_count,
+                                rec_count=rec_count,
+                                exp_count=exp_count,
+                                min_expected=tr.st.microphones_expected,
+                            )
+                            if rec is False
+                            else None
                         )
                         tr.recording = rec
                         tr.missing_count = missing_count
