@@ -1812,3 +1812,208 @@ class TestReview1PostRound4Findings:
         )
         by_name_drv = {c["name"]: c for c in res_drv["checks"]}
         assert by_name_drv["microphone"]["status"] == "fail", by_name_drv["microphone"]
+
+
+# ── Post-Round-4 Review 2 Findings 1 & 2 ────────────────────────────────────
+
+
+class TestReview2PostRound4Findings:
+    """Reproduce Review 2 Findings 1-2 (2nd mic starting up, unplug good of 2 hides bad)."""
+
+    @staticmethod
+    def _mic_check(hw_path: Path) -> dict[str, object]:
+        doc = json.loads(hw_path.read_text(encoding="utf-8"))
+        return next(c for c in doc["checks"] if c["name"] == "microphone")
+
+    def test_f1_second_healthy_mic_still_starting_defers_then_ok_and_broken_fails_at_limit(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 1 (segment): 2nd healthy mic starting (>15 s) defers -> ok; broken fails."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        # Part A: healthy 2nd mic whose first segment arrives after tick 1 (>15 s).
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r4-r2-f1-seg-ok")
+        _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
+        fx.add_usb_mic(card=2)  # 2nd ALSA card up, but no promoted segment yet
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=2)
+
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        # Tick 1: mic #1 ready, mic #2 still starting -> defer (warn), timer stays running.
+        out1 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert out1["action"] == "verified_partial", out1
+        mic1 = self._mic_check(hw)
+        assert mic1["status"] == "warn", mic1
+        assert isinstance(mic1["details"], dict)
+        assert mic1["details"].get("code") == "microphone_missing"
+        assert mic1["details"].get("deferred_late_arrival") is True
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] not in seen
+
+        # Mic #2 finishes starting and promotes its first sine segment -> tick 2 verifies ok!
+        fx.set_recorder_status("0869-0389-TEST0002", state="recording", segments_promoted=1)
+        fx.write_segment("0869-0389-TEST0002", kind="sine")
+        out2 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert out2["action"] == "verified", out2
+        assert out2["microphone_status"] == "ok"
+        assert json.loads(hw.read_text(encoding="utf-8"))["overall"] == "ok"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen
+
+        # Part B: broken 2nd mic that NEVER promotes a segment must eventually fail at limit.
+        fx_brk, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r4-r2-f1-seg-brk")
+        _add_usb_root_hub(fx_brk, audio_devices=("1-1", "1-2"))
+        fx_brk.add_usb_mic(card=2)
+        hw_brk = fx_brk.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_brk, expected_count=2)
+        seen_brk: list[list[str]] = []
+        fx_brk.cmd_handler = lambda c: (
+            seen_brk.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+        )
+
+        # Defer bounded (2 ticks), then fail on tick 3 and stop timer.
+        t1 = verify_microphone(fx_brk.build_env(), hardware_check_path=hw_brk)
+        t2 = verify_microphone(fx_brk.build_env(), hardware_check_path=hw_brk)
+        assert t1["action"] == "verified_partial", t1
+        assert t2["action"] == "verified_partial", t2
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] not in seen_brk
+        t3 = verify_microphone(fx_brk.build_env(), hardware_check_path=hw_brk)
+        assert t3["action"] == "verified", t3
+        assert t3["microphone_status"] == "fail"
+        assert self._mic_check(hw_brk)["status"] == "fail"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen_brk
+
+    def test_f1_second_mic_alsa_still_registering_defers_then_ok_and_broken_fails_at_limit(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 1 (ALSA): 2nd USB audio without ALSA yet defers -> ok; driver defect fails."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        # Part A: 2nd mic on USB, ALSA card arrives after tick 1 -> tick 2 verifies ok.
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r4-r2-f1-alsa-ok")
+        _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=2)
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        out1 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert out1["action"] == "verified_partial", out1
+        assert self._mic_check(hw)["status"] == "warn"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] not in seen
+
+        # ALSA card #2 registers and promotes a sine segment -> tick 2 verifies ok.
+        fx.add_usb_mic(card=2)
+        fx.set_recorder_status("0869-0389-TEST0002", state="recording", segments_promoted=1)
+        fx.write_segment("0869-0389-TEST0002", kind="sine")
+        out2 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert out2["action"] == "verified", out2
+        assert out2["microphone_status"] == "ok"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen
+
+        # Part B: 2nd USB audio device NEVER gets an ALSA card -> fails after grace limit.
+        fx_drv, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r4-r2-f1-alsa-brk")
+        _add_usb_root_hub(fx_drv, audio_devices=("1-1", "1-2"))
+        hw_drv = fx_drv.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_drv, expected_count=2)
+        seen_drv: list[list[str]] = []
+        fx_drv.cmd_handler = lambda c: (
+            seen_drv.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+        )
+
+        assert verify_microphone(fx_drv.build_env(), hardware_check_path=hw_drv)["action"] == (
+            "verified_partial"
+        )
+        assert verify_microphone(fx_drv.build_env(), hardware_check_path=hw_drv)["action"] == (
+            "verified_partial"
+        )
+        t3 = verify_microphone(fx_drv.build_env(), hardware_check_path=hw_drv)
+        assert t3["action"] == "verified", t3
+        assert t3["microphone_status"] == "fail"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen_drv
+
+    def test_f2_unplugging_good_mic_of_two_rechecks_remaining_bad_mic_back_to_fail(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 2: A stuck + B good -> unplug B resets found_count=0 -> next tick fails A."""
+        import shutil
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r4-r2-f2-bad-stays")
+        _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
+        # Make mic A (DEFAULT_TEST_INSTANCE_ID on card1) stuck; add healthy mic B on card2.
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="constant")
+        fx.add_usb_mic(card=2)
+        fx.set_recorder_status("0869-0389-TEST0002", state="recording", segments_promoted=1)
+        fx.write_segment("0869-0389-TEST0002", kind="sine")
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=2)
+
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        # Initial verification catches mic A's stuck signal -> fail with usb_audio_count=2.
+        first = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert first["action"] == "verified", first
+        assert first["microphone_status"] == "fail"
+        mic0 = self._mic_check(hw)
+        assert isinstance(mic0["details"], dict)
+        assert mic0["details"].get("usb_audio_count") == 2
+
+        # Operator unplugs GOOD mic B (2 -> 1), leaving BAD mic A connected!
+        seen.clear()
+        shutil.rmtree(fx.sys_root / "bus" / "usb" / "devices")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        shutil.rmtree(fx.proc_root / "asound" / "card2")
+        shutil.rmtree(fx.recorder_run_dir / "0869-0389-TEST0002")
+        shutil.rmtree(fx.recorder_data_dir / "0869-0389-TEST0002")
+
+        # Run 1 (udev remove): resets to missing with found_count=0 so remaining device is rechecked
+        r1 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert r1["action"] == "reset_to_missing", r1
+        mic1 = self._mic_check(hw)
+        assert isinstance(mic1["details"], dict)
+        assert mic1["details"].get("found_count") == 0
+
+        # Run 2 (next timer tick): re-checks remaining mic A -> restores fail and stops timer!
+        r2 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert r2["action"] == "verified", r2
+        assert r2["microphone_status"] == "fail"
+        assert self._mic_check(hw)["status"] == "fail"
+        assert json.loads(hw.read_text(encoding="utf-8"))["overall"] == "fail"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen
+
+        # Control: if instead BAD mic A was unplugged leaving GOOD mic B -> Run 2 verifies partial.
+        fx2, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r4-r2-f2-good-stays")
+        _add_usb_root_hub(fx2, audio_devices=("1-1", "1-2"))
+        fx2.add_usb_mic(card=2)
+        fx2.set_recorder_status("0869-0389-TEST0002", state="recording", segments_promoted=1)
+        fx2.write_segment("0869-0389-TEST0002", kind="constant")
+        hw2 = fx2.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw2, expected_count=2)
+        fx2.cmd_handler = lambda c: subprocess.CompletedProcess(c, 0, "", "")
+        assert verify_microphone(fx2.build_env(), hardware_check_path=hw2)["microphone_status"] == (
+            "fail"
+        )
+        # Unplug bad mic on card2/1-2, leaving healthy DEFAULT_TEST_INSTANCE_ID on card1/1-1.
+        shutil.rmtree(fx2.sys_root / "bus" / "usb" / "devices")
+        _add_usb_root_hub(fx2, audio_devices=("1-1",))
+        shutil.rmtree(fx2.proc_root / "asound" / "card2")
+        shutil.rmtree(fx2.recorder_run_dir / "0869-0389-TEST0002")
+        shutil.rmtree(fx2.recorder_data_dir / "0869-0389-TEST0002")
+        assert verify_microphone(fx2.build_env(), hardware_check_path=hw2)["action"] == (
+            "reset_to_missing"
+        )
+        r_good = verify_microphone(fx2.build_env(), hardware_check_path=hw2)
+        assert r_good["action"] == "verified_partial", r_good
+        mic_good = self._mic_check(hw2)
+        assert isinstance(mic_good["details"], dict)
+        assert mic_good["details"].get("found_count") == 1
