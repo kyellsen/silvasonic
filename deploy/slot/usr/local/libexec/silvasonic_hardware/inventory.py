@@ -12,6 +12,7 @@ import datetime as dt
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ from .io_utils import (
     HARDWARE_SCHEMA_VERSION,
     SILVASONIC_PARTITION_LABELS,
     HardwareEnvironment,
+    asound_absent_with_no_sound_cards,
+    probe_usb_audio,
     read_be_u32_opt,
     read_be_uint_opt,
     read_int_opt,
@@ -528,8 +531,20 @@ def _read_throttling(env: HardwareEnvironment) -> dict[str, Any]:
     }
 
 
+def read_audio_devices(env: HardwareEnvironment) -> list[dict[str, Any]] | None:
+    """Read capture-capable ALSA USB audio devices (``[]`` when none exist, ``None`` unreadable)."""
+    return _read_audio_devices(env)
+
+
 def _read_audio_devices(env: HardwareEnvironment) -> list[dict[str, Any]] | None:
     asound_root = env.proc_root / "asound"
+    try:
+        os.lstat(asound_root)
+    except FileNotFoundError:
+        ok_empty = asound_absent_with_no_sound_cards(proc_root=env.proc_root, sys_root=env.sys_root)
+        return [] if ok_empty else None
+    except OSError:
+        return None
     if not asound_root.is_dir():
         return None
     try:
@@ -597,6 +612,60 @@ def _read_clock(env: HardwareEnvironment) -> dict[str, Any]:
     return {"synchronized": None}
 
 
+def _read_regular_json_dict_opt(path: Path) -> dict[str, Any] | None:
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _read_microphones_status(env: HardwareEnvironment) -> dict[str, Any]:
+    """Build the R8 ``microphones`` object (expected, present, missing, verified)."""
+    mark_doc = _read_regular_json_dict_opt(env.data_dir / "update" / "provisioned.json")
+    hw_doc = _read_regular_json_dict_opt(env.data_dir / "update" / "hardware-check.json")
+
+    expected: int | None = None
+    if mark_doc is not None:
+        raw_exp = mark_doc.get("microphones_expected")
+        if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) and raw_exp >= 0:
+            expected = raw_exp
+    if expected is None and hw_doc is not None:
+        exp_sec = hw_doc.get("expected")
+        if isinstance(exp_sec, dict):
+            raw_exp = exp_sec.get("microphones_expected")
+            if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) and raw_exp >= 0:
+                expected = raw_exp
+
+    usb = probe_usb_audio(env.sys_root)
+    present: int | None = usb.audio_device_count if usb.readable else None
+    missing: int | None = (
+        max(0, expected - present) if (expected is not None and present is not None) else None
+    )
+
+    verified = False
+    if hw_doc is not None and isinstance(hw_doc.get("checks"), list):
+        mic_check: dict[str, Any] | None = None
+        for item in hw_doc["checks"]:
+            if isinstance(item, dict) and item.get("name") == "microphone":
+                mic_check = item
+        if mic_check is not None:
+            st = mic_check.get("status")
+            details = mic_check.get("details") if isinstance(mic_check.get("details"), dict) else {}
+            if st == "ok" or (st == "warn" and details.get("code") != "microphone_missing"):
+                verified = True
+
+    return {
+        "expected": expected,
+        "present": present,
+        "missing": missing,
+        "verified": verified,
+    }
+
+
 def collect_inventory(env: HardwareEnvironment) -> dict[str, Any]:
     """Collect the complete read-only R1 hardware inventory without ever raising."""
     total_mib, _avail_mib = read_meminfo_mib(env)
@@ -628,6 +697,7 @@ def collect_inventory(env: HardwareEnvironment) -> dict[str, Any]:
         "thermal": {"temperature_c": read_temperature_c(env)},
         "throttling": _read_throttling(env),
         "audio_devices": _read_audio_devices(env),
+        "microphones": _read_microphones_status(env),
         "clock": _read_clock(env),
     }
 

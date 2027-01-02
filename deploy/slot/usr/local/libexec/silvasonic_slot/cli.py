@@ -218,8 +218,49 @@ def _emit(payload: Any, *, as_json: bool) -> None:
         for item in payload:
             print(json.dumps(item, ensure_ascii=False))
     elif isinstance(payload, dict):
+        mic_payload = payload.get("microphone")
+        hw_payload = payload.get("hardware_check")
+        hw_has_pure_mic_missing = False
+        if isinstance(hw_payload, dict) and isinstance(hw_payload.get("checks"), list):
+            hw_has_pure_mic_missing = any(
+                isinstance(item, dict)
+                and item.get("name") == "microphone"
+                and item.get("status") == "warn"
+                and isinstance(item.get("details"), dict)
+                and item["details"].get("code") == "microphone_missing"
+                and not item["details"].get("extra_warnings")
+                for item in hw_payload["checks"]
+            )
+        has_missing_mic = isinstance(mic_payload, dict) and mic_payload.get("state") == "missing"
+        has_connected_unverified_mic = (
+            isinstance(mic_payload, dict)
+            and mic_payload.get("state") == "unverified"
+            and mic_payload.get("present") is not None
+            and mic_payload.get("expected") is not None
+            and int(mic_payload["present"]) >= int(mic_payload["expected"])
+            and hw_has_pure_mic_missing
+        )
         for k, v in payload.items():
             if k == "provisioned" and "first_boot" in payload:
+                continue
+            if k == "microphone":
+                if (
+                    isinstance(v, dict)
+                    and v.get("state") == "missing"
+                    and v.get("present") is not None
+                    and v.get("expected") is not None
+                ):
+                    remedy = v.get("remedy") or "connect it, recording starts by itself"
+                    print(
+                        f"microphone: missing ({v['present']} of {v['expected']} connected); "
+                        f"{remedy}"
+                    )
+                elif has_connected_unverified_mic and isinstance(v, dict):
+                    remedy = v.get("remedy") or "wait for first segment or check driver/profile"
+                    print(
+                        f"microphone: connected ({v['present']} of {v['expected']} connected), "
+                        f"not yet recording/verified; {remedy}"
+                    )
                 continue
             if k == "hardware_check":
                 if isinstance(v, dict):
@@ -230,7 +271,24 @@ def _emit(payload: Any, *, as_json: bool) -> None:
                             "run 'silvasonic-hardware bench' to re-test"
                         )
                     else:
-                        for status, line in format_hardware_check_status_lines(v):
+                        hw_for_lines = v
+                        if (has_missing_mic or has_connected_unverified_mic) and isinstance(
+                            v.get("checks"), list
+                        ):
+                            filtered_checks = [
+                                item
+                                for item in v["checks"]
+                                if not (
+                                    isinstance(item, dict)
+                                    and item.get("name") == "microphone"
+                                    and item.get("status") == "warn"
+                                    and isinstance(item.get("details"), dict)
+                                    and item["details"].get("code") == "microphone_missing"
+                                    and not item["details"].get("extra_warnings")
+                                )
+                            ]
+                            hw_for_lines = {**v, "checks": filtered_checks}
+                        for status, line in format_hardware_check_status_lines(hw_for_lines):
                             print(f"hardware ({status}): {line}")
                 continue
             print(f"{k}: {v}")

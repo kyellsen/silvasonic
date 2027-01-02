@@ -39,6 +39,7 @@ SILVASONIC_PARTITION_LABELS: frozenset[str] = frozenset(
 EXTERNAL_TOOL_PACKAGES: dict[str, str] = {
     "ip": "iproute2",
     "nmcli": "network-manager",
+    "systemctl": "systemd",
     "timedatectl": "systemd",
     "systemd-run": "systemd",
     "blkid": "util-linux",
@@ -60,6 +61,140 @@ _MAC_IFACE_RE = re.compile(r"^(enx|wlx)[0-9a-fA-F]{12}$")
 
 # Recorder instance IDs embed USB serial numbers: <vendor>-<product>-<serial> (R6, M1).
 _RECORDER_VID_PID_SERIAL_RE = re.compile(r"^([0-9a-fA-F]{4}-[0-9a-fA-F]{4})-(.+)$")
+_USB_ROOT_HUB_RE = re.compile(r"^usb\d+$")
+_USB_ROOT_HUB_IFACE_DEV_RE = re.compile(r"^\d+-0$")
+
+
+@dataclass(frozen=True)
+class UsbAudioProbe:
+    """Result of counting USB devices exposing an audio-class interface (``01``, D2)."""
+
+    readable: bool
+    audio_device_count: int | None
+    root_hub_count: int = 0
+    reason: str = "ok"
+
+
+class _UsbSysfsUnreadableError(OSError):
+    """Internal signal that a sysfs USB attribute existed but could not be read."""
+
+
+def _usb_iface_is_audio(iface_dir: Path) -> bool:
+    cls_path = iface_dir / "bInterfaceClass"
+    try:
+        raw = cls_path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _UsbSysfsUnreadableError(f"cannot read {cls_path}: {exc}") from exc
+    if not raw:
+        return False
+    try:
+        return int(raw, 16) == 1
+    except ValueError:
+        return False
+
+
+def probe_usb_audio(sys_root: Path = Path("/sys")) -> UsbAudioProbe:
+    """Count unique USB devices with at least one ``bInterfaceClass == 01`` interface (D2)."""
+    usb_dir = sys_root / "bus" / "usb" / "devices"
+    try:
+        entries = sorted(usb_dir.iterdir())
+    except OSError as exc:
+        return UsbAudioProbe(
+            readable=False,
+            audio_device_count=None,
+            root_hub_count=0,
+            reason=f"usb sysfs unreadable ({usb_dir}): {exc}",
+        )
+
+    root_hub_count = 0
+    audio_devices: set[str] = set()
+    try:
+        for entry in entries:
+            name = entry.name
+            if _USB_ROOT_HUB_RE.fullmatch(name):
+                if entry.is_dir():
+                    root_hub_count += 1
+                continue
+            if ":" in name:
+                dev_key = name.split(":", 1)[0]
+                if _USB_ROOT_HUB_IFACE_DEV_RE.fullmatch(dev_key):
+                    continue
+                if _usb_iface_is_audio(entry):
+                    audio_devices.add(dev_key)
+                continue
+            if entry.is_dir():
+                try:
+                    children = sorted(entry.iterdir())
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise _UsbSysfsUnreadableError(f"cannot list {entry}: {exc}") from exc
+                for child in children:
+                    if ":" in child.name and child.is_dir() and _usb_iface_is_audio(child):
+                        audio_devices.add(name)
+    except _UsbSysfsUnreadableError as exc:
+        return UsbAudioProbe(
+            readable=False,
+            audio_device_count=None,
+            root_hub_count=root_hub_count,
+            reason=str(exc),
+        )
+
+    if root_hub_count < 1:
+        return UsbAudioProbe(
+            readable=False,
+            audio_device_count=None,
+            root_hub_count=0,
+            reason="no USB root hub listed in sysfs",
+        )
+    return UsbAudioProbe(
+        readable=True,
+        audio_device_count=len(audio_devices),
+        root_hub_count=root_hub_count,
+        reason="ok",
+    )
+
+
+def asound_absent_with_no_sound_cards(
+    *,
+    proc_root: Path = Path("/proc"),
+    sys_root: Path = Path("/sys"),
+) -> bool:
+    """Return True iff ``/proc/asound`` is absent, ``/proc`` readable, and sysfs has no card."""
+    asound_dir = proc_root / "asound"
+    try:
+        os.lstat(asound_dir)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        return False
+
+    try:
+        os.listdir(proc_root)
+    except OSError:
+        return False
+
+    sys_sound = sys_root / "class" / "sound"
+    try:
+        os.lstat(sys_sound)
+    except FileNotFoundError:
+        try:
+            os.listdir(sys_root / "class")
+        except OSError:
+            return False
+        return True
+    except OSError:
+        return False
+
+    try:
+        entries = os.listdir(sys_sound)
+    except OSError:
+        return False
+    return not any(name.startswith("card") for name in entries)
 
 
 def sanitize_interface_name(name: str) -> str:

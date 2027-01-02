@@ -517,6 +517,15 @@ def _build_conversion_switcher(
         running_slot_schema_head=lambda: slot_bridge.read_release_info(root)[1],
     )
     if slot_b_root_dir is not None:
+        env_kwargs: dict[str, Any] = {}
+        dc_fields = getattr(confirm_mod.ConfirmationEnvironment, "__dataclass_fields__", {})
+        if "probe_usb_audio" in dc_fields:
+            usb_audio_mod = slot_bridge.load_slot_module("usb_audio", slot_lib_dir=slot_lib_dir)
+            env_kwargs["probe_usb_audio"] = lambda: usb_audio_mod.UsbAudioProbe(
+                readable=True, audio_device_count=0, root_hub_count=1
+            )
+        if "count_alsa_capture_cards" in dc_fields:
+            env_kwargs["count_alsa_capture_cards"] = lambda: (0, "ok")
         env = confirm_mod.ConfirmationEnvironment(
             is_data_mounted=lambda: True,
             is_identity_mounted=lambda: True,
@@ -538,6 +547,7 @@ def _build_conversion_switcher(
             recorder_status_path=lambda _i: root / "none",
             recorder_config_path=lambda _i: root / "none",
             prune_set_aside=lambda: None,
+            **env_kwargs,
         )
     else:
         default_env = confirm_mod.build_default_confirmation_environment(data_dir=root)

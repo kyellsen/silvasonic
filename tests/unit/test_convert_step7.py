@@ -556,6 +556,8 @@ class TestStep7StagingAndPersistenceR3R13R14:
             is_partition_mounted=lambda _lbl: False,
             now_utc=lambda: dt.datetime.now(dt.UTC),
         )
+        from silvasonic_slot import usb_audio as slot_usb_audio_mod
+
         env = slot_confirm_mod.ConfirmationEnvironment(
             is_data_mounted=lambda: True,
             is_identity_mounted=lambda: True,
@@ -575,6 +577,10 @@ class TestStep7StagingAndPersistenceR3R13R14:
             recorder_status_path=lambda _i: tmp_path / "none",
             recorder_config_path=lambda _i: tmp_path / "none",
             prune_set_aside=lambda: None,
+            probe_usb_audio=lambda: slot_usb_audio_mod.UsbAudioProbe(
+                readable=True, audio_device_count=0, root_hub_count=1
+            ),
+            count_alsa_capture_cards=lambda: (0, "ok"),
         )
         switcher = slot_switcher_mod.SlotSwitcher(boot_backend=backend, config=cfg, confirm_env=env)
         act = switcher.activate()

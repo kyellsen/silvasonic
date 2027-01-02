@@ -395,23 +395,32 @@ REQUIRED_SLOT_ENABLED_UNITS: dict[str, str] = {
     "silvasonic-slot-outer-deadline.timer": "sysinit.target.wants",
 }
 
-#: Slot switcher library entrypoints that must ship alongside ``silvasonic-slot`` (AB3b R2).
+#: Slot switcher library files that must ship alongside ``silvasonic-slot`` (AB3b R2, mic1 R11).
 _REQUIRED_SLOT_LIB_FILES: tuple[str, ...] = (
     "usr/local/libexec/silvasonic_slot/__init__.py",
     "usr/local/libexec/silvasonic_slot/cli.py",
     "usr/local/libexec/silvasonic_slot/switcher.py",
+    "usr/local/libexec/silvasonic_slot/usb_audio.py",
 )
 
-#: Hardware inventory/bench units and library files installed from ``deploy/slot`` (hw1 R8).
+#: Hardware inventory/bench units and library files from ``deploy/slot`` (hw1 R8, mic1 R11).
 REQUIRED_HARDWARE_UNITS: tuple[str, ...] = (
     "silvasonic-hardware-inventory.service",
     "silvasonic-hardware-inventory.timer",
+    "silvasonic-hardware-mic-verify.service",
+    "silvasonic-hardware-mic-verify.timer",
 )
 
 REQUIRED_HARDWARE_ENABLED_UNITS: dict[str, str] = {
     "silvasonic-hardware-inventory.service": "multi-user.target.wants",
     "silvasonic-hardware-inventory.timer": "timers.target.wants",
+    "silvasonic-hardware-mic-verify.timer": "timers.target.wants",
 }
+
+#: Udev rules shipped from ``deploy/slot`` that must be present in every slot root (mic1 R8/R11).
+_REQUIRED_SLOT_UDEV_RULES: tuple[str, ...] = (
+    "etc/udev/rules.d/95-silvasonic-hardware-inventory.rules",
+)
 
 _REQUIRED_HARDWARE_LIB_FILES: tuple[str, ...] = (
     "usr/local/libexec/silvasonic_hardware/__init__.py",
@@ -2557,7 +2566,11 @@ def check_root_static(
         if _find_unit_target_in_root(root, unit) is None:
             findings.append(f"missing or masked slot/hardware/update unit {unit}")
 
-    # 7d. Parsed section + drop-in privilege-separation & Recorder-safety checks (up2 R10, M3).
+    for udev_rel in _REQUIRED_SLOT_UDEV_RULES:
+        if not (root / udev_rel).is_file():
+            findings.append(f"missing slot/hardware udev rule /{udev_rel}")
+
+    # 7d. Parsed section + drop-in privilege-separation & Recorder-safety checks (up2 R10, mic1).
     slot_libexec = (
         Path(__file__).resolve().parent.parent / "deploy" / "slot" / "usr" / "local" / "libexec"
     )
@@ -2565,6 +2578,7 @@ def check_root_static(
         sys.path.insert(0, str(slot_libexec))
     from silvasonic_slot import units as slot_units
 
+    findings.extend(slot_units.validate_slot_root_units(root))
     findings.extend(slot_units.validate_update_units_in_root(root, require_present=True))
 
     # 7e. Boot-time tmpfiles.d creator for every /data ReadWritePaths= of shipped units (up2 H1).
