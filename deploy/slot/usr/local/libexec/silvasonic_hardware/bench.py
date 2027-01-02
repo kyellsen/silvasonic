@@ -2184,7 +2184,15 @@ def _check_microphone_inner(
     analyzed: list[dict[str, Any]] = []
     for seg_path in segments:
         if stop_flag is not None and stop_flag.requested:
-            break
+            return (
+                _make_check(
+                    "microphone",
+                    "fail",
+                    "microphone check interrupted by termination signal",
+                    remedy="re-run 'silvasonic-hardware bench' to complete the microphone check",
+                ),
+                usb_probe,
+            )
         decode_timeout = (
             max(5.0, min(30.0, deadline_m - env.monotonic())) if deadline_m is not None else 30.0
         )
