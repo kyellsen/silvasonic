@@ -11,7 +11,13 @@ import { Query } from "#lib/api/query.svelte.ts";
 import { auth } from "#lib/auth/session.svelte.ts";
 import QueryView from "#lib/components/QueryView.svelte";
 import SelectField from "#lib/components/SelectField.svelte";
-import { connectionLabel, enrollmentLabel } from "#lib/labels.ts";
+import {
+  connectionLabel,
+  enrollmentLabel,
+  missingMicrophoneAction,
+  missingMicrophoneLabel,
+  reportedLabel,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { selection } from "#lib/shell/selection.svelte.ts";
@@ -41,6 +47,8 @@ let writable = $derived(auth.can("operator"));
 let connectionFilter = $derived(connectionFilterOf(page.url.searchParams));
 let enrollmentFilter = $derived(enrollmentFilterOf(page.url.searchParams));
 let allMicrophones = $derived(station.microphones.data?.items ?? []);
+let missingCount = $derived(station.status.data?.recording.missing_count ?? 0);
+let statusPast = $derived(station.status.stale !== null);
 let showConnection = $derived(shouldShowConnectionFilter(allMicrophones.length, connectionFilter));
 let showEnrollment = $derived(shouldShowEnrollmentFilter(allMicrophones, enrollmentFilter));
 let hasFilter = $derived(connectionFilter !== "all" || enrollmentFilter !== "all");
@@ -147,10 +155,35 @@ function editMicrophone(microphone: Schemas["Microphone"]): void {
 <QueryView state={listedState} lines={4}>
   {#snippet children(listed, stale)}
     {#if listed.items.length === 0}
-      <p class="text-muted-foreground" data-testid="microphones-none">
-        {!hasFilter ? m.microphones_none() : m.microphones_none_filtered()}
-      </p>
+      {#if !hasFilter && missingCount > 0}
+        <div
+          class="rounded-lg px-3.5 py-2.5 text-sm {statusPast
+            ? 'bg-muted text-muted-foreground'
+            : 'bg-warning-soft text-warning-text'}"
+          data-testid="microphones-none"
+          data-microphone-missing={missingCount}
+        >
+          <p class="font-medium">{reportedLabel(missingMicrophoneLabel(missingCount), statusPast)}</p>
+          <p class="mt-0.5">{missingMicrophoneAction(missingCount)}</p>
+        </div>
+      {:else}
+        <p class="text-muted-foreground" data-testid="microphones-none">
+          {!hasFilter ? m.microphones_none() : m.microphones_none_filtered()}
+        </p>
+      {/if}
     {:else}
+      {#if missingCount > 0}
+        <div
+          class="mb-4 rounded-lg px-3.5 py-2.5 text-sm {statusPast
+            ? 'bg-muted text-muted-foreground'
+            : 'bg-warning-soft text-warning-text'}"
+          data-testid="microphone-missing-notice"
+          data-microphone-missing={missingCount}
+        >
+          <p class="font-medium">{reportedLabel(missingMicrophoneLabel(missingCount), statusPast)}</p>
+          <p class="mt-0.5">{missingMicrophoneAction(missingCount)}</p>
+        </div>
+      {/if}
       <ul class="grid gap-3.5 md:grid-cols-2" data-testid="microphones">
         {#each listed.items as microphone (microphone.id)}
           <li>

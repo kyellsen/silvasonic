@@ -40,7 +40,7 @@ let {
     {@const detail = [place?.(alert), alertDetail(alert, microphoneName, i18n.locale, now)]
       .filter(Boolean)
       .join(" · ")}
-    {@const remedy = alertRemedy(alert.code)}
+    {@const remedy = alertRemedy(alert.code, alert.params)}
     {#snippet body()}
       <StateDot tone={alert.severity === "critical" ? "danger" : "warning"} class="mt-1.5" />
       <span class="min-w-0">

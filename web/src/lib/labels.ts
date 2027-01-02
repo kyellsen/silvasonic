@@ -151,11 +151,43 @@ export function componentKindLabel(kind: string): string {
 const COMPONENT_MESSAGE: Words = {
   no_heartbeat: () => m.component_message_no_heartbeat(),
   no_location: () => m.component_message_no_location(),
+  microphone_missing: () => m.component_message_microphone_missing(),
+  microphone_not_connected: () => m.component_message_microphone_not_connected(),
 };
 
 /** What a service reports: the words for a code the app knows, else the service's own text. */
 export function componentMessage(message: string): string {
   return word(COMPONENT_MESSAGE, message);
+}
+
+/** Plain words for a missing microphone count (1 vs 2+). */
+export function missingMicrophoneLabel(count: number): string {
+  return count > 1
+    ? m.microphone_missing_count({ count: String(count) })
+    : m.microphone_missing_one();
+}
+
+/** What to do when one or more microphones are missing. */
+export function missingMicrophoneAction(count: number): string {
+  return count > 1 ? m.microphone_missing_action_many() : m.microphone_missing_action();
+}
+
+const DEGRADED_REASON: Words = {
+  microphone_missing: () => m.degraded_reason_microphone_missing(),
+  microphone_not_connected: () => m.degraded_reason_microphone_not_connected(),
+  report_incomplete: () => m.degraded_reason_report_incomplete(),
+  clock_unsynced: () => m.degraded_reason_clock_unsynced(),
+  clock_offset: () => m.degraded_reason_clock_offset(),
+  disk_pressure: () => m.degraded_reason_disk_pressure(),
+  station_degraded: () => m.degraded_reason_station_degraded(),
+};
+
+/** Human-readable label for a `FleetStation.degraded_reasons` open-enum code. */
+export function degradedReasonLabel(reason: string, missingCount?: number): string {
+  if (reason === "microphone_missing" && missingCount !== undefined && missingCount > 1) {
+    return missingMicrophoneLabel(missingCount);
+  }
+  return word(DEGRADED_REASON, reason);
 }
 
 const STATION_STATE: Words = {
@@ -296,6 +328,7 @@ export function analysisStateLabel(state: string): string {
 
 const ALERT: Words = {
   "recording.stalled": () => m.alert_recording_stalled(),
+  "microphone.missing": () => m.alert_microphone_missing(),
   "storage.warning": () => m.alert_storage_warning(),
   "storage.critical": () => m.alert_storage_critical(),
   "clock.unsynced": () => m.alert_clock_unsynced(),

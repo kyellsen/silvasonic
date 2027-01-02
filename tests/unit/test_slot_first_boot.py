@@ -1176,7 +1176,8 @@ class TestR3FirstBootLifecycleAndPowerCuts:
             assert exc.value.point == kill_point
 
         elif phase == "failure_write":
-            h.clear_recorders()
+            # Use a non-retryable Check 2 failure so after_mark_failed stays stopped (mic1 R6).
+            h.api_healthy = False
             assert sw.guard()["action"] == "steady"
             h.active_kill_point = kill_point
             with pytest.raises(SwitcherKilledError) as exc:
@@ -1297,6 +1298,7 @@ class TestR3FirstBootLifecycleAndPowerCuts:
 
         elif expected == "failure_re_evaluates_no_reboot":
             assert next_boot.slot == "a"
+            h.set_recorder("mic0", release=h.release, state="recording")
             assert sw.guard()["action"] == "steady"
             fb = sw.first_boot()
             assert fb["result"] == "failed"
@@ -1304,7 +1306,7 @@ class TestR3FirstBootLifecycleAndPowerCuts:
             assert h.boot_backend.reboot_events == []
             mark = json.loads(h.provisioned_path.read_text(encoding="utf-8"))
             assert mark["state"] == "failed"
-            assert mark["failed_check"] == "check1_recorder"
+            assert mark["failed_check"] == "api_health"
 
         elif expected == "failure_stays_stopped_no_reboot":
             assert next_boot.slot == "a"

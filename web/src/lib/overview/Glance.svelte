@@ -13,7 +13,12 @@ import { formatDuration } from "#lib/format/duration.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
-import { reportedLabel, retentionLabel } from "#lib/labels.ts";
+import {
+  missingMicrophoneAction,
+  missingMicrophoneLabel,
+  reportedLabel,
+  retentionLabel,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { REFRESH_MS, station } from "#lib/shell/station.svelte.ts";
@@ -88,6 +93,14 @@ function recordingBadge(
   if (query.kind === "loading") return undefined;
   const state = recordingTileState(query);
   if (query.kind === "ok" && query.stale) return { state, label: m.overview_state_stale() };
+  if (
+    query.kind === "ok" &&
+    state === "warning" &&
+    (query.data.recording.missing_count ?? 0) > 0 &&
+    query.data.recording.recording_count >= query.data.recording.expected_count
+  ) {
+    return { state, label: missingMicrophoneLabel(query.data.recording.missing_count ?? 1) };
+  }
   switch (state) {
     case "ok":
       return { state, label: m.overview_state_ok() };
@@ -186,26 +199,43 @@ let analysisStatus = $derived(analysisBadge(station.status.state, alertsState, m
             }}
           >
             {#snippet children(data, stale)}
-              <p class={NOW_NUMBER}>
-                {m.count_of({
-                  count: String(data.recording.recording_count),
-                  total: String(data.recording.expected_count),
-                })}
-              </p>
-              <div class={NOW_LINES}>
-                <p class={NOW_SUB} data-testid="tile-recording-label">
-                  {reportedLabel(m.status_microphones(), stale !== null)}
+              {@const missingCount = data.recording.missing_count ?? 0}
+              {#if missingCount > 0 && data.recording.expected_count === 0 && data.recording.recording_count === 0}
+                <p class={NOW_NUMBER} data-testid="tile-recording-missing">
+                  {reportedLabel(missingMicrophoneLabel(missingCount), stale !== null)}
                 </p>
-                {#if data.recording.last_segment_at}
-                  <p class={NOW_SUB}>
-                    {m.status_last_segment()}: {formatRelative(
-                      new Date(data.recording.last_segment_at),
-                      range.now,
-                      i18n.locale,
-                    )}
+                <div class={NOW_LINES}>
+                  <p class={NOW_SUB} data-testid="tile-recording-label">
+                    {missingMicrophoneAction(missingCount)}
                   </p>
-                {/if}
-              </div>
+                </div>
+              {:else}
+                <p class={NOW_NUMBER}>
+                  {m.count_of({
+                    count: String(data.recording.recording_count),
+                    total: String(data.recording.expected_count),
+                  })}
+                </p>
+                <div class={NOW_LINES}>
+                  <p class={NOW_SUB} data-testid="tile-recording-label">
+                    {reportedLabel(m.status_microphones(), stale !== null)}
+                  </p>
+                  {#if missingCount > 0}
+                    <p class={NOW_SUB} data-testid="tile-recording-missing">
+                      {missingMicrophoneLabel(missingCount)} · {missingMicrophoneAction(missingCount)}
+                    </p>
+                  {/if}
+                  {#if data.recording.last_segment_at}
+                    <p class={NOW_SUB}>
+                      {m.status_last_segment()}: {formatRelative(
+                        new Date(data.recording.last_segment_at),
+                        range.now,
+                        i18n.locale,
+                      )}
+                    </p>
+                  {/if}
+                </div>
+              {/if}
             {/snippet}
           </QueryView>
         </Tile>

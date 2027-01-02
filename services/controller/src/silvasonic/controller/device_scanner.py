@@ -69,6 +69,52 @@ def _format_refusal_reason(
 # ---------------------------------------------------------------------------
 
 _CARDS_PATH = Path("/proc/asound/cards")
+_SYS_SOUND_PATH = Path("/sys/class/sound")
+
+
+def _asound_absent_with_no_sound_cards(
+    cards_path: Path,
+    sys_sound_path: Path | None,
+) -> bool:
+    """Return True only when ``/proc/asound`` is absent, ``/proc`` readable, and sysfs has no card.
+
+    Every other condition (``/proc/asound`` exists, ``/proc`` unreadable, sysfs
+    unreadable, or any ``card*`` entry present in ``/sys/class/sound``) returns
+    ``False`` so the caller raises :class:`DeviceScanError`.
+    """
+    asound_dir = cards_path.parent
+    try:
+        os.lstat(asound_dir)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    else:
+        return False
+
+    try:
+        os.listdir(asound_dir.parent)
+    except OSError:
+        return False
+
+    sys_sound = _SYS_SOUND_PATH if sys_sound_path is None else sys_sound_path
+    try:
+        os.lstat(sys_sound)
+    except FileNotFoundError:
+        try:
+            os.listdir(sys_sound.parent)
+        except OSError:
+            return False
+        return True
+    except OSError:
+        return False
+
+    try:
+        entries = os.listdir(sys_sound)
+    except OSError:
+        return False
+    return not any(name.startswith("card") for name in entries)
+
 
 # Regex to parse one entry from /proc/asound/cards, e.g.:
 #  " 2 [UltraMic384K  ]: USB-Audio - UltraMic 384K"
@@ -303,6 +349,16 @@ class DeviceScanner:
         """
         try:
             text = self._cards_path.read_text()
+        except FileNotFoundError as e:
+            if _asound_absent_with_no_sound_cards(self._cards_path, self._sys_sound_path):
+                for cleared_index in sorted(self._refused_cards.keys()):
+                    log.info("device_scanner.refused_card_cleared", card_index=cleared_index)
+                self._refused_cards = {}
+                log.debug("device_scanner.no_sound_cards", path=str(self._cards_path))
+                return ScanResult()
+            # The reconciler logs a change of this state, not every scan
+            log.debug("device_scanner.cards_unreadable", path=str(self._cards_path), error=str(e))
+            raise DeviceScanError(f"{self._cards_path}: {e}") from e
         except OSError as e:
             # The reconciler logs a change of this state, not every scan
             log.debug("device_scanner.cards_unreadable", path=str(self._cards_path), error=str(e))

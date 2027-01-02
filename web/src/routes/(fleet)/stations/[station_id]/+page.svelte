@@ -35,6 +35,7 @@ import {
 import RemoveStationPanel from "#lib/fleet/RemoveStationPanel.svelte";
 import { canRemoveStation } from "#lib/fleet/remove.ts";
 import {
+  degradedReasonLabels,
   detectionsToday,
   droppedReportsCount,
   droppedReportsTone,
@@ -43,6 +44,7 @@ import {
   isBenchIdle,
   isHistoricalDetail,
   microphoneNameIn,
+  missingMicrophonesCount,
   softwareVersionOf,
   stationCardDataState,
   stationCardTone,
@@ -66,6 +68,8 @@ import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatDateTime, formatDateTimeFull, formatDay, formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
+  missingMicrophoneAction,
+  missingMicrophoneLabel,
   recordingStateLabel,
   recordingTone,
   reportedLabel,
@@ -324,6 +328,8 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
       {@const canDeliver = canDeliverStation(station, auth.session, appStation.info.data)}
       {@const canRetire = canRetireStation(station, auth.session, appStation.info.data)}
       {@const lifecycleLabel = lifecycle ? stationLifecycleLabel(lifecycle) : null}
+      {@const missingCount = missingMicrophonesCount(station)}
+      {@const degradedReasons = degradedReasonLabels(station)}
 
       <div
         class="space-y-4"
@@ -455,6 +461,15 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           >
             {m.fc_delivered_alarms_note()}
           </p>
+        {:else if !isRetired && !silent && degradedReasons.length > 0}
+          <p
+            class="rounded-lg px-3.5 py-2.5 text-sm font-medium {historical
+              ? 'bg-muted text-muted-foreground'
+              : 'bg-warning-soft text-warning-text'}"
+            data-testid="fleet-detail-degraded-reasons"
+          >
+            {degradedReasons.join(" · ")}
+          </p>
         {/if}
 
         <div class="grid gap-4 {report !== null ? 'lg:grid-cols-2' : ''}">
@@ -471,6 +486,10 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
               <Facts
                 rows={[
                   { term: m.fc_station_lifecycle(), value: lifecycleLabel },
+                  {
+                    term: m.fc_degraded_reasons(),
+                    value: degradedReasons.length > 0 ? degradedReasons.join(" · ") : null,
+                  },
                   { term: m.fc_station_group(), value: group },
                   { term: m.fc_registered_name(), value: station.registered_name ?? null },
                   {
@@ -595,6 +614,20 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
           {#if report !== null}
             <Panel title={m.status_microphones()} follows={inactiveLifecycle ? undefined : "now"}>
               <div data-testid="fleet-detail-microphones">
+                {#if missingCount > 0}
+                  <div
+                    class="rounded-lg px-3.5 py-2.5 text-sm {report.microphones &&
+                    report.microphones.length > 0
+                      ? 'mb-3'
+                      : ''} {historical
+                      ? 'bg-muted text-muted-foreground'
+                      : 'bg-warning-soft text-warning-text'}"
+                    data-testid="fleet-detail-microphone-missing"
+                  >
+                    <p class="font-medium">{missingMicrophoneLabel(missingCount)}</p>
+                    <p class="mt-0.5">{missingMicrophoneAction(missingCount)}</p>
+                  </div>
+                {/if}
                 {#if report.microphones && report.microphones.length > 0}
                   <ul class="divide-y text-sm">
                     {#each report.microphones as microphone (microphone.id)}
@@ -626,7 +659,7 @@ function storageState(storage: FleetSchemas["Storage"]): QueryState<FleetSchemas
                   </ul>
                 {:else if report.microphones === null}
                   <p class="text-sm text-muted-foreground">{m.fleet_microphones_unreported()}</p>
-                {:else}
+                {:else if missingCount === 0}
                   <p class="text-sm text-muted-foreground">{m.fleet_microphones_none()}</p>
                 {/if}
               </div>

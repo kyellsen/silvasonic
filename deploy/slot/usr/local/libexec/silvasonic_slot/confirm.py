@@ -35,6 +35,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .usb_audio import (
+    UsbAudioProbe,
+    count_alsa_capture_cards,
+    probe_usb_audio,
+)
+
 #: Base Check 1 recording continuity timeout (seconds, ADR-0044 §5.5).
 DEFAULT_RECORDING_TIMEOUT_S = 120.0
 
@@ -169,6 +175,9 @@ class ConfirmationEnvironment:
     recorder_config_path: Callable[[str], Path]
     prune_set_aside: Callable[[], None]
     poll_sleep: Callable[[], None] = lambda: time.sleep(0.5)
+    monotonic: Callable[[], float] | None = None
+    probe_usb_audio: Callable[[], UsbAudioProbe] | None = None
+    count_alsa_capture_cards: Callable[[], tuple[int | None, str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +188,7 @@ class ConfirmationOutcome:
     reason: str
     failed_check: str | None = None
     check1_note: str | None = None
+    missing_microphones: int = 0
 
 
 def _systemctl_show(unit: str, props: list[str]) -> dict[str, str]:
@@ -397,6 +407,8 @@ def build_default_confirmation_environment(
     identity_dir: Path = Path("/etc/silvasonic"),
     runtime_dir: Path = Path("/run/silvasonic"),
     release_dir: Path = Path("/opt/silvasonic/current"),
+    sys_root: Path = Path("/sys"),
+    proc_root: Path = Path("/proc"),
     api_health_url: str = "http://127.0.0.1:8000/api/v1/health",
     gateway_url: str = "http://127.0.0.1:80/",
     prune_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
@@ -619,6 +631,10 @@ def build_default_confirmation_environment(
         recorder_status_path=lambda inst: runtime_dir / inst / "status.json",
         recorder_config_path=lambda inst: data_root / "config" / "recorder" / f"{inst}.json",
         prune_set_aside=_prune_set_aside,
+        probe_usb_audio=lambda: probe_usb_audio(sys_root),
+        count_alsa_capture_cards=lambda: count_alsa_capture_cards(
+            proc_root=proc_root, sys_root=sys_root
+        ),
     )
 
 
@@ -683,7 +699,8 @@ def _wait_for_at_least_one_recording(
         if recording_instances:
             return True, recording_instances, "ok"
 
-        if time.monotonic() >= start_monotonic + eff_timeout:
+        now_m = env.monotonic() if env.monotonic is not None else time.monotonic()
+        if now_m >= start_monotonic + eff_timeout:
             if non_recording:
                 detail = "; ".join(
                     f"{inst}={reason}" for inst, reason in sorted(non_recording.items())
@@ -692,6 +709,75 @@ def _wait_for_at_least_one_recording(
                 detail = "no recorder instances"
             return False, [], detail
         env.poll_sleep()
+
+
+#: Recorder standby reasons indicating an unplugged microphone (ADR-0042 §2, lifecycle.rs).
+UNPLUGGED_STANDBY_REASONS: frozenset[str] = frozenset({"device_missing", "no_config"})
+
+
+def is_unplugged_standby_status(
+    rc: Any,
+    doc: dict[str, Any],
+    *,
+    expected_release: str | None,
+) -> bool:
+    """Return True iff ``doc`` is a healthy in-release Recorder in unplugged standby."""
+    if expected_release is not None and doc.get("version") != expected_release:
+        return False
+    pre = rc.capture_pre_switch_state(doc)
+    return bool(pre.state == "standby" and pre.reason in UNPLUGGED_STANDBY_REASONS)
+
+
+def evaluate_missing_microphones_d2(
+    *,
+    env: ConfirmationEnvironment,
+    expected_count: int,
+    recording_instances: list[str],
+    defects: dict[str, str],
+) -> tuple[bool, int, str]:
+    """Judge whether fewer recording Recorders than expected is narrow D2 *missing*.
+
+    Returns ``(is_missing_only, missing_count, detail)``.
+    """
+    if defects:
+        detail = "; ".join(f"{inst}={reason}" for inst, reason in sorted(defects.items()))
+        return False, 0, detail
+
+    if env.probe_usb_audio is None:
+        return False, 0, "USB sysfs probe unavailable"
+    usb_probe = env.probe_usb_audio()
+    if not usb_probe.readable or usb_probe.audio_device_count is None:
+        return False, 0, f"USB sysfs unreadable: {usb_probe.reason}"
+
+    if env.count_alsa_capture_cards is None:
+        return False, 0, "ALSA capture probe unavailable"
+    alsa_count, alsa_reason = env.count_alsa_capture_cards()
+    if alsa_count is None:
+        return False, 0, f"ALSA capture devices unreadable: {alsa_reason}"
+
+    usb_count = usb_probe.audio_device_count
+    if usb_count > alsa_count:
+        return (
+            False,
+            0,
+            f"{usb_count} USB audio device(s) present but only {alsa_count} ALSA capture card(s)",
+        )
+    present_audio = max(usb_count, alsa_count)
+    if len(recording_instances) < present_audio:
+        return (
+            False,
+            0,
+            f"only {len(recording_instances)} of {present_audio} present audio device(s) recording",
+        )
+    if usb_count >= expected_count:
+        return False, 0, f"{usb_count} USB audio device(s) present for {expected_count} expected"
+
+    missing = expected_count - len(recording_instances)
+    return (
+        True,
+        missing,
+        f"{missing} microphone(s) missing ({len(recording_instances)}/{expected_count})",
+    )
 
 
 def run_confirmation(
@@ -711,7 +797,8 @@ def run_confirmation(
 ) -> ConfirmationOutcome:
     """Run Check 1 (recording again or expected count) and Check 2 (station health)."""
     # Both time limits count from the same start moment after local-fs.target (ADR §5.5, F14b).
-    start_monotonic = time.monotonic()
+    now_monotonic = env.monotonic if env.monotonic is not None else time.monotonic
+    start_monotonic = now_monotonic()
 
     # Immediate fail-fast checks that cannot recover by waiting.
     if not env.is_data_mounted():
@@ -738,11 +825,18 @@ def run_confirmation(
     # within 120 s (or Recorder wait + 60 s), counted from start_monotonic (ADR §5.5, F14a).
     rc = load_recorder_check()
     check1_note: str | None = None
+    missing_microphones = 0
     defer_repair_recorder_check = False
     if expected_recording_count is not None:
         if expected_recording_count == 0:
             check1_note = "microphones_expected=0; Check 1 skipped"
         else:
+            baseline_usb_count: int | None = None
+            if env.probe_usb_audio is not None:
+                init_usb = env.probe_usb_audio()
+                if init_usb.readable and init_usb.audio_device_count is not None:
+                    baseline_usb_count = init_usb.audio_device_count
+            late_arrival_deadline: float | None = None
             while True:
                 instances = sorted(env.list_recorder_instances())
                 eff_timeout = compute_recording_timeout_s(
@@ -750,26 +844,32 @@ def run_confirmation(
                     [env.recorder_config_path(inst) for inst in instances],
                 )
                 recording_instances: list[str] = []
-                non_recording: dict[str, str] = {}
+                defects: dict[str, str] = {}
+                inactive_instances: dict[str, str] = {}
+                unplugged_standby: dict[str, str] = {}
                 for inst in instances:
                     unit = f"silvasonic-recorder@{inst}.service"
                     if not env.is_unit_active(unit):
-                        non_recording[inst] = "unit_not_active"
+                        st_name, st_result = env.unit_status(unit)
+                        if st_name == "inactive" and st_result in ("success", ""):
+                            inactive_instances[inst] = "unit_inactive"
+                        else:
+                            defects[inst] = f"unit_{st_name}"
                         continue
                     pid = env.unit_main_pid(unit)
                     exe = env.read_proc_exe(pid)
                     if not env.exe_in_release(exe, expected_release):
-                        non_recording[inst] = f"exe_outside_release (pid={pid}, exe={exe!r})"
+                        defects[inst] = f"exe_outside_release (pid={pid}, exe={exe!r})"
                         continue
                     doc, st, err = env.read_and_validate_status(
                         env.recorder_status_path(inst), inst
                     )
                     if doc is None or st is None:
-                        non_recording[inst] = err or "status_invalid"
+                        defects[inst] = err or "status_invalid"
                         continue
                     ts_val = float(doc["timestamp"])
                     if not (ts_val >= boot_wall_s - 2.0 or st.st_mtime >= boot_wall_s - 2.0):
-                        non_recording[inst] = "status_stale"
+                        defects[inst] = "status_stale"
                         continue
                     ok, rec_reason, _obs = rc.evaluate_recorder_status(
                         doc,
@@ -779,8 +879,10 @@ def run_confirmation(
                     )
                     if ok:
                         recording_instances.append(inst)
+                    elif is_unplugged_standby_status(rc, doc, expected_release=expected_release):
+                        unplugged_standby[inst] = rec_reason
                     else:
-                        non_recording[inst] = rec_reason
+                        defects[inst] = rec_reason
 
                 if len(recording_instances) >= expected_recording_count:
                     check1_note = (
@@ -789,12 +891,58 @@ def run_confirmation(
                     )
                     break
 
-                if time.monotonic() >= start_monotonic + eff_timeout:
-                    if non_recording:
-                        detail = "; ".join(
-                            f"{inst}={reason}" for inst, reason in sorted(non_recording.items())
+                now_m = now_monotonic()
+                eff_deadline = (
+                    late_arrival_deadline
+                    if late_arrival_deadline is not None
+                    else start_monotonic + eff_timeout
+                )
+                if now_m >= eff_deadline:
+                    # If a USB audio device arrived during Check 1, grant one bounded grace window
+                    # (at most eff_timeout from arrival, capped at 2 * eff_timeout) so plugging in
+                    # during the last seconds of Check 1 does not fail immediately.
+                    if (
+                        late_arrival_deadline is None
+                        and baseline_usb_count is not None
+                        and env.probe_usb_audio is not None
+                    ):
+                        cur_usb = env.probe_usb_audio()
+                        if (
+                            cur_usb.readable
+                            and cur_usb.audio_device_count is not None
+                            and cur_usb.audio_device_count > baseline_usb_count
+                        ):
+                            late_arrival_deadline = min(
+                                start_monotonic + 2.0 * eff_timeout,
+                                now_m + eff_timeout,
+                            )
+                            baseline_usb_count = cur_usb.audio_device_count
+                            env.poll_sleep()
+                            continue
+                    is_missing, missing_cnt, d2_detail = evaluate_missing_microphones_d2(
+                        env=env,
+                        expected_count=expected_recording_count,
+                        recording_instances=recording_instances,
+                        defects=defects,
+                    )
+                    if is_missing:
+                        missing_microphones = missing_cnt
+                        rec_list = ", ".join(recording_instances) if recording_instances else "none"
+                        check1_note = (
+                            f"first-boot: {len(recording_instances)}/{expected_recording_count} "
+                            f"Recorders recording ({rec_list}); {missing_cnt} microphone(s) missing"
                         )
-                    else:
+                        break
+                    detail = d2_detail
+                    if not defects and unplugged_standby:
+                        standby_detail = "; ".join(
+                            f"{inst}={reason}" for inst, reason in sorted(unplugged_standby.items())
+                        )
+                        if detail == "USB sysfs probe unavailable":
+                            detail = standby_detail
+                        else:
+                            detail = f"{detail}; {standby_detail}"
+                    elif not defects and not instances and detail == "USB sysfs probe unavailable":
                         detail = "no recorder instances"
                     return ConfirmationOutcome(
                         ok=False,
@@ -843,7 +991,7 @@ def run_confirmation(
                 if isinstance(before_raw, dict)
                 else None
             )
-            remaining_s = max(0.0, start_monotonic + eff_timeout - time.monotonic())
+            remaining_s = max(0.0, start_monotonic + eff_timeout - now_monotonic())
             ok, rec_reason, _rec_ts, _obs = rc.verify_recorder_after_switch(
                 unit=f"silvasonic-recorder@{inst}.service",
                 instance_id=inst,
@@ -1017,9 +1165,12 @@ def run_confirmation(
                                     )
                                 check1_note = f"repair: recording active ({', '.join(rec_insts)})"
                             return ConfirmationOutcome(
-                                ok=True, reason="ok", check1_note=check1_note
+                                ok=True,
+                                reason="ok",
+                                check1_note=check1_note,
+                                missing_microphones=missing_microphones,
                             )
 
-        if time.monotonic() >= deadline:
+        if now_monotonic() >= deadline:
             return ConfirmationOutcome(ok=False, reason=last_reason, failed_check=last_check)
         env.poll_sleep()

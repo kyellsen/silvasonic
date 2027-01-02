@@ -116,3 +116,96 @@ class TestDeviceTreeAndSlotStatusSettings:
         custom = tmp_path / "status.json"
         monkeypatch.setenv("SILVASONIC_SLOT_STATUS_PATH", str(custom))
         assert custom == ApiSettings().SLOT_STATUS_PATH
+
+    def test_hardware_status_path_defaults_and_honors_env(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.delenv("SILVASONIC_HARDWARE_STATUS_PATH", raising=False)
+        assert Path("/run/silvasonic-hardware/status.json") == ApiSettings().HARDWARE_STATUS_PATH
+
+        monkeypatch.setenv("SILVASONIC_HARDWARE_STATUS_PATH", "   ")
+        assert Path("/run/silvasonic-hardware/status.json") == ApiSettings().HARDWARE_STATUS_PATH
+
+        custom = tmp_path / "hw-status.json"
+        monkeypatch.setenv("SILVASONIC_HARDWARE_STATUS_PATH", str(custom))
+        assert custom == ApiSettings().HARDWARE_STATUS_PATH
+
+
+@pytest.mark.unit
+class TestHardwareExpectedMicrophonesReader:
+    """Validate uncached /run/silvasonic-hardware/status.json reader (mic2 D3)."""
+
+    def test_missing_file_returns_none(self, tmp_path: Path) -> None:
+        assert station_route.read_expected_microphones(tmp_path / "missing.json") is None
+
+    def test_valid_values_and_not_cached(self, tmp_path: Path) -> None:
+        status_path = tmp_path / "status.json"
+        status_path.write_text(
+            json.dumps({"schema_version": 1, "microphones": {"expected": 2}}),
+            encoding="utf-8",
+        )
+        assert station_route.read_expected_microphones(status_path) == 2
+
+        status_path.write_text(
+            json.dumps({"schema_version": 1, "microphones": {"expected": 0}}),
+            encoding="utf-8",
+        )
+        assert station_route.read_expected_microphones(status_path) == 0
+
+        status_path.write_text(
+            json.dumps({"schema_version": 1, "microphones": {"expected": None}}),
+            encoding="utf-8",
+        )
+        assert station_route.read_expected_microphones(status_path) is None
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "{not json",
+            "[]",
+            json.dumps({"schema_version": 2, "microphones": {"expected": 1}}),
+            json.dumps({"schema_version": True, "microphones": {"expected": 1}}),
+            json.dumps({"microphones": {"expected": 1}}),
+            json.dumps({"schema_version": 1}),
+            json.dumps({"schema_version": 1, "microphones": None}),
+            json.dumps({"schema_version": 1, "microphones": []}),
+            json.dumps({"schema_version": 1, "microphones": {}}),
+            json.dumps({"schema_version": 1, "microphones": {"expected": True}}),
+            json.dumps({"schema_version": 1, "microphones": {"expected": "1"}}),
+            json.dumps({"schema_version": 1, "microphones": {"expected": 1.5}}),
+            json.dumps({"schema_version": 1, "microphones": {"expected": -1}}),
+        ],
+    )
+    def test_malformed_or_unknown_version_returns_none(self, tmp_path: Path, payload: str) -> None:
+        status_path = tmp_path / "status.json"
+        status_path.write_text(payload, encoding="utf-8")
+        assert station_route.read_expected_microphones(status_path) is None
+
+    def test_refuses_symlink_directory_and_oversized_file(self, tmp_path: Path) -> None:
+        real = tmp_path / "real.json"
+        real.write_text(
+            json.dumps({"schema_version": 1, "microphones": {"expected": 1}}),
+            encoding="utf-8",
+        )
+        link = tmp_path / "link.json"
+        link.symlink_to(real)
+        assert station_route.read_expected_microphones(link) is None
+
+        subdir = tmp_path / "dir.json"
+        subdir.mkdir()
+        assert station_route.read_expected_microphones(subdir) is None
+
+        huge = tmp_path / "huge.json"
+        huge.write_text(
+            json.dumps({"schema_version": 1, "microphones": {"expected": 1}, "pad": "x" * 70_000}),
+            encoding="utf-8",
+        )
+        assert station_route.read_expected_microphones(huge) is None
+
+    def test_huge_integer_returns_none_without_raising(self, tmp_path: Path) -> None:
+        status_path = tmp_path / "status.json"
+        status_path.write_text(
+            '{"schema_version": 1, "microphones": {"expected": ' + "9" * 5000 + "}}",
+            encoding="utf-8",
+        )
+        assert station_route.read_expected_microphones(status_path) is None

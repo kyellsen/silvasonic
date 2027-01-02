@@ -11,6 +11,12 @@ history).  The codes and their severities are
     (subject: the microphone; ``params.reason`` as in its recording state).
     A Recorder still ``starting`` is not stalled, and nothing is judged while
     the heartbeats cannot be read.
+*   ``microphone.missing`` — fewer microphones are accounted for than the
+    station expects (severity ``warning``, subject ``None``;
+    ``params.expected_count``, ``params.missing_count``; shared core rule
+    :func:`~silvasonic.core.schemas.microphone_judgement.judge_missing_microphones`).
+    Suppressed during startup grace (within :data:`START_GRACE` of boot) and
+    cleared once the expected microphones are accounted for.
 *   ``storage.warning`` / ``storage.critical`` — the retention level is
     ``warning``, or ``critical`` or worse.
 *   ``clock.unsynced`` — a Recorder reports a clock without a time source.
@@ -72,7 +78,8 @@ oldest failure of a failing analyzer in the window, the latest of a stalled
 analyzer's last finished analysis, its switching on and the station's boot,
 the moment the oldest recording waiting for a lagging analyzer passed
 the lag.
-Where the station knows no such time — the budget alerts among them, since
+Where the station knows no such time — ``microphone.missing`` and the budget
+alerts among them, since
 ``exhausted_on`` is a forecast, not a start — it is when this API process
 first saw the condition; that resets when the API restarts.
 """
@@ -88,12 +95,14 @@ from typing import Any
 
 from silvasonic.api.activity import activity_of, expected_to_record
 from silvasonic.api.heartbeats import Heartbeats
+from silvasonic.api.modules import START_GRACE
 from silvasonic.api.station_status import MicrophoneRow
 from silvasonic.apikit.pagination import SortOrder
 from silvasonic.core.archive import BudgetPhase
 from silvasonic.core.database.types import to_epoch_us
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.alerts import ALERT_SEVERITY, AlertCode, alert_id
+from silvasonic.core.schemas.microphone_judgement import judge_missing_microphones
 from silvasonic.core.schemas.settings import ArchiveSettings
 
 #: How far back ``analysis.failing`` looks at finished analyses.
@@ -223,11 +232,19 @@ class StationFacts:
     sync_failing_reason: str | None = None
     #: How long a recording may wait for a working analyzer (:func:`analysis_lag`).
     analysis_lag: timedelta = ANALYSIS_LAG
+    #: Expected microphones from ``/run/silvasonic-hardware/status.json``, if known.
+    expected_microphones: int | None = None
+
+
+def _station_starting(facts: StationFacts, now: datetime) -> bool:
+    """Whether the station is still within :data:`START_GRACE` of boot."""
+    return facts.booted_at is not None and now - facts.booted_at < START_GRACE
 
 
 def conditions(facts: StationFacts) -> list[Condition]:
     """Every condition that holds (see the module docstring)."""
     found: list[Condition] = []
+    now = facts.read_at or datetime.now(UTC)
     if facts.heartbeats.available:
         for row in facts.rows:
             microphone = row.microphone
@@ -244,6 +261,20 @@ def conditions(facts: StationFacts) -> list[Condition]:
                     row.last_segment_at or microphone.first_seen_at,
                 )
             )
+
+    missing = judge_missing_microphones(
+        (row.microphone for row in facts.rows), expected=facts.expected_microphones
+    )
+    if missing.missing_count > 0 and not _station_starting(facts, now):
+        found.append(
+            Condition(
+                AlertCode.MICROPHONE_MISSING,
+                params={
+                    "expected_count": missing.target,
+                    "missing_count": missing.missing_count,
+                },
+            )
+        )
 
     level = facts.storage.retention_level
     if level != "normal":

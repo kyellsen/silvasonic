@@ -23,9 +23,14 @@ const PROBLEM: QueryState<never> = {
   },
 };
 
-function statusOf(recording: number, expected: number): Schemas["StationStatus"] {
+function statusOf(recording: number, expected: number, missing?: number): Schemas["StationStatus"] {
   return {
-    recording: { recording_count: recording, expected_count: expected, last_segment_at: null },
+    recording: {
+      recording_count: recording,
+      expected_count: expected,
+      ...(missing !== undefined ? { missing_count: missing } : {}),
+      last_segment_at: null,
+    },
   } as unknown as Schemas["StationStatus"];
 }
 
@@ -75,6 +80,13 @@ describe("recordingTileState", () => {
 
   it("is neutral when no microphone is expected and none records", () => {
     expect(recordingTileState({ kind: "ok", data: statusOf(0, 0) })).toBe("neutral");
+    expect(recordingTileState({ kind: "ok", data: statusOf(0, 0, 0) })).toBe("neutral");
+  });
+
+  it("is warning when a microphone is missing, and critical when an expected one stops (mic2 R5)", () => {
+    expect(recordingTileState({ kind: "ok", data: statusOf(0, 0, 1) })).toBe("warning");
+    expect(recordingTileState({ kind: "ok", data: statusOf(1, 1, 1) })).toBe("warning");
+    expect(recordingTileState({ kind: "ok", data: statusOf(0, 1, 1) })).toBe("critical");
   });
 
   it("is unknown while loading, unavailable, unreachable, failing or stale", () => {

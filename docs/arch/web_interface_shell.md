@@ -55,9 +55,9 @@ The header carries no status pills. Recording, clock and upload state are shown 
 
 | Dot | Meaning |
 |---|---|
-| green | every enabled microphone is recording and the clock is synchronised |
-| amber | a microphone is not recording, or the clock is not synchronised |
-| red | no microphone is recording |
+| green | every expected microphone is recording, none is missing and the clock is synchronised |
+| amber | a microphone is missing (even when none is expected yet), fewer expected microphones record than expected, or the clock is not synchronised |
+| red | no microphone is recording (except when none is expected yet solely because an expected microphone is missing) |
 
 The dot is a state colour and is always paired with words in the station menu and in the button's accessible name.
 

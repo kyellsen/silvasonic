@@ -36,6 +36,8 @@ describe("componentTone", () => {
   it("colours a fault, not a choice", () => {
     expect(componentTone("failed")).toBe("danger");
     expect(componentTone("stopped")).toBe("neutral");
+    expect(componentTone("stopped", "microphone_missing")).toBe("warning");
+    expect(componentTone("stopped", "microphone_not_connected")).toBe("warning");
     expect(componentTone("running")).toBe("success");
     expect(componentTone("asleep")).toBe("unknown");
   });

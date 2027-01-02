@@ -26,17 +26,20 @@ export function tileStateTone(state: TileState): Tone | "unknown" {
 /**
  * Recording tile state from `GET /station/status`:
  * - critical when microphones are expected and none records,
- * - warning when fewer record than expected,
- * - ok when all expected microphones record,
- * - neutral when no microphone is expected and none records,
+ * - warning when fewer record than expected or any expected microphone is missing,
+ * - ok when all expected microphones record and none is missing,
+ * - neutral when no microphone is expected, none is missing and none records,
  * - unknown when live status is missing, failing or stale.
  */
 export function recordingTileState(query: QueryState<Schemas["StationStatus"]>): TileState {
   if (query.kind !== "ok" || query.stale) return "unknown";
-  const { recording_count, expected_count } = query.data.recording;
-  if (expected_count <= 0) return recording_count > 0 ? "ok" : "neutral";
+  const { recording_count, expected_count, missing_count = 0 } = query.data.recording;
+  if (expected_count <= 0) {
+    if (missing_count > 0) return "warning";
+    return recording_count > 0 ? "ok" : "neutral";
+  }
   if (recording_count <= 0) return "critical";
-  if (recording_count < expected_count) return "warning";
+  if (recording_count < expected_count || missing_count > 0) return "warning";
   return "ok";
 }
 

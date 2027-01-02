@@ -29,7 +29,16 @@ const TONES: Record<string, Tone | "unknown"> = {
   unknown: "unknown",
 };
 
-/** The tone of a service's state. `stopped` is a choice, not a fault. */
-export function componentTone(state: string): Tone | "unknown" {
+/**
+ * The tone of a service's state. `stopped` is a choice, not a fault — except
+ * when the station reports a missing or disconnected microphone.
+ */
+export function componentTone(state: string, message?: string | null): Tone | "unknown" {
+  if (
+    state === "stopped" &&
+    (message === "microphone_missing" || message === "microphone_not_connected")
+  ) {
+    return "warning";
+  }
   return TONES[state] ?? "unknown";
 }

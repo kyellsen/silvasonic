@@ -47,6 +47,11 @@ FIRST_BOOT_UNIT = "silvasonic-slot-first-boot.service"
 HARDWARE_INVENTORY_UNIT = "silvasonic-hardware-inventory.service"
 HARDWARE_INVENTORY_TIMER = "silvasonic-hardware-inventory.timer"
 
+#: Optional delayed microphone verification units validated when present (ADR-0057 mic1 R5/R11).
+#: Deliberately excluded from :data:`REQUIRED_SLOT_UNITS` so pre-mic1 slots remain armable.
+HARDWARE_MIC_VERIFY_UNIT = "silvasonic-hardware-mic-verify.service"
+HARDWARE_MIC_VERIFY_TIMER = "silvasonic-hardware-mic-verify.timer"
+
 #: Optional pull-update units validated when present (ADR-0044 §6, up2 R10).
 #: Deliberately excluded from :data:`REQUIRED_SLOT_UNITS` so pre-up2 slots remain armable.
 UPDATE_FETCH_UNIT = "silvasonic-update-fetch.service"
@@ -393,11 +398,13 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
                 f"{' or '.join(wants_dirs)})"
             )
 
-    # Optional non-rebooting units (ADR-0057 ND5, hw1): validated when present.
+    # Optional non-rebooting units (ADR-0057 ND5, hw1, mic1): validated when present.
     for opt_unit in (
         FIRST_BOOT_UNIT,
         HARDWARE_INVENTORY_UNIT,
         HARDWARE_INVENTORY_TIMER,
+        HARDWARE_MIC_VERIFY_UNIT,
+        HARDWARE_MIC_VERIFY_TIMER,
     ):
         opt_path, _opt_err = _resolve_unit_path(slot_root, opt_unit)
         if opt_path is None:
@@ -412,6 +419,7 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
             continue
         opt_sections = _merge_dropins(slot_root, opt_unit, _parse_unit_sections(opt_raw))
         opt_unit_sec = opt_sections.get("Unit", {})
+        opt_svc_sec = opt_sections.get("Service", {})
 
         for tok in _effective_list(opt_unit_sec, "Before"):
             if any(tok.startswith(pfx) for pfx in _FORBIDDEN_BEFORE_PREFIXES):
@@ -420,6 +428,22 @@ def validate_slot_root_units(slot_root: Path) -> list[str]:
         opt_fa = _effective_last(opt_unit_sec, "FailureAction")
         if opt_fa is not None and opt_fa.lower() not in ("", "none"):
             issues.append(f"unit {opt_unit} must not set FailureAction= (got {opt_fa!r})")
+
+        if opt_unit == HARDWARE_MIC_VERIFY_UNIT:
+            if not _effective_last(opt_svc_sec, "MemoryMax"):
+                issues.append(f"unit {opt_unit} missing required limit MemoryMax=")
+            if not (
+                _effective_last(opt_svc_sec, "CPUQuota")
+                or _effective_last(opt_svc_sec, "CPUWeight")
+            ):
+                issues.append(f"unit {opt_unit} missing required CPUQuota= or CPUWeight=")
+            oom_raw = _effective_last(opt_svc_sec, "OOMScoreAdjust")
+            try:
+                oom_val = int(oom_raw) if oom_raw is not None else -1000
+            except ValueError:
+                oom_val = -1000
+            if oom_val < 400:
+                issues.append(f"unit {opt_unit} must set OOMScoreAdjust>=400 (got {oom_raw!r})")
 
     # Optional pull-update units (ADR-0044 §6, up2 R10/M3): full parsed + drop-in check.
     issues.extend(validate_update_units_in_root(slot_root, require_present=False))

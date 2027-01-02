@@ -9,10 +9,16 @@ import Mic from "@lucide/svelte/icons/mic";
 import StateDot from "#lib/components/StateDot.svelte";
 import { buttonVariants } from "#lib/components/ui/button/index.ts";
 import * as DropdownMenu from "#lib/components/ui/dropdown-menu/index.ts";
-import { reportedLabel, syncStateLabel } from "#lib/labels.ts";
+import {
+  componentMessage,
+  missingMicrophoneLabel,
+  reportedLabel,
+  syncStateLabel,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { range } from "#lib/range/range.svelte.ts";
 import { goto } from "$app/navigation";
+import { hasDisconnectedCapture } from "./dot.ts";
 import { station } from "./station.svelte.ts";
 import { dotLabel, dotTone } from "./status.ts";
 
@@ -45,13 +51,37 @@ let syncPast = $derived(station.sync.stale !== null);
         <span class="block">{m.status_recording()}</span>
         <span class="block text-xs text-muted-foreground">
           {#if status}
-            {reportedLabel(
-              m.status_recording_count({
-                recording: String(status.recording.recording_count),
-                expected: String(status.recording.expected_count),
-              }),
-              statusPast,
-            )} · {dotLabel(station.dot)}
+            {#if (status.recording.missing_count ?? 0) > 0}
+              {#if status.recording.expected_count === 0 && status.recording.recording_count === 0}
+                {#if hasDisconnectedCapture(status)}
+                  {reportedLabel(
+                    `${componentMessage("microphone_not_connected")} · ${missingMicrophoneLabel(status.recording.missing_count ?? 1)}`,
+                    statusPast,
+                  )} · {dotLabel(station.dot)}
+                {:else}
+                  {reportedLabel(
+                    missingMicrophoneLabel(status.recording.missing_count ?? 1),
+                    statusPast,
+                  )} · {dotLabel(station.dot)}
+                {/if}
+              {:else}
+                {reportedLabel(
+                  `${m.status_recording_count({
+                    recording: String(status.recording.recording_count),
+                    expected: String(status.recording.expected_count),
+                  })} · ${missingMicrophoneLabel(status.recording.missing_count ?? 1)}`,
+                  statusPast,
+                )} · {dotLabel(station.dot)}
+              {/if}
+            {:else}
+              {reportedLabel(
+                m.status_recording_count({
+                  recording: String(status.recording.recording_count),
+                  expected: String(status.recording.expected_count),
+                }),
+                statusPast,
+              )} · {dotLabel(station.dot)}
+            {/if}
           {:else}
             {m.status_not_reported()}
           {/if}

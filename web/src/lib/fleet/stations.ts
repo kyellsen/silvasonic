@@ -6,7 +6,7 @@ import type { FleetSchemas } from "#lib/api/fleet.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
 import { formatNumber } from "#lib/format/number.ts";
 import { knownZone } from "#lib/format/time.ts";
-import { reportedLabel, type Tone } from "#lib/labels.ts";
+import { degradedReasonLabel, reportedLabel, type Tone } from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 import type { StationLifecycleView, StationStateFilter } from "./filters.ts";
 
@@ -489,4 +489,26 @@ export function droppedReportsCount(station: FleetStation): number {
 export function droppedReportsTone(count: number, past = false): Tone | "unknown" | null {
   if (count <= 0) return null;
   return past ? "unknown" : "warning";
+}
+
+/** Count of missing microphones reported by a station (`report.status.recording.missing_count`), or 0. */
+export function missingMicrophonesCount(
+  station: Pick<FleetStation, "report" | "degraded_reasons">,
+): number {
+  const reported = station.report?.status?.recording?.missing_count;
+  if (typeof reported === "number" && Number.isFinite(reported) && reported > 0) {
+    return Math.round(reported);
+  }
+  return station.degraded_reasons?.includes("microphone_missing") ? 1 : 0;
+}
+
+/** Localized degraded reasons for a station, empty unless the station is degraded. */
+export function degradedReasonLabels(
+  station: Pick<FleetStation, "state" | "degraded_reasons" | "report">,
+): string[] {
+  if (station.state !== "degraded" || !station.degraded_reasons?.length) return [];
+  const missing = missingMicrophonesCount(station);
+  return station.degraded_reasons.map((reason) =>
+    degradedReasonLabel(reason, reason === "microphone_missing" ? missing : undefined),
+  );
 }

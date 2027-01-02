@@ -1,7 +1,10 @@
+import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
 import type { ApiResult } from "#lib/api/client.ts";
 import type { FleetSchemas } from "#lib/api/fleet.ts";
 import type { QueryState } from "#lib/api/query.svelte.ts";
+import { i18n } from "#lib/i18n/locale.svelte.ts";
+import StationCard from "./StationCard.svelte";
 import {
   BENCH_IDLE_MS,
   benchStateTone,
@@ -11,6 +14,7 @@ import {
   clockInfo,
   countLifecycles,
   countSingleLifecycle,
+  degradedReasonLabels,
   detectionsToday,
   droppedReportsCount,
   droppedReportsTone,
@@ -25,6 +29,7 @@ import {
   isHistoricalDetail,
   isUnknownLifecycle,
   microphoneNameIn,
+  missingMicrophonesCount,
   nextLifecycleCounts,
   type StationListSnapshot,
   softwareVersionOf,
@@ -671,5 +676,54 @@ describe("the Console's stations", () => {
     expect(isHistoricalDetail(station("F", "ok", {}, { lifecycle: "reporting" }), now, true)).toBe(
       true,
     );
+  });
+
+  it("names degraded reasons and missing microphones on StationCard in English and German (mic2 R5)", () => {
+    const now = new Date("2026-12-05T18:50:00Z");
+    const degraded = station(
+      "Bench 01",
+      "degraded",
+      {
+        status: {
+          state: "degraded",
+          time: "2026-12-05T18:49:00Z",
+          clock: { synced: true },
+          uptime_s: 600,
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            missing_count: 1,
+            last_segment_at: null,
+          },
+          alerts: { critical_count: 0, warning_count: 1 },
+          components: [],
+        },
+        microphones: [],
+      } as never,
+      {
+        lifecycle: "reporting",
+        last_report_at: "2026-12-05T18:49:00Z",
+        degraded_reasons: ["microphone_missing"],
+        alerts: { critical_count: 0, warning_count: 1 },
+      },
+    );
+    expect(missingMicrophonesCount(degraded)).toBe(1);
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(degradedReasonLabels(degraded)).toEqual(["Microphone missing"]);
+      const enCard = render(StationCard, { props: { station: degraded, now } }).body;
+      expect(enCard).toContain('data-testid="fleet-station-degraded-reasons"');
+      expect(enCard).toContain("Microphone missing");
+      expect(enCard).toContain("Connect the microphone. Recording then starts by itself.");
+
+      i18n.locale = "de";
+      expect(degradedReasonLabels(degraded)).toEqual(["Mikrofon fehlt"]);
+      const deCard = render(StationCard, { props: { station: degraded, now } }).body;
+      expect(deCard).toContain("Mikrofon fehlt");
+      expect(deCard).toContain("Schließe das Mikrofon an. Die Aufnahme startet dann von selbst.");
+    } finally {
+      i18n.locale = previous;
+    }
   });
 });

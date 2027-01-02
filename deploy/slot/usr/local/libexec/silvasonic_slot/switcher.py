@@ -49,11 +49,15 @@ from .confirm import (
     ConfirmationEnvironment,
     ConfirmationOutcome,
     DatabaseReadError,
+    compute_recording_timeout_s,
+    evaluate_missing_microphones_d2,
+    is_unplugged_standby_status,
     load_recorder_check,
     run_confirmation,
 )
 from .guard import GuardInput, PendingTrialStatus, decide_guard
 from .provisioned import (
+    RETRYABLE_FIRST_BOOT_FAILURES,
     HardwareCheckError,
     ProvisionedMark,
     ProvisionedMarkError,
@@ -81,6 +85,7 @@ from .state import (
 )
 from .status_file import write_slot_status
 from .units import validate_slot_root_units
+from .usb_audio import station_ever_knew_microphone
 
 #: Free-space factor matching ``silvasonic.core.database.migrate.SPACE_FACTOR`` (ADR-0039 §3).
 MIGRATION_SPACE_FACTOR = 3
@@ -726,11 +731,38 @@ class SlotSwitcher:
             )
         return booted.slot, state
 
+    def _never_knew_mic_and_none_present(self) -> tuple[bool, str]:
+        """Return True iff the station never knew a mic and D2 sees 0 audio devices (mic1 R7)."""
+        knew, knew_reason = station_ever_knew_microphone(
+            self._cfg.data_dir,
+            list_recorder_instances=self._env.list_recorder_instances,
+        )
+        if knew:
+            return False, knew_reason
+        if self._env.probe_usb_audio is None:
+            return False, "USB sysfs probe unavailable"
+        usb_probe = self._env.probe_usb_audio()
+        if not usb_probe.readable or usb_probe.audio_device_count is None:
+            return False, f"USB sysfs unreadable: {usb_probe.reason}"
+        if usb_probe.audio_device_count != 0:
+            return False, f"{usb_probe.audio_device_count} USB audio device(s) present"
+        if self._env.count_alsa_capture_cards is None:
+            return False, "ALSA capture probe unavailable"
+        alsa_count, alsa_reason = self._env.count_alsa_capture_cards()
+        if alsa_count is None:
+            return False, f"ALSA capture devices unreadable: {alsa_reason}"
+        if alsa_count != 0:
+            return False, f"{alsa_count} ALSA capture card(s) present"
+        return True, "station never knew a microphone and no audio device is present"
+
     def _check_recorders_for_step1(self, expected_release: str) -> dict[str, dict[str, Any]]:
         """Verify Recorders are healthy and recording using ``recorder_check.py``."""
         rc = load_recorder_check()
         instances = self._env.list_recorder_instances()
         if not instances:
+            ok_empty, _reason = self._never_knew_mic_and_none_present()
+            if ok_empty:
+                return {}
             raise SlotRefusalError(
                 "recorders_not_recording",
                 "no Recorder instance found; refusing update without active recording",
@@ -857,12 +889,24 @@ class SlotSwitcher:
         Stopped Recorders are omitted so the trial does not demand them. If at least
         one microphone unit is switched on (active) and zero Recorders are recording,
         refuses with ``recorders_not_recording`` just as ``install`` does.
+        When no unit is loaded, refuses unless the station never knew a microphone and
+        D2 sees zero audio devices (R7). Rollback with zero loaded units is handled in
+        ``_arm_trial`` so returning to a known-good slot is never blocked (D3).
         """
         rc = load_recorder_check()
+        instances = self._env.list_recorder_instances()
+        if not instances:
+            ok_empty, reason = self._never_knew_mic_and_none_present()
+            if not ok_empty:
+                raise SlotRefusalError(
+                    "recorders_not_recording",
+                    f"no Recorder instance found ({reason}); refusing activation",
+                )
+            return {}
         snapshot: dict[str, dict[str, Any]] = {}
         switched_on_count = 0
         recording_count = 0
-        for inst in self._env.list_recorder_instances():
+        for inst in instances:
             unit = f"silvasonic-recorder@{inst}.service"
             if not self._env.is_unit_active(unit):
                 continue
@@ -893,6 +937,93 @@ class SlotSwitcher:
                 "refusing activation",
             )
         return snapshot
+
+    def _capture_recorders_for_first_boot_arming(
+        self,
+        expected_release: str | None,
+        *,
+        expected_count: int,
+    ) -> tuple[dict[str, dict[str, Any]], int]:
+        """Judge expected microphones afresh before arming slot B (mic1 R2).
+
+        Returns ``(snapshot, missing_count)``. Every expected microphone that is
+        not missing under D2 must be recording. If a microphone was plugged in
+        between Check 1 and arming, waits up to Check 1's time limit until its
+        Recorder records and includes it in the snapshot; if it does not record
+        by then, refuses with ``recorders_not_recording``.
+        """
+        rc = load_recorder_check()
+        now_monotonic = self._env.monotonic if self._env.monotonic is not None else time.monotonic
+        start_m = now_monotonic()
+        while True:
+            instances = sorted(self._env.list_recorder_instances())
+            eff_timeout = compute_recording_timeout_s(
+                self._cfg.recording_timeout_s,
+                [self._env.recorder_config_path(inst) for inst in instances],
+            )
+            snapshot: dict[str, dict[str, Any]] = {}
+            recording_instances: list[str] = []
+            defects: dict[str, str] = {}
+            for inst in instances:
+                unit = f"silvasonic-recorder@{inst}.service"
+                if not self._env.is_unit_active(unit):
+                    st_name, st_result = self._env.unit_status(unit)
+                    if not (st_name == "inactive" and st_result in ("success", "")):
+                        defects[inst] = f"unit_{st_name}"
+                    continue
+                if expected_release is not None:
+                    pid = self._env.unit_main_pid(unit)
+                    exe = self._env.read_proc_exe(pid)
+                    if not self._env.exe_in_release(exe, expected_release):
+                        defects[inst] = f"exe_outside_release (pid={pid}, exe={exe!r})"
+                        continue
+                doc, _st, err = self._env.read_and_validate_status(
+                    self._env.recorder_status_path(inst), inst
+                )
+                if doc is None:
+                    defects[inst] = err or "status_invalid"
+                    continue
+                pre = rc.capture_pre_switch_state(doc)
+                if pre.state == "recording":
+                    if expected_release is not None:
+                        ok, rec_reason, _obs = rc.evaluate_recorder_status(
+                            doc,
+                            expected_release=expected_release,
+                            switch_wall_s=None,
+                            before=None,
+                        )
+                        if not ok:
+                            defects[inst] = rec_reason
+                            continue
+                    recording_instances.append(inst)
+                    snapshot[inst] = {"state": "recording", "reason": None}
+                elif is_unplugged_standby_status(rc, doc, expected_release=expected_release):
+                    # Active Recorder in standby(device_missing|no_config) stays out of defects
+                    # and out of the trial snapshot; D2 USB/ALSA counts still fail any present
+                    # non-recording device.
+                    continue
+                else:
+                    defects[inst] = f"state={pre.state!r}"
+
+            if len(recording_instances) >= expected_count:
+                return snapshot, 0
+
+            is_missing, missing_cnt, d2_detail = evaluate_missing_microphones_d2(
+                env=self._env,
+                expected_count=expected_count,
+                recording_instances=recording_instances,
+                defects=defects,
+            )
+            if is_missing:
+                return snapshot, missing_cnt
+
+            if now_monotonic() >= start_m + eff_timeout:
+                raise SlotRefusalError(
+                    "recorders_not_recording",
+                    f"only {len(recording_instances)} of {expected_count} expected "
+                    f"Recorders are recording ({d2_detail}); refusing activation",
+                )
+            self._env.poll_sleep()
 
     def _check_models_on_data(self, models: tuple[Any, ...]) -> None:
         models_root = self._cfg.models_dir.resolve()
@@ -1144,6 +1275,81 @@ class SlotSwitcher:
                 after_point="first_boot.after_mark_failed",
             )
 
+    def _build_microphone_status(
+        self,
+        *,
+        mark: ProvisionedMark | None,
+        hw_doc: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Build the structured microphone status for ``silvasonic-slot status`` (mic1 R10)."""
+        expected: int | None = None
+        if mark is not None:
+            expected = mark.microphones_expected
+        elif isinstance(hw_doc, dict):
+            hw_exp = hw_doc.get("expected")
+            if isinstance(hw_exp, dict):
+                raw_exp = hw_exp.get("microphones_expected")
+                if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) and raw_exp >= 0:
+                    expected = raw_exp
+        if expected is None or expected == 0:
+            return None
+
+        mic_check: dict[str, Any] | None = None
+        if isinstance(hw_doc, dict) and isinstance(hw_doc.get("checks"), list):
+            for item in hw_doc["checks"]:
+                if isinstance(item, dict) and item.get("name") == "microphone":
+                    mic_check = item
+
+        verified = False
+        if mic_check is not None:
+            st = mic_check.get("status")
+            details = mic_check.get("details") if isinstance(mic_check.get("details"), dict) else {}
+            if st == "ok" or (st == "warn" and details.get("code") != "microphone_missing"):
+                verified = True
+
+        present: int | None = None
+        if self._env.probe_usb_audio is not None:
+            usb_probe = self._env.probe_usb_audio()
+            if usb_probe.readable and usb_probe.audio_device_count is not None:
+                present = usb_probe.audio_device_count
+        if present is None and mic_check is not None:
+            details = mic_check.get("details") if isinstance(mic_check.get("details"), dict) else {}
+            if mic_check.get("status") == "warn" and details.get("code") == "microphone_missing":
+                raw_found = details.get("found_count")
+                if (
+                    isinstance(raw_found, int)
+                    and not isinstance(raw_found, bool)
+                    and raw_found >= 0
+                ):
+                    present = raw_found
+
+        missing: int | None = max(0, expected - present) if present is not None else None
+        state_str = (
+            "missing"
+            if (missing is not None and missing > 0)
+            else ("ok" if verified else "unverified")
+        )
+        info: dict[str, Any] = {
+            "state": state_str,
+            "expected": expected,
+            "present": present,
+            "missing": missing,
+            "verified": verified,
+        }
+        if state_str == "missing":
+            info["remedy"] = "connect it, recording starts by itself"
+        elif (
+            state_str == "unverified"
+            and present is not None
+            and present >= expected
+            and mic_check is not None
+            and mic_check.get("status") == "warn"
+            and isinstance(mic_check.get("details"), dict)
+            and mic_check["details"].get("code") == "microphone_missing"
+        ):
+            info["remedy"] = "wait for first segment or check driver/profile"
+        return info
+
     def status(self) -> dict[str, Any]:
         """Return structured status of both slots, autoboot.txt, and pending trial."""
         booted = self._boot.booted_slot()
@@ -1161,6 +1367,7 @@ class SlotSwitcher:
             "slots": state.to_dict()["slots"] if state is not None else None,
             "pending_trial": state.to_dict()["pending_trial"] if state is not None else None,
         }
+        mark: ProvisionedMark | None = None
         if data_mounted and provisioned_mark_exists(self._cfg.provisioned_path):
             can_activate = (
                 not booted.is_trial
@@ -1182,6 +1389,7 @@ class SlotSwitcher:
                         mark, can_activate=can_activate, in_trial=booted.is_trial
                     )
                     out["provisioned"] = mark.to_dict()
+        hw_doc: dict[str, Any] | None = None
         if data_mounted and provisioned_mark_exists(self._cfg.hardware_check_path):
             try:
                 hw_doc = read_hardware_check_file(self._cfg.hardware_check_path)
@@ -1190,6 +1398,9 @@ class SlotSwitcher:
             else:
                 if hw_doc is not None:
                     out["hardware_check"] = hw_doc
+        mic_status = self._build_microphone_status(mark=mark, hw_doc=hw_doc)
+        if mic_status is not None:
+            out["microphone"] = mic_status
         return out
 
     def log(self, *, limit: int | None = None) -> list[dict[str, Any]]:
@@ -1701,20 +1912,22 @@ class SlotSwitcher:
         meta_release, _meta_built_at = self._running_metadata()
         running_release = running_rec.release or meta_release
         repair_switched_on_before = False
+        missing_microphones = 0
         if repair and provisioned_mark is None:
             recorders, repair_switched_on_before = self._capture_recorders_for_repair_trial(
                 running_release
             )
+        elif provisioned_mark is not None and provisioned_mark.microphones_expected > 0:
+            recorders, missing_microphones = self._capture_recorders_for_first_boot_arming(
+                running_release, expected_count=provisioned_mark.microphones_expected
+            )
+        elif (
+            (provisioned_mark is not None and provisioned_mark.microphones_expected == 0)
+            or trial_kind == "rollback"
+        ) and not self._env.list_recorder_instances():
+            recorders = {}
         else:
             recorders = self._capture_recorders_for_trial(running_release)
-        if provisioned_mark is not None and provisioned_mark.microphones_expected > 0:
-            rec_count = sum(1 for v in recorders.values() if v.get("state") == "recording")
-            if rec_count < provisioned_mark.microphones_expected:
-                raise SlotRefusalError(
-                    "recorders_not_recording",
-                    f"only {rec_count} of {provisioned_mark.microphones_expected} expected "
-                    "Recorders are recording; refusing activation",
-                )
         now = self._now_utc()
         now_iso = utc_now_iso(now)
         if state.pending_install_log is not None:
@@ -1737,6 +1950,7 @@ class SlotSwitcher:
             trial_id=trial_id,
             repair=repair and provisioned_mark is None,
             repair_switched_on_before=repair_switched_on_before,
+            missing_microphones=missing_microphones,
         )
         state.last_updated_at = now_iso
         write_state_durable(
@@ -1763,6 +1977,13 @@ class SlotSwitcher:
                 after_point="first_boot.after_mark_trial_armed",
             )
 
+        if provisioned_mark is not None and missing_microphones > 0:
+            connected = max(0, provisioned_mark.microphones_expected - missing_microphones)
+            notices.append(
+                f"first-boot acceptance continued without {missing_microphones} missing "
+                f"microphone(s) ({connected} of {provisioned_mark.microphones_expected} connected)"
+            )
+
         for note in notices:
             self._emit_notice(note)
 
@@ -1778,6 +1999,12 @@ class SlotSwitcher:
             "release": target_rec.release,
             "notices": notices,
         }
+        if missing_microphones > 0:
+            out["missing_microphones"] = missing_microphones
+            out["note"] = (
+                f"first-boot acceptance continued without {missing_microphones} "
+                "missing microphone(s)"
+            )
         if repair and provisioned_mark is None:
             out["repair"] = True
         return out
@@ -1913,7 +2140,9 @@ class SlotSwitcher:
         if mark is None:
             return {"result": "no_provisioned_mark", "slot": booted.slot}
 
-        if mark.state in ("failed", "trial_unconfirmed"):
+        if mark.state == "trial_unconfirmed" or (
+            mark.state == "failed" and mark.failed_check not in RETRYABLE_FIRST_BOOT_FAILURES
+        ):
             return {
                 "result": "already_stopped",
                 "mark_state": mark.state,
@@ -2301,6 +2530,11 @@ class SlotSwitcher:
                     rec.status = "confirmed"
                     rec.confirmed_once = True
                     state.pending_trial = None
+                    guard_reason_note = (
+                        f"accepted without {old_pending.missing_microphones} missing microphone(s)"
+                        if old_pending is not None and old_pending.missing_microphones > 0
+                        else None
+                    )
                     state.pending_finalize = PendingFinalize(
                         from_slot=log_from_slot,
                         to_slot=log_to_slot,
@@ -2311,6 +2545,7 @@ class SlotSwitcher:
                         timestamp=now_iso,
                         log_written=False,
                         pruned=False,
+                        reason_note=guard_reason_note,
                         repair=old_pending.repair if old_pending is not None else False,
                     )
                     state.last_updated_at = now_iso
@@ -2589,6 +2824,11 @@ class SlotSwitcher:
         state.slots[booted.slot].status = "confirmed"
         state.slots[booted.slot].confirmed_once = True
         state.pending_trial = None
+        reason_note = outcome.check1_note
+        if pending is not None and pending.missing_microphones > 0:
+            missing_note = f"accepted without {pending.missing_microphones} missing microphone(s)"
+            reason_note = f"{missing_note}; {reason_note}" if reason_note else missing_note
+
         state.pending_finalize = PendingFinalize(
             from_slot=prev_slot,
             to_slot=booted.slot,
@@ -2599,7 +2839,7 @@ class SlotSwitcher:
             timestamp=now_iso,
             log_written=False,
             pruned=False,
-            reason_note=outcome.check1_note,
+            reason_note=reason_note,
             repair=is_repair,
         )
         state.last_updated_at = now_iso

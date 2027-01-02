@@ -124,6 +124,7 @@ class PendingTrial:
     trial_id: str = ""
     repair: bool = False
     repair_switched_on_before: bool = False
+    missing_microphones: int = 0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PendingTrial | None:
@@ -148,6 +149,14 @@ class PendingTrial:
         raw_armed = str(data.get("armed_at", ""))
         raw_tid = data.get("trial_id")
         trial_id = raw_tid if isinstance(raw_tid, str) and raw_tid else raw_armed
+        raw_missing = data.get("missing_microphones", 0)
+        missing_microphones = (
+            raw_missing
+            if isinstance(raw_missing, int)
+            and not isinstance(raw_missing, bool)
+            and raw_missing >= 0
+            else 0
+        )
         return cls(
             kind=kind,
             from_slot=from_slot,
@@ -180,6 +189,7 @@ class PendingTrial:
             trial_id=trial_id,
             repair=bool(data.get("repair", False)),
             repair_switched_on_before=bool(data.get("repair_switched_on_before", False)),
+            missing_microphones=missing_microphones,
         )
 
 

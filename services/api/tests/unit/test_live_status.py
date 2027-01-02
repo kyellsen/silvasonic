@@ -201,7 +201,27 @@ class TestHostProbe:
         assert 0 < resources.memory_used_bytes <= resources.memory_total_bytes
         assert resources.cpu_count >= 1
         assert 0 <= resources.cpu_percent <= 100
-        assert HostProbe.uptime_s() > 0
+        uptime = HostProbe.uptime_s()
+        assert uptime is not None and uptime > 0
+
+    def test_uptime_s_returns_none_on_psutil_failure_and_preserves_real_zero(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unreadable boot time is ``None``; a genuine 0 s uptime stays ``0`` (L2)."""
+        import time as time_mod
+
+        import psutil
+
+        def _raise_oserror() -> float:
+            raise OSError("unreadable /proc/stat")
+
+        monkeypatch.setattr(psutil, "boot_time", _raise_oserror)
+        assert HostProbe.uptime_s() is None
+
+        now_ts = time_mod.time()
+        monkeypatch.setattr(time_mod, "time", lambda: now_ts)
+        monkeypatch.setattr(psutil, "boot_time", lambda: now_ts)
+        assert HostProbe.uptime_s() == 0
 
     def test_no_sensor(self, tmp_path: Path) -> None:
         """A missing or unreadable sensor is ``None``."""
@@ -524,6 +544,54 @@ class TestStationStatus:
             "clock_synced": True,
         }
         assert station_status.overall_state(**(values | changes)) == state
+
+    def test_missing_microphone_capture_component_and_overall_state(self) -> None:
+        """Missing microphones yield one capture component and degrade without error (mic2 R2)."""
+        from silvasonic.core.schemas.microphone_judgement import (
+            MICROPHONE_MISSING,
+            MicrophoneJudgement,
+            judge_missing_microphones,
+        )
+
+        # One capture component for missing_count=1 and also for missing_count=2.
+        for count in (1, 2):
+            parts = station_status.capture_components([], beats(), NOW, missing_count=count)
+            assert len(parts) == 1
+            assert parts[0].id == "capture:missing"
+            assert parts[0].kind == "capture"
+            assert parts[0].state == "stopped"
+            assert parts[0].message == MICROPHONE_MISSING
+            assert parts[0].microphone_id is None
+
+        assert station_status.capture_components([], beats(), NOW, missing_count=0) == []
+
+        missing_one = judge_missing_microphones((), expected=1)
+        assert (
+            station_status.overall_state(
+                heartbeats_available=True,
+                recording_count=1,
+                expected_count=1,
+                components=[_component("running")],
+                retention_level="normal",
+                clock_synced=True,
+                missing_judgement=missing_one,
+            )
+            == "degraded"
+        )
+        # Error on a connected expected microphone still outranks missing_count > 0.
+        assert (
+            station_status.overall_state(
+                heartbeats_available=True,
+                recording_count=0,
+                expected_count=1,
+                components=[_component("running")],
+                retention_level="normal",
+                clock_synced=True,
+                microphone_judgements=[MicrophoneJudgement(expected=True, state="error")],
+                missing_judgement=missing_one,
+            )
+            == "error"
+        )
 
 
 @pytest.mark.unit

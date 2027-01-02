@@ -357,3 +357,211 @@ class TestUnknownCards:
             updated = json.loads(cfg_path.read_text(encoding="utf-8"))
             assert updated["revision"] == 2
             assert updated["processing"]["gain_db"] == 15.0
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+class TestNoSoundCardAtAllR9:
+    """R9: no /proc/asound without sysfs cards is healthy and quiet; grace period holds."""
+
+    async def test_no_sound_card_is_healthy_and_logs_no_warning_or_error(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.controller.device_scanner import DeviceScanner
+
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        sys_sound.mkdir(parents=True)
+        scanner = DeviceScanner(
+            cards_path=proc_dir / "asound" / "cards",
+            sys_sound_path=sys_sound,
+        )
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        loop = NativeReconciliationLoop(
+            device_scanner=scanner,
+            hardware_evaluator=_Evaluator([]),
+            recorder_config_dir=tmp_path / "config" / "recorder",
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=runtime,
+            interval=1.0,
+            grace_period_s=3.0,
+        )
+        health = HealthMonitor()
+        loop.set_health(health)
+
+        session = AsyncMock()
+
+        async def fake_execute(stmt: Any) -> MagicMock:
+            res = MagicMock()
+            if "modules" in str(stmt):
+                res.scalars.return_value.all.return_value = [
+                    Module(id=w, enabled=False) for w in WORKER_MODULES
+                ]
+            else:
+                res.scalars.return_value.all.return_value = []
+            return res
+
+        session.execute = AsyncMock(side_effect=fake_execute)
+        with (
+            patch("silvasonic.controller.native_reconciler.get_session") as get_session,
+            capture_logs() as logs,
+        ):
+            get_session.return_value.__aenter__ = AsyncMock(return_value=session)
+            get_session.return_value.__aexit__ = AsyncMock()
+            await loop._run_cycle_once()
+
+        component = health.get_status()["components"]["device_scan"]
+        assert component["healthy"] is True
+        assert component["details"] == "ok"
+        warn_or_err = [e for e in logs if e.get("log_level") in ("warning", "error", "critical")]
+        assert warn_or_err == [], f"unexpected warnings/errors: {warn_or_err}"
+
+    async def test_running_recorder_not_stopped_by_single_empty_reading(
+        self, tmp_path: Path
+    ) -> None:
+        """R9: one absent-/proc/asound reading starts grace period and stops no Recorder."""
+        from silvasonic.controller.device_scanner import DeviceScanner
+
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        sys_sound.mkdir(parents=True)
+        scanner = DeviceScanner(
+            cards_path=proc_dir / "asound" / "cards",
+            sys_sound_path=sys_sound,
+        )
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir, recorder_dir=tmp_path / "recorder")
+        store.write_if_changed(RECORDER_CFG)
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        clock = _Clock()
+        loop = NativeReconciliationLoop(
+            device_scanner=scanner,
+            hardware_evaluator=_Evaluator([RECORDER_CFG]),
+            recorder_config_dir=config_dir,
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=runtime,
+            interval=1.0,
+            grace_period_s=3.0,
+        )
+        microphone = MagicMock(hardware_id=MIC_ID, connection_state="connected")
+
+        with (
+            patch("silvasonic.controller.native_reconciler.time", new=clock),
+            _database(microphone),
+        ):
+            await loop._run_cycle_once()
+
+        assert (config_dir / f"{MIC_ID}.json").is_file()
+        assert MIC_ID in loop._missing_microphones
+        assert microphone.connection_state == "connected"
+
+    async def test_absent_asound_with_sysfs_card_is_scan_error_and_stops_no_recorder(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.controller.device_scanner import DeviceScanner
+
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        (sys_sound / "card0").mkdir(parents=True)
+        scanner = DeviceScanner(
+            cards_path=proc_dir / "asound" / "cards",
+            sys_sound_path=sys_sound,
+        )
+        config_dir = tmp_path / "config" / "recorder"
+        store = RecorderConfigStore(config_dir, recorder_dir=tmp_path / "recorder")
+        store.write_if_changed(RECORDER_CFG)
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        loop = NativeReconciliationLoop(
+            device_scanner=scanner,
+            hardware_evaluator=_Evaluator([RECORDER_CFG]),
+            recorder_config_dir=config_dir,
+            recorder_dir=tmp_path / "recorder",
+            worker_markers_dir=tmp_path / "config" / "modules",
+            runtime_path=runtime,
+            interval=1.0,
+            grace_period_s=0.0,
+        )
+        health = HealthMonitor()
+        loop.set_health(health)
+        microphone = MagicMock(hardware_id=MIC_ID, connection_state="connected")
+
+        with _database(microphone):
+            await loop._run_cycle_once()
+
+        assert (config_dir / f"{MIC_ID}.json").is_file()
+        component = health.get_status()["components"]["device_scan"]
+        assert component["healthy"] is False
+        assert "no Recorder stopped" in component["details"]
+
+    async def test_native_service_initial_scan_quiet_without_sound_cards(
+        self, tmp_path: Path
+    ) -> None:
+        from silvasonic.controller.device_scanner import DeviceScanner
+        from silvasonic.controller.native_service import NativeControllerService
+
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        sys_sound.mkdir(parents=True)
+        scanner = DeviceScanner(
+            cards_path=proc_dir / "asound" / "cards",
+            sys_sound_path=sys_sound,
+        )
+        session = AsyncMock()
+
+        async def fake_execute(stmt: Any) -> MagicMock:
+            res = MagicMock()
+            if "modules" in str(stmt):
+                res.scalars.return_value.all.return_value = [
+                    Module(id=w, enabled=False) for w in WORKER_MODULES
+                ]
+            else:
+                res.scalars.return_value.all.return_value = []
+            return res
+
+        session.execute = AsyncMock(side_effect=fake_execute)
+
+        with (
+            patch(
+                "silvasonic.controller.native_service.run_all_seeders",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch("silvasonic.controller.native_service.get_session_factory"),
+            patch("silvasonic.controller.native_reconciler.get_session") as get_session,
+            patch(
+                "silvasonic.controller.native_service.recorder_config_dir",
+                return_value=tmp_path / "config" / "recorder",
+            ),
+            patch(
+                "silvasonic.controller.native_service.recorder_dir",
+                return_value=tmp_path / "recorder",
+            ),
+            patch(
+                "silvasonic.controller.native_service.worker_markers_dir",
+                return_value=tmp_path / "config" / "modules",
+            ),
+            patch(
+                "silvasonic.controller.native_service.data_root",
+                return_value=tmp_path,
+            ),
+            capture_logs() as logs,
+        ):
+            get_session.return_value.__aenter__ = AsyncMock(return_value=session)
+            get_session.return_value.__aexit__ = AsyncMock()
+            svc = NativeControllerService(device_scanner=scanner)
+            await svc.load_config()
+
+        warn_or_err = [e for e in logs if e.get("log_level") in ("warning", "error", "critical")]
+        assert warn_or_err == [], f"unexpected warnings/errors: {warn_or_err}"
+        assert any(
+            e.get("event") == "controller.initial_scan" and e.get("devices_found") == 0
+            for e in logs
+        )

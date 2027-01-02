@@ -417,3 +417,99 @@ class TestReadErrors:
         assert [d.stable_device_id for d in result.devices] == ["0869-0389-34F"]
         assert result.unknown_cards == [2]
         assert [d.stable_device_id for d in devices] == ["0869-0389-34F"]
+
+
+@pytest.mark.unit
+class TestAbsentAsoundWithoutSoundCards:
+    """R9: absent /proc/asound without sysfs sound cards is empty, not an error."""
+
+    def test_absent_asound_with_readable_proc_and_empty_sys_sound_is_empty(
+        self, tmp_path: Any
+    ) -> None:
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        sys_sound.mkdir(parents=True)
+
+        scanner = DeviceScanner(
+            cards_path=proc_dir / "asound" / "cards",
+            sys_sound_path=sys_sound,
+        )
+        result = scanner.scan()
+        assert result.devices == []
+        assert result.unknown_cards == []
+        assert result.refused_cards == []
+
+    def test_absent_asound_with_readable_proc_and_absent_sys_sound_dir_is_empty(
+        self, tmp_path: Any
+    ) -> None:
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_class = tmp_path / "sys" / "class"
+        sys_class.mkdir(parents=True)
+
+        scanner = DeviceScanner(
+            cards_path=proc_dir / "asound" / "cards",
+            sys_sound_path=sys_class / "sound",
+        )
+        result = scanner.scan()
+        assert result.devices == []
+        assert result.unknown_cards == []
+
+    def test_absent_asound_while_sys_sound_lists_card_is_error(self, tmp_path: Any) -> None:
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        (sys_sound / "card0").mkdir(parents=True)
+
+        scanner = DeviceScanner(
+            cards_path=proc_dir / "asound" / "cards",
+            sys_sound_path=sys_sound,
+        )
+        with pytest.raises(DeviceScanError):
+            scanner.scan()
+
+    def test_absent_asound_with_unreadable_proc_is_error(self, tmp_path: Any) -> None:
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        sys_sound.mkdir(parents=True)
+        proc_dir.chmod(0o000)
+        try:
+            scanner = DeviceScanner(
+                cards_path=proc_dir / "asound" / "cards",
+                sys_sound_path=sys_sound,
+            )
+            with pytest.raises(DeviceScanError):
+                scanner.scan()
+        finally:
+            proc_dir.chmod(0o755)
+
+    def test_asound_dir_exists_but_cards_missing_stays_error(self, tmp_path: Any) -> None:
+        asound_dir = tmp_path / "proc" / "asound"
+        asound_dir.mkdir(parents=True)
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        sys_sound.mkdir(parents=True)
+
+        scanner = DeviceScanner(
+            cards_path=asound_dir / "cards",
+            sys_sound_path=sys_sound,
+        )
+        with pytest.raises(DeviceScanError):
+            scanner.scan()
+
+    def test_absent_asound_with_unreadable_sys_sound_is_error(self, tmp_path: Any) -> None:
+        proc_dir = tmp_path / "proc"
+        proc_dir.mkdir()
+        sys_sound = tmp_path / "sys" / "class" / "sound"
+        sys_sound.mkdir(parents=True)
+        sys_sound.chmod(0o000)
+        try:
+            scanner = DeviceScanner(
+                cards_path=proc_dir / "asound" / "cards",
+                sys_sound_path=sys_sound,
+            )
+            with pytest.raises(DeviceScanError):
+                scanner.scan()
+        finally:
+            sys_sound.chmod(0o755)

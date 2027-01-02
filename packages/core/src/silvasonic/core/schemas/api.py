@@ -304,6 +304,12 @@ class RecordingSummary(BaseModel):
 
     recording_count: int = Field(description="Microphones recording right now")
     expected_count: int = Field(description="Microphones connected, enrolled and enabled")
+    missing_count: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=_is_none,
+        description="Expected microphones not accounted for by any known microphone",
+    )
     last_segment_at: AwareDatetime | None
 
 
