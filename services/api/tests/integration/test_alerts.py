@@ -107,6 +107,38 @@ class TestAlerts:
         status.beats.append(recorder_heartbeat(mic))
         assert (await client.get(ALERTS)).json()["items"] == []
 
+    async def test_unreadable_boot_time_does_not_suppress_microphone_missing(
+        self,
+        client: httpx.AsyncClient,
+        station: Station,
+        status: StaticStatus,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Failing ``psutil.boot_time`` yields ``booted_at=None`` without suppressing alerts (L2)."""
+        import time as time_mod
+
+        import psutil
+
+        await station.identity(latitude=53.55, longitude=9.99)
+        await station.add(SettingsSection(section="storage", value=CALM_STORAGE))
+        status.beats = [heartbeat("controller")]
+
+        def _raise_oserror() -> float:
+            raise OSError("unreadable /proc/stat")
+
+        monkeypatch.setattr(psutil, "boot_time", _raise_oserror)
+        alerts_body = (await client.get(ALERTS)).json()
+        assert [item["code"] for item in alerts_body["items"]] == ["microphone.missing"]
+        status_res = await client.get("/api/v1/station/status")
+        assert status_res.status_code == 200
+        assert status_res.json()["uptime_s"] == 0
+
+        # A real 0-second uptime still triggers startup grace.
+        now_ts = time_mod.time()
+        monkeypatch.setattr(time_mod, "time", lambda: now_ts)
+        monkeypatch.setattr(psutil, "boot_time", lambda: now_ts)
+        assert (await client.get(ALERTS)).json()["items"] == []
+
     async def test_derived_conditions(
         self, client: httpx.AsyncClient, station: Station, status: StaticStatus
     ) -> None:

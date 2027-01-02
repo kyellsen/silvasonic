@@ -201,7 +201,27 @@ class TestHostProbe:
         assert 0 < resources.memory_used_bytes <= resources.memory_total_bytes
         assert resources.cpu_count >= 1
         assert 0 <= resources.cpu_percent <= 100
-        assert HostProbe.uptime_s() > 0
+        uptime = HostProbe.uptime_s()
+        assert uptime is not None and uptime > 0
+
+    def test_uptime_s_returns_none_on_psutil_failure_and_preserves_real_zero(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unreadable boot time is ``None``; a genuine 0 s uptime stays ``0`` (L2)."""
+        import time as time_mod
+
+        import psutil
+
+        def _raise_oserror() -> float:
+            raise OSError("unreadable /proc/stat")
+
+        monkeypatch.setattr(psutil, "boot_time", _raise_oserror)
+        assert HostProbe.uptime_s() is None
+
+        now_ts = time_mod.time()
+        monkeypatch.setattr(time_mod, "time", lambda: now_ts)
+        monkeypatch.setattr(psutil, "boot_time", lambda: now_ts)
+        assert HostProbe.uptime_s() == 0
 
     def test_no_sensor(self, tmp_path: Path) -> None:
         """A missing or unreadable sensor is ``None``."""
