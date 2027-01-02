@@ -635,7 +635,45 @@ class TestHardwareUnitSectionValidation:
 
         assert units.validate_slot_root_units(_SLOT_ROOT) == []
 
-        # Simulate an older slot carrying the first-shipped inventory service (no timer yet).
+        adr_url = (
+            "https://github.com/kyellsen/silvasonic/blob/main/"
+            "docs/adr/0057-provisioning-new-stations.md"
+        )
+
+        # Older slot with the first-shipped inventory service (no timer yet).
+        first_service = (
+            "# Silvasonic read-only hardware inventory (ADR-0057 §2.6, hw1).\n"
+            "#\n"
+            "# Runs once at every boot after local-fs.target and writes the read-only\n"
+            "# hardware snapshot to /run/silvasonic-hardware/status.json (mode 0644).\n"
+            "# Never requires /data, is never ordered before a Recorder (ADR-0056 rule 3),\n"
+            "# has no FailureAction=, and a failing or hanging run never blocks boot,\n"
+            "# trial confirmation, commit, or recording (D6).\n\n"
+            "[Unit]\n"
+            "Description=Silvasonic Read-Only Hardware Inventory\n"
+            f"Documentation={adr_url}\n"
+            "After=local-fs.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "RemainAfterExit=yes\n"
+            "TimeoutStartSec=30s\n"
+            "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+            "# Prefix '-' ensures a non-zero exit never marks the unit failed "
+            "or affects boot (D6).\n"
+            "ExecStart=-/usr/local/sbin/silvasonic-hardware inventory\n\n"
+            "# Resource Limits & QoS (ADR-0020)\n"
+            "MemoryHigh=64M\n"
+            "MemoryMax=96M\n"
+            "CPUQuota=25%\n"
+            "CPUWeight=10\n"
+            "IOWeight=10\n"
+            "OOMScoreAdjust=500\n\n"
+            "StandardOutput=journal\n"
+            "StandardError=journal\n"
+            "SyslogIdentifier=silvasonic-hardware-inventory\n\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        )
         old_root = tmp_path / "first-shipped-inv"
         shutil.copytree(_SLOT_ROOT, old_root, symlinks=True)
         (old_root / "etc/systemd/system/silvasonic-hardware-inventory.timer").unlink()
@@ -643,26 +681,75 @@ class TestHardwareUnitSectionValidation:
             old_root / "etc/systemd/system/timers.target.wants/silvasonic-hardware-inventory.timer"
         ).unlink()
         (old_root / "etc/systemd/system/silvasonic-hardware-inventory.service").write_text(
+            first_service,
+            encoding="utf-8",
+        )
+        assert units.validate_slot_root_units(old_root) == []
+
+        # Older slot with the first-shipped inventory timer and its updated service.
+        timed_service = (
+            "# Silvasonic read-only hardware inventory (ADR-0057 §2.6, hw1).\n"
+            "#\n"
+            "# Runs at boot after local-fs.target, NetworkManager, and systemd-timesyncd,\n"
+            "# and is refreshed by silvasonic-hardware-inventory.timer once network, DHCP,\n"
+            "# clock sync, and USB microphones have settled. "
+            "Writes /run/silvasonic-hardware/status.json\n"
+            "# (mode 0644). Never requires /data, is never ordered before a Recorder\n"
+            "# (ADR-0056 rule 3), has no FailureAction=, and a failing or hanging run never\n"
+            "# blocks boot, trial confirmation, commit, or recording (D6).\n\n"
             "[Unit]\n"
             "Description=Silvasonic Read-Only Hardware Inventory\n"
-            "After=local-fs.target\n\n"
+            f"Documentation={adr_url}\n"
+            "After=local-fs.target NetworkManager.service systemd-timesyncd.service\n\n"
             "[Service]\n"
             "Type=oneshot\n"
-            "RemainAfterExit=yes\n"
             "TimeoutStartSec=30s\n"
             "Environment=PYTHONDONTWRITEBYTECODE=1\n"
-            "ExecStart=-/usr/local/sbin/silvasonic-hardware inventory\n"
+            "# Prefix '-' ensures a non-zero exit never marks the unit failed "
+            "or affects boot (D6).\n"
+            "ExecStart=-/usr/local/sbin/silvasonic-hardware inventory\n\n"
+            "# Resource Limits & QoS (ADR-0020)\n"
             "MemoryHigh=64M\n"
             "MemoryMax=96M\n"
             "CPUQuota=25%\n"
             "CPUWeight=10\n"
             "IOWeight=10\n"
             "OOMScoreAdjust=500\n\n"
+            "StandardOutput=journal\n"
+            "StandardError=journal\n"
+            "SyslogIdentifier=silvasonic-hardware-inventory\n\n"
             "[Install]\n"
-            "WantedBy=multi-user.target\n",
+            "WantedBy=multi-user.target\n"
+        )
+        first_timer = (
+            "# Periodic refresh for Silvasonic read-only hardware inventory "
+            "(ADR-0057 §2.6, hw1 M4).\n"
+            "#\n"
+            "# Refreshes /run/silvasonic-hardware/status.json once DHCP, NTP, and USB\n"
+            "# microphones have settled after boot (OnBootSec=2min) and periodically\n"
+            "# thereafter. Never ordered before a Recorder and carries no FailureAction=.\n\n"
+            "[Unit]\n"
+            "Description=Refresh Silvasonic Read-Only Hardware Inventory\n"
+            f"Documentation={adr_url}\n\n"
+            "[Timer]\n"
+            "OnBootSec=2min\n"
+            "OnUnitActiveSec=15min\n"
+            "AccuracySec=15s\n"
+            "Unit=silvasonic-hardware-inventory.service\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n"
+        )
+        timed_root = tmp_path / "first-shipped-inv-timer"
+        shutil.copytree(_SLOT_ROOT, timed_root, symlinks=True)
+        (timed_root / "etc/systemd/system/silvasonic-hardware-inventory.service").write_text(
+            timed_service,
             encoding="utf-8",
         )
-        assert units.validate_slot_root_units(old_root) == []
+        (timed_root / "etc/systemd/system/silvasonic-hardware-inventory.timer").write_text(
+            first_timer,
+            encoding="utf-8",
+        )
+        assert units.validate_slot_root_units(timed_root) == []
 
     def test_first_boot_unit_keeps_present_checks(self, tmp_path: Path) -> None:
         from silvasonic_slot import units
