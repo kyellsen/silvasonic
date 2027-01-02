@@ -1016,3 +1016,140 @@ class TestProvisionMissingMicrophoneR6:
         assert any("Batch b-mic2:" in line and "Mixed Fail" in line for line in batch_lines), (
             batch_lines
         )
+
+    @pytest.mark.parametrize(
+        ("extra_label", "extra_mic"),
+        [
+            (
+                "switched_off",
+                {
+                    "id": "01900000-0000-7000-8000-000000000002",
+                    "name": "Extra Off",
+                    "enabled": False,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "connected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                },
+            ),
+            (
+                "pending",
+                {
+                    "id": "01900000-0000-7000-8000-000000000002",
+                    "name": "Extra Pending",
+                    "enabled": True,
+                    "enrollment_state": "pending",
+                    "connection_state": "connected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                },
+            ),
+            (
+                "ignored",
+                {
+                    "id": "01900000-0000-7000-8000-000000000002",
+                    "name": "Extra Ignored",
+                    "enabled": True,
+                    "enrollment_state": "ignored",
+                    "connection_state": "connected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                },
+            ),
+            (
+                "disconnected_old",
+                {
+                    "id": "01900000-0000-7000-8000-000000000002",
+                    "name": "Old Unplugged",
+                    "enabled": True,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "disconnected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                },
+            ),
+        ],
+    )
+    def test_follow_stays_plain_accepted_when_expected_microphone_records(
+        self,
+        tmp_path: Path,
+        extra_label: str,
+        extra_mic: dict[str, Any],
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [("Alpha", 1)])
+        doc = _station_doc(
+            sids["Alpha"],
+            name="Alpha",
+            state="ok" if extra_label != "disconnected_old" else "degraded",
+            recording_count=1,
+            expected_count=1,
+            missing_count=0,
+            slot="a",
+            slot_accepted=True,
+            microphones=[
+                {
+                    "id": "01900000-0000-7000-8000-000000000001",
+                    "name": "Primary Mic",
+                    "enabled": True,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "connected",
+                    "recording": {
+                        "state": "recording",
+                        "last_segment_at": "2099-01-02T00:04:50Z",
+                    },
+                },
+                extra_mic,
+            ],
+        )
+
+        def _transport(
+            _method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            if f"/stations/{sids['Alpha']}" in url:
+                return 200, {}, json.dumps(doc).encode("utf-8")
+            return 200, {}, json.dumps({"items": [doc], "next_cursor": None}).encode("utf-8")
+
+        status_rep = lifecycle.inspect_batch_status(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            now=dt.datetime(2099, 1, 2, 0, 12, tzinfo=dt.UTC),
+        )
+        assert status_rep.stations[0].recording is True
+        assert status_rep.stations[0].action is None
+
+        single_lines: list[str] = []
+        single_res = lifecycle.follow_station_first_boot(
+            station_name="Alpha",
+            station_id=sids["Alpha"],
+            host="silvasonic-alpha",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=1,
+            fleet_transport=_transport,
+            progress_fn=single_lines.append,
+            install_sigint_handler=False,
+        )
+        assert single_res.outcome == "accepted"
+        assert "Alpha: accepted (version 0.14.0+12345678, slot a)" in single_lines, single_lines
+        assert not any("before delivery" in line for line in single_lines), single_lines
+
+        batch_lines: list[str] = []
+        bres = lifecycle.follow_batch_first_boots(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            progress_fn=batch_lines.append,
+            install_sigint_handler=False,
+        )
+        assert bres.outcome == "accepted"
+        assert "Alpha: accepted (version 0.14.0+12345678, slot a)" in batch_lines, batch_lines
+        assert not any("before delivery" in line for line in batch_lines), batch_lines
+        assert not any("Batch b-mic2:" in line for line in batch_lines), batch_lines
+        assert bres.to_dict()["microphone_missing"] == []
