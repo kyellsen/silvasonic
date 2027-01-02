@@ -129,4 +129,26 @@ describe("StationMenu missing-microphone branch (mic2 R5, L6)", () => {
     expect(en).toContain("Microphone not connected");
     expect(en).toContain("Microphone missing");
   });
+
+  it("names missing microphones alongside the recording count when another microphone records", () => {
+    vi.stubGlobal("location", { host: "station.local" });
+    station.status.state = { kind: "ok", data: menuStatus(1, 1, 1) };
+
+    i18n.locale = "en";
+    const en = render(StationMenu).body;
+    expect(en).toContain('data-tone="warning"');
+    expect(en).toContain("1 of 1 microphones");
+    expect(en).toContain("Microphone missing");
+
+    i18n.locale = "de";
+    const de = render(StationMenu).body;
+    expect(de).toContain("1 von 1 Mikrofonen");
+    expect(de).toContain("Mikrofon fehlt");
+
+    station.status.state = { kind: "ok", data: menuStatus(1, 1, 2) };
+    i18n.locale = "en";
+    const enTwo = render(StationMenu).body;
+    expect(enTwo).toContain("1 of 1 microphones");
+    expect(enTwo).toContain("2 microphones missing");
+  });
 });
