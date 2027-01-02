@@ -458,6 +458,15 @@ class _BenchMicGap:
     in_missing_json: bool
 
 
+def _join_english(parts: Sequence[str], *, conjunction: str = "and") -> str:
+    """Join one or more English clauses with commas and ``conjunction``."""
+    if len(parts) <= 1:
+        return parts[0] if parts else ""
+    if len(parts) == 2:
+        return f"{parts[0]} {conjunction} {parts[1]}"
+    return f"{', '.join(parts[:-1])} {conjunction} {parts[-1]}"
+
+
 def _diagnose_bench_microphone_gap(
     server_doc: Mapping[str, Any] | None,
     *,
@@ -466,106 +475,19 @@ def _diagnose_bench_microphone_gap(
     exp_count: int | None,
     min_expected: int = 0,
 ) -> _BenchMicGap | None:
-    """Classify a missing, disconnected, or non-recording connected mic on a modern station.
+    """Classify missing, disconnected, or non-recording connected mics on a modern station.
 
     Returns ``None`` for legacy stations that omit ``missing_count`` so their
-    historical wording stays unchanged (R6).
+    historical wording stays unchanged (R6), and when the batch expects 0
+    microphones with none enrolled. When multiple causes are present at once
+    (e.g. one missing microphone alongside a pending, switched-off,
+    disconnected, or failed one), all present causes and operator steps are
+    named together.
     """
     if missing_count is None:
         return None
     if min_expected == 0 and (exp_count or 0) == 0:
         return None
-    stopped_count = (
-        exp_count - rec_count
-        if rec_count is not None and exp_count is not None and rec_count < exp_count
-        else 0
-    )
-    disconnected_count = _count_disconnected_enrolled_mics(server_doc)
-    if missing_count > 0:
-        total_min = max(min_expected, (exp_count or 0) + missing_count + disconnected_count)
-        base_phrase = _format_missing_microphone_phrase(
-            missing_count=missing_count,
-            rec_count=rec_count,
-            exp_count=exp_count,
-            min_expected=total_min,
-        )
-        noun = "microphone" if missing_count == 1 else "microphones"
-        pronoun = "it" if missing_count == 1 else "them"
-        if disconnected_count == 0 and stopped_count == 0:
-            phrase = base_phrase
-            status_prefix = f"connect the {noun}, wait for the next report, then re-check with"
-            follow_action = f"connect {pronoun} before delivery"
-        else:
-            phrase_parts = [base_phrase]
-            action_parts = [
-                "connect the missing microphone"
-                if missing_count == 1
-                else f"connect the {missing_count} missing microphones"
-            ]
-            if disconnected_count > 0:
-                phrase_parts.append(
-                    "1 not connected"
-                    if disconnected_count == 1
-                    else f"{disconnected_count} not connected"
-                )
-                action_parts.append(
-                    "reconnect the disconnected microphone"
-                    if disconnected_count == 1
-                    else f"reconnect the {disconnected_count} disconnected microphones"
-                )
-            if stopped_count > 0:
-                phrase_parts.append(f"{stopped_count} connected/enrolled not recording")
-                action_parts.append("check the recorder")
-            phrase = (
-                f"{', '.join(phrase_parts[:-1])} and {phrase_parts[-1]}"
-                if len(phrase_parts) > 2
-                else " and ".join(phrase_parts)
-            )
-            action_text = (
-                f"{', '.join(action_parts[:-1])} and {action_parts[-1]}"
-                if len(action_parts) > 2
-                else " and ".join(action_parts)
-            )
-            status_prefix = f"{action_text}, wait for the next report, then re-check with"
-            follow_action = f"{action_text} before delivery"
-        return _BenchMicGap(
-            kind="missing",
-            count=missing_count,
-            phrase=phrase,
-            status_prefix=status_prefix,
-            follow_action=follow_action,
-            in_missing_json=True,
-        )
-
-    if disconnected_count > 0:
-        rec = rec_count if rec_count is not None else 0
-        total = max((exp_count or 0) + disconnected_count, min_expected)
-        base_phrase = (
-            f"microphone not connected ({rec} of {total})"
-            if disconnected_count == 1
-            else f"{disconnected_count} microphones not connected ({rec} of {total})"
-        )
-        noun = "microphone" if disconnected_count == 1 else "microphones"
-        pronoun = "it" if disconnected_count == 1 else "them"
-        if stopped_count > 0:
-            phrase = f"{base_phrase} and {stopped_count} connected/enrolled not recording"
-            status_prefix = (
-                f"reconnect the {noun} and check the recorder, "
-                "wait for the next report, then re-check with"
-            )
-            follow_action = f"reconnect {pronoun} and check the recorder before delivery"
-        else:
-            phrase = base_phrase
-            status_prefix = f"reconnect the {noun}, wait for the next report, then re-check with"
-            follow_action = f"reconnect {pronoun} before delivery"
-        return _BenchMicGap(
-            kind="disconnected",
-            count=disconnected_count,
-            phrase=phrase,
-            status_prefix=status_prefix,
-            follow_action=follow_action,
-            in_missing_json=True,
-        )
 
     raw_mics = _extract_report_microphones(server_doc)
     accounted = max(
@@ -573,65 +495,242 @@ def _diagnose_bench_microphone_gap(
         rec_count or 0,
         exp_count or 0,
     )
-    shortfall = max(0, min_expected - accounted)
-    if shortfall > 0 and rec_count is not None and exp_count is not None and rec_count >= exp_count:
-        phrase = _format_missing_microphone_phrase(
-            missing_count=shortfall,
-            rec_count=rec_count,
-            exp_count=exp_count,
-            min_expected=min_expected,
-        )
-        noun = "microphone" if shortfall == 1 else "microphones"
-        pronoun = "it" if shortfall == 1 else "them"
-        return _BenchMicGap(
-            kind="missing",
-            count=shortfall,
-            phrase=phrase,
-            status_prefix=f"connect the {noun}, wait for the next report, then re-check with",
-            follow_action=f"connect {pronoun} before delivery",
-            in_missing_json=True,
-        )
+    real_missing = missing_count if missing_count > 0 else max(0, min_expected - accounted)
+    disconnected_count = _count_disconnected_enrolled_mics(server_doc)
+    need_more_enrolled = (exp_count or 0) < min_expected or (exp_count or 0) == 0
+    not_enrolled_count = (
+        _count_connected_not_enrolled_mics(raw_mics)
+        if raw_mics is not None and need_more_enrolled
+        else 0
+    )
+    switched_off_count = (
+        _count_connected_disabled_mics(raw_mics)
+        if raw_mics is not None and need_more_enrolled
+        else 0
+    )
+    stopped_count = (
+        exp_count - rec_count
+        if rec_count is not None and exp_count is not None and rec_count < exp_count
+        else 0
+    )
 
-    if raw_mics is not None and (rec_count is None or exp_count is None or rec_count >= exp_count):
-        rec = rec_count if rec_count is not None else 0
-        not_enrolled = _count_connected_not_enrolled_mics(raw_mics)
-        switched_off = _count_connected_disabled_mics(raw_mics)
-        if not_enrolled > 0:
-            total = max((exp_count or 0) + not_enrolled + switched_off, min_expected)
+    if (
+        real_missing == 0
+        and disconnected_count == 0
+        and not_enrolled_count == 0
+        and switched_off_count == 0
+    ):
+        return None
+
+    rec = rec_count if rec_count is not None else 0
+    exp = exp_count or 0
+    active_causes = sum(
+        1
+        for n in (
+            real_missing,
+            disconnected_count,
+            not_enrolled_count,
+            switched_off_count,
+            stopped_count,
+        )
+        if n > 0
+    )
+
+    # Single-cause fast paths preserve the exact concise R6 operator wording.
+    if active_causes == 1:
+        if real_missing > 0:
+            phrase = _format_missing_microphone_phrase(
+                missing_count=real_missing,
+                rec_count=rec_count,
+                exp_count=exp_count,
+                min_expected=min_expected,
+            )
+            noun = "microphone" if real_missing == 1 else "microphones"
+            pronoun = "it" if real_missing == 1 else "them"
+            return _BenchMicGap(
+                kind="missing",
+                count=real_missing,
+                phrase=phrase,
+                status_prefix=f"connect the {noun}, wait for the next report, then re-check with",
+                follow_action=f"connect {pronoun} before delivery",
+                in_missing_json=True,
+            )
+        if disconnected_count > 0:
+            total = max(exp + disconnected_count, min_expected)
+            phrase = (
+                f"microphone not connected ({rec} of {total})"
+                if disconnected_count == 1
+                else f"{disconnected_count} microphones not connected ({rec} of {total})"
+            )
+            noun = "microphone" if disconnected_count == 1 else "microphones"
+            pronoun = "it" if disconnected_count == 1 else "them"
+            return _BenchMicGap(
+                kind="disconnected",
+                count=disconnected_count,
+                phrase=phrase,
+                status_prefix=f"reconnect the {noun}, wait for the next report, then re-check with",
+                follow_action=f"reconnect {pronoun} before delivery",
+                in_missing_json=True,
+            )
+        if not_enrolled_count > 0:
+            total = max(exp + not_enrolled_count, min_expected)
             phrase = (
                 f"microphone connected but not enrolled ({rec} of {total})"
-                if not_enrolled == 1
-                else f"{not_enrolled} microphones connected but not enrolled ({rec} of {total})"
+                if not_enrolled_count == 1
+                else (
+                    f"{not_enrolled_count} microphones connected but not enrolled "
+                    f"({rec} of {total})"
+                )
             )
-            noun = "microphone" if not_enrolled == 1 else "microphones"
-            pronoun = "it" if not_enrolled == 1 else "them"
+            noun = "microphone" if not_enrolled_count == 1 else "microphones"
+            pronoun = "it" if not_enrolled_count == 1 else "them"
             return _BenchMicGap(
                 kind="not_enrolled",
-                count=not_enrolled,
+                count=not_enrolled_count,
                 phrase=phrase,
                 status_prefix=f"enrol the {noun}, wait for the next report, then re-check with",
                 follow_action=f"enrol {pronoun} before delivery",
                 in_missing_json=False,
             )
-        if switched_off > 0:
-            total = max((exp_count or 0) + switched_off, min_expected)
-            phrase = (
-                f"microphone connected but switched off ({rec} of {total})"
-                if switched_off == 1
-                else f"{switched_off} microphones connected but switched off ({rec} of {total})"
-            )
-            noun = "microphone" if switched_off == 1 else "microphones"
-            pronoun = "it" if switched_off == 1 else "them"
-            return _BenchMicGap(
-                kind="switched_off",
-                count=switched_off,
-                phrase=phrase,
-                status_prefix=f"switch the {noun} on, wait for the next report, then re-check with",
-                follow_action=f"switch {pronoun} on before delivery",
-                in_missing_json=False,
-            )
+        total = max(exp + switched_off_count, min_expected)
+        phrase = (
+            f"microphone connected but switched off ({rec} of {total})"
+            if switched_off_count == 1
+            else f"{switched_off_count} microphones connected but switched off ({rec} of {total})"
+        )
+        noun = "microphone" if switched_off_count == 1 else "microphones"
+        pronoun = "it" if switched_off_count == 1 else "them"
+        return _BenchMicGap(
+            kind="switched_off",
+            count=switched_off_count,
+            phrase=phrase,
+            status_prefix=f"switch the {noun} on, wait for the next report, then re-check with",
+            follow_action=f"switch {pronoun} on before delivery",
+            in_missing_json=False,
+        )
 
-    return None
+    # Multi-cause composition: name every present cause and required operator step.
+    connected_inactive = not_enrolled_count + switched_off_count
+    kind: Literal["missing", "disconnected", "not_enrolled", "switched_off"]
+    phrase_parts: list[str] = []
+    if real_missing > 0:
+        kind = "missing"
+        count = real_missing
+        total = max(
+            exp + real_missing + max(disconnected_count, connected_inactive),
+            rec + real_missing,
+            min_expected,
+        )
+        phrase_parts.append(
+            _format_missing_microphone_phrase(
+                missing_count=real_missing,
+                rec_count=rec_count,
+                exp_count=exp_count,
+                min_expected=total,
+            )
+        )
+        if disconnected_count > 0:
+            phrase_parts.append(f"{disconnected_count} not connected")
+        if not_enrolled_count > 0:
+            phrase_parts.append(f"{not_enrolled_count} connected but not enrolled")
+        if switched_off_count > 0:
+            phrase_parts.append(f"{switched_off_count} connected but switched off")
+    elif disconnected_count > 0:
+        kind = "disconnected"
+        count = disconnected_count
+        total = max(exp + max(disconnected_count, connected_inactive), min_expected)
+        phrase_parts.append(
+            f"microphone not connected ({rec} of {total})"
+            if disconnected_count == 1
+            else f"{disconnected_count} microphones not connected ({rec} of {total})"
+        )
+        if not_enrolled_count > 0:
+            phrase_parts.append(f"{not_enrolled_count} connected but not enrolled")
+        if switched_off_count > 0:
+            phrase_parts.append(f"{switched_off_count} connected but switched off")
+    elif not_enrolled_count > 0:
+        kind = "not_enrolled"
+        count = not_enrolled_count
+        total = max(exp + connected_inactive, min_expected)
+        phrase_parts.append(
+            f"microphone connected but not enrolled ({rec} of {total})"
+            if not_enrolled_count == 1
+            else (f"{not_enrolled_count} microphones connected but not enrolled ({rec} of {total})")
+        )
+        if switched_off_count > 0:
+            phrase_parts.append(f"{switched_off_count} connected but switched off")
+    else:
+        kind = "switched_off"
+        count = switched_off_count
+        total = max(exp + switched_off_count, min_expected)
+        phrase_parts.append(
+            f"microphone connected but switched off ({rec} of {total})"
+            if switched_off_count == 1
+            else f"{switched_off_count} microphones connected but switched off ({rec} of {total})"
+        )
+
+    if stopped_count > 0:
+        phrase_parts.append(f"{stopped_count} connected/enrolled not recording")
+
+    is_replacement_choice = (
+        real_missing == 0
+        and disconnected_count > 0
+        and connected_inactive > 0
+        and stopped_count == 0
+        and exp + connected_inactive >= min_expected
+    )
+
+    connect_action = (
+        "connect the missing microphone"
+        if real_missing == 1
+        else f"connect the {real_missing} missing microphones"
+    )
+    reconnect_action = (
+        "reconnect the disconnected microphone"
+        if disconnected_count == 1
+        else f"reconnect the {disconnected_count} disconnected microphones"
+    )
+    enrol_action = (
+        "enrol the connected microphone"
+        if not_enrolled_count == 1
+        else f"enrol the {not_enrolled_count} connected microphones"
+    )
+    switch_adj = "switched-off" if not_enrolled_count > 0 else "connected"
+    switch_action = (
+        f"switch the {switch_adj} microphone on"
+        if switched_off_count == 1
+        else f"switch the {switched_off_count} {switch_adj} microphones on"
+    )
+
+    if is_replacement_choice:
+        connected_actions: list[str] = []
+        if not_enrolled_count > 0:
+            connected_actions.append(enrol_action)
+        if switched_off_count > 0:
+            connected_actions.append(switch_action)
+        action_text = f"{_join_english(connected_actions)} or {reconnect_action}"
+    else:
+        action_parts: list[str] = []
+        if real_missing > 0:
+            action_parts.append(connect_action)
+        if disconnected_count > 0:
+            action_parts.append(reconnect_action)
+        if not_enrolled_count > 0:
+            action_parts.append(enrol_action)
+        if switched_off_count > 0:
+            action_parts.append(switch_action)
+        if stopped_count > 0:
+            action_parts.append("check the recorder")
+        action_text = _join_english(action_parts)
+
+    return _BenchMicGap(
+        kind=kind,
+        count=count,
+        phrase=_join_english(phrase_parts),
+        status_prefix=f"{action_text}, wait for the next report, then re-check with",
+        follow_action=f"{action_text} before delivery",
+        in_missing_json=real_missing > 0 or (disconnected_count > 0 and not is_replacement_choice),
+    )
 
 
 def _format_accepted_follow_text(
