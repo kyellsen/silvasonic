@@ -2879,6 +2879,8 @@ def _stop_timer_if_still_non_missing(
             return {"action": "not_missing"}
     except _HardwareCheckLockBusyError:
         return {"action": "lock_busy"}
+    except OSError as exc:
+        return {"action": "lock_error", "detail": str(exc)}
 
 
 def verify_microphone(

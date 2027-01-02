@@ -352,6 +352,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"warning: cannot read {out_path}: {outcome.get('detail')}",
                     file=sys.stderr,
                 )
+            elif action == "lock_error":
+                print(
+                    f"warning: cannot lock {out_path}: {outcome.get('detail')}",
+                    file=sys.stderr,
+                )
         if outcome.get("microphone_status") == "fail" or outcome.get("action") == "unreadable":
             return EXIT_FAIL
         return EXIT_OK
