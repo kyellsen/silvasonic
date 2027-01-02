@@ -236,7 +236,7 @@ describe("deliveryWarnings", () => {
     }
   });
 
-  it("warns when a known enrolled microphone is disconnected or nothing records at 0/0/0 (L4)", () => {
+  it("warns when a known enrolled microphone is disconnected or listed mics do not record (L4)", () => {
     const base = makeStation();
     if (!base.report?.status) throw new Error("expected report and status");
 
@@ -272,7 +272,102 @@ describe("deliveryWarnings", () => {
       { kind: "microphones_not_recording", recording: 0, expected: 1 },
     ]);
 
-    const silentZero = makeStation({
+    const pendingOnly = makeStation({
+      state: "degraded",
+      report: {
+        ...base.report,
+        status: {
+          ...base.report.status,
+          state: "degraded",
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            missing_count: 0,
+            last_segment_at: null,
+          },
+        },
+        microphones: [
+          {
+            id: "01900000-0000-7000-8000-000000000012",
+            name: "Pending Mic",
+            enabled: true,
+            enrollment_state: "pending",
+            connection_state: "connected",
+            recording: { state: "stopped", last_segment_at: null },
+          } as never,
+        ],
+      },
+    });
+    expect(deliveryWarnings(pendingOnly)).toEqual([{ kind: "none_recording" }]);
+
+    const switchedOffOnly = makeStation({
+      state: "degraded",
+      report: {
+        ...base.report,
+        status: {
+          ...base.report.status,
+          state: "degraded",
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            missing_count: 0,
+            last_segment_at: null,
+          },
+        },
+        microphones: [
+          {
+            id: "01900000-0000-7000-8000-000000000013",
+            name: "Off Mic",
+            enabled: false,
+            enrollment_state: "enrolled",
+            connection_state: "connected",
+            recording: { state: "stopped", last_segment_at: null },
+          } as never,
+        ],
+      },
+    });
+    expect(deliveryWarnings(switchedOffOnly)).toEqual([{ kind: "none_recording" }]);
+
+    const unreportedListZero = makeStation({
+      state: "degraded",
+      report: {
+        ...base.report,
+        status: {
+          ...base.report.status,
+          state: "degraded",
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            missing_count: 0,
+            last_segment_at: null,
+          },
+        },
+        microphones: null,
+      },
+    });
+    expect(deliveryWarnings(unreportedListZero)).toEqual([{ kind: "none_recording" }]);
+
+    const previous = i18n.locale;
+    try {
+      i18n.locale = "en";
+      expect(deliveryWarningText({ kind: "none_recording" })).toBe(
+        "No microphone is recording on this station.",
+      );
+      i18n.locale = "de";
+      expect(deliveryWarningText({ kind: "none_recording" })).toBe(
+        "Auf dieser Station nimmt kein Mikrofon auf.",
+      );
+    } finally {
+      i18n.locale = previous;
+    }
+  });
+
+  it("omits none_recording for zero-microphone stations and keeps legacy reports without missing_count as on main", () => {
+    const base = makeStation();
+    if (!base.report?.status) throw new Error("expected report and status");
+
+    // Meant to run without any microphone: missing_count 0, expected 0, empty list.
+    const zeroExpected = makeStation({
       state: "degraded",
       report: {
         ...base.report,
@@ -289,21 +384,53 @@ describe("deliveryWarnings", () => {
         microphones: [],
       },
     });
-    const zeroWarnings = deliveryWarnings(silentZero);
-    expect(zeroWarnings).toEqual([{ kind: "none_recording" }]);
-    const previous = i18n.locale;
-    try {
-      i18n.locale = "en";
-      expect(deliveryWarningText({ kind: "none_recording" })).toBe(
-        "No microphone is recording on this station.",
-      );
-      i18n.locale = "de";
-      expect(deliveryWarningText({ kind: "none_recording" })).toBe(
-        "Auf dieser Station nimmt kein Mikrofon auf.",
-      );
-    } finally {
-      i18n.locale = previous;
-    }
+    expect(deliveryWarnings(zeroExpected)).toEqual([]);
+
+    // Legacy report without missing_count behaves as on main.
+    const legacyZero = makeStation({
+      state: "degraded",
+      report: {
+        ...base.report,
+        status: {
+          ...base.report.status,
+          state: "degraded",
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            last_segment_at: null,
+          },
+        },
+        microphones: [],
+      },
+    });
+    expect(deliveryWarnings(legacyZero)).toEqual([]);
+
+    const legacyDisconnected = makeStation({
+      state: "degraded",
+      report: {
+        ...base.report,
+        status: {
+          ...base.report.status,
+          state: "degraded",
+          recording: {
+            recording_count: 0,
+            expected_count: 0,
+            last_segment_at: null,
+          },
+        },
+        microphones: [
+          {
+            id: "01900000-0000-7000-8000-000000000014",
+            name: "Legacy Unplugged",
+            enabled: true,
+            enrollment_state: "enrolled",
+            connection_state: "disconnected",
+            recording: { state: "stopped", last_segment_at: null },
+          } as never,
+        ],
+      },
+    });
+    expect(deliveryWarnings(legacyDisconnected)).toEqual([]);
   });
 });
 
