@@ -478,26 +478,54 @@ def _diagnose_bench_microphone_gap(
         if rec_count is not None and exp_count is not None and rec_count < exp_count
         else 0
     )
+    disconnected_count = _count_disconnected_enrolled_mics(server_doc)
     if missing_count > 0:
+        total_min = max(min_expected, (exp_count or 0) + missing_count + disconnected_count)
         base_phrase = _format_missing_microphone_phrase(
             missing_count=missing_count,
             rec_count=rec_count,
             exp_count=exp_count,
-            min_expected=min_expected,
+            min_expected=total_min,
         )
         noun = "microphone" if missing_count == 1 else "microphones"
         pronoun = "it" if missing_count == 1 else "them"
-        if stopped_count > 0:
-            phrase = f"{base_phrase} and {stopped_count} connected/enrolled not recording"
-            status_prefix = (
-                "connect the missing microphone(s) and check the recorder, "
-                "wait for the next report, then re-check with"
-            )
-            follow_action = f"connect {pronoun} and check the recorder before delivery"
-        else:
+        if disconnected_count == 0 and stopped_count == 0:
             phrase = base_phrase
             status_prefix = f"connect the {noun}, wait for the next report, then re-check with"
             follow_action = f"connect {pronoun} before delivery"
+        else:
+            phrase_parts = [base_phrase]
+            action_parts = [
+                "connect the missing microphone"
+                if missing_count == 1
+                else f"connect the {missing_count} missing microphones"
+            ]
+            if disconnected_count > 0:
+                phrase_parts.append(
+                    "1 not connected"
+                    if disconnected_count == 1
+                    else f"{disconnected_count} not connected"
+                )
+                action_parts.append(
+                    "reconnect the disconnected microphone"
+                    if disconnected_count == 1
+                    else f"reconnect the {disconnected_count} disconnected microphones"
+                )
+            if stopped_count > 0:
+                phrase_parts.append(f"{stopped_count} connected/enrolled not recording")
+                action_parts.append("check the recorder")
+            phrase = (
+                f"{', '.join(phrase_parts[:-1])} and {phrase_parts[-1]}"
+                if len(phrase_parts) > 2
+                else " and ".join(phrase_parts)
+            )
+            action_text = (
+                f"{', '.join(action_parts[:-1])} and {action_parts[-1]}"
+                if len(action_parts) > 2
+                else " and ".join(action_parts)
+            )
+            status_prefix = f"{action_text}, wait for the next report, then re-check with"
+            follow_action = f"{action_text} before delivery"
         return _BenchMicGap(
             kind="missing",
             count=missing_count,
@@ -507,7 +535,6 @@ def _diagnose_bench_microphone_gap(
             in_missing_json=True,
         )
 
-    disconnected_count = _count_disconnected_enrolled_mics(server_doc)
     if disconnected_count > 0:
         rec = rec_count if rec_count is not None else 0
         total = max((exp_count or 0) + disconnected_count, min_expected)
