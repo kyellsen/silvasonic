@@ -5329,15 +5329,15 @@
 <tbody>
 <tr>
 <td>green</td>
-<td>every enabled microphone is recording and the clock is synchronised</td>
+<td>every expected microphone is recording, none is missing and the clock is synchronised</td>
 </tr>
 <tr>
 <td>amber</td>
-<td>a microphone is not recording, or the clock is not synchronised</td>
+<td>a microphone is missing (even when none is expected yet), fewer expected microphones record than expected, or the clock is not synchronised</td>
 </tr>
 <tr>
 <td>red</td>
-<td>no microphone is recording</td>
+<td>no microphone is recording (except when none is expected yet solely because an expected microphone is missing)</td>
 </tr>
 </tbody>
 </table>
