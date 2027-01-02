@@ -99,6 +99,15 @@ DEFAULT_LOCK_WAIT_TIMEOUT_S = 30.0
 #: Hard timeout (seconds) for the hardware bench child process (150 s + 90 s net + 30 s margin, R3).
 DEFAULT_HARDWARE_BENCH_TIMEOUT_S = 270.0
 
+#: Units stopped synchronously before removing hardware-check.json and running the bench.
+_MIC_VERIFY_STOP_UNITS: tuple[str, ...] = (
+    "silvasonic-hardware-mic-verify.timer",
+    "silvasonic-hardware-mic-verify.service",
+)
+
+#: Per-unit timeout (seconds) when stopping the delayed microphone check before the bench.
+_MIC_VERIFY_STOP_TIMEOUT_S = 30.0
+
 HardwareBenchRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 
 #: Complete ordered registry of every write kill-hook point across steps 2 to 10 (R3).
@@ -1080,8 +1089,24 @@ class SlotSwitcher:
                 "complete first-boot acceptance first",
             )
 
+    def _stop_mic_verify_before_bench(self) -> None:
+        """Stop the delayed microphone timer and service so they cannot race the bench."""
+        if self._env.stop_unit is None:
+            return
+        for unit_name in _MIC_VERIFY_STOP_UNITS:
+            try:
+                ok, detail = self._env.stop_unit(unit_name, _MIC_VERIFY_STOP_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                ok, detail = False, f"timed out after {_MIC_VERIFY_STOP_TIMEOUT_S:g} s"
+            except OSError as exc:
+                ok, detail = False, str(exc)
+            if not ok:
+                clean = sanitize_single_line(detail) or "stop failed"
+                self._emit_notice(f"could not stop {unit_name} before hardware bench: {clean}")
+
     def _run_hardware_bench(self) -> ConfirmationOutcome:
         """Execute the active hardware bench check as a bounded child process (R3, D3)."""
+        self._stop_mic_verify_before_bench()
         out_path = self._cfg.hardware_check_path
         # Remove any stale prior result so a crash or timeout can never pass on old data.
         with contextlib.suppress(OSError):

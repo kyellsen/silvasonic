@@ -50,6 +50,9 @@ RECORDING_CONFIG_MARGIN_S = 60.0
 #: Base Check 2 station health timeout (seconds, ADR-0044 §5.5).
 DEFAULT_CONFIRM_TIMEOUT_S = 600.0
 
+#: Default timeout (seconds) for stopping a systemd unit synchronously.
+DEFAULT_UNIT_STOP_TIMEOUT_S = 30.0
+
 #: Station SQLite ``PRAGMA application_id`` (``"SVSN"``, matches ``core.database.schema``).
 STATION_APPLICATION_ID = 0x5356534E
 
@@ -178,6 +181,7 @@ class ConfirmationEnvironment:
     monotonic: Callable[[], float] | None = None
     probe_usb_audio: Callable[[], UsbAudioProbe] | None = None
     count_alsa_capture_cards: Callable[[], tuple[int | None, str]] | None = None
+    stop_unit: Callable[[str, float], tuple[bool, str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +206,26 @@ def _systemctl_show(unit: str, props: list[str]) -> dict[str, str]:
             k, v = line.split("=", 1)
             out[k.strip()] = v.strip()
     return out
+
+
+def _systemctl_stop(unit: str, timeout_s: float = DEFAULT_UNIT_STOP_TIMEOUT_S) -> tuple[bool, str]:
+    """Stop ``unit`` synchronously via ``systemctl stop`` within ``timeout_s`` seconds."""
+    try:
+        proc = subprocess.run(
+            ["systemctl", "stop", unit],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {timeout_s:g} s"
+    except OSError as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+        return False, detail
+    return True, "ok"
 
 
 def _http_probe(url: str, *, accepted_codes: tuple[int, ...]) -> tuple[bool, str]:
@@ -635,6 +659,7 @@ def build_default_confirmation_environment(
         count_alsa_capture_cards=lambda: count_alsa_capture_cards(
             proc_root=proc_root, sys_root=sys_root
         ),
+        stop_unit=_systemctl_stop,
     )
 
 

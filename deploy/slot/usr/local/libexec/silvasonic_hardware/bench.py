@@ -2183,6 +2183,8 @@ def _check_microphone_inner(
     clipped_any = False
     analyzed: list[dict[str, Any]] = []
     for seg_path in segments:
+        if stop_flag is not None and stop_flag.requested:
+            break
         decode_timeout = (
             max(5.0, min(30.0, deadline_m - env.monotonic())) if deadline_m is not None else 30.0
         )
@@ -3142,6 +3144,10 @@ def verify_microphone(
             if stop.requested:
                 return {"action": "interrupted"}
 
+            # Never resurrect a document that was removed while decoding was in flight.
+            if not _hardware_check_file_exists(hardware_check_path):
+                return {"action": "no_hardware_check"}
+
             if _is_microphone_missing_check(new_mic):
                 if _is_deferred_late_arrival(new_mic):
                     new_details = new_mic.get("details")
@@ -3188,6 +3194,15 @@ def verify_microphone(
             }
     except _HardwareCheckLockBusyError:
         return {"action": "lock_busy"}
+
+
+def _hardware_check_file_exists(path: Path) -> bool:
+    """Return True iff ``path`` currently exists as a regular file (not a symlink)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
 
 
 def read_hardware_check(path: Path) -> dict[str, Any] | None:
