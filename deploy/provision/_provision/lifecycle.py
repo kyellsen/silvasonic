@@ -473,6 +473,8 @@ def _diagnose_bench_microphone_gap(
     """
     if missing_count is None:
         return None
+    if min_expected == 0 and (exp_count or 0) == 0:
+        return None
     stopped_count = (
         exp_count - rec_count
         if rec_count is not None and exp_count is not None and rec_count < exp_count
@@ -684,10 +686,10 @@ def _extract_recording_info(
                     break
 
     target = max(exp_count, min_expected)
-    if missing_count is not None and missing_count > 0:
-        is_rec = False
-    elif target == 0:
+    if target == 0:
         is_rec = not any_bad_mic
+    elif missing_count is not None and missing_count > 0:
+        is_rec = False
     else:
         is_rec = rec_count >= target and rec_count > 0 and not any_bad_mic
     return is_rec, rec_count, exp_count
@@ -3049,8 +3051,8 @@ class BatchFollowResult:
             "microphone_missing": [
                 s.station_name
                 for s in self.stations
-                if (s.missing_count is not None and s.missing_count > 0)
-                or s.microphone_in_missing_list
+                if s.microphone_in_missing_list
+                or (s.recording is False and s.missing_count is not None and s.missing_count > 0)
             ],
             "elapsed_seconds": round(self.elapsed_seconds, 4),
             "lines": list(self.lines),
@@ -3286,8 +3288,8 @@ def follow_batch_first_boots(
         missing_tracks = [
             tr
             for tr in tracks
-            if (tr.missing_count is not None and tr.missing_count > 0)
-            or (tr.mic_gap is not None and tr.mic_gap.in_missing_json)
+            if (tr.mic_gap is not None and tr.mic_gap.in_missing_json)
+            or (tr.recording is False and tr.missing_count is not None and tr.missing_count > 0)
         ]
         if missing_tracks:
             names = ", ".join(tr.clean_name for tr in missing_tracks)
