@@ -6,6 +6,7 @@ Uses fixture trees and injected clocks — zero wall-clock sleeps.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -2017,3 +2018,390 @@ class TestReview2PostRound4Findings:
         mic_good = self._mic_check(hw2)
         assert isinstance(mic_good["details"], dict)
         assert mic_good["details"].get("found_count") == 1
+
+
+# ── Round 5 Review Findings 1 & 2 (decisions.md) ────────────────────────────
+
+
+def _seed_mic_verify_baseline(
+    fx: BoardFixture,
+    *,
+    usb_audio_count: int,
+    workspaces: dict[str, dict[str, object] | None] | None = None,
+) -> Path:
+    """Seed /run/silvasonic-hardware/mic-verify.json as left by a prior arrival tick."""
+    path = fx.run_dir / "mic-verify.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "usb_audio_count": usb_audio_count,
+        "workspaces": workspaces if workspaces is not None else {},
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+class TestRound5ReviewFindings:
+    """Reproduce Round 5 Findings 1-2 (segment baseline after replug, lock_busy timer start)."""
+
+    @staticmethod
+    def _mic_check(hw_path: Path) -> dict[str, object]:
+        doc = json.loads(hw_path.read_text(encoding="utf-8"))
+        return next(c for c in doc["checks"] if c["name"] == "microphone")
+
+    @staticmethod
+    def _unplug_usb_device(fx: BoardFixture, dev: str = "1-1") -> None:
+        for p in (fx.sys_root / "bus" / "usb" / "devices").glob(f"{dev}*"):
+            shutil.rmtree(p)
+
+    @pytest.mark.parametrize(
+        ("before_kind", "after_kind", "want_status"),
+        [("constant", "sine", "ok"), ("sine", "constant", "fail")],
+    )
+    def test_f1_replug_both_directions_judged_only_on_segment_after_replug(
+        self, tmp_path: Path, before_kind: str, after_kind: str, want_status: str
+    ) -> None:
+        """Finding 1 scenarios A & B: replugged mic ignores pre-unplug segment, proves new one."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / f"r5-f1-{before_kind}-{after_kind}")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.write_segment(kind=before_kind, mtime=float(fx.btime + 60))
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=1)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
+
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        # Initial verification produces before_kind verdict (fail or ok).
+        o0 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o0["action"] == "verified", o0
+        assert self._mic_check(hw)["status"] == ("fail" if before_kind == "constant" else "ok")
+
+        # Unplug -> Recorder enters standby keeping cumulative segments_promoted.
+        self._unplug_usb_device(fx, "1-1")
+        card = next((fx.proc_root / "asound").glob("card[0-9]*"))
+        saved_card = tmp_path / f"card-{before_kind}"
+        shutil.move(str(card), str(saved_card))
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="standby", segments_promoted=5)
+
+        o1 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o1["action"] == "reset_to_missing", o1
+        assert self._mic_check(hw)["status"] == "warn"
+        baseline_path = fx.run_dir / "mic-verify.json"
+        assert baseline_path.is_file()
+
+        # Still unplugged: cheap waiting, baseline not rewritten.
+        b_mtime_unplug = baseline_path.stat().st_mtime_ns
+        o1b = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o1b["action"] == "waiting", o1b
+        assert baseline_path.stat().st_mtime_ns == b_mtime_unplug
+
+        # Replug: recording resumes with cumulative counter, NO new segment yet!
+        shutil.move(str(saved_card), str(card))
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="recording", segments_promoted=5)
+        seen.clear()
+
+        def _forbid_decode(_seg: Path) -> dict[str, object]:
+            raise AssertionError("must not decode pre-unplug segment after replug")
+
+        # Tick 1 after replug: USB count changed (0 -> 1), writes new baseline, judges nothing.
+        env_replug1 = fx.build_env()
+        env_replug1.signal_analyzer = _forbid_decode
+        o2a = verify_microphone(env_replug1, hardware_check_path=hw)
+        assert o2a["action"] == "waiting", o2a
+        assert self._mic_check(hw)["status"] == "warn"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] not in seen
+
+        # Tick 2 still with ONLY old segment: cheap waiting, no decode, no deferral used.
+        b_bytes_replug = baseline_path.read_bytes()
+        b_mtime_replug = baseline_path.stat().st_mtime_ns
+        env_replug2 = fx.build_env()
+        env_replug2.signal_analyzer = _forbid_decode
+        o2b = verify_microphone(env_replug2, hardware_check_path=hw)
+        assert o2b["action"] == "waiting", o2b
+        assert baseline_path.read_bytes() == b_bytes_replug
+        assert baseline_path.stat().st_mtime_ns == b_mtime_replug
+        mic_mid = self._mic_check(hw)
+        assert isinstance(mic_mid["details"], dict)
+        assert mic_mid["details"].get("pending_arrival_attempts") is None
+
+        # First new segment of replugged mic arrives -> verified strictly on new audio!
+        fx.write_segment(
+            kind=after_kind,
+            filename="20261229T120950Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 600),
+        )
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="recording", segments_promoted=6)
+        o3 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o3["action"] == "verified", o3
+        assert self._mic_check(hw)["status"] == want_status
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen
+
+    def test_f1_second_of_two_mics_replaced_while_first_keeps_recording(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 1 (2-mic): mic #2 replaced while mic #1 keeps recording ignores old mic #2."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r5-f1-two-mics")
+        _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="sine",
+            filename="20261229T120000Z_11223344_00000001.flac",
+            mtime=float(fx.btime + 60),
+        )
+        fx.add_usb_mic(card=2)
+        fx.set_recorder_status("0869-0389-TEST0002", state="recording", segments_promoted=3)
+        fx.write_segment(
+            "0869-0389-TEST0002",
+            kind="sine",
+            filename="20261229T120000Z_22334455_00000001.flac",
+            mtime=float(fx.btime + 60),
+        )
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=2)
+        _seed_mic_verify_baseline(fx, usb_audio_count=2, workspaces={})
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        assert verify_microphone(fx.build_env(), hardware_check_path=hw)["microphone_status"] == (
+            "ok"
+        )
+
+        # Unplug mic #2 (2 -> 1); mic #1 keeps recording and promotes newer segments.
+        self._unplug_usb_device(fx, "1-2")
+        saved_card2 = tmp_path / "card2"
+        shutil.move(str(fx.proc_root / "asound" / "card2"), str(saved_card2))
+        fx.set_recorder_status("0869-0389-TEST0002", state="standby", segments_promoted=3)
+        assert verify_microphone(fx.build_env(), hardware_check_path=hw)["action"] == (
+            "reset_to_missing"
+        )
+
+        # Mic #1 continues recording while mic #2 is away.
+        fx.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="sine",
+            filename="20261229T120100Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 120),
+        )
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="recording", segments_promoted=4)
+
+        # Replug broken replacement mic #2 (same workspace); mic #2 has NOT promoted yet.
+        shutil.move(str(saved_card2), str(fx.proc_root / "asound" / "card2"))
+        _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
+        fx.set_recorder_status("0869-0389-TEST0002", state="recording", segments_promoted=3)
+
+        # Tick 1 after replug: USB count changed (1 -> 2), sets baseline, judges nothing.
+        assert verify_microphone(fx.build_env(), hardware_check_path=hw)["action"] == "waiting"
+
+        # Mic #1 promotes yet another segment, but mic #2 still only has its pre-unplug file!
+        fx.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="sine",
+            filename="20261229T120200Z_11223344_00000003.flac",
+            mtime=float(fx.btime + 180),
+        )
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="recording", segments_promoted=5)
+        o_wait = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o_wait["action"] == "waiting", o_wait
+        assert self._mic_check(hw)["status"] == "warn"
+
+        # Now replacement mic #2 promotes its first new (stuck) segment -> caught as fail!
+        fx.write_segment(
+            "0869-0389-TEST0002",
+            kind="constant",
+            filename="20261229T120210Z_22334455_00000002.flac",
+            mtime=float(fx.btime + 190),
+        )
+        fx.set_recorder_status("0869-0389-TEST0002", state="recording", segments_promoted=4)
+        o_fail = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o_fail["action"] == "verified", o_fail
+        assert o_fail["microphone_status"] == "fail"
+        assert self._mic_check(hw)["status"] == "fail"
+
+    def test_f1_reboot_between_unplug_and_replug_sets_baseline_before_judging(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 1 (reboot): /run baseline is gone after reboot; first tick baselines only."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r5-f1-reboot")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.write_segment(kind="sine", mtime=float(fx.btime + 60))
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=1)
+        fx.cmd_handler = lambda c: subprocess.CompletedProcess(c, 0, "", "")
+
+        # Simulate reboot: /run/silvasonic-hardware/mic-verify.json does NOT exist.
+        assert not (fx.run_dir / "mic-verify.json").exists()
+
+        # First tick after boot writes baseline (usb_audio_count=1, old sine seg) and waits.
+        o1 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o1["action"] == "waiting", o1
+        assert (fx.run_dir / "mic-verify.json").is_file()
+        assert self._mic_check(hw)["status"] == "warn"
+
+        # New (constant) segment recorded after baseline -> next tick proves fail!
+        fx.write_segment(
+            kind="constant",
+            filename="20261229T121000Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 600),
+        )
+        o2 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o2["action"] == "verified", o2
+        assert o2["microphone_status"] == "fail"
+
+    def test_f1_malformed_and_symlink_baseline_handled_safely(self, tmp_path: Path) -> None:
+        """Finding 1: malformed baseline -> rewritten & waits; symlink baseline -> refused."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        # Part A: malformed JSON treated as "none" -> rewrites valid baseline and waits.
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r5-f1-malformed")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.write_segment(kind="sine", mtime=float(fx.btime + 60))
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=1)
+        fx.cmd_handler = lambda c: subprocess.CompletedProcess(c, 0, "", "")
+
+        bpath = fx.run_dir / "mic-verify.json"
+        bpath.write_text("{not valid json", encoding="utf-8")
+        o1 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o1["action"] == "waiting", o1
+        parsed = json.loads(bpath.read_text(encoding="utf-8"))
+        assert parsed["usb_audio_count"] == 1
+
+        fx.write_segment(
+            kind="constant",
+            filename="20261229T121100Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 660),
+        )
+        o2 = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert o2["action"] == "verified", o2
+        assert o2["microphone_status"] == "fail"
+
+        # Part B: symlink at mic-verify.json is refused on read and never overwritten/followed.
+        fx2, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r5-f1-symlink")
+        _add_usb_root_hub(fx2, audio_devices=("1-1",))
+        hw2 = fx2.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw2, expected_count=1)
+        fx2.cmd_handler = lambda c: subprocess.CompletedProcess(c, 0, "", "")
+
+        target = tmp_path / "outside.json"
+        target.write_text("do not touch", encoding="utf-8")
+        bpath2 = fx2.run_dir / "mic-verify.json"
+        bpath2.symlink_to(target)
+        o_sym = verify_microphone(fx2.build_env(), hardware_check_path=hw2)
+        assert o_sym["action"] == "waiting", o_sym
+        assert target.read_text(encoding="utf-8") == "do not touch"
+        assert self._mic_check(hw2)["status"] == "warn"
+
+    def test_f1_manual_bench_right_after_replug_defers_instead_of_stale_verdict(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 1 (manual bench): bench after replug defers (neither ok nor fail)."""
+        import subprocess
+
+        from silvasonic_hardware.bench import HardwareExpected, run_bench, verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r5-f1-manual-bench")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.write_segment(kind="sine", mtime=float(fx.btime + 60))
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        exp = HardwareExpected(
+            ram_gib_min=4,
+            fan=True,
+            medium="sd",
+            network=("ethernet",),
+            power="supply",
+            microphone_profile="ultramic_384_evo",
+            microphones_expected=1,
+        )
+
+        # First boot (no baseline, no prior hardware-check.json) -> ok as before.
+        first_doc = run_bench(fx.build_env(), exp, output_path=hw)
+        assert first_doc["overall"] == "ok", first_doc
+
+        # Unplug -> reset_to_missing writes baseline (usb_audio_count=0, old sine seg).
+        self._unplug_usb_device(fx, "1-1")
+        card = next((fx.proc_root / "asound").glob("card[0-9]*"))
+        saved_card = tmp_path / "card-manual"
+        shutil.move(str(card), str(saved_card))
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="standby", segments_promoted=5)
+        env_unplug = fx.build_env()
+        env_unplug.cmd_runner = lambda c: subprocess.CompletedProcess(c, 0, "", "")
+        assert verify_microphone(env_unplug, hardware_check_path=hw)["action"] == "reset_to_missing"
+
+        # Replug broken mic (no new segment yet), then run manual bench immediately!
+        shutil.move(str(saved_card), str(card))
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="recording", segments_promoted=5)
+        bench_doc = run_bench(fx.build_env(), exp, output_path=hw)
+        mic_after_bench = next(c for c in bench_doc["checks"] if c["name"] == "microphone")
+        assert mic_after_bench["status"] == "warn", mic_after_bench
+        assert mic_after_bench["details"]["code"] == "microphone_missing"
+        assert mic_after_bench["details"].get("deferred_late_arrival") is True
+        assert bench_doc["overall"] == "warn"
+
+        # Once the replugged mic promotes its new (stuck) segment -> later proof catches fail!
+        fx.write_segment(
+            kind="constant",
+            filename="20261229T121200Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 720),
+        )
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="recording", segments_promoted=6)
+        env_final = fx.build_env()
+        env_final.cmd_runner = lambda c: subprocess.CompletedProcess(c, 0, "", "")
+        final = verify_microphone(env_final, hardware_check_path=hw)
+        assert final["action"] == "verified", final
+        assert final["microphone_status"] == "fail"
+
+    def test_f2_unplug_while_manual_bench_holds_lock_starts_timer(self, tmp_path: Path) -> None:
+        """Finding 2: unplug during locked manual bench starts timer before returning lock_busy."""
+        import subprocess
+
+        from silvasonic_hardware.bench import _acquire_hardware_check_lock, verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r5-f2-lock-busy")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=1)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert self._mic_check(hw)["status"] == "ok"
+
+        seen.clear()
+        self._unplug_usb_device(fx, "1-1")
+        with _acquire_hardware_check_lock(hw, blocking=True):
+            outcome = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert outcome["action"] == "lock_busy", outcome
+        assert any(
+            cmd[:2] == ["systemctl", "start"]
+            and "--no-block" in cmd
+            and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in seen
+        ), seen
