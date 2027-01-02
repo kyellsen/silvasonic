@@ -2608,20 +2608,20 @@
         {
           "arch": "amd64",
           "archive": "debian",
-          "filename": "pool/updates/main/l/linux-signed-amd64/linux-image-6.12.123+deb13-amd64_6.12.123-1_amd64.deb",
-          "name": "linux-image-6.12.123+deb13-amd64",
-          "sha256": "b74dbe919ee222fea1c9da9ca8ef550eb6209442400c866812fee25cbeb14131",
-          "size": 108814856,
-          "version": "6.12.123-1"
+          "filename": "pool/updates/main/l/linux-signed-amd64/linux-image-6.12.124+deb13-amd64_6.12.124-1_amd64.deb",
+          "name": "linux-image-6.12.124+deb13-amd64",
+          "sha256": "2bbd8b45735cb1bf3845dd36f0cf35260cbd3ddaacba6ed30415d54363d54326",
+          "size": 108827928,
+          "version": "6.12.124-1"
         },
         {
           "arch": "amd64",
           "archive": "debian",
-          "filename": "pool/updates/main/l/linux-signed-amd64/linux-image-amd64_6.12.123-1_amd64.deb",
+          "filename": "pool/updates/main/l/linux-signed-amd64/linux-image-amd64_6.12.124-1_amd64.deb",
           "name": "linux-image-amd64",
-          "sha256": "fb738a95b4ff010c62c43e4492e7d291735bb620678996dfdf565babb4662b89",
-          "size": 1476,
-          "version": "6.12.123-1"
+          "sha256": "1ea03511413700dfe1a7b0167108ba68fef18d5adb91dc466dead71602dc61f4",
+          "size": 1468,
+          "version": "6.12.124-1"
         },
         {
           "arch": "all",
