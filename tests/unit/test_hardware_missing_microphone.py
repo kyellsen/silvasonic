@@ -2777,3 +2777,195 @@ class TestVerifyMicrophoneInterruptionAndRemoval:
             cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd
             for cmd in cmds_seen
         ), cmds_seen
+
+
+class TestVerifyMicrophoneLockedTimerStop:
+    """Stopping the mic-verify timer for a non-missing result requires the writer lock."""
+
+    def test_non_missing_does_not_stop_timer_if_bench_writes_missing_before_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """If a bench records microphone_missing before the lock is acquired, keep timer on."""
+        import subprocess
+
+        from silvasonic_hardware import bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-race-missing")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_path, expected_count=1)
+        missing_text = hw_path.read_text(encoding="utf-8")
+
+        ok_doc = json.loads(missing_text)
+        ok_doc["overall"] = "ok"
+        for item in ok_doc["checks"]:
+            if item.get("name") == "microphone":
+                item.update(
+                    status="ok",
+                    summary="1 capture device(s) verified",
+                    remedy=None,
+                    details={"expected_count": 1, "usb_audio_count": 1},
+                )
+        hw_path.write_text(json.dumps(ok_doc), encoding="utf-8")
+
+        stop_calls: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            (stop_calls.append(cmd) if "systemctl" in cmd else None)
+            or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+
+        real_probe = bench.probe_usb_audio
+
+        def _probe_while_bench_writes_missing(sys_root: Path) -> object:
+            hw_path.write_text(missing_text, encoding="utf-8")
+            return real_probe(sys_root)
+
+        monkeypatch.setattr(bench, "probe_usb_audio", _probe_while_bench_writes_missing)
+
+        outcome = bench.verify_microphone(fx.build_env(), hardware_check_path=hw_path)
+        assert outcome["action"] != "not_missing", outcome
+        assert not any(
+            cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in stop_calls
+        ), stop_calls
+
+    def test_non_missing_stops_timer_while_holding_writer_lock(self, tmp_path: Path) -> None:
+        """Stopping the timer on a non-missing document must hold the writer lock."""
+        import fcntl
+        import os
+        import subprocess
+
+        from silvasonic_hardware.bench import (
+            hardware_check_lock_path,
+            verify_microphone,
+        )
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-held-lock")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_path, expected_count=1)
+        ok_doc = json.loads(hw_path.read_text(encoding="utf-8"))
+        ok_doc["overall"] = "ok"
+        for item in ok_doc["checks"]:
+            if item.get("name") == "microphone":
+                item.update(
+                    status="ok",
+                    summary="1 capture device(s) verified",
+                    remedy=None,
+                    details={"expected_count": 1, "usb_audio_count": 1},
+                )
+        hw_path.write_text(json.dumps(ok_doc), encoding="utf-8")
+
+        lock_held_during_stop: list[bool] = []
+        lock_file = hardware_check_lock_path(hw_path)
+
+        def _check_lock_on_stop(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd:
+                if not lock_file.exists():
+                    lock_held_during_stop.append(False)
+                else:
+                    fd = os.open(lock_file, os.O_RDWR)
+                    try:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            lock_held_during_stop.append(True)
+                        else:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            lock_held_during_stop.append(False)
+                    finally:
+                        os.close(fd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        fx.cmd_handler = _check_lock_on_stop
+        outcome = verify_microphone(fx.build_env(), hardware_check_path=hw_path)
+        assert outcome["action"] == "not_missing", outcome
+        assert lock_held_during_stop == [True], lock_held_during_stop
+
+    def test_non_missing_keeps_timer_running_when_writer_lock_is_busy(self, tmp_path: Path) -> None:
+        """When the writer lock is held, a non-missing read leaves the timer running."""
+        import subprocess
+
+        from silvasonic_hardware.bench import (
+            _acquire_hardware_check_lock,
+            verify_microphone,
+        )
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-lock-busy")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_path, expected_count=1)
+        ok_doc = json.loads(hw_path.read_text(encoding="utf-8"))
+        ok_doc["overall"] = "ok"
+        for item in ok_doc["checks"]:
+            if item.get("name") == "microphone":
+                item.update(
+                    status="ok",
+                    summary="1 capture device(s) verified",
+                    remedy=None,
+                    details={"expected_count": 1, "usb_audio_count": 1},
+                )
+        hw_path.write_text(json.dumps(ok_doc), encoding="utf-8")
+
+        cmds_seen: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            cmds_seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+
+        with _acquire_hardware_check_lock(hw_path, blocking=True):
+            outcome = verify_microphone(fx.build_env(), hardware_check_path=hw_path)
+
+        assert outcome["action"] == "lock_busy", outcome
+        assert not any(
+            cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in cmds_seen
+        ), cmds_seen
+
+    def test_zero_expected_branch_requires_lock_and_fresh_read(self, tmp_path: Path) -> None:
+        """Zero-expected stop also checks the writer lock and re-reads before stopping."""
+        import fcntl
+        import os
+        import subprocess
+
+        from silvasonic_hardware.bench import (
+            _acquire_hardware_check_lock,
+            hardware_check_lock_path,
+            verify_microphone,
+        )
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-zero-expected")
+        _add_usb_root_hub(fx, audio_devices=())
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_path, expected_count=0)
+
+        cmds_seen: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            cmds_seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+        with _acquire_hardware_check_lock(hw_path, blocking=True):
+            busy = verify_microphone(fx.build_env(), hardware_check_path=hw_path)
+        assert busy["action"] == "lock_busy", busy
+        assert not any("stop" in cmd for cmd in cmds_seen), cmds_seen
+
+        lock_held: list[bool] = []
+        lock_file = hardware_check_lock_path(hw_path)
+
+        def _check_lock(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd:
+                fd = os.open(lock_file, os.O_RDWR)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        lock_held.append(True)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        lock_held.append(False)
+                finally:
+                    os.close(fd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        fx.cmd_handler = _check_lock
+        done = verify_microphone(fx.build_env(), hardware_check_path=hw_path)
+        assert done["action"] == "not_missing", done
+        assert lock_held == [True], lock_held
