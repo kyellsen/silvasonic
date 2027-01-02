@@ -2833,6 +2833,46 @@ def _run_bench_unlocked(
     return result
 
 
+def _stop_timer_if_still_non_missing(
+    env: HardwareEnvironment,
+    hardware_check_path: Path,
+) -> dict[str, Any]:
+    """Stop the mic-verify timer under the writer lock only if a fresh read stays non-missing."""
+    try:
+        lock_cm = _acquire_hardware_check_lock(hardware_check_path, blocking=False)
+        with lock_cm:
+            try:
+                fresh_doc = read_hardware_check(hardware_check_path)
+            except HardwareCheckReadError as exc:
+                if not _provisioned_mark_exists(env):
+                    env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+                return {"action": "unreadable", "detail": str(exc)}
+            if fresh_doc is None:
+                if not _provisioned_mark_exists(env):
+                    env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+                return {"action": "no_hardware_check"}
+            fresh_exp_raw = fresh_doc.get("expected")
+            fresh_expected = (
+                HardwareExpected.from_expected_dict(fresh_exp_raw)
+                if isinstance(fresh_exp_raw, dict)
+                else HardwareExpected()
+            )
+            fresh_mic = _find_microphone_check(fresh_doc)
+            if (
+                fresh_expected.microphones_expected > 0
+                and fresh_mic is not None
+                and _is_microphone_missing_check(fresh_mic[1])
+            ):
+                return {
+                    "action": "waiting",
+                    "expected_count": fresh_expected.microphones_expected,
+                }
+            env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+            return {"action": "not_missing"}
+    except _HardwareCheckLockBusyError:
+        return {"action": "lock_busy"}
+
+
 def verify_microphone(
     env: HardwareEnvironment,
     *,
@@ -2959,12 +2999,10 @@ def verify_microphone(
                         # so the next tick evaluates the unplug once the lock clears.
                         env.cmd_runner(["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT])
                         return {"action": "lock_busy"}
-        env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
-        return {"action": "not_missing"}
+        return _stop_timer_if_still_non_missing(env, hardware_check_path)
 
     if expected.microphones_expected <= 0:
-        env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
-        return {"action": "not_missing"}
+        return _stop_timer_if_still_non_missing(env, hardware_check_path)
 
     # R8: keep /run/silvasonic-hardware/status.json current whenever mic presence changes.
     _refresh_runtime_inventory_if_mic_changed(env)
