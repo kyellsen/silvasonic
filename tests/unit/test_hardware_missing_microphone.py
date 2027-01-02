@@ -2969,3 +2969,74 @@ class TestVerifyMicrophoneLockedTimerStop:
         done = verify_microphone(fx.build_env(), hardware_check_path=hw_path)
         assert done["action"] == "not_missing", done
         assert lock_held == [True], lock_held
+
+
+class TestInterruptedBenchMicrophoneCheck:
+    """An interrupted hardware bench must never record an undecoded microphone as verified."""
+
+    @pytest.mark.parametrize("sig", [None, "SIGTERM", "SIGHUP"])
+    def test_interrupted_run_bench_never_records_undecoded_microphone_as_ok(
+        self, tmp_path: Path, sig: str | None
+    ) -> None:
+        """SIGTERM or SIGHUP before check_microphone must fail the check, never report ok."""
+        import os
+        import signal
+
+        from silvasonic_hardware.bench import HardwareExpected, run_bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / f"bench-int-{sig or 'none'}")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="constant")
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+
+        env = fx.build_env()
+
+        if sig is not None:
+            sig_num = getattr(signal, sig)
+
+            def _interrupt_during_load(_dur: float, _stop: object) -> None:
+                os.kill(os.getpid(), sig_num)
+
+            env.load_runner = _interrupt_during_load
+
+        exp = HardwareExpected(
+            ram_gib_min=4,
+            fan=False,
+            medium="sd",
+            network=(),
+            power="supply",
+            microphone_profile="ultramic_384_evo",
+            microphones_expected=1,
+        )
+        doc = run_bench(env, exp, output_path=hw_path, install_signal_handlers=True)
+        mic = next(c for c in doc["checks"] if c["name"] == "microphone")
+        assert mic["status"] == "fail", mic
+        assert "verified" not in str(mic.get("summary") or "").lower(), mic
+        if sig is None:
+            assert len(mic["details"].get("segments", [])) == 1, mic
+        else:
+            assert "interrupted" in str(mic.get("summary") or "").lower(), mic
+
+    def test_interrupted_partial_microphone_check_never_marks_present_verified(
+        self, tmp_path: Path
+    ) -> None:
+        """With 1 of 2 mics present, interruption fails instead of storing found_count=1."""
+        from silvasonic_hardware.bench import HardwareExpected, StopFlag, check_microphone
+        from silvasonic_hardware.inventory import collect_inventory
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "bench-int-partial")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        env = fx.build_env()
+        stop = StopFlag()
+        stop.requested = True
+
+        res = check_microphone(
+            env,
+            collect_inventory(env),
+            HardwareExpected(microphones_expected=2, microphone_profile="ultramic_384_evo"),
+            stop_flag=stop,
+        )
+        assert res["status"] == "fail", res
+        assert "interrupted" in str(res.get("summary") or "").lower(), res
