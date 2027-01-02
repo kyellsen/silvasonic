@@ -102,6 +102,9 @@ MIC_VERIFY_BUDGET_SECONDS = 90.0
 #: Bounded wait for ALSA capture card registration after a USB audio device appears (Finding 1).
 MIC_ALSA_SETTLE_MAX_SECONDS = 15.0
 
+#: Max consecutive verify-microphone ticks to defer an unready newly arrived mic (Review 2 F1).
+MIC_VERIFY_MAX_DEFER_ATTEMPTS = 2
+
 
 class _HardwareCheckLockBusyError(RuntimeError):
     """Raised when a non-blocking hardware-check writer lock is already held."""
@@ -208,6 +211,22 @@ def _recorded_missing_found_count(mic_check: dict[str, Any]) -> int:
         if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
             return raw
     return 0
+
+
+def _pending_arrival_attempts(mic_check: dict[str, Any]) -> int:
+    """Return how many consecutive verify ticks already deferred a newly arrived mic."""
+    details = mic_check.get("details")
+    if isinstance(details, dict):
+        raw = details.get("pending_arrival_attempts")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+            return raw
+    return 0
+
+
+def _is_deferred_late_arrival(mic_check: dict[str, Any]) -> bool:
+    """Return True if ``mic_check`` recorded a deferred late-arriving microphone."""
+    details = mic_check.get("details")
+    return isinstance(details, dict) and bool(details.get("deferred_late_arrival"))
 
 
 def _provisioned_mark_exists(env: HardwareEnvironment) -> bool:
@@ -1591,6 +1610,7 @@ def check_microphone(
     stop_flag: StopFlag | None = None,
     deadline_m: float | None = None,
     initial_usb_audio_count: int | None = None,
+    defer_unready_arrival: bool = False,
 ) -> dict[str, Any]:
     """Verify capture count, profile USB match, and promoted segment audio signal (R2, D5, R4)."""
     result, usb_probe = _check_microphone_inner(
@@ -1600,6 +1620,7 @@ def check_microphone(
         stop_flag=stop_flag,
         deadline_m=deadline_m,
         initial_usb_audio_count=initial_usb_audio_count,
+        defer_unready_arrival=defer_unready_arrival,
     )
     if result.get("status") != "skipped":
         probe = usb_probe if usb_probe is not None else probe_usb_audio(env.sys_root)
@@ -1618,6 +1639,7 @@ def _check_microphone_inner(
     stop_flag: StopFlag | None = None,
     deadline_m: float | None = None,
     initial_usb_audio_count: int | None = None,
+    defer_unready_arrival: bool = False,
 ) -> tuple[dict[str, Any], Any]:
     """Inner implementation returning ``(check_dict, last_usb_probe)``."""
     if expected.microphones_expected == 0:
@@ -1652,9 +1674,11 @@ def _check_microphone_inner(
     found_count = len(devices)
     usb_probe = probe_usb_audio(env.sys_root)
 
-    # Finding 1 / Review 1 F3: if fewer capture cards than expected exist while a USB audio
-    # device has just arrived and ALSA capture enumeration is still catching up, wait bounded
-    # before declaring a driver defect (or defer if bench budget ran out).
+    # Finding 1 / Review 1 F3 / Review 2 F1: if fewer capture cards than expected exist while a
+    # USB audio device has just arrived and ALSA capture enumeration is still catching up, wait
+    # bounded before declaring a driver defect (or defer when bench budget ran out / bounded
+    # verify-microphone retries remain).
+    alsa_late_arrival_deferred = False
     if (
         found_count < expected.microphones_expected
         and usb_probe.readable
@@ -1694,25 +1718,28 @@ def _check_microphone_inner(
             and usb_probe.audio_device_count > found_count
             and initial_usb_audio_count is not None
             and usb_probe.audio_device_count > initial_usb_audio_count
-            and alsa_budget_cut_short
+            and found_count >= initial_usb_audio_count
+            and (alsa_budget_cut_short or defer_unready_arrival)
         ):
-            missing_cnt = max(1, expected.microphones_expected - found_count)
-            return (
-                _make_check(
-                    "microphone",
-                    "warn",
-                    "microphone arrived late during bench; verification deferred",
-                    remedy="connect the microphone; recording starts by itself",
-                    details={
-                        "code": "microphone_missing",
-                        "expected_count": expected.microphones_expected,
-                        "found_count": found_count,
-                        "missing_count": missing_cnt,
-                        "deferred_late_arrival": True,
-                    },
-                ),
-                usb_probe,
-            )
+            if found_count == 0:
+                missing_cnt = max(1, expected.microphones_expected - found_count)
+                return (
+                    _make_check(
+                        "microphone",
+                        "warn",
+                        "microphone arrived late during bench; verification deferred",
+                        remedy="connect the microphone; recording starts by itself",
+                        details={
+                            "code": "microphone_missing",
+                            "expected_count": expected.microphones_expected,
+                            "found_count": 0,
+                            "missing_count": missing_cnt,
+                            "deferred_late_arrival": True,
+                        },
+                    ),
+                    usb_probe,
+                )
+            alsa_late_arrival_deferred = True
 
     if found_count > expected.microphones_expected:
         return (
@@ -1731,7 +1758,8 @@ def _check_microphone_inner(
         )
 
     if (
-        found_count < expected.microphones_expected
+        not alsa_late_arrival_deferred
+        and found_count < expected.microphones_expected
         and usb_probe.readable
         and usb_probe.audio_device_count is not None
         and usb_probe.audio_device_count > found_count
@@ -1961,7 +1989,7 @@ def _check_microphone_inner(
         if peak >= CLIP_PEAK_THRESHOLD and clip_ratio >= CLIP_RATIO_THRESHOLD:
             clipped_any = True
 
-    if late_arrival_deferred:
+    if late_arrival_deferred or alsa_late_arrival_deferred:
         missing_cnt = max(1, expected.microphones_expected - len(segments))
         return (
             _make_check(
@@ -2560,6 +2588,11 @@ def verify_microphone(
                                 return {"action": "not_missing"}
                             found_cnt = fresh_usb.audio_device_count
                             missing_cnt = fresh_expected.microphones_expected - found_cnt
+                            # Review 2 F2: after a fail with >1 devices, we do not know which one
+                            # was unplugged; set found_count=0 so remaining devices are re-verified.
+                            verified_remaining = (
+                                0 if fresh_mic[1].get("status") == "fail" else found_cnt
+                            )
                             missing_check = _make_check(
                                 "microphone",
                                 "warn",
@@ -2569,7 +2602,7 @@ def verify_microphone(
                                 details={
                                     "code": "microphone_missing",
                                     "expected_count": fresh_expected.microphones_expected,
-                                    "found_count": found_cnt,
+                                    "found_count": verified_remaining,
                                     "missing_count": missing_cnt,
                                     "usb_audio_count": found_cnt,
                                 },
@@ -2670,15 +2703,22 @@ def verify_microphone(
                 return {"action": "lock_busy"}
 
     # R5 cheap check: inspect Recorder runtime status JSON only (zero decode, zero release Python).
-    # Review 1 F1: verify once more Recorders are ready than already checked (not only when all
-    # expected Recorders are present), so a single arriving mic of 2 is proved right away.
+    # Review 1 F1 / Review 2 F1: verify once more Recorders are ready than already checked, or
+    # when a prior tick deferred an unready newly arrived device (bounded by max defer attempts).
+    has_pending_arrival = (
+        _is_deferred_late_arrival(found_mic[1]) or _pending_arrival_attempts(found_mic[1]) > 0
+    )
     snaps = _snapshot_recorders(env)
     ready_count = sum(
         1
         for st in snaps.values()
         if st.get("state") == "recording" and int(st.get("segments_promoted") or 0) >= 1
     )
-    if ready_count <= recorded_checked and ready_count < expected.microphones_expected:
+    if (
+        not has_pending_arrival
+        and ready_count <= recorded_checked
+        and ready_count < expected.microphones_expected
+    ):
         return {
             "action": "waiting",
             "expected_count": expected.microphones_expected,
@@ -2706,6 +2746,9 @@ def verify_microphone(
                 if isinstance(fresh_exp_raw, dict)
                 else expected
             )
+            fresh_checked = _recorded_missing_found_count(fresh_mic[1])
+            prior_defer_attempts = _pending_arrival_attempts(fresh_mic[1])
+            allow_defer = prior_defer_attempts < MIC_VERIFY_MAX_DEFER_ATTEMPTS
 
             stop = StopFlag()
             prev_handlers: dict[signal.Signals, Any] = {}
@@ -2722,6 +2765,8 @@ def verify_microphone(
                     fresh_expected,
                     stop_flag=stop,
                     deadline_m=env.monotonic() + MIC_VERIFY_BUDGET_SECONDS,
+                    initial_usb_audio_count=fresh_checked if allow_defer else None,
+                    defer_unready_arrival=allow_defer,
                 )
             finally:
                 for sig, prev in prev_handlers.items():
@@ -2733,6 +2778,10 @@ def verify_microphone(
                 return {"action": "interrupted"}
 
             if _is_microphone_missing_check(new_mic):
+                if _is_deferred_late_arrival(new_mic):
+                    new_details = new_mic.get("details")
+                    if isinstance(new_details, dict):
+                        new_details["pending_arrival_attempts"] = prior_defer_attempts + 1
                 if new_mic == fresh_mic[1]:
                     _refresh_runtime_inventory_if_mic_changed(env)
                     return {
