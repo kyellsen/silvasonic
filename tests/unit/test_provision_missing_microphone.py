@@ -24,7 +24,7 @@ def _station_doc(
     name: str = "Meadow North",
     lifecycle: str = "prepared",
     state: str = "degraded",
-    last_report_at: str = "2027-01-02T00:05:00Z",
+    last_report_at: str = "2099-01-02T00:05:00Z",
     recording_count: int = 0,
     expected_count: int = 0,
     missing_count: int | None = 1,
@@ -169,7 +169,7 @@ class TestProvisionMissingMicrophoneR6:
                 return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
             return 200, {}, json.dumps({"items": docs, "next_cursor": None}).encode("utf-8")
 
-        now_dt = dt.datetime(2027, 1, 2, 0, 12, 0, tzinfo=dt.UTC)
+        now_dt = dt.datetime(2099, 1, 2, 0, 12, 0, tzinfo=dt.UTC)
         report = lifecycle.inspect_batch_status(
             batch_file,
             fleet_admin_url="https://fleet-admin.example.invalid",
@@ -452,7 +452,7 @@ class TestProvisionMissingMicrophoneR6:
             batch_file,
             fleet_admin_url="https://fleet-admin.example.invalid",
             fleet_transport=_transport,
-            now=dt.datetime(2027, 1, 2, 0, 12, 0, tzinfo=dt.UTC),
+            now=dt.datetime(2099, 1, 2, 0, 12, 0, tzinfo=dt.UTC),
         )
         formatted = lifecycle.format_status_report(report)
         assert "no, missing (0/2)" in formatted
@@ -526,7 +526,7 @@ class TestProvisionMissingMicrophoneR6:
             fleet_admin_url="https://fleet-admin.example.invalid",
             fleet_transport=_transport,
             confirm_fn=lambda _p: "y",
-            now=dt.datetime(2027, 1, 2, 0, 12, 0, tzinfo=dt.UTC),
+            now=dt.datetime(2099, 1, 2, 0, 12, 0, tzinfo=dt.UTC),
         )
         assert deliver_res.exit_code == lifecycle.EXIT_ATTENTION
         outcomes = {o.name: o for o in deliver_res.outcomes}
@@ -671,3 +671,181 @@ class TestProvisionMissingMicrophoneR6:
             for line in batch_lines
         ), batch_lines
         assert bres.to_dict()["microphone_missing"] == ["Unplugged Bench", "Shortfall Bench"]
+
+    @pytest.mark.parametrize(
+        ("enabled", "enrolment", "expected_state", "expected_step"),
+        [
+            (True, "pending", "not enrolled", "enrol"),
+            (True, "ignored", "not enrolled", "enrol"),
+            (False, "enrolled", "switched off", "switch"),
+        ],
+    )
+    def test_known_plugged_in_mic_is_not_missing(
+        self,
+        tmp_path: Path,
+        enabled: bool,
+        enrolment: str,
+        expected_state: str,
+        expected_step: str,
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [("Bench", 1)])
+        doc = _station_doc(
+            sids["Bench"],
+            name="Bench",
+            missing_count=0,
+            slot="b",
+            slot_accepted=True,
+            microphones=[
+                {
+                    "id": "01900000-0000-7000-8000-000000000001",
+                    "name": "Mic",
+                    "enabled": enabled,
+                    "enrollment_state": enrolment,
+                    "connection_state": "connected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                }
+            ],
+        )
+
+        def _transport(
+            _method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            if f"/stations/{sids['Bench']}" in url:
+                return 200, {}, json.dumps(doc).encode("utf-8")
+            return 200, {}, json.dumps({"items": [doc], "next_cursor": None}).encode("utf-8")
+
+        now_dt = dt.datetime(2099, 1, 2, 0, 12, tzinfo=dt.UTC)
+        status_rep = lifecycle.inspect_batch_status(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            now=now_dt,
+        )
+        status_action = (status_rep.stations[0].action or "").lower()
+        assert "missing" not in status_action
+        assert "connect the" not in status_action
+        assert expected_state in status_action
+        assert expected_step in status_action
+
+        deliver_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            confirm_fn=lambda _p: "y",
+            now=now_dt,
+        )
+        assert deliver_res.outcomes[0].status == "stayed_behind"
+        deliver_reason = (deliver_res.outcomes[0].reason or "").lower()
+        assert "missing" not in deliver_reason
+        assert "connect the" not in deliver_reason
+        assert expected_state in deliver_reason
+        assert expected_step in deliver_reason
+
+        single_lines: list[str] = []
+        single_res = lifecycle.follow_station_first_boot(
+            station_name="Bench",
+            station_id=sids["Bench"],
+            host="silvasonic-bench",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=1,
+            fleet_transport=_transport,
+            progress_fn=single_lines.append,
+            install_sigint_handler=False,
+        )
+        assert single_res.outcome == "accepted"
+        assert any(
+            "accepted," in line.lower()
+            and expected_state in line.lower()
+            and expected_step in line.lower()
+            and "missing" not in line.lower()
+            and "connect it" not in line.lower()
+            and "connect them" not in line.lower()
+            for line in single_lines
+        ), single_lines
+
+        batch_lines: list[str] = []
+        bres = lifecycle.follow_batch_first_boots(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            progress_fn=batch_lines.append,
+            install_sigint_handler=False,
+        )
+        assert bres.outcome == "accepted"
+        assert bres.to_dict()["microphone_missing"] == []
+        assert not any("missing" in line.lower() for line in batch_lines), batch_lines
+        assert not any(
+            "connect it" in line.lower() or "connect before delivery" in line.lower()
+            for line in batch_lines
+        ), batch_lines
+        assert any(
+            "Batch b-mic2:" in line
+            and "Bench" in line
+            and expected_state in line.lower()
+            and expected_step in line.lower()
+            for line in batch_lines
+        ), batch_lines
+
+    def test_switched_off_unplugged_mic_is_accounted_and_not_missing(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [("Off Bench", 1)])
+        doc = _station_doc(
+            sids["Off Bench"],
+            name="Off Bench",
+            missing_count=0,
+            slot="b",
+            slot_accepted=True,
+            microphones=[
+                {
+                    "id": "01900000-0000-7000-8000-000000000001",
+                    "name": "Mic",
+                    "enabled": False,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "disconnected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                }
+            ],
+        )
+
+        def _transport(
+            _method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            return 200, {}, json.dumps({"items": [doc], "next_cursor": None}).encode("utf-8")
+
+        deliver_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            confirm_fn=lambda _p: "y",
+            now=dt.datetime(2099, 1, 2, 0, 12, tzinfo=dt.UTC),
+        )
+        assert deliver_res.outcomes[0].status == "stayed_behind"
+        assert "missing" not in (deliver_res.outcomes[0].reason or "").lower()
+
+        bres = lifecycle.follow_batch_first_boots(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            install_sigint_handler=False,
+        )
+        assert bres.to_dict()["microphone_missing"] == []
