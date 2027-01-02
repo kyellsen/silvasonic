@@ -2686,3 +2686,94 @@ class TestPostRound5Review1Findings:
                 run_bench(fx.build_env(), exp, output_path=hw)
         elapsed = fx.clock.monotonic() - t0
         assert 0.0 < elapsed < 30.0, f"expected bounded lock wait < 30 s, waited {elapsed} s"
+
+
+class TestVerifyMicrophoneInterruptionAndRemoval:
+    """Interrupted or superseded verify_microphone runs never write stale results."""
+
+    def test_verify_microphone_interrupted_during_decode_writes_nothing(
+        self, tmp_path: Path
+    ) -> None:
+        """SIGTERM delivered while decoding leaves hardware-check.json and timer untouched."""
+        import os
+        import signal
+        import subprocess
+
+        from silvasonic_hardware.bench import (
+            MIC_VERIFY_BASELINE_FILENAME,
+            verify_microphone,
+        )
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "sigterm-clean-decode")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_path)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
+        before_bytes = hw_path.read_bytes()
+
+        cmds_seen: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            cmds_seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+        env = fx.build_env()
+
+        def _interrupted_analyzer(_seg: Path) -> dict[str, object]:
+            os.kill(os.getpid(), signal.SIGTERM)
+            return {
+                "sample_rate": 384000,
+                "channels": 1,
+                "samples": 384000,
+                "peak": 0.2,
+                "rms": 0.05,
+                "clip_ratio": 0.0,
+            }
+
+        env.signal_analyzer = _interrupted_analyzer
+        outcome = verify_microphone(env, hardware_check_path=hw_path, install_signal_handlers=True)
+        assert outcome["action"] == "interrupted", outcome
+        assert hw_path.read_bytes() == before_bytes
+        assert (fx.run_dir / MIC_VERIFY_BASELINE_FILENAME).is_file()
+        assert not any(
+            cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in cmds_seen
+        ), cmds_seen
+
+    def test_verify_microphone_does_not_resurrect_unlinked_hardware_check(
+        self, tmp_path: Path
+    ) -> None:
+        """If hardware-check.json disappears while decoding, verify_microphone writes nothing."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "unlinked-mid-decode")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_path)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
+
+        cmds_seen: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            cmds_seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+        env = fx.build_env()
+
+        def _unlink_during_decode(_seg: Path) -> dict[str, object]:
+            hw_path.unlink()
+            return {
+                "sample_rate": 384000,
+                "channels": 1,
+                "samples": 384000,
+                "peak": 0.2,
+                "rms": 0.05,
+                "clip_ratio": 0.0,
+            }
+
+        env.signal_analyzer = _unlink_during_decode
+        outcome = verify_microphone(env, hardware_check_path=hw_path)
+        assert outcome["action"] == "no_hardware_check", outcome
+        assert not hw_path.exists()
+        assert not any(
+            cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in cmds_seen
+        ), cmds_seen

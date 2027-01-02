@@ -1387,3 +1387,157 @@ class TestReview2SlotFindings:
         ]
         assert mic_notice_indices, f"missing-mic notice not emitted: {events}"
         assert all(idx < arm_idx for idx in mic_notice_indices), events
+
+
+class TestSwitcherStopsMicVerifyBeforeBench:
+    """Switcher stops mic-verify timer and service before removing hardware-check.json."""
+
+    def test_bench_stops_timer_then_service_before_removing_hardware_check(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Order must be: stop timer (30 s), stop service (30 s), remove file, run bench."""
+        import subprocess
+
+        h = _make_provisioned_harness(
+            tmp_path / "stop-order", microphones_expected=1, with_recorder=True
+        )
+        sw = h.make_switcher()
+        hw_path = sw._cfg.hardware_check_path
+        hw_path.parent.mkdir(parents=True, exist_ok=True)
+        hw_path.write_text('{"schema_version": 1, "checks": []}\n', encoding="utf-8")
+
+        events: list[tuple[str, ...]] = []
+        notices: list[str] = []
+        sw._cfg.notice_sink = notices.append
+
+        def _stop_unit(unit: str, timeout_s: float) -> tuple[bool, str]:
+            events.append(("stop", unit, str(timeout_s), f"hw_exists={hw_path.exists()}"))
+            return True, "ok"
+
+        sw._env.stop_unit = _stop_unit
+
+        orig_unlink = Path.unlink
+
+        def _tracking_unlink(self_path: Path, missing_ok: bool = False) -> None:
+            if self_path == hw_path:
+                events.append(("unlink", self_path.name))
+            orig_unlink(self_path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", _tracking_unlink)
+
+        orig_runner = sw._cfg.hardware_bench_runner
+        assert orig_runner is not None
+
+        def _tracking_runner(cmd: list[str], timeout_s: float) -> subprocess.CompletedProcess[str]:
+            events.append(("bench", f"hw_exists={hw_path.exists()}"))
+            return orig_runner(cmd, timeout_s)
+
+        sw._cfg.hardware_bench_runner = _tracking_runner
+
+        outcome = sw._run_hardware_bench()
+        assert outcome.ok is True, outcome
+        assert notices == []
+        assert events == [
+            ("stop", "silvasonic-hardware-mic-verify.timer", "30.0", "hw_exists=True"),
+            ("stop", "silvasonic-hardware-mic-verify.service", "30.0", "hw_exists=True"),
+            ("unlink", "hardware-check.json"),
+            ("bench", "hw_exists=False"),
+        ], events
+
+    def test_failing_stop_logs_one_line_and_bench_continues(self, tmp_path: Path) -> None:
+        """A failing stop (e.g. unit absent on an older slot) logs one line and runs the bench."""
+        h = _make_provisioned_harness(
+            tmp_path / "stop-fail", microphones_expected=1, with_recorder=True
+        )
+        sw = h.make_switcher()
+        notices: list[str] = []
+        sw._cfg.notice_sink = notices.append
+
+        stopped: list[str] = []
+
+        def _failing_stop(unit: str, _timeout_s: float) -> tuple[bool, str]:
+            stopped.append(unit)
+            return False, f"Unit {unit} not loaded.\ndetail line"
+
+        sw._env.stop_unit = _failing_stop
+
+        outcome = sw._run_hardware_bench()
+        assert outcome.ok is True, outcome
+        assert stopped == [
+            "silvasonic-hardware-mic-verify.timer",
+            "silvasonic-hardware-mic-verify.service",
+        ]
+        assert len(notices) == 2, notices
+        assert all("\n" not in msg for msg in notices), notices
+        assert "silvasonic-hardware-mic-verify.timer" in notices[0]
+        assert "silvasonic-hardware-mic-verify.service" in notices[1]
+
+    def test_timed_out_stop_logs_one_line_and_bench_continues(self, tmp_path: Path) -> None:
+        """A timed-out stop logs one line and allows the bench to continue."""
+        import subprocess
+
+        h = _make_provisioned_harness(
+            tmp_path / "stop-timeout", microphones_expected=1, with_recorder=True
+        )
+        sw = h.make_switcher()
+        notices: list[str] = []
+        sw._cfg.notice_sink = notices.append
+
+        stopped: list[str] = []
+
+        def _timeout_stop(unit: str, timeout_s: float) -> tuple[bool, str]:
+            stopped.append(unit)
+            if unit.endswith(".timer"):
+                return False, f"timed out after {timeout_s:g} s"
+            raise subprocess.TimeoutExpired(["systemctl", "stop", unit], timeout_s)
+
+        sw._env.stop_unit = _timeout_stop
+
+        outcome = sw._run_hardware_bench()
+        assert outcome.ok is True, outcome
+        assert stopped == [
+            "silvasonic-hardware-mic-verify.timer",
+            "silvasonic-hardware-mic-verify.service",
+        ]
+        assert len(notices) == 2, notices
+        assert all("\n" not in msg for msg in notices), notices
+        assert "silvasonic-hardware-mic-verify.timer" in notices[0]
+        assert "silvasonic-hardware-mic-verify.service" in notices[1]
+
+    def test_default_confirmation_env_stop_unit_handles_ok_failure_and_timeout(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Default ConfirmationEnvironment.stop_unit invokes systemctl stop with a timeout."""
+        import subprocess
+
+        from silvasonic_slot import confirm as confirm_mod
+
+        env = confirm_mod.build_default_confirmation_environment(data_dir=tmp_path)
+        assert env.stop_unit is not None
+
+        seen: list[tuple[list[str], float | None]] = []
+
+        def _fake_ok(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen.append((cmd, kwargs.get("timeout")))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(confirm_mod.subprocess, "run", _fake_ok)
+        ok, _detail = env.stop_unit("silvasonic-hardware-mic-verify.timer", 30.0)
+        assert ok is True
+        assert seen == [(["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"], 30.0)]
+
+        def _fake_fail(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 5, "", "Unit not loaded.\n")
+
+        monkeypatch.setattr(confirm_mod.subprocess, "run", _fake_fail)
+        ok_fail, detail_fail = env.stop_unit("silvasonic-hardware-mic-verify.service", 30.0)
+        assert ok_fail is False
+        assert "not loaded" in detail_fail.lower()
+
+        def _fake_timeout(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 30.0))
+
+        monkeypatch.setattr(confirm_mod.subprocess, "run", _fake_timeout)
+        ok_to, detail_to = env.stop_unit("silvasonic-hardware-mic-verify.service", 30.0)
+        assert ok_to is False
+        assert "30" in detail_to
