@@ -1153,3 +1153,108 @@ class TestProvisionMissingMicrophoneR6:
         assert not any("before delivery" in line for line in batch_lines), batch_lines
         assert not any("Batch b-mic2:" in line for line in batch_lines), batch_lines
         assert bres.to_dict()["microphone_missing"] == []
+
+    def test_missing_microphone_also_names_disconnected_enrolled_microphone(
+        self, tmp_path: Path
+    ) -> None:
+        from _provision import lifecycle
+
+        batch_file, sids = _setup_batch(tmp_path, [("Both Absent", 2)])
+        doc = _station_doc(
+            sids["Both Absent"],
+            name="Both Absent",
+            state="degraded",
+            recording_count=0,
+            expected_count=0,
+            missing_count=1,
+            slot="b",
+            slot_accepted=True,
+            microphones=[
+                {
+                    "id": "01900000-0000-7000-8000-000000000001",
+                    "name": "Known Unplugged",
+                    "enabled": True,
+                    "enrollment_state": "enrolled",
+                    "connection_state": "disconnected",
+                    "recording": {"state": "stopped", "last_segment_at": None},
+                }
+            ],
+        )
+
+        def _transport(
+            _method: str,
+            url: str,
+            _headers: Mapping[str, str],
+            _body: bytes | None,
+            _timeout: float,
+        ) -> tuple[int, Mapping[str, str], bytes]:
+            if "/alerts" in url:
+                return 200, {}, json.dumps({"items": [], "next_cursor": None}).encode("utf-8")
+            if f"/stations/{sids['Both Absent']}" in url:
+                return 200, {}, json.dumps(doc).encode("utf-8")
+            return 200, {}, json.dumps({"items": [doc], "next_cursor": None}).encode("utf-8")
+
+        now_dt = dt.datetime(2099, 1, 2, 0, 12, tzinfo=dt.UTC)
+        status_rep = lifecycle.inspect_batch_status(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            now=now_dt,
+        )
+        status_action = (status_rep.stations[0].action or "").lower()
+        assert "microphone missing (0 of 2)" in status_action
+        assert "not connected" in status_action
+        assert "reconnect" in status_action
+
+        deliver_res = lifecycle.deliver_batch(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            confirm_fn=lambda _p: "y",
+            now=now_dt,
+        )
+        assert deliver_res.outcomes[0].status == "stayed_behind"
+        deliver_reason = (deliver_res.outcomes[0].reason or "").lower()
+        assert "microphone missing (0 of 2)" in deliver_reason
+        assert "not connected" in deliver_reason
+        assert "reconnect" in deliver_reason
+
+        single_lines: list[str] = []
+        single_res = lifecycle.follow_station_first_boot(
+            station_name="Both Absent",
+            station_id=sids["Both Absent"],
+            host="silvasonic-both-absent",
+            written_at="2027-01-01T00:00:00Z",
+            fleet_url="https://fleet.example.invalid",
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            token_status="minted",
+            min_expected_mics=2,
+            fleet_transport=_transport,
+            progress_fn=single_lines.append,
+            install_sigint_handler=False,
+        )
+        assert single_res.outcome == "accepted"
+        assert any(
+            "accepted," in line.lower()
+            and "microphone missing (0 of 2)" in line.lower()
+            and "not connected" in line.lower()
+            and "reconnect" in line.lower()
+            for line in single_lines
+        ), single_lines
+
+        batch_lines: list[str] = []
+        bres = lifecycle.follow_batch_first_boots(
+            batch_file,
+            fleet_admin_url="https://fleet-admin.example.invalid",
+            fleet_transport=_transport,
+            progress_fn=batch_lines.append,
+            install_sigint_handler=False,
+        )
+        assert bres.outcome == "accepted"
+        assert bres.to_dict()["microphone_missing"] == ["Both Absent"]
+        assert any(
+            "Both Absent: accepted," in line
+            and "microphone missing (0 of 2)" in line.lower()
+            and "not connected" in line.lower()
+            for line in batch_lines
+        ), batch_lines
