@@ -132,7 +132,7 @@ def read_slot_status(path: Path) -> v1.StationSlot | None:
         return None
     try:
         doc = json.loads(raw.decode("utf-8"))
-    except ValueError, RecursionError:
+    except UnicodeDecodeError, json.JSONDecodeError:
         return None
     if not isinstance(doc, dict):
         return None
