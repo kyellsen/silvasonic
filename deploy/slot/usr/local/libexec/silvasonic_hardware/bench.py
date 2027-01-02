@@ -2183,6 +2183,16 @@ def _check_microphone_inner(
     clipped_any = False
     analyzed: list[dict[str, Any]] = []
     for seg_path in segments:
+        if stop_flag is not None and stop_flag.requested:
+            return (
+                _make_check(
+                    "microphone",
+                    "fail",
+                    "microphone check interrupted by termination signal",
+                    remedy="re-run 'silvasonic-hardware bench' to complete the microphone check",
+                ),
+                usb_probe,
+            )
         decode_timeout = (
             max(5.0, min(30.0, deadline_m - env.monotonic())) if deadline_m is not None else 30.0
         )
@@ -2831,6 +2841,48 @@ def _run_bench_unlocked(
     return result
 
 
+def _stop_timer_if_still_non_missing(
+    env: HardwareEnvironment,
+    hardware_check_path: Path,
+) -> dict[str, Any]:
+    """Stop the mic-verify timer under the writer lock only if a fresh read stays non-missing."""
+    try:
+        lock_cm = _acquire_hardware_check_lock(hardware_check_path, blocking=False)
+        with lock_cm:
+            try:
+                fresh_doc = read_hardware_check(hardware_check_path)
+            except HardwareCheckReadError as exc:
+                if not _provisioned_mark_exists(env):
+                    env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+                return {"action": "unreadable", "detail": str(exc)}
+            if fresh_doc is None:
+                if not _provisioned_mark_exists(env):
+                    env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+                return {"action": "no_hardware_check"}
+            fresh_exp_raw = fresh_doc.get("expected")
+            fresh_expected = (
+                HardwareExpected.from_expected_dict(fresh_exp_raw)
+                if isinstance(fresh_exp_raw, dict)
+                else HardwareExpected()
+            )
+            fresh_mic = _find_microphone_check(fresh_doc)
+            if (
+                fresh_expected.microphones_expected > 0
+                and fresh_mic is not None
+                and _is_microphone_missing_check(fresh_mic[1])
+            ):
+                return {
+                    "action": "waiting",
+                    "expected_count": fresh_expected.microphones_expected,
+                }
+            env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
+            return {"action": "not_missing"}
+    except _HardwareCheckLockBusyError:
+        return {"action": "lock_busy"}
+    except OSError as exc:
+        return {"action": "lock_error", "detail": str(exc)}
+
+
 def verify_microphone(
     env: HardwareEnvironment,
     *,
@@ -2936,6 +2988,8 @@ def verify_microphone(
                             updated_doc = dict(fresh_doc)
                             updated_doc["checks"] = updated_checks
                             updated_doc["overall"] = _overall_from_checks(updated_checks)
+                            if not _hardware_check_file_exists(hardware_check_path):
+                                return {"action": "no_hardware_check"}
                             write_json_atomic_0644(hardware_check_path, updated_doc)
                             # Start the timer before capturing the baseline so an interruption or
                             # OOM during baseline scan cannot leave the timer stopped.
@@ -2957,12 +3011,10 @@ def verify_microphone(
                         # so the next tick evaluates the unplug once the lock clears.
                         env.cmd_runner(["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT])
                         return {"action": "lock_busy"}
-        env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
-        return {"action": "not_missing"}
+        return _stop_timer_if_still_non_missing(env, hardware_check_path)
 
     if expected.microphones_expected <= 0:
-        env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
-        return {"action": "not_missing"}
+        return _stop_timer_if_still_non_missing(env, hardware_check_path)
 
     # R8: keep /run/silvasonic-hardware/status.json current whenever mic presence changes.
     _refresh_runtime_inventory_if_mic_changed(env)
@@ -3022,6 +3074,8 @@ def verify_microphone(
                     updated_doc = dict(fresh_doc)
                     updated_doc["checks"] = updated_checks
                     updated_doc["overall"] = _overall_from_checks(updated_checks)
+                    if not _hardware_check_file_exists(hardware_check_path):
+                        return {"action": "no_hardware_check"}
                     write_json_atomic_0644(hardware_check_path, updated_doc)
                     _write_mic_verify_baseline(
                         env, _capture_mic_verify_baseline(env, usb_audio_count=found_cnt)
@@ -3142,6 +3196,10 @@ def verify_microphone(
             if stop.requested:
                 return {"action": "interrupted"}
 
+            # Never resurrect a document that was removed while decoding was in flight.
+            if not _hardware_check_file_exists(hardware_check_path):
+                return {"action": "no_hardware_check"}
+
             if _is_microphone_missing_check(new_mic):
                 if _is_deferred_late_arrival(new_mic):
                     new_details = new_mic.get("details")
@@ -3188,6 +3246,15 @@ def verify_microphone(
             }
     except _HardwareCheckLockBusyError:
         return {"action": "lock_busy"}
+
+
+def _hardware_check_file_exists(path: Path) -> bool:
+    """Return True iff ``path`` currently exists as a regular file (not a symlink)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode)
 
 
 def read_hardware_check(path: Path) -> dict[str, Any] | None:
