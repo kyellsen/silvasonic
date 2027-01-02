@@ -6,8 +6,10 @@
     ``controller``; an analyzer is named after its module.  A component that
     is expected but has no heartbeat is ``failed`` (``no_heartbeat``); one
     that is switched off is ``stopped``; while the heartbeats cannot be read
-    every one of them is ``unknown``.  The database and the API itself are
-    ``running``: the answer was read through them.
+    every one of them is ``unknown``.  When fewer microphones are accounted
+    for than expected (``missing_count > 0``), ``capture:missing`` is added
+    as ``stopped`` with message ``microphone_missing``.  The database and
+    the API itself are ``running``: the answer was read through them.
 *   **Missing location.**  BirdNET narrows its species by place and season;
     without the station's latitude and longitude it considers every species
     it knows.  While it is switched on, its component then says
@@ -15,13 +17,16 @@
     has a failure of its own to report.
 *   **The overall state** follows the contract's ``ok`` — every expected
     (connected, enrolled, enabled) microphone records and no degraded
-    condition holds — and shares its per-microphone judgement with the fleet
-    server (:func:`~silvasonic.core.schemas.microphone_judgement.judge_microphone`).
+    condition holds — and shares its per-microphone and missing-microphone
+    judgements with the fleet server
+    (:func:`~silvasonic.core.schemas.microphone_judgement.judge_microphone`,
+    :func:`~silvasonic.core.schemas.microphone_judgement.judge_missing_microphones`).
     It is ``error`` when heartbeats are available and any connected, enrolled,
     enabled microphone is ``stopped`` or ``failed`` (or, when no per-microphone
     judgements are passed, when microphones are expected and none records).
     It is ``degraded`` for an enabled, enrolled microphone that is disconnected
-    (``microphone_not_connected``), a connected expected microphone still in
+    (``microphone_not_connected``), a missing microphone
+    (``microphone_missing``), a connected expected microphone still in
     ``starting`` or ``unknown``, a station with no microphone to record with,
     an unreadable status, a failed component, a storage level of ``critical``
     or worse, or an unsynchronised clock.
@@ -48,7 +53,9 @@ from silvasonic.core.database.models import Microphone
 from silvasonic.core.heartbeat import HeartbeatPayload
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.microphone_judgement import (
+    MICROPHONE_MISSING,
     MicrophoneJudgement,
+    MissingMicrophonesJudgement,
     judge_microphone,
 )
 from silvasonic.core.schemas.status import (
@@ -196,9 +203,13 @@ def service_component(
 
 
 def capture_components(
-    rows: Sequence[MicrophoneRow], heartbeats: Heartbeats, now: datetime
+    rows: Sequence[MicrophoneRow],
+    heartbeats: Heartbeats,
+    now: datetime,
+    *,
+    missing_count: int = 0,
 ) -> list[v1.ComponentStatus]:
-    """One ``capture`` component per expected, disconnected-enrolled, or reporting microphone."""
+    """One ``capture`` component per expected, disconnected-enrolled, reporting, or missing mic."""
     result: list[v1.ComponentStatus] = []
     known: set[str] = set()
     for row in rows:
@@ -239,6 +250,16 @@ def capture_components(
                 )
             else:
                 result.append(service_component(f"capture:{beat.instance_id}", "capture", beat))
+    if missing_count > 0:
+        result.append(
+            v1.ComponentStatus(
+                id="capture:missing",
+                kind="capture",
+                state="stopped",
+                message=MICROPHONE_MISSING,
+                updated_at=now,
+            )
+        )
     return result
 
 
@@ -340,6 +361,7 @@ def overall_state(
     retention_level: v1.RetentionLevel,
     clock_synced: bool | None,
     microphone_judgements: Sequence[MicrophoneJudgement] = (),
+    missing_judgement: MissingMicrophonesJudgement | None = None,
 ) -> v1.StationState:
     """``ok``, ``degraded`` or ``error`` (see the module docstring)."""
     if heartbeats_available:
@@ -352,6 +374,7 @@ def overall_state(
         or expected_count == 0
         or recording_count < expected_count
         or any(judgement.state == "degraded" for judgement in microphone_judgements)
+        or (missing_judgement is not None and missing_judgement.state == "degraded")
         or any(component.state == "failed" for component in components)
         or retention_level in ("critical", "emergency")
         or clock_synced is False

@@ -199,6 +199,9 @@ class ApiSettings(BaseSettings):
     #: Runtime status file written by ``silvasonic-slot`` (ADR-0057 §2.6, ND6).
     SLOT_STATUS_PATH: Path = Path("/run/silvasonic-slot/status.json")
 
+    #: Runtime hardware inventory status file written by ``silvasonic-hardware`` (mic2 D3).
+    HARDWARE_STATUS_PATH: Path = Path("/run/silvasonic-hardware/status.json")
+
     #: Device-tree root read for hardware model and serial number (ADR-0057 ND6).
     #: Shares ``SILVASONIC_SLOT_DT_ROOT`` with ``silvasonic-slot``.
     SLOT_DT_ROOT: Path = Path("/proc/device-tree")
@@ -258,6 +261,14 @@ class ApiSettings(BaseSettings):
         """Treat empty ``SILVASONIC_SLOT_STATUS_PATH`` as unset instead of ``Path('.')``."""
         if isinstance(value, str) and not value.strip():
             return Path("/run/silvasonic-slot/status.json")
+        return value
+
+    @field_validator("HARDWARE_STATUS_PATH", mode="before")
+    @classmethod
+    def _empty_hardware_status_path_uses_default(cls, value: object) -> object:
+        """Treat empty ``SILVASONIC_HARDWARE_STATUS_PATH`` as unset instead of ``Path('.')``."""
+        if isinstance(value, str) and not value.strip():
+            return Path("/run/silvasonic-hardware/status.json")
         return value
 
     @field_validator("SLOT_DT_ROOT", mode="before")

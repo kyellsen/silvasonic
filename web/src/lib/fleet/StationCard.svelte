@@ -17,6 +17,8 @@ import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatDateTime, formatRelative } from "#lib/format/time.ts";
 import { i18n } from "#lib/i18n/locale.svelte.ts";
 import {
+  missingMicrophoneAction,
+  missingMicrophoneLabel,
   recordingStateLabel,
   recordingTone,
   reportedLabel,
@@ -26,12 +28,14 @@ import {
 import { m } from "#lib/paraglide/messages.js";
 import { groupOf } from "./filters.ts";
 import {
+  degradedReasonLabels,
   detectionsToday,
   formatBenchFacts,
   formatClockSummary,
   formatSlotSummary,
   isBenchIdle,
   isUnknownLifecycle,
+  missingMicrophonesCount,
   softwareVersionOf,
   stationCardDataState,
   stationCardTone,
@@ -81,6 +85,9 @@ let stateId = $derived(`station-state-${station.id}`);
 
 let dotTone = $derived(stationCardTone(station, now, past));
 let cardDataState = $derived(stationCardDataState(station));
+let missingCount = $derived(missingMicrophonesCount(station));
+let degradedReasons = $derived(degradedReasonLabels(station));
+let historicalReasons = $derived(silent || past || (isBench && benchIdle));
 
 /** What the last report said, as such while the station is out of contact or the list is old. */
 function reported(text: string): string {
@@ -192,6 +199,16 @@ function silentSince(since: string): string {
       <Facts rows={[{ term: m.fc_station_group(), value: group }]} />
     {/if}
   {:else if isBench}
+    {#if degradedReasons.length > 0}
+      <p
+        class="rounded-lg px-3 py-2 text-sm font-medium {historicalReasons
+          ? 'bg-muted text-muted-foreground'
+          : 'bg-warning-soft text-warning-text'}"
+        data-testid="fleet-station-degraded-reasons"
+      >
+        {degradedReasons.join(" · ")}
+      </p>
+    {/if}
     {#if report !== null}
       <Facts
         rows={[
@@ -212,6 +229,15 @@ function silentSince(since: string): string {
         data-testid="fleet-station-silent"
       >
         {silentSince(station.silent_since)}
+      </p>
+    {:else if degradedReasons.length > 0}
+      <p
+        class="rounded-lg px-3 py-2 text-sm font-medium {historicalReasons
+          ? 'bg-muted text-muted-foreground'
+          : 'bg-warning-soft text-warning-text'}"
+        data-testid="fleet-station-degraded-reasons"
+      >
+        {degradedReasons.join(" · ")}
       </p>
     {/if}
 
@@ -256,6 +282,10 @@ function silentSince(since: string): string {
         </ul>
       {:else if !report || report.microphones === null}
         <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_unreported()}</p>
+      {:else if missingCount > 0}
+        <p class="mt-1 text-sm text-muted-foreground" data-testid="fleet-station-microphone-missing">
+          {missingMicrophoneLabel(missingCount)} · {missingMicrophoneAction(missingCount)}
+        </p>
       {:else}
         <p class="mt-1 text-sm text-muted-foreground">{m.fleet_microphones_none()}</p>
       {/if}

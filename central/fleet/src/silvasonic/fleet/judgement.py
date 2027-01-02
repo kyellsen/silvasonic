@@ -21,9 +21,14 @@ from typing import Any
 from silvasonic.core.schemas import api as v1
 from silvasonic.core.schemas.fleet import JUDGED_MICROPHONES, StationReport
 from silvasonic.core.schemas.microphone_judgement import (
+    MICROPHONE_MISSING as MICROPHONE_MISSING,
+)
+from silvasonic.core.schemas.microphone_judgement import (
     MICROPHONE_NOT_CONNECTED,
     MicrophoneJudgement,
+    MissingMicrophonesJudgement,
     judge_microphone,
+    judge_missing_microphones,
 )
 
 SILENT = "silent"
@@ -158,6 +163,14 @@ def dig(document: dict[str, Any] | None, *path: str) -> Any:
     return node
 
 
+def missing_microphones(report: StationReport) -> MissingMicrophonesJudgement | None:
+    """Judge missing microphones via the shared core rule; ``None`` if the field is absent."""
+    status = report.status
+    if status is None or status.recording.missing_count is None:
+        return None
+    return judge_missing_microphones(reported_missing=status.recording.missing_count)
+
+
 def degraded_reasons(report: StationReport, *, clock_offset_s: float | None = None) -> list[str]:
     """Why the server judges ``report`` as ``degraded``; empty when no degraded condition holds.
 
@@ -168,6 +181,9 @@ def degraded_reasons(report: StationReport, *, clock_offset_s: float | None = No
     reasons: list[str] = []
     if disconnected_microphones(report):
         reasons.append(MICROPHONE_NOT_CONNECTED)
+    missing = missing_microphones(report)
+    if missing is not None and missing.reason is not None:
+        reasons.append(missing.reason)
     if None in (
         report.status,
         report.microphones,

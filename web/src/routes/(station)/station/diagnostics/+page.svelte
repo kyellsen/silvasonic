@@ -14,6 +14,7 @@ import { i18n, LANGUAGE_NAMES } from "#lib/i18n/locale.svelte.ts";
 import {
   componentMessage,
   componentStateLabel,
+  missingMicrophoneLabel,
   reportedLabel,
   stationStateLabel,
 } from "#lib/labels.ts";
@@ -85,10 +86,17 @@ const STATUS_UNAVAILABLE = {
             {
               term: m.status_microphones(),
               value: reportedLabel(
-                m.status_recording_count({
-                  recording: formatNumber(data.recording.recording_count, i18n.locale),
-                  expected: formatNumber(data.recording.expected_count, i18n.locale),
-                }),
+                (data.recording.missing_count ?? 0) > 0
+                  ? data.recording.expected_count === 0 && data.recording.recording_count === 0
+                    ? missingMicrophoneLabel(data.recording.missing_count ?? 1)
+                    : `${m.status_recording_count({
+                        recording: formatNumber(data.recording.recording_count, i18n.locale),
+                        expected: formatNumber(data.recording.expected_count, i18n.locale),
+                      })} · ${missingMicrophoneLabel(data.recording.missing_count ?? 1)}`
+                  : m.status_recording_count({
+                      recording: formatNumber(data.recording.recording_count, i18n.locale),
+                      expected: formatNumber(data.recording.expected_count, i18n.locale),
+                    }),
                 stale !== null,
               ),
             },
@@ -167,7 +175,9 @@ const STATUS_UNAVAILABLE = {
                   aria-pressed={selection.key === `component:${component.id}`}
                   onclick={() => selection.select({ kind: "component", component })}
                 >
-                  <StateDot tone={stale ? "unknown" : componentTone(component.state)} />
+                  <StateDot
+                    tone={stale ? "unknown" : componentTone(component.state, component.message)}
+                  />
                   <span class="min-w-0 flex-1">
                     <span class="block truncate text-base">
                       {componentName(component, (id) => station.microphoneName(id))}

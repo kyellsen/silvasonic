@@ -27,6 +27,8 @@ class AlertCode(StrEnum):
 
     #: A microphone that should record does not (subject: the microphone).
     RECORDING_STALLED = "recording.stalled"
+    #: Fewer microphones are present than the station expects (no subject).
+    MICROPHONE_MISSING = "microphone.missing"
     #: The station no longer reports to the fleet server (fleet only, no subject).
     STATION_SILENT = "station.silent"
     #: Two boards report under the same station identity (fleet only, no subject).
@@ -58,6 +60,7 @@ class AlertCode(StrEnum):
 ALERT_SEVERITY: Mapping[AlertCode, Severity] = MappingProxyType(
     {
         AlertCode.RECORDING_STALLED: "critical",
+        AlertCode.MICROPHONE_MISSING: "warning",
         AlertCode.STATION_SILENT: "critical",
         AlertCode.STATION_DUPLICATE: "critical",
         AlertCode.STORAGE_WARNING: "warning",

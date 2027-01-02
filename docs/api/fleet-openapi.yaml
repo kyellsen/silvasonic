@@ -476,7 +476,9 @@ components:
         `error`: a connected, enrolled, enabled microphone does not record (or is
         stalled), or the station calls itself `error`. `degraded`: an enabled,
         enrolled microphone is disconnected (`microphone_not_connected`, raising
-        no critical alert), the station calls itself `degraded`, a part of the
+        no critical alert), an expected microphone is missing (`microphone_missing`,
+        when the report carries `status.recording.missing_count > 0`, raising no
+        critical alert), the station calls itself `degraded`, a part of the
         report is `null`, the clock is not synchronised or off by more than
         30 s, or the disk is at retention level `critical` or above.
     StationLifecycle:
@@ -508,7 +510,7 @@ components:
         degraded_reasons:
           type: array
           items: {type: string}
-          description: Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise
+          description: Open enum; server-side reasons when `state` is `degraded` (`microphone_not_connected`, `microphone_missing`, `report_incomplete`, `clock_unsynced`, `clock_offset`, `disk_pressure`, `station_degraded`), empty otherwise
         first_report_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: 'Server clock; `null` until the first report'}
         last_report_at: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: 'Server clock; the last contact, or `null` until the first report'}
         silent_since: {$ref: 'openapi.yaml#/components/schemas/NullableTimestamp', description: The last contact of a station that is `silent`; `null` otherwise}

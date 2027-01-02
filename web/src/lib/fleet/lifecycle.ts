@@ -6,13 +6,16 @@ import { type ApiResult, call, type Schemas } from "#lib/api/client.ts";
 import { type FleetSchemas, fleetApi } from "#lib/api/fleet.ts";
 import { m } from "#lib/paraglide/messages.js";
 import { canRemoveStation, removeStationError } from "./remove.ts";
+import { missingMicrophonesCount } from "./stations.ts";
 
 type FleetStation = FleetSchemas["FleetStation"];
 export type LifecycleTarget = FleetSchemas["StationLifecycleUpdate"]["lifecycle"];
 
 export type DeliveryWarning =
   | { kind: "never_reported" }
+  | { kind: "microphone_missing"; count: number }
   | { kind: "microphones_not_recording"; recording: number; expected: number }
+  | { kind: "none_recording" }
   | { kind: "microphones_unknown" }
   | { kind: "open_critical_alert"; count: number };
 
@@ -44,14 +47,42 @@ export function deliveryWarnings(station: FleetStation): DeliveryWarning[] {
   if (station.first_report_at === null || station.report === null) {
     warnings.push({ kind: "never_reported" });
   } else {
+    const missing = missingMicrophonesCount(station);
+    if (missing > 0) {
+      warnings.push({ kind: "microphone_missing", count: missing });
+    }
     const rec = station.report.status?.recording;
     if (rec) {
-      if (rec.recording_count < rec.expected_count) {
-        warnings.push({
-          kind: "microphones_not_recording",
-          recording: rec.recording_count,
-          expected: rec.expected_count,
-        });
+      const hasMissingField =
+        typeof rec.missing_count === "number" && Number.isFinite(rec.missing_count);
+      if (!hasMissingField) {
+        if (rec.recording_count < rec.expected_count) {
+          warnings.push({
+            kind: "microphones_not_recording",
+            recording: rec.recording_count,
+            expected: rec.expected_count,
+          });
+        }
+      } else {
+        const enrolledTotal = station.report.microphones
+          ? station.report.microphones.filter(
+              (mic) => mic.enrollment_state === "enrolled" && mic.enabled,
+            ).length
+          : 0;
+        const effectiveExpected = Math.max(rec.expected_count, enrolledTotal);
+        if (rec.recording_count < effectiveExpected) {
+          warnings.push({
+            kind: "microphones_not_recording",
+            recording: rec.recording_count,
+            expected: effectiveExpected,
+          });
+        } else if (rec.recording_count === 0 && effectiveExpected === 0 && missing === 0) {
+          const listsNoMicrophones =
+            Array.isArray(station.report.microphones) && station.report.microphones.length === 0;
+          if (!listsNoMicrophones) {
+            warnings.push({ kind: "none_recording" });
+          }
+        }
       }
     } else if (station.report.microphones) {
       const expected = station.report.microphones.filter(
@@ -65,7 +96,7 @@ export function deliveryWarnings(station: FleetStation): DeliveryWarning[] {
           expected: expected.length,
         });
       }
-    } else {
+    } else if (missing === 0) {
       warnings.push({ kind: "microphones_unknown" });
     }
   }
@@ -80,11 +111,17 @@ export function deliveryWarningText(warning: DeliveryWarning): string {
   switch (warning.kind) {
     case "never_reported":
       return m.fc_deliver_warn_never_reported();
+    case "microphone_missing":
+      return warning.count === 1
+        ? m.fc_deliver_warn_microphone_missing_one()
+        : m.fc_deliver_warn_microphone_missing({ count: warning.count });
     case "microphones_not_recording":
       return m.fc_deliver_warn_microphones({
         recording: warning.recording,
         expected: warning.expected,
       });
+    case "none_recording":
+      return m.fc_deliver_warn_none_recording();
     case "microphones_unknown":
       return m.fc_deliver_warn_microphones_unknown();
     case "open_critical_alert":

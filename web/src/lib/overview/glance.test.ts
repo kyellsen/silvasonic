@@ -289,4 +289,65 @@ describe("Glance", () => {
     expect(body).toContain('data-tile-state="warning"');
     expect(body).toContain("Stalled");
   });
+
+  it("shows plain-word missing-microphone notice and action in English and German (mic2 R5)", async () => {
+    const { i18n } = await import("#lib/i18n/locale.svelte.ts");
+    const previous = i18n.locale;
+    try {
+      const missingOne = statusOf(0, []);
+      missingOne.state = "degraded";
+      missingOne.recording = {
+        recording_count: 0,
+        expected_count: 0,
+        missing_count: 1,
+        last_segment_at: null,
+      };
+      station.status.state = { kind: "ok", data: missingOne };
+
+      i18n.locale = "en";
+      const enBody = render(Glance, {
+        props: {
+          summary: SUMMARY,
+          storage: STORAGE,
+          analysisModules: { kind: "unavailable" },
+          analysisAlerts: { kind: "unavailable" },
+        },
+      }).body;
+      expect(enBody).toContain('data-tile-state="warning"');
+      expect(enBody).toContain("Microphone missing");
+      expect(enBody).toContain("Connect the microphone. Recording then starts by itself.");
+
+      i18n.locale = "de";
+      const deBody = render(Glance, {
+        props: {
+          summary: SUMMARY,
+          storage: STORAGE,
+          analysisModules: { kind: "unavailable" },
+          analysisAlerts: { kind: "unavailable" },
+        },
+      }).body;
+      expect(deBody).toContain("Mikrofon fehlt");
+      expect(deBody).toContain("Schließe das Mikrofon an. Die Aufnahme startet dann von selbst.");
+
+      // Two missing microphones show the count.
+      missingOne.recording = {
+        recording_count: 0,
+        expected_count: 0,
+        missing_count: 2,
+        last_segment_at: null,
+      };
+      i18n.locale = "en";
+      const enMany = render(Glance, {
+        props: {
+          summary: SUMMARY,
+          storage: STORAGE,
+          analysisModules: { kind: "unavailable" },
+          analysisAlerts: { kind: "unavailable" },
+        },
+      }).body;
+      expect(enMany).toContain("2 microphones missing");
+    } finally {
+      i18n.locale = previous;
+    }
+  });
 });

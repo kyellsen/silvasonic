@@ -1,0 +1,127 @@
+{
+  "protocol_version": 1,
+  "id": "0193f1c2-7b3a-7c4e-9d55-0a1b2c3d4e60",
+  "sent_at": "2027-01-01T06:30:02Z",
+  "dropped_count": 0,
+  "station": {
+    "id": "0193a000-0000-7000-8000-000000000002",
+    "name": "Bench Station",
+    "location": null,
+    "timezone": "UTC",
+    "language": "en",
+    "software": {
+      "version": "0.14.0",
+      "api_version": "1.0.0-draft.1",
+      "slot": {
+        "booted": "a",
+        "accepted": true
+      }
+    },
+    "hardware": {
+      "model": "Raspberry Pi 5 Model B Rev 1.0",
+      "architecture": "aarch64",
+      "serial_number": null
+    },
+    "created_at": "2027-01-01T06:00:00Z"
+  },
+  "status": {
+    "state": "degraded",
+    "time": "2027-01-01T06:30:01Z",
+    "clock": {
+      "synced": true
+    },
+    "uptime_s": 1800,
+    "resources": {
+      "cpu_percent": 4.0,
+      "cpu_count": 4,
+      "memory_total_bytes": 4294967296,
+      "memory_used_bytes": 512000000,
+      "temperature_c": 38.5
+    },
+    "storage": {
+      "total_bytes": 64000000000,
+      "used_bytes": 6400000000,
+      "free_bytes": 57600000000,
+      "used_percent": 10.0,
+      "retention_level": "normal"
+    },
+    "recording": {
+      "recording_count": 0,
+      "expected_count": 0,
+      "missing_count": 1,
+      "last_segment_at": null
+    },
+    "analysis": {
+      "pending_count": 0
+    },
+    "sync": {
+      "state": "disabled",
+      "pending_count": null
+    },
+    "alerts": {
+      "critical_count": 0,
+      "warning_count": 1
+    },
+    "components": [
+      {
+        "id": "capture:missing",
+        "kind": "capture",
+        "state": "stopped",
+        "message": "microphone_missing",
+        "microphone_id": null,
+        "updated_at": "2027-01-01T06:30:01Z"
+      },
+      {
+        "id": "controller",
+        "kind": "orchestration",
+        "state": "running",
+        "message": null,
+        "microphone_id": null,
+        "updated_at": "2027-01-01T06:29:59Z"
+      }
+    ]
+  },
+  "microphones": [],
+  "storage": {
+    "total_bytes": 64000000000,
+    "used_bytes": 6400000000,
+    "free_bytes": 57600000000,
+    "used_percent": 10.0,
+    "retention_level": "normal",
+    "thresholds": {
+      "warning_percent": 70.0,
+      "critical_percent": 80.0,
+      "emergency_percent": 90.0
+    },
+    "breakdown": {
+      "recordings_raw_bytes": 0,
+      "recordings_processed_bytes": 0
+    },
+    "growth_bytes_per_day": null,
+    "days_until_cleanup": null,
+    "oldest_recording_at": null,
+    "held_for_archive_bytes": 0
+  },
+  "detection_timeline": {
+    "bucket": "day",
+    "timezone": "UTC",
+    "items": []
+  },
+  "alerts": [
+    {
+      "id": "3f9a1c2e-7b4d-5e8a-9c10-2d3e4f5a6b7c",
+      "code": "microphone.missing",
+      "severity": "warning",
+      "state": "active",
+      "subject": null,
+      "params": {
+        "expected_count": 1,
+        "missing_count": 1
+      },
+      "raised_at": "2027-01-01T06:03:00Z",
+      "acknowledged_at": null,
+      "acknowledged_by": null,
+      "resolved_at": null
+    }
+  ]
+}

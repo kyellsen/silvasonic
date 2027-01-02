@@ -64,9 +64,9 @@ class HostProbe:
         )
 
     @staticmethod
-    def uptime_s() -> int:
-        """Seconds since the station's computer booted."""
+    def uptime_s() -> int | None:
+        """Seconds since the station's computer booted, or ``None`` if unreadable."""
         try:
             return max(int(time.time() - psutil.boot_time()), 0)
         except OSError, psutil.Error:
-            return 0
+            return None

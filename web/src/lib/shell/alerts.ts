@@ -5,7 +5,12 @@ import type { Schemas } from "#lib/api/client.ts";
 import { formatBytes } from "#lib/format/bytes.ts";
 import { formatNumber, formatPercent } from "#lib/format/number.ts";
 import { formatDate, formatRelative } from "#lib/format/time.ts";
-import { analyzerLabel, isKnownAlert, syncReasonLabel } from "#lib/labels.ts";
+import {
+  analyzerLabel,
+  isKnownAlert,
+  missingMicrophoneAction,
+  syncReasonLabel,
+} from "#lib/labels.ts";
 import { m } from "#lib/paraglide/messages.js";
 
 type Alert = Schemas["Alert"];
@@ -24,8 +29,15 @@ export function minSeverityParam(filter: AlertSeverityFilter): Schemas["Severity
  * lagging one look alike from outside, but the one needs a restart and the
  * other more resources.
  */
-export function alertRemedy(code: string): string | null {
+export function alertRemedy(code: string, params?: Record<string, unknown>): string | null {
   switch (code) {
+    case "microphone.missing": {
+      const missing =
+        typeof params?.missing_count === "number" && Number.isFinite(params.missing_count)
+          ? Math.round(params.missing_count)
+          : 1;
+      return missingMicrophoneAction(missing);
+    }
     case "analysis.stalled":
       return m.alert_remedy_analysis_stalled();
     case "analysis.lagging":
@@ -44,6 +56,7 @@ export function alertRemedy(code: string): string | null {
 export function alertPath(code: string): string | null {
   switch (code) {
     case "recording.stalled":
+    case "microphone.missing":
       return "/station";
     case "storage.warning":
     case "storage.critical":
@@ -105,6 +118,23 @@ export function alertDetail(
       return subject?.type === "microphone"
         ? (microphoneName(subject.id) ?? text(params.microphone_name))
         : null;
+    case "microphone.missing": {
+      const missing =
+        typeof params.missing_count === "number" && Number.isFinite(params.missing_count)
+          ? Math.round(params.missing_count)
+          : null;
+      const expected =
+        typeof params.expected_count === "number" && Number.isFinite(params.expected_count)
+          ? Math.round(params.expected_count)
+          : null;
+      if (missing === null || expected === null || expected <= 1) return null;
+      return missing === 1
+        ? m.alert_detail_microphone_missing_one({ expected: formatNumber(expected, locale) })
+        : m.alert_detail_microphone_missing({
+            missing: formatNumber(missing, locale),
+            expected: formatNumber(expected, locale),
+          });
+    }
     case "station.silent":
       return typeof params.last_report_at === "string"
         ? m.alert_detail_last_report({
