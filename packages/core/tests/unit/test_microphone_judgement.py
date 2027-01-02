@@ -298,7 +298,7 @@ MISSING_TABLE: list[
         "ok",
         None,
     ),
-    # --- Switched off on purpose (none of these three is missing) ---
+    # --- Switched off on purpose (none of these is missing) ---
     (
         "switched-off-and-plugged-in",
         (_Mic(False, "enrolled", "connected"),),
@@ -312,6 +312,26 @@ MISSING_TABLE: list[
     (
         "switched-off-and-unplugged",
         (_Mic(False, "enrolled", "disconnected"),),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "switched-off-pending-unplugged",
+        (_Mic(False, "pending", "disconnected"),),
+        1,
+        1,
+        1,
+        0,
+        "ok",
+        None,
+    ),
+    (
+        "switched-off-ignored-unplugged",
+        (_Mic(False, "ignored", "disconnected"),),
         1,
         1,
         1,

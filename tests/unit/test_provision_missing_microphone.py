@@ -884,6 +884,7 @@ class TestProvisionMissingMicrophoneR6:
             ("switched off plugged in", (_mic(False, "enrolled", "connected"),), 1),
             ("switched off unplugged", (_mic(False, "enrolled", "disconnected"),), 1),
             ("switched off pending unplugged", (_mic(False, "pending", "disconnected"),), 1),
+            ("switched off ignored unplugged", (_mic(False, "ignored", "disconnected"),), 1),
             (
                 "old switched off + new connected",
                 (_mic(False, "enrolled", "disconnected"), _mic(True, "enrolled", "connected")),
