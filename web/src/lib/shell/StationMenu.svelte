@@ -51,15 +51,25 @@ let syncPast = $derived(station.sync.stale !== null);
         <span class="block">{m.status_recording()}</span>
         <span class="block text-xs text-muted-foreground">
           {#if status}
-            {#if (status.recording.missing_count ?? 0) > 0 && status.recording.expected_count === 0 && status.recording.recording_count === 0}
-              {#if hasDisconnectedCapture(status)}
-                {reportedLabel(
-                  `${componentMessage("microphone_not_connected")} · ${missingMicrophoneLabel(status.recording.missing_count ?? 1)}`,
-                  statusPast,
-                )} · {dotLabel(station.dot)}
+            {#if (status.recording.missing_count ?? 0) > 0}
+              {#if status.recording.expected_count === 0 && status.recording.recording_count === 0}
+                {#if hasDisconnectedCapture(status)}
+                  {reportedLabel(
+                    `${componentMessage("microphone_not_connected")} · ${missingMicrophoneLabel(status.recording.missing_count ?? 1)}`,
+                    statusPast,
+                  )} · {dotLabel(station.dot)}
+                {:else}
+                  {reportedLabel(
+                    missingMicrophoneLabel(status.recording.missing_count ?? 1),
+                    statusPast,
+                  )} · {dotLabel(station.dot)}
+                {/if}
               {:else}
                 {reportedLabel(
-                  missingMicrophoneLabel(status.recording.missing_count ?? 1),
+                  `${m.status_recording_count({
+                    recording: String(status.recording.recording_count),
+                    expected: String(status.recording.expected_count),
+                  })} · ${missingMicrophoneLabel(status.recording.missing_count ?? 1)}`,
                   statusPast,
                 )} · {dotLabel(station.dot)}
               {/if}
