@@ -68,7 +68,11 @@ describe("alertDetail", () => {
       );
       expect(
         render(AlertList, {
-          props: { alerts: [twoOfTwo], microphoneName: names, now: new Date("2026-12-05T17:35:00Z") },
+          props: {
+            alerts: [twoOfTwo],
+            microphoneName: names,
+            now: new Date("2026-12-05T17:35:00Z"),
+          },
         }).body,
       ).toContain("Connect the microphones. Recording then starts by itself.");
 
@@ -84,7 +88,11 @@ describe("alertDetail", () => {
       );
       expect(
         render(AlertList, {
-          props: { alerts: [twoOfTwo], microphoneName: names, now: new Date("2026-12-05T17:35:00Z") },
+          props: {
+            alerts: [twoOfTwo],
+            microphoneName: names,
+            now: new Date("2026-12-05T17:35:00Z"),
+          },
         }).body,
       ).toContain("Schließe die Mikrofone an. Die Aufnahme startet dann von selbst.");
     } finally {
