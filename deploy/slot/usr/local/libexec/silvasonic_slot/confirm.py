@@ -898,9 +898,9 @@ def run_confirmation(
                     else start_monotonic + eff_timeout
                 )
                 if now_m >= eff_deadline:
-                    # Finding 4: if a USB audio device arrived during Check 1, grant one bounded
-                    # grace window (at most eff_timeout from arrival, capped at 2 * eff_timeout)
-                    # so plugging in during the last seconds of Check 1 does not fail immediately.
+                    # If a USB audio device arrived during Check 1, grant one bounded grace window
+                    # (at most eff_timeout from arrival, capped at 2 * eff_timeout) so plugging in
+                    # during the last seconds of Check 1 does not fail immediately.
                     if (
                         late_arrival_deadline is None
                         and baseline_usb_count is not None

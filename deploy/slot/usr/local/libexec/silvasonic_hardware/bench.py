@@ -10,6 +10,7 @@ never modifies ``provisioned.json`` or any A/B slot state.
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import errno
 import fcntl
 import hashlib
@@ -24,7 +25,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -96,14 +97,20 @@ CLIP_PEAK_THRESHOLD = 0.999
 #: Delayed microphone verification timer unit (ADR-0057 §2.6, mic1 R5).
 MIC_VERIFY_TIMER_UNIT = "silvasonic-hardware-mic-verify.timer"
 
-#: Internal budget for delayed microphone verification (< TimeoutStartSec=120s, Finding 3).
+#: Internal budget for delayed microphone verification (< TimeoutStartSec=120s).
 MIC_VERIFY_BUDGET_SECONDS = 90.0
 
-#: Bounded wait for ALSA capture card registration after a USB audio device appears (Finding 1).
+#: Bounded wait for ALSA capture card registration after a USB audio device appears.
 MIC_ALSA_SETTLE_MAX_SECONDS = 15.0
 
-#: Max consecutive verify-microphone ticks to defer an unready newly arrived mic (Review 2 F1).
+#: Max consecutive verify-microphone ticks to defer an unready newly arrived microphone.
 MIC_VERIFY_MAX_DEFER_ATTEMPTS = 2
+
+#: Bounded wait for run_bench to acquire hardware-check.json lock (25 + 150 + 90 < 270 s).
+BENCH_LOCK_WAIT_MAX_SECONDS = 25.0
+
+#: Grace window after a runtime baseline write during which manual bench defers an unready mic.
+BENCH_BASELINE_REPLUG_GRACE_SECONDS = 60.0
 
 #: Runtime baseline file tracking newest promoted segment per workspace on unplug/arrival (R5).
 MIC_VERIFY_BASELINE_FILENAME = "mic-verify.json"
@@ -115,10 +122,11 @@ class _MicVerifyBaseline:
 
     usb_audio_count: int
     workspaces: dict[str, tuple[str, int] | None]
+    written_at: dt.datetime | None = None
 
 
 class _HardwareCheckLockBusyError(RuntimeError):
-    """Raised when a non-blocking hardware-check writer lock is already held."""
+    """Raised when the hardware-check writer lock cannot be acquired within its wait bound."""
 
 
 def hardware_check_lock_path(output_path: Path) -> Path:
@@ -127,7 +135,14 @@ def hardware_check_lock_path(output_path: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _acquire_hardware_check_lock(output_path: Path, *, blocking: bool) -> Generator[None]:
+def _acquire_hardware_check_lock(
+    output_path: Path,
+    *,
+    blocking: bool,
+    timeout_s: float | None = None,
+    monotonic: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> Generator[None]:
     """Acquire an advisory ``flock`` serializing ``bench`` and ``verify-microphone`` (R5)."""
     parent = output_path.parent
     try:
@@ -147,16 +162,35 @@ def _acquire_hardware_check_lock(output_path: Path, *, blocking: bool) -> Genera
     )
     locked = False
     try:
-        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            fcntl.flock(fd, flags)
-            locked = True
-        except OSError as exc:
-            if not blocking and exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                raise _HardwareCheckLockBusyError(
-                    f"hardware-check lock busy at {lock_path}"
-                ) from exc
-            raise
+        if blocking and timeout_s is not None:
+            mono_fn = monotonic if monotonic is not None else time.monotonic
+            sleep_fn = sleep if sleep is not None else time.sleep
+            deadline = mono_fn() + max(0.0, timeout_s)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                        raise
+                    remaining = deadline - mono_fn()
+                    if remaining <= 0.0:
+                        raise _HardwareCheckLockBusyError(
+                            f"hardware-check lock busy at {lock_path} after {timeout_s:.0f} s"
+                        ) from exc
+                    sleep_fn(min(0.25, remaining))
+        else:
+            flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, flags)
+                locked = True
+            except OSError as exc:
+                if not blocking and exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                    raise _HardwareCheckLockBusyError(
+                        f"hardware-check lock busy at {lock_path}"
+                    ) from exc
+                raise
         yield
     finally:
         if locked:
@@ -1535,29 +1569,48 @@ def _active_recording_workspaces(env: HardwareEnvironment) -> set[str] | None:
 
 def _iter_workspace_promoted_segments(
     ws_dir: Path,
-) -> list[tuple[str, int, float, Path]]:
-    """Return ``(rel_path_posix, mtime_ns, mtime_s, full_path)`` for promoted segments."""
-    raw_dir = ws_dir / "data" / "raw"
-    if not raw_dir.is_dir():
-        return []
-    out: list[tuple[str, int, float, Path]] = []
-    with contextlib.suppress(OSError):
-        for ext in ("*.flac", "*.wav"):
-            for cand in raw_dir.rglob(ext):
-                if cand.name.endswith((".part.flac", ".part.wav")):
-                    continue
-                try:
-                    st = cand.stat()
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
-                    continue
-                try:
-                    rel = cand.relative_to(ws_dir).as_posix()
-                except ValueError:
-                    continue
-                out.append((rel, st.st_mtime_ns, st.st_mtime, cand))
-    return out
+) -> Generator[tuple[str, int, float, str]]:
+    """Stream ``(rel_path_posix, mtime_ns, mtime_s, full_path_str)`` in O(1) memory.
+
+    Uses ``os.scandir`` without allocating a list or per-file ``Path`` objects so stations
+    holding hundreds of thousands of segments stay well below the unit's 192 MiB memory cap.
+    Subdirectories are visited newest-name-first so readiness checks short-circuit quickly.
+    """
+    ws_str = os.fspath(ws_dir).rstrip(os.sep)
+    ws_prefix = ws_str + os.sep
+    raw_dir = os.path.join(ws_str, "data", "raw")
+    stack: list[str] = [raw_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                subdirs: list[str] = []
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            subdirs.append(entry.path)
+                            continue
+                        if not (name.endswith(".flac") or name.endswith(".wav")):
+                            continue
+                        if name.endswith((".part.flac", ".part.wav")):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                        continue
+                    full = entry.path
+                    rel = full[len(ws_prefix) :] if full.startswith(ws_prefix) else name
+                    if os.sep != "/":
+                        rel = rel.replace(os.sep, "/")
+                    yield (rel, st.st_mtime_ns, st.st_mtime, full)
+                if subdirs:
+                    # Push ascending so LIFO pop visits newest date subdirectories first.
+                    subdirs.sort()
+                    stack.extend(subdirs)
+        except OSError:
+            continue
 
 
 def _segment_passes_baseline(
@@ -1594,7 +1647,11 @@ def _capture_mic_verify_baseline(
                     if newest is None or (mtime_ns, rel) > newest:
                         newest = (mtime_ns, rel)
                 workspaces[ws_dir.name] = (newest[1], newest[0]) if newest is not None else None
-    return _MicVerifyBaseline(usb_audio_count=usb_audio_count, workspaces=workspaces)
+    return _MicVerifyBaseline(
+        usb_audio_count=usb_audio_count,
+        workspaces=workspaces,
+        written_at=env.now_utc(),
+    )
 
 
 def _read_mic_verify_baseline(env: HardwareEnvironment) -> _MicVerifyBaseline | None:
@@ -1641,7 +1698,23 @@ def _read_mic_verify_baseline(env: HardwareEnvironment) -> _MicVerifyBaseline | 
         ):
             return None
         workspaces[ws_name] = (rel, mtime_ns)
-    return _MicVerifyBaseline(usb_audio_count=cnt, workspaces=workspaces)
+    written_at: dt.datetime | None = None
+    raw_written = raw.get("written_at")
+    if isinstance(raw_written, str) and raw_written:
+        try:
+            parsed = dt.datetime.fromisoformat(raw_written.replace("Z", "+00:00"))
+            written_at = (
+                parsed.astimezone(dt.UTC)
+                if parsed.tzinfo is not None
+                else parsed.replace(tzinfo=dt.UTC)
+            )
+        except ValueError:
+            written_at = None
+    return _MicVerifyBaseline(
+        usb_audio_count=cnt,
+        workspaces=workspaces,
+        written_at=written_at,
+    )
 
 
 def _write_mic_verify_baseline(env: HardwareEnvironment, baseline: _MicVerifyBaseline) -> bool:
@@ -1649,6 +1722,9 @@ def _write_mic_verify_baseline(env: HardwareEnvironment, baseline: _MicVerifyBas
     payload: dict[str, Any] = {
         "schema_version": HARDWARE_SCHEMA_VERSION,
         "usb_audio_count": baseline.usb_audio_count,
+        "written_at": utc_now_iso(
+            baseline.written_at if baseline.written_at is not None else env.now_utc()
+        ),
         "workspaces": {
             ws: ({"path": entry[0], "mtime_ns": entry[1]} if entry is not None else None)
             for ws, entry in sorted(baseline.workspaces.items())
@@ -1702,22 +1778,22 @@ def _find_promoted_segments_since_boot(
     if not rec_root.is_dir():
         return []
     btime = _read_boot_btime(env)
-    newest_by_ws: dict[str, tuple[int, str, Path]] = {}
+    newest_by_ws: dict[str, tuple[int, str, str]] = {}
     with contextlib.suppress(OSError):
         for ws_dir in sorted(rec_root.iterdir()):
             if not ws_dir.is_dir():
                 continue
             if allowed_workspaces is not None and ws_dir.name not in allowed_workspaces:
                 continue
-            for rel, mtime_ns, mtime_s, cand in _iter_workspace_promoted_segments(ws_dir):
+            for rel, mtime_ns, mtime_s, cand_str in _iter_workspace_promoted_segments(ws_dir):
                 if btime is not None and mtime_s < btime - 2.0:
                     continue
                 if not _segment_passes_baseline(ws_dir.name, rel, mtime_ns, baseline):
                     continue
                 prev = newest_by_ws.get(ws_dir.name)
                 if prev is None or (mtime_ns, rel) > (prev[0], prev[1]):
-                    newest_by_ws[ws_dir.name] = (mtime_ns, rel, cand)
-    return [triple[2] for _ws, triple in sorted(newest_by_ws.items())]
+                    newest_by_ws[ws_dir.name] = (mtime_ns, rel, cand_str)
+    return [Path(triple[2]) for _ws, triple in sorted(newest_by_ws.items())]
 
 
 def _analyze_segment_subprocess(
@@ -1837,10 +1913,9 @@ def _check_microphone_inner(
     found_count = len(devices)
     usb_probe = probe_usb_audio(env.sys_root)
 
-    # Finding 1 / Review 1 F3 / Review 2 F1: if fewer capture cards than expected exist while a
-    # USB audio device has just arrived and ALSA capture enumeration is still catching up, wait
-    # bounded before declaring a driver defect (or defer when bench budget ran out / bounded
-    # verify-microphone retries remain).
+    # If fewer capture cards than expected exist while a USB audio device has just arrived and
+    # ALSA capture enumeration is still catching up, wait bounded before declaring a driver
+    # defect (or defer when bench budget ran out or bounded verify-microphone retries remain).
     alsa_late_arrival_deferred = False
     if (
         found_count < expected.microphones_expected
@@ -2056,10 +2131,10 @@ def _check_microphone_inner(
                 env, allowed_workspaces=active_workspaces, baseline=segment_baseline
             )
 
-    # Review 1 F2: a microphone plugged in after bench start may need slightly longer than the
-    # 15 s bench segment wait for Controller startup + first 10 s FLAC promotion. Defer to
-    # verify-microphone (while R2 arming still catches a device that never records) whenever
-    # every pre-existing microphone already has a promoted segment.
+    # A microphone plugged in after bench start may need slightly longer than the 15 s bench
+    # segment wait for Controller startup + first FLAC promotion. Defer to verify-microphone
+    # (while first-boot arming still catches a device that never records) whenever every
+    # pre-existing microphone already has a promoted segment.
     late_arrival_deferred = (
         len(segments) < required_segments
         and initial_usb_audio_count is not None
@@ -2486,7 +2561,13 @@ def run_bench(
 ) -> dict[str, Any]:
     """Run all active R2 + D5 bench checks and write ``hardware-check.json`` (mode ``0644``)."""
     lock_cm = (
-        _acquire_hardware_check_lock(output_path, blocking=True)
+        _acquire_hardware_check_lock(
+            output_path,
+            blocking=True,
+            timeout_s=BENCH_LOCK_WAIT_MAX_SECONDS,
+            monotonic=env.monotonic,
+            sleep=env.sleep,
+        )
         if output_path is not None
         else contextlib.nullcontext()
     )
@@ -2534,9 +2615,8 @@ def _run_bench_unlocked(
         initial_usb_audio_count = (
             initial_usb_probe.audio_device_count if initial_usb_probe.readable else None
         )
-        # Round 5 F1: a manual bench applies the segment baseline when the stored result is
-        # missing or a baseline with another USB count exists (first boot with neither behaves
-        # unchanged).
+        # A manual bench applies the segment baseline when the stored result is missing or a
+        # baseline with another USB count exists (first boot with neither behaves unchanged).
         prior_mic_check: dict[str, Any] | None = None
         if output_path is not None:
             try:
@@ -2551,6 +2631,8 @@ def _run_bench_unlocked(
             prior_mic_check
         )
         existing_baseline = _read_mic_verify_baseline(env)
+        recorders_before = _snapshot_recorders(env)
+        any_recorder_failed = any(st.get("state") == "failed" for st in recorders_before.values())
         bench_baseline: _MicVerifyBaseline | None = None
         effective_initial_usb = initial_usb_audio_count
         if prior_is_missing or (
@@ -2564,15 +2646,36 @@ def _run_bench_unlocked(
                 bench_baseline = _capture_mic_verify_baseline(
                     env, usb_audio_count=initial_usb_audio_count
                 )
-            usb_candidates = [c for c in (effective_initial_usb,) if c is not None]
-            if prior_is_missing and prior_mic_check is not None:
-                usb_candidates.append(_recorded_missing_found_count(prior_mic_check))
-            if existing_baseline is not None:
-                usb_candidates.append(existing_baseline.usb_audio_count)
-            if usb_candidates:
-                effective_initial_usb = min(usb_candidates)
-
-        recorders_before = _snapshot_recorders(env)
+            # Defer an arrived device without a newer segment only while the replug is recent
+            # (USB count differs from baseline, no baseline existed yet, or the baseline is
+            # younger than BENCH_BASELINE_REPLUG_GRACE_SECONDS and not already deferred) and
+            # never when a Recorder is failed.
+            baseline_differs = (
+                existing_baseline is None
+                or initial_usb_audio_count is None
+                or existing_baseline.usb_audio_count != initial_usb_audio_count
+            )
+            baseline_young = False
+            if (
+                not baseline_differs
+                and existing_baseline is not None
+                and existing_baseline.written_at is not None
+            ):
+                age_s = (env.now_utc() - existing_baseline.written_at).total_seconds()
+                baseline_young = 0.0 <= age_s < BENCH_BASELINE_REPLUG_GRACE_SECONDS
+            already_deferred = prior_mic_check is not None and _is_deferred_late_arrival(
+                prior_mic_check
+            )
+            if not any_recorder_failed and (
+                baseline_differs or (baseline_young and not already_deferred)
+            ):
+                usb_candidates = [c for c in (effective_initial_usb,) if c is not None]
+                if prior_is_missing and prior_mic_check is not None:
+                    usb_candidates.append(_recorded_missing_found_count(prior_mic_check))
+                if existing_baseline is not None:
+                    usb_candidates.append(existing_baseline.usb_audio_count)
+                if usb_candidates:
+                    effective_initial_usb = min(usb_candidates)
         observed_throttled: list[int] = []
         _sample_throttled(observed_throttled)
         active_start_m = env.monotonic()
@@ -2638,8 +2741,8 @@ def _run_bench_unlocked(
         checks.append(check_network(env, expected, stop_flag=stop))
 
         t0 = env.monotonic()
-        # Finding 1: take a fresh ALSA audio device list right before check_microphone so a
-        # microphone plugged in during earlier checks is never mixed with an old device list.
+        # Take a fresh ALSA audio device list right before check_microphone so a microphone
+        # plugged in during earlier checks is never mixed with an old device list.
         fresh_audio = read_audio_devices(env)
         mic_inventory = {**inventory, "audio_devices": fresh_audio}
         mic_check = check_microphone(
@@ -2706,15 +2809,23 @@ def _run_bench_unlocked(
         # R8: refresh runtime status.json immediately when durable bench result changes.
         with contextlib.suppress(OSError):
             run_inventory(env, output_path=env.run_dir / "status.json")
-        # R5: ensure delayed verification timer is active when a microphone is missing.
+        # Start delayed verification timer before capturing the baseline so an interruption
+        # cannot leave the timer stopped while the durable check says missing.
         if _is_microphone_missing_check(mic_check):
+            env.cmd_runner(["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT])
             end_usb = probe_usb_audio(env.sys_root)
-            if end_usb.readable and end_usb.audio_device_count is not None:
+            if (
+                end_usb.readable
+                and end_usb.audio_device_count is not None
+                and (
+                    existing_baseline is None
+                    or existing_baseline.usb_audio_count != end_usb.audio_device_count
+                )
+            ):
                 _write_mic_verify_baseline(
                     env,
                     _capture_mic_verify_baseline(env, usb_audio_count=end_usb.audio_device_count),
                 )
-            env.cmd_runner(["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT])
         else:
             _remove_mic_verify_baseline(env)
     return result
@@ -2754,9 +2865,8 @@ def verify_microphone(
 
     found_mic = _find_microphone_check(doc)
     if found_mic is None or not _is_microphone_missing_check(found_mic[1]):
-        # Round-4 rule (Findings 1 & 2): any non-missing verdict (ok, warn, or fail) returns to
-        # missing iff USB sysfs is readable and fewer audio-class USB devices are present than
-        # both the recorded count when it was judged and expected.
+        # Any non-missing verdict (ok, warn, or fail) returns to missing iff USB sysfs is readable
+        # and fewer audio-class USB devices are present than both the recorded count and expected.
         if found_mic is not None and expected.microphones_expected > 0:
             recorded_cnt = _recorded_usb_audio_count(
                 found_mic[1], expected_count=expected.microphones_expected
@@ -2802,8 +2912,8 @@ def verify_microphone(
                                 return {"action": "not_missing"}
                             found_cnt = fresh_usb.audio_device_count
                             missing_cnt = fresh_expected.microphones_expected - found_cnt
-                            # Review 2 F2: after a fail with >1 devices, we do not know which one
-                            # was unplugged; set found_count=0 so remaining devices are re-verified.
+                            # After a fail with >1 devices, we do not know which one was unplugged;
+                            # set found_count=0 so remaining devices are re-verified next tick.
                             verified_remaining = (
                                 0 if fresh_mic[1].get("status") == "fail" else found_cnt
                             )
@@ -2827,22 +2937,24 @@ def verify_microphone(
                             updated_doc["checks"] = updated_checks
                             updated_doc["overall"] = _overall_from_checks(updated_checks)
                             write_json_atomic_0644(hardware_check_path, updated_doc)
+                            # Start the timer before capturing the baseline so an interruption or
+                            # OOM during baseline scan cannot leave the timer stopped.
+                            env.cmd_runner(
+                                ["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT]
+                            )
                             _write_mic_verify_baseline(
                                 env, _capture_mic_verify_baseline(env, usb_audio_count=found_cnt)
                             )
                             with contextlib.suppress(OSError):
                                 run_inventory(env, output_path=env.run_dir / "status.json")
-                            env.cmd_runner(
-                                ["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT]
-                            )
                             return {
                                 "action": "reset_to_missing",
                                 "overall": updated_doc["overall"],
                                 "check": missing_check,
                             }
                     except _HardwareCheckLockBusyError:
-                        # Round 5 F2: timer may be stopped while a manual bench holds the lock;
-                        # start it so the next tick evaluates the unplug once the lock clears.
+                        # The timer may be stopped while a manual bench holds the lock; start it
+                        # so the next tick evaluates the unplug once the lock clears.
                         env.cmd_runner(["systemctl", "start", "--no-block", MIC_VERIFY_TIMER_UNIT])
                         return {"action": "lock_busy"}
         env.cmd_runner(["systemctl", "stop", MIC_VERIFY_TIMER_UNIT])
@@ -2855,8 +2967,8 @@ def verify_microphone(
     # R8: keep /run/silvasonic-hardware/status.json current whenever mic presence changes.
     _refresh_runtime_inventory_if_mic_changed(env)
 
-    # Review 1 F1: if a partially verified microphone (e.g. 1 of 2 connected) was unplugged
-    # while another is still missing, lower recorded found_count so its replacement is proved.
+    # If a partially verified microphone (e.g. 1 of 2 connected) was unplugged while another is
+    # still missing, lower recorded found_count so its replacement is proved.
     recorded_checked = _recorded_missing_found_count(found_mic[1])
     usb_probe = probe_usb_audio(env.sys_root)
     if (
@@ -2924,9 +3036,9 @@ def verify_microphone(
         except _HardwareCheckLockBusyError:
             return {"action": "lock_busy"}
 
-    # Round 5 F1: compare live USB audio count against the runtime segment baseline.
-    # Missing/malformed file or another USB count writes a fresh baseline and judges nothing
-    # in this run so every arrival and removal requires a genuinely newer segment.
+    # Compare live USB audio count against the runtime segment baseline. Missing/malformed file
+    # or another USB count writes a fresh baseline and judges nothing in this run so every
+    # arrival and removal requires a genuinely newer segment.
     baseline: _MicVerifyBaseline | None = None
     if usb_probe.readable and usb_probe.audio_device_count is not None:
         baseline = _read_mic_verify_baseline(env)
@@ -2941,21 +3053,31 @@ def verify_microphone(
                 "recording_ready": 0,
             }
 
-    # R5 cheap check: inspect Recorder runtime status JSON and newest segment per workspace
-    # without decoding or starting release Python.
+    # R5 cheap check: inspect Recorder runtime status JSON first, skipping any segment walk
+    # whenever the number of recording Recorders alone cannot exceed already-verified devices.
     snaps = _snapshot_recorders(env)
+    recording_snaps = [(inst, st) for inst, st in snaps.items() if st.get("state") == "recording"]
+    has_active_deferral = _pending_arrival_attempts(found_mic[1]) > 0
+    if not recording_snaps or (
+        not has_active_deferral
+        and len(recording_snaps) <= recorded_checked
+        and len(recording_snaps) < expected.microphones_expected
+    ):
+        return {
+            "action": "waiting",
+            "expected_count": expected.microphones_expected,
+            "recording_ready": 0 if not recording_snaps else len(recording_snaps),
+        }
+
     btime = _read_boot_btime(env)
     ready_count = 0
-    for inst, st in snaps.items():
-        if st.get("state") != "recording":
-            continue
+    for inst, st in recording_snaps:
         if baseline is not None:
             ws_name = _read_recorder_workspace_name(env, inst)
             if _workspace_has_segment_after_baseline(env, ws_name, baseline=baseline, btime=btime):
                 ready_count += 1
         elif int(st.get("segments_promoted") or 0) >= 1:
             ready_count += 1
-    has_active_deferral = _pending_arrival_attempts(found_mic[1]) > 0
     if ready_count == 0 or (
         not has_active_deferral
         and ready_count <= recorded_checked
@@ -3016,7 +3138,7 @@ def verify_microphone(
                     with contextlib.suppress(OSError, ValueError):
                         signal.signal(sig, prev)
 
-            # Finding 3: never persist a false failure caused by shutdown/SIGTERM interruption.
+            # Never persist a false failure caused by shutdown/SIGTERM interruption.
             if stop.requested:
                 return {"action": "interrupted"}
 

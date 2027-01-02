@@ -297,13 +297,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             proc = subprocess.run(wrapped, check=False)
             return int(proc.returncode)
-        doc = run_bench(
-            env,
-            expected,
-            output_path=out_path,
-            install_signal_handlers=True,
-            expected_source=expected_source,
-        )
+        try:
+            doc = run_bench(
+                env,
+                expected,
+                output_path=out_path,
+                install_signal_handlers=True,
+                expected_source=expected_source,
+            )
+        except OSError as exc:
+            print(f"error: hardware bench failed: {exc}", file=sys.stderr)
+            return EXIT_FAIL
+        except RuntimeError as exc:
+            print(f"error: hardware bench failed: {exc}", file=sys.stderr)
+            return EXIT_FAIL
         if args.json:
             print(json.dumps(doc, indent=2, ensure_ascii=False))
         else:
