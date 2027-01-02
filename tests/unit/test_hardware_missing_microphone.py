@@ -2468,3 +2468,221 @@ class TestRound5ReviewFindings:
             and "silvasonic-hardware-mic-verify.timer" in cmd
             for cmd in seen
         ), seen
+
+
+# ── Post-Round-5 Review 1 Findings 1, 2, 3 ──────────────────────────────────
+
+
+class TestPostRound5Review1Findings:
+    """Reproduce Review 1 Findings 1-3 (O(1) segment scan, dead mic bench, bounded lock wait)."""
+
+    def test_f1_segment_scan_uses_constant_memory_and_skips_walk_when_idle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 1: O(1) memory across 5,000 segments and zero walk when idle with 1 of 2."""
+        import os
+        import subprocess
+        import tracemalloc
+
+        from silvasonic_hardware.bench import (
+            _capture_mic_verify_baseline,
+            _find_promoted_segments_since_boot,
+            _workspace_has_segment_after_baseline,
+            verify_microphone,
+        )
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r5-f1-oom")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        raw_day = fx.recorder_data_dir / DEFAULT_TEST_INSTANCE_ID / "data" / "raw" / "2026-12-29"
+        raw_day.mkdir(parents=True, exist_ok=True)
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        base_t = float(fx.btime + 60)
+        for i in range(5000):
+            p = raw_day / f"20261229T120000Z_11223344_{i:08d}.flac"
+            p.write_bytes(b"f")
+            os.utime(p, (base_t + i * 0.01, base_t + i * 0.01))
+
+        env = fx.build_env()
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            bl = _capture_mic_verify_baseline(env, usb_audio_count=1)
+            _, peak_capture = tracemalloc.get_traced_memory()
+
+            tracemalloc.reset_peak()
+            has_new = _workspace_has_segment_after_baseline(
+                env, DEFAULT_TEST_INSTANCE_ID, baseline=bl, btime=fx.btime
+            )
+            _, peak_ready = tracemalloc.get_traced_memory()
+
+            tracemalloc.reset_peak()
+            found = _find_promoted_segments_since_boot(env)
+            _, peak_find = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert has_new is False
+        assert len(found) == 1
+        # Streaming os.scandir holds O(1) entries (< 1 MiB) instead of ~10+ MiB for 5,000 Paths.
+        limit_bytes = 1 * 1024 * 1024
+        assert peak_capture < limit_bytes, f"capture peak={peak_capture} bytes"
+        assert peak_ready < limit_bytes, f"ready peak={peak_ready} bytes"
+        assert peak_find < limit_bytes, f"find peak={peak_find} bytes"
+
+        # Scenario B: 2 expected, 1 already verified (found_count=1) -> idle tick walks nothing.
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        doc = _seed_missing_hardware_check(hw, expected_count=2)
+        raw_checks = doc["checks"]
+        assert isinstance(raw_checks, list)
+        for item in raw_checks:
+            if isinstance(item, dict) and item.get("name") == "microphone":
+                item["details"]["found_count"] = 1
+                item["details"]["missing_count"] = 1
+                item["details"]["usb_audio_count"] = 1
+        hw.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
+        fx.cmd_handler = lambda c: subprocess.CompletedProcess(c, 0, "", "")
+
+        orig_scandir = os.scandir
+        orig_rglob = Path.rglob
+        rec_root_str = str(fx.recorder_data_dir)
+        walk_hits = 0
+
+        def _forbid_scandir(path: str | bytes | os.PathLike[str] = ".") -> object:
+            nonlocal walk_hits
+            if rec_root_str in str(path):
+                walk_hits += 1
+            return orig_scandir(path)
+
+        def _forbid_rglob(self_p: Path, pattern: str) -> object:
+            nonlocal walk_hits
+            if rec_root_str in str(self_p):
+                walk_hits += 1
+            return orig_rglob(self_p, pattern)
+
+        monkeypatch.setattr(os, "scandir", _forbid_scandir)
+        monkeypatch.setattr(Path, "rglob", _forbid_rglob)
+        out = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert out["action"] == "waiting", out
+        assert walk_hits == 0, f"idle verify_microphone walked recorder_data_dir {walk_hits} times"
+
+    def test_f1_reset_to_missing_starts_timer_before_capturing_baseline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 1: timer must be started BEFORE baseline capture so an OOM/error keeps timer."""
+        import subprocess
+
+        from silvasonic_hardware import bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r5-f1-timer-order")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw, expected_count=1)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        assert bench.verify_microphone(fx.build_env(), hardware_check_path=hw)["action"] == (
+            "verified"
+        )
+        seen.clear()
+        for p in (fx.sys_root / "bus" / "usb" / "devices").glob("1-1*"):
+            shutil.rmtree(p)
+
+        def _boom(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("simulated baseline capture failure")
+
+        monkeypatch.setattr(bench, "_capture_mic_verify_baseline", _boom)
+        with pytest.raises(RuntimeError, match="simulated baseline capture failure"):
+            bench.verify_microphone(fx.build_env(), hardware_check_path=hw)
+
+        assert any(
+            cmd[:2] == ["systemctl", "start"]
+            and "--no-block" in cmd
+            and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in seen
+        ), f"timer was not started before baseline capture: {seen}"
+
+    @pytest.mark.parametrize(
+        ("prior_missing", "rec_state"),
+        [(False, "failed"), (True, "failed"), (True, "recording")],
+    )
+    def test_f2_manual_bench_present_dead_mic_fails_instead_of_endless_warn(
+        self, tmp_path: Path, prior_missing: bool, rec_state: str
+    ) -> None:
+        """Finding 2: manual bench on a present dead mic with usb=1 baseline must fail, not warn."""
+        from silvasonic_hardware.bench import HardwareExpected, run_bench
+
+        fx, fan_rpm_path = _make_pi5_4gb_sd_with_fan(
+            tmp_path / f"post-r5-f2-{prior_missing}-{rec_state}"
+        )
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state=rec_state, segments_promoted=0)
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        if prior_missing:
+            _seed_missing_hardware_check(hw, expected_count=1)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
+
+        exp = HardwareExpected(
+            ram_gib_min=4,
+            fan=True,
+            medium="sd",
+            network=("ethernet",),
+            power="supply",
+            microphone_profile="ultramic_384_evo",
+            microphones_expected=1,
+        )
+
+        statuses: list[str] = []
+        for _ in range(3):
+            fan_rpm_path.write_text("1100\n", encoding="utf-8")
+            doc = run_bench(fx.build_env(), exp, output_path=hw)
+            mic = next(c for c in doc["checks"] if c["name"] == "microphone")
+            statuses.append(str(mic["status"]))
+        assert "fail" in statuses, f"expected fail for dead mic, got {statuses}"
+        if rec_state == "failed" or not prior_missing:
+            assert statuses[0] == "fail", statuses
+
+    def test_f3_run_bench_bounds_writer_lock_wait_with_injected_clock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 3: run_bench must bound waiting for hardware-check.json lock (< 30 s)."""
+        import fcntl
+
+        from silvasonic_hardware.bench import (
+            HardwareExpected,
+            _acquire_hardware_check_lock,
+            _HardwareCheckLockBusyError,
+            run_bench,
+        )
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "post-r5-f3-lock-wait")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        exp = HardwareExpected(
+            ram_gib_min=4,
+            fan=True,
+            medium="sd",
+            network=("ethernet",),
+            power="supply",
+            microphone_profile="ultramic_384_evo",
+            microphones_expected=1,
+        )
+
+        orig_flock = fcntl.flock
+
+        def _guarded_flock(fd: int, operation: int) -> None:
+            if (operation & fcntl.LOCK_EX) and not (operation & fcntl.LOCK_NB):
+                raise AssertionError("run_bench used unbounded blocking flock")
+            orig_flock(fd, operation)
+
+        t0 = fx.clock.monotonic()
+        with _acquire_hardware_check_lock(hw, blocking=True):
+            monkeypatch.setattr(fcntl, "flock", _guarded_flock)
+            with pytest.raises(_HardwareCheckLockBusyError):
+                run_bench(fx.build_env(), exp, output_path=hw)
+        elapsed = fx.clock.monotonic() - t0
+        assert 0.0 < elapsed < 30.0, f"expected bounded lock wait < 30 s, waited {elapsed} s"
