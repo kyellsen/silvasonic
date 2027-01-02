@@ -797,9 +797,7 @@ class TestProvisionMissingMicrophoneR6:
             for line in batch_lines
         ), batch_lines
 
-    def test_switched_off_unplugged_mic_is_accounted_and_not_missing(
-        self, tmp_path: Path
-    ) -> None:
+    def test_switched_off_unplugged_mic_is_accounted_and_not_missing(self, tmp_path: Path) -> None:
         from _provision import lifecycle
 
         batch_file, sids = _setup_batch(tmp_path, [("Off Bench", 1)])
@@ -849,3 +847,65 @@ class TestProvisionMissingMicrophoneR6:
             install_sigint_handler=False,
         )
         assert bres.to_dict()["microphone_missing"] == []
+
+    def test_bench_accounted_count_matches_core_judge_missing_microphones_over_r1_table(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from _provision import lifecycle
+        from silvasonic.core.schemas.microphone_judgement import judge_missing_microphones
+
+        def _mic(enabled: bool, enrolment: str, connection: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                enabled=enabled,
+                enrollment_state=enrolment,
+                connection_state=connection,
+            )
+
+        r1_cases: list[tuple[str, tuple[SimpleNamespace, ...], int | None]] = [
+            ("new station unknown", (), None),
+            ("new station expects 1", (), 1),
+            ("new station expects 2", (), 2),
+            ("new station expects 0", (), 0),
+            ("one of two connected", (_mic(True, "enrolled", "connected"),), 2),
+            ("two of two connected", (_mic(True, "enrolled", "connected"),) * 2, 2),
+            ("known enrolled unplugged", (_mic(True, "enrolled", "disconnected"),), 1),
+            ("known unplugged of two", (_mic(True, "enrolled", "disconnected"),), 2),
+            ("connected pending", (_mic(True, "pending", "connected"),), 1),
+            ("connected ignored", (_mic(True, "ignored", "connected"),), 1),
+            ("disconnected pending", (_mic(True, "pending", "disconnected"),), 1),
+            ("disconnected ignored", (_mic(True, "ignored", "disconnected"),), 1),
+            (
+                "replaced device",
+                (_mic(True, "enrolled", "disconnected"), _mic(True, "pending", "connected")),
+                1,
+            ),
+            ("switched off plugged in", (_mic(False, "enrolled", "connected"),), 1),
+            ("switched off unplugged", (_mic(False, "enrolled", "disconnected"),), 1),
+            ("switched off pending unplugged", (_mic(False, "pending", "disconnected"),), 1),
+            (
+                "old switched off + new connected",
+                (_mic(False, "enrolled", "disconnected"), _mic(True, "enrolled", "connected")),
+                2,
+            ),
+            ("unknown with one connected", (_mic(True, "enrolled", "connected"),), None),
+            ("unknown with one disconnected", (_mic(True, "enrolled", "disconnected"),), None),
+            ("expected 0 with disconnected", (_mic(True, "pending", "disconnected"),), 0),
+        ]
+
+        for case_id, mics, expected in r1_cases:
+            raw_mics = [
+                {
+                    "enabled": mic.enabled,
+                    "enrollment_state": mic.enrollment_state,
+                    "connection_state": mic.connection_state,
+                }
+                for mic in mics
+            ]
+            accounted = lifecycle._count_accounted_microphones(raw_mics)
+            target = (1 if len(raw_mics) == 0 else 0) if expected is None else expected
+            bench_missing = max(0, target - accounted)
+            core_result = judge_missing_microphones(mics, expected=expected)
+            assert accounted == core_result.accounted, case_id
+            assert bench_missing == core_result.missing_count, case_id

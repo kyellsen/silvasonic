@@ -323,27 +323,77 @@ def _summarize_ledger_station(
     )
 
 
-def _count_disconnected_enrolled_mics(server_doc: Mapping[str, Any] | None) -> int:
-    """Count enabled, enrolled microphones reported as ``disconnected``."""
+def _extract_report_microphones(
+    server_doc: Mapping[str, Any] | None,
+) -> list[Mapping[str, Any]] | None:
+    """Return the reported ``microphones`` entries when present, else ``None``."""
     if server_doc is None or server_doc.get("last_report_at") is None:
-        return 0
+        return None
     report = server_doc.get("report")
     if not isinstance(report, Mapping):
-        return 0
+        return None
     raw_mics = report.get("microphones")
     if not isinstance(raw_mics, list):
-        return 0
-    count = 0
+        return None
+    return [mic for mic in raw_mics if isinstance(mic, Mapping)]
+
+
+def _count_accounted_microphones(raw_mics: Sequence[Mapping[str, Any]]) -> int:
+    """Count microphones accounted for by the R1 rule (without importing ``silvasonic.core``).
+
+    Accounted groups (mutually exclusive):
+    - switched off on purpose (``enabled is False``), plugged in or not;
+    - enabled and connected (any enrolment state);
+    - enabled, enrolled, and disconnected (already carries ``microphone_not_connected``).
+    """
+    accounted = 0
     for mic in raw_mics:
-        if not isinstance(mic, Mapping):
-            continue
-        if (
-            mic.get("enabled") is True
-            and mic.get("enrollment_state") == "enrolled"
-            and mic.get("connection_state") == "disconnected"
+        enabled = mic.get("enabled")
+        connection = mic.get("connection_state")
+        enrolment = mic.get("enrollment_state")
+        if enabled is False or (
+            enabled is True
+            and (
+                connection == "connected"
+                or (enrolment == "enrolled" and connection == "disconnected")
+            )
         ):
-            count += 1
-    return count
+            accounted += 1
+    return accounted
+
+
+def _count_disconnected_enrolled_mics(server_doc: Mapping[str, Any] | None) -> int:
+    """Count enabled, enrolled microphones reported as ``disconnected``."""
+    raw_mics = _extract_report_microphones(server_doc)
+    if raw_mics is None:
+        return 0
+    return sum(
+        1
+        for mic in raw_mics
+        if mic.get("enabled") is True
+        and mic.get("enrollment_state") == "enrolled"
+        and mic.get("connection_state") == "disconnected"
+    )
+
+
+def _count_connected_not_enrolled_mics(raw_mics: Sequence[Mapping[str, Any]]) -> int:
+    """Count enabled, connected microphones that are not enrolled (``pending`` or ``ignored``)."""
+    return sum(
+        1
+        for mic in raw_mics
+        if mic.get("enabled") is True
+        and mic.get("connection_state") == "connected"
+        and mic.get("enrollment_state") != "enrolled"
+    )
+
+
+def _count_connected_disabled_mics(raw_mics: Sequence[Mapping[str, Any]]) -> int:
+    """Count connected microphones switched off on purpose (``enabled is False``)."""
+    return sum(
+        1
+        for mic in raw_mics
+        if mic.get("enabled") is False and mic.get("connection_state") == "connected"
+    )
 
 
 def _extract_missing_count(server_doc: Mapping[str, Any] | None) -> int | None:
@@ -398,12 +448,14 @@ def _format_missing_microphone_phrase(
 
 @dataclass(frozen=True)
 class _BenchMicGap:
-    """Bench microphone gap shared by ``status``, ``deliver``, and ``follow``."""
+    """Bench microphone diagnosis shared by ``status``, ``deliver``, and ``follow``."""
 
-    kind: Literal["missing", "disconnected"]
+    kind: Literal["missing", "disconnected", "not_enrolled", "switched_off"]
     count: int
     phrase: str
-    verb: Literal["connect", "reconnect"]
+    status_prefix: str
+    follow_action: str
+    in_missing_json: bool
 
 
 def _diagnose_bench_microphone_gap(
@@ -414,7 +466,7 @@ def _diagnose_bench_microphone_gap(
     exp_count: int | None,
     min_expected: int = 0,
 ) -> _BenchMicGap | None:
-    """Classify a missing, disconnected, or batch-shortfall microphone on a modern station.
+    """Classify a missing, disconnected, or non-recording connected mic on a modern station.
 
     Returns ``None`` for legacy stations that omit ``missing_count`` so their
     historical wording stays unchanged (R6).
@@ -428,7 +480,16 @@ def _diagnose_bench_microphone_gap(
             exp_count=exp_count,
             min_expected=min_expected,
         )
-        return _BenchMicGap(kind="missing", count=missing_count, phrase=phrase, verb="connect")
+        noun = "microphone" if missing_count == 1 else "microphones"
+        pronoun = "it" if missing_count == 1 else "them"
+        return _BenchMicGap(
+            kind="missing",
+            count=missing_count,
+            phrase=phrase,
+            status_prefix=f"connect the {noun}, wait for the next report, then re-check with",
+            follow_action=f"connect {pronoun} before delivery",
+            in_missing_json=True,
+        )
 
     disconnected_count = _count_disconnected_enrolled_mics(server_doc)
     if disconnected_count > 0 and (
@@ -441,24 +502,80 @@ def _diagnose_bench_microphone_gap(
             if disconnected_count == 1
             else f"{disconnected_count} microphones not connected ({rec} of {total})"
         )
+        noun = "microphone" if disconnected_count == 1 else "microphones"
+        pronoun = "it" if disconnected_count == 1 else "them"
         return _BenchMicGap(
-            kind="disconnected", count=disconnected_count, phrase=phrase, verb="reconnect"
+            kind="disconnected",
+            count=disconnected_count,
+            phrase=phrase,
+            status_prefix=f"reconnect the {noun}, wait for the next report, then re-check with",
+            follow_action=f"reconnect {pronoun} before delivery",
+            in_missing_json=True,
         )
 
-    if (
-        rec_count is not None
-        and exp_count is not None
-        and rec_count >= exp_count
-        and rec_count < min_expected
-    ):
-        shortfall = min_expected - rec_count
+    raw_mics = _extract_report_microphones(server_doc)
+    accounted = max(
+        _count_accounted_microphones(raw_mics) if raw_mics is not None else 0,
+        rec_count or 0,
+        exp_count or 0,
+    )
+    shortfall = max(0, min_expected - accounted)
+    if shortfall > 0 and rec_count is not None and exp_count is not None and rec_count >= exp_count:
         phrase = _format_missing_microphone_phrase(
             missing_count=shortfall,
             rec_count=rec_count,
             exp_count=exp_count,
             min_expected=min_expected,
         )
-        return _BenchMicGap(kind="missing", count=shortfall, phrase=phrase, verb="connect")
+        noun = "microphone" if shortfall == 1 else "microphones"
+        pronoun = "it" if shortfall == 1 else "them"
+        return _BenchMicGap(
+            kind="missing",
+            count=shortfall,
+            phrase=phrase,
+            status_prefix=f"connect the {noun}, wait for the next report, then re-check with",
+            follow_action=f"connect {pronoun} before delivery",
+            in_missing_json=True,
+        )
+
+    if raw_mics is not None and (rec_count is None or exp_count is None or rec_count >= exp_count):
+        rec = rec_count if rec_count is not None else 0
+        not_enrolled = _count_connected_not_enrolled_mics(raw_mics)
+        switched_off = _count_connected_disabled_mics(raw_mics)
+        if not_enrolled > 0:
+            total = max((exp_count or 0) + not_enrolled + switched_off, min_expected)
+            phrase = (
+                f"microphone connected but not enrolled ({rec} of {total})"
+                if not_enrolled == 1
+                else f"{not_enrolled} microphones connected but not enrolled ({rec} of {total})"
+            )
+            noun = "microphone" if not_enrolled == 1 else "microphones"
+            pronoun = "it" if not_enrolled == 1 else "them"
+            return _BenchMicGap(
+                kind="not_enrolled",
+                count=not_enrolled,
+                phrase=phrase,
+                status_prefix=f"enrol the {noun}, wait for the next report, then re-check with",
+                follow_action=f"enrol {pronoun} before delivery",
+                in_missing_json=False,
+            )
+        if switched_off > 0:
+            total = max((exp_count or 0) + switched_off, min_expected)
+            phrase = (
+                f"microphone connected but switched off ({rec} of {total})"
+                if switched_off == 1
+                else f"{switched_off} microphones connected but switched off ({rec} of {total})"
+            )
+            noun = "microphone" if switched_off == 1 else "microphones"
+            pronoun = "it" if switched_off == 1 else "them"
+            return _BenchMicGap(
+                kind="switched_off",
+                count=switched_off,
+                phrase=phrase,
+                status_prefix=f"switch the {noun} on, wait for the next report, then re-check with",
+                follow_action=f"switch {pronoun} on before delivery",
+                in_missing_json=False,
+            )
 
     return None
 
@@ -472,11 +589,7 @@ def _format_accepted_follow_text(
     """Render the terminal accepted follow status line (preserving legacy text when absent)."""
     ver_label = version or "unknown"
     if gap is not None:
-        pronoun = "it" if gap.count == 1 else "them"
-        return (
-            f"accepted, {gap.phrase}; {gap.verb} {pronoun} before delivery "
-            f"(version {ver_label}, slot {slot})"
-        )
+        return f"accepted, {gap.phrase}; {gap.follow_action} (version {ver_label}, slot {slot})"
     return f"accepted (version {ver_label}, slot {slot})"
 
 
@@ -939,15 +1052,12 @@ def _decide_station_actions(
                     )
                 )
             elif gap is not None:
-                noun = "microphone" if gap.count == 1 else "microphones"
                 actions.append(
                     _StationAction(
                         kind="not_recording",
                         command="status",
                         reason=gap.phrase,
-                        prefix=(
-                            f"{gap.verb} the {noun}, wait for the next report, then re-check with"
-                        ),
+                        prefix=gap.status_prefix,
                     )
                 )
             else:
@@ -2430,6 +2540,7 @@ class FollowResult:
     lines: tuple[str, ...]
     missing_count: int | None = None
     microphone_issue: str | None = None
+    microphone_in_missing_list: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to stable JSON keys."""
@@ -2718,6 +2829,9 @@ def follow_station_first_boot(
                                 recording=cur_recording,
                                 missing_count=cur_missing_count,
                                 microphone_issue=cur_mic_issue,
+                                microphone_in_missing_list=(
+                                    gap.in_missing_json if gap is not None else False
+                                ),
                                 elapsed_seconds=max(0.0, monotonic() - start),
                                 lines=tuple(emitted),
                             )
@@ -2902,7 +3016,7 @@ class BatchFollowResult:
                 s.station_name
                 for s in self.stations
                 if (s.missing_count is not None and s.missing_count > 0)
-                or s.microphone_issue is not None
+                or s.microphone_in_missing_list
             ],
             "elapsed_seconds": round(self.elapsed_seconds, 4),
             "lines": list(self.lines),
@@ -3138,7 +3252,8 @@ def follow_batch_first_boots(
         missing_tracks = [
             tr
             for tr in tracks
-            if (tr.missing_count is not None and tr.missing_count > 0) or tr.mic_gap is not None
+            if (tr.missing_count is not None and tr.missing_count > 0)
+            or (tr.mic_gap is not None and tr.mic_gap.in_missing_json)
         ]
         if missing_tracks:
             names = ", ".join(tr.clean_name for tr in missing_tracks)
@@ -3159,6 +3274,26 @@ def follow_batch_first_boots(
                 f"Batch {spec.batch_id}: {summary_head} on {len(missing_tracks)} "
                 f"{noun} ({names}); {summary_action}."
             )
+        not_enrolled_tracks = [
+            tr for tr in tracks if tr.mic_gap is not None and tr.mic_gap.kind == "not_enrolled"
+        ]
+        if not_enrolled_tracks:
+            names = ", ".join(tr.clean_name for tr in not_enrolled_tracks)
+            noun = "station" if len(not_enrolled_tracks) == 1 else "stations"
+            _emit(
+                f"Batch {spec.batch_id}: microphone connected but not enrolled on "
+                f"{len(not_enrolled_tracks)} {noun} ({names}); enrol before delivery."
+            )
+        switched_off_tracks = [
+            tr for tr in tracks if tr.mic_gap is not None and tr.mic_gap.kind == "switched_off"
+        ]
+        if switched_off_tracks:
+            names = ", ".join(tr.clean_name for tr in switched_off_tracks)
+            noun = "station" if len(switched_off_tracks) == 1 else "stations"
+            _emit(
+                f"Batch {spec.batch_id}: microphone connected but switched off on "
+                f"{len(switched_off_tracks)} {noun} ({names}); switch on before delivery."
+            )
         st_results: list[FollowResult] = []
         for tr in tracks:
             st_outcome = tr.outcome if tr.done else overall
@@ -3175,6 +3310,9 @@ def follow_batch_first_boots(
                     recording=tr.recording,
                     missing_count=tr.missing_count,
                     microphone_issue=tr.mic_gap.phrase if tr.mic_gap is not None else None,
+                    microphone_in_missing_list=(
+                        tr.mic_gap.in_missing_json if tr.mic_gap is not None else False
+                    ),
                     elapsed_seconds=elapsed,
                     lines=tuple(tr.lines or ()),
                 )
