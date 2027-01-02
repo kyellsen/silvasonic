@@ -870,7 +870,7 @@ class TestReview1HardwareFindings:
                     "status": "fail",
                     "summary": "constant/stuck signal",
                     "remedy": "replace the microphone",
-                    "details": {"expected_count": 1, "found_count": 1},
+                    "details": {"expected_count": 1, "found_count": 1, "usb_audio_count": 1},
                 }
         doc["checks"] = checks
         doc["overall"] = "fail"
