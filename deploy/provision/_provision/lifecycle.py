@@ -473,8 +473,13 @@ def _diagnose_bench_microphone_gap(
     """
     if missing_count is None:
         return None
+    stopped_count = (
+        exp_count - rec_count
+        if rec_count is not None and exp_count is not None and rec_count < exp_count
+        else 0
+    )
     if missing_count > 0:
-        phrase = _format_missing_microphone_phrase(
+        base_phrase = _format_missing_microphone_phrase(
             missing_count=missing_count,
             rec_count=rec_count,
             exp_count=exp_count,
@@ -482,34 +487,54 @@ def _diagnose_bench_microphone_gap(
         )
         noun = "microphone" if missing_count == 1 else "microphones"
         pronoun = "it" if missing_count == 1 else "them"
+        if stopped_count > 0:
+            phrase = f"{base_phrase} and {stopped_count} connected/enrolled not recording"
+            status_prefix = (
+                "connect the missing microphone(s) and check the recorder, "
+                "wait for the next report, then re-check with"
+            )
+            follow_action = f"connect {pronoun} and check the recorder before delivery"
+        else:
+            phrase = base_phrase
+            status_prefix = f"connect the {noun}, wait for the next report, then re-check with"
+            follow_action = f"connect {pronoun} before delivery"
         return _BenchMicGap(
             kind="missing",
             count=missing_count,
             phrase=phrase,
-            status_prefix=f"connect the {noun}, wait for the next report, then re-check with",
-            follow_action=f"connect {pronoun} before delivery",
+            status_prefix=status_prefix,
+            follow_action=follow_action,
             in_missing_json=True,
         )
 
     disconnected_count = _count_disconnected_enrolled_mics(server_doc)
-    if disconnected_count > 0 and (
-        rec_count is None or exp_count is None or rec_count >= exp_count
-    ):
+    if disconnected_count > 0:
         rec = rec_count if rec_count is not None else 0
         total = max((exp_count or 0) + disconnected_count, min_expected)
-        phrase = (
+        base_phrase = (
             f"microphone not connected ({rec} of {total})"
             if disconnected_count == 1
             else f"{disconnected_count} microphones not connected ({rec} of {total})"
         )
         noun = "microphone" if disconnected_count == 1 else "microphones"
         pronoun = "it" if disconnected_count == 1 else "them"
+        if stopped_count > 0:
+            phrase = f"{base_phrase} and {stopped_count} connected/enrolled not recording"
+            status_prefix = (
+                f"reconnect the {noun} and check the recorder, "
+                "wait for the next report, then re-check with"
+            )
+            follow_action = f"reconnect {pronoun} and check the recorder before delivery"
+        else:
+            phrase = base_phrase
+            status_prefix = f"reconnect the {noun}, wait for the next report, then re-check with"
+            follow_action = f"reconnect {pronoun} before delivery"
         return _BenchMicGap(
             kind="disconnected",
             count=disconnected_count,
             phrase=phrase,
-            status_prefix=f"reconnect the {noun}, wait for the next report, then re-check with",
-            follow_action=f"reconnect {pronoun} before delivery",
+            status_prefix=status_prefix,
+            follow_action=follow_action,
             in_missing_json=True,
         )
 
@@ -1029,29 +1054,7 @@ def _decide_station_actions(
                 exp_count=exp_count,
                 min_expected=min_expected,
             )
-            if (
-                gap is not None
-                and missing_count is not None
-                and missing_count > 0
-                and rec_count is not None
-                and exp_count is not None
-                and rec_count < exp_count
-            ):
-                stopped_count = exp_count - rec_count
-                actions.append(
-                    _StationAction(
-                        kind="not_recording",
-                        command="status",
-                        reason=(
-                            f"{gap.phrase} and {stopped_count} connected/enrolled not recording"
-                        ),
-                        prefix=(
-                            "connect the missing microphone(s) and check the recorder, "
-                            "wait for the next report, then re-check with"
-                        ),
-                    )
-                )
-            elif gap is not None:
+            if gap is not None:
                 actions.append(
                     _StationAction(
                         kind="not_recording",
