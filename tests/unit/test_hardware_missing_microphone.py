@@ -467,6 +467,7 @@ class TestR5DelayedMicrophoneProof:
         _add_usb_root_hub(fx, audio_devices=("1-1",))
         hw_path = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw_path)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
 
         # Ensure mark / state files stay completely untouched.
         mark_path = fx.data_dir / "update" / "provisioned.json"
@@ -535,6 +536,7 @@ class TestR5DelayedMicrophoneProof:
         fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="constant")
         hw_path = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw_path)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
 
         cmds_seen: list[list[str]] = []
         fx.cmd_handler = lambda cmd: (
@@ -571,6 +573,7 @@ class TestR5DelayedMicrophoneProof:
         _add_usb_root_hub(fx, audio_devices=("1-1",))
         hw_path = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw_path)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
         before_bytes = hw_path.read_bytes()
 
         # Hold the hardware-check lock as a running manual `bench` would.
@@ -602,6 +605,7 @@ class TestR5DelayedMicrophoneProof:
         _add_usb_root_hub(fx, audio_devices=("1-1",))
         hw_path = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw_path)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
         old_bytes = hw_path.read_bytes()
 
         def _fail_replace(*_args: object, **_kwargs: object) -> None:
@@ -798,6 +802,7 @@ class TestReview1HardwareFindings:
         _add_usb_root_hub(fx, audio_devices=("1-1",))
         hw_path = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw_path)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
         before_bytes = hw_path.read_bytes()
 
         cmds_seen: list[list[str]] = []
@@ -907,9 +912,21 @@ class TestReview1HardwareFindings:
             for cmd in cmds_seen
         ), cmds_seen
 
-        # 3. Good replacement microphone plugged in and recording -> proves ok and stops timer.
+        # 3. Good replacement microphone plugged in: old pre-unplug segment alone yields no
+        # verdict (first tick sets arrival baseline, second still waits); once the replacement
+        # promotes its own newer segment, verify_microphone proves ok and stops the timer.
         cmds_seen.clear()
         _add_usb_root_hub(fx, audio_devices=("1-1",))
+        assert verify_microphone(env, hardware_check_path=hw_path)["action"] == "waiting"
+        assert verify_microphone(env, hardware_check_path=hw_path)["action"] == "waiting"
+        assert json.loads(hw_path.read_text(encoding="utf-8"))["overall"] == "warn"
+
+        fx.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="sine",
+            filename="20261229T121500Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 900),
+        )
         verified = verify_microphone(env, hardware_check_path=hw_path)
         assert verified["action"] == "verified", verified
         assert verified["microphone_status"] == "ok"
@@ -1388,6 +1405,7 @@ class TestRound4ReviewFindings:
             fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="clipped")
         hw = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
 
         seen: list[list[str]] = []
         fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
@@ -1418,9 +1436,15 @@ class TestRound4ReviewFindings:
             for cmd in seen
         ), seen
 
-        # Plug in a stuck replacement microphone -> proved again as fail!
+        # Plug in a stuck replacement microphone: arrival tick writes baseline, new segment -> fail.
         _add_usb_root_hub(fx, audio_devices=("1-1",))
-        self._make_stuck_segment(fx)
+        assert verify_microphone(fx.build_env(), hardware_check_path=hw)["action"] == "waiting"
+        fx.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="constant",
+            filename="20261229T121600Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 960),
+        )
         replaced = verify_microphone(fx.build_env(), hardware_check_path=hw)
         assert replaced["action"] == "verified", replaced
         assert replaced["microphone_status"] == "fail"
@@ -1574,6 +1598,7 @@ class TestReview1PostRound4Findings:
         self._make_stuck_segment(fx)
         hw = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw, expected_count=2)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
 
         seen: list[list[str]] = []
         fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
@@ -1601,6 +1626,7 @@ class TestReview1PostRound4Findings:
         _add_usb_root_hub(fx, audio_devices=("1-1",))
         hw = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw, expected_count=2)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
 
         seen: list[list[str]] = []
         fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
@@ -1647,9 +1673,17 @@ class TestReview1PostRound4Findings:
         assert mic3["details"].get("found_count") == 0
         assert mic3["details"].get("usb_audio_count") == 0
 
-        # Plug in a stuck replacement mic #1 while mic #2 is still absent -> caught as fail!
+        # Plug in a stuck replacement mic #1 while mic #2 is still absent -> arrival tick + new seg.
         _add_usb_root_hub(fx, audio_devices=("1-1",))
-        self._make_stuck_segment(fx)
+        env4a = fx.build_env()
+        env4a.signal_analyzer = _counting_analyzer
+        assert verify_microphone(env4a, hardware_check_path=hw)["action"] == "waiting"
+        fx.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="constant",
+            filename="20261229T121700Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 1020),
+        )
         env4 = fx.build_env()
         env4.signal_analyzer = _counting_analyzer
         out4 = verify_microphone(env4, hardware_check_path=hw)
@@ -1660,16 +1694,24 @@ class TestReview1PostRound4Findings:
         # Now test healthy completion: reset to partial 1-of-2 healthy, then plug in healthy mic #2.
         for seg in fx.recorder_data_dir.rglob("*.flac"):
             seg.unlink()
-        fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="sine")
+        fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="sine", mtime=float(fx.btime + 1100))
         _seed_missing_hardware_check(hw, expected_count=2)
+        _seed_mic_verify_baseline(fx, usb_audio_count=1, workspaces={})
         seen.clear()
         out5 = verify_microphone(fx.build_env(), hardware_check_path=hw)
         assert out5["action"] == "verified_partial", out5
 
         _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
         fx.add_usb_mic(card=2)
+        assert verify_microphone(fx.build_env(), hardware_check_path=hw)["action"] == "waiting"
+        fx.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="sine",
+            filename="20261229T122000Z_11223344_00000003.flac",
+            mtime=float(fx.btime + 1200),
+        )
         fx.set_recorder_status("0869-0389-TEST0002", state="recording", segments_promoted=1)
-        fx.write_segment("0869-0389-TEST0002", kind="sine")
+        fx.write_segment("0869-0389-TEST0002", kind="sine", mtime=float(fx.btime + 1200))
         out6 = verify_microphone(fx.build_env(), hardware_check_path=hw)
         assert out6["action"] == "verified", out6
         assert out6["microphone_status"] == "ok"
@@ -1840,6 +1882,7 @@ class TestReview2PostRound4Findings:
         fx.add_usb_mic(card=2)  # 2nd ALSA card up, but no promoted segment yet
         hw = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw, expected_count=2)
+        _seed_mic_verify_baseline(fx, usb_audio_count=2, workspaces={})
 
         seen: list[list[str]] = []
         fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
@@ -1869,6 +1912,7 @@ class TestReview2PostRound4Findings:
         fx_brk.add_usb_mic(card=2)
         hw_brk = fx_brk.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw_brk, expected_count=2)
+        _seed_mic_verify_baseline(fx_brk, usb_audio_count=2, workspaces={})
         seen_brk: list[list[str]] = []
         fx_brk.cmd_handler = lambda c: (
             seen_brk.append(c) or subprocess.CompletedProcess(c, 0, "", "")
@@ -1899,6 +1943,7 @@ class TestReview2PostRound4Findings:
         _add_usb_root_hub(fx, audio_devices=("1-1", "1-2"))
         hw = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw, expected_count=2)
+        _seed_mic_verify_baseline(fx, usb_audio_count=2, workspaces={})
         seen: list[list[str]] = []
         fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
 
@@ -1921,6 +1966,7 @@ class TestReview2PostRound4Findings:
         _add_usb_root_hub(fx_drv, audio_devices=("1-1", "1-2"))
         hw_drv = fx_drv.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw_drv, expected_count=2)
+        _seed_mic_verify_baseline(fx_drv, usb_audio_count=2, workspaces={})
         seen_drv: list[list[str]] = []
         fx_drv.cmd_handler = lambda c: (
             seen_drv.append(c) or subprocess.CompletedProcess(c, 0, "", "")
@@ -1957,6 +2003,7 @@ class TestReview2PostRound4Findings:
         fx.write_segment("0869-0389-TEST0002", kind="sine")
         hw = fx.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw, expected_count=2)
+        _seed_mic_verify_baseline(fx, usb_audio_count=2, workspaces={})
 
         seen: list[list[str]] = []
         fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
@@ -1977,14 +2024,20 @@ class TestReview2PostRound4Findings:
         shutil.rmtree(fx.recorder_run_dir / "0869-0389-TEST0002")
         shutil.rmtree(fx.recorder_data_dir / "0869-0389-TEST0002")
 
-        # Run 1 (udev remove): resets to missing with found_count=0 so remaining device is rechecked
+        # Run 1 (udev remove): resets to missing with found_count=0 and writes baseline (usb=1).
         r1 = verify_microphone(fx.build_env(), hardware_check_path=hw)
         assert r1["action"] == "reset_to_missing", r1
         mic1 = self._mic_check(hw)
         assert isinstance(mic1["details"], dict)
         assert mic1["details"].get("found_count") == 0
 
-        # Run 2 (next timer tick): re-checks remaining mic A -> restores fail and stops timer!
+        # Remaining mic A promotes its next stuck segment -> Run 2 restores fail and stops timer!
+        fx.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="constant",
+            filename="20261229T121800Z_11223344_00000002.flac",
+            mtime=float(fx.btime + 1080),
+        )
         r2 = verify_microphone(fx.build_env(), hardware_check_path=hw)
         assert r2["action"] == "verified", r2
         assert r2["microphone_status"] == "fail"
@@ -2000,6 +2053,7 @@ class TestReview2PostRound4Findings:
         fx2.write_segment("0869-0389-TEST0002", kind="constant")
         hw2 = fx2.data_dir / "update" / "hardware-check.json"
         _seed_missing_hardware_check(hw2, expected_count=2)
+        _seed_mic_verify_baseline(fx2, usb_audio_count=2, workspaces={})
         fx2.cmd_handler = lambda c: subprocess.CompletedProcess(c, 0, "", "")
         assert verify_microphone(fx2.build_env(), hardware_check_path=hw2)["microphone_status"] == (
             "fail"
@@ -2012,6 +2066,12 @@ class TestReview2PostRound4Findings:
         shutil.rmtree(fx2.recorder_data_dir / "0869-0389-TEST0002")
         assert verify_microphone(fx2.build_env(), hardware_check_path=hw2)["action"] == (
             "reset_to_missing"
+        )
+        fx2.write_segment(
+            DEFAULT_TEST_INSTANCE_ID,
+            kind="sine",
+            filename="20261229T121900Z_11223344_00000002.flac",
+            mtime=float(fx2.btime + 1140),
         )
         r_good = verify_microphone(fx2.build_env(), hardware_check_path=hw2)
         assert r_good["action"] == "verified_partial", r_good
@@ -2284,6 +2344,7 @@ class TestRound5ReviewFindings:
         fx.cmd_handler = lambda c: subprocess.CompletedProcess(c, 0, "", "")
 
         bpath = fx.run_dir / "mic-verify.json"
+        bpath.parent.mkdir(parents=True, exist_ok=True)
         bpath.write_text("{not valid json", encoding="utf-8")
         o1 = verify_microphone(fx.build_env(), hardware_check_path=hw)
         assert o1["action"] == "waiting", o1
@@ -2309,6 +2370,7 @@ class TestRound5ReviewFindings:
         target = tmp_path / "outside.json"
         target.write_text("do not touch", encoding="utf-8")
         bpath2 = fx2.run_dir / "mic-verify.json"
+        bpath2.parent.mkdir(parents=True, exist_ok=True)
         bpath2.symlink_to(target)
         o_sym = verify_microphone(fx2.build_env(), hardware_check_path=hw2)
         assert o_sym["action"] == "waiting", o_sym
@@ -2323,7 +2385,7 @@ class TestRound5ReviewFindings:
 
         from silvasonic_hardware.bench import HardwareExpected, run_bench, verify_microphone
 
-        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r5-f1-manual-bench")
+        fx, fan_rpm_path = _make_pi5_4gb_sd_with_fan(tmp_path / "r5-f1-manual-bench")
         _add_usb_root_hub(fx, audio_devices=("1-1",))
         for seg in fx.recorder_data_dir.rglob("*.flac"):
             seg.unlink()
@@ -2357,6 +2419,7 @@ class TestRound5ReviewFindings:
         shutil.move(str(saved_card), str(card))
         _add_usb_root_hub(fx, audio_devices=("1-1",))
         fx.set_recorder_status(DEFAULT_TEST_INSTANCE_ID, state="recording", segments_promoted=5)
+        fan_rpm_path.write_text("1100\n", encoding="utf-8")
         bench_doc = run_bench(fx.build_env(), exp, output_path=hw)
         mic_after_bench = next(c for c in bench_doc["checks"] if c["name"] == "microphone")
         assert mic_after_bench["status"] == "warn", mic_after_bench
