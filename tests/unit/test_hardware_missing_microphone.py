@@ -2970,6 +2970,58 @@ class TestVerifyMicrophoneLockedTimerStop:
         assert done["action"] == "not_missing", done
         assert lock_held == [True], lock_held
 
+    def test_non_missing_returns_lock_error_when_lock_file_unwritable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unwritable lock directory (e.g. read-only /data) returns lock_error, not OSError."""
+        import errno
+        import os
+        import subprocess
+
+        from silvasonic_hardware import bench
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r2-readonly-lock")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        hw_path = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw_path, expected_count=1)
+        ok_doc = json.loads(hw_path.read_text(encoding="utf-8"))
+        ok_doc["overall"] = "ok"
+        for item in ok_doc["checks"]:
+            if item.get("name") == "microphone":
+                item.update(
+                    status="ok",
+                    summary="1 capture device(s) verified",
+                    remedy=None,
+                    details={"expected_count": 1, "usb_audio_count": 1},
+                )
+        hw_path.write_text(json.dumps(ok_doc), encoding="utf-8")
+
+        cmds_seen: list[list[str]] = []
+        fx.cmd_handler = lambda cmd: (
+            cmds_seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        )
+
+        # 1. Real unwritable directory when running non-root (mirrors read-only /data).
+        if os.geteuid() != 0:
+            hw_path.parent.chmod(0o555)
+            try:
+                outcome_ro = bench.verify_microphone(fx.build_env(), hardware_check_path=hw_path)
+            finally:
+                hw_path.parent.chmod(0o755)
+            assert outcome_ro["action"] == "lock_error", outcome_ro
+            assert isinstance(outcome_ro.get("detail"), str) and outcome_ro["detail"]
+            assert not any("stop" in cmd for cmd in cmds_seen), cmds_seen
+
+        # 2. Explicit EROFS error (covers root environments too).
+        def _erofs_lock(*_args: object, **_kwargs: object) -> object:
+            raise OSError(errno.EROFS, "Read-only file system")
+
+        monkeypatch.setattr(bench, "_acquire_hardware_check_lock", _erofs_lock)
+        outcome_erofs = bench.verify_microphone(fx.build_env(), hardware_check_path=hw_path)
+        assert outcome_erofs["action"] == "lock_error", outcome_erofs
+        assert "read-only" in str(outcome_erofs.get("detail", "")).lower()
+        assert not any("stop" in cmd for cmd in cmds_seen), cmds_seen
+
 
 class TestInterruptedBenchMicrophoneCheck:
     """An interrupted hardware bench must never record an undecoded microphone as verified."""
