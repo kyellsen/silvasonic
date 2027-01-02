@@ -1292,3 +1292,251 @@ class TestReview2BenchMidRunHotplug:
         assert by_name["microphone"]["status"] == "warn", by_name["microphone"]
         assert by_name["microphone"]["details"]["code"] == "microphone_missing"
         assert result["overall"] == "warn", result
+
+
+# ── Round 4 Review Findings 1, 2, 3 (decisions.md) ──────────────────────────
+
+
+class TestRound4ReviewFindings:
+    """Tests moved from test_review_findings.py plus decision-matrix cases for Findings 1-3."""
+
+    @staticmethod
+    def _mic_check(hw_path: Path) -> dict[str, object]:
+        doc = json.loads(hw_path.read_text(encoding="utf-8"))
+        return next(c for c in doc["checks"] if c["name"] == "microphone")
+
+    @staticmethod
+    def _make_stuck_segment(fx: BoardFixture) -> None:
+        for seg in fx.recorder_data_dir.rglob("*.flac"):
+            seg.unlink()
+        fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="constant")
+
+    def test_a_fail_of_present_mic_survives_while_other_is_missing_then_unplug_resets(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 1: 2 expected, 1 stuck + 1 absent stays fail; unplugging defective -> missing."""
+        import shutil
+        import subprocess
+
+        from silvasonic_hardware.bench import HardwareExpected, run_bench, verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / "r4-f1")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        self._make_stuck_segment(fx)
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        exp = HardwareExpected(
+            ram_gib_min=4,
+            fan=True,
+            medium="sd",
+            network=("ethernet",),
+            power="supply",
+            microphone_profile="ultramic_384_evo",
+            microphones_expected=2,
+        )
+
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        doc = run_bench(fx.build_env(), exp, output_path=hw)
+        assert doc["overall"] == "fail"
+        mic0 = self._mic_check(hw)
+        assert mic0["status"] == "fail"
+        assert isinstance(mic0["details"], dict)
+        assert mic0["details"].get("usb_audio_count") == 1
+
+        # Next timer ticks while defective mic stays connected: fail MUST survive and timer stops.
+        seen.clear()
+        for _ in range(3):
+            out = verify_microphone(fx.build_env(), hardware_check_path=hw)
+            assert out["action"] == "not_missing", out
+            assert self._mic_check(hw)["status"] == "fail"
+            assert json.loads(hw.read_text(encoding="utf-8"))["overall"] == "fail"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen
+
+        # Now unplug the defective mic (1 -> 0 < recorded 1 and < expected 2): returns to missing.
+        seen.clear()
+        shutil.rmtree(fx.sys_root / "bus" / "usb" / "devices")
+        _add_usb_root_hub(fx, audio_devices=())
+        unplugged = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert unplugged["action"] == "reset_to_missing", unplugged
+        mic_after = self._mic_check(hw)
+        assert mic_after["status"] == "warn"
+        assert isinstance(mic_after["details"], dict)
+        assert mic_after["details"].get("code") == "microphone_missing"
+        assert mic_after["details"].get("usb_audio_count") == 0
+        assert any(
+            cmd[:2] == ["systemctl", "start"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in seen
+        ), seen
+
+    @pytest.mark.parametrize("initial_kind", ["ok", "warn"])
+    def test_b_verified_ok_or_warn_unplugged_and_replaced_is_proved_again(
+        self, tmp_path: Path, initial_kind: str
+    ) -> None:
+        """Finding 2: verified ok/warn -> re-enum no-op -> unplug -> stuck replacement -> fail."""
+        import shutil
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / f"r4-f2-{initial_kind}")
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        if initial_kind == "warn":
+            for seg in fx.recorder_data_dir.rglob("*.flac"):
+                seg.unlink()
+            fx.write_segment(DEFAULT_TEST_INSTANCE_ID, kind="clipped")
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        _seed_missing_hardware_check(hw)
+
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        first = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert first["microphone_status"] == initial_kind, first
+        mic_init = self._mic_check(hw)
+        assert isinstance(mic_init["details"], dict)
+        assert mic_init["details"].get("usb_audio_count") == 1
+
+        # Short USB re-enumeration (device back when check runs): changes nothing, writes nothing.
+        before_bytes = hw.read_bytes()
+        before_mtime_ns = hw.stat().st_mtime_ns
+        reenum = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert reenum["action"] == "not_missing", reenum
+        assert hw.read_bytes() == before_bytes
+        assert hw.stat().st_mtime_ns == before_mtime_ns
+
+        # Unplug (running via udev remove, or absent at first tick after boot): returns to missing.
+        seen.clear()
+        shutil.rmtree(fx.sys_root / "bus" / "usb" / "devices")
+        _add_usb_root_hub(fx, audio_devices=())
+        unplugged = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert unplugged["action"] == "reset_to_missing", unplugged
+        assert self._mic_check(hw)["status"] == "warn"
+        assert any(
+            cmd[:2] == ["systemctl", "start"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in seen
+        ), seen
+
+        # Plug in a stuck replacement microphone -> proved again as fail!
+        _add_usb_root_hub(fx, audio_devices=("1-1",))
+        self._make_stuck_segment(fx)
+        replaced = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert replaced["action"] == "verified", replaced
+        assert replaced["microphone_status"] == "fail"
+        assert self._mic_check(hw)["status"] == "fail"
+        assert json.loads(hw.read_text(encoding="utf-8"))["overall"] == "fail"
+
+    @pytest.mark.parametrize(
+        ("legacy_status", "expected_action", "expected_mic_status"),
+        [
+            ("ok", "reset_to_missing", "warn"),
+            ("warn", "reset_to_missing", "warn"),
+            ("fail", "not_missing", "fail"),
+        ],
+    )
+    def test_legacy_file_without_usb_audio_count_falls_back_by_status(
+        self,
+        tmp_path: Path,
+        legacy_status: str,
+        expected_action: str,
+        expected_mic_status: str,
+    ) -> None:
+        """Pre-mic1 files without details.usb_audio_count: ok/warn use expected; fail stays fail."""
+        import shutil
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        fx, _ = _make_pi5_4gb_sd_with_fan(tmp_path / f"r4-legacy-{legacy_status}")
+        shutil.rmtree(fx.sys_root / "bus" / "usb" / "devices", ignore_errors=True)
+        _add_usb_root_hub(fx, audio_devices=())
+        hw = fx.data_dir / "update" / "hardware-check.json"
+        doc = _seed_missing_hardware_check(hw)
+        raw_checks = doc["checks"]
+        assert isinstance(raw_checks, list)
+        checks = list(raw_checks)
+        for idx, item in enumerate(checks):
+            if isinstance(item, dict) and item.get("name") == "microphone":
+                checks[idx] = {
+                    "name": "microphone",
+                    "status": legacy_status,
+                    "summary": f"legacy {legacy_status}",
+                    "remedy": None if legacy_status == "ok" else "check microphone",
+                    "details": {"expected_count": 1},  # no usb_audio_count
+                }
+        doc["checks"] = checks
+        doc["overall"] = legacy_status
+        hw.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+        seen: list[list[str]] = []
+        fx.cmd_handler = lambda c: seen.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+
+        out = verify_microphone(fx.build_env(), hardware_check_path=hw)
+        assert out["action"] == expected_action, out
+        assert self._mic_check(hw)["status"] == expected_mic_status
+        if expected_action == "not_missing":
+            assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen
+
+    def test_c_station_without_hardware_check_or_unreadable_stops_timer_unless_mark_exists(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 3: missing/unreadable hardware-check stops timer iff provisioned.json absent."""
+        import subprocess
+
+        from silvasonic_hardware.bench import verify_microphone
+
+        # 1. No hardware-check.json and no provisioned.json -> stop timer.
+        fx1 = BoardFixture(tmp_path / "r4-f3-nofile-nomark")
+        fx1.init_dirs()
+        seen1: list[list[str]] = []
+        fx1.cmd_handler = lambda c: seen1.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+        hw1 = fx1.data_dir / "update" / "hardware-check.json"
+        out1 = verify_microphone(fx1.build_env(), hardware_check_path=hw1)
+        assert out1["action"] == "no_hardware_check"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen1
+
+        # 2. No hardware-check.json while provisioned.json exists -> keep timer running.
+        fx2 = BoardFixture(tmp_path / "r4-f3-nofile-mark")
+        fx2.init_dirs()
+        (fx2.data_dir / "update" / "provisioned.json").write_text(
+            '{"schema_version": 1, "microphones_expected": 1, "state": "pending"}\n',
+            encoding="utf-8",
+        )
+        seen2: list[list[str]] = []
+        fx2.cmd_handler = lambda c: seen2.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+        hw2 = fx2.data_dir / "update" / "hardware-check.json"
+        out2 = verify_microphone(fx2.build_env(), hardware_check_path=hw2)
+        assert out2["action"] == "no_hardware_check"
+        assert not any(
+            cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in seen2
+        ), seen2
+
+        # 3. Unreadable/corrupt hardware-check.json and no provisioned.json -> stop timer.
+        fx3 = BoardFixture(tmp_path / "r4-f3-corrupt-nomark")
+        fx3.init_dirs()
+        hw3 = fx3.data_dir / "update" / "hardware-check.json"
+        hw3.write_text("{corrupt json", encoding="utf-8")
+        seen3: list[list[str]] = []
+        fx3.cmd_handler = lambda c: seen3.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+        out3 = verify_microphone(fx3.build_env(), hardware_check_path=hw3)
+        assert out3["action"] == "unreadable"
+        assert ["systemctl", "stop", "silvasonic-hardware-mic-verify.timer"] in seen3
+
+        # 4. Unreadable/corrupt hardware-check.json while provisioned.json exists -> keep running.
+        fx4 = BoardFixture(tmp_path / "r4-f3-corrupt-mark")
+        fx4.init_dirs()
+        (fx4.data_dir / "update" / "provisioned.json").write_text(
+            '{"schema_version": 1, "microphones_expected": 1, "state": "pending"}\n',
+            encoding="utf-8",
+        )
+        hw4 = fx4.data_dir / "update" / "hardware-check.json"
+        hw4.write_text("{corrupt json", encoding="utf-8")
+        seen4: list[list[str]] = []
+        fx4.cmd_handler = lambda c: seen4.append(c) or subprocess.CompletedProcess(c, 0, "", "")
+        out4 = verify_microphone(fx4.build_env(), hardware_check_path=hw4)
+        assert out4["action"] == "unreadable"
+        assert not any(
+            cmd[:2] == ["systemctl", "stop"] and "silvasonic-hardware-mic-verify.timer" in cmd
+            for cmd in seen4
+        ), seen4
